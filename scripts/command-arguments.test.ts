@@ -284,11 +284,14 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["statev2.sqlite", "2026-11-25", UNREAD], 1, wakeUsageUsage],
     [["statev2.sqlite"], 1, wakeUsageUsage],
   ],
-  "./upstream-sync.ts": ["begin", "notes", "status", "land", "check"].map((command) => [
-    [command, UNREAD],
-    2,
-    "Usage: node scripts/upstream-sync.ts begin | notes | status | land | check",
-  ]),
+  "./upstream-sync.ts": [
+    ...["begin", "notes", "status", "land", "check", "release"].map((command): Refusal => [
+      [command, UNREAD],
+      2,
+      "Usage: node scripts/upstream-sync.ts begin | notes | status | land | lockfile",
+    ]),
+    [["lockfile", UNREAD], 1, unknownOption(UNREAD)],
+  ],
 };
 
 const PARSER_CHECKS = {

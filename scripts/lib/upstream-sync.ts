@@ -18,6 +18,7 @@ import {
 } from "../../.github/scripts/landing-turn.cjs";
 import { gitPaths, isReferenceRepoPath } from "./cached-tests.ts";
 import { PACKAGE_IMPORT, RELATIVE_REFERENCE, importResolver } from "./import-targets.ts";
+import { accountLockfile, type RollbackAllowance } from "./lockfile-accounting.ts";
 
 // A busy main moves every few minutes while a sync's checks take an hour, so a sync that chased
 // it by re-merging never ended. These limits make a run land or hold within a working morning.
@@ -29,6 +30,7 @@ const CHECK_TIMEOUT_SECONDS = "3600";
 const LEASE_HEARTBEAT_MS = 10 * 60 * 1000;
 
 const STATE_FILE = "upstream-sync.json";
+const LOCKFILE = "pnpm-lock.yaml";
 const MAIN_MERGE_MESSAGE = "chore: merge main into upstream sync";
 const UPSTREAM_URL = "https://github.com/pingdotgg/t3code.git";
 
@@ -122,11 +124,11 @@ interface SyncStatus {
   readonly lease?: SyncLeaseReport;
 }
 
-function run(cwd: string, args: ReadonlyArray<string>) {
+function run(cwd: string, args: ReadonlyArray<string>, maxBuffer = GIT_OUTPUT_MAX_BYTES) {
   const result = NodeChildProcess.spawnSync("git", args, {
     cwd,
     env: { ...process.env, ...REAL_HISTORY_ENV },
-    maxBuffer: GIT_OUTPUT_MAX_BYTES,
+    maxBuffer,
   });
   if (result.error) throw result.error;
   return {
@@ -620,6 +622,98 @@ export function recordCheck(worktree: string, covers: CheckedCommit): void {
     );
   }
   writeState(worktree, { ...readState(worktree), checked: covers });
+}
+
+/** A commit's lockfile, or empty text when that commit has none. */
+function lockfileAt(worktree: string, commit: string): string {
+  if (gitOrThrow(worktree, "ls-tree", commit, "--", LOCKFILE) === "") return "";
+  const blob = `${commit}:${LOCKFILE}`;
+  const read = run(worktree, ["cat-file", "blob", blob], Infinity);
+  if (!read.ok) throw new Error(`git cat-file blob ${blob} failed: ${read.stderr}`);
+  return read.stdout.toString("utf8");
+}
+
+function importerRenames(worktree: string, parent: string) {
+  const renamed = gitPaths(
+    gitBytesOrThrow(
+      worktree,
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--find-renames",
+      "--diff-filter=R",
+      "--name-status",
+      "-z",
+      parent,
+      "--",
+      ":(glob)**/package.json",
+    ),
+  );
+  const paths = new Map<string, string>();
+  for (let i = 0; i + 2 < renamed.length; i += 3) {
+    paths.set(NodePath.posix.dirname(renamed[i + 1]!), NodePath.posix.dirname(renamed[i + 2]!));
+  }
+  return paths;
+}
+
+/**
+ * The working tree's lockfile against both parents of a merge: the one in progress, HEAD when HEAD
+ * is the merge, or `merge` (a resumed branch's upstream merge, with commits on top). Step 4 of the
+ * sync keeps git's merged lockfile and accounts for every entry.
+ */
+export function lockfileCheck(
+  worktree: string,
+  merge?: string,
+  allowances?: ReadonlyArray<RollbackAllowance>,
+): ReturnType<typeof accountLockfile> & {
+  readonly ours: string;
+  readonly theirs: string;
+  readonly mergeBase: string;
+} {
+  const merging =
+    merge === undefined ? git(worktree, "rev-parse", "-q", "--verify", "MERGE_HEAD") : undefined;
+  const commit = merge ?? "HEAD";
+  if (
+    !merging?.ok &&
+    !git(worktree, "rev-parse", "-q", "--verify", "--end-of-options", `${commit}^2`).ok
+  ) {
+    throw new Error(
+      merge === undefined
+        ? "Run lockfile while a merge is in progress or while HEAD is its merge commit."
+        : `${merge} is not a merge commit.`,
+    );
+  }
+  const ours = gitOrThrow(
+    worktree,
+    "rev-parse",
+    "--verify",
+    "--end-of-options",
+    merging?.ok ? "HEAD" : `${commit}^1`,
+  );
+  const theirs = merging?.ok
+    ? merging.stdout
+    : gitOrThrow(worktree, "rev-parse", "--verify", "--end-of-options", `${commit}^2`);
+  const mergeBase = gitOrThrow(worktree, "merge-base", ours, theirs);
+  const resultPath = NodePath.join(worktree, LOCKFILE);
+  if (!NodeFS.lstatSync(resultPath).isFile())
+    throw new Error(`${LOCKFILE} must be a regular file.`);
+  const result = NodeFS.readFileSync(resultPath, "utf8");
+  if (result.trim() === "") throw new Error(`${LOCKFILE} is empty.`);
+  return {
+    ours,
+    theirs,
+    mergeBase,
+    ...accountLockfile(
+      {
+        mergeBase: lockfileAt(worktree, mergeBase),
+        ours: lockfileAt(worktree, ours),
+        theirs: lockfileAt(worktree, theirs),
+        result,
+      },
+      allowances,
+      { ours: importerRenames(worktree, ours), theirs: importerRenames(worktree, theirs) },
+    ),
+  };
 }
 
 /**

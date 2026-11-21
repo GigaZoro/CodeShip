@@ -18,6 +18,7 @@ import {
   checkCommand,
   keepingLease,
   land,
+  lockfileCheck,
   recordCheck,
   release,
   RUN_LIMIT_MS,
@@ -940,4 +941,162 @@ describe("upstream sync lease", () => {
     expect(await land(repo.sync, later(90))).toMatchObject({ reason: "merge-limit" });
     expect(repo.originLease()).toBeNull();
   });
+});
+
+describe("upstream sync lockfile", () => {
+  const lock = (...ids: Array<string>) =>
+    `lockfileVersion: '9.0'\n\npackages:\n\n${ids
+      .map((id) => `  ${id}:\n    resolution: {integrity: sha512-${id}}\n`)
+      .join("\n")}\nsnapshots: {}\n`;
+
+  it("accounts for the merge in progress, then for the merge commit, against both parents", () => {
+    isolateGit();
+    const root = NodeFS.realpathSync(
+      NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-lock-")),
+    );
+    onTestFinished(() => NodeFS.rmSync(root, { recursive: true, force: true }));
+    git(root, "init", "-q", "-b", "main");
+    commitFiles(root, { "pnpm-lock.yaml": lock("a@1.0.0", "b@1.0.0") }, "M");
+    const mergeBase = git(root, "rev-parse", "HEAD");
+    git(root, "checkout", "-q", "-b", "upstream");
+    commitFiles(root, { "pnpm-lock.yaml": lock("a@1.0.0", "b@1.2.0") }, "theirs");
+    const theirs = git(root, "rev-parse", "HEAD");
+    git(root, "checkout", "-q", "main");
+    commitFiles(root, { "pnpm-lock.yaml": lock("a@1.0.0", "b@1.1.0") }, "ours");
+    const ours = git(root, "rev-parse", "HEAD");
+    const merged = NodeChildProcess.spawnSync("git", ["merge", "-q", "upstream"], { cwd: root });
+    expect(merged.status).not.toBe(0);
+    expect(() => lockfileCheck(root)).toThrow(/conflict markers/);
+
+    NodeFS.writeFileSync(NodePath.join(root, "pnpm-lock.yaml"), lock("a@1.0.0", "b@1.1.0"));
+    expect(lockfileCheck(root)).toEqual({
+      ours,
+      theirs,
+      mergeBase,
+      added: [],
+      reverted: [{ id: "b@1.2.0", side: "theirs", result: ["b@1.1.0"] }],
+      allowed: [],
+      dropped: [],
+      mismatched: [],
+    });
+
+    NodeFS.writeFileSync(NodePath.join(root, "pnpm-lock.yaml"), lock("a@1.0.0", "b@1.2.0"));
+    git(root, "commit", "-q", "-a", "--no-edit");
+    expect(lockfileCheck(root)).toMatchObject({ ours, theirs, mergeBase, reverted: [] });
+    expect(lockfileCheck(root).dropped).toEqual([
+      { id: "b@1.1.0", side: "ours", result: ["b@1.2.0"] },
+    ]);
+
+    const merge = git(root, "rev-parse", "HEAD");
+    commitFiles(root, { "other.txt": "x\n" }, "after");
+    expect(() => lockfileCheck(root)).toThrow(
+      /while a merge is in progress or while HEAD is its merge commit/,
+    );
+    // A resumed branch names its upstream merge, with the run's own commits on top.
+    expect(lockfileCheck(root, merge)).toMatchObject({ ours, theirs, mergeBase, reverted: [] });
+    expect(() => lockfileCheck(root, ours)).toThrow(`${ours} is not a merge commit.`);
+  });
+
+  it("reads parent blobs over 1 MiB through the CLI", () => {
+    const repo = fixture({ upToDate: true });
+    const padding =
+      "# Padding keeps this parent lockfile over Git's default capture limit.\n".repeat(16_000);
+    const graph = (version: string) =>
+      padding +
+      lock(`a@${version}`) +
+      `importers:\n  .:\n    dependencies:\n      a: {specifier: ^1.0.0, version: ${version}}\n`;
+    commitFiles(repo.sync, { "pnpm-lock.yaml": graph("1.0.0") }, "base");
+    git(repo.sync, "branch", "upstream-fixture");
+    commitFiles(repo.sync, { "pnpm-lock.yaml": graph("1.1.0") }, "fork");
+    git(repo.sync, "switch", "-q", "upstream-fixture");
+    commitFiles(
+      repo.sync,
+      { "pnpm-lock.yaml": graph("1.0.0"), "other.txt": "upstream\n" },
+      "upstream",
+    );
+    git(repo.sync, "switch", "-q", "sync/upstream-x");
+    git(repo.sync, "merge", "-q", "--no-ff", "-s", "ours", "upstream-fixture");
+    NodeFS.writeFileSync(NodePath.join(repo.sync, "pnpm-lock.yaml"), graph("1.0.0"));
+    const cli = NodePath.resolve(import.meta.dirname, "../upstream-sync.ts");
+    const rollback = {
+      edge: "importer . > a",
+      side: "ours",
+      from: "1.1.0",
+      to: "1.0.0",
+      hold: 1234,
+    };
+    const unexplained = NodeChildProcess.spawnSync(process.execPath, [cli, "lockfile"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+    });
+    expect(unexplained.status).toBe(1);
+    expect(JSON.parse(unexplained.stdout).reverted).toEqual([
+      {
+        id: "a@1.1.0",
+        edge: rollback.edge,
+        side: rollback.side,
+        from: rollback.from,
+        to: rollback.to,
+      },
+    ]);
+    const result = NodeChildProcess.spawnSync(
+      process.execPath,
+      [cli, "lockfile", "--allow", JSON.stringify(rollback)],
+      { cwd: repo.sync, encoding: "utf8" },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      reverted: [],
+      added: [],
+      allowed: [{ id: "a@1.1.0", ...rollback }],
+    });
+  });
+
+  it("checks the same importer when upstream renames its workspace", () => {
+    const repo = fixture({ upToDate: true });
+    const manifest = '{"name":"workspace"}';
+    const graph = (importer: string, version: string) =>
+      lock("a@1.0.0", "a@1.0.1") +
+      `importers:\n  ${importer}:\n    dependencies:\n      a: {specifier: ^1.0.0, version: ${version}}\n`;
+    commitFiles(
+      repo.sync,
+      { "pnpm-lock.yaml": graph("apps/old", "1.0.0"), "apps/old/package.json": manifest },
+      "base",
+    );
+    git(repo.sync, "branch", "upstream-fixture");
+    commitFiles(repo.sync, { "pnpm-lock.yaml": graph("apps/old", "1.0.1") }, "fix a");
+    git(repo.sync, "switch", "-q", "upstream-fixture");
+    NodeFS.mkdirSync(NodePath.join(repo.sync, "apps/new"));
+    git(repo.sync, "mv", "apps/old/package.json", "apps/new/package.json");
+    commitFiles(repo.sync, { "pnpm-lock.yaml": graph("apps/new", "1.0.0") }, "rename workspace");
+    git(repo.sync, "merge", "-q", "--no-ff", "-s", "ours", "sync/upstream-x");
+    expect(lockfileCheck(repo.sync).reverted).toEqual([
+      {
+        id: "a@1.0.1",
+        side: "theirs",
+        edge: "importer apps/old -> importer apps/new > a",
+        from: "1.0.1",
+        to: "1.0.0",
+      },
+    ]);
+  });
+});
+
+it("requires a trusted checkout and an install-input review for every held sync", () => {
+  const prompt = NodeFS.readFileSync(
+    new URL("../../automations/upstream-sync.md", import.meta.url),
+    "utf8",
+  );
+  const resume = prompt.slice(
+    prompt.indexOf("\n3. In the worktree"),
+    prompt.indexOf("\n4. Resolve"),
+  );
+  const launch = prompt.split("\n").find((line) => line.includes("t3_thread_launch"));
+  expect(launch).toContain(
+    '`workspaceStrategy: {type: "worktree", baseRef: "<trusted fork base>"}`',
+  );
+  expect(launch).toContain("before checking out the held tip");
+  expect(resume).toMatch(/every held sync.*before its first install/i);
+  expect(resume).toContain("sub-steps 3 to 6");
 });
