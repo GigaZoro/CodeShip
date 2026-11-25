@@ -2420,6 +2420,7 @@ describe("check:changed", () => {
         "packages/shared/src/testing/longTempDir.ts",
         "packages/shared/src/HostProcess.ts",
         "packages/shared/src/testing/providerEnv.ts",
+        "packages/shared/src/testing/gitEnv.ts",
       ],
     );
   });

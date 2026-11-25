@@ -1,3 +1,7 @@
+## 2026-11-28 — A test run started by a git hook no longer turns the checkout bare
+
+- For people who work on T3.CodeShip: tests started from a git hook or `rebase --exec` inherited git's repository variables, such as `GIT_DIR`, so a test's own `git init` and `git config` changed the checkout instead of the test's folder. From a linked worktree that set `core.bare=true` and a test author in the shared `.git/config`, and new worktrees failed with "this operation must be run in a work tree". Tests now clear these variables before they start.
+
 ## 2026-11-28 — Upgrade Vite+ to 1.8.0 so Windows cached checks stop crashing Git Bash
 
 - Maintainers: upgraded `vite-plus` from `1.4.0` to `1.8.0` (with `@voidzero-dev/vite-plus-core@8.3.8001` and `@vitest/browser-playwright@5.1.1`), picking up the `vite-task` / `fspy` Windows shared-memory fix so cached `check:changed` test runs no longer crash Git for Windows `sh.exe` with `MapViewOfFileEx 'shared.5' Win32 error 487`.
