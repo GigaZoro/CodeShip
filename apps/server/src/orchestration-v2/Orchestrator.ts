@@ -8731,15 +8731,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.projectId === undefined ? {} : { projectId: command.projectId }),
         ...(command.workspaceStrategy === undefined ? {} : { branch: null, worktreePath: null }),
       };
-      // A local MCP credential can outlive a run. Without a run-bound invocation, different owners are ambiguous.
-      const parentDemand = parentRun.demandId ?? null;
-      const childDemand =
-        command.creationSource === "mcp" &&
-        parentProjection.runs.some(
-          (run) => run.status !== "queued" && (run.demandId ?? null) !== parentDemand,
-        )
-          ? null
-          : parentDemand;
+      const childDemand = parentRun.demandId ?? null;
       const task: OrchestrationV2Subagent = {
         demandId: childDemand,
         id: taskNodeId,
@@ -9167,6 +9159,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         parentNodeId: command.parentNodeId,
         origin: "app_owned",
         createdBy: "agent",
+        demandId: parentRun.demandId ?? null,
         driver: command.driver,
         providerInstanceId: command.modelSelection.instanceId,
         providerThreadId: null,
@@ -9503,6 +9496,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           parentNodeId: command.parentNodeId,
           origin: "app_owned",
           createdBy: "agent",
+          demandId: parentRun.demandId ?? null,
           driver: command.driver,
           providerInstanceId: command.providerInstanceId,
           providerThreadId: null,

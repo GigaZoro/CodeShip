@@ -21,6 +21,13 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as ThreadTitleLinks from "./ThreadTitleLinks.ts";
+import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
+import {
+  TextGenerationAttribution,
+  type TextGenerationCallUsage,
+  TextGenerationUsageSink,
+  unknownCallUsage,
+} from "./TextGenerationUsage.ts";
 
 export type {
   BranchNameGenerationInput,
@@ -53,17 +60,15 @@ const resolveInstance = (
   registry: ProviderInstanceRegistry.ProviderInstanceRegistry["Service"],
   operation: TextGenerationOp,
   instanceId: ProviderInstanceId,
-): Effect.Effect<ProviderInstance["textGeneration"], TextGenerationError> =>
+): Effect.Effect<ProviderInstance, TextGenerationError> =>
   registry.getInstance(instanceId).pipe(
-    Effect.flatMap((instance) =>
-      instance
-        ? Effect.succeed(instance.textGeneration)
-        : Effect.fail(
-            new TextGenerationError({
-              operation,
-              detail: `No provider instance registered for id '${instanceId}'.`,
-            }),
-          ),
+    Effect.filterOrFail(
+      (instance) => instance !== undefined,
+      () =>
+        new TextGenerationError({
+          operation,
+          detail: `No provider instance registered for id '${instanceId}'.`,
+        }),
     ),
   );
 
@@ -75,6 +80,34 @@ export const make = Effect.gen(function* () {
   const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const sourceControl = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const usageRepository = yield* TextGenerationUsageRepository.TextGenerationUsageRepository;
+  // Accounting never fails the generation it describes.
+  const recordUsage = Effect.fn("TextGeneration.recordUsage")(function* (
+    operation: TextGenerationOp,
+    providerInstanceId: ProviderInstanceId,
+    driver: ProviderInstance["driverKind"],
+    calls: ReadonlyArray<TextGenerationCallUsage>,
+  ) {
+    const { threadId, demandId } = yield* TextGenerationAttribution;
+    const occurredAt = DateTime.formatIso(yield* DateTime.now);
+    yield* usageRepository
+      .record(
+        calls.map((call) => ({
+          ...call,
+          operation,
+          providerInstanceId,
+          driver,
+          threadId,
+          demandId,
+          occurredAt,
+        })),
+      )
+      .pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not record text generation usage", { operation, cause }),
+        ),
+      );
+  });
   const generate = Effect.fn("TextGeneration.generate")(function* <A>(
     operation: TextGenerationOp,
     selection: ModelSelection,
@@ -131,8 +164,24 @@ export const make = Effect.gen(function* () {
           { includeConfiguredInstances: true },
         ) ?? selection;
     }
-    return yield* resolveInstance(registry, operation, selection.instanceId).pipe(
-      Effect.flatMap((service) => invoke(service, selection)),
+    const resolved = selection;
+    const providerInstanceId = resolved.instanceId;
+    let reported = false;
+    const instance = yield* resolveInstance(registry, operation, providerInstanceId);
+    return yield* invoke(instance.textGeneration, resolved).pipe(
+      Effect.provideService(TextGenerationUsageSink, (calls) =>
+        Effect.suspend(() => {
+          reported = true;
+          return recordUsage(operation, providerInstanceId, instance.driverKind, calls);
+        }),
+      ),
+      Effect.tap(() =>
+        reported
+          ? Effect.void
+          : recordUsage(operation, providerInstanceId, instance.driverKind, [
+              unknownCallUsage(resolved.model),
+            ]),
+      ),
     );
   });
   return TextGeneration.of({
@@ -191,4 +240,6 @@ export const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(TextGeneration, make);
+export const layer = Layer.effect(TextGeneration, make).pipe(
+  Layer.provide(TextGenerationUsageRepository.layer),
+);

@@ -26,6 +26,12 @@ import {
   hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
 } from "../provider/Drivers/ClaudeHome.ts";
+import {
+  nonNegativeCount,
+  type TextGenerationCallUsage,
+  TextGenerationUsageSink,
+  unknownCallUsage,
+} from "./TextGenerationUsage.ts";
 
 const CLAUDE_TIMEOUT_MS = 180_000;
 /** `--tools` takes bare names; patterns go in the allow list. */
@@ -75,6 +81,69 @@ function claudeErrorResult(stdout: string): string | undefined {
     .filter(isClaudeErrorResult)
     .map((message) => message.result.trim())
     .findLast((result) => result.length > 0);
+}
+
+const sumKnown = (counts: ReadonlyArray<number | null>): number | null =>
+  counts.some((count) => count === null)
+    ? null
+    : counts.reduce<number>((sum, count) => sum + (count ?? 0), 0);
+
+function callUsage(
+  model: string,
+  input: unknown,
+  cacheRead: unknown,
+  cacheWrite: unknown,
+  output: unknown,
+): TextGenerationCallUsage {
+  const cacheReadTokens = nonNegativeCount(cacheRead);
+  const cacheWriteTokens = nonNegativeCount(cacheWrite);
+  return {
+    model,
+    inputTokens: sumKnown([nonNegativeCount(input), cacheReadTokens, cacheWriteTokens]),
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens: nonNegativeCount(output),
+  };
+}
+
+/** Per-model usage of one CLI call, read from its result message; unknown when it printed none. */
+function claudeCallUsage(
+  stdout: string,
+  apiModelId: string,
+): ReadonlyArray<TextGenerationCallUsage> {
+  const output = Option.getOrUndefined(decodeJsonOption(stdout.trim()));
+  const messages: ReadonlyArray<unknown> = Array.isArray(output) ? output : [output];
+  const result = messages.findLast(
+    (message): message is Record<string, unknown> =>
+      typeof message === "object" &&
+      message !== null &&
+      (message as Record<string, unknown>).type === "result",
+  );
+  const modelUsage = result?.modelUsage;
+  if (typeof modelUsage === "object" && modelUsage !== null && Object.keys(modelUsage).length > 0) {
+    return Object.entries(modelUsage as Record<string, unknown>).map(([model, entry]) => {
+      const fields = (entry ?? {}) as Record<string, unknown>;
+      return callUsage(
+        model,
+        fields.inputTokens,
+        fields.cacheReadInputTokens,
+        fields.cacheCreationInputTokens,
+        fields.outputTokens,
+      );
+    });
+  }
+  const usage = result?.usage;
+  if (typeof usage !== "object" || usage === null) return [unknownCallUsage(apiModelId)];
+  const fields = usage as Record<string, unknown>;
+  return [
+    callUsage(
+      apiModelId,
+      fields.input_tokens,
+      fields.cache_read_input_tokens,
+      fields.cache_creation_input_tokens,
+      fields.output_tokens,
+    ),
+  ];
 }
 
 export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(function* (
@@ -161,6 +230,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     TextGenerationError,
     S["DecodingServices"]
   > {
+    const reportUsage = yield* TextGenerationUsageSink;
     const catalog = yield* scopedModelCatalog;
     const resolvedModelSelection = {
       ...modelSelection,
@@ -183,6 +253,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       "Failed to encode Claude CLI settings.",
     );
 
+    let started = false;
     const runClaudeCommand = Effect.fn("runClaudeJson.runClaudeCommand")(function* (
       optionalFlags: ReadonlyArray<string>,
     ) {
@@ -247,6 +318,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           ),
         );
 
+      started = true;
       const [stdout, stderr, exitCode] = yield* Effect.all(
         [
           readStreamAsString(operation, child.stdout),
@@ -267,17 +339,34 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       let optionalFlags = OPTIONAL_CLAUDE_FLAGS;
       let result = yield* runClaudeCommand(optionalFlags);
       // A structured Claude result means Claude started, so no flag was rejected; wrapper text must not drop safe mode.
+      // A rejected flag ends the CLI before any model call, so only the run that stays is charged.
       while (result.exitCode !== 0 && claudeErrorResult(result.stdout.trim()) === undefined) {
         const stderrLines = new Set(result.stderr.split(/\r?\n/).map((line) => line.trim()));
         const supportedFlags = optionalFlags.filter(
           (flag) => !stderrLines.has(`error: unknown option '${flag}'`),
         );
         if (supportedFlags.length === optionalFlags.length) break;
+        started = false;
         optionalFlags = supportedFlags;
         result = yield* runClaudeCommand(optionalFlags);
       }
       return result;
     }).pipe(
+      Effect.scoped,
+      Effect.timeoutOption(investigate?.timeoutMs ?? CLAUDE_TIMEOUT_MS),
+      Effect.flatMap(
+        Option.match({
+          onNone: () =>
+            Effect.fail(
+              new TextGenerationError({ operation, detail: "Claude CLI request timed out." }),
+            ),
+          onSome: (value) => Effect.succeed(value),
+        }),
+      ),
+      Effect.onError(() =>
+        started ? reportUsage([unknownCallUsage(selection.apiModelId)]) : Effect.void,
+      ),
+      Effect.tap((result) => reportUsage(claudeCallUsage(result.stdout, selection.apiModelId))),
       Effect.flatMap(({ stdout, stderr, exitCode }) => {
         if (exitCode === 0) return Effect.succeed(stdout);
         const stderrDetail = stderr.trim();
@@ -295,17 +384,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           }),
         );
       }),
-      Effect.scoped,
-      Effect.timeoutOption(investigate?.timeoutMs ?? CLAUDE_TIMEOUT_MS),
-      Effect.flatMap(
-        Option.match({
-          onNone: () =>
-            Effect.fail(
-              new TextGenerationError({ operation, detail: "Claude CLI request timed out." }),
-            ),
-          onSome: (value) => Effect.succeed(value),
-        }),
-      ),
     );
 
     const output = yield* decodeClaudeOutput(rawStdout).pipe(
