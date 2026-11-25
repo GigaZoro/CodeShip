@@ -235,24 +235,31 @@ it.layer(NodeServices.layer)("checkGrokProviderStatus", (it) => {
     {
       label: "answers after 6 s",
       versionDelay: "6 seconds",
-      version: "1.0.52",
-      message: "Grok CLI is installed but ACP initialize failed. Model options may be incomplete.",
+      outcome: {
+        installed: true,
+        version: "1.0.52",
+        message:
+          "Grok CLI is installed but ACP initialize failed. Model options may be incomplete.",
+      },
       probesAfterVersion: true,
       lastKnownVersion: null,
     },
     {
       label: "never answers after a version was known",
       versionDelay: "Infinity",
-      version: "1.0.52",
-      message: "Grok CLI is installed but ACP initialize failed. Model options may be incomplete.",
+      outcome: {
+        installed: true,
+        version: "1.0.52",
+        message:
+          "Grok CLI is installed but ACP initialize failed. Model options may be incomplete.",
+      },
       probesAfterVersion: true,
       lastKnownVersion: "1.0.52",
     },
     {
       label: "never answers and no version is known",
       versionDelay: "Infinity",
-      version: null,
-      message: "Grok CLI is installed but timed out while running `grok --version`.",
+      outcome: { timedOut: "Grok CLI is installed but timed out while running `grok --version`." },
       probesAfterVersion: false,
       lastKnownVersion: null,
     },
@@ -300,10 +307,13 @@ it.layer(NodeServices.layer)("checkGrokProviderStatus", (it) => {
         Effect.forkChild,
       );
       yield* TestClock.adjust("10 seconds");
-      const snapshot = yield* Fiber.join(fiber);
-      expect(snapshot.installed).toBe(true);
-      expect(snapshot.version).toBe(row.version);
-      expect(snapshot.message).toBe(row.message);
+      const outcome = yield* Fiber.join(fiber).pipe(
+        Effect.map(({ installed, version, message }) => ({ installed, version, message })),
+        Effect.catchTags({
+          ProviderCheckTimeout: (timeout) => Effect.succeed({ timedOut: timeout.message }),
+        }),
+      );
+      expect(outcome).toEqual(row.outcome);
       expect(spawned.length > 1).toBe(row.probesAfterVersion);
     }),
   );

@@ -29,6 +29,7 @@ import {
 } from "./rpc.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import { resolveCliVersion } from "@t3tools/provider-core/server/cliVersionMemory";
+import { ProviderCheckTimeout } from "@t3tools/provider-core/server/managedProvider";
 import {
   buildServerProvider,
   DEFAULT_TIMEOUT_MS,
@@ -339,7 +340,11 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
   cwd?: string,
   /** The version this instance last reported, used when `--version` misses its deadline. */
   lastKnownVersion: string | null = null,
-): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
+): Effect.fn.Return<
+  ServerProviderDraft,
+  ProviderCheckTimeout,
+  ChildProcessSpawner.ChildProcessSpawner
+> {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const fallbackModels = piModelsFromSettings(piSettings.customModels);
 
@@ -391,18 +396,8 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
     parse: parseGenericCliVersion,
   });
   if (resolvedVersion === null) {
-    return buildServerProvider({
-      presentation: PI_PRESENTATION,
-      enabled: piSettings.enabled,
-      checkedAt,
-      models: fallbackModels,
-      probe: {
-        installed: true,
-        version: null,
-        status: "error",
-        auth: { status: "unknown" },
-        message: "Pi CLI is installed but timed out while running `pi --version`.",
-      },
+    return yield* new ProviderCheckTimeout({
+      message: "Pi CLI is installed but timed out while running `pi --version`.",
     });
   }
 

@@ -6,6 +6,8 @@ import {
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Clock from "effect/Clock";
+import * as Data from "effect/Data";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -25,6 +27,14 @@ import {
 } from "./usageLimits.ts";
 import type { ManagedServerProvider } from "./snapshot.ts";
 
+/**
+ * A provider check ran out of time. That says nothing new about the provider: while a machine is
+ * busy, starting any process can stall for minutes.
+ */
+export class ProviderCheckTimeout extends Data.TaggedError("ProviderCheckTimeout")<{
+  readonly message: string;
+}> {}
+
 interface ProviderSnapshotState {
   readonly snapshot: ServerProvider;
   readonly enrichmentGeneration: number;
@@ -32,6 +42,8 @@ interface ProviderSnapshotState {
 
 const UNATTENDED_RECHECK_MAX_DELAY_MS = 60 * 60 * 1000;
 const NO_UNATTENDED_RECHECK = { attempts: 0, dueAtMs: 0 };
+// A machine stall seen on a Mac lasted five minutes: three checks of one instance timed out in it.
+const KEPT_TIMED_OUT_CHECKS = 3;
 
 const isUnusable = (snapshot: ServerProvider) =>
   !snapshot.installed || snapshot.status === "error" || snapshot.auth.status === "unauthenticated";
@@ -55,7 +67,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly streamSettings: Stream.Stream<Settings>;
   readonly haveSettingsChanged: (previous: Settings, next: Settings) => boolean;
   readonly initialSnapshot: (settings: Settings) => Effect.Effect<ServerProvider>;
-  readonly checkProvider: Effect.Effect<ServerProvider, ServerSettingsError>;
+  readonly checkProvider: Effect.Effect<ServerProvider, ServerSettingsError | ProviderCheckTimeout>;
   readonly checkUsageLimits?: Effect.Effect<ServerProvider["usageLimits"]>;
   readonly invalidateUsageCache?: Effect.Effect<void>;
   readonly enrichSnapshot?: (input: {
@@ -86,6 +98,10 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     enrichmentGeneration: 0,
   });
   const settingsRef = yield* Ref.make(initialSettings);
+  const finishedCheckRef = yield* Ref.make<{
+    readonly settings: Settings;
+    readonly timeoutsSince: number;
+  } | null>(null);
   const enrichmentFiberRef = yield* Ref.make<Fiber.Fiber<void, unknown> | null>(null);
   const scope = yield* Effect.scope;
 
@@ -136,6 +152,35 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     yield* Ref.set(enrichmentFiberRef, fiber);
   });
 
+  // Undefined keeps the published snapshot; a snapshot reports the timeout.
+  const resolveTimedOutCheck = Effect.fn("ManagedServerProvider.resolveTimedOutCheck")(function* (
+    settings: Settings,
+    timeout: ProviderCheckTimeout,
+  ) {
+    const finished = yield* Ref.get(finishedCheckRef);
+    const { snapshot } = yield* Ref.get(snapshotStateRef);
+    const timeoutsSince = (finished?.timeoutsSince ?? 0) + 1;
+    if (finished !== null) yield* Ref.set(finishedCheckRef, { ...finished, timeoutsSince });
+    const keep =
+      finished !== null &&
+      timeoutsSince <= KEPT_TIMED_OUT_CHECKS &&
+      !input.haveSettingsChanged(finished.settings, settings);
+    yield* Effect.logWarning(
+      keep
+        ? "Provider check timed out; keeping the last finished result."
+        : "Provider check timed out.",
+      { instanceId: snapshot.instanceId, timeoutsSince },
+    );
+    if (keep) return undefined;
+    return {
+      ...snapshot,
+      installed: true,
+      status: "error",
+      message: timeout.message,
+      checkedAt: DateTime.formatIso(yield* DateTime.now),
+    } satisfies ServerProvider;
+  });
+
   const applySnapshotBase = Effect.fn("applySnapshot")(function* (
     nextSettings: Settings,
     options?: { readonly forceRefresh?: boolean },
@@ -163,7 +208,16 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       return { snapshot: state.snapshot, probed: undefined };
     }
 
-    const probedSnapshot = yield* input.checkProvider;
+    const probedSnapshot = yield* input.checkProvider.pipe(
+      Effect.tap(() => Ref.set(finishedCheckRef, { settings: nextSettings, timeoutsSince: 0 })),
+      Effect.catchTags({
+        ProviderCheckTimeout: (timeout) => resolveTimedOutCheck(nextSettings, timeout),
+      }),
+    );
+    if (probedSnapshot === undefined) {
+      const { snapshot } = yield* Ref.get(snapshotStateRef);
+      return { snapshot, probed: undefined };
+    }
     const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
       snapshotStateRef,
       (state) => {

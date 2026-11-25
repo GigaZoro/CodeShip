@@ -157,28 +157,31 @@ describe("PiProvider", () => {
     {
       label: "answers after 6 s",
       versionDelay: "6 seconds",
-      status: "ready",
-      version: "0.84.3",
-      message: "could not refresh its models and commands",
+      outcome: {
+        status: "ready",
+        version: "0.84.3",
+        message:
+          "Pi is available, but T3.CodeShip could not refresh its models and commands. The live session will retry startup.",
+      },
       probesAfterVersion: true,
       lastKnownVersion: null,
     },
     {
       label: "never answers after a version was known",
       versionDelay: "Infinity",
-      status: "warning",
-      version: "0.84.2",
-      message:
-        "Pi did not answer `pi --version` within 10s and RPC discovery failed. T3.CodeShip is using Pi 0.84.2, the version it last reported; the live session will retry startup.",
+      outcome: {
+        status: "warning",
+        version: "0.84.2",
+        message:
+          "Pi did not answer `pi --version` within 10s and RPC discovery failed. T3.CodeShip is using Pi 0.84.2, the version it last reported; the live session will retry startup.",
+      },
       probesAfterVersion: true,
       lastKnownVersion: "0.84.2",
     },
     {
       label: "never answers and no version is known",
       versionDelay: "Infinity",
-      status: "error",
-      version: null,
-      message: "Pi CLI is installed but timed out while running `pi --version`.",
+      outcome: { timedOut: "Pi CLI is installed but timed out while running `pi --version`." },
       probesAfterVersion: false,
       lastKnownVersion: null,
     },
@@ -204,10 +207,13 @@ describe("PiProvider", () => {
         Effect.forkChild,
       );
       yield* TestClock.adjust("10 seconds");
-      const snapshot = yield* Fiber.join(fiber);
-      assert.equal(snapshot.status, row.status);
-      assert.equal(snapshot.version, row.version);
-      assert.include(snapshot.message ?? "", row.message);
+      const outcome = yield* Fiber.join(fiber).pipe(
+        Effect.map(({ status, version, message }) => ({ status, version, message })),
+        Effect.catchTags({
+          ProviderCheckTimeout: (timeout) => Effect.succeed({ timedOut: timeout.message }),
+        }),
+      );
+      assert.deepEqual(outcome, row.outcome);
       assert.equal(spawned.length > 1, row.probesAfterVersion);
     }).pipe(Effect.provide(NodeServices.layer)),
   );

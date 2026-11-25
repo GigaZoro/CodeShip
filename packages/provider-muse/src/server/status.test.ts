@@ -91,12 +91,12 @@ it.layer(NodeServices.layer)("Muse status", (it) => {
     {
       scenario: "after a version was known",
       lastKnownVersion: "1.0.2",
-      expected: { status: "ready", version: "1.0.2" },
+      expected: { installed: true, status: "ready", version: "1.0.2" },
     },
     {
       scenario: "with no known version",
       lastKnownVersion: null,
-      expected: { status: "error", version: null },
+      expected: { timedOut: "Muse Code CLI version check timed out." },
     },
   ] as const)("a `--version` that times out $scenario", ({ lastKnownVersion, expected }) =>
     Effect.gen(function* () {
@@ -131,9 +131,13 @@ it.layer(NodeServices.layer)("Muse status", (it) => {
       );
       yield* Deferred.await(started);
       yield* TestClock.adjust(DEFAULT_TIMEOUT_MS);
-      const snapshot = yield* Fiber.join(fiber);
-      expect({ status: snapshot.status, version: snapshot.version }).toEqual(expected);
-      expect(snapshot.installed).toBe(true);
+      const outcome = yield* Fiber.join(fiber).pipe(
+        Effect.map(({ installed, status, version }) => ({ installed, status, version })),
+        Effect.catchTags({
+          ProviderCheckTimeout: (timeout) => Effect.succeed({ timedOut: timeout.message }),
+        }),
+      );
+      expect(outcome).toEqual(expected);
     }),
   );
 

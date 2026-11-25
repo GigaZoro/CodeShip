@@ -43,6 +43,7 @@ const check = (
   statusJson: string,
   versionDelay: Duration.Input = 0,
   lastKnownVersion: string | null = null,
+  invoked: Array<string> = [],
 ) =>
   Effect.gen(function* () {
     const outputs: Record<string, string> = {
@@ -58,7 +59,6 @@ const check = (
         ids: ["anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5"],
       }),
     };
-    const invoked: Array<string> = [];
     const spawner = ChildProcessSpawner.make((command) => {
       const args = ChildProcess.isStandardCommand(command) ? command.args.join(" ") : "";
       invoked.push(args);
@@ -82,42 +82,45 @@ describe("checkFxProviderStatus", () => {
     {
       label: "answers after 6 s",
       versionDelay: "6 seconds",
-      status: "ready",
-      version: "0.0.13",
-      message: undefined,
+      outcome: { status: "ready", version: "0.0.13", message: undefined },
       invoked: ["--version", "status --json", "models --json"],
       lastKnownVersion: null,
     },
     {
       label: "never answers after a version was known",
       versionDelay: "Infinity",
-      status: "ready",
-      version: "0.0.12",
-      message: undefined,
+      outcome: { status: "ready", version: "0.0.12", message: undefined },
       invoked: ["--version", "status --json", "models --json"],
       lastKnownVersion: "0.0.12",
     },
     {
       label: "never answers and no version is known",
       versionDelay: "Infinity",
-      status: "error",
-      version: null,
-      message: "fx did not answer `fx --version` within 10s.",
+      outcome: { timedOut: "fx did not answer `fx --version` within 10s." },
       invoked: ["--version"],
       lastKnownVersion: null,
     },
   ] as const)("gives `fx --version` 10 s when it $label", (row) =>
     Effect.gen(function* () {
+      const invoked: Array<string> = [];
       const fiber = yield* check(
         JSON.stringify({ kind: "status", model: "anthropic/claude-opus-5.5", auth: "fx login" }),
         row.versionDelay,
         row.lastKnownVersion,
-      ).pipe(Effect.forkChild);
+        invoked,
+      ).pipe(
+        Effect.map(({ draft }) => ({
+          status: draft.status,
+          version: draft.version,
+          message: draft.message,
+        })),
+        Effect.catchTags({
+          ProviderCheckTimeout: (timeout) => Effect.succeed({ timedOut: timeout.message }),
+        }),
+        Effect.forkChild,
+      );
       yield* TestClock.adjust("10 seconds");
-      const { draft, invoked } = yield* Fiber.join(fiber);
-      assert.equal(draft.status, row.status);
-      assert.equal(draft.version, row.version);
-      assert.equal(draft.message, row.message);
+      assert.deepEqual(yield* Fiber.join(fiber), row.outcome);
       assert.deepEqual(invoked, [...row.invoked]);
     }),
   );

@@ -24,7 +24,10 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { acpProviderOptionDescriptors } from "@t3tools/provider-acp/server/sessionConfig";
-import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import {
+  makeManagedServerProvider,
+  ProviderCheckTimeout,
+} from "@t3tools/provider-core/server/managedProvider";
 import {
   makeManualOnlyProviderMaintenanceCapabilities,
   type ProviderMaintenanceCapabilities,
@@ -270,6 +273,11 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       Effect.timeoutOption(HEALTH_CHECK_TIMEOUT),
       Effect.result,
     );
+    if (Result.isSuccess(result) && Option.isNone(result.success)) {
+      return yield* new ProviderCheckTimeout({
+        message: `Antigravity did not respond to its local health check within ${HEALTH_CHECK_TIMEOUT}.`,
+      });
+    }
     const initialized =
       Result.isSuccess(result) && Option.isSome(result.success) ? result.success.value : undefined;
     const version = initialized?.agentInfo?.version;
@@ -282,9 +290,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           ? failure.detail.trim() || "Antigravity could not complete its local health check."
           : missingInstallation
             ? "Antigravity ACP runtime is not installed or its executable could not be found."
-            : failure
-              ? "Antigravity could not complete its local health check."
-              : `Antigravity did not respond to its local health check within ${HEALTH_CHECK_TIMEOUT}.`;
+            : "Antigravity could not complete its local health check.";
     const supportsTextGeneration =
       initialized !== undefined ? yield* options.supportsTextGeneration : false;
     const updatedAt = DateTime.formatIso(yield* DateTime.now);

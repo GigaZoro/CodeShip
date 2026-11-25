@@ -3036,15 +3036,13 @@ it.layer(
       {
         scenario: "goes on with the version it last reported",
         lastKnownVersion: "1.1.0",
-        expected: { status: "ready", version: "1.1.0", gatedModelOffered: true },
+        expected: { installed: true, status: "ready", version: "1.1.0", gatedModelOffered: true },
       },
       {
         scenario: "reports the timeout when no version was ever known",
         lastKnownVersion: null,
         expected: {
-          status: "error",
-          version: null,
-          message: "Claude Agent CLI did not answer `claude --version` within 20s.",
+          timedOut: "Claude Agent CLI did not answer `claude --version` within 20s.",
         },
       },
     ] as const)(
@@ -3092,17 +3090,18 @@ it.layer(
           );
           yield* Deferred.await(started);
           yield* TestClock.adjust("20 seconds");
-          const status = yield* Fiber.join(fiber);
-          assert.deepInclude(
-            {
+          const outcome = yield* Fiber.join(fiber).pipe(
+            Effect.map((status) => ({
+              installed: status.installed,
               status: status.status,
               version: status.version,
-              message: status.message,
               gatedModelOffered: status.models.some((model) => model.slug === "claude-next"),
-            },
-            expected,
+            })),
+            Effect.catchTags({
+              ProviderCheckTimeout: (timeout) => Effect.succeed({ timedOut: timeout.message }),
+            }),
           );
-          assert.isTrue(status.installed);
+          assert.deepEqual(outcome, expected);
         }),
     );
 

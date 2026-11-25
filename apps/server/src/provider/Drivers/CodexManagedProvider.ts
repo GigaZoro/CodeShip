@@ -38,7 +38,10 @@ import * as ServerConfig from "../../config.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
 import { makeCodexMcpManagement } from "../CodexMcp.ts";
 import { makeCodexPluginManagement } from "../CodexPlugins.ts";
-import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import {
+  makeManagedServerProvider,
+  ProviderCheckTimeout,
+} from "@t3tools/provider-core/server/managedProvider";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
   type ProviderDriverCreateInput,
@@ -262,40 +265,45 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             : {}),
         }),
       ),
-      Effect.catch((error) =>
-        Effect.gen(function* () {
-          const ownLimits = yield* limits.read;
-          // The sign-in saved after the slow limits probe, not the failed attempt, decides: it may
-          // have replaced the refused one, or ChatGPT may have refused it meanwhile.
-          const current = yield* runtime.auth.read.pipe(Effect.orElseSucceed(() => Option.none()));
-          const connected = Option.filter(current, canRun);
-          const refused = Option.exists(current, (saved) => saved.refused === true);
-          return {
-            ...base,
-            installed: true,
-            version: executable.value.version,
-            models: [],
-            auth: {
-              status: Option.isSome(connected)
-                ? ("authenticated" as const)
-                : ("unauthenticated" as const),
-              label: "ChatGPT",
+      Effect.catchIf(
+        (error): error is ProviderCheckTimeout => error instanceof ProviderCheckTimeout,
+        Effect.fail,
+        (error) =>
+          Effect.gen(function* () {
+            const ownLimits = yield* limits.read;
+            // The sign-in saved after the slow limits probe, not the failed attempt, decides: it may
+            // have replaced the refused one, or ChatGPT may have refused it meanwhile.
+            const current = yield* runtime.auth.read.pipe(
+              Effect.orElseSucceed(() => Option.none()),
+            );
+            const connected = Option.filter(current, canRun);
+            const refused = Option.exists(current, (saved) => saved.refused === true);
+            return {
+              ...base,
+              installed: true,
+              version: executable.value.version,
+              models: [],
+              auth: {
+                status: Option.isSome(connected)
+                  ? ("authenticated" as const)
+                  : ("unauthenticated" as const),
+                label: "ChatGPT",
+                ...(Option.isSome(connected)
+                  ? { subscriptionSharing: true, profileId: connected.value.clientId }
+                  : {}),
+                ...(Option.isSome(current) && current.value.email?.trim()
+                  ? { email: current.value.email.trim() }
+                  : {}),
+              },
               ...(Option.isSome(connected)
-                ? { subscriptionSharing: true, profileId: connected.value.clientId }
+                ? { usageLimits: limitsToShow(ownLimits, undefined, chatGptUsageLimits) }
                 : {}),
-              ...(Option.isSome(current) && current.value.email?.trim()
-                ? { email: current.value.email.trim() }
-                : {}),
-            },
-            ...(Option.isSome(connected)
-              ? { usageLimits: limitsToShow(ownLimits, undefined, chatGptUsageLimits) }
-              : {}),
-            message:
-              Option.isNone(connected) && (refused || isChatGptTokenRevoked(error))
-                ? CHATGPT_TOKEN_REVOKED_DETAIL
-                : "Could not check Codex right now. Retry, or reconnect in provider settings.",
-          };
-        }),
+              message:
+                Option.isNone(connected) && (refused || isChatGptTokenRevoked(error))
+                  ? CHATGPT_TOKEN_REVOKED_DETAIL
+                  : "Could not check Codex right now. Retry, or reconnect in provider settings.",
+            };
+          }),
       ),
       Effect.scoped,
     );

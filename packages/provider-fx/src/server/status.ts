@@ -18,6 +18,7 @@ import {
   FX_SUPPORTED_RUNTIME_MODES,
 } from "./acpSupport.ts";
 import { resolveCliVersion } from "@t3tools/provider-core/server/cliVersionMemory";
+import { ProviderCheckTimeout } from "@t3tools/provider-core/server/managedProvider";
 import {
   AUTH_PROBE_TIMEOUT_MS,
   buildServerProvider,
@@ -159,7 +160,11 @@ export const checkFxProviderStatus = Effect.fn("checkFxProviderStatus")(function
   environment: NodeJS.ProcessEnv,
   /** The version this instance last reported, used when `--version` misses its deadline. */
   lastKnownVersion: string | null = null,
-): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
+): Effect.fn.Return<
+  ServerProviderDraft,
+  ProviderCheckTimeout,
+  ChildProcessSpawner.ChildProcessSpawner
+> {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   if (!settings.enabled) {
     return snapshot(settings, checkedAt, {
@@ -192,11 +197,7 @@ export const checkFxProviderStatus = Effect.fn("checkFxProviderStatus")(function
     parse: parseGenericCliVersion,
   });
   if (resolvedVersion === null) {
-    return snapshot(settings, checkedAt, {
-      installed: true,
-      version: null,
-      status: "error",
-      auth: { status: "unknown" },
+    return yield* new ProviderCheckTimeout({
       message: `fx did not answer \`fx --version\` within ${VERSION_PROBE_TIMEOUT_MS / 1_000}s.`,
     });
   }

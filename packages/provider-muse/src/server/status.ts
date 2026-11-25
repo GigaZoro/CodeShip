@@ -12,6 +12,7 @@ import { createMuseSdkHost, makeMuseEnvironment } from "./sdk.ts";
 import { parseMuseVersion } from "./maintenance.ts";
 import { discoverMuseModels, museModelCapabilities } from "./modelCatalog.ts";
 import { resolveCliVersion } from "@t3tools/provider-core/server/cliVersionMemory";
+import { ProviderCheckTimeout } from "@t3tools/provider-core/server/managedProvider";
 import {
   buildServerProvider,
   COMPACT_SLASH_COMMAND,
@@ -112,13 +113,7 @@ export const checkMuseProviderStatus = Effect.fn("checkMuseProviderStatus")(func
     parse: parseMuseVersion,
   });
   if (resolvedVersion === null) {
-    return snapshot({
-      installed: true,
-      version: null,
-      status: "error",
-      auth: { status: "unknown" },
-      message: "Muse Code CLI version check timed out.",
-    });
+    return yield* new ProviderCheckTimeout({ message: "Muse Code CLI version check timed out." });
   }
   const { output: versionOutput, version } = resolvedVersion;
   if (versionOutput !== undefined && versionOutput.code !== 0) {

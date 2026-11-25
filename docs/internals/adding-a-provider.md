@@ -46,7 +46,10 @@ capabilities, never the driver kind.
   `--version` that misses its deadline on a busy machine is not a failure: run the check through
   `makeCliVersionMemory(...).check` and `resolveCliVersion`
   ([`cliVersionMemory.ts`](../../packages/provider-core/src/server/cliVersionMemory.ts)), so it goes
-  on with the version the CLI last reported.
+  on with the version the CLI last reported. A check that runs out of time with nothing to go on
+  fails with `ProviderCheckTimeout`
+  ([`managedProvider.ts`](../../packages/provider-core/src/server/managedProvider.ts)) instead of
+  returning an error status, so the provider keeps its last result.
 - **T3 MCP tools.** Inject the thread's MCP server so agents can use T3's tools, and make a turn
   survive when that server is unreachable.
 - **Updates.** Run an update only through the installer that provably owns the binary; otherwise

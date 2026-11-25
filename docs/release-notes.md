@@ -1,3 +1,8 @@
+## 2026-11-25 — A provider check that only ran out of time keeps the last result
+
+- When a provider's status check runs out of time, T3.CodeShip now keeps the provider's last result instead of marking it unable to run and holding new turns. A busy Mac can stall every program start for minutes. This covers the checks that have no remembered version to fall back on: the Codex app-server check, Cursor's model catalog, Antigravity's local health check, and a `--version` check of Claude, Grok, fx, Muse Code or Pi that has no version to use.
+- The timeout still shows when there is no earlier result, when the provider's settings changed since that result, or when four checks in a row run out of time.
+
 ## 2026-11-25 — Pull request checks no longer crowd out your Azure CLI
 
 - T3.CodeShip now runs at most two Azure CLI (`az`) commands at a time, including the checks it makes when it starts. Before, its pull request lookups could keep eight running at once, so your own `az` commands on the same machine slowed to a crawl.

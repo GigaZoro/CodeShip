@@ -23,6 +23,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 
+import { ProviderCheckTimeout } from "@t3tools/provider-core/server/managedProvider";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import { resolveCliVersion } from "@t3tools/provider-core/server/cliVersionMemory";
 import {
@@ -408,7 +409,7 @@ export const checkGrokProviderStatus = Effect.fn("checkGrokProviderStatus")(func
   lastKnownVersion: string | null = null,
 ): Effect.fn.Return<
   ServerProviderDraft,
-  never,
+  ProviderCheckTimeout,
   ChildProcessSpawner.ChildProcessSpawner | Crypto.Crypto
 > {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
@@ -468,18 +469,8 @@ export const checkGrokProviderStatus = Effect.fn("checkGrokProviderStatus")(func
     parse: parseGenericCliVersion,
   });
   if (resolvedVersion === null) {
-    return buildServerProvider({
-      presentation: GROK_PRESENTATION,
-      enabled: grokSettings.enabled,
-      checkedAt,
-      models: fallbackModels,
-      probe: {
-        installed: true,
-        version: null,
-        status: "error",
-        auth: { status: "unknown" },
-        message: "Grok CLI is installed but timed out while running `grok --version`.",
-      },
+    return yield* new ProviderCheckTimeout({
+      message: "Grok CLI is installed but timed out while running `grok --version`.",
     });
   }
 

@@ -64,6 +64,7 @@ import {
 } from "./Drivers/ClaudeSettingsCascade.ts";
 import { discoverClaudeSkills, resolveClaudeConfigDirPath } from "./Drivers/ClaudeSkills.ts";
 import type { ProviderWorkspaceSnapshot } from "@t3tools/provider-core/server/driver";
+import { ProviderCheckTimeout } from "@t3tools/provider-core/server/managedProvider";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import {
   type ClaudeScopedLimitNames,
@@ -578,7 +579,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   lastKnownVersion: string | null = null,
 ): Effect.fn.Return<
   ServerProviderDraft,
-  never,
+  ProviderCheckTimeout,
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
 > {
   const resolvedEnvironment = environment ?? process.env;
@@ -641,18 +642,8 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     parse: parseGenericCliVersion,
   });
   if (resolvedVersion === null) {
-    return buildServerProvider({
-      presentation: CLAUDE_PRESENTATION,
-      enabled: claudeSettings.enabled,
-      checkedAt,
-      models: allModels,
-      probe: {
-        installed: true,
-        version: null,
-        status: "error",
-        auth: { status: "unknown" },
-        message: `Claude Agent CLI did not answer \`claude --version\` within ${CLAUDE_VERSION_CHECK_TIMEOUT_MS / 1_000}s.`,
-      },
+    return yield* new ProviderCheckTimeout({
+      message: `Claude Agent CLI did not answer \`claude --version\` within ${CLAUDE_VERSION_CHECK_TIMEOUT_MS / 1_000}s.`,
     });
   }
 

@@ -191,6 +191,12 @@ export const CursorDriver: ProviderDriver<
         ).pipe(
           Effect.provide(CursorSdkCatalog.layer),
           Effect.provideService(HttpClient.HttpClient, httpClient),
+          Effect.catchTags({
+            ProviderCheckTimeout: (timeout) =>
+              Effect.fail(
+                new ProviderSetupError({ instanceId, operation: "start", detail: timeout.message }),
+              ),
+          }),
           Effect.flatMap((provider) =>
             provider.auth.status === "authenticated"
               ? Effect.void

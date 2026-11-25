@@ -20,7 +20,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderHost from "./ProviderHost.ts";
-import { makeManagedServerProvider } from "./managedProvider.ts";
+import { makeManagedServerProvider, ProviderCheckTimeout } from "./managedProvider.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const fastModeCapabilities = createModelCapabilities({
@@ -551,6 +551,104 @@ describe("makeManagedServerProvider", () => {
         assert.deepStrictEqual(updates, [refreshedSnapshot, refreshedSnapshotSecond]);
         assert.deepStrictEqual(latest, refreshedSnapshotSecond);
         assert.strictEqual(yield* Ref.get(checkCalls), 2);
+      }),
+    ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect("keeps the last finished snapshot through three timed-out checks", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const checkCalls = yield* Ref.make(0);
+        const releaseInitialCheck = yield* Deferred.make<void>();
+        const timeout = new ProviderCheckTimeout({ message: "Codex did not answer in time." });
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Ref.updateAndGet(checkCalls, (count) => count + 1).pipe(
+            Effect.flatMap((count) =>
+              count === 1
+                ? Deferred.await(releaseInitialCheck).pipe(Effect.as(refreshedSnapshot))
+                : Effect.fail(timeout),
+            ),
+          ),
+          refreshInterval: "1 hour",
+        });
+        const updatesFiber = yield* Stream.take(provider.streamChanges, 2).pipe(
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(releaseInitialCheck, undefined);
+
+        const refreshed = yield* Effect.all([
+          provider.refresh,
+          provider.refresh,
+          provider.refresh,
+          provider.refresh,
+        ]);
+
+        const reported = {
+          ...refreshedSnapshot,
+          status: "error" as const,
+          message: timeout.message,
+          checkedAt: "1970-01-01T00:00:00.000Z",
+        };
+        assert.deepStrictEqual(refreshed, [
+          refreshedSnapshot,
+          refreshedSnapshot,
+          refreshedSnapshot,
+          reported,
+        ]);
+        assert.deepStrictEqual(Array.from(yield* Fiber.join(updatesFiber)), [
+          refreshedSnapshot,
+          reported,
+        ]);
+      }),
+    ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect("reports a check that timed out under changed settings", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const settingsChanges = yield* PubSub.unbounded<TestSettings>();
+        const checkCalls = yield* Ref.make(0);
+        const releaseInitialCheck = yield* Deferred.make<void>();
+        const timeout = new ProviderCheckTimeout({ message: "Codex did not answer in time." });
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.fromPubSub(settingsChanges),
+          haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Ref.updateAndGet(checkCalls, (count) => count + 1).pipe(
+            Effect.flatMap((count) =>
+              count === 1
+                ? Deferred.await(releaseInitialCheck).pipe(Effect.as(refreshedSnapshot))
+                : Effect.fail(timeout),
+            ),
+          ),
+          refreshInterval: "1 hour",
+        });
+        const updatesFiber = yield* Stream.take(provider.streamChanges, 2).pipe(
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(releaseInitialCheck, undefined);
+        yield* PubSub.publish(settingsChanges, { enabled: false });
+
+        assert.deepStrictEqual(Array.from(yield* Fiber.join(updatesFiber)), [
+          refreshedSnapshot,
+          {
+            ...refreshedSnapshot,
+            status: "error",
+            message: timeout.message,
+            checkedAt: "1970-01-01T00:00:00.000Z",
+          },
+        ]);
       }),
     ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
