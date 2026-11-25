@@ -1,3 +1,9 @@
+## 2026-11-26 — Token usage records which request it serves
+
+- Generated titles, branch names, commit messages and other one-shot text now record their token use (input, cache read, cache write and output), with the thread and request they serve when T3.CodeShip knows them. Counts a provider does not report stay unknown instead of showing as zero, and a call with no known request is kept as unattributed.
+- A delegated task, including one that runs a command, is charged to the request its parent was working on.
+- A message an agent sends or a thread it starts from its own run is charged to that run's request. When that request is the same one a run in the target thread serves, the message can steer that run instead of waiting behind it.
+
 ## 2026-11-26 — More precise provider quota readings
 
 - Usage updates now keep the time each quota window was observed. A new short-window reading leaves the weekly reading’s timestamp intact. Agents reading usage through MCP can distinguish separate Antigravity pools and see which models a limit applies to.

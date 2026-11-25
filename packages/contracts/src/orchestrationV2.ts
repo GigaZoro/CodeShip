@@ -1107,7 +1107,7 @@ export function isAppOwnedTaskWork(task: {
 }
 
 export const OrchestrationV2Subagent = Schema.Struct({
-  /** Accounting owner captured when a local delegation was accepted. */
+  /** Accounting owner: the parent run's demand when the task was accepted. */
   demandId: OrchestrationV2Run.fields.demandId,
   id: NodeId,
   threadId: ThreadId,

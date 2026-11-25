@@ -21,6 +21,13 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as ThreadTitleLinks from "./ThreadTitleLinks.ts";
+import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
+import {
+  TextGenerationAttribution,
+  type TextGenerationCallUsage,
+  TextGenerationUsageSink,
+  unknownCallUsage,
+} from "./TextGenerationUsage.ts";
 
 export type {
   BranchNameGenerationInput,
@@ -75,6 +82,32 @@ export const make = Effect.gen(function* () {
   const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const sourceControl = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const usageRepository = yield* TextGenerationUsageRepository.TextGenerationUsageRepository;
+  // Accounting never fails the generation it describes.
+  const recordUsage = Effect.fn("TextGeneration.recordUsage")(function* (
+    operation: TextGenerationOp,
+    providerInstanceId: ProviderInstanceId,
+    calls: ReadonlyArray<TextGenerationCallUsage>,
+  ) {
+    const { threadId, demandId } = yield* TextGenerationAttribution;
+    const occurredAt = DateTime.formatIso(yield* DateTime.now);
+    yield* usageRepository
+      .record(
+        calls.map((call) => ({
+          ...call,
+          operation,
+          providerInstanceId,
+          threadId,
+          demandId,
+          occurredAt,
+        })),
+      )
+      .pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not record text generation usage", { operation, cause }),
+        ),
+      );
+  });
   const generate = Effect.fn("TextGeneration.generate")(function* <A>(
     operation: TextGenerationOp,
     selection: ModelSelection,
@@ -131,8 +164,28 @@ export const make = Effect.gen(function* () {
           { includeConfiguredInstances: true },
         ) ?? selection;
     }
-    return yield* resolveInstance(registry, operation, selection.instanceId).pipe(
-      Effect.flatMap((service) => invoke(service, selection)),
+    const resolved = selection;
+    const providerInstanceId = resolved.instanceId;
+    let reported = false;
+    return yield* resolveInstance(registry, operation, providerInstanceId).pipe(
+      Effect.flatMap((service) =>
+        invoke(service, resolved).pipe(
+          // A provider that reports no usage still made a call: keep it as unknown, never missing.
+          Effect.onExit(() =>
+            Effect.suspend(() =>
+              reported
+                ? Effect.void
+                : recordUsage(operation, providerInstanceId, [unknownCallUsage(resolved.model)]),
+            ),
+          ),
+        ),
+      ),
+      Effect.provideService(TextGenerationUsageSink, (calls) =>
+        Effect.suspend(() => {
+          reported = true;
+          return recordUsage(operation, providerInstanceId, calls);
+        }),
+      ),
     );
   });
   return TextGeneration.of({
@@ -191,4 +244,6 @@ export const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(TextGeneration, make);
+export const layer = Layer.effect(TextGeneration, make).pipe(
+  Layer.provide(TextGenerationUsageRepository.layer),
+);

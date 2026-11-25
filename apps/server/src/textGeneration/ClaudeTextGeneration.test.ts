@@ -21,6 +21,7 @@ import {
 import * as TextGeneration from "./TextGeneration.ts";
 import { sanitizeThreadTitle } from "@t3tools/provider-core/server/textGenerationUtils";
 import { makeClaudeTextGeneration } from "./ClaudeTextGeneration.ts";
+import { type TextGenerationCallUsage, TextGenerationUsageSink } from "./TextGenerationUsage.ts";
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
@@ -330,6 +331,124 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
         }),
     ),
   );
+
+  const title = { title: "Reconnect failures" };
+  const unknown = {
+    inputTokens: null,
+    cacheReadTokens: null,
+    cacheWriteTokens: null,
+    outputTokens: null,
+  };
+  it.effect.each([
+    [
+      "one row per model in its ledger",
+      {
+        type: "result",
+        structured_output: title,
+        usage: { input_tokens: 1, output_tokens: 1 },
+        modelUsage: {
+          "claude-main": {
+            inputTokens: 10,
+            cacheReadInputTokens: 100,
+            cacheCreationInputTokens: 5,
+            outputTokens: 7,
+          },
+          "claude-helper": {
+            inputTokens: 2,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            outputTokens: 3,
+          },
+        },
+      },
+      [
+        {
+          model: "claude-main",
+          inputTokens: 115,
+          cacheReadTokens: 100,
+          cacheWriteTokens: 5,
+          outputTokens: 7,
+        },
+        {
+          model: "claude-helper",
+          inputTokens: 2,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 3,
+        },
+      ],
+    ],
+    [
+      "the call's usage under its model without a ledger",
+      {
+        type: "result",
+        structured_output: title,
+        usage: {
+          input_tokens: 3,
+          cache_read_input_tokens: 20,
+          cache_creation_input_tokens: 1,
+          output_tokens: 4,
+        },
+      },
+      [
+        {
+          model: `${SYNTHETIC_CLAUDE_STANDARD_MODEL}[expanded]`,
+          inputTokens: 24,
+          cacheReadTokens: 20,
+          cacheWriteTokens: 1,
+          outputTokens: 4,
+        },
+      ],
+    ],
+    [
+      "an unknown input total when a cache count is missing",
+      {
+        type: "result",
+        structured_output: title,
+        usage: { input_tokens: 3, cache_read_input_tokens: 20, output_tokens: 4 },
+      },
+      [
+        {
+          model: `${SYNTHETIC_CLAUDE_STANDARD_MODEL}[expanded]`,
+          inputTokens: null,
+          cacheReadTokens: 20,
+          cacheWriteTokens: null,
+          outputTokens: 4,
+        },
+      ],
+    ],
+    [
+      "an unknown call when the result carries no usage",
+      { structured_output: title },
+      [{ model: `${SYNTHETIC_CLAUDE_STANDARD_MODEL}[expanded]`, ...unknown }],
+    ],
+  ] as const)("reports %s, once across a flag retry", ([, output, expected]) => {
+    const reports: Array<ReadonlyArray<TextGenerationCallUsage>> = [];
+    return withFakeClaudeEnv(
+      { output: JSON.stringify(output), unsupportedOptions: ["--safe-mode"] },
+      (textGeneration) =>
+        Effect.gen(function* () {
+          yield* textGeneration
+            .generateThreadTitle({
+              cwd: process.cwd(),
+              message: "Investigate reconnect failures",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("claudeAgent"),
+                model: SYNTHETIC_CLAUDE_STANDARD_MODEL,
+              },
+            })
+            .pipe(
+              Effect.provideService(TextGenerationUsageSink, (calls) =>
+                Effect.sync(() => {
+                  reports.push(calls);
+                }),
+              ),
+            );
+
+          expect(reports).toEqual([expected]);
+        }),
+    );
+  });
 
   it.effect(
     "passes safe mode to the other generation operations and keeps investigation tools",

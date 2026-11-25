@@ -29,12 +29,18 @@ import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { ChildProcessSpawner } from "effect/process";
 import { expect } from "vite-plus/test";
 
-import { CodexSettings, ProviderInstanceId } from "@t3tools/contracts";
+import { CodexSettings, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 
 import * as ServerConfig from "../config.ts";
 import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.ts";
 import * as TextGeneration from "./TextGeneration.ts";
 import { makeCodexTextGeneration } from "./CodexTextGeneration.ts";
+import {
+  TextGenerationAttribution,
+  type TextGenerationCallUsage,
+  TextGenerationUsageSink,
+} from "./TextGenerationUsage.ts";
+import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
@@ -60,6 +66,8 @@ const layerCodexTextGenerationTest = ServerConfig.ServerConfig.layerTest(process
 
 interface FakeCodexInput {
   output: string;
+  /** `codex exec --json` events the stock launcher prints. */
+  events?: string;
   metadata?: "supported" | "stock" | "legacy";
   invokedName?: string;
   expectedHome?: string;
@@ -92,6 +100,7 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
     mcpServers: input.mcpServers ?? [],
     stderr: input.stderr ?? null,
     output: input.output,
+    events: input.events ?? null,
     metadata: input.metadata ?? null,
     expectedHome: input.expectedHome ?? null,
     expectedManaged: input.expectedManaged ?? false,
@@ -207,6 +216,7 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
         "} else {",
         '  if (args.includes("--codeship-metadata-no-mcp")) fail("stock exec received metadata flag", 32);',
         '  if (outputPath !== null) NodeFS.writeFileSync(outputPath, check.output + "\\n");',
+        "  if (check.events !== null) process.stdout.write(check.events);",
         "}",
         "process.exitCode = check.exitCode;",
         "",
@@ -750,6 +760,79 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
     ),
   );
 
+  const unknownGptUsage = {
+    model: "gpt-5.4-mini",
+    inputTokens: null,
+    cacheReadTokens: null,
+    cacheWriteTokens: null,
+    outputTokens: null,
+  };
+  const event = (value: unknown) => JSON.stringify(value) + "\n";
+  it.effect.each([
+    [
+      "its completed turn",
+      event({ type: "thread.started", thread_id: "t" }) +
+        event({
+          type: "turn.completed",
+          usage: {
+            input_tokens: 1200,
+            cached_input_tokens: 1000,
+            output_tokens: 30,
+            reasoning_output_tokens: 12,
+          },
+        }),
+      0,
+      {
+        model: "gpt-5.4-mini",
+        inputTokens: 1200,
+        cacheReadTokens: 1000,
+        cacheWriteTokens: null,
+        outputTokens: 30,
+      },
+    ],
+    [
+      "an unknown call without a completed turn",
+      event({ type: "thread.started" }),
+      0,
+      unknownGptUsage,
+    ],
+    [
+      "an unknown call for a failed turn",
+      event({ type: "turn.failed", error: { message: "model refused" } }),
+      1,
+      unknownGptUsage,
+    ],
+  ] as const)("reports %s from the --json events", ([, events, exitCode, expected]) => {
+    const reports: Array<ReadonlyArray<TextGenerationCallUsage>> = [];
+    return withFakeCodexEnv(
+      { output: JSON.stringify({ title: "Usage" }), events, exitCode, requireArg: "--json" },
+      (textGeneration) =>
+        Effect.gen(function* () {
+          const result = yield* Effect.exit(
+            textGeneration
+              .generateThreadTitle({
+                cwd: process.cwd(),
+                message: "Name this thread",
+                modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+              })
+              .pipe(
+                Effect.provideService(TextGenerationUsageSink, (calls) =>
+                  Effect.sync(() => {
+                    reports.push(calls);
+                  }),
+                ),
+              ),
+          );
+          expect(reports).toEqual([[expected]]);
+          if (exitCode !== 0) {
+            expect(Exit.isFailure(result) && Cause.squash(result.cause)).toMatchObject({
+              detail: "Codex CLI command failed: model refused",
+            });
+          }
+        }),
+    );
+  });
+
   it.effect("still generates when Codex cannot list its MCP servers", () =>
     withFakeCodexEnv(
       {
@@ -904,7 +987,11 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
   );
 });
 
-it.effect.each([false, true])("text generation preflight: exhausted=%s", (exhausted) =>
+it.effect.each([
+  { exhausted: false, reports: true },
+  { exhausted: true, reports: true },
+  { exhausted: false, reports: false },
+])("text generation preflight: exhausted=$exhausted reports=$reports", ({ exhausted, reports }) =>
   Effect.gen(function* () {
     const primary = ProviderInstanceId.make("codex");
     const fallback = ProviderInstanceId.make("claude_work");
@@ -952,13 +1039,25 @@ it.effect.each([false, true])("text generation preflight: exhausted=%s", (exhaus
           generateReviewGuide: () => Effect.die("unused"),
           generateManualStepReview: () => Effect.die("unused"),
           generateThreadTitle: (input) =>
-            Effect.sync(() => {
+            Effect.gen(function* () {
               calls.push(input.modelSelection);
+              if (!reports) return { title: "Generated title" };
+              const report = yield* TextGenerationUsageSink;
+              yield* report([
+                {
+                  model: input.modelSelection.model,
+                  inputTokens: 9,
+                  cacheReadTokens: null,
+                  cacheWriteTokens: null,
+                  outputTokens: 2,
+                },
+              ]);
               return { title: "Generated title" };
             }),
         }),
       };
     });
+    const recorded: Array<TextGenerationUsageRepository.TextGenerationUsageRow> = [];
     const service = yield* TextGeneration.make.pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -975,17 +1074,45 @@ it.effect.each([false, true])("text generation preflight: exhausted=%s", (exhaus
           Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
             resolveLink: () => Effect.die("unused"),
           }),
+          Layer.mock(TextGenerationUsageRepository.TextGenerationUsageRepository)({
+            record: (rows) =>
+              Effect.sync(() => {
+                recorded.push(...rows);
+              }),
+          }),
         ),
       ),
     );
+    const demandId = `demand:${"a".repeat(64)}`;
     expect(
-      yield* service.generateThreadTitle({
-        cwd: "/tmp",
-        message: "hello",
-        linkedContext: "",
-        modelSelection: selection,
-      }),
+      yield* service
+        .generateThreadTitle({
+          cwd: "/tmp",
+          message: "hello",
+          linkedContext: "",
+          modelSelection: selection,
+        })
+        .pipe(
+          Effect.provideService(TextGenerationAttribution, {
+            threadId: ThreadId.make("thread:usage"),
+            demandId,
+          }),
+        ),
     ).toEqual({ title: "Generated title" });
+    // The call is charged to the instance that ran it and the demand it served; a provider that
+    // reports nothing still leaves one row, with its counts unknown.
+    expect(recorded).toMatchObject([
+      {
+        operation: "generateThreadTitle",
+        providerInstanceId: exhausted ? fallback : primary,
+        model: reports ? expect.any(String) : selection.model,
+        threadId: "thread:usage",
+        demandId,
+        inputTokens: reports ? 9 : null,
+        cacheReadTokens: null,
+        outputTokens: reports ? 2 : null,
+      },
+    ]);
     expect(calls).toEqual([
       exhausted
         ? {

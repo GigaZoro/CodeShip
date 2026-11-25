@@ -37,6 +37,12 @@ import {
 import { codexModelFamily, getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { getCodexServiceTierOptionValue } from "../codexModelOptions.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  nonNegativeCount,
+  type TextGenerationCallUsage,
+  TextGenerationUsageSink,
+  unknownCallUsage,
+} from "./TextGenerationUsage.ts";
 
 const CODEX_TIMEOUT_MS = 180_000;
 const CODEX_MCP_LIST_TIMEOUT_MS = 10_000;
@@ -56,6 +62,45 @@ const CodexMcpServers = Schema.fromJsonString(
 const decodeCodexMcpServers = Schema.decodeEffect(CodexMcpServers);
 
 const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeJsonOption = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
+function codexEvents(stdout: string): ReadonlyArray<Record<string, unknown>> {
+  return stdout.split(/\r?\n/).flatMap((line) => {
+    const event = Option.getOrUndefined(decodeJsonOption(line.trim()));
+    return typeof event === "object" && event !== null && !Array.isArray(event)
+      ? [event as Record<string, unknown>]
+      : [];
+  });
+}
+
+/** Usage of one `codex exec --json` call; unknown when it ended before a completed turn. */
+function codexCallUsage(stdout: string, model: string): TextGenerationCallUsage {
+  const usage = codexEvents(stdout).findLast((event) => event.type === "turn.completed")?.usage;
+  if (typeof usage !== "object" || usage === null) return unknownCallUsage(model);
+  const fields = usage as Record<string, unknown>;
+  return {
+    model,
+    // Codex counts cached input inside input_tokens and does not report cache writes.
+    inputTokens: nonNegativeCount(fields.input_tokens),
+    cacheReadTokens: nonNegativeCount(fields.cached_input_tokens),
+    cacheWriteTokens: null,
+    outputTokens: nonNegativeCount(fields.output_tokens),
+  };
+}
+
+function codexEventError(stdout: string): string | undefined {
+  return codexEvents(stdout)
+    .flatMap((event) => {
+      const error = event.type === "turn.failed" ? event.error : event;
+      const message =
+        event.type === "error" || event.type === "turn.failed"
+          ? (error as Record<string, unknown> | undefined)?.message
+          : undefined;
+      return typeof message === "string" && message.trim().length > 0 ? [message.trim()] : [];
+    })
+    .at(-1);
+}
+
 export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(function* (
   codexConfig: CodexSettings,
   environment?: NodeJS.ProcessEnv,
@@ -345,6 +390,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     TextGenerationError,
     S["DecodingServices"]
   > {
+    const reportUsage = yield* TextGenerationUsageSink;
     const metadataBinaryPath = yield* Effect.fromResult(selectedMetadataPath).pipe(
       Effect.mapError((cause) => new TextGenerationError({ operation, detail: cause.message })),
     );
@@ -447,7 +493,8 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         ...(serviceTier ? ["--config", `service_tier="${serviceTier}"`] : []),
         "--output-schema",
         schemaPath,
-        ...(outputPath ? ["--output-last-message", outputPath] : []),
+        // --json puts the call's usage on stdout; the metadata runtime prints its answer there instead.
+        ...(outputPath ? ["--output-last-message", outputPath, "--json"] : []),
         ...imagePaths.flatMap((imagePath) => ["--image", imagePath]),
         "-",
       ];
@@ -484,11 +531,17 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           ),
         ],
         { concurrency: "unbounded" },
+      ).pipe(
+        // A call cut by the time limit still spent tokens nobody can count.
+        Effect.onInterrupt(() => reportUsage([unknownCallUsage(model)])),
       );
+      yield* reportUsage([outputPath ? codexCallUsage(stdout, model) : unknownCallUsage(model)]);
 
       if (exitCode !== 0) {
         const stderrDetail = stderr.trim();
-        const stdoutDetail = stdout.trim();
+        const stdoutDetail = outputPath
+          ? (codexEventError(stdout) ?? stdout.trim())
+          : stdout.trim();
         const detail = stderrDetail.length > 0 ? stderrDetail : stdoutDetail;
         return yield* new TextGenerationError({
           operation,
