@@ -22,7 +22,7 @@ export const SIDEBAR_TREE_PROPS = {
 /** Ref callback for a sidebar list; installs the tree and returns its cleanup. */
 /** A row whose click opens something else marks the control that expands it. */
 const expanderOf = (row: HTMLElement) =>
-  row.querySelector<HTMLElement>("[data-sidebar-expander]") ?? row;
+  row.querySelector<HTMLElement>("[data-sidebar-expander], [data-sidebar-tree-toggle]") ?? row;
 
 export function attachSidebarTree(element: HTMLElement | null) {
   return element ? installSidebarTree(element) : undefined;

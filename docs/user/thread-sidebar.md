@@ -791,7 +791,11 @@ have its own model, including Auto. When an agent hands off a task
 without naming a provider or model, the destination uses the role’s configured model when it can run there. An explicit
 effort applies when the destination model supports it. A linked host must support role-based selection to accept a role-only request, and must be able to check an explicitly requested effort. Unset roles follow the thread’s model or Auto setting.
 
-On web and desktop, use **Agents** to follow work delegated to subagents.
+On web and desktop, use **Agents** to follow work delegated to subagents. In the sidebar, a chat
+that started side chats, subagents or delegated tasks shows how many next to its title: click the
+count, or press Right Arrow on the row, to list them underneath it, and Left Arrow to fold them
+away. Opening one of them unfolds the chats above it. Subagents a provider runs on its own, such as
+Claude's Task tool, are listed only in **Agents**.
 On mobile, open a subagent from its conversation card or **Agents**. On iOS
 layouts with an inspector, its thread opens beside the parent. Maximize it to
 fill the screen; close the full-screen view to return to the parent and inspector.
