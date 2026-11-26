@@ -11,11 +11,13 @@ import {
   RuntimeRequestId,
   CheckpointScopeId,
   CheckpointId,
+  EnvironmentId,
   ThreadId,
   TurnItemId,
   NodeId,
   ProjectId,
 } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   isReadOnlyGuestShare,
   pendingGuestMessageCount,
@@ -533,6 +535,7 @@ export interface ActiveShellIndexEntry extends Pick<
    * parent or root. Null for a root chat and for one delegated from a linked environment.
    */
   readonly localParentThreadId: ThreadId | null;
+  readonly delegatedFrom?: ScopedThreadRef | undefined;
 }
 
 export interface ActiveTurnWorkspace {
@@ -8723,6 +8726,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readonly thread_id: string;
         readonly project_id: string;
         readonly creation_source: OrchestrationV2ThreadShell["creationSource"];
+        readonly delegator_environment_id: string | null;
+        readonly delegator_thread_id: string | null;
         readonly relationship_to_parent: string | null;
         readonly parent_thread_id: string | null;
         readonly root_thread_id: string;
@@ -8741,6 +8746,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           t.thread_id,
           t.project_id,
           json_extract(t.payload_json, '$.creationSource') AS creation_source,
+          json_extract(t.payload_json, '$.delegatedFrom.environmentId') AS delegator_environment_id,
+          json_extract(t.payload_json, '$.delegatedFrom.threadId') AS delegator_thread_id,
           json_extract(t.payload_json, '$.lineage.relationshipToParent') AS relationship_to_parent,
           json_extract(t.payload_json, '$.lineage.parentThreadId') AS parent_thread_id,
           json_extract(t.payload_json, '$.lineage.rootThreadId') AS root_thread_id,
@@ -8807,6 +8814,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         id: ThreadId.make(row.thread_id),
         projectId: ProjectId.make(row.project_id),
         creationSource: row.creation_source,
+        ...(row.delegator_environment_id !== null && row.delegator_thread_id !== null
+          ? {
+              delegatedFrom: {
+                environmentId: EnvironmentId.make(row.delegator_environment_id),
+                threadId: ThreadId.make(row.delegator_thread_id),
+              },
+            }
+          : {}),
         lineage: {
           parentThreadId:
             row.parent_thread_id === null ? null : ThreadId.make(row.parent_thread_id),
