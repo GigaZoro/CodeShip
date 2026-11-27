@@ -881,23 +881,37 @@ export function createEnvironmentThreadShellAtoms(input: {
     return next;
   }).pipe(Atom.withLabel("environment-delegated-under-parent"));
 
+  const EMPTY_OMITTED_DELEGATES: ReadonlyArray<
+    readonly [ThreadId, OrchestrationV2OmittedSidebarDelegate]
+  > = [];
+  // Rebuilt only when the omitted map changes, not on every shell update; most entries are idle
+  // subagent children, which never count as settled chats.
+  const omittedDelegatesAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.map(
+      Atom.map(input.snapshotAtom(environmentId), (snapshot) => snapshot?.omittedSidebarChildren),
+      (omitted) => {
+        if (omitted === undefined) return EMPTY_OMITTED_DELEGATES;
+        const delegates = Object.entries(omitted).flatMap(([id, parent]) =>
+          typeof parent === "string" ? [] : [[id as ThreadId, parent] as const],
+        );
+        return delegates.length === 0 ? EMPTY_OMITTED_DELEGATES : delegates;
+      },
+    ).pipe(Atom.withLabel(`environment-omitted-delegates:${environmentId}`)),
+  );
+
   // Delegated chats the shell left out that will show under their parent once loaded, so the
   // Settled count leaves them out before they load as it does after.
   const omittedDelegatesUnderParentAtom = Atom.family((environmentId: EnvironmentId) => {
     let previous: ReadonlyArray<OrchestrationV2OmittedSidebarDelegate> = [];
     return Atom.make((get): ReadonlyArray<OrchestrationV2OmittedSidebarDelegate> => {
-      const omitted = get(input.snapshotAtom(environmentId))?.omittedSidebarChildren;
+      const delegates = get(omittedDelegatesAtom(environmentId));
       const next: OrchestrationV2OmittedSidebarDelegate[] = [];
-      if (omitted !== undefined) {
+      if (delegates.length > 0) {
         const environmentIds = new Set(enabledEnvironmentIds(get(input.catalogValueAtom)));
         const held = get(environmentThreadIndexAtom(environmentId));
-        for (const [id, parent] of Object.entries(omitted)) {
-          if (
-            typeof parent !== "string" &&
-            !held.has(id as ThreadId) &&
-            nestsUnderDelegator(get, environmentIds, parent.delegatedFrom)
-          ) {
-            next.push(parent);
+        for (const [id, delegate] of delegates) {
+          if (!held.has(id) && nestsUnderDelegator(get, environmentIds, delegate.delegatedFrom)) {
+            next.push(delegate);
           }
         }
       }

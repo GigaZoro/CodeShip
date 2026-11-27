@@ -766,12 +766,27 @@ describe("v2 thread shell lists", () => {
       kind: "command" as const,
       createdAt: v2Now,
     };
+    // An older task the shell left out there, and one it sent anyway: the parent's family holds it.
+    const olderTask = {
+      delegatedFrom: { environmentId, threadId: parent.id },
+      projectId: otherProjectId,
+      settledAt: v2Now,
+    };
+    const omittedSidebarChildren = {
+      "older-task": olderTask,
+      [task.id]: { ...olderTask, projectId: task.projectId },
+      [helper.id]: task.id,
+    };
     registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [parent] });
     registry.set(snapshotAtom(remoteEnvironmentId), {
       ...v2ShellSnapshot,
       threads: [task, helper],
+      omittedSidebarChildren,
     });
     const parentRef = { environmentId, threadId: parent.id };
+    const omittedUnderParent = threads.omittedDelegatesUnderParentAtom(remoteEnvironmentId);
+    const disposeOmitted = registry.mount(omittedUnderParent);
+    expect(registry.get(omittedUnderParent)).toEqual([olderTask]);
     const inputs = threads.childThreadInputsAtom(parentRef);
     const disposeNavigation = registry.mount(threads.navigationThreadShellsAtom);
     const disposeTags = registry.mount(threads.availableThreadTagsAtom);
@@ -789,6 +804,7 @@ describe("v2 thread shell lists", () => {
     registry.set(snapshotAtom(remoteEnvironmentId), {
       ...v2ShellSnapshot,
       threads: [task, { ...helper, pendingRuntimeRequest: approval }],
+      omittedSidebarChildren,
     });
     expect(registry.get(threads.threadShellAtom(parentRef))?.pendingSubagentRequest).toBe(
       "approval",
@@ -803,6 +819,7 @@ describe("v2 thread shell lists", () => {
         task,
         { ...helper, pendingRuntimeRequest: { ...approval, kind: "user_input" as const } },
       ],
+      omittedSidebarChildren,
     });
     expect(registry.get(threads.threadShellAtom(parentRef))?.pendingSubagentRequest).toBeNull();
     expect(registry.get(inputs).map((thread) => thread.id)).toEqual([helper.id]);
@@ -812,19 +829,24 @@ describe("v2 thread shell lists", () => {
     registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [] });
     expect(listed()).toEqual([`${remoteEnvironmentId}/${task.id}`]);
     expect(registry.get(threads.availableThreadTagsAtom)).toEqual(["delegated"]);
+    expect(registry.get(omittedUnderParent)).toEqual([]);
     // Archiving the parent here leaves the task there unarchived, so it is listed on its own.
     registry.set(snapshotAtom(environmentId), {
       ...v2ShellSnapshot,
       threads: [{ ...parent, archivedAt: v2Now }],
     });
     expect(listed()).toEqual([`${remoteEnvironmentId}/${task.id}`]);
+    expect(registry.get(omittedUnderParent)).toEqual([]);
     registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [parent] });
     expect(listed()).toEqual([`${environmentId}/${parent.id}`]);
+    expect(registry.get(omittedUnderParent)).toEqual([olderTask]);
     const catalog = registry.get(catalogValueAtom);
     const entries = new Map(catalog.entries);
     entries.set(environmentId, { ...entries.get(environmentId)!, enabled: false });
     registry.set(catalogValueAtom, { ...catalog, entries });
     expect(listed()).toEqual([`${remoteEnvironmentId}/${task.id}`]);
+    expect(registry.get(omittedUnderParent)).toEqual([]);
+    disposeOmitted();
     disposeInputs();
     disposeParent();
     disposeTags();
