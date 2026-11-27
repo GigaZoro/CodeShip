@@ -164,6 +164,10 @@ export interface CreateWorktreeProgress {
 
 export interface CreateWorktreeOptions {
   readonly progress?: CreateWorktreeProgress;
+  /** A released family has a durable receipt for interrupted checkout recovery. */
+  readonly releasedFamily?: boolean;
+  /** Time of a user-authored follow-up that can retry a hook after a confirmed failure. */
+  readonly followUpAt?: number;
   /** Null or omitted defers to the checkout's t3.json. */
   readonly submodules?: WorktreeSubmodules | null;
   readonly worktreesDirectory?: string;
@@ -390,6 +394,11 @@ export class GitVcsDriver extends Context.Service<
      * was recorded.
      */
     readonly readBranchBase: (
+      cwd: string,
+      branch: string,
+    ) => Effect.Effect<string | null, GitCommandError>;
+    /** The exact qualified Git ref recorded for the pull request base. */
+    readonly readBranchBaseRef: (
       cwd: string,
       branch: string,
     ) => Effect.Effect<string | null, GitCommandError>;

@@ -1,3 +1,4 @@
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
 import {
@@ -138,10 +139,16 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 
 const layerPlatformTest = Layer.mergeAll(
   ProviderSkillsTestkit.layer,
+  WorktreeSetupTracker.layer,
+  Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
   NodeServices.layer,
   Layer.mock(DocumentText.DocumentText)({}),
   Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
     resolveLink: () => Effect.die("unused title link"),
+  }),
+  Layer.mock(TerminalManager.TerminalManager)({
+    close: () => Effect.void,
+    activeWorkspaces: Effect.succeed([]),
   }),
 );
 
@@ -395,7 +402,10 @@ const layerResourceCleanupTest = ResourceCleanupService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(PreviewManager.PreviewManager)({ close: () => Effect.void }),
-      Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),
+      Layer.mock(TerminalManager.TerminalManager)({
+        close: () => Effect.void,
+        activeWorkspaces: Effect.succeed([]),
+      }),
     ),
   ),
 );
@@ -12252,7 +12262,10 @@ const layerProductionBrowserAccessTest = RuntimeLayer.layerProduction.pipe(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(PreviewManager.PreviewManager)({ close: () => Effect.void }),
-      Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),
+      Layer.mock(TerminalManager.TerminalManager)({
+        close: () => Effect.void,
+        activeWorkspaces: Effect.succeed([]),
+      }),
     ),
   ),
   Layer.provide(

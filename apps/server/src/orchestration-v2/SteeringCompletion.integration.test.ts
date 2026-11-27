@@ -414,12 +414,22 @@ it.effect.each(
             });
             yield* worker.drain();
             assert.equal(steerCalls, 1);
+            // The finished run can no longer claim a fresh observation after ending.
+            yield* orchestrator.dispatch({
+              type: "delegated_task.completion-delivery.acknowledge",
+              commandId: CommandId.make("stale-read-result"),
+              parentThreadId: threadId,
+              taskId,
+              observedByRunId: first.runId,
+            });
+            const stale = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(stale.subagents[0]?.completionDelivery?.state, "delivered");
             yield* orchestrator.dispatch({
               type: "delegated_task.completion-delivery.acknowledge",
               commandId: CommandId.make("read-result"),
               parentThreadId: threadId,
               taskId,
-              observedByRunId: first.runId,
+              observedByRunId: null,
             });
             const acknowledged = yield* orchestrator.getThreadProjection(threadId);
             assert.equal(acknowledged.subagents[0]?.completionDelivery?.state, "acknowledged");

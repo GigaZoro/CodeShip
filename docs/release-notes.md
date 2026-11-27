@@ -1,3 +1,11 @@
+## 2026-11-28 — Release a completed family's shared checkout and recover build output
+
+- A root chat can release its shared checkout once its subagents and side chats finish and their published results are verified as read. A follow-up from the family or a new fork recreates the checkout from the project's current base and restores the pull request base recorded at release, including its remote and exact branch name.
+- Standard worktree setup records installed dependencies and environment links on macOS, Linux, and Windows. A finished chat can release its checkout when those files still match, preserving new build caches (including Astro generated data) and other ignored output in a private backup inspectable with `t3 thread backups <thread-id>`.
+- Follow-ups show setup progress in the recreated checkout; interrupted setup can resume, and a failed configure step can retry with already-installed dependencies. CodeShip keeps checkouts with modified dependencies, in-place installs, or tracked metadata Git cannot restore (including macOS/Linux resource forks, extended attributes, ACLs, and Windows alternate data streams).
+- A task you cancel, and any task of a chat you stop or archive, no longer keeps the checkout, while an unread finished task result keeps it until a completed run reads the published result. Cleanup rechecks the branch and commit before release, names the failing check or timeout when holding a checkout, and handles case-sensitive volumes and Windows NTFS short names safely.
+- After a restart or interrupted removal, CodeShip verifies saved ignored files, installed dependencies, checkout absence, and Git registration before reopening or confirming release; if rollback encounters a checkout awaiting release recovery, it directs you to send a follow-up in the owning chat first.
+
 ## 2026-11-28 — check:changed fixture tests no longer time out under load
 
 - For people who work on T3.CodeShip: the fixture projects in `scripts/check-changed.test.ts` ran their tests with vitest's 5-second default, so a fixture that clones a checkout timed out on a busy machine and failed the landing check. They now run under the outer test's timeout only.

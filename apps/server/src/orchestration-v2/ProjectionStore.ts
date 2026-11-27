@@ -73,6 +73,7 @@ import {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ScheduledTaskSchedule } from "@t3tools/contracts/scheduledTask";
 import { threadFolderKeyOf } from "@t3tools/contracts/threadFolders";
+import { provenTaskResultReadsSql } from "./taskResultReadEvidence.ts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
 import { MODEL_NOT_SUPPORTED_FAILURE_CODE } from "@t3tools/provider-core/server/failure";
 import { nodePayloadSql, stripNodePayloadColumns } from "./NodePayloadColumns.ts";
@@ -573,6 +574,19 @@ export interface ProjectionStoreV2Shape {
     runIds: ReadonlyArray<RunId>,
   ) => Effect.Effect<ReadonlyArray<MessageId>, ProjectionStoreV2Error>;
   readonly getMessageCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
+  readonly firstProvenTaskResultRead: (task: OrchestrationV2Subagent) => Effect.Effect<
+    {
+      readonly runId: RunId;
+      readonly at: DateTime.Utc;
+      readonly sourceChildRunId?: RunId;
+      readonly proofVersion?: 2;
+    } | null,
+    ProjectionStoreV2Error
+  >;
+  readonly listActiveCommandCwds: () => Effect.Effect<
+    ReadonlyArray<string>,
+    ProjectionStoreV2Error
+  >;
   readonly getSubagentCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   /** The thread's latest review round, and whether a reviewer in it has answered. */
   readonly getLatestReviewRound: (
@@ -1008,14 +1022,21 @@ function preserveCompletionDelivery(
   next: OrchestrationV2Subagent,
 ): OrchestrationV2Subagent {
   if (current === undefined) return next;
+  const existingObservation = current.terminalResultObservation;
+  const incomingObservation = next.terminalResultObservation;
+  const existingUnversionedInferred =
+    existingObservation?.sourceChildRunId !== undefined && existingObservation.proofVersion !== 2;
+  const preserveExistingObservation =
+    existingObservation !== undefined &&
+    !(incomingObservation !== undefined && existingUnversionedInferred) &&
+    (incomingObservation?.resultFingerprint === undefined ||
+      existingObservation.resultFingerprint === incomingObservation.resultFingerprint);
   return {
     ...next,
     ...(next.completionDelivery === undefined && current.completionDelivery !== undefined
       ? { completionDelivery: current.completionDelivery }
       : {}),
-    ...(current.terminalResultObservation === undefined
-      ? {}
-      : { terminalResultObservation: current.terminalResultObservation }),
+    ...(preserveExistingObservation ? { terminalResultObservation: existingObservation } : {}),
   };
 }
 
@@ -2676,24 +2697,51 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   excluded.completion_delivery_state,
                   orchestration_v2_projection_subagents.completion_delivery_state
                 ),
-                payload_json = json_patch(
-                  CASE
-                  WHEN json_type(excluded.payload_json, '$.completionDelivery') IS NULL
-                    AND json_type(orchestration_v2_projection_subagents.payload_json, '$.completionDelivery') IS NOT NULL
-                  THEN json_set(
-                    excluded.payload_json,
-                    '$.completionDelivery',
-                    json_extract(
-                      orchestration_v2_projection_subagents.payload_json,
-                      '$.completionDelivery'
+                payload_json = CASE
+                  WHEN json_type(orchestration_v2_projection_subagents.payload_json, '$.terminalResultObservation') IS 'object'
+                    AND NOT (
+                      json_type(excluded.payload_json, '$.terminalResultObservation') IS 'object'
+                      AND json_type(orchestration_v2_projection_subagents.payload_json, '$.terminalResultObservation.sourceChildRunId') IS NOT NULL
+                      AND COALESCE(json_extract(orchestration_v2_projection_subagents.payload_json, '$.terminalResultObservation.proofVersion'), 0) != 2
                     )
+                    AND (
+                      json_type(excluded.payload_json, '$.terminalResultObservation.resultFingerprint') IS NOT 'text'
+                      OR json_extract(orchestration_v2_projection_subagents.payload_json, '$.terminalResultObservation.resultFingerprint') = json_extract(excluded.payload_json, '$.terminalResultObservation.resultFingerprint')
+                    )
+                  THEN json_set(
+                    CASE
+                      WHEN json_type(excluded.payload_json, '$.completionDelivery') IS NULL
+                        AND json_type(orchestration_v2_projection_subagents.payload_json, '$.completionDelivery') IS 'object'
+                      THEN json_set(
+                        excluded.payload_json,
+                        '$.completionDelivery',
+                        json(json_extract(
+                          orchestration_v2_projection_subagents.payload_json,
+                          '$.completionDelivery'
+                        ))
+                      )
+                      ELSE excluded.payload_json
+                    END,
+                    '$.terminalResultObservation',
+                    json(json_extract(
+                      orchestration_v2_projection_subagents.payload_json,
+                      '$.terminalResultObservation'
+                    ))
                   )
-                  ELSE excluded.payload_json
-                END,
-                  CASE WHEN json_type(orchestration_v2_projection_subagents.payload_json, '$.terminalResultObservation') = 'object'
-                    THEN json_object('terminalResultObservation', json_extract(orchestration_v2_projection_subagents.payload_json, '$.terminalResultObservation'))
-                    ELSE '{}' END
-                )
+                  ELSE CASE
+                    WHEN json_type(excluded.payload_json, '$.completionDelivery') IS NULL
+                      AND json_type(orchestration_v2_projection_subagents.payload_json, '$.completionDelivery') IS 'object'
+                    THEN json_set(
+                      excluded.payload_json,
+                      '$.completionDelivery',
+                      json(json_extract(
+                        orchestration_v2_projection_subagents.payload_json,
+                        '$.completionDelivery'
+                      ))
+                    )
+                    ELSE excluded.payload_json
+                  END
+                END
             `;
               break;
             }
@@ -6656,6 +6704,41 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.map((rows) => rows[0]?.count ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
+    const firstProvenTaskResultRead: ProjectionStoreV2Shape["firstProvenTaskResultRead"] = (task) =>
+      sql<{ runId: RunId; at: string; sourceChildRunId: RunId | null }>`
+        WITH first AS MATERIALIZED (
+          SELECT (SELECT json_object('reader',reader,'at',at,'child',source_child_run_id)
+            FROM (${sql.literal(provenTaskResultReadsSql)})
+            ORDER BY at,read_sequence LIMIT 1) AS evidence FROM orchestration_v2_projection_subagents t
+          WHERE t.thread_id = ${task.threadId} AND t.subagent_id = ${task.id}
+        )
+        SELECT json_extract(evidence,'$.reader') AS runId, json_extract(evidence,'$.at') AS at,
+          json_extract(evidence,'$.child') AS sourceChildRunId
+        FROM first WHERE evidence IS NOT NULL
+      `.pipe(
+        Effect.map(([first]) =>
+          first
+            ? {
+                runId: first.runId,
+                at: DateTime.makeUnsafe(first.at),
+                ...(first.sourceChildRunId !== null && {
+                  sourceChildRunId: first.sourceChildRunId,
+                  proofVersion: 2 as const,
+                }),
+              }
+            : null,
+        ),
+        Effect.mapError(controlReadError(task.threadId)),
+      );
+    const listActiveCommandCwds: ProjectionStoreV2Shape["listActiveCommandCwds"] = () =>
+      sql<{ readonly cwd: string }>`
+        SELECT DISTINCT cwd
+        FROM command_runs
+        WHERE status IN ('queued', 'running') OR delivered_at IS NULL
+      `.pipe(
+        Effect.map((rows) => rows.map((row) => row.cwd)),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
     const getSubagentCount: ProjectionStoreV2Shape["getSubagentCount"] = (threadId) =>
       sql<{
         count: number;
@@ -8759,6 +8842,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getMessageCount: readOnReader(getMessageCount),
       getSubagentCount: readOnReader(getSubagentCount),
       getLatestReviewRound: readOnReader(getLatestReviewRound),
+      firstProvenTaskResultRead: readOnReader(firstProvenTaskResultRead),
+      listActiveCommandCwds: readOnReader(listActiveCommandCwds),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
       getTurnItem: readOnReader(getTurnItem),
       getThreadRecords: (threadId, fields, filter) =>
