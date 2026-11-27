@@ -1,11 +1,15 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import {
   isRuntimeModeAbove,
   type ProviderInteractionMode,
   type RuntimeMode,
 } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
+import type * as Effect from "effect/Effect";
 import type * as Ref from "effect/Ref";
 
 export interface DispatchModes {
@@ -20,6 +24,7 @@ export interface DispatchModeRefusal extends DispatchModes {
 
 /** Recheck target modes under the command lock; the user can raise them after preflight. */
 export interface DispatchModeLimitValue extends DispatchModes {
+  readonly validateSettlement?: (thread: OrchestrationV2ThreadShell) => Effect.Effect<boolean>;
   readonly refused?: Ref.Ref<DispatchModeRefusal | undefined>;
 }
 

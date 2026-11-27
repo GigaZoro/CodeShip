@@ -30,6 +30,9 @@ import {
   PeerLinkRemoveInput,
   PeerLinkRemoveResult,
   PeerLinkRequestAnswerInput,
+  SettlementDecision,
+  SettlementProposal,
+  SettlementRequestError,
   PeerLinkRequestAnswerResult,
   PeerLinkRequestError,
   PeerLinkResult,
@@ -871,6 +874,18 @@ const WsPeerLinksListRpc = Rpc.make(WS_METHODS.peerLinksList, {
   payload: Schema.Struct({}),
   success: Schema.Struct({ links: Schema.Array(PeerLinkSummary) }),
   error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
+});
+
+const ListSettlementRequestsRpc = Rpc.make(WS_METHODS.listSettlementRequests, {
+  payload: Schema.Struct({}),
+  success: Schema.Array(SettlementProposal),
+  error: Schema.Union([SettlementRequestError, EnvironmentAuthorizationError]),
+});
+
+const DecideSettlementRequestRpc = Rpc.make(WS_METHODS.decideSettlementRequest, {
+  payload: SettlementDecision,
+  success: Schema.Void,
+  error: Schema.Union([SettlementRequestError, EnvironmentAuthorizationError]),
 });
 
 const WsPeerLinksLinkRpc = Rpc.make(WS_METHODS.peerLinksLink, {
@@ -2283,6 +2298,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsManualStepsReviewAgainRpc,
   WsManualStepsStartChatRpc,
   WsPeerLinksListRpc,
+  ListSettlementRequestsRpc,
+  DecideSettlementRequestRpc,
   WsPeerLinksLinkRpc,
   WsPeerLinksUnlinkRpc,
   WsPeerLinksAnswerRequestRpc,

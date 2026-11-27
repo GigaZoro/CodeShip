@@ -92,6 +92,7 @@ import * as CommandRunner from "../commandRunner/CommandRunner.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
 import * as PeerLinkBack from "./PeerLinkBack.ts";
 import * as PeerLinkRequests from "./PeerLinkRequests.ts";
+import { SettlementRequests } from "./SettlementRequests.ts";
 
 // The laptop's agent delegates a task to the box through a link. The box is
 // its real /mcp behind real OAuth, with one thread the test finishes; the
@@ -736,6 +737,7 @@ const boxToolkitLayer = (
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+        Layer.mock(SettlementRequests)({}),
         Layer.mock(PeerLinkBack.PeerLinkBack)({}),
         Layer.mock(SharedSettings.SharedSettings)({}),
         Layer.mock(ThreadSearch.ThreadSearch)({}),
@@ -910,6 +912,7 @@ const makeLaptop = (
       Layer.provide(
         Layer.mergeAll(
           Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+          Layer.mock(SettlementRequests)({}),
           Layer.mock(PeerLinkBack.PeerLinkBack)({}),
           Layer.mock(SharedSettings.SharedSettings)({}),
         ),

@@ -10,6 +10,7 @@ import {
   type PeerLinkSummary,
   resolveEnvironmentMachineKind,
   type ServerConfig,
+  type SettlementProposal,
 } from "@t3tools/contracts";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import * as Option from "effect/Option";
@@ -26,6 +27,24 @@ export const offersLinkedEnvironments = (
   config: Pick<ServerConfig, "environment" | "settings"> | null | undefined,
 ): boolean =>
   config?.environment.capabilities.peerLinks === true && config.settings.linkedEnvironmentsEnabled;
+
+/** What a reviewer checks before approving: who asked, and the exact action. */
+export const settlementRequestDetails = (request: SettlementProposal) => ({
+  caller: [request.callerLabel, request.linkSessionId, request.callerThreadId]
+    .filter(Boolean)
+    .join(" · "),
+  action: JSON.stringify({
+    action: "settle",
+    threadId: request.threadId,
+    environmentId: request.environmentId,
+  }),
+});
+
+/** Whether an environment's users can review its linked agents' settlement requests. */
+export const reviewsSettlementRequests = (
+  config: Pick<ServerConfig, "environment" | "settings"> | null | undefined,
+): boolean =>
+  offersLinkedEnvironments(config) && config?.environment.capabilities.settlementRequests === true;
 
 /**
  * The machines an environment's agents can work on, by name: its links that have not
