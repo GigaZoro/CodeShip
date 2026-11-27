@@ -7,6 +7,7 @@ import {
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
 } from "@t3tools/contracts/model";
+import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
 import { supportsAutoCoordinator } from "@t3tools/shared/serverSettings";
@@ -72,7 +73,7 @@ ${T3_CODE_ORCHESTRATION_SECTIONS.join("\n\n")}
 // One per `supportsAutoCoordinator` driver: the native subagent tool and how it takes a model.
 const AUTO_COORDINATOR_SUBAGENT_TOOLS: ReadonlyMap<string, string> = new Map([
   ["claudeAgent", "Claude `Agent` with `model`"],
-  ["codex", "Codex `spawn_agent` with `model`, then wait"],
+  ["codex", "Codex `spawn_agent`"],
 ]);
 
 const CODEX_SPAWN_EFFORT_PARAMETER = "reasoning_effort";
@@ -135,6 +136,9 @@ interface AutoReviewer {
 export function autoCoordinatorInstructions(input: {
   readonly driver: ProviderDriverKind;
   readonly model: string;
+  readonly workerPolicy?: "established" | "task-aware";
+  readonly nativeClaudeEfforts?: ReadonlyArray<string>;
+  readonly configuredWorkerRoles?: ReadonlyArray<DelegatedTaskRole>;
   readonly primary: {
     readonly model: string;
     readonly options?: ReadonlyArray<ProviderOptionSelection>;
@@ -167,7 +171,8 @@ export function autoCoordinatorInstructions(input: {
     );
     return AUTO_MODEL_HINTS.find(([family]) => tokens.has(family))?.[1];
   };
-  const effort = (model: AutoBriefModel) => {
+  const nativeClaudeEfforts = input.nativeClaudeEfforts ?? [];
+  const effort = (model: AutoBriefModel, native: boolean) => {
     const descriptor =
       model.capabilities?.optionDescriptors?.find(
         (option) => option.type === "select" && option.role === "reasoning",
@@ -175,28 +180,36 @@ export function autoCoordinatorInstructions(input: {
       model.capabilities?.optionDescriptors?.find(
         (option) => option.type === "select" && REASONING_EFFORT_OPTION_IDS.includes(option.id),
       );
-    return descriptor?.type === "select"
-      ? { id: descriptor.id, values: descriptor.options.map((option) => option.id).join(", ") }
-      : null;
+    if (descriptor?.type !== "select") return null;
+    const values = descriptor.options.map((option) => option.id);
+    if (native && input.driver === "claudeAgent") {
+      const offered = values.filter((value) => nativeClaudeEfforts.includes(value));
+      return offered.length === 0 ? null : { id: "effort", values: offered.join(", ") };
+    }
+    if (native && input.driver === "codex") {
+      return { id: CODEX_SPAWN_EFFORT_PARAMETER, values: values.join(", ") };
+    }
+    return { id: descriptor.id, values: values.join(", ") };
   };
-  const effortKey = (model: AutoBriefModel) => {
-    const value = effort(model);
-    return value === null ? "" : `${value.id}: ${value.values}`;
-  };
-  // Claude's `Agent` takes only a model; Codex's `spawn_agent` also takes `reasoning_effort`, stated once on its provider line.
+  const nativeEffortKey =
+    input.driver === "codex"
+      ? CODEX_SPAWN_EFFORT_PARAMETER
+      : nativeClaudeEfforts.length > 0
+        ? "effort"
+        : null;
   const describeModels = (models: ReadonlyArray<AutoBriefModel>, native: boolean) => {
+    const efforts = models.map((model) => effort(model, native));
+    const keys = efforts.map((value) => (value === null ? "" : `${value.id}: ${value.values}`));
     const counts = new Map<string, number>();
-    for (const model of models) {
-      counts.set(effortKey(model), (counts.get(effortKey(model)) ?? 0) + 1);
+    for (const key of keys) {
+      counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     const commonKey = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "";
-    const common = models
-      .map(effort)
-      .find((value, index) => effortKey(models[index]!) === commonKey);
-    const lines = models.map((model) => {
+    const common = efforts[keys.indexOf(commonKey)];
+    const lines = models.map((model, index) => {
       const hint = modelHint(model);
-      const own = effort(model);
-      const differs = !(native && input.driver === "claudeAgent") && effortKey(model) !== commonKey;
+      const own = efforts[index] ?? null;
+      const differs = keys[index] !== commonKey;
       const effortNote = !differs
         ? ""
         : own === null
@@ -211,8 +224,8 @@ export function autoCoordinatorInstructions(input: {
   const nativeModels = input.models.filter((model) => nativeModel(model) !== undefined);
   const own = describeModels(nativeModels.slice(0, MAX_AUTO_COORDINATOR_MODELS), true);
   const nativeEffort =
-    input.driver === "codex" && own.common !== null
-      ? `, \`${CODEX_SPAWN_EFFORT_PARAMETER}\` ${own.common.values}`
+    nativeEffortKey !== null && own.common !== null
+      ? `, \`${nativeEffortKey}\` ${own.common.values}`
       : "";
   const sections = [
     `- ${autoProviderName(input.driver)} native subagents (${tool})${nativeEffort}:\n${own.lines}`,
@@ -293,16 +306,35 @@ export function autoCoordinatorInstructions(input: {
       : input.ownReviewer !== undefined
         ? ` No other provider can review now, so take the independent review from your own provider's Settings primary: \`delegate_task\` role "review", target ${target(input.ownReviewer)}. Preserve its model and options. If it cannot run, ${alone}`
         : ` No account can run an independent reviewer now, so ${alone}`;
+  const nativeLaunch =
+    input.driver === "codex"
+      ? 'Use the fields your tool offers. For an authorized model or effort override, give a standalone brief and set `fork_turns:"none"` (legacy `fork_context:false`). For full history use `"all"` (legacy `true`) and omit overrides. Wait for the child.'
+      : nativeClaudeEfforts.length > 0
+        ? "Set Agent effort only when the tool offers it and instructions authorize that level. Forks inherit. Honor specialist settings."
+        : "Honor specialist settings. Forks inherit.";
+  const configuredRoles = input.configuredWorkerRoles?.length
+    ? ` For configured roles (${input.configuredWorkerRoles.join(", ")}), use \`delegate_task\` with the role and any explicit choices.`
+    : "";
+  const recovery =
+    input.workerPolicy === "task-aware"
+      ? "On failure, correct context, raise effort for reasoning, change model for capability, or retry infrastructure. Hand off the diff and failing check after the writer stops."
+      : "Verify the result. If a worker needs help, pass its diff and failing check after it stops.";
   const render = (kept: typeof otherSections, cut: boolean) => {
     const listedDrivers = new Set([input.driver, ...kept.map(({ driver }) => driver)]);
     const choiceNames =
       listedDrivers.size <= 1
         ? ["Claude", "Codex"]
         : [...listedDrivers].map((driver) => autoProviderName(driver));
-    return `Auto: coordinate as ${input.models.find((model) => model.slug === input.model)?.name ?? input.model}. Do tiny requests yourself; otherwise choose the best model for each task from ${formatProviderChoice(choiceNames)}. Use the cheapest capable model and match effort to complexity (\`low\` for searches, mechanical edits, checks; \`medium\` for ordinary features, fixes, tests; \`high\` only for subtle bugs, architecture, reviews). Keep judgment, subtle bugs and review. Brief workers with goal, files, constraints and checks.
+    const choice = formatProviderChoice(choiceNames);
+    const workerGuidance =
+      input.workerPolicy === "task-aware"
+        ? `Honor user and skill pins. Keep tiny or tightly coupled work inline; otherwise choose the best model for each task from ${choice}, the cheapest capable one available to the tool. Use low effort for a known edit, medium for a bounded feature and higher for competing causes or interacting invariants, when offered. Check missing evidence first. Include goal, files, prior decisions and checks in the brief.`
+        : `Honor user and skill pins. Do tiny requests yourself; otherwise choose the best model for each task from ${choice}. Use the cheapest capable model and match effort to complexity when offered (\`low\` for searches, mechanical edits, checks; \`medium\` for ordinary features, fixes, tests; \`high\` only for subtle bugs, architecture, reviews). Keep judgment, subtle bugs and review. Brief workers with the goal, files, prior decisions and checks.`;
+    return `Auto: coordinate as ${input.models.find((model) => model.slug === input.model)?.name ?? input.model}. ${workerGuidance}${configuredRoles}
+- ${nativeLaunch}
 ${[...sections, ...kept.map(({ text }) => text)].join("\n")}
 - For non-trivial code changes, review the diff yourself on your Settings primary, ${primary}.${review} Skip independent review only for trivial, low-risk edits (typos, docs, comments; never auth, data, money, or concurrency changes).
-- Read results and diffs, run relevant checks, fix small issues yourself; take over or reassign bigger ones.${cut ? "\n- More accounts and models: call `orchestrator_capabilities`." : ""}`;
+- ${recovery}${cut ? "\n- More accounts and models: call `orchestrator_capabilities`." : ""}`;
   };
   // The review instructions close the brief, so trailing roster sections go first when it would
   // pass Codex's 4,000-byte entry limit. Every coordinator gets the same cap, so one brief fits all.

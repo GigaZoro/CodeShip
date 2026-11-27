@@ -273,6 +273,27 @@ const boxProviders = [
     driver: ProviderDriverKind.make("claudeAgent"),
   },
 ] as unknown as ReadonlyArray<ServerProvider>;
+const boxModelsWithOptions = ["gpt-5.4", "gpt-6"].map((slug) => ({
+  slug,
+  name: slug,
+  isCustom: false,
+  capabilities: {
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Reasoning",
+        type: "select" as const,
+        options: ["low", "high", "max"].map((id) => ({ id, label: id })),
+      },
+      {
+        id: "serviceTier",
+        label: "Service tier",
+        type: "select" as const,
+        options: ["priority", "fast"].map((id) => ({ id, label: id })),
+      },
+    ],
+  },
+}));
 /** The laptop's own account, which names its model by an alias and has Ultracode as an option. */
 const laptopProviders = [
   {
@@ -340,10 +361,11 @@ const launchedSelection = (
   return b.launches.get(remoteChild.threadId)?.input.modelSelection;
 };
 
-/** A box from before `inheritedOptionIds`: its launch takes no such argument. */
+/** A box that cannot match remotes, distinguish inherited options or pick a role's model. */
 const {
   inheritedOptionIds: _inheritedOptionIds,
   matchedRemote: _matchedRemote,
+  delegatedTaskRole: _delegatedTaskRole,
   ...olderLaunchFields
 } = ProjectToolkit.tools.t3_thread_launch.parametersSchema.fields;
 const layerOlderProjectRegistration = McpHttpServer.toolkitRegistration(
@@ -400,7 +422,7 @@ const boxToolkitLayer = (
       threadId,
       ordinal: 1,
       status,
-      modelSelection,
+      modelSelection: launches.get(threadId)!.input.modelSelection,
       requestedAt: DateTime.makeUnsafe(0),
       startedAt: DateTime.makeUnsafe(0),
       completedAt: null,
@@ -1408,7 +1430,19 @@ it.effect("a task named only by environment inherits the parent's model, within 
   Effect.scoped(
     Effect.gen(function* () {
       const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
+      const b = yield* serveBox(thread, boxProjects, {
+        providers: [
+          ...boxProviders,
+          {
+            ...readyProvider,
+            instanceId,
+            driver,
+            models: boxModelsWithOptions.map((model) =>
+              model.slug === "gpt-5.4" ? { ...model, aliases: ["gpt"] } : model,
+            ),
+          } as unknown as ServerProvider,
+        ],
+      });
       const offers = yield* SubscriptionRef.make<
         ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
       >([]);
@@ -1605,47 +1639,57 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect(
-  "a box from before inherited options are marked still takes the task, with them all",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread, boxProjects, {
-          projectRegistration: layerOlderProjectRegistration,
-        });
-        const offers = yield* SubscriptionRef.make<
-          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-        >([]);
-        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a = yield* makeLaptop(database, offers);
-        yield* linkTo(a.links, b, "full-access");
-        const parentModel = { ...modelSelection, options: [{ id: "serviceTier", value: "fast" }] };
-        yield* seedParent(a, ProjectId.make("project:laptop"), parentModel);
+it.effect("an old box takes inherited options but refuses required options and role routing", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread, boxProjects, {
+        projectRegistration: layerOlderProjectRegistration,
+      });
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      const parentModel = { ...modelSelection, options: [{ id: "serviceTier", value: "fast" }] };
+      yield* seedParent(a, ProjectId.make("project:laptop"), parentModel);
 
-        const result = yield* a.call("delegate_task", {
-          task: "Run the suite on the box.",
-          isolation: "worktree",
-          target: {
-            environmentId: box.environmentId,
-            options: [{ id: "reasoningEffort", value: "high" }],
-          },
-        });
-        expect(result.isError, JSON.stringify(result.content)).toBe(false);
-        expect((yield* Ref.get(thread.launched))?.workspaceStrategy).toEqual({
-          type: "worktree",
-          baseRef: parentCommit,
-          startFromOrigin: true,
-        });
-        expect(launchedSelection(b, result)).toEqual({
-          ...modelSelection,
-          options: [
-            { id: "serviceTier", value: "fast" },
-            { id: "reasoningEffort", value: "high" },
-          ],
-        });
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      // An old box drops the matched remote of a worktree launch and still takes the task.
+      const result = yield* a.call("delegate_task", {
+        task: "Run the suite on the box.",
+        isolation: "worktree",
+        target: { environmentId: box.environmentId },
+      });
+      expect(result.isError, JSON.stringify(result.content)).toBe(false);
+      expect((yield* Ref.get(thread.launched))?.workspaceStrategy).toEqual({
+        type: "worktree",
+        baseRef: parentCommit,
+        startFromOrigin: true,
+      });
+      expect(launchedSelection(b, result)).toEqual(parentModel);
+
+      const task = "A task that requires the destination to support its selection.";
+      const options = yield* a.call("delegate_task", {
+        task,
+        target: {
+          environmentId: box.environmentId,
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      });
+      expect(options.isError).toBe(true);
+      expect(JSON.stringify(options.content)).toContain("does not take inheritedOptionIds");
+
+      const role = yield* a.call("delegate_task", {
+        task,
+        role: "implementation",
+        target: { environmentId: box.environmentId },
+      });
+      expect(role.isError).toBe(true);
+      expect(JSON.stringify(role.content)).toContain("does not take delegatedTaskRole");
+      expect(b.launches.size).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 const autoParent = { ...modelSelection, autoAccount: true };
@@ -1655,8 +1699,49 @@ const boxAutoOn = {
   autoModeModels: { [driver]: { model: "gpt-6" } },
   providerInstances: { [boxCodex]: { driver, enabled: true } },
 };
+const boxImplementation = {
+  instanceId: boxCodex,
+  model: "gpt-5.4",
+  options: [{ id: "reasoningEffort", value: "high" }],
+};
 
 it.effect.each([
+  {
+    name: "a role-only task uses the box's implementation model before its Auto pick",
+    settings: {
+      ...boxAutoOn,
+      delegatedTaskModelSelections: { implementation: boxImplementation },
+    },
+    input: { role: "implementation" },
+    started: boxImplementation,
+  },
+  {
+    name: "an options-only target overrides the box's configured role without changing the model",
+    settings: {
+      ...boxAutoOn,
+      delegatedTaskModelSelections: { implementation: boxImplementation },
+    },
+    input: { role: "implementation", target: { options: { reasoningEffort: "low" } } },
+    started: { ...boxImplementation, options: [{ id: "reasoningEffort", value: "low" }] },
+  },
+  {
+    name: "a model-only target keeps its explicit choice despite a configured review role",
+    settings: {
+      ...boxAutoOn,
+      delegatedTaskModelSelections: { review: boxImplementation },
+    },
+    input: { role: "review", target: { model: "gpt-6" } },
+    started: { instanceId, model: "gpt-6" },
+  },
+  {
+    name: "a role configured with a missing model falls back to the box's Auto pick",
+    settings: {
+      ...boxAutoOn,
+      delegatedTaskModelSelections: { implementation: { ...boxImplementation, model: "retired" } },
+    },
+    input: { role: "implementation" },
+    started: { instanceId: boxCodex, model: "gpt-6", autoAccount: true },
+  },
   {
     name: "an Auto parent's task named only by environment starts on the box's Auto pick",
     settings: boxAutoOn,
@@ -1685,7 +1770,14 @@ it.effect.each([
   Effect.scoped(
     Effect.gen(function* () {
       const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread, boxProjects, { settings });
+      const b = yield* serveBox(thread, boxProjects, {
+        settings,
+        providers: boxProviders.map((provider) =>
+          provider.instanceId === boxCodex
+            ? { ...provider, models: boxModelsWithOptions }
+            : provider,
+        ),
+      });
       const offers = yield* SubscriptionRef.make<
         ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
       >([]);
@@ -1697,11 +1789,25 @@ it.effect.each([
       const result = yield* a.call("delegate_task", {
         task: "Run the suite on the box.",
         ...input,
+        clientRequestId: "model-precedence",
         target: { environmentId: box.environmentId, ...input.target },
       });
       expect(result.isError, JSON.stringify(result.content)).toBe(false);
       expect((yield* Ref.get(thread.launched))?.modelSelection).toEqual(started);
-      // A launch Auto mode refused there left no thread, so the one task follows the one launched.
+      expect(result.structuredContent).toMatchObject({
+        providerInstanceId: started.instanceId,
+        model: started.model,
+      });
+
+      const replay = yield* a.call("delegate_task", {
+        task: "A changed request with the original key.",
+        clientRequestId: "model-precedence",
+        role: "research",
+        target: { environmentId: box.environmentId, model: "gpt-6" },
+      });
+      expect(replay.isError, JSON.stringify(replay.content)).toBe(false);
+      expect(replay.structuredContent).toEqual(result.structuredContent);
+      expect(yield* Ref.get(thread.launchCalls)).toBe(1);
       expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(1);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),

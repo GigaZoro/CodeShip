@@ -167,7 +167,7 @@ export const OrchestratorMcpTarget = Schema.Struct({
     EnvironmentId.pipe(
       Schema.annotateEncoded({
         description:
-          "Linked environment to run in. Provider and model default to yours; others come from `orchestrator_capabilities` with this `environmentId`.",
+          "Linked environment to run in. Its delegated-role setting applies when no provider or model is named. Use `orchestrator_capabilities` with this `environmentId` for its catalog.",
       }),
     ),
   ),

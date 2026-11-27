@@ -1,9 +1,18 @@
 import type { autoCoordinatorInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { isProviderInstanceBackgroundAllowed } from "@t3tools/contracts/settings";
-import { createModelSelection, offeredOptionSelections } from "@t3tools/shared/model";
+import {
+  isProviderInstanceBackgroundAllowed,
+  type ServerSettings,
+} from "@t3tools/contracts/settings";
+import {
+  CLAUDE_CODE_EFFORT_LEVELS,
+  createModelSelection,
+  offeredOptionSelections,
+} from "@t3tools/shared/model";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import {
   autoModeModelFor,
   effectiveAutoModeModelFor,
@@ -16,6 +25,7 @@ import { providerConstraints } from "../provider/providerConstraints.ts";
 import { modelScopeHolds, modelWithRoom, type AccountRoutingContext } from "./AccountRouting.ts";
 
 type AutoCoordinatorContext = AccountRoutingContext & {
+  readonly settings: Pick<ServerSettings, "delegatedTaskModelSelections">;
   readonly driver: ProviderDriverKind;
   readonly projectId: ProjectId;
   readonly orchestrationCapableInstanceIds: ReadonlySet<ProviderInstanceId>;
@@ -132,10 +142,21 @@ export function autoCoordinatorBriefInput(
     .map((driver) => reviewerOn(input, driver))
     .find((reviewer) => reviewer !== undefined);
   const ownReviewer = reviewerOn(input, input.driver);
+  const version = own?.version;
   return {
     driver: input.driver,
     model: input.selection.model,
     primary: effectiveAutoModeModelFor(input.settings, input.driver, own ? [own] : input.providers),
+    configuredWorkerRoles: DelegatedTaskRole.literals.filter(
+      (role) => input.settings.delegatedTaskModelSelections[role] !== undefined,
+    ),
+    nativeClaudeEfforts:
+      input.driver === "claudeAgent" &&
+      !!version &&
+      parseSemver(version) !== null &&
+      compareSemverVersions(version, "2.1.292") >= 0
+        ? CLAUDE_CODE_EFFORT_LEVELS
+        : [],
     ...(otherReviewer === undefined ? {} : { otherReviewer }),
     ...(ownReviewer === undefined ? {} : { ownReviewer }),
     models:

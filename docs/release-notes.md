@@ -1,3 +1,8 @@
+## 2026-11-28 — Auto worker selection and linked task roles
+
+- Auto takes account of the context a native worker needs when selecting its model and effort. Workers that need the full conversation inherit the coordinator’s settings.
+- Linked tasks use the destination’s configured role model and check explicitly requested effort. A retry keeps the selection that started the task.
+
 ## 2026-11-28 — A test run started by a git hook no longer turns the checkout bare
 
 - For people who work on T3.CodeShip: tests started from a git hook or `rebase --exec` inherited git's repository variables, such as `GIT_DIR`, so a test's own `git init` and `git config` changed the checkout instead of the test's folder. From a linked worktree that set `core.bare=true` and a test author in the shared `.git/config`, and new worktrees failed with "this operation must be run in a work tree". Tests now clear these variables before they start.

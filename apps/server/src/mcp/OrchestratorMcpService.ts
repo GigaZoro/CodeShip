@@ -194,6 +194,7 @@ import {
 import * as Metrics from "../observability/Metrics.ts";
 import {
   advertisedSlug,
+  delegatedTaskRolePreference,
   findAdvertisedModel,
   interactionModeRank,
   overrideOptions,
@@ -882,11 +883,13 @@ const requireModelSelection = Effect.fn("OrchestratorMcpService.requireModelSele
   provider: ServerProvider,
   selection: ModelSelection,
   inheritedIds?: ReadonlySet<string>,
+  requireOptionCatalog = false,
 ) {
   const model = yield* requireAdvertisedModel(provider, selection.model);
+  const descriptors = model?.capabilities?.optionDescriptors;
   const options = yield* requireOfferedOptions(
     selection,
-    model?.capabilities?.optionDescriptors,
+    descriptors ?? (requireOptionCatalog ? [] : undefined),
     inheritedIds,
   );
   const { options: _named, ...rest } = selection;
@@ -903,11 +906,60 @@ export const requireRegisteredModelSelection = Effect.fn(
   providers: ReadonlyArray<ServerProvider>,
   selection: ModelSelection,
   inheritedIds?: ReadonlySet<string>,
+  requireOptionCatalog = false,
 ) {
   const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
-  return provider === undefined
-    ? selection
-    : yield* requireModelSelection(provider, selection, inheritedIds);
+  if (provider !== undefined) {
+    return yield* requireModelSelection(provider, selection, inheritedIds, requireOptionCatalog);
+  }
+  if (requireOptionCatalog) {
+    return yield* failure(
+      "provider_unavailable",
+      `Provider instance ${selection.instanceId} is not registered.`,
+    );
+  }
+  return selection;
+});
+
+export const resolveLinkedDelegatedTaskModel = Effect.fn(
+  "OrchestratorMcpService.resolveLinkedDelegatedTaskModel",
+)(function* (input: {
+  readonly role: OrchestratorMcpTaskRole;
+  readonly explicitOptions?: ReadonlyArray<ProviderOptionSelection> | undefined;
+  readonly auto?: false | undefined;
+  readonly settings: ServerSettingsValue;
+  readonly projectId: ProjectId;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly adapterIds: ReadonlyArray<ProviderInstanceId>;
+}) {
+  const { role, explicitOptions, auto, settings, projectId, providers, adapterIds } = input;
+  const configured = settings.delegatedTaskModelSelections[role];
+  if (configured === undefined) return undefined;
+  const selection =
+    (auto === undefined && configured.autoAccount === true
+      ? autoModePick({ settings, accounts: providers, projectId })
+      : null) ?? configured;
+  const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
+  if (
+    provider === undefined ||
+    providerConstraints(provider, adapterIds.includes(provider.instanceId)).length > 0 ||
+    !resolveProjectProviderInstanceEnabled(settings, projectId, provider.instanceId)
+  ) {
+    return undefined;
+  }
+  const model = findAdvertisedModel(provider, selection.model);
+  if (model === undefined && provider.models.length > 0) return undefined;
+  const descriptors = model?.capabilities?.optionDescriptors;
+  const given =
+    explicitOptions === undefined
+      ? undefined
+      : yield* requireOfferedOptions({ ...selection, options: explicitOptions }, descriptors ?? []);
+  const options = overrideOptions(acceptedOptionSelections(descriptors, selection.options), given);
+  const { options: _settingsOptions, ...base } = selection;
+  const modelSelection = options === undefined ? base : { ...base, options };
+  return auto === false || explicitOptions !== undefined
+    ? withAutoAccount(modelSelection, false)
+    : modelSelection;
 });
 
 const requireVerifiedModelSelection = Effect.fn(
@@ -2107,14 +2159,10 @@ const make = Effect.gen(function* () {
       readonly role?: OrchestratorMcpTaskRole | undefined;
       readonly target?: OrchestratorMcpModelTarget | undefined;
     }) {
-      if (
-        input.target?.providerInstanceId !== undefined ||
-        input.target?.driverKind !== undefined ||
-        input.target?.model !== undefined
-      )
-        return undefined;
+      const role = delegatedTaskRolePreference(input);
+      if (role === undefined) return undefined;
       const settings = yield* readSettings;
-      return settings.delegatedTaskModelSelections[input.role ?? "general"];
+      return settings.delegatedTaskModelSelections[role];
     },
   );
 
@@ -2122,6 +2170,8 @@ const make = Effect.gen(function* () {
     readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
     readonly target: OrchestratorMcpModelTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
+    readonly validateInheritedModel?: boolean;
+    readonly requireOptionCatalog?: boolean;
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
     const requestedInstanceId = input.target?.providerInstanceId;
     const requestedDriver = input.target?.driverKind;
@@ -2268,9 +2318,9 @@ const make = Effect.gen(function* () {
     // t3_thread_launch keeps a selection as given, so an inherited model can be an alias, and its
     // options values its model no longer offers.
     const slug =
-      (requestedModel === undefined
+      (requestedModel === undefined && input.validateInheritedModel !== true
         ? findAdvertisedModel(provider, model)
-        : yield* requireAdvertisedModel(provider, requestedModel)
+        : yield* requireAdvertisedModel(provider, requestedModel ?? model)
       )?.slug ?? model;
 
     const descriptors = provider.models.find((candidate) => candidate.slug === slug)?.capabilities
@@ -2280,7 +2330,7 @@ const make = Effect.gen(function* () {
         ? undefined
         : ((yield* requireOfferedOptions(
             { instanceId, model, options: input.target.options },
-            descriptors,
+            descriptors ?? (input.requireOptionCatalog === true ? [] : undefined),
           )) ?? []);
 
     // Either side may name the model by an alias, so both are compared as the account's slug.
@@ -4052,34 +4102,20 @@ const make = Effect.gen(function* () {
         const projectId = foreignProjectId ?? parent.thread.projectId;
         // The role's provider and the parent's, its fallback, share the request's one wait.
         const recheckBy = yield* recheckDeadline;
-        // Auto's pick, or the role's model, stands in for the parent's, so the child inherits it the
-        // same way.
-        const resolveDelegateTarget = (modelSelection: ModelSelection) =>
+        // A role's or Auto's model replaces the parent's, but must still be advertised after rechecks.
+        const resolveDelegateTarget = (
+          modelSelection: ModelSelection,
+          validateInheritedModel = false,
+        ) =>
           resolveTargetRechecking(
             {
               parent: { thread: { ...parent.thread, projectId, modelSelection } },
               target: input.target,
               providers,
+              validateInheritedModel,
+              requireOptionCatalog: true,
             },
             recheckBy,
-          );
-        // A stand-in model replaces an inherited one, which resolution does not check against the
-        // account's models, so one the account no longer offers is caught here, in the snapshot
-        // after any recheck of the account.
-        const resolveStandIn = (standIn: ModelSelection) =>
-          resolveDelegateTarget(standIn).pipe(
-            Effect.tap(() =>
-              loadProviders.pipe(
-                Effect.flatMap((current) => {
-                  const standInProvider = current.find(
-                    (provider) => provider.instanceId === standIn.instanceId,
-                  );
-                  return standInProvider === undefined
-                    ? Effect.void
-                    : requireAdvertisedModel(standInProvider, standIn.model);
-                }),
-              ),
-            ),
           );
         // A role's model set to Auto runs where Auto mode starts a new chat, and on its saved model
         // while Auto mode cannot run, as the Settings picker shows it.
@@ -4267,8 +4303,8 @@ const make = Effect.gen(function* () {
             : standIn === undefined
               ? yield* resolveParentDelegateTarget
               : input.auto === true || constrainedRoute !== undefined
-                ? yield* resolveStandIn(standIn)
-                : yield* resolveStandIn(standIn).pipe(
+                ? yield* resolveDelegateTarget(standIn, true)
+                : yield* resolveDelegateTarget(standIn, true).pipe(
                     // Only a role model that is gone falls back; options it rejects fail as named.
                     Effect.catchIf(
                       (cause) =>

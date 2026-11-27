@@ -8,6 +8,7 @@ import {
   OrchestratorMcpEnvironmentTarget,
 } from "@t3tools/contracts/baseSchemas";
 import { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
+import { ProviderOptionSelection } from "@t3tools/contracts/model";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   OrchestrationV2DelegatedFrom,
@@ -30,6 +31,7 @@ import * as DocumentText from "../../../provider/DocumentText.ts";
 import * as MemoryAdmission from "../../../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as ThreadLaunchService from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as Crypto from "effect/Crypto";
@@ -197,8 +199,16 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     inheritedOptionIds: Schema.optional(Schema.Array(Schema.String)),
     matchedRemote: Schema.optional(TrimmedNonEmptyString),
     capExemption: Schema.optional(RepoCapExemption),
-    /** Set by a linked environment launching its agent's delegated task here; ignored otherwise. */
+    /** Set by a linked environment launching its agent's delegated task here, for the repo cap; ignored otherwise. */
     delegatedRole: Schema.optional(DelegatedTaskRole),
+    /** A linked delegate's role and named overrides, resolved against this environment's settings. */
+    delegatedTaskRole: Schema.optional(
+      Schema.Struct({
+        role: DelegatedTaskRole,
+        options: Schema.optional(Schema.Array(ProviderOptionSelection)),
+        auto: Schema.optional(Schema.Literal(false)),
+      }),
+    ),
   }),
   success: Schema.Struct({
     threadId: ThreadId,
@@ -217,6 +227,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     ServerConfig.ServerConfig,
     ServerSettings.ServerSettingsService,
     ProviderRegistry.ProviderRegistry,
+    ProviderAdapterRegistry.ProviderAdapterRegistryV2,
     DocumentText.DocumentText,
     MemoryAdmission.MemoryAdmission,
   ],

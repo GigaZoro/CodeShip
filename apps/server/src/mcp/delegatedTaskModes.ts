@@ -187,6 +187,20 @@ export function overrideOptions(
   return [...selections.values()];
 }
 
+export function delegatedTaskRolePreference({
+  role,
+  target,
+}: Pick<OrchestratorMcpDelegateTaskInput, "role" | "target">) {
+  if (
+    target?.providerInstanceId !== undefined ||
+    target?.driverKind !== undefined ||
+    target?.model !== undefined
+  ) {
+    return undefined;
+  }
+  return role ?? "general";
+}
+
 /** The task as its child receives it, with the role the caller asked for. */
 export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
   return input.role === undefined || input.role === "general"

@@ -16,6 +16,7 @@ import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts"
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import { mutateProjectWithClone } from "../../../project/ProjectMutation.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
@@ -250,22 +251,45 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             code: "invalid_request",
             message: "Pass auto:true or modelSelection, not both.",
           });
-        let namedSelection = input.modelSelection;
-        if (!replaying && namedSelection !== undefined)
+        const delegatedRole = delegatedFrom === undefined ? undefined : input.delegatedTaskRole;
+        const roleSelection =
+          replaying || delegatedRole === undefined
+            ? undefined
+            : yield* OrchestrationMcp.resolveLinkedDelegatedTaskModel({
+                role: delegatedRole.role,
+                explicitOptions: delegatedRole.options,
+                auto: delegatedRole.auto,
+                settings: yield* ServerSettings.ServerSettingsService.pipe(
+                  Effect.flatMap((settings) => settings.getSettings),
+                  Effect.mapError(unavailable),
+                ),
+                projectId,
+                providers: yield* (yield* ProviderRegistry.ProviderRegistry).getProviders,
+                adapterIds:
+                  yield* (yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2).list(),
+              });
+        let namedSelection =
+          replaying || roleSelection !== undefined ? undefined : input.modelSelection;
+        if (namedSelection !== undefined) {
           // A delegated task's options inherited there need not be offered here, as for
           // delegate_task: only the ones its agent named. A link that marks none counts all.
-          namedSelection = yield* OrchestrationMcp.requireRegisteredModelSelection(
-            yield* (yield* ProviderRegistry.ProviderRegistry).getProviders,
-            namedSelection,
+          const inheritedIds =
             delegatedFrom === undefined
               ? undefined
               : new Set(
                   input.inheritedOptionIds ??
                     (namedSelection.options ?? []).map((option) => option.id),
-                ),
+                );
+          namedSelection = yield* OrchestrationMcp.requireRegisteredModelSelection(
+            yield* (yield* ProviderRegistry.ProviderRegistry).getProviders,
+            namedSelection,
+            inheritedIds,
+            inheritedIds !== undefined &&
+              namedSelection.options?.some((option) => !inheritedIds.has(option.id)) === true,
           );
+        }
         const autoPick =
-          replaying || input.auto !== true
+          replaying || roleSelection !== undefined || input.auto !== true
             ? undefined
             : yield* OrchestrationMcp.requireAutoModePick(
                 yield* ServerSettings.ServerSettingsService.pipe(
@@ -312,6 +336,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             : undefined;
         const startingSelection =
           launchedModel ??
+          roleSelection ??
           namedSelection ??
           autoPick ??
           caller?.modelSelection ??
@@ -330,7 +355,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             : null) ??
           undefined;
         const modelSelection =
-          (input.auto === false || input.modelSelection !== undefined) &&
+          !replaying &&
+          (input.auto === false || namedSelection !== undefined) &&
           startingSelection !== undefined
             ? withAutoAccount(startingSelection, false)
             : startingSelection;
@@ -456,7 +482,10 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           threadId: thread.id,
           link: McpInvocationContext.threadLinkFor(scope, thread.id),
           projectId: thread.projectId,
-          modelSelection: thread.modelSelection,
+          modelSelection:
+            delegatedFrom === undefined
+              ? thread.modelSelection
+              : (run?.modelSelection ?? thread.modelSelection),
           runId: run?.id ?? null,
           status: run?.status ?? null,
         };

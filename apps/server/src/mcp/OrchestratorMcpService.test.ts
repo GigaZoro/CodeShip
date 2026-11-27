@@ -1331,6 +1331,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     readonly instanceId: ProviderInstanceId;
     readonly driver: ProviderDriverKind;
     readonly model?: string;
+    readonly modelCapabilities?: ServerProvider["models"][number]["capabilities"];
     readonly enabled?: boolean;
   }): ServerProvider => ({
     instanceId: input.instanceId,
@@ -1347,10 +1348,37 @@ describe("OrchestratorMcpService provider resolution", () => {
     models:
       input.model === undefined
         ? []
-        : [{ slug: input.model, name: input.model, isCustom: false, capabilities: null }],
+        : [
+            {
+              slug: input.model,
+              name: input.model,
+              isCustom: false,
+              capabilities: input.modelCapabilities ?? null,
+            },
+          ],
     slashCommands: [],
     skills: [],
   });
+
+  const delegationCodexCapabilities = {
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Reasoning",
+        type: "select",
+        options: [
+          { id: "high", label: "High" },
+          { id: "max", label: "Max" },
+        ],
+      },
+      {
+        id: "serviceTier",
+        label: "Service tier",
+        type: "select",
+        options: [{ id: "priority", label: "Priority" }],
+      },
+    ],
+  } as const;
 
   const providerRegistryLayer = (providers: ReadonlyArray<ServerProvider>) =>
     Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -3471,6 +3499,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 instanceId: codexInstanceId,
                 driver,
                 model: "gpt-5.4",
+                modelCapabilities: delegationCodexCapabilities,
                 enabled: testCase.inheritedEnabled,
               }),
               ...(installed ? {} : { installed: false, status: "error" as const }),
@@ -5932,6 +5961,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           ],
         } as const;
         const override = [{ id: "reasoningEffort", value: "max" }] as const;
+        const parentWithoutCatalog = { ...inherited, model: "other-model" };
         const cases = [
           {
             name: "partial override",
@@ -5944,9 +5974,16 @@ describe("OrchestratorMcpService provider resolution", () => {
             expected: { ...inherited, options: [] },
           },
           {
-            name: "clear with object",
+            name: "clear with object while the catalog is absent",
+            parent: parentWithoutCatalog,
             target: { options: {} },
-            expected: { ...inherited, options: [] },
+            expected: { ...parentWithoutCatalog, options: [] },
+          },
+          {
+            name: "inherit while the catalog is absent",
+            parent: parentWithoutCatalog,
+            target: {},
+            expected: parentWithoutCatalog,
           },
           {
             name: "same model by alias",
@@ -6090,7 +6127,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                     slug: model,
                     name: model,
                     isCustom: false,
-                    capabilities: null,
+                    capabilities: model === inherited.model ? delegationCodexCapabilities : null,
                     ...(model === inherited.model ? { aliases: ["gpt"] } : {}),
                   })),
                   {
@@ -6114,7 +6151,12 @@ describe("OrchestratorMcpService provider resolution", () => {
                   },
                 ],
               },
-              providerSnapshot({ instanceId: peerId, driver, model: inherited.model }),
+              providerSnapshot({
+                instanceId: peerId,
+                driver,
+                model: inherited.model,
+                modelCapabilities: delegationCodexCapabilities,
+              }),
             ]),
             adapterRegistryLayer([codexInstanceId, peerId]),
             Layer.mock(ProjectService.ProjectService)({}),
@@ -6146,7 +6188,10 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
-  it.effect("validates options against the model a target names by alias", () =>
+  it.effect.each([
+    { name: "a catalog that omits effort", catalog: true },
+    { name: "an absent option catalog", catalog: false },
+  ])("rejects a named effort before dispatch with $name", ({ catalog }) =>
     Effect.gen(function* () {
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
@@ -6170,9 +6215,9 @@ describe("OrchestratorMcpService provider resolution", () => {
                 name: "gpt-5.4",
                 aliases: ["gpt"],
                 isCustom: false,
-                capabilities: {
-                  optionDescriptors: [{ id: "fastMode", label: "Fast", type: "boolean" }],
-                },
+                capabilities: catalog
+                  ? { optionDescriptors: [{ id: "fastMode", label: "Fast", type: "boolean" }] }
+                  : null,
               },
             ],
           },
@@ -6190,13 +6235,13 @@ describe("OrchestratorMcpService provider resolution", () => {
           const error = yield* service
             .delegateTask(scope, {
               task: "Review the change.",
-              target: yield* decodeTarget({ model, options: { bogus: "x" } }),
+              target: yield* decodeTarget({ model, options: { reasoningEffort: "high" } }),
               mode: "async",
               clientRequestId: model,
             })
             .pipe(Effect.flip);
           assert.equal(error.code, "invalid_request", model);
-          assert.include(error.message, "Unknown option bogus", model);
+          assert.include(error.message, "Unknown option reasoningEffort", model);
         }
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
     }),
@@ -6349,6 +6394,16 @@ describe("OrchestratorMcpService provider resolution", () => {
           instanceId: codexInstanceId,
           driver: ProviderDriverKind.make("codex"),
           model: "gpt-5.4",
+          modelCapabilities: {
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select",
+                options: [{ id: "max", label: "Max" }],
+              },
+            ],
+          },
         }),
         {
           ...providerSnapshot({
@@ -6609,6 +6664,16 @@ describe("OrchestratorMcpService provider resolution", () => {
               instanceId: claudeInstanceId,
               driver: ProviderDriverKind.make("claudeAgent"),
               model: "claude-opus",
+              modelCapabilities: {
+                optionDescriptors: [
+                  {
+                    id: "effort",
+                    label: "Effort",
+                    type: "select",
+                    options: [{ id: "high", label: "High" }],
+                  },
+                ],
+              },
             }),
           ]),
           adapterRegistryLayer([codexInstanceId, claudeInstanceId]),

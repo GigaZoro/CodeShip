@@ -10169,8 +10169,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     >,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
-    const { subagents } = yield* projectionStore
-      .getThreadRecords(command.parentThreadId, ["subagents"])
+    const { subagents, turnItems } = yield* projectionStore
+      .getThreadRecords(command.parentThreadId, ["subagents", "turnItems"], {
+        turnItemTypes: ["subagent"],
+        turnItemNodeIds: [command.taskId],
+      })
       .pipe(
         Effect.mapError(
           (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
@@ -10189,8 +10192,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Delegated task ${command.taskId} is not a remote task of thread ${command.parentThreadId}.`,
       });
     }
-    // The first run named stands, and a finished task has no use for one.
-    if (task.result !== null || task.remoteChild.runId !== undefined) return;
+    // The first run named stands, and a finished task only needs the actual model.
+    const runId = task.result === null ? command.runId : undefined;
+    if (
+      task.remoteChild.runId !== undefined ||
+      (runId === undefined && command.modelSelection === undefined)
+    )
+      return;
+    const selection = command.modelSelection;
+    const remoteChild = runId === undefined ? task.remoteChild : { ...task.remoteChild, runId };
     const now = yield* DateTime.now;
     yield* emit(
       events,
@@ -10204,10 +10214,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: {
         ...task,
-        remoteChild: { ...task.remoteChild, runId: command.runId },
+        remoteChild,
+        ...(selection === undefined
+          ? {}
+          : {
+              providerInstanceId: selection.instanceId,
+              model: selection.model,
+              modelSelection: selection,
+            }),
         updatedAt: now,
       },
     });
+    const turnItem = turnItems.find(
+      (item): item is Extract<typeof item, { readonly type: "subagent" }> =>
+        item.type === "subagent" && item.subagentId === task.id,
+    );
+    if (turnItem !== undefined) {
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "turn-item.updated",
+        threadId: command.parentThreadId,
+        ...(turnItem.runId === null ? {} : { runId: turnItem.runId }),
+        nodeId: task.id,
+        driver: turnItem.driver,
+        occurredAt: now,
+        payload: {
+          ...turnItem,
+          remoteChild,
+          ...(selection === undefined ? {} : { providerInstanceId: selection.instanceId }),
+          updatedAt: now,
+        },
+      });
+    }
   });
 
   const emitRemoteStopOwed = Effect.fn("orchestrationV2.dispatch.remoteStopOwed")(function* (
@@ -16047,6 +16087,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               // A report the task already holds, or a stop a newer one superseded, is done; its
               // sender then fails only on a write that did not happen.
               command.type === "delegated_task.remote.complete" ||
+              command.type === "delegated_task.remote.attach-run" ||
               command.type === "thread.message.star" ||
               (command.type === "message.dispatch" &&
                 idleCompactionOf({ ...command, role: "user" }) !== undefined) ||

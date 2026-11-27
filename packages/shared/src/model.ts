@@ -13,6 +13,14 @@ import { copySorted } from "./Array.ts";
 
 const DEFAULT_PROVIDER_DRIVER_KIND = ProviderDriverKind.make("codex");
 
+export const CLAUDE_CODE_EFFORT_LEVELS: ReadonlyArray<string> = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
 /** Identifies the quota family from an Antigravity model ID or its original ACP name. */
 export function antigravityModelFamily(value: string): string | undefined {
   const family = value.trim().toLowerCase().replaceAll(/\s+/g, "-");

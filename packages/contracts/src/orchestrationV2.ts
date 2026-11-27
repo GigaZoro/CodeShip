@@ -3989,16 +3989,16 @@ const OrchestrationV2InternalCommand = Schema.Union([
     stopKey: Schema.optional(Schema.String),
   }),
   /**
-   * Records the run there that carries a remote task, once its launch returned it. The task is
-   * recorded before the launch, so this is the only way its follower learns which run is its
-   * own. A task that has its result, or already names a run, keeps it.
+   * Records the destination's selected model and the run carrying a remote task when known.
+   * The task is recorded before launch. A task that has its result or already names a run keeps it.
    */
   Schema.Struct({
     type: Schema.Literal("delegated_task.remote.attach-run"),
     commandId: CommandId,
     parentThreadId: ThreadId,
     taskId: NodeId,
-    runId: RunId,
+    runId: Schema.optional(RunId),
+    modelSelection: Schema.optional(ModelSelection),
   }),
   /**
    * Records a `t3_command_run` command on the thread that runs it: the task, its node and its

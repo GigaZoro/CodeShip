@@ -5,6 +5,7 @@ import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ServerProviderUpdateRequiredModel } from "@t3tools/contracts/server";
 import * as Option from "effect/Option";
 import {
+  CLAUDE_CODE_EFFORT_LEVELS,
   getModelSelectionStringOptionValue,
   getProviderOptionCurrentValue,
   getProviderOptionDescriptors,
@@ -228,9 +229,7 @@ export function resolveClaudeCatalogEffort(
 ): string | undefined {
   if (!resolveClaudeCatalogModel(catalog, model)) {
     const effort = raw?.trim();
-    return effort && ["low", "medium", "high", "xhigh", "max"].includes(effort)
-      ? effort
-      : undefined;
+    return effort && CLAUDE_CODE_EFFORT_LEVELS.includes(effort) ? effort : undefined;
   }
 
   const caps = getClaudeCatalogModelCapabilities(catalog, model);
