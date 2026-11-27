@@ -100,6 +100,7 @@ import * as Crypto from "effect/Crypto";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as PeerLinkBack from "./peer/PeerLinkBack.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+import * as SettlementRequests from "./peer/SettlementRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 
 import * as DateTime from "effect/DateTime";
@@ -1467,6 +1468,7 @@ export const layerWsRpc = (
       const peerLinks = yield* PeerLinks.PeerLinks;
       const peerLinkBack = yield* PeerLinkBack.PeerLinkBack;
       const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
+      const settlements = yield* SettlementRequests.SettlementRequests;
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
@@ -2756,6 +2758,8 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.peerLinksList]: (_input) =>
           peerLinks.list.pipe(Effect.map((links) => ({ links }))),
+        [WS_METHODS.listSettlementRequests]: () => settlements.list(currentSession),
+        [WS_METHODS.decideSettlementRequest]: (input) => settlements.decide(currentSession, input),
         [WS_METHODS.peerLinksLink]: (input) =>
           peerLinkBack.link(input, { scopes: currentSession.scopes }),
         [WS_METHODS.peerLinksUnlink]: ({ environmentId }) =>
@@ -3569,6 +3573,7 @@ export const layer = Layer.unwrap(
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkBack = yield* PeerLinkBack.PeerLinkBack;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
+    const settlements = yield* SettlementRequests.SettlementRequests;
     const sharedSettings = yield* SharedSettings.SharedSettings;
     const linkedScheduledTasks = yield* LinkedScheduledTasks.LinkedScheduledTasks;
     const scheduledTaskStats = yield* ScheduledTaskStats.ScheduledTaskStats;
@@ -3662,6 +3667,7 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
               Layer.provide(Layer.succeed(PeerLinkBack.PeerLinkBack, peerLinkBack)),
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
+              Layer.provide(Layer.succeed(SettlementRequests.SettlementRequests, settlements)),
               Layer.provide(Layer.succeed(SharedSettings.SharedSettings, sharedSettings)),
               // Server-lifetime: its background refresh and stored lists serve every client.
               Layer.provide(

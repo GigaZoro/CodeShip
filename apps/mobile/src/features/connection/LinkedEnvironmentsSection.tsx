@@ -1,18 +1,113 @@
-import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
+import {
+  offersLinkedEnvironments,
+  reviewsSettlementRequests,
+  settlementRequestDetails,
+} from "@t3tools/client-runtime/link-request";
 import { peerLinkHealth } from "@t3tools/client-runtime/state/peerLinks";
 import { useFocusEffect } from "@react-navigation/native";
 import { AuthAccessReadScope, type EnvironmentId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { useCallback, useState } from "react";
-import { AppState, View } from "react-native";
+import { AccessibilityInfo, AppState, View } from "react-native";
+import { useAtomValue } from "@effect/atom-react";
+import { useAtomCommand } from "../../state/use-atom-command";
 
 import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import { t, tn } from "../../lib/i18n";
+
+export function SettlementRequestsSection({
+  environmentId,
+  label,
+}: {
+  environmentId: EnvironmentId;
+  label: string;
+}) {
+  const config = useEnvironmentServerConfig(environmentId);
+  const allowed = useAtomValue(peerLinkEnvironment.decideSettlement.permissionAtom(environmentId));
+  const supported = allowed && reviewsSettlementRequests(config);
+  const requests = useEnvironmentQuery(
+    supported ? peerLinkEnvironment.settlements({ environmentId, input: {} }) : null,
+  );
+  const decide = useAtomCommand(peerLinkEnvironment.decideSettlement);
+  const [answering, setAnswering] = useState<string | null>(null);
+  if (!supported) return null;
+  const answer = async (
+    request: { readonly requestId: string; readonly title: string },
+    decision: "approve" | "deny",
+  ) => {
+    setAnswering(request.requestId);
+    const result = await decide({
+      environmentId,
+      input: { requestId: request.requestId, decision },
+    }).finally(() => {
+      setAnswering(null);
+    });
+    if (result._tag === "Success") {
+      AccessibilityInfo.announceForAccessibility(
+        decision === "approve"
+          ? t("Settled {title}", { title: request.title })
+          : t("Denied settling {title}", { title: request.title }),
+      );
+    } else if (!isAtomCommandInterrupted(result)) {
+      Dialog.alert(
+        t("Could not answer settlement request"),
+        String(squashAtomCommandFailure(result)),
+      );
+      requests.refresh();
+    }
+  };
+  return (
+    <SettingsSection title={t("Settlement requests · {name}", { name: label })}>
+      <View className="p-4">
+        <Button label={t("Refresh")} onPress={requests.refresh} />
+      </View>
+      {requests.error ? (
+        <Text>{t("Could not load settlement requests")}</Text>
+      ) : !requests.data ? (
+        <Text>{t("Loading…")}</Text>
+      ) : requests.data.length === 0 ? (
+        <Text>{t("No pending settlement requests")}</Text>
+      ) : (
+        requests.data.map((request) => (
+          <View key={request.requestId} className="gap-2 p-4">
+            <Text>{t("Settle {title}", { title: request.title })}</Text>
+            <Text>
+              {t("Requested by {caller}", { caller: settlementRequestDetails(request).caller })}
+            </Text>
+            <Text selectable>{settlementRequestDetails(request).action}</Text>
+            <View className="flex-row gap-4">
+              <Button
+                label={t("Approve once")}
+                accessibilityLabel={t("Approve settling {title} once", { title: request.title })}
+                tone="primary"
+                loading={answering === request.requestId}
+                disabled={answering !== null}
+                onPress={() => void answer(request, "approve")}
+              />
+              <Button
+                label={t("Deny")}
+                accessibilityLabel={t("Deny settling {title}", { title: request.title })}
+                disabled={answering !== null}
+                onPress={() => void answer(request, "deny")}
+              />
+            </View>
+          </View>
+        ))
+      )}
+    </SettingsSection>
+  );
+}
 
 export function LinkedEnvironmentsSection(props: {
   readonly environmentId: EnvironmentId;

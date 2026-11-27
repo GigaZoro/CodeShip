@@ -11,7 +11,7 @@ import { AndroidScreenHeader } from "../../components/ui/AndroidScreenHeader";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { LocalEnvironmentList } from "./LocalEnvironmentList";
 import { PullRequestRoutingSettings } from "./PullRequestRoutingSettings";
-import { LinkedEnvironmentsSection } from "./LinkedEnvironmentsSection";
+import { LinkedEnvironmentsSection, SettlementRequestsSection } from "./LinkedEnvironmentsSection";
 import { t } from "../../lib/i18n";
 
 export function ConnectionsRouteScreen() {
@@ -74,11 +74,16 @@ export function ConnectionsRouteScreen() {
         {connectedEnvironments
           .filter((environment) => environment.connectionState === "connected")
           .map((environment) => (
-            <LinkedEnvironmentsSection
-              key={environment.environmentId}
-              environmentId={environment.environmentId}
-              environmentLabel={environment.environmentLabel}
-            />
+            <View key={environment.environmentId}>
+              <SettlementRequestsSection
+                environmentId={environment.environmentId}
+                label={environment.environmentLabel}
+              />
+              <LinkedEnvironmentsSection
+                environmentId={environment.environmentId}
+                environmentLabel={environment.environmentLabel}
+              />
+            </View>
           ))}
         <PullRequestRoutingSettings />
       </ScrollView>

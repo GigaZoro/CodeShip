@@ -71,6 +71,7 @@ import * as AttachmentReferences from "./attachment/references.ts";
 import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as PeerLinkBack from "../../peer/PeerLinkBack.ts";
 import * as PeerLinkRequests from "../../peer/PeerLinkRequests.ts";
+import { SettlementRequests } from "../../peer/SettlementRequests.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as SharedSettings from "../../sharedSettings/SharedSettings.ts";
 import { MCP_TOOLKITS } from "../toolkits.testkit.ts";
@@ -101,6 +102,7 @@ const layerOrchestratorMcpServer = ({
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+        Layer.mock(SettlementRequests)({}),
         Layer.mock(PeerLinkBack.PeerLinkBack)({}),
         Layer.mock(SharedSettings.SharedSettings)({}),
       ),
@@ -170,6 +172,7 @@ const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+      Layer.mock(SettlementRequests)({}),
       Layer.mock(PeerLinkBack.PeerLinkBack)({}),
       Layer.mock(SharedSettings.SharedSettings)({}),
     ),
@@ -1365,6 +1368,7 @@ it.effect.each([
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+            Layer.mock(SettlementRequests)({}),
             Layer.mock(PeerLinkBack.PeerLinkBack)({}),
             Layer.mock(SharedSettings.SharedSettings)({}),
           ),
