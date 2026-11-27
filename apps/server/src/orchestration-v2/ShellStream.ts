@@ -1,6 +1,5 @@
 import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
 import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   type OrchestrationProjectShell,
   OrchestrationProjectShell as ProjectShellSchema,
@@ -9,6 +8,7 @@ import {
   type OrchestrationV2OlderSettledCount,
   type OrchestrationV2OlderSettledFolderCount,
   type OrchestrationV2OlderSettledThreads,
+  type OrchestrationV2OmittedSidebarDelegate,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
@@ -338,15 +338,20 @@ export const loadSubscriberShellSnapshot = Effect.fn("ShellStream.loadSubscriber
     const snapshot = trimShellSnapshot(base, facts, { ...input.options, now: yield* DateTime.now });
     if (read.index !== null) {
       const sent = new Set(snapshot.threads.map((thread) => thread.id));
-      const omitted = new Map<ThreadId, ThreadId | ScopedThreadRef>();
+      const omitted = new Map<ThreadId, ThreadId | OrchestrationV2OmittedSidebarDelegate>();
       for (const entry of read.index) {
         if (sent.has(entry.id) || isProviderNativeSubagentThread(entry)) continue;
         if (!isListedThreadLineage(entry.lineage)) {
           if (entry.lineage.parentThreadId !== null)
             omitted.set(entry.id, entry.lineage.parentThreadId);
-        } else if (entry.delegatedFrom !== undefined) {
+        } else if (entry.delegatedFrom !== undefined && entry.settledAt !== null) {
           const { environmentId, threadId } = entry.delegatedFrom;
-          omitted.set(entry.id, { environmentId, threadId });
+          omitted.set(entry.id, {
+            delegatedFrom: { environmentId, threadId },
+            projectId: entry.projectId,
+            settledAt: entry.settledAt,
+            ...(entry.folder == null ? {} : { folder: entry.folder }),
+          });
         }
       }
       if (omitted.size > 0) {
