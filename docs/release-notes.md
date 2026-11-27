@@ -584,6 +584,12 @@
 - **Settings → Appearance** and the command palette now include a **Calm preset** action (**Apply Calm** / **Apply Calm preset**) that switches to compact spacing, Essentials thread details, folding older finished turns, and calm status colors in one step on web and desktop, and compact spacing plus calm status colors on mobile.
 - Applying the preset leaves notification settings untouched, lists each setting it changed, and offers **Undo** (inline in Settings, in the confirmation toast on web and desktop, and as **Undo Calm preset** in the mobile command palette) to restore your prior values.
 
+## 2026-11-27 — Child chats nest under their parent in the sidebar
+
+- On web and desktop, click the child count beside a chat’s title, or press Right Arrow on its row, to see its side chats, subagents and delegated tasks. Children appear newest first and can have children of their own. The sidebar remembers which chats you expanded.
+- Opening a child chat expands the chats above it and highlights its row. A side chat opens beside its parent. Subagents a provider runs on its own, such as Claude's Task tool, stay in the parent's **Agents** list, and archived child chats stay out of the tree.
+- The **Settled** count stays the same when you expand a chat whose older delegated task runs on another machine.
+
 ## 2026-11-27 — Update drain barrier, pre-staging, and clean turn-boundary updates
 
 - Automatic updates now download and preflight the new CodeShip release while chats continue running, then enter a drain barrier before activating so no new turns, scheduled runs, or idle wakes start during handoff.
@@ -839,11 +845,6 @@
 ## 2026-11-27 — Claude turns survive a slow settings read
 
 - When a busy machine delays the worker that reads another Claude account's settings past its 30-second deadline, CodeShip reads them once more. If that read also runs out of time, the turn is retried as one whose message was never sent, instead of failing with "Claude's settings could not be resolved (account-worker: timeout)".
-
-## 2026-11-26 — Child chats nest under their parent in the sidebar
-
-- On web and desktop, click the child count beside a chat’s title, or press Right Arrow on its row, to see its side chats, subagents and delegated tasks. Children appear newest first and can have children of their own. The sidebar remembers which chats you expanded.
-- Opening a child chat expands the chats above it and highlights its row. A side chat opens beside its parent. Subagents a provider runs on its own, such as Claude's Task tool, stay in the parent's **Agents** list, and archived child chats stay out of the tree.
 
 ## 2026-11-26 — Faster checks for test-cache regressions
 
