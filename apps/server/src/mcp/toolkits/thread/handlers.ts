@@ -36,6 +36,7 @@ import { isNonImplementationThread } from "../../../peer/ThreadIntent.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { ThreadToolkit } from "./tools.ts";
+import { SettlementRequests } from "../../../peer/SettlementRequests.ts";
 
 function queueEntry(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
@@ -186,6 +187,14 @@ const writesThread = <P extends { readonly threadId?: ThreadId | undefined }, A,
 ) => McpToolAccess.writesThreads((params: P) => [params.threadId], handle);
 
 export const layer = McpToolAccess.toLayer(ThreadToolkit, {
+  t3_request_settlement: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const requests = yield* SettlementRequests;
+        return yield* requests.propose(yield* readCaller(), input.threadId);
+      }),
+    { linkedCallers: "allowed" },
+  ),
   run_scheduled_task_now: McpToolAccess.writesEnvironment((input) =>
     Effect.gen(function* () {
       const scheduler = yield* ScheduledTasks.ScheduledTaskService;

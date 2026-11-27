@@ -5,6 +5,7 @@ import {
   defaultReverseLinkAccess,
   linkRequestFailureMessage,
   linkReverseRequest,
+  settlementRequestDetails,
 } from "@t3tools/client-runtime/link-request";
 import {
   AuthAccessWriteScope,
@@ -58,6 +59,98 @@ import { t, tn } from "~/i18n";
 
 const failureToast = (title: string, description: string) =>
   toastManager.add(stackedThreadToast({ type: "error", title, description }));
+
+export function SettlementRequestsSection({
+  environmentId,
+  label,
+}: {
+  environmentId: EnvironmentId;
+  label: string;
+}) {
+  const decide = useAtomCommand(peerLinkEnvironment.decideSettlement);
+  const allowed = useAtomValue(peerLinkEnvironment.decideSettlement.permissionAtom(environmentId));
+  const requests = useEnvironmentQuery(
+    allowed ? peerLinkEnvironment.settlements({ environmentId, input: {} }) : null,
+  );
+  const [answering, setAnswering] = useState<string | null>(null);
+  if (!allowed) return null;
+  const answer = async (
+    request: { readonly requestId: string; readonly title: string },
+    decision: "approve" | "deny",
+  ) => {
+    setAnswering(request.requestId);
+    const result = await decide({
+      environmentId,
+      input: { requestId: request.requestId, decision },
+    }).finally(() => {
+      setAnswering(null);
+    });
+    if (result._tag === "Success") {
+      toastManager.add({
+        type: "success",
+        data: { source: "user-action" },
+        title:
+          decision === "approve"
+            ? t("Settled {title}", { title: request.title })
+            : t("Denied settling {title}", { title: request.title }),
+      });
+    } else if (!isAtomCommandInterrupted(result)) {
+      failureToast(
+        t("Could not answer settlement request"),
+        String(squashAtomCommandFailure(result)),
+      );
+      requests.refresh();
+    }
+  };
+  return (
+    <SettingsSection
+      title={t("Settlement requests · {name}", { name: label })}
+      headerAction={
+        <Button size="sm" variant="outline" onClick={requests.refresh}>
+          {t("Refresh")}
+        </Button>
+      }
+    >
+      {requests.error ? (
+        <SettingsRow title={t("Could not load settlement requests")} description={requests.error} />
+      ) : !requests.data ? (
+        <SettingsRow title={t("Loading…")} />
+      ) : requests.data.length === 0 ? (
+        <SettingsRow title={t("No pending settlement requests")} />
+      ) : (
+        requests.data.map((request) => (
+          <div key={request.requestId} className={ITEM_ROW_CLASSNAME}>
+            <p>{t("Settle {title}", { title: request.title })}</p>
+            <p>
+              {t("Requested by {caller}", { caller: settlementRequestDetails(request).caller })}
+            </p>
+            <code className="break-all">{settlementRequestDetails(request).action}</code>
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                disabled={answering !== null}
+                aria-busy={answering === request.requestId}
+                aria-label={t("Approve settling {title} once", { title: request.title })}
+                onClick={() => void answer(request, "approve")}
+              >
+                {answering === request.requestId ? t("Approving…") : t("Approve once")}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={answering !== null}
+                aria-label={t("Deny settling {title}", { title: request.title })}
+                onClick={() => void answer(request, "deny")}
+              >
+                {t("Deny")}
+              </Button>
+            </div>
+          </div>
+        ))
+      )}
+    </SettingsSection>
+  );
+}
 
 export function LinkedEnvironmentsSettings({
   environmentId,
