@@ -2674,6 +2674,8 @@ const catalog: MessageCatalog = {
   approvals: "схвалення",
   approve: "схвалити",
   Approve: "Схвалити",
+  "Approve once": "Дозволити один раз",
+  "Approve settling {title} once": "Дозволити один раз завершити: {title}",
   "Approve the app on GitHub to finish signing in.":
     "Схваліть застосунок на GitHub, щоб завершити вхід.",
   "Approve the shortcut permission prompt to continue.":
@@ -4347,6 +4349,7 @@ const catalog: MessageCatalog = {
   "Could not add the machine to this app": "Не вдалося додати комп’ютер до застосунку",
   "Could not add the route.": "Не вдалося додати маршрут.",
   "Could not add WSL project": "Не вдалося додати проєкт WSL",
+  "Could not answer settlement request": "Не вдалося відповісти на запит про завершення",
   "Could not answer the request. Try again.": "Не вдалося відповісти на запит. Спробуйте ще раз.",
   "Could not approve workflows": "Не вдалося схвалити workflow",
   "Could not archive thread": "Не вдалося архівувати чат",
@@ -4581,6 +4584,7 @@ const catalog: MessageCatalog = {
   "Could not load scheduled tasks": "Не вдалося завантажити заплановані завдання",
   "Could not load scheduled tasks: {label}: {error}":
     "Не вдалося завантажити заплановані завдання: {label}: {error}",
+  "Could not load settlement requests": "Не вдалося завантажити запити на завершення",
   "Could not load T3 Chat link": "Не вдалося завантажити зв’язок із T3 Chat",
   "Could not load T3 Connect data.": "Не вдалося завантажити дані T3 Connect.",
   "Could not load T3 Connect environments": "Не вдалося завантажити середовища T3 Connect",
@@ -5276,7 +5280,9 @@ const catalog: MessageCatalog = {
   "Deleting…": "Видалення…",
   Deliveries: "Доставки",
   "Deliveries · {name}": "Доставки · {name}",
+  "Denied settling {title}": "Відхилено завершення: {title}",
   Deny: "Відхилити",
+  "Deny settling {title}": "Відхилити завершення: {title}",
   "Denying…": "Відхилення…",
   Deregister: "Скасувати реєстрацію",
   "Deregister server": "Скасувати реєстрацію сервера",
@@ -8337,6 +8343,7 @@ const catalog: MessageCatalog = {
   "No output.": "Немає виводу.",
   "No pairing links or client sessions.": "Немає посилань сполучення чи сеансів клієнтів.",
   "No patch available for this selection.": "Для цього вибору немає патча.",
+  "No pending settlement requests": "Немає запитів на завершення, що очікують розгляду",
   "no permission": "немає дозволу",
   "No plugins installed yet.": "Плагінів ще не встановлено.",
   "No plugins to install match “{query}”.":
@@ -10310,6 +10317,7 @@ const catalog: MessageCatalog = {
   "Request review from {login} team": "Запросити рев’ю від команди {login}",
   "Request sent to the agent": "Запит, що надсилається агентові",
   Requested: "Запрошено",
+  "Requested by {caller}": "Запит від {caller}",
   "Requested cancellation of": "Запитано скасування",
   "Requested changes": "Запитані зміни",
   "Requested deletion of": "Запитано видалення",
@@ -11284,6 +11292,7 @@ const catalog: MessageCatalog = {
     other: "Завершено {count} чату",
   },
   "Settled {time}": "Завершено {time}",
+  "Settled {title}": "Завершено: {title}",
   "Settled after handing back its result": "Завершено після передачі результату",
   "Settled after no activity": "Завершено через відсутність активності",
   "Settled by its agent": "Завершено його агентом",
@@ -11293,6 +11302,7 @@ const catalog: MessageCatalog = {
   "Settled when its agent-started work finished":
     "Завершено, коли робота, запущена агентом, закінчилася",
   "Settled when its pull request closed": "Завершено після закриття пул-реквесту",
+  "Settlement requests · {name}": "Запити на завершення · {name}",
   setup: "налаштування",
   Setup: "Налаштування",
   "Setup continues…": "Налаштування триває…",

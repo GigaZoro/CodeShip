@@ -132,6 +132,8 @@ export const WS_METHODS = {
   serverWatchRestartHold: "server.watchRestartHold",
   serverDrainForUpdate: "server.drainForUpdate",
   peerLinksList: "peerLinks.list",
+  listSettlementRequests: "peerLinks.listSettlementRequests",
+  decideSettlementRequest: "peerLinks.decideSettlementRequest",
   peerLinksLink: "peerLinks.link",
   peerLinksUnlink: "peerLinks.unlink",
   peerLinksAnswerRequest: "peerLinks.answerRequest",

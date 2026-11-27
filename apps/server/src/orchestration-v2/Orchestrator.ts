@@ -16366,6 +16366,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadShell(threadId)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
+      if (
+        limit.validateSettlement !== undefined &&
+        (command.type !== "thread.settle" ||
+          shell === null ||
+          !(yield* limit.validateSettlement(shell)))
+      ) {
+        return yield* new OrchestratorCommandRejectedError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The settlement proposal expired or its target or access changed.",
+        });
+      }
     }
 
     const committedOrResult = yield* Effect.scoped(

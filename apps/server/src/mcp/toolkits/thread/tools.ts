@@ -40,6 +40,7 @@ import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import { SettlementRequests } from "../../../peer/SettlementRequests.ts";
 
 const runningChildrenField = {
   runningChildren: Schema.optional(
@@ -104,6 +105,20 @@ const queueEntry = Schema.Struct({
   queuedRunId: RunId,
   text: Schema.String,
   truncated: Schema.Boolean,
+});
+const RequestSettlementTool = Tool.make("t3_request_settlement", {
+  ...commandTool,
+  description:
+    "When the link boundary prevents settling another idle chat, ask a user on the destination to review that one settlement in Machines & access. Returns the request status. Only the user can approve or deny.",
+  parameters: Schema.Struct({
+    threadId: ThreadId,
+    environmentId: OrchestratorMcpEnvironmentTarget,
+  }),
+  success: Schema.Struct({
+    requestId: Schema.String,
+    status: Schema.Literals(["pending", "approved", "denied", "processing", "stale"]),
+  }),
+  dependencies: [...commandTool.dependencies, SettlementRequests],
 });
 const QUEUE_READ_ACTIONS = ["list", "read"] as const;
 const QueueTool = Tool.make("t3_queue", {
@@ -282,6 +297,7 @@ export const ThreadToolkit = Toolkit.make(
   ThreadConfigureTool,
   ThreadTransferTool,
   ThreadOrganizeTool,
+  RequestSettlementTool,
   PendingRequestTool,
   QueueTool,
 );

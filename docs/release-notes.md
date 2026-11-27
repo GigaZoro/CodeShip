@@ -1,3 +1,7 @@
+## 2026-12-01 — Review a linked agent’s settlement request
+
+- In Machines & access or mobile Connections, review the caller and exact chat before approving or denying a one-time settlement.
+
 ## 2026-11-30 — Running tools shimmer without repainting, and streamed text fades in faster
 
 - A running tool's label in the chat now uses the same light sweep as Thinking, which the GPU moves without repainting the text. The old label shine repainted the row on every step for as long as a tool stayed silent. Reduced motion keeps the row still, and calm status colours show its label at full contrast without the sweep.

@@ -16,7 +16,18 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
     // Listing probes every linked environment, so a list stays fresh briefly.
     staleTimeMs: 10_000,
   });
+  const settlements = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:peer-links:settlements",
+    tag: WS_METHODS.listSettlementRequests,
+  });
   return {
+    settlements,
+    decideSettlement: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:peer-links:decide-settlement",
+      tag: WS_METHODS.decideSettlementRequest,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => registry.refresh(settlements({ environmentId, input: {} }))),
+    }),
     list,
     link: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:peer-links:link",

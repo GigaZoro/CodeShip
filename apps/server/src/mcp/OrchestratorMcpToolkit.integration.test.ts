@@ -72,6 +72,7 @@ import * as ReviewAssignmentRegistry from "./ReviewAssignmentRegistry.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinkBack from "../peer/PeerLinkBack.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
+import { SettlementRequests } from "../peer/SettlementRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as SharedSettings from "../sharedSettings/SharedSettings.ts";
@@ -240,6 +241,7 @@ const layerUnreachedServices = Layer.mergeAll(
   layerUnusedScheduledTaskStub,
   Layer.mock(PeerForwarding.PeerForwarding)({}),
   Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+  Layer.mock(SettlementRequests)({}),
   Layer.mock(PeerLinkBack.PeerLinkBack)({}),
   Layer.mock(SharedSettings.SharedSettings)({}),
   Layer.mock(PeerLinks.PeerLinks)({}),
