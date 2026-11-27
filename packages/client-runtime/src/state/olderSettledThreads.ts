@@ -268,8 +268,10 @@ export function settledShelfListPredicate(frontier: OrchestrationV2OlderSettledC
   return predicate;
 }
 
-/** Raw rows held before the cut, including those a shelf hides. */
-/** Older settled threads the client accounts for: rows it holds, and others that nest elsewhere. */
+/**
+ * Older settled threads the client accounts for: raw rows held before the cut, including those a
+ * shelf hides, and omitted delegates its lists nest under their parent.
+ */
 function heldOlderSettledCounts(
   held: ReadonlyArray<OlderSettledRow>,
   beforeMs: number,
