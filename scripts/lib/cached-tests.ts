@@ -206,6 +206,23 @@ const testEnv = [
   "COMPOSE_*",
   "PLAYWRIGHT_*",
   "VP_*",
+  // Transient per-invocation and shim-injected Vite+ runner metadata (for example,
+  // VP_PATH_INJECTED_TOOLS differs between `vp run` and direct `node` invocations) that does not
+  // affect test behavior. Actual PATH, Node runtime, and installed Vite+ version are already keyed
+  // via T3_CHECK_CHANGED_TEST_PATH, T3_CHECK_CHANGED_TEST_RUNTIME, and T3_CHECK_CHANGED_TEST_INSTALL.
+  "!VP_RUN",
+  "!VP_PATH_INJECTED_TOOLS",
+  "!VP_CLI_BIN",
+  "!VP_RAW_SUBCOMMAND",
+  "!VP_USER_AGENT",
+  "!VP_PACKAGE_NAME",
+  "!VP_RUN_IPC_NAME",
+  "!VP_RUN_NODE_CLIENT_PATH",
+  "!VP_RUN_CONCURRENCY_LIMIT",
+  "!VP_TOOL_RECURSION",
+  "!VP_SHIM_TOOL",
+  "!VP_EMIT_MILESTONES",
+  "!VP_RESOLVING_CONFIG_METADATA",
   "*_TOKEN",
   "LC_*",
   "NODE_ENV",
