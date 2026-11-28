@@ -43,6 +43,16 @@ vi.mock(import("./office/WordDocument"), async () => {
   };
 });
 
+// Vite serves the worker module through its transform with an inline source map (6.8 MB for
+// a 1.3 MB file), which dominated PDF tests under CPU contention. A blob of the raw file is the
+// same code without the dev-server cost.
+vi.mock(import("pdfjs-dist/build/pdf.worker.min.mjs?url"), async () => {
+  const { default: source } = await import("pdfjs-dist/build/pdf.worker.min.mjs?raw");
+  return {
+    default: URL.createObjectURL(new Blob([source], { type: "text/javascript" })),
+  };
+});
+
 import { getClientSettings } from "~/hooks/useSettings";
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
 import LargeTextViewer from "./LargeTextViewer";
@@ -2479,7 +2489,7 @@ async function workspacePdfPreview() {
     assetUrlState.mockReturnValue({
       _tag: "Success",
       url: `${src}#preview`,
-      expiresAt: Date.now() + 3_600_000,
+      expiresAt: 0,
     });
     return (
       <div className="flex h-[600px] w-[320px]">
@@ -2580,17 +2590,25 @@ it("keeps fit width and scroll after reloading a workspace PDF", async () => {
   });
 });
 
-it("keeps first-page zoom on reload and resets the view when switching to another PDF", async () => {
+it("keeps first-page zoom after reloading a workspace PDF", async () => {
+  using fixture = await workspacePdfPreview();
+  const { preview, urls } = fixture;
+  await using screen = await render(preview(urls.original, "one"));
+  await expect.element(screen.getByText("1 / 3 pages", { exact: true })).toBeVisible();
+  await screen.getByRole("button", { name: "Zoom in", exact: true }).click();
+  const firstPageZoom = screen.container.textContent!.match(/\d+%/)![0];
+  await screen.rerender(preview(urls.original, "first-page"));
+  await expect.element(screen.getByText("1 / 3 pages", { exact: true })).toBeVisible();
+  await pdfWaitFor(() => expect(screen.container.textContent).toContain(firstPageZoom));
+});
+
+it("resets workspace PDF view when switching to another file", async () => {
   using fixture = await workspacePdfPreview();
   const { preview, urls } = fixture;
   await using screen = await render(preview(urls.original, "one"));
   await expect.element(screen.getByText("1 / 3 pages", { exact: true })).toBeVisible();
   const { region } = pdfScroll(screen);
   await screen.getByRole("button", { name: "Zoom in", exact: true }).click();
-  const firstPageZoom = screen.container.textContent!.match(/\d+%/)![0];
-  await screen.rerender(preview(urls.original, "first-page"));
-  await expect.element(screen.getByText("1 / 3 pages", { exact: true })).toBeVisible();
-  await pdfWaitFor(() => expect(screen.container.textContent).toContain(firstPageZoom));
   await screen.getByRole("button", { name: "Next page", exact: true }).click();
   await pdfWaitFor(() => expect(screen.container.textContent).toContain("2 / 3 pages"));
   await screen.rerender(preview(urls.original, "one", "/repo/another.pdf"));
@@ -2602,7 +2620,7 @@ it("keeps first-page zoom on reload and resets the view when switching to anothe
   });
 });
 
-it("clamps workspace PDF scroll when pages shrink or disappear", async () => {
+it("clamps workspace PDF scroll when a page shrinks", async () => {
   using fixture = await workspacePdfPreview();
   const { preview, urls } = fixture;
   await using screen = await render(preview(urls.original, "one"));
@@ -2625,6 +2643,15 @@ it("clamps workspace PDF scroll when pages shrink or disappear", async () => {
     expect(offset(2)).toBeGreaterThan(0);
     expect(offset(2)).toBeLessThan(canvas(2).getBoundingClientRect().height);
   });
+});
+
+it("clamps workspace PDF page when pages disappear", async () => {
+  using fixture = await workspacePdfPreview();
+  const { preview, urls } = fixture;
+  await using screen = await render(preview(urls.original, "one"));
+  await expect.element(screen.getByText("1 / 3 pages", { exact: true })).toBeVisible();
+  await screen.getByRole("button", { name: "Next page", exact: true }).click();
+  await expect.element(screen.getByText("2 / 3 pages", { exact: true })).toBeVisible();
   await screen.rerender(preview(urls.shorter, "three"));
   await expect.element(screen.getByText("2 / 2 pages", { exact: true })).toBeVisible();
   await pdfWaitFor(() => {

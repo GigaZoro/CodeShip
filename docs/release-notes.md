@@ -1,3 +1,8 @@
+## 2026-11-29 — PDF previews reuse a shared worker and workspace PDF tests stay fast under load
+
+- PDF previews now reuse a single `pdf.js` worker across document opens and auto-reloads (with automatic idle teardown and reset on load timeout), eliminating repeated worker cold starts when switching or editing PDFs.
+- Maintainers: `AttachmentFilePreview.browser.test.tsx` now serves the raw `pdf.js` worker blob without Vite's inline source-map transform and splits the remaining multi-reload workspace PDF scenarios into focused cases so every PDF browser test stays well under the 30 s limit under load.
+
 ## 2026-11-29 — Pre-push Windows check:changed gate in landing-turn
 
 - Maintainers: `landing-turn.cjs land` now pushes the rebased tree to a temporary `refs/heads/landing-win-check/*` ref, dispatches `.github/workflows/windows-check-fork.yml` (`workflow_dispatch` with `ref` and `base` inputs) alongside the local `check:changed`, waits for Windows to pass before pushing to `main`, refuses the push on failure, and deletes the temporary ref. The post-push `main` trigger stays as a backstop for pushes outside the turn.
