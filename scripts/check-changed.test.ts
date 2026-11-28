@@ -2983,6 +2983,8 @@ function cachedGroupFixture() {
       test: {
         include: ["**/*.test.ts"],
         pool: "threads",
+        // The outer test bounds the run; vitest's 5 s default fails fixture tests that start git under load.
+        testTimeout: 0,
         maxWorkers: Number(process.env.T3CODE_TEST_MAX_WORKERS) || undefined,
         setupFiles: [${JSON.stringify(providerEnv)}],
       },
@@ -3157,6 +3159,8 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       test: {
         include: ["**/*.test.ts"],
         pool: "threads",
+        // The outer test bounds the run; vitest's 5 s default fails fixture tests that start git under load.
+        testTimeout: 0,
         maxWorkers: Number(process.env.T3CODE_TEST_MAX_WORKERS) || undefined,
         setupFiles: [${JSON.stringify(providerEnv)}],
       },

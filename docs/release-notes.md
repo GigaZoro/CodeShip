@@ -1,3 +1,7 @@
+## 2026-11-28 — check:changed fixture tests no longer time out under load
+
+- For people who work on T3.CodeShip: the fixture projects in `scripts/check-changed.test.ts` ran their tests with vitest's 5-second default, so a fixture that clones a checkout timed out on a busy machine and failed the landing check. They now run under the outer test's timeout only.
+
 ## 2026-11-28 — Auto worker selection and linked task roles
 
 - Auto takes account of the context a native worker needs when selecting its model and effort. Workers that need the full conversation inherit the coordinator’s settings.
