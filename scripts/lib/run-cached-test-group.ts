@@ -9,11 +9,62 @@ import {
   createCLI,
   startVitest,
   type Reporter,
+  type TestCase,
   type TestModule,
   type TestSpecification,
 } from "vite-plus/test/node";
-import { CHECKOUT_HEAD_ENV } from "./cached-tests.ts";
+import { CHECKOUT_HEAD_ENV, relativeTestPath } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
+
+export const SLOW_TEST_TIMEOUT_RATIO = 0.25;
+export const SLOW_TEST_MARKER = "__T3_SLOW_TEST__=";
+
+export interface SlowPassingTest {
+  readonly file: string;
+  readonly name: string;
+  readonly durationMs: number;
+  readonly timeoutMs: number;
+}
+
+export function effectiveTestTimeoutMs(
+  testTimeout: number | undefined,
+  projectTestTimeout: number | undefined,
+): number | undefined {
+  const raw = testTimeout ?? projectTestTimeout;
+  return raw !== undefined && Number.isFinite(raw) && raw > 0 ? raw : undefined;
+}
+
+export function classifySlowPassingTest(input: {
+  readonly state: string;
+  readonly file: string;
+  readonly name: string;
+  readonly durationMs: number | undefined;
+  readonly timeoutMs: number | undefined;
+}): SlowPassingTest | undefined {
+  if (input.state !== "passed") return undefined;
+  const { durationMs, timeoutMs } = input;
+  if (
+    durationMs === undefined ||
+    timeoutMs === undefined ||
+    !Number.isFinite(durationMs) ||
+    !Number.isFinite(timeoutMs) ||
+    durationMs < 0 ||
+    timeoutMs <= 0
+  ) {
+    return undefined;
+  }
+  if (durationMs <= timeoutMs * SLOW_TEST_TIMEOUT_RATIO) return undefined;
+  return {
+    file: input.file,
+    name: input.name,
+    durationMs,
+    timeoutMs,
+  };
+}
+
+export function formatSlowTestMarker(test: SlowPassingTest): string {
+  return `${SLOW_TEST_MARKER}${JSON.stringify(test)}`;
+}
 
 const checkout = NodePath.resolve(import.meta.dirname, "../..");
 // GIT_DIR and its kin reach trace2 as def_param events, which name a repository Git may open
@@ -464,6 +515,7 @@ async function runCachedTestGroup(args: string[]) {
   let scheduled: string[] = [];
   const active = new Map<string, string>();
   const finished = new Set<string>();
+  const slowTests = new Map<string, SlowPassingTest>();
   let ambiguousModule: string | undefined;
   let completed = false;
   const member = (file: string) => requested.has(NodePath.resolve(file));
@@ -476,6 +528,24 @@ async function runCachedTestGroup(args: string[]) {
     if (previous !== undefined && previous !== key) ambiguousModule ??= spec.moduleId;
     finished.delete(key);
     active.set(spec.taskId, key);
+  }
+  function observeTestCase(test: TestCase) {
+    if (!member(test.module.moduleId)) return;
+    const relative = relativeTestPath(checkout, test.module.moduleId);
+    const file =
+      relative.startsWith("..") || NodePath.isAbsolute(relative)
+        ? test.module.relativeModuleId
+        : relative;
+    const key = JSON.stringify([test.project.name, file, test.id]);
+    const slow = classifySlowPassingTest({
+      state: test.result().state,
+      file,
+      name: test.fullName,
+      durationMs: test.diagnostic()?.duration,
+      timeoutMs: effectiveTestTimeoutMs(test.options.timeout, test.project.config.testTimeout),
+    });
+    if (slow !== undefined) slowTests.set(key, slow);
+    else slowTests.delete(key);
   }
   const observer: Reporter = {
     onInit(vitest) {
@@ -498,6 +568,7 @@ async function runCachedTestGroup(args: string[]) {
     },
     onTestModuleQueued: observeModule,
     onTestModuleCollected: observeModule,
+    onTestCaseResult: observeTestCase,
     onTestModuleEnd(module) {
       const spec = module.toTestSpecification();
       const key = identity(spec);
@@ -514,6 +585,12 @@ async function runCachedTestGroup(args: string[]) {
         ambiguousModule === undefined &&
         (scheduled.length > 0 || allowExcluded) &&
         scheduled.every((key) => finished.has(key));
+      if (allowExcluded && slowTests.size > 0) {
+        process.stdout.write("\n");
+        for (const slow of slowTests.values()) {
+          process.stdout.write(`${formatSlowTestMarker(slow)}\n`);
+        }
+      }
     },
   };
   let context: Awaited<ReturnType<typeof startVitest>> | undefined;

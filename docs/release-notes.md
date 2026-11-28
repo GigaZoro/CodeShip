@@ -1,3 +1,9 @@
+## 2026-11-29 — Faster, fairer `check:changed` runs with slow-test reporting and Windows fixture safety
+
+- Maintainers: `vp run check:changed` now stops pending and in-flight slow test and suite steps as soon as any fast static check (`format`, `lint`, `translations`, `knip`, `typecheck`, `release notes`, `unused patches`, `third-party licenses`, `graphql`, or `server loads`) fails or times out, while letting sibling static checks finish (`--landing` still stops all steps at the first failure).
+- Maintainers: `check:changed` now orders waiting non-landing runs in FIFO order with SQLite-locked waiter markers (`ensureSqliteHeader`-initialized) so busy or late-arriving runs cannot starve older waiters while landing-turn priority still outranks normal runs.
+- Maintainers: `check:changed` now reports passing Vitest cases whose duration exceeds 25% of their effective test timeout in the summary across both uncached and cached runs, and fixes Windows `EISDIR` on copied `node_modules/vite-plus` junctions in `scripts/check-changed.test.ts`.
+
 ## 2026-11-29 — Windows session-host shutdown and cross-platform test fixes
 
 - Detached Windows session-host brokers now run from the system temp directory instead of holding a directory handle on the workspace folder, await child exit before closing the client connection, and remove their ready file prior to closing the client so workspace and temp directories can be deleted immediately after shutdown.
