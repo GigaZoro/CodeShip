@@ -798,6 +798,30 @@ export function restartDelegatedTasksNote(tasks: ReadonlyArray<RestartTask>): st
   return parts.length === 0 ? undefined : parts.join("\n\n");
 }
 
+/**
+ * A context compaction summary can drop delegated tasks or t3_command_run commands the thread
+ * still has open. List only unfinished work, newest first and bounded, so the agent uses their
+ * ids with task_status or task_cancel instead of delegating or running them again.
+ */
+export function compactionDelegatedTasksNote(
+  tasks: ReadonlyArray<RestartTask>,
+): string | undefined {
+  const open = tasks.filter((task) => isOrchestrationV2WorkActive(task.status));
+  const parts = [
+    restartTaskList(
+      "Note: this thread still has open delegated tasks. Use their ids with task_status or task_cancel instead of delegating them again:",
+      "delegated task",
+      open.filter((task) => task.command === undefined),
+    ),
+    restartTaskList(
+      "Note: this thread still has open commands started with t3_command_run. Each one's end wakes you, so do not run them again. Use their ids with task_status or task_cancel:",
+      "command",
+      open.filter((task) => task.command !== undefined),
+    ),
+  ].filter((part) => part !== undefined);
+  return parts.length === 0 ? undefined : parts.join("\n\n");
+}
+
 export function isRestartNoteContinuation(
   run: Pick<OrchestrationV2Run, "restartContinuationOfRunId">,
   runs: ReadonlyArray<OrchestrationV2Run>,
