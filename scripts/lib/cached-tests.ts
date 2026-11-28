@@ -42,6 +42,11 @@ export const darwinNativeProcessTests = [
 // shebang interpreter instead of continuing PATH search.
 const linuxNativeProcessTests = ["packages/shared/src/processGroup.test.ts"];
 
+/** Host-specific tests kept out of Vite+'s file tracker on macOS or Linux. */
+export const hostUncachedTests: ReadonlyArray<string> = [
+  ...new Set([...darwinNativeProcessTests, ...linuxNativeProcessTests]),
+];
+
 export function missingVitePlusTestEnv() {
   return Object.entries(vitePlusTestDefaults).filter(([name]) => process.env[name] === undefined);
 }
