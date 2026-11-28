@@ -190,6 +190,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as ServerSettings from "../serverSettings.ts";
 import {
   clientModeCeiling,
+  demandWithoutCaller,
   type McpInvocationScope,
   type McpThreadInvocationScope,
   requireThreadScope,
@@ -5262,7 +5263,9 @@ const make = Effect.gen(function* () {
             operation: "thread-send",
           }),
           threadId: input.threadId,
-          ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
+          ...(parent === undefined
+            ? { demandId: demandWithoutCaller(scope, "thread-send", input.threadId, messageId) }
+            : { senderThreadId: parent.thread.id }),
           messageId,
           text: input.message,
           attachments: [],

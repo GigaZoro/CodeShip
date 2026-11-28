@@ -573,6 +573,8 @@ interface ScheduledFire {
   readonly catchUp: boolean;
   /** What the task's run condition answered for this occurrence. */
   readonly check?: ScheduledTaskRunCheck;
+  /** How the machines sharing a one-machine task name this occurrence (`occurrenceSlot`). */
+  readonly oneMachineSlot?: string;
 }
 
 interface RunCheckInProgress {
@@ -2811,7 +2813,6 @@ export const layer = Layer.effect(
                           }),
                     ),
                   );
-        const demand: { readonly demandId?: string | null } = begun.demand;
         // Set only once the mark committed, so a rolled-back attempt's error path cannot finish a
         // delivered run it never took over.
         runRecordId = begun.runId;
@@ -2842,6 +2843,16 @@ export const layer = Layer.effect(
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = promptMessageId(fireKey);
+        // Every occurrence serves a demand: a retry or replay of it keeps the same one, and the
+        // machines sharing a one-machine task name it by its slot, so a takeover keeps it too.
+        const identity: { readonly demandId?: string | null } = begun.demand;
+        const demand = {
+          demandId:
+            identity.demandId ??
+            (fire?.oneMachineSlot === undefined
+              ? originalDemandId("scheduled-task", hereEnvironmentId, active.id, fireKey)
+              : originalDemandId("scheduled-task", active.id, "one", fire.oneMachineSlot)),
+        };
         const read = prefetched ?? (yield* readPrompt);
         // A scheduled read can wait minutes for the network, so check memory again afterwards.
         const shortAfterRead =
@@ -4580,7 +4591,7 @@ export const layer = Layer.effect(
           replaces: EnvironmentId | null,
           liveRunsElsewhere: SharedTaskPeerCheck.PeerCheckResult["liveRunsElsewhere"],
         ) {
-          const fire = { scheduledFor: occurrence, catchUp: catchingUp };
+          const fire = { scheduledFor: occurrence, catchUp: catchingUp, oneMachineSlot: slot };
           // The limit counts the task's runs that still work on every machine.
           // With its sharing, so the skip lands on the slot every copy runs.
           if (yield* skippedAtLiveRunLimit(shared, fire, liveRunsElsewhere)) return;

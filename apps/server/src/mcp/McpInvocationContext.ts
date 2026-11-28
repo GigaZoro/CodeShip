@@ -1,6 +1,7 @@
 import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { DemandId } from "@t3tools/contracts/orchestrationV2";
 import {
   McpCapabilityUnavailableError,
   PreviewAutomationUnavailableError,
@@ -18,6 +19,8 @@ import {
   THREAD_LINK_PROTOCOL,
   type ThreadLink,
 } from "@t3tools/shared/threadLinks";
+
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 
 const ALL_MCP_CAPABILITIES = [
   "preview",
@@ -64,6 +67,8 @@ export interface McpClientCaller {
   readonly narrowedTo?: ClientModes | undefined;
   /** The origin an outside client reached; its thread links open the web app there. */
   readonly webOrigin?: string | undefined;
+  /** The demand a peer link's calling agent serves (`T3-Demand`); what it starts here serves it too. */
+  readonly demandId?: string | undefined;
 }
 
 /**
@@ -73,6 +78,29 @@ export interface McpClientCaller {
  * `clientModeCeiling`), so a client gains nothing by sending a broad one.
  */
 export const MODE_LIMIT_HEADER = "t3-mode-limit";
+
+/**
+ * `T3-Demand: <demandId>` names the demand the agent calling through a peer link serves. Only a
+ * link's is taken, and a malformed one is dropped: attribution never refuses the work.
+ */
+export const DEMAND_HEADER = "t3-demand";
+
+const isDemandId = Schema.is(DemandId);
+
+export const withForwardedDemand = (
+  scope: McpInvocationScope,
+  header: string | undefined,
+): McpInvocationScope =>
+  scope.client?.linked === true && header !== undefined && isDemandId(header)
+    ? { ...scope, client: { ...scope.client, demandId: header } }
+    : scope;
+
+/**
+ * What work started with no calling thread to lend its run's demand (`withSenderDemand`) serves:
+ * the demand a link forwarded, or one of its own named by `key`.
+ */
+export const demandWithoutCaller = (scope: McpInvocationScope, ...key: string[]): string =>
+  scope.client?.demandId ?? originalDemandId(...key);
 
 export interface ClientModes {
   readonly runtimeMode: RuntimeMode;

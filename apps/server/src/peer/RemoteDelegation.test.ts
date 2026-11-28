@@ -58,6 +58,7 @@ import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -969,6 +970,7 @@ const makeLaptop = (
 const laptopScratchProject = ProjectId.make("project:laptop-scratch");
 const parentThreadId = ThreadId.make("thread:laptop-parent");
 const parentRunId = RunId.make("run:laptop-parent");
+const parentDemand = originalDemandId("message", parentThreadId, "message:seed-user:laptop-parent");
 const parentRootNode = NodeId.make("node:laptop-parent:root");
 const parentScope: McpInvocationContext.McpThreadInvocationScope = {
   environmentId: laptop.environmentId,
@@ -1070,6 +1072,7 @@ const seedParent = (
           providerInstanceId: instanceId,
           occurredAt: now,
           payload: {
+            demandId: parentDemand,
             id: parentRunId,
             threadId: parentThreadId,
             ordinal: 1,
@@ -1210,6 +1213,8 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
         threadId: parentThreadId,
         title: "Laptop parent",
       });
+      // ...and serving the demand the parent's run serves here.
+      expect((yield* Ref.get(thread.launched))?.initialMessage?.demandId).toBe(parentDemand);
       // A retry with the same key launches nothing new and records nothing new.
       const retried = yield* delegateToBox(a);
       expect(retried.taskId).toBe(delegated.taskId);

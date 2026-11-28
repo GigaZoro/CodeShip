@@ -37,8 +37,9 @@ import {
 } from "../cloud/updateDrain.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
-import { layerSharedTaskDependencies } from "./sharedTaskTestLayers.ts";
+import { HERE_ENVIRONMENT_ID, layerSharedTaskDependencies } from "./sharedTaskTestLayers.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -474,9 +475,16 @@ it.effect("dispatches exactly the rendered prompt and logs the delivery", () =>
         /^Review this PR: <(webhook-data-[0-9a-f]{12})>https:\/\/github\.com\/org\/repo\/pull\/45<\/\1>\n\nText between <\1> and <\/\1> was copied from the webhook request\./;
       const frame = framed.exec(launched.initialMessage?.text ?? "")?.[1];
       assert.isDefined(frame);
+      const deliveryId = result._tag === "accepted" ? result.deliveryId : "";
+      assert.equal(launched.commandId, `scheduled-task:${task.id}:webhook:${deliveryId}`);
       assert.equal(
-        launched.commandId,
-        `scheduled-task:${task.id}:webhook:${result._tag === "accepted" ? result.deliveryId : ""}`,
+        launched.initialMessage?.demandId,
+        originalDemandId(
+          "scheduled-task",
+          HERE_ENVIRONMENT_ID,
+          task.id,
+          `${task.id}:webhook:${deliveryId}`,
+        ),
       );
 
       const { deliveries } = yield* service.listWebhookDeliveries({

@@ -22,6 +22,12 @@
 - Maintainers: raised `scripts/lib/staged-test-cache.ts`'s shared test-cache partition limit from 256 MiB to 1 GiB so a single full-repo `check:changed` run (~320–380 MiB) no longer overflows on creation, compacted active `task_fingerprints`-referenced and newest `cache_entries` rows (up to half the limit) into the next generation on rollover instead of wiping to an empty database, and skipped rewriting identical rows during unseeded concurrent publishes.
 - Maintainers: excluded transient Vite+ shim and runner variables (`VP_RUN`, `VP_PATH_INJECTED_TOOLS`, `VP_CLI_BIN`, `VP_RAW_SUBCOMMAND`, `VP_USER_AGENT`, `VP_PACKAGE_NAME`, `VP_RUN_IPC_NAME`, `VP_RUN_NODE_CLIENT_PATH`, `VP_RUN_CONCURRENCY_LIMIT`, `VP_TOOL_RECURSION`, `VP_SHIM_TOOL`, `VP_EMIT_MILESTONES`, and `VP_RESOLVING_CONFIG_METADATA`) from `scripts/lib/cached-tests.ts`'s `VP_*` cache fingerprint so switching between `vp run` and direct `node` invocations no longer busts cached test groups.
 
+## 2026-11-28 — Usage from scheduled runs, agent launches and linked machines is charged to the work that caused it
+
+- Every scheduled run (fixed time, interval, one-time, webhook and **Run now**, in a new or a bound thread) now serves a demand of its own, so its model and token use count toward one piece of work. A retry of the same occurrence keeps that demand, and for a task shared to run on one machine, every machine names the same occurrence the same way.
+- Threads that `t3_thread_launch` starts and messages `t3_thread_send` delivers from outside any thread now start a demand of their own. A call from another linked environment's agent carries that agent's demand, so a task it delegates, and the branch name generated for it, are charged to the work that asked for them. A machine still on an older version starts its own demand there instead.
+- A compaction that runs before a thread's prompt cache expires counts toward the work of the run it compacts.
+
 ## 2026-11-28 — Open delegated tasks and commands stay visible after compaction
 
 - When Claude or Codex compacts a thread's context, the post-compaction hook now restores the thread's open delegated tasks and `t3_command_run` commands (with `taskId`, `childThreadId`, and status, newest first and bounded, excluding finished tasks and subagent compactions) so the agent can inspect or cancel them instead of duplicating the work.

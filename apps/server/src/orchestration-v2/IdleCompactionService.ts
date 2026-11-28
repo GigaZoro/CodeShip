@@ -97,6 +97,8 @@ export const make = Effect.gen(function* () {
           threadId,
           text: IDLE_COMPACTION_TEXT,
           attachments: [],
+          // It keeps that run's context cheap for what follows, so it serves the same demand.
+          demandSourceRunId: runId,
           createdBy: "agent",
           creationSource: "server",
           idleCompaction: "beforeCacheExpires",

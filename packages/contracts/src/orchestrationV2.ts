@@ -826,11 +826,12 @@ export const ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE = "prompt_not_sent";
 /** The provider refused the turn because the account's login no longer works; signing in again clears it. */
 export const AUTHENTICATION_FAILED_FAILURE_CODE = "authentication_failed";
 
+/** The original demand a piece of work serves, shared by everything done for it. */
+export const DemandId = Schema.String.check(Schema.isPattern(/^demand:[0-9a-f]{64}$/));
+
 export const OrchestrationV2Run = Schema.Struct({
   /** The original demand for this work. Historical runs can omit it. */
-  demandId: Schema.optional(
-    Schema.NullOr(Schema.String.check(Schema.isPattern(/^demand:[0-9a-f]{64}$/))),
-  ),
+  demandId: Schema.optional(Schema.NullOr(DemandId)),
   id: RunId,
   threadId: ThreadId,
   ordinal: PositiveInt,

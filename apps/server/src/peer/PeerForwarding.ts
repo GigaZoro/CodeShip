@@ -140,6 +140,25 @@ const make = Effect.gen(function* () {
     );
 
   /**
+   * The demand the calling agent's run serves, which the work it starts there is charged to
+   * (`T3-Demand`). A peer that predates the header ignores it and starts a demand of its own.
+   */
+  const callerDemand = (scope: Scope): Effect.Effect<string | undefined> => {
+    const threadId = scope.thread?.threadId;
+    return threadId === undefined
+      ? Effect.succeed(scope.client?.demandId)
+      : threads.getThreadRecords(threadId, ["runs"]).pipe(
+          Effect.map((records) => ThreadManagement.latestActiveRun(records)?.demandId ?? undefined),
+          Effect.catch((cause) =>
+            Effect.logWarning(
+              "Could not read the caller's demand; the linked environment starts its own",
+              { threadId, cause },
+            ).pipe(Effect.as(undefined)),
+          ),
+        );
+  };
+
+  /**
    * Every caller here reaches the peer as the one link session, so a retry
    * key is scoped to its caller before it leaves: two agents here reusing a
    * key never collide there, and one agent retrying gets its first result.
@@ -158,8 +177,12 @@ const make = Effect.gen(function* () {
     success: Schema.Top,
     environmentId: EnvironmentId,
     params: unknown,
-    ignorableArguments?: ReadonlyArray<string>,
+    extra: {
+      readonly ignorableArguments?: ReadonlyArray<string> | undefined;
+      readonly demandId?: string | undefined;
+    } = {},
   ) {
+    const { ignorableArguments, demandId } = extra;
     const limits = yield* callerLimits(scope);
     const encoded = (yield* Schema.encodeUnknownEffect(parameters as Schema.Encoder<unknown>)(
       params,
@@ -180,6 +203,7 @@ const make = Effect.gen(function* () {
       tool: toolName,
       arguments: args,
       limits,
+      ...(demandId === undefined ? {} : { demandId }),
       success: success as Schema.Decoder<A>,
       ...(ignorableArguments === undefined ? {} : { ignorableArguments }),
       deadline: Object.hasOwn(TOOL_REQUEST_DEADLINES, toolName)
@@ -282,14 +306,16 @@ const make = Effect.gen(function* () {
           environmentId,
           params as OrchestratorMcpThreadWaitInput,
         ) as Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure>)
-      : forward(
-          scope,
-          tool.name,
-          tool.parametersSchema,
-          tool.successSchema,
-          environmentId,
-          params,
-          ignorableArguments,
+      : Effect.flatMap(callerDemand(scope), (demandId) =>
+          forward<Tool.Success<typeof tool>>(
+            scope,
+            tool.name,
+            tool.parametersSchema,
+            tool.successSchema,
+            environmentId,
+            params,
+            { ignorableArguments, demandId },
+          ),
         );
     return Effect.andThen(requireEnabled, forwarded);
   };

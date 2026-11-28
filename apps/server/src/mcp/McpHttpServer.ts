@@ -237,7 +237,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     }
     const asked = withModeLimit(invocation, request);
     if (asked === undefined) return invalidModeLimit;
-    const limited = McpInvocationContext.withRuntimeModeCeiling(asked, runtimeModeCeiling);
+    const limited = McpInvocationContext.withForwardedDemand(
+      McpInvocationContext.withRuntimeModeCeiling(asked, runtimeModeCeiling),
+      request.headers[McpInvocationContext.DEMAND_HEADER],
+    );
     const linkedEnvironments = yield* linksEnabled;
     if (limited.client?.linked === true && !linkedEnvironments) return linkedEnvironmentsOff;
     return yield* httpEffect.pipe(

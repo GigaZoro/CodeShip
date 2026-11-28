@@ -1635,7 +1635,12 @@ it.effect.each([
             ...input,
             commandId: null,
             threadId: null,
-            initialMessage: { ...input.initialMessage, messageId: null, scheduledTaskId: null },
+            initialMessage: {
+              ...input.initialMessage,
+              messageId: null,
+              scheduledTaskId: null,
+              demandId: null,
+            },
           });
           const byTask = (id: string) =>
             launched.find((input) => input.initialMessage?.scheduledTaskId === id)!;

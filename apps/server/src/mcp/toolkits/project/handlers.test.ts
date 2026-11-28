@@ -33,6 +33,7 @@ import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import { originalDemandId } from "../../../orchestration-v2/demandId.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../../../resourceTelemetry/MemoryAdmission.ts";
@@ -84,7 +85,10 @@ const clientLaunchHarness = (input: {
   readonly overrideModel?: ModelSelection;
   readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
   readonly onLaunch?: (launch: ThreadLaunch.ThreadLaunchInput) => Effect.Effect<void>;
-  readonly client?: Pick<McpInvocationContext.McpClientCaller, "linked" | "narrowedTo">;
+  readonly client?: Pick<
+    McpInvocationContext.McpClientCaller,
+    "linked" | "narrowedTo" | "demandId"
+  >;
   readonly launchShell?: (
     shell: OrchestrationV2ThreadShell,
     read: "lookup" | "result",
@@ -351,6 +355,14 @@ it.effect(
       });
       expect(belowCeiling.launched[0]?.runtimeMode).toBe("approval-required");
       expect(belowCeiling.launched[0]?.initialMessage?.senderThreadId).toBeUndefined();
+      // A client outside any thread serves no earlier work, so its launch starts a demand.
+      expect(belowCeiling.launched[0]?.initialMessage?.demandId).toBe(
+        originalDemandId(
+          "thread-launch",
+          belowCeiling.launched[0]!.threadId!,
+          belowCeiling.launched[0]!.initialMessage!.messageId!,
+        ),
+      );
 
       const aboveCeiling = yield* launchWith("auto-accept-edits", "full-access", {
         title: "Fix",
@@ -598,9 +610,10 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const laptopDemand = originalDemandId("message", "thread:laptop", "message:laptop");
       const { projectId, dependencies } = clientLaunchHarness({
         runtimeModeCeiling: "full-access",
-        client: { linked: true },
+        client: { linked: true, demandId: laptopDemand },
         launched,
         providers: [codexWithEffort],
       });
@@ -659,6 +672,11 @@ it.effect(
       yield* launchWith("delegate:inherited", ["reasoningEffort", "serviceTier"]);
       expect(launched).toHaveLength(2);
       expect(launched[1]?.modelSelection).toEqual(launched[0]?.modelSelection);
+      // The delegated task serves the demand its parent's turn on the laptop serves.
+      expect(launched.map((launch) => launch.initialMessage?.demandId)).toEqual([
+        laptopDemand,
+        laptopDemand,
+      ]);
 
       // A link from before options were marked names none, so each counts as inherited.
       expect(yield* launchWith("delegate:older")).toMatchObject({
@@ -1046,6 +1064,9 @@ it.effect(
         .pipe(Stream.unwrap, Stream.runCollect);
 
       const [launch] = launched;
+      // The thread service gives it the demand the caller's own turn serves.
+      expect(launch?.initialMessage).toMatchObject({ senderThreadId: callerThreads[0]!.shell.id });
+      expect(launch?.initialMessage?.demandId).toBeUndefined();
       const sent = launch?.initialMessage?.attachments ?? [];
       const segment = toSafeThreadAttachmentSegment(launch?.threadId ?? "");
       expect(sent.map(({ name }) => name)).toEqual(["screenshot.png", "spec.pdf", "upload.png"]);

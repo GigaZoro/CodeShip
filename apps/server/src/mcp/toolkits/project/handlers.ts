@@ -426,7 +426,16 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 : {
                     initialMessage: {
                       messageId,
-                      ...(caller === undefined ? {} : { senderThreadId: caller.id }),
+                      ...(caller === undefined
+                        ? {
+                            demandId: McpInvocationContext.demandWithoutCaller(
+                              scope,
+                              "thread-launch",
+                              threadId,
+                              messageId,
+                            ),
+                          }
+                        : { senderThreadId: caller.id }),
                       text: input.message ?? "",
                       attachments,
                     },

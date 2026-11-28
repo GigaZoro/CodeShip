@@ -57,6 +57,7 @@ import * as Stream from "effect/Stream";
 
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -7667,6 +7668,46 @@ describe("OrchestratorMcpService thread lookup", () => {
               Effect.succeed({ threadId: launched.id, run: null, timedOut: false }),
           }),
         ),
+      );
+    }),
+  );
+
+  it.effect("starts a demand of its own for work a client outside any thread sends", () =>
+    Effect.gen(function* () {
+      const sent = yield* Ref.make(0);
+      const inputs: Array<ThreadManagementService.ThreadManagementSendInput> = [];
+      const forwardedDemand = originalDemandId("message", "thread:laptop", "message:laptop");
+      const send = (scope: McpInvocationScope, clientRequestId: string) =>
+        Effect.gen(function* () {
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* mcp.sendToThread(scope, {
+            threadId: launched.id,
+            message: "hello",
+            clientRequestId,
+          });
+        }).pipe(
+          Effect.provide(
+            service([launched], sent, {
+              getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(launched)),
+              sendToThread: (input) =>
+                Effect.sync(() => {
+                  inputs.push(input);
+                  return {
+                    run: { id: RunId.make("run:client-send"), status: "running" },
+                    delivery: "started",
+                  } as never;
+                }),
+            }),
+          ),
+        );
+      const own = yield* send(client, "send-own");
+      yield* send(
+        { ...client, client: { ...client.client!, linked: true, demandId: forwardedDemand } },
+        "send-linked",
+      );
+      assert.deepEqual(
+        inputs.map((input) => input.demandId),
+        [originalDemandId("thread-send", launched.id, own.messageId), forwardedDemand],
       );
     }),
   );
