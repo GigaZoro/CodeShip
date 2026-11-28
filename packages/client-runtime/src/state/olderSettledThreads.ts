@@ -43,6 +43,8 @@ export interface OlderSettledFolder {
 export interface OlderSettled {
   readonly before: string;
   readonly beforeMs: number;
+  /** Shell sequence the counts reflect, when read from an environment shell. */
+  readonly asOfSequence?: number;
   readonly counts: ReadonlyMap<ProjectId, number>;
   /** The filed ones by folder key, or null when the server cannot read older threads by folder. */
   readonly folders: ReadonlyMap<string, OlderSettledFolder> | null;
@@ -270,12 +272,14 @@ export function settledShelfListPredicate(frontier: OrchestrationV2OlderSettledC
 
 /**
  * Older settled threads the client accounts for: raw rows held before the cut, including those a
- * shelf hides, and omitted delegates its lists nest under their parent.
+ * shelf hides, omitted delegates its lists nest under their parent, and removed older rows still
+ * counted in the server's last snapshot until the debounced count refresh catches up.
  */
 function heldOlderSettledCounts(
   held: ReadonlyArray<OlderSettledRow>,
   beforeMs: number,
-  nested: ReadonlyArray<OrchestrationV2OmittedSidebarDelegate> = [],
+  nested: ReadonlyArray<readonly [ThreadId, OrchestrationV2OmittedSidebarDelegate]> = [],
+  removed: Iterable<{ readonly projectId: ProjectId; readonly folder: string | null }> = [],
 ) {
   const counts = new Map<ProjectId, number>();
   const folders = new Map<string | null, Map<ProjectId, number>>();
@@ -292,10 +296,11 @@ function heldOlderSettledCounts(
     if (isOlderSettledThreadShell(thread, beforeMs))
       add(thread.projectId, threadFolderKeyOf(thread.folder));
   }
-  for (const delegate of nested) {
+  for (const [, delegate] of nested) {
     if (DateTime.toEpochMillis(delegate.settledAt) < beforeMs)
       add(delegate.projectId, threadFolderKeyOf(delegate.folder));
   }
+  for (const entry of removed) add(entry.projectId, entry.folder);
   return { counts, folders };
 }
 
@@ -532,7 +537,7 @@ export function createOlderSettledThreadAtoms<R, ER, E>(
   /** Older settled chats the client does not hold that its lists show under a parent. */
   nestedOmittedAtom: (
     environmentId: EnvironmentId,
-  ) => Atom.Atom<ReadonlyArray<OrchestrationV2OmittedSidebarDelegate>>,
+  ) => Atom.Atom<ReadonlyArray<readonly [ThreadId, OrchestrationV2OmittedSidebarDelegate]>>,
 ) {
   const shellStateValue = (state: AsyncResult.AsyncResult<EnvironmentShellState, E>) =>
     AsyncResult.getOrElse(state, () => null);
@@ -590,10 +595,15 @@ export function createOlderSettledThreadAtoms<R, ER, E>(
       const snapshot = state === null ? null : Option.getOrNull(state.snapshot);
       const cut = snapshot?.olderSettled;
       if (state === null || snapshot === null || cut === undefined) return null;
-      if (fromSnapshot?.before !== cut.before || state.generation !== generation) {
+      if (
+        fromSnapshot?.before !== cut.before ||
+        fromSnapshot.asOfSequence !== cut.asOfSequence ||
+        state.generation !== generation
+      ) {
         fromSnapshot = {
           before: cut.before,
           beforeMs: DateTime.toEpochMillis(DateTime.makeUnsafe(cut.before)),
+          asOfSequence: cut.asOfSequence,
           ...snapshotOlderCounts(cut),
         };
       }
@@ -620,7 +630,7 @@ export function createOlderSettledThreadAtoms<R, ER, E>(
       );
       if (read !== null && read !== lastReadPage) {
         lastReadPage = read;
-        lastRead = { ...fromSnapshot, ...olderCountsOf(read) };
+        lastRead = { ...fromSnapshot, asOfSequence: read.snapshotSequence, ...olderCountsOf(read) };
       }
       return lastRead ?? fromSnapshot;
     }).pipe(Atom.withLabel(`environment-older-settled:${environmentId}`));
@@ -701,25 +711,140 @@ export function createOlderSettledThreadAtoms<R, ER, E>(
 
   const heldCountsAtom = Atom.family((environmentId: EnvironmentId) => {
     const beforeMsAtom = Atom.map(olderSettledAtom(environmentId), (older) => older?.beforeMs);
+    const asOfSequenceAtom = Atom.map(
+      olderSettledAtom(environmentId),
+      (older) => older?.asOfSequence ?? 0,
+    );
+    const generationAtom = Atom.map(
+      shellStateAtom(environmentId),
+      (state) => shellStateValue(state)?.generation ?? -1,
+    );
+    const removedAtAtom = Atom.map(
+      shellStateAtom(environmentId),
+      (state) => shellStateValue(state)?.removedAt,
+    );
+    const pendingRemoved = new Map<
+      ThreadId,
+      { readonly sequence: number; readonly projectId: ProjectId; readonly folder: string | null }
+    >();
+    const supersededRemovals = new Map<ThreadId, number>();
     let previous: {
       readonly held: ReadonlyArray<OlderSettledRow>;
-      readonly nested: ReadonlyArray<OrchestrationV2OmittedSidebarDelegate>;
+      readonly nested: ReadonlyArray<readonly [ThreadId, OrchestrationV2OmittedSidebarDelegate]>;
       readonly beforeMs: number;
+      readonly asOfSequence: number;
+      readonly generation: number;
+      readonly removedAt: ReadonlyMap<ThreadId, number> | undefined;
       readonly counts: ReturnType<typeof heldOlderSettledCounts>;
     } | null = null;
     return Atom.make((get) => {
       const beforeMs = get(beforeMsAtom);
-      if (beforeMs === undefined) return null;
+      if (beforeMs === undefined) {
+        pendingRemoved.clear();
+        supersededRemovals.clear();
+        previous = null;
+        return null;
+      }
+      const asOfSequence = get(asOfSequenceAtom);
+      const generation = get(generationAtom);
+      const removedAt = get(removedAtAtom);
       const held = get(heldThreadsAtom(environmentId));
       const nested = get(nestedOmittedAtom(environmentId));
-      previous =
+      if (
         previous !== null &&
-        previous.beforeMs === beforeMs &&
+        (previous.generation !== generation || previous.beforeMs !== beforeMs)
+      ) {
+        pendingRemoved.clear();
+        supersededRemovals.clear();
+        previous = null;
+      }
+      if (
+        previous !== null &&
+        previous.nested === nested &&
+        previous.removedAt === removedAt &&
+        (previous.asOfSequence === asOfSequence || pendingRemoved.size === 0) &&
+        sameOlderSettledMembership(previous.held, held, beforeMs)
+      ) {
+        previous = { ...previous, held, asOfSequence };
+        return previous.counts;
+      }
+      const currentIds = new Set<ThreadId>();
+      for (const thread of held) currentIds.add(thread.id);
+      for (const [id] of nested) currentIds.add(id);
+      let pendingChanged = false;
+      for (const [id, entry] of pendingRemoved) {
+        if (entry.sequence <= asOfSequence || currentIds.has(id)) {
+          pendingRemoved.delete(id);
+          pendingChanged = true;
+        }
+      }
+      for (const [id, sequence] of supersededRemovals) {
+        if (sequence <= asOfSequence) supersededRemovals.delete(id);
+      }
+      if (removedAt !== undefined && removedAt.size > 0) {
+        const previousIds = previous === null ? null : new Set<ThreadId>();
+        if (previous !== null && previousIds !== null) {
+          for (const thread of previous.held) previousIds.add(thread.id);
+          for (const [id] of previous.nested) previousIds.add(id);
+        }
+        for (const id of currentIds) {
+          if (previousIds === null || !previousIds.has(id)) {
+            const removedSequence = removedAt.get(id);
+            if (removedSequence !== undefined) supersededRemovals.set(id, removedSequence);
+          }
+        }
+        if (previous !== null) {
+          const recordIfRemoved = (
+            id: ThreadId,
+            projectId: ProjectId,
+            folder: string | null | undefined,
+          ) => {
+            if (currentIds.has(id)) return;
+            const removedSequence = removedAt.get(id);
+            if (
+              removedSequence === undefined ||
+              removedSequence <= asOfSequence ||
+              supersededRemovals.get(id) === removedSequence
+            ) {
+              return;
+            }
+            const folderKey = threadFolderKeyOf(folder);
+            const existing = pendingRemoved.get(id);
+            if (
+              existing === undefined ||
+              existing.sequence !== removedSequence ||
+              existing.projectId !== projectId ||
+              existing.folder !== folderKey
+            ) {
+              pendingRemoved.set(id, {
+                sequence: removedSequence,
+                projectId,
+                folder: folderKey,
+              });
+              pendingChanged = true;
+            }
+          };
+          for (const thread of previous.held) {
+            if (isOlderSettledThreadShell(thread, beforeMs)) {
+              recordIfRemoved(thread.id, thread.projectId, thread.folder);
+            }
+          }
+          for (const [id, delegate] of previous.nested) {
+            if (DateTime.toEpochMillis(delegate.settledAt) < beforeMs) {
+              recordIfRemoved(id, delegate.projectId, delegate.folder);
+            }
+          }
+        }
+      }
+      const counts =
+        previous !== null &&
+        !pendingChanged &&
         previous.nested === nested &&
         sameOlderSettledMembership(previous.held, held, beforeMs)
-          ? { ...previous, held }
-          : { held, nested, beforeMs, counts: heldOlderSettledCounts(held, beforeMs, nested) };
-      return previous.counts;
+          ? previous.counts
+          : heldOlderSettledCounts(held, beforeMs, nested, pendingRemoved.values());
+      previous = { held, nested, beforeMs, asOfSequence, generation, removedAt, counts };
+      return counts;
     }).pipe(Atom.withLabel(`environment-held-older-settled-counts:${environmentId}`));
   });
 

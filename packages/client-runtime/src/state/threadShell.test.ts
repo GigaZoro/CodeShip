@@ -786,7 +786,7 @@ describe("v2 thread shell lists", () => {
     const parentRef = { environmentId, threadId: parent.id };
     const omittedUnderParent = threads.omittedDelegatesUnderParentAtom(remoteEnvironmentId);
     const disposeOmitted = registry.mount(omittedUnderParent);
-    expect(registry.get(omittedUnderParent)).toEqual([olderTask]);
+    expect(registry.get(omittedUnderParent)).toEqual([[ThreadId.make("older-task"), olderTask]]);
     const inputs = threads.childThreadInputsAtom(parentRef);
     const disposeNavigation = registry.mount(threads.navigationThreadShellsAtom);
     const disposeTags = registry.mount(threads.availableThreadTagsAtom);
@@ -839,7 +839,7 @@ describe("v2 thread shell lists", () => {
     expect(registry.get(omittedUnderParent)).toEqual([]);
     registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [parent] });
     expect(listed()).toEqual([`${environmentId}/${parent.id}`]);
-    expect(registry.get(omittedUnderParent)).toEqual([olderTask]);
+    expect(registry.get(omittedUnderParent)).toEqual([[ThreadId.make("older-task"), olderTask]]);
     const catalog = registry.get(catalogValueAtom);
     const entries = new Map(catalog.entries);
     entries.set(environmentId, { ...entries.get(environmentId)!, enabled: false });

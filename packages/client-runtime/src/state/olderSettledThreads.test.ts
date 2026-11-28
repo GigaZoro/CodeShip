@@ -460,7 +460,9 @@ const makeAtoms = Effect.fn(function* () {
     AsyncResult.success(EMPTY_SHELL_STATE),
   );
   const held = Atom.make<ReadonlyArray<OrchestrationV2ThreadShell>>([]);
-  const nested = Atom.make<ReadonlyArray<OrchestrationV2OmittedSidebarDelegate>>([]);
+  const nested = Atom.make<
+    ReadonlyArray<readonly [ThreadId, OrchestrationV2OmittedSidebarDelegate]>
+  >([]);
   const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
     Effect.sync(() => registry.dispose()),
   );
@@ -478,8 +480,9 @@ const makeAtoms = Effect.fn(function* () {
     setShell: (state: Partial<EnvironmentShellState>) =>
       registry.set(shellState, AsyncResult.success({ ...EMPTY_SHELL_STATE, ...state })),
     setHeld: (threads: ReadonlyArray<OrchestrationV2ThreadShell>) => registry.set(held, threads),
-    setNested: (delegates: ReadonlyArray<OrchestrationV2OmittedSidebarDelegate>) =>
-      registry.set(nested, delegates),
+    setNested: (
+      delegates: ReadonlyArray<readonly [ThreadId, OrchestrationV2OmittedSidebarDelegate]>,
+    ) => registry.set(nested, delegates),
     // The first value that passes, from a subscription.
     until: <A>(atom: Atom.Atom<A>, done: (value: A) => boolean) =>
       AtomRegistry.toStream(registry, atom).pipe(
@@ -687,15 +690,18 @@ describe("createOlderSettledThreadAtoms", () => {
 
         const settledAt = DateTime.makeUnsafe(30 * DAY);
         setNested([
-          {
-            delegatedFrom: {
-              environmentId: EnvironmentId.make("env-b"),
-              threadId: ThreadId.make("parent"),
+          [
+            ThreadId.make("delegate"),
+            {
+              delegatedFrom: {
+                environmentId: EnvironmentId.make("env-b"),
+                threadId: ThreadId.make("parent"),
+              },
+              projectId: project,
+              settledAt,
+              folder: "Autopilot",
             },
-            projectId: project,
-            settledAt,
-            folder: "Autopilot",
-          },
+          ],
         ]);
         expect([unloaded(null), unloaded("autopilot")]).toEqual([1, 0]);
 
@@ -703,6 +709,133 @@ describe("createOlderSettledThreadAtoms", () => {
         setHeld([row("delegate", { settledDay: 30, folder: "Autopilot" })]);
         setNested([]);
         expect([unloaded(null), unloaded("autopilot")]).toEqual([1, 0]);
+      }),
+  );
+
+  it.effect(
+    "keeps the shelf count steady while a removed older delegate waits for the count refresh",
+    () =>
+      Effect.gen(function* () {
+        const { replies, atoms, registry, setShell, setHeld, setNested, until } =
+          yield* makeAtoms();
+        const olderAtom = atoms.olderSettledAtom(environmentId);
+        const looseShelf = atoms.shelfAtom([
+          { scope: { environmentId, projectIds: [project], folder: null }, pages: 0 },
+        ]);
+        const folderShelf = atoms.shelfAtom([
+          { scope: { environmentId, projectIds: [project], folder: "autopilot" }, pages: 0 },
+        ]);
+        registry.mount(olderAtom);
+        registry.mount(looseShelf);
+        registry.mount(folderShelf);
+        const unloaded = () => [
+          registry.get(looseShelf).get(environmentId)?.unloaded,
+          registry.get(folderShelf).get(environmentId)?.unloaded,
+        ];
+
+        // Three older settled chats: one standalone loose, one omitted delegate in Autopilot,
+        // and one held delegate in no folder.
+        const initialSnapshot = shellSnapshot({
+          sequence: 3,
+          asOfSequence: 3,
+          count: 3,
+          folderCounts: [{ projectId: project, folder: "Autopilot", count: 1 }],
+        });
+        const omittedId = ThreadId.make("omitted-delegate");
+        const heldId = ThreadId.make("held-delegate");
+        const heldDelegate = row(heldId, { settledDay: 25 });
+        const omittedDelegate = {
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("env-b"),
+            threadId: ThreadId.make("parent"),
+          },
+          projectId: project,
+          settledAt: DateTime.makeUnsafe(30 * DAY),
+          folder: "Autopilot",
+        };
+        setShell({ snapshot: initialSnapshot, generation: 1 });
+        setNested([[omittedId, omittedDelegate]]);
+        setHeld([heldDelegate]);
+        expect(unloaded()).toEqual([1, 0]);
+
+        // Deleting/archiving the omitted nested delegate removes it locally before the 500ms
+        // count refresh runs: neither shelf count jumps.
+        const removedAt4 = new Map([[omittedId, 4]]);
+        Atom.batch(() => {
+          setShell({
+            snapshot: shellSnapshot({
+              sequence: 4,
+              asOfSequence: 3,
+              count: 3,
+              folderCounts: [{ projectId: project, folder: "Autopilot", count: 1 }],
+            }),
+            generation: 1,
+            removedAt: removedAt4,
+          });
+          setNested([]);
+        });
+        expect(unloaded()).toEqual([1, 0]);
+
+        yield* Queue.offer(
+          replies,
+          Effect.succeed({
+            snapshotSequence: 4,
+            threads: [],
+            counts: [{ projectId: project, count: 2 }],
+            folderCounts: [],
+          }),
+        );
+        yield* TestClock.adjust("500 millis");
+        yield* until(olderAtom, (value) => value?.asOfSequence === 4);
+        expect(unloaded()).toEqual([1, 0]);
+
+        // Removing the loaded/held delegate keeps the count steady before and after the refresh.
+        const removedAt5 = new Map([
+          [omittedId, 4],
+          [heldId, 5],
+        ]);
+        Atom.batch(() => {
+          setShell({
+            snapshot: shellSnapshot({
+              sequence: 5,
+              asOfSequence: 3,
+              count: 3,
+              folderCounts: [{ projectId: project, folder: "Autopilot", count: 1 }],
+            }),
+            generation: 1,
+            removedAt: removedAt5,
+          });
+          setHeld([]);
+        });
+        expect(unloaded()).toEqual([1, 0]);
+
+        // Unarchiving the held delegate while removedAt still holds seq 5, then unmounting it
+        // without a new removal, must not misclassify the old removal as still pending.
+        setHeld([heldDelegate]);
+        expect(unloaded()).toEqual([1, 0]);
+        setHeld([]);
+        expect(unloaded()).toEqual([2, 0]);
+
+        // Refresh catches up to seq 5 and a new generation clears any pending removal state.
+        yield* Queue.offer(
+          replies,
+          Effect.succeed({
+            snapshotSequence: 5,
+            threads: [],
+            counts: [{ projectId: project, count: 1 }],
+            folderCounts: [],
+          }),
+        );
+        yield* TestClock.adjust("500 millis");
+        yield* until(olderAtom, (value) => value?.asOfSequence === 5);
+        expect(unloaded()).toEqual([1, 0]);
+
+        setShell({
+          snapshot: shellSnapshot({ sequence: 6, asOfSequence: 6, count: 2 }),
+          generation: 2,
+          removedAt: new Map(),
+        });
+        expect(unloaded()).toEqual([2, 0]);
       }),
   );
 

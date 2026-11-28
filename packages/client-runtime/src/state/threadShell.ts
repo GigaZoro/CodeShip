@@ -68,7 +68,9 @@ const EMPTY_THREAD_REFS_BY_PROJECT: ReadonlyMap<
 // parent is no longer waiting on the answer, so it stops counting as input.
 // The activity run stays set when a follow-up is queued behind a blocked run;
 // older servers omit it, so fall back to the latest run's status.
-const isChildRunLive = (thread: Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status">) =>
+const isChildRunLive = (
+  thread: Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status">,
+) =>
   thread.activityRunStatus !== undefined
     ? thread.activityRunStatus !== null
     : thread.status === "preparing" ||
@@ -902,23 +904,27 @@ export function createEnvironmentThreadShellAtoms(input: {
   // Delegated chats the shell left out that will show under their parent once loaded, so the
   // Settled count leaves them out before they load as it does after.
   const omittedDelegatesUnderParentAtom = Atom.family((environmentId: EnvironmentId) => {
-    let previous: ReadonlyArray<OrchestrationV2OmittedSidebarDelegate> = [];
-    return Atom.make((get): ReadonlyArray<OrchestrationV2OmittedSidebarDelegate> => {
-      const delegates = get(omittedDelegatesAtom(environmentId));
-      const next: OrchestrationV2OmittedSidebarDelegate[] = [];
-      if (delegates.length > 0) {
-        const environmentIds = new Set(enabledEnvironmentIds(get(input.catalogValueAtom)));
-        const held = get(environmentThreadIndexAtom(environmentId));
-        for (const [id, delegate] of delegates) {
-          if (!held.has(id) && nestsUnderDelegator(get, environmentIds, delegate.delegatedFrom)) {
-            next.push(delegate);
+    let previous: ReadonlyArray<readonly [ThreadId, OrchestrationV2OmittedSidebarDelegate]> =
+      EMPTY_OMITTED_DELEGATES;
+    return Atom.make(
+      (get): ReadonlyArray<readonly [ThreadId, OrchestrationV2OmittedSidebarDelegate]> => {
+        const delegates = get(omittedDelegatesAtom(environmentId));
+        const next: Array<readonly [ThreadId, OrchestrationV2OmittedSidebarDelegate]> = [];
+        if (delegates.length > 0) {
+          const environmentIds = new Set(enabledEnvironmentIds(get(input.catalogValueAtom)));
+          const held = get(environmentThreadIndexAtom(environmentId));
+          for (const entry of delegates) {
+            const [id, delegate] = entry;
+            if (!held.has(id) && nestsUnderDelegator(get, environmentIds, delegate.delegatedFrom)) {
+              next.push(entry);
+            }
           }
         }
-      }
-      if (arrayElementsEqual(previous, next)) return previous;
-      previous = next;
-      return next;
-    }).pipe(Atom.withLabel(`environment-omitted-delegates-under-parent:${environmentId}`));
+        if (arrayElementsEqual(previous, next)) return previous;
+        previous = next;
+        return next;
+      },
+    ).pipe(Atom.withLabel(`environment-omitted-delegates-under-parent:${environmentId}`));
   });
 
   const listedThreadShellsAtom = Atom.make((get) => {
