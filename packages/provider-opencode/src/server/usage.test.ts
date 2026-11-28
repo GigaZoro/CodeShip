@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { usageScanSettings } from "@t3tools/shared/usageScanSettings";
 import * as Context from "effect/Context";
@@ -182,7 +183,7 @@ describe("readOpenCodeUsage", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("never follows symlinks in the legacy OpenCode store", () =>
+  it.effect.skipIf(!symlinksSupported)("never follows symlinks in the legacy OpenCode store", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -252,7 +253,7 @@ describe("openCodeUsageReader", () => {
       for (const root of [defaultRoot, instanceRoot, xdgRoot]) {
         yield* fileSystem.makeDirectory(root, { recursive: true });
       }
-      yield* fileSystem.symlink(defaultRoot, alias);
+      yield* linkDirectory(defaultRoot, alias);
       const instances = [
         { id: "opencode", environment: {}, configured: false },
         {

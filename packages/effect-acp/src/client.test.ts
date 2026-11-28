@@ -290,7 +290,9 @@ it.layer(NodeServices.layer)("effect-acp client", (it) => {
           return assert.fail(`Expected a process exit, got ${error._tag}`);
         }
         assert.equal(error.pid, handle.pid);
-        assert.equal(error.code, yield* handle.exitCode);
+        // A signal exit has no code, and the spawner fails exitCode for it; Windows reports every kill that way.
+        if (error.signal === undefined) assert.equal(error.code, yield* handle.exitCode);
+        else assert.equal(error.code, undefined);
         const rawRequestError = yield* acp.raw.request("x/echo", {}).pipe(
           Effect.match({
             onFailure: (failure) => failure,

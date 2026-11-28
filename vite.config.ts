@@ -133,8 +133,8 @@ export default defineConfig({
     env: { VP_REMOTE_CACHE: "off", VP_REMOTE_CACHE_URL: "" },
     exclude: TEST_EXCLUDE,
     hookTimeout: 60_000,
-    // Windows starts processes several times slower, and runs no test group cached, so a
-    // check-changed.test.ts fixture that runs whole checks took up to 85 s there on an idle machine.
+    // Windows starts processes several times slower; a check-changed.test.ts fixture that runs
+    // whole checks took up to 85 s there on an idle machine with every group uncached.
     testTimeout: hostPlatform === "win32" ? 180_000 : 60_000,
     allowOnly: !process.env.CI,
     // Flaky tests are fixed, not retried.

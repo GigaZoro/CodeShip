@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { type CliShimTarget, renderCliShim } from "./DesktopCliShim.ts";
@@ -63,8 +64,11 @@ const fakeAppImage = (canMount = true) => {
   return { root, image, appImage, shim };
 };
 
+// These execute the rendered POSIX sh launcher directly, which Windows cannot spawn.
+const posixShellUnavailable = isWindowsHost;
+
 describe("renderCliShim", () => {
-  it("extracts the AppImage where it cannot be mounted", () => {
+  it.skipIf(posixShellUnavailable)("extracts the AppImage where it cannot be mounted", () => {
     const { shim } = fakeAppImage(false);
     const result = run(shim, ["--version"], { APPIMAGE_EXTRACT_AND_RUN: "1" });
     expect(result.status).toBe(3);
@@ -73,21 +77,24 @@ describe("renderCliShim", () => {
     );
   });
 
-  it("keeps the install's T3 home under sudo, unless one is set", () => {
-    const root = tempRoot();
-    writeExecutable(NodePath.join(root, "app"), REPORTER);
-    const shim = writeShim(root, {
-      kind: "direct",
-      executable: NodePath.join(root, "app"),
-      entry: "/bin.mjs",
-    });
-    expect(run(shim, []).stdout).toContain(`home=${root}/home`);
-    expect(run(shim, [], { T3CODE_HOME: "/elsewhere" }).stdout).toContain("home=/elsewhere");
-    const relative = NodeChildProcess.spawnSync("./bin/t3", [], { cwd: root, encoding: "utf8" });
-    expect(relative.stdout).toContain(`cli=${shim}`);
-  });
+  it.skipIf(posixShellUnavailable)(
+    "keeps the install's T3 home under sudo, unless one is set",
+    () => {
+      const root = tempRoot();
+      writeExecutable(NodePath.join(root, "app"), REPORTER);
+      const shim = writeShim(root, {
+        kind: "direct",
+        executable: NodePath.join(root, "app"),
+        entry: "/bin.mjs",
+      });
+      expect(run(shim, []).stdout).toContain(`home=${root}/home`);
+      expect(run(shim, [], { T3CODE_HOME: "/elsewhere" }).stdout).toContain("home=/elsewhere");
+      const relative = NodeChildProcess.spawnSync("./bin/t3", [], { cwd: root, encoding: "utf8" });
+      expect(relative.stdout).toContain(`cli=${shim}`);
+    },
+  );
 
-  it("runs an installed app's server directly", () => {
+  it.skipIf(posixShellUnavailable)("runs an installed app's server directly", () => {
     const root = tempRoot();
     const executable = NodePath.join(root, "opt", "T3.CodeShip", "t3code");
     writeExecutable(executable, REPORTER);

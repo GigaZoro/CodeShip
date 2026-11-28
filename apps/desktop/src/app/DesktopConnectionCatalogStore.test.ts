@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ConnectionCatalogDocument } from "@t3tools/client-runtime/platform";
 import { EnvironmentId, type PersistedSavedEnvironmentRecord } from "@t3tools/contracts";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
 import * as Base64 from "effect/encoding/Base64";
 import * as FileSystem from "effect/FileSystem";
@@ -296,7 +297,8 @@ describe("DesktopConnectionCatalogStore", () => {
       const info = yield* fileSystem.stat(
         path.join(baseDir, "userdata", "connection-catalog.json"),
       );
-      assert.equal(info.mode & 0o777, 0o600);
+      // Windows has no POSIX permission bits to assert.
+      if (!isWindowsHost) assert.equal(info.mode & 0o777, 0o600);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 

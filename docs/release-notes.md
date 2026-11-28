@@ -1,3 +1,8 @@
+## 2026-11-29 — Windows test checks use the test cache again, and the Windows-only test failures are fixed
+
+- For people who work on T3.CodeShip: on Windows, `vp run check:changed` and `vp run test:cached` cache test groups again, so a rerun replays passed groups instead of running every one. They ran uncached since Vite+ 1.4's file tracker crashed Git for Windows' `sh`; Vite+ 1.8.0 fixed that.
+- Tests that failed on every Windows run now pass or are skipped only where Windows cannot run them (a symlink without Developer Mode, a POSIX shell script).
+
 ## 2026-11-29 — Provider checks outside provider code stop growing
 
 - Maintainers: a new lint rule, `t3code/no-provider-driver-branching`, reports code outside a provider's own files that branches on a driver kind such as `"codex"`. A per-file baseline holds the 246 existing checks and can only shrink, and `node scripts/lint-baseline.ts <rule>` rewrites a ratchet rule's baseline (it replaces `scripts/toast-source-baseline.ts`). [Provider constraints](internals/providers.md) lists where each kind of provider fact belongs.

@@ -7,13 +7,11 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 
 import {
   ARGUMENT_CHARACTERS,
   cachedTestTasks,
-  cachesTestGroups,
   CHANGED_TEST_GROUP_SIZE,
   changedTestRequestEnv,
   changedTestRuntime,
@@ -65,14 +63,13 @@ describe("cachedTestTasks", () => {
       const runs = tasks["test-cache"]!.dependsOn!.map((key) => tasks[key]!);
 
       expect(runs.filter(({ cache }) => cache === false)).toHaveLength(
-        platform === "darwin" ? 10 : platform === "linux" ? 1 : runs.length,
+        platform === "darwin" ? 10 : platform === "linux" ? 1 : 0,
       );
       for (const file of files) {
         const run = runs.find(({ command }) => command.includes(NodePath.basename(file)));
         expect(run, file).toBeDefined();
         expect(run?.cache === false).toBe(
-          platform === "win32" ||
-            (platform === "darwin" && !file.endsWith("update.test.ts")) ||
+          (platform === "darwin" && !file.endsWith("update.test.ts")) ||
             (platform === "linux" && file.endsWith("processGroup.test.ts")),
         );
       }
@@ -819,21 +816,22 @@ describe("cachedTestTasks", () => {
     }
   });
 
-  it("runs every group uncached on Windows, where the file tracker breaks MSYS programs", () => {
+  // Vite+ 1.4's file tracker crashed MSYS programs, so groups once ran uncached on Windows;
+  // 1.8 fixed that, and "pushes to a local repository from a test group" guards it.
+  it("caches groups on Windows as on Linux", () => {
     const raw = JSON.stringify({ files: ["a.test.ts", "b.test.ts"], groupSize: 1 });
     const groups = (platform: NodeJS.Platform) =>
       Object.entries(cachedTestTasks(raw, undefined, platform)).filter(
         ([name]) => name !== "test-cache",
       );
     expect(groups("win32").length).toBeGreaterThan(0);
-    for (const [, task] of groups("win32")) expect(task.cache).toBe(false);
-    for (const [, task] of groups("linux")) {
-      expect(task.cache && task.cache.input).toContainEqual({ auto: true });
+    for (const platform of ["win32", "linux"] as const) {
+      for (const [, task] of groups(platform)) {
+        expect(task.cache && task.cache.input).toContainEqual({ auto: true });
+      }
     }
     expect(groups("win32").map(([name]) => name)).toEqual(groups("linux").map(([name]) => name));
   });
-
-  const cachesOnHost = cachesTestGroups(HostProcess.Platform.defaultValue());
 
   // Each `vp run` boots Vitest per task, so every behaviour is its own test with its own time budget.
   const withFixture = async (
@@ -1276,34 +1274,31 @@ describe("cachedTestTasks", () => {
       }),
   );
 
-  it.runIf(cachesOnHost)(
-    "caches completed projects with colliding task IDs when each completion can be identified",
-    () =>
-      withTestPackage(
-        "vp test run --no-file-parallelism",
-        async ({ directory, write, cli, hits }) => {
-          await write(
-            "pkg/vite.config.ts",
-            `export default {test:{projects:[
+  it("caches completed projects with colliding task IDs when each completion can be identified", () =>
+    withTestPackage(
+      "vp test run --no-file-parallelism",
+      async ({ directory, write, cli, hits }) => {
+        await write(
+          "pkg/vite.config.ts",
+          `export default {test:{projects:[
         {test:{name:"Aa",sequence:{groupOrder:1}}},
         {test:{name:"BB",sequence:{groupOrder:2}}}
       ]}};`,
-          );
-          await write(
-            "pkg/Shared.test.ts",
-            'import {test} from "vite-plus/test"; import {writeFileSync} from "node:fs"; test("project", ({task}) => writeFileSync(task.file.projectName + ".ran", "ran"));',
-          );
-          const cold = await cli("pkg/Shared.test.ts");
-          expect(cold.status, cold.stdout + cold.stderr).toBe(0);
-          for (const name of ["Aa", "BB"])
-            expect(await executionReceipt(directory, name)).toBe("ran");
-          expect(await hits()).toBe(0);
-          const repeat = await cli("pkg/Shared.test.ts");
-          expect(repeat.status, repeat.stdout + repeat.stderr).toBe(0);
-          expect(await hits()).toBe(1);
-        },
-      ),
-  );
+        );
+        await write(
+          "pkg/Shared.test.ts",
+          'import {test} from "vite-plus/test"; import {writeFileSync} from "node:fs"; test("project", ({task}) => writeFileSync(task.file.projectName + ".ran", "ran"));',
+        );
+        const cold = await cli("pkg/Shared.test.ts");
+        expect(cold.status, cold.stdout + cold.stderr).toBe(0);
+        for (const name of ["Aa", "BB"])
+          expect(await executionReceipt(directory, name)).toBe("ran");
+        expect(await hits()).toBe(0);
+        const repeat = await cli("pkg/Shared.test.ts");
+        expect(repeat.status, repeat.stdout + repeat.stderr).toBe(0);
+        expect(await hits()).toBe(1);
+      },
+    ));
 
   it("applies both configured and command-line excludes before caching a requested file", () =>
     withTestPackage(
@@ -1487,113 +1482,108 @@ describe("cachedTestTasks", () => {
       ).toMatchObject([{ result: { Spawned: { cache_status: "Disabled" } } }]);
     }));
 
-  it.runIf(cachesOnHost)("reuses individual results and invalidates filesystem inputs", () =>
+  it("reuses individual results and invalidates filesystem inputs", () =>
     withFixture(async ({ write, run, hits }) => {
       expect(await run()).toBe(0);
       expect(await hits()).toBe(0);
       await write("fixture.txt", "hello changed");
       expect(await run()).toBe(0);
       expect(await hits()).toBe(1);
-    }),
-  );
+    }));
 
-  it.runIf(cachesOnHost)(
-    "reuses cached check:changed test groups when transient VP_* runner env vars change",
-    () =>
-      withFixture(async ({ directory, hits }) => {
-        const root = NodePath.resolve(import.meta.dirname, "../..");
-        const request = NodePath.join(directory, "request.json");
-        await NodeFSP.writeFile(request, JSON.stringify({ files: ["b.test.ts"], groupSize: 1 }));
-        const baseEnv = changedTestRequestEnv(
-          request,
-          "runtime",
-          1,
-          NodePath.join(directory, "cache"),
-          "checkout-state",
-          "head-sha",
-          "install-fp",
-        );
-        const runWithVpEnv = (vpEnv: Record<string, string | undefined>) =>
-          new Promise<number | null>((resolve, reject) => {
-            const child = NodeChildProcess.spawn(
-              process.execPath,
-              [NodePath.join(root, "node_modules/vite-plus/dist/bin.js"), "run", "test-cache"],
-              {
-                cwd: directory,
-                env: {
-                  ...process.env,
-                  ...baseEnv,
-                  ...vpEnv,
-                  NODE_OPTIONS: "",
-                  VP_REMOTE_CACHE: "off",
-                  PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
-                },
-                stdio: "ignore",
+  it("reuses cached check:changed test groups when transient VP_* runner env vars change", () =>
+    withFixture(async ({ directory, hits }) => {
+      const root = NodePath.resolve(import.meta.dirname, "../..");
+      const request = NodePath.join(directory, "request.json");
+      await NodeFSP.writeFile(request, JSON.stringify({ files: ["b.test.ts"], groupSize: 1 }));
+      const baseEnv = changedTestRequestEnv(
+        request,
+        "runtime",
+        1,
+        NodePath.join(directory, "cache"),
+        "checkout-state",
+        "head-sha",
+        "install-fp",
+      );
+      const runWithVpEnv = (vpEnv: Record<string, string | undefined>) =>
+        new Promise<number | null>((resolve, reject) => {
+          const child = NodeChildProcess.spawn(
+            process.execPath,
+            [NodePath.join(root, "node_modules/vite-plus/dist/bin.js"), "run", "test-cache"],
+            {
+              cwd: directory,
+              env: {
+                ...process.env,
+                ...baseEnv,
+                ...vpEnv,
+                NODE_OPTIONS: "",
+                VP_REMOTE_CACHE: "off",
+                PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
               },
-            );
-            child.once("error", reject);
-            child.once("close", resolve);
-          });
+              stdio: "ignore",
+            },
+          );
+          child.once("error", reject);
+          child.once("close", resolve);
+        });
 
-        expect(
-          await runWithVpEnv({
-            VP_RUN: undefined,
-            VP_PATH_INJECTED_TOOLS: "node,npm,npx",
-            VP_CLI_BIN: "/first/bin/vp",
-            VP_RAW_SUBCOMMAND: "run",
-            VP_USER_AGENT: "vp/1.8.0",
-            VP_PACKAGE_NAME: "@t3tools/monorepo",
-            VP_RUN_IPC_NAME: undefined,
-            VP_RUN_NODE_CLIENT_PATH: undefined,
-            VP_CUSTOM_TRACKED_FLAG: "alpha",
-          }),
-        ).toBe(0);
-        expect(await hits()).toBe(0);
+      expect(
+        await runWithVpEnv({
+          VP_RUN: undefined,
+          VP_PATH_INJECTED_TOOLS: "node,npm,npx",
+          VP_CLI_BIN: "/first/bin/vp",
+          VP_RAW_SUBCOMMAND: "run",
+          VP_USER_AGENT: "vp/1.8.0",
+          VP_PACKAGE_NAME: "@t3tools/monorepo",
+          VP_RUN_IPC_NAME: undefined,
+          VP_RUN_NODE_CLIENT_PATH: undefined,
+          VP_CUSTOM_TRACKED_FLAG: "alpha",
+        }),
+      ).toBe(0);
+      expect(await hits()).toBe(0);
 
-        // Switching from direct node (VP_RUN unset) to vp run (VP_RUN="1") and changing other
-        // excluded Vite+ runner metadata must still hit the cached test group.
-        expect(
-          await runWithVpEnv({
-            VP_RUN: "1",
-            VP_PATH_INJECTED_TOOLS: "node,pnpm,pnpx",
-            VP_CLI_BIN: "/second/bin/vp",
-            VP_RAW_SUBCOMMAND: "exec",
-            VP_USER_AGENT: undefined,
-            VP_PACKAGE_NAME: undefined,
-            VP_RUN_IPC_NAME: "ipc-session-2",
-            VP_RUN_NODE_CLIENT_PATH: "/second/client.js",
-            VP_CUSTOM_TRACKED_FLAG: "alpha",
-          }),
-        ).toBe(0);
-        expect(await hits()).toBe(1);
+      // Switching from direct node (VP_RUN unset) to vp run (VP_RUN="1") and changing other
+      // excluded Vite+ runner metadata must still hit the cached test group.
+      expect(
+        await runWithVpEnv({
+          VP_RUN: "1",
+          VP_PATH_INJECTED_TOOLS: "node,pnpm,pnpx",
+          VP_CLI_BIN: "/second/bin/vp",
+          VP_RAW_SUBCOMMAND: "exec",
+          VP_USER_AGENT: undefined,
+          VP_PACKAGE_NAME: undefined,
+          VP_RUN_IPC_NAME: "ipc-session-2",
+          VP_RUN_NODE_CLIENT_PATH: "/second/client.js",
+          VP_CUSTOM_TRACKED_FLAG: "alpha",
+        }),
+      ).toBe(0);
+      expect(await hits()).toBe(1);
 
-        // Non-excluded VP_* variables remain part of the cache key and must miss when changed.
-        expect(
-          await runWithVpEnv({
-            VP_RUN: "1",
-            VP_PATH_INJECTED_TOOLS: "node,pnpm,pnpx",
-            VP_CLI_BIN: "/second/bin/vp",
-            VP_RAW_SUBCOMMAND: "exec",
-            VP_USER_AGENT: undefined,
-            VP_PACKAGE_NAME: undefined,
-            VP_RUN_IPC_NAME: "ipc-session-2",
-            VP_RUN_NODE_CLIENT_PATH: "/second/client.js",
-            VP_CUSTOM_TRACKED_FLAG: "beta",
-          }),
-        ).toBe(0);
-        expect(await hits()).toBe(0);
-      }),
-  );
+      // Non-excluded VP_* variables remain part of the cache key and must miss when changed.
+      expect(
+        await runWithVpEnv({
+          VP_RUN: "1",
+          VP_PATH_INJECTED_TOOLS: "node,pnpm,pnpx",
+          VP_CLI_BIN: "/second/bin/vp",
+          VP_RAW_SUBCOMMAND: "exec",
+          VP_USER_AGENT: undefined,
+          VP_PACKAGE_NAME: undefined,
+          VP_RUN_IPC_NAME: "ipc-session-2",
+          VP_RUN_NODE_CLIENT_PATH: "/second/client.js",
+          VP_CUSTOM_TRACKED_FLAG: "beta",
+        }),
+      ).toBe(0);
+      expect(await hits()).toBe(0);
+    }));
 
-  it.runIf(cachesOnHost)("never caches failures", () =>
+  it("never caches failures", () =>
     withFixture(async ({ write, run, hits }) => {
       expect(await run()).toBe(0);
       await write("fixture.txt", "broken");
       expect(await run()).toBe(1);
       expect(await run()).toBe(1);
       expect(await hits()).toBe(1);
-    }),
-  );
+    }));
 
   it("runs uncached files every time", () =>
     withFixture(async ({ directory, write, run }) => {
@@ -1609,7 +1599,7 @@ describe("cachedTestTasks", () => {
 
   // Git runs `git-receive-pack` for a local remote through sh, which is an MSYS program on Windows.
   it("pushes to a local repository from a test group", () =>
-    withFixture(async ({ write, run, readLastSummary }) => {
+    withFixture(async ({ write, run, readLastSummary, hits }) => {
       await write(
         "push.test.ts",
         `import {test,expect} from "vite-plus/test"; import {execFileSync} from "node:child_process"; import {mkdtempSync,rmSync} from "node:fs"; import {tmpdir} from "node:os"; import {join} from "node:path";
@@ -1636,6 +1626,9 @@ test("push", () => {
       expect(summary.tasks.filter((task) => task.task_name.includes("test-cache:"))).toHaveLength(
         1,
       );
+      // A replay shows the group ran cached, so the push ran under Vite+'s file tracker.
+      expect(await run(["push.test.ts"])).toBe(0);
+      expect(await hits()).toBe(1);
     }));
 });
 

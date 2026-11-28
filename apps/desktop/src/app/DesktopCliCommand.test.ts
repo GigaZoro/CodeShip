@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, beforeEach, expect, it } from "@effect/vitest";
-import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -12,6 +12,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as DesktopCliCommand from "./DesktopCliCommand.ts";
 import * as DesktopCliShim from "./DesktopCliShim.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 const environmentFor = (
   path: Path.Path,
@@ -84,6 +85,9 @@ const fakePowerShell = (initial: string) => {
   return { registry, spawner };
 };
 
+// The simulated Linux install splits PATH on ":", which cuts Windows drive-letter paths apart.
+const posixPaths = !isWindowsHost;
+
 const machinePath = process.env.PATH;
 beforeEach(() => {
   process.env.PATH = "";
@@ -93,61 +97,65 @@ afterEach(() => {
 });
 
 it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
-  it.effect("links the launcher onto PATH and removes only that link", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const home = yield* fs.makeTempDirectoryScoped();
-      const command = yield* commandIn({ home });
-      const link = path.join(home, ".local", "bin", "t3");
+  it.effect.skipIf(!symlinksSupported)(
+    "links the launcher onto PATH and removes only that link",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped();
+        const command = yield* commandIn({ home });
+        const link = path.join(home, ".local", "bin", "t3");
 
-      expect(yield* command.state).toEqual({
-        supported: true,
-        installedPath: null,
-        onPath: false,
-        launcherPath: null,
-      });
-      const installed = yield* command.install;
-      expect(installed.installedPath).toBe(link);
-      expect(installed.launcherPath).toBe(path.join(home, ".t3", "bin", "t3"));
-      expect(yield* fs.readLink(link)).toBe(path.join(home, ".t3", "bin", "t3"));
-      expect((yield* command.install).installedPath).toBe(link);
+        expect(yield* command.state).toEqual({
+          supported: true,
+          installedPath: null,
+          onPath: false,
+          launcherPath: null,
+        });
+        const installed = yield* command.install;
+        expect(installed.installedPath).toBe(link);
+        expect(installed.launcherPath).toBe(path.join(home, ".t3", "bin", "t3"));
+        expect(yield* fs.readLink(link)).toBe(path.join(home, ".t3", "bin", "t3"));
+        expect((yield* command.install).installedPath).toBe(link);
 
-      expect((yield* command.uninstall).installedPath).toBeNull();
-      expect(yield* fs.exists(link)).toBe(false);
-      expect(yield* fs.exists(path.join(home, ".t3", "bin", "t3"))).toBe(true);
-    }).pipe(Effect.scoped),
+        expect((yield* command.uninstall).installedPath).toBeNull();
+        expect(yield* fs.exists(link)).toBe(false);
+        expect(yield* fs.exists(path.join(home, ".t3", "bin", "t3"))).toBe(true);
+      }).pipe(Effect.scoped),
   );
 
-  it.effect("never replaces or removes a t3 it did not create", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const home = yield* fs.makeTempDirectoryScoped();
-      const command = yield* commandIn({ home });
-      const theirs = path.join(home, ".local", "bin", "t3");
-      yield* fs.makeDirectory(path.dirname(theirs), { recursive: true });
-      yield* fs.writeFileString(theirs, "npm's t3\n");
-      yield* fs.makeDirectory(path.join(home, "bin"), { recursive: true });
-      yield* fs.symlink(path.join(home, "gone"), path.join(home, "bin", "t3"));
+  it.effect.skipIf(!(posixPaths && symlinksSupported))(
+    "never replaces or removes a t3 it did not create",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped();
+        const command = yield* commandIn({ home });
+        const theirs = path.join(home, ".local", "bin", "t3");
+        yield* fs.makeDirectory(path.dirname(theirs), { recursive: true });
+        yield* fs.writeFileString(theirs, "npm's t3\n");
+        yield* fs.makeDirectory(path.join(home, "bin"), { recursive: true });
+        yield* fs.symlink(path.join(home, "gone"), path.join(home, "bin", "t3"));
 
-      const error = yield* Effect.flip(command.install);
-      expect(error.message).toContain("Another t3 command is already installed");
-      yield* command.uninstall;
-      expect(yield* fs.readFileString(theirs)).toBe("npm's t3\n");
-      expect(yield* fs.readLink(path.join(home, "bin", "t3"))).toBe(path.join(home, "gone"));
+        const error = yield* Effect.flip(command.install);
+        expect(error.message).toContain("Another t3 command is already installed");
+        yield* command.uninstall;
+        expect(yield* fs.readFileString(theirs)).toBe("npm's t3\n");
+        expect(yield* fs.readLink(path.join(home, "bin", "t3"))).toBe(path.join(home, "gone"));
 
-      const launcher = path.join(home, ".t3", "bin", "t3");
-      yield* fs.writeFileString(launcher, "npm's t3\n");
-      process.env.PATH = path.dirname(launcher);
-      expect(yield* command.state).toMatchObject({ onPath: false, shadowedBy: launcher });
-      expect((yield* Effect.flip(command.install)).message).toContain("Could not set up");
-      yield* command.uninstall;
-      expect(yield* fs.readFileString(launcher)).toBe("npm's t3\n");
-    }).pipe(Effect.scoped),
+        const launcher = path.join(home, ".t3", "bin", "t3");
+        yield* fs.writeFileString(launcher, "npm's t3\n");
+        process.env.PATH = path.dirname(launcher);
+        expect(yield* command.state).toMatchObject({ onPath: false, shadowedBy: launcher });
+        expect((yield* Effect.flip(command.install)).message).toContain("Could not set up");
+        yield* command.uninstall;
+        expect(yield* fs.readFileString(launcher)).toBe("npm's t3\n");
+      }).pipe(Effect.scoped),
   );
 
-  it.effect("finds and removes a link left by a previous T3 home", () =>
+  it.effect.skipIf(!symlinksSupported)("finds and removes a link left by a previous T3 home", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -169,92 +177,94 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("refuses to install behind another t3 that runs first", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const home = yield* fs.makeTempDirectoryScoped();
-      const shadow = path.join(home, "shadow");
-      yield* fs.makeDirectory(shadow);
-      yield* fs.writeFileString(path.join(shadow, "t3"), "#!/bin/sh\n", { mode: 0o755 });
-      process.env.PATH = [shadow, path.join(home, ".local", "bin")].join(":");
-
-      const command = yield* commandIn({ home });
-      const theirs = path.join(shadow, "t3");
-      expect((yield* command.state).shadowedBy).toBe(theirs);
-      const error = yield* Effect.flip(command.install);
-      expect(error.message).toContain(theirs);
-      expect(yield* fs.exists(path.join(home, ".local", "bin", "t3"))).toBe(false);
-
-      yield* fs.remove(theirs);
-      const installed = yield* command.install;
-      expect(installed).toMatchObject({
-        onPath: true,
-        installedPath: path.join(home, ".local", "bin", "t3"),
-      });
-      expect(installed.shadowedBy).toBeUndefined();
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "skips a t3 directory or a file this user cannot execute",
+  it.effect.skipIf(!(posixPaths && symlinksSupported))(
+    "refuses to install behind another t3 that runs first",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const home = yield* fs.makeTempDirectoryScoped();
-        const folder = path.join(home, "folder");
-        const plain = path.join(home, "plain");
         const shadow = path.join(home, "shadow");
-        yield* fs.makeDirectory(path.join(folder, "t3"), { recursive: true });
-        yield* fs.makeDirectory(plain);
-        yield* fs.writeFileString(path.join(plain, "t3"), "notes\n");
-        // Root can execute mode 0o601; other users must honor the owner permissions.
-        yield* fs.chmod(path.join(plain, "t3"), process.getuid?.() === 0 ? 0o600 : 0o601);
         yield* fs.makeDirectory(shadow);
         yield* fs.writeFileString(path.join(shadow, "t3"), "#!/bin/sh\n", { mode: 0o755 });
-        process.env.PATH = [folder, plain, shadow, path.join(home, ".local", "bin")].join(":");
+        process.env.PATH = [shadow, path.join(home, ".local", "bin")].join(":");
 
         const command = yield* commandIn({ home });
-        expect((yield* command.state).shadowedBy).toBe(path.join(shadow, "t3"));
-
+        const theirs = path.join(shadow, "t3");
+        expect((yield* command.state).shadowedBy).toBe(theirs);
         const error = yield* Effect.flip(command.install);
-        expect(error.message).toContain(path.join(shadow, "t3"));
+        expect(error.message).toContain(theirs);
+        expect(yield* fs.exists(path.join(home, ".local", "bin", "t3"))).toBe(false);
 
-        yield* fs.remove(shadow, { recursive: true });
-        expect(yield* command.install).toMatchObject({
+        yield* fs.remove(theirs);
+        const installed = yield* command.install;
+        expect(installed).toMatchObject({
           onPath: true,
           installedPath: path.join(home, ".local", "bin", "t3"),
         });
+        expect(installed.shadowedBy).toBeUndefined();
       }).pipe(Effect.scoped),
   );
 
-  it.effect("does not treat its own launcher as another t3 when its folder is first on PATH", () =>
+  it.effect.skipIf(isWindowsHost)("skips a t3 directory or a file this user cannot execute", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const home = yield* fs.makeTempDirectoryScoped();
-      const launcher = path.join(home, ".t3", "bin", "t3");
-      process.env.PATH = [path.dirname(launcher), path.join(home, ".local", "bin")].join(":");
+      const folder = path.join(home, "folder");
+      const plain = path.join(home, "plain");
+      const shadow = path.join(home, "shadow");
+      yield* fs.makeDirectory(path.join(folder, "t3"), { recursive: true });
+      yield* fs.makeDirectory(plain);
+      yield* fs.writeFileString(path.join(plain, "t3"), "notes\n");
+      // Root can execute mode 0o601; other users must honor the owner permissions.
+      yield* fs.chmod(path.join(plain, "t3"), process.getuid?.() === 0 ? 0o600 : 0o601);
+      yield* fs.makeDirectory(shadow);
+      yield* fs.writeFileString(path.join(shadow, "t3"), "#!/bin/sh\n", { mode: 0o755 });
+      process.env.PATH = [folder, plain, shadow, path.join(home, ".local", "bin")].join(":");
 
       const command = yield* commandIn({ home });
-      const installed = yield* command.install;
+      expect((yield* command.state).shadowedBy).toBe(path.join(shadow, "t3"));
 
-      expect(yield* fs.exists(launcher)).toBe(true);
-      expect(installed).toMatchObject({
+      const error = yield* Effect.flip(command.install);
+      expect(error.message).toContain(path.join(shadow, "t3"));
+
+      yield* fs.remove(shadow, { recursive: true });
+      expect(yield* command.install).toMatchObject({
         onPath: true,
         installedPath: path.join(home, ".local", "bin", "t3"),
       });
-      expect(installed.shadowedBy).toBeUndefined();
-      expect(yield* command.state).toEqual(installed);
-
-      const removed = yield* command.uninstall;
-      expect(removed.installedPath).toBeNull();
-      expect(removed.onPath).toBe(true);
-      expect(yield* command.state).toEqual(removed);
-      expect(yield* fs.exists(installed.installedPath!)).toBe(false);
-      expect(yield* fs.exists(launcher)).toBe(true);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(!(posixPaths && symlinksSupported))(
+    "does not treat its own launcher as another t3 when its folder is first on PATH",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped();
+        const launcher = path.join(home, ".t3", "bin", "t3");
+        process.env.PATH = [path.dirname(launcher), path.join(home, ".local", "bin")].join(":");
+
+        const command = yield* commandIn({ home });
+        const installed = yield* command.install;
+
+        expect(yield* fs.exists(launcher)).toBe(true);
+        expect(installed).toMatchObject({
+          onPath: true,
+          installedPath: path.join(home, ".local", "bin", "t3"),
+        });
+        expect(installed.shadowedBy).toBeUndefined();
+        expect(yield* command.state).toEqual(installed);
+
+        const removed = yield* command.uninstall;
+        expect(removed.installedPath).toBeNull();
+        expect(removed.onPath).toBe(true);
+        expect(yield* command.state).toEqual(removed);
+        expect(yield* fs.exists(installed.installedPath!)).toBe(false);
+        expect(yield* fs.exists(launcher)).toBe(true);
+      }).pipe(Effect.scoped),
   );
 
   it.effect("leaves the Windows PATH alone when it cannot be read", () =>

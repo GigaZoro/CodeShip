@@ -18,6 +18,7 @@ import * as NodeCrypto from "node:crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
@@ -1297,13 +1298,16 @@ describe("ApnsDeliveries", () => {
 it.effect("keeps a queued completion identity when a restarted server mutes it", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
     const pg = yield* Effect.acquireRelease(
       Effect.promise(() => PGlite.create()),
       (client) => Effect.promise(() => client.close()),
     );
+    // A URL pathname is `/C:/...` on Windows; fromFileUrl yields a path the OS accepts.
     const migration = yield* fs.readFileString(
-      new URL("../../migrations/postgres/20260527044716_baseline/migration.sql", import.meta.url)
-        .pathname,
+      yield* path.fromFileUrl(
+        new URL("../../migrations/postgres/20260527044716_baseline/migration.sql", import.meta.url),
+      ),
     );
     const environmentPublicKey = "env-key";
     yield* Effect.promise(() => pg.exec(migration));
