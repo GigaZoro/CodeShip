@@ -249,21 +249,6 @@ jobs:
         shell: bash
         run: cargo ${{ inputs.platform == 'win' && 'xwin build' || 'build' }} --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "${{ inputs.rust_target }}"
 
-      # Off Windows, scripts/lib/windows-jsign.ts signs through jsign instead of
-      # the TrustedSigning PowerShell module.
-      - name: Install jsign
-        if: inputs.platform == 'win'
-        shell: bash
-        run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/jsign"
-          mkdir -p "$dir"
-          curl -fsSL --retry 3 -o "$dir/jsign.jar" https://github.com/ebourg/jsign/releases/download/7.6/jsign-7.6.jar
-          echo "6cf58aa080e7ff82656f320cff8d4a3bff30408df8766806dcba3740dd839fa5  $dir/jsign.jar" | sha256sum -c -
-          printf '#!/bin/sh\nexec java -jar "%s" "$@"\n' "$dir/jsign.jar" > "$dir/jsign"
-          chmod +x "$dir/jsign"
-          echo "T3CODE_JSIGN=$dir/jsign" >> "$GITHUB_ENV"
-
       # The desktop build applies the same branding to apps/server/dist/client
       # (resolveDesktopWebAssetBrand in scripts/build-desktop-artifact.ts); the
       # CLI archive below ships that client and is now built first.
@@ -415,11 +400,10 @@ jobs:
         shell: bash
         run: command -v patchelf || { sudo apt-get update && sudo apt-get install -y patchelf; }
 
-      # Every install and stage step runs before signing material reaches this
-      # runner and without signing secrets, so no dependency's install script
-      # can read them. The package steps below sign only what the stages built
-      # (scripts/lib/stage-dir.ts); scripts/release-desktop-workflow.test.ts
-      # keeps that order.
+      # This stage job runs every dependency install, native build, unsigned
+      # electron-builder --dir pack, server bytecode generation and payload
+      # probe with zero signing secrets. The separate sign job below installs
+      # only packaging tooling with --ignore-scripts and signs this stage.
       - name: Stage CLI archive
         if: inputs.cli_archive
         shell: bash
@@ -452,6 +436,91 @@ jobs:
               convert -version
           fi
 
+      # Linux has no code signing, so uploading the unsigned Linux CLI archive
+      # here lets the Windows stage job embed and hash it immediately without
+      # waiting for the Linux desktop stage or sign jobs.
+      - name: Package unsigned Linux CLI archive
+        if: inputs.cli_archive && inputs.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-cli-archive.ts \
+            --phase package \
+            --stage-dir "$RUNNER_TEMP/cli-archive-stage" \
+            --platform linux \
+            --arch "${{ inputs.arch }}" \
+            --version "${{ inputs.version }}" \
+            --output-dir release-cli
+
+      - name: Upload Linux CLI archive
+        if: inputs.cli_archive && inputs.platform == 'linux'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: cli-linux-${{ inputs.arch }}
+          path: release-cli/*
+          if-no-files-found: error
+
+      # The WSL backend runs the Linux CLI archive inside the distro, so the
+      # Windows desktop embeds the same-arch archive the release attaches.
+      # This job starts alongside that Linux job instead of after it, and the
+      # Linux job uploads the archive partway through, so the wait is placed
+      # after all other setup. It stops early if the Linux job ended without
+      # uploading the archive.
+      - name: Wait for Linux CLI archive
+        if: inputs.platform == 'win'
+        shell: pwsh
+        timeout-minutes: 40
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT: cli-linux-${{ inputs.arch }}
+          LINUX_JOB: Build Linux ${{ inputs.arch }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GITHUB_TOKEN"; Accept = "application/vnd.github+json" }
+          $run = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          function Test-Archive {
+            (Invoke-RestMethod -Headers $headers -Uri "$run/artifacts?name=$env:ARTIFACT").total_count -gt 0
+          }
+          $missingSince = $null
+          while ($true) {
+            try {
+              if (Test-Archive) {
+                Write-Host "$env:ARTIFACT is ready."
+                exit 0
+              }
+              $jobs = Invoke-RestMethod -Headers $headers -Uri "$run/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100"
+              $linux = $jobs.jobs | Where-Object { $_.name.EndsWith($env:LINUX_JOB) } | Select-Object -First 1
+              if (-not $linux) {
+                # Both jobs start together, so a Linux job still missing after a
+                # few minutes means a renamed or skipped job, not a slow one.
+                if (-not $missingSince) {
+                  $missingSince = Get-Date
+                } elseif (((Get-Date) - $missingSince).TotalMinutes -ge 5) {
+                  Write-Host "::error::No job named '$env:LINUX_JOB' in this run, so $env:ARTIFACT will not arrive."
+                  exit 1
+                }
+              } elseif ($linux.conclusion) {
+                # The upload may have landed between the two requests above.
+                if (Test-Archive) {
+                  Write-Host "$env:ARTIFACT is ready."
+                  exit 0
+                }
+                Write-Host "::error::$env:LINUX_JOB ended ($($linux.conclusion)) without uploading $env:ARTIFACT."
+                exit 1
+              }
+            } catch {
+              Write-Warning "Could not read this run's artifacts or jobs: $($_.Exception.Message)"
+            }
+            Write-Host "Waiting for $env:ARTIFACT..."
+            Start-Sleep -Seconds 10
+          }
+
+      - name: Download Linux CLI archive for WSL
+        if: inputs.platform == 'win'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: cli-linux-${{ inputs.arch }}
+          path: wsl-runtime
+
       - name: Stage desktop artifact
         shell: bash
         env:
@@ -462,15 +531,23 @@ jobs:
           T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: true
           T3CODE_DESKTOP_REUSE_LINUX_CAPTURE_HELPERS: ${{ steps.capture_helper_cache.outputs.cache-hit == 'true' }}
         run: |
-          vp run dist:desktop:artifact \
-            --phase stage \
-            --stage-dir "$RUNNER_TEMP/desktop-artifact-stage" \
-            --platform "${{ inputs.platform }}" \
-            --target "${{ inputs.target }}" \
-            --arch "${{ inputs.arch }}" \
-            --build-version "${{ inputs.version }}" \
-            --skip-build \
+          set -euo pipefail
+          args=(
+            --phase stage
+            --stage-dir "$RUNNER_TEMP/desktop-artifact-stage"
+            --platform "${{ inputs.platform }}"
+            --target "${{ inputs.target }}"
+            --arch "${{ inputs.arch }}"
+            --build-version "${{ inputs.version }}"
+            --skip-build
             --verbose
+          )
+          if [[ "${{ inputs.platform }}" == "win" ]]; then
+            # Embed and validate the Linux CLI archive in the unsigned stage so
+            # its bytes are covered by the stage manifest before signing.
+            args+=(--wsl-runtime "$GITHUB_WORKSPACE"/wsl-runtime/t3-*-linux-${{ inputs.arch }}.tar.gz)
+          fi
+          vp run dist:desktop:artifact "${args[@]}"
 
       # Warm installs only touch the store index, so new content means a fetch.
       - name: Check staged install cache for new content
@@ -489,8 +566,156 @@ jobs:
           path: ${{ steps.stage_pnpm.outputs.dir }}
           key: ${{ steps.stage_pnpm_cache.outputs.cache-primary-key }}
 
+      # Preserve pnpm symlinks and file modes across runners via tar.
+      - name: Archive staged build output
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage-artifacts
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/desktop-artifact-stage" -cf stage-artifacts/desktop-stage.tar .
+          if [[ "${{ inputs.cli_archive }}" == "true" && "${{ inputs.platform }}" != "linux" ]]; then
+            COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/cli-archive-stage" -cf stage-artifacts/cli-stage.tar .
+          fi
+
+      - name: Upload staged build output
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: desktop-stage-${{ inputs.platform }}-${{ inputs.arch }}
+          path: stage-artifacts/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+
+      # Bundle the post-signing verification scripts here (where esbuild is
+      # installed) so neither the signing job nor the verify job needs esbuild.
+      - name: Bundle verification scripts
+        if: inputs.verify_runner != '' || inputs.cli_archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p verify-scripts
+          esbuild=scripts/node_modules/.bin/esbuild
+          banner="import{createRequire as __cr}from'node:module';const require=__cr(import.meta.url);"
+          if [[ -n "${{ inputs.codex_metadata_key }}" ]]; then
+            cp docs/operations/codex-metadata/smoke.py verify-scripts/
+          fi
+          if [[ -n "${{ inputs.verify_runner }}" ]]; then
+            # build-desktop-artifact.ts's own import.meta.main guard must not run
+            # its CLI inside the verify bundle.
+            "$esbuild" scripts/verify-windows-desktop-artifact.ts --bundle --platform=node --format=esm \
+              --target=node24 --define:import.meta.main=false --banner:js="$banner" \
+              --outfile=verify-scripts/verify-windows-desktop-artifact.mjs
+          fi
+          if [[ "${{ inputs.cli_archive }}" == "true" ]]; then
+            "$esbuild" scripts/smoke-cli-archive.ts --bundle --platform=node --format=esm \
+              --target=node24 --banner:js="$banner" --outfile=verify-scripts/smoke-cli-archive.mjs
+          fi
+
+      - name: Upload verification scripts
+        if: inputs.verify_runner != '' || inputs.cli_archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: verify-scripts-${{ inputs.platform }}-${{ inputs.arch }}
+          path: verify-scripts/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+
+      - name: Collect resource monitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary_name="t3-resource-monitor"
+          if [[ "${{ inputs.platform }}" == "win" ]]; then
+            binary_name="${binary_name}.exe"
+          fi
+          source_path="native/resource-monitor/target/${{ inputs.rust_target }}/release/${binary_name}"
+          target_dir="resource-monitor-publish/${{ inputs.resource_key }}"
+          mkdir -p "$target_dir"
+          cp "$source_path" "$target_dir/$binary_name"
+
+      - name: Upload resource monitor
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: resource-monitor-${{ inputs.resource_key }}
+          path: resource-monitor-publish/${{ inputs.resource_key }}/*
+          if-no-files-found: error
+
+  # Isolated signing and packaging job: receives only the staged build output,
+  # installs only packaging tooling at the root lockfile's versions with
+  # --ignore-scripts, never compiles from source, and never runs packaged code.
+  sign:
+    name: Sign ${{ inputs.label }}
+    needs: [build]
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout_minutes || 30 }}
+    env:
+      T3CODE_CLERK_PUBLISHABLE_KEY: ${{ inputs.clerk_publishable_key }}
+      T3CODE_CLERK_JWT_TEMPLATE: ${{ inputs.clerk_jwt_template }}
+      T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: ${{ inputs.clerk_cli_oauth_client_id }}
+      T3CODE_RELAY_URL: ${{ inputs.relay_url }}
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          CHECKOUT_REF: ${{ inputs.ref }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "$CHECKOUT_REF"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+
+      - name: Download dependency verification
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: release-dependency-verification
+          path: ${{ runner.temp }}/pnpm-metadata
+
+      - name: Setup packaging tooling
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --ignore-scripts --frozen-lockfile --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+        env:
+          pnpm_config_cache_dir: ${{ runner.temp }}/pnpm-metadata
+
+      # Off Windows, scripts/lib/windows-jsign.ts signs through jsign instead of
+      # the TrustedSigning PowerShell module.
+      - name: Install jsign
+        if: inputs.platform == 'win'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/jsign"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/jsign.jar" https://github.com/ebourg/jsign/releases/download/7.6/jsign-7.6.jar
+          echo "6cf58aa080e7ff82656f320cff8d4a3bff30408df8766806dcba3740dd839fa5  $dir/jsign.jar" | sha256sum -c -
+          printf '#!/bin/sh\nexec java -jar "%s" "$@"\n' "$dir/jsign.jar" > "$dir/jsign"
+          chmod +x "$dir/jsign"
+          echo "T3CODE_JSIGN=$dir/jsign" >> "$GITHUB_ENV"
+
+      - name: Download staged build output
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: desktop-stage-${{ inputs.platform }}-${{ inputs.arch }}
+          path: ${{ runner.temp }}/stage-artifacts
+
+      - name: Extract staged build output
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/desktop-artifact-stage"
+          tar -C "$RUNNER_TEMP/desktop-artifact-stage" -xf "$RUNNER_TEMP/stage-artifacts/desktop-stage.tar"
+          if [[ "${{ inputs.cli_archive }}" == "true" && "${{ inputs.platform }}" != "linux" ]]; then
+            mkdir -p "$RUNNER_TEMP/cli-archive-stage"
+            tar -C "$RUNNER_TEMP/cli-archive-stage" -xf "$RUNNER_TEMP/stage-artifacts/cli-stage.tar"
+          fi
+
       - name: Package CLI archive
-        if: inputs.cli_archive
+        if: inputs.cli_archive && inputs.platform != 'linux'
         shell: bash
         env:
           CSC_LINK: ${{ inputs.platform == 'mac' && secrets.CSC_LINK || '' }}
@@ -567,79 +792,13 @@ jobs:
             --version "${{ inputs.version }}" \
             --output-dir release-cli
 
-      - name: Smoke-test CLI archive
-        if: inputs.cli_archive && inputs.verify_runner == ''
-        shell: bash
-        run: node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "${{ inputs.version }}" ${{ inputs.codex_metadata_key != '' && '--expect-codex-metadata' || '' }}
-
       - name: Upload CLI archive
-        if: inputs.cli_archive
+        if: inputs.cli_archive && inputs.platform != 'linux'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: cli-${{ inputs.platform }}-${{ inputs.arch }}
           path: release-cli/*
           if-no-files-found: error
-
-      # The WSL backend runs the Linux CLI archive inside the distro, so the
-      # Windows desktop embeds the same-arch archive the release attaches.
-      # This job starts alongside that Linux job instead of after it, and the
-      # Linux job uploads the archive partway through, so the wait is placed
-      # after all other setup. It stops early if the Linux job ended without
-      # uploading the archive.
-      - name: Wait for Linux CLI archive
-        if: inputs.platform == 'win'
-        shell: pwsh
-        timeout-minutes: 40
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          ARTIFACT: cli-linux-${{ inputs.arch }}
-          LINUX_JOB: Build Linux ${{ inputs.arch }}
-        run: |
-          $headers = @{ Authorization = "Bearer $env:GITHUB_TOKEN"; Accept = "application/vnd.github+json" }
-          $run = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
-          function Test-Archive {
-            (Invoke-RestMethod -Headers $headers -Uri "$run/artifacts?name=$env:ARTIFACT").total_count -gt 0
-          }
-          $missingSince = $null
-          while ($true) {
-            try {
-              if (Test-Archive) {
-                Write-Host "$env:ARTIFACT is ready."
-                exit 0
-              }
-              $jobs = Invoke-RestMethod -Headers $headers -Uri "$run/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100"
-              $linux = $jobs.jobs | Where-Object { $_.name.EndsWith($env:LINUX_JOB) } | Select-Object -First 1
-              if (-not $linux) {
-                # Both jobs start together, so a Linux job still missing after a
-                # few minutes means a renamed or skipped job, not a slow one.
-                if (-not $missingSince) {
-                  $missingSince = Get-Date
-                } elseif (((Get-Date) - $missingSince).TotalMinutes -ge 5) {
-                  Write-Host "::error::No job named '$env:LINUX_JOB' in this run, so $env:ARTIFACT will not arrive."
-                  exit 1
-                }
-              } elseif ($linux.conclusion) {
-                # The upload may have landed between the two requests above.
-                if (Test-Archive) {
-                  Write-Host "$env:ARTIFACT is ready."
-                  exit 0
-                }
-                Write-Host "::error::$env:LINUX_JOB ended ($($linux.conclusion)) without uploading $env:ARTIFACT."
-                exit 1
-              }
-            } catch {
-              Write-Warning "Could not read this run's artifacts or jobs: $($_.Exception.Message)"
-            }
-            Write-Host "Waiting for $env:ARTIFACT..."
-            Start-Sleep -Seconds 10
-          }
-
-      - name: Download Linux CLI archive for WSL
-        if: inputs.platform == 'win'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-        with:
-          name: cli-linux-${{ inputs.arch }}
-          path: wsl-runtime
 
       - name: Package desktop artifact
         shell: bash
@@ -756,9 +915,8 @@ jobs:
               echo "macOS signing disabled (missing one or more Apple signing secrets)."
             fi
           elif [[ "${{ inputs.platform }}" == "win" ]]; then
-            # Embed the Linux CLI archive built by the same-arch Linux job as
-            # the WSL runtime. Required for a working WSL backend on Windows.
-            args+=(--wsl-runtime "$GITHUB_WORKSPACE"/wsl-runtime/t3-*-linux-${{ inputs.arch }}.tar.gz)
+            # The stage job already embedded and hashed the Linux CLI archive
+            # as the WSL runtime inside the stage tarball.
             if has_all \
               "$AZURE_TENANT_ID" \
               "$AZURE_CLIENT_ID" \
@@ -778,70 +936,20 @@ jobs:
 
           vp run dist:desktop:artifact "${args[@]}"
 
-      # A build can package fine and still not open (a missing module in the
-      # backend or the bundle). This launches the app from the shipped
-      # AppImage or DMG.
-      - name: Launch check
-        if: inputs.launch_check
-        shell: bash
-        run: |
-          set -euo pipefail
-          check=(node scripts/smoke-desktop-app.ts --artifacts-dir "$RUNNER_TEMP/desktop-launch-check")
-          if [[ "${{ inputs.platform }}" == "mac" ]]; then
-            mount="$RUNNER_TEMP/desktop-launch-dmg"
-            hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$(ls "$GITHUB_WORKSPACE"/release/*.dmg)"
-            trap 'hdiutil detach "$mount" -force >/dev/null || true' EXIT
-            app=$(ls -d "$mount"/*.app)
-            if [[ -n "${{ inputs.codex_metadata_key }}" ]]; then
-              node scripts/sign-macos.ts --verify-codex-metadata "$app" "$T3CODE_BUILD_CODEX_METADATA_DIR"
-              python3 docs/operations/codex-metadata/smoke.py "$app/Contents/Resources/codex-metadata/bin/codex"
-            fi
-            executable=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")
-            "${check[@]}" --executable "$app/Contents/MacOS/$executable"
-          else
-            sudo apt-get install -y xvfb
-            appimage=$(ls "$GITHUB_WORKSPACE"/release/*.AppImage)
-            chmod +x "$appimage"
-            (cd "$RUNNER_TEMP" && "$appimage" --appimage-extract >/dev/null)
-            xvfb-run -a "${check[@]}" --executable "$RUNNER_TEMP/squashfs-root/t3code"
-          fi
-
-      - name: Upload launch check output
-        if: failure() && inputs.launch_check
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: desktop-launch-check-${{ inputs.platform }}-${{ inputs.arch }}
-          path: ${{ runner.temp }}/desktop-launch-check
-          if-no-files-found: ignore
-
-      # The verify job runs what this host could not: the packaged natives and
-      # the CLI. Its scripts are bundled so that job needs no install.
-      - name: Stage verification inputs
+      - name: Stage signed unpacked app for verification
         if: inputs.verify_runner != ''
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p verify
-          if [[ -n "${{ inputs.codex_metadata_key }}" ]]; then
-            cp docs/operations/codex-metadata/smoke.py verify/
-          fi
-          tar -C "$RUNNER_TEMP/desktop-artifact-stage/app/dist" -cf verify/unpacked.tar "$UNPACKED_DIR"
-          esbuild=scripts/node_modules/.bin/esbuild
-          banner="import{createRequire as __cr}from'node:module';const require=__cr(import.meta.url);"
-          # build-desktop-artifact.ts's own import.meta.main guard must not run
-          # its CLI inside the verify bundle.
-          "$esbuild" scripts/verify-windows-desktop-artifact.ts --bundle --platform=node --format=esm \
-            --target=node24 --define:import.meta.main=false --banner:js="$banner" \
-            --outfile=verify/verify-windows-desktop-artifact.mjs
-          "$esbuild" scripts/smoke-cli-archive.ts --bundle --platform=node --format=esm \
-            --target=node24 --banner:js="$banner" --outfile=verify/smoke-cli-archive.mjs
+          mkdir -p verify-unpacked
+          tar -C "$RUNNER_TEMP/desktop-artifact-stage/app/dist" -cf verify-unpacked/unpacked.tar "$UNPACKED_DIR"
 
-      - name: Upload verification inputs
+      - name: Upload signed unpacked app for verification
         if: inputs.verify_runner != ''
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: verify-${{ inputs.platform }}-${{ inputs.arch }}
-          path: verify/*
+          name: verify-unpacked-${{ inputs.platform }}-${{ inputs.arch }}
+          path: verify-unpacked/*
           if-no-files-found: error
           retention-days: 1
           compression-level: 1
@@ -891,19 +999,6 @@ jobs:
             done
           fi
 
-      - name: Collect resource monitor
-        shell: bash
-        run: |
-          set -euo pipefail
-          binary_name="t3-resource-monitor"
-          if [[ "${{ inputs.platform }}" == "win" ]]; then
-            binary_name="${binary_name}.exe"
-          fi
-          source_path="native/resource-monitor/target/${{ inputs.rust_target }}/release/${binary_name}"
-          target_dir="resource-monitor-publish/${{ inputs.resource_key }}"
-          mkdir -p "$target_dir"
-          cp "$source_path" "$target_dir/$binary_name"
-
       - name: Upload build artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -911,24 +1006,74 @@ jobs:
           path: release-publish/*
           if-no-files-found: error
 
-      - name: Upload resource monitor
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: resource-monitor-${{ inputs.resource_key }}
-          path: resource-monitor-publish/${{ inputs.resource_key }}/*
-          if-no-files-found: error
-
+  # Post-signing verification runs in its own job with zero signing secrets:
+  # Windows native checks, CLI archive smoke tests, and desktop launch checks.
   verify:
     name: Verify
-    needs: [build]
-    if: inputs.verify_runner != ''
-    runs-on: ${{ inputs.verify_runner }}
-    timeout-minutes: 15
+    needs: [sign]
+    if: inputs.verify_runner != '' || inputs.launch_check || inputs.cli_archive
+    runs-on: ${{ inputs.verify_runner != '' && inputs.verify_runner || inputs.runner }}
+    timeout-minutes: 20
     steps:
-      - name: Download verification inputs
+      - name: Checkout
+        if: inputs.launch_check
+        shell: bash
+        env:
+          CHECKOUT_REF: ${{ inputs.ref }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "$CHECKOUT_REF"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+
+      - name: Download dependency verification
+        if: inputs.launch_check
+        continue-on-error: true
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: verify-${{ inputs.platform }}-${{ inputs.arch }}
+          name: release-dependency-verification
+          path: ${{ runner.temp }}/pnpm-metadata
+
+      - name: Setup launch check dependencies
+        if: inputs.launch_check
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --ignore-scripts --frozen-lockfile --filter=@t3tools/scripts...
+        env:
+          pnpm_config_cache_dir: ${{ runner.temp }}/pnpm-metadata
+
+      - name: Restore fork Codex metadata
+        if: inputs.launch_check && inputs.platform == 'mac' && inputs.codex_metadata_key != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: codex-metadata.tar.gz
+          enableCrossOsArchive: true
+          key: ${{ inputs.codex_metadata_key }}
+          fail-on-cache-miss: true
+
+      - name: Unpack native metadata for verification
+        if: inputs.launch_check && inputs.platform == 'mac' && inputs.codex_metadata_key != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf codex-metadata.tar.gz -C "$RUNNER_TEMP"
+          echo "T3CODE_BUILD_CODEX_METADATA_DIR=$RUNNER_TEMP/codex-metadata" >> "$GITHUB_ENV"
+
+      - name: Download verification scripts
+        if: inputs.verify_runner != '' || inputs.cli_archive
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: verify-scripts-${{ inputs.platform }}-${{ inputs.arch }}
+          path: verify
+
+      - name: Download signed unpacked app
+        if: inputs.verify_runner != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: verify-unpacked-${{ inputs.platform }}-${{ inputs.arch }}
           path: verify
 
       - name: Download CLI archive
@@ -938,7 +1083,15 @@ jobs:
           name: cli-${{ inputs.platform }}-${{ inputs.arch }}
           path: release-cli
 
+      - name: Download desktop release assets
+        if: inputs.launch_check
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: desktop-${{ inputs.platform }}-${{ inputs.arch }}
+          path: release
+
       - name: Verify packaged natives
+        if: inputs.verify_runner != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -953,13 +1106,14 @@ jobs:
       - name: Smoke-test CLI archive
         if: inputs.cli_archive
         shell: bash
-        run: node verify/smoke-cli-archive.mjs --archive release-cli/* --expect-version "${{ inputs.version }}"
+        run: node verify/smoke-cli-archive.mjs --archive release-cli/* --expect-version "${{ inputs.version }}" ${{ inputs.codex_metadata_key != '' && inputs.verify_runner == '' && '--expect-codex-metadata' || '' }}
 
       # cargo-xwin links this binary on Linux, and nothing else runs it before users do.
       # Node rather than pwsh: PowerShell on Windows ARM crashes intermittently
       # (https://github.com/dotnet/runtime/issues/131636), which is why this
       # target stopped building on Windows.
       - name: Smoke-test resource monitor
+        if: inputs.verify_runner != ''
         shell: bash
         env:
           MONITOR: verify/${{ env.UNPACKED_DIR }}/resources/resource-monitor/t3-resource-monitor.exe
@@ -998,3 +1152,42 @@ jobs:
           }
           console.log(`Resource monitor sampled ${sample.scannedProcessCount} processes.`);
           EOF
+
+      - uses: ./.github/actions/setup-apt-mirrors
+        if: inputs.launch_check && inputs.platform == 'linux'
+
+      # A build can package fine and still not open (a missing module in the
+      # backend or the bundle). This launches the signed app from the shipped
+      # AppImage or DMG on a runner with no signing secrets.
+      - name: Launch check
+        if: inputs.launch_check
+        shell: bash
+        run: |
+          set -euo pipefail
+          check=(node scripts/smoke-desktop-app.ts --artifacts-dir "$RUNNER_TEMP/desktop-launch-check")
+          if [[ "${{ inputs.platform }}" == "mac" ]]; then
+            mount="$RUNNER_TEMP/desktop-launch-dmg"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$(ls "$GITHUB_WORKSPACE"/release/*.dmg)"
+            trap 'hdiutil detach "$mount" -force >/dev/null || true' EXIT
+            app=$(ls -d "$mount"/*.app)
+            if [[ -n "${{ inputs.codex_metadata_key }}" ]]; then
+              node scripts/sign-macos.ts --verify-codex-metadata "$app" "$T3CODE_BUILD_CODEX_METADATA_DIR"
+              python3 docs/operations/codex-metadata/smoke.py "$app/Contents/Resources/codex-metadata/bin/codex"
+            fi
+            executable=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")
+            "${check[@]}" --executable "$app/Contents/MacOS/$executable"
+          else
+            sudo apt-get install -y xvfb
+            appimage=$(ls "$GITHUB_WORKSPACE"/release/*.AppImage)
+            chmod +x "$appimage"
+            (cd "$RUNNER_TEMP" && "$appimage" --appimage-extract >/dev/null)
+            xvfb-run -a "${check[@]}" --executable "$RUNNER_TEMP/squashfs-root/t3code"
+          fi
+
+      - name: Upload launch check output
+        if: failure() && inputs.launch_check
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: desktop-launch-check-${{ inputs.platform }}-${{ inputs.arch }}
+          path: ${{ runner.temp }}/desktop-launch-check
+          if-no-files-found: ignore
