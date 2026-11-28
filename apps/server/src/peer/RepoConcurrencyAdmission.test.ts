@@ -532,6 +532,55 @@ describe("RepoConcurrencyAdmission.check", () => {
   );
 
   it.effect(
+    "keeps a peer's last answered count when its probe later misses, until the reuse window passes",
+    () =>
+      Effect.gen(function* () {
+        const stalled = yield* Deferred.make<never>();
+        let answering = true;
+        const layer = makeAdmissionLayer({
+          peerLinks: [makeLink(PEER_A_ID, { label: "Zoro-PC" })],
+          options: { limit: 4 },
+          onPeerCallIfAvailable: () =>
+            answering
+              ? Effect.succeedSome({
+                  capacity: {
+                    activeImplementationThreadsByRepo: { "github.com/gigazoro/codeship": 3 },
+                  },
+                })
+              : Deferred.await(stalled),
+        });
+
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const checkWithProbeTimeout = Effect.gen(function* () {
+            const fiber = yield* admission
+              .check({ projectId: TARGET_PROJECT_ID, requestedCount: 2 })
+              .pipe(Effect.forkChild);
+            yield* TestClock.adjust(Duration.millis(1500));
+            return yield* Fiber.join(fiber);
+          });
+
+          const answered = yield* admission.check({
+            projectId: TARGET_PROJECT_ID,
+            requestedCount: 2,
+          });
+          assert.equal(answered.activeCount, 3);
+          assert.isFalse(answered.allowed);
+
+          answering = false;
+          const missed = yield* checkWithProbeTimeout;
+          assert.equal(missed.activeCount, 3);
+          assert.isFalse(missed.allowed);
+
+          yield* TestClock.adjust(Duration.minutes(11));
+          const expired = yield* checkWithProbeTimeout;
+          assert.equal(expired.activeCount, 0);
+          assert.isTrue(expired.allowed);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
     "allows scratch/non-git/missing projects and respects option and env cap overrides",
     () =>
       Effect.gen(function* () {

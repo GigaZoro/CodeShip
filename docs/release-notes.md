@@ -1,3 +1,7 @@
+## 2026-11-29 — The per-repository chat limit holds when a linked machine answers slowly
+
+- The limit of 4 implementation chats per repository across linked machines no longer lets extra chats start when a linked machine is slow to report its count. A reachable machine that misses one check keeps the count it last reported for up to 10 minutes instead of counting as 0.
+
 ## 2026-11-29 — Usage-limit alerts name the machine
 
 - With more than one machine connected, usage-limit and provider-outage alerts in the sidebar, composer, toasts and notifications now name the machine whose accounts ran out, such as "Claude on Work PC usage limit · 7 threads stopped", since each machine switches only between its own accounts.

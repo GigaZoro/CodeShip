@@ -3,6 +3,7 @@ import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import { repositoryKeysOf } from "@t3tools/contracts/environment";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -23,6 +24,9 @@ import * as PeerMcpClient from "./PeerMcpClient.ts";
 const DEFAULT_MAX_ACTIVE_IMPLEMENTATION_THREADS_PER_REPO = 4;
 export const REPO_IMPLEMENTATION_CAP_ENV = "T3CODE_REPO_IMPLEMENTATION_CAP";
 const DEFAULT_REPO_CONCURRENCY_PEER_PROBE_TIMEOUT = Duration.millis(1500);
+// A reachable peer whose probe misses keeps its last answer this long, so one slow answer
+// cannot admit launches past the cap; a peer that never answered still counts as 0.
+const PEER_COUNT_REUSE_WINDOW = Duration.minutes(10);
 
 export type NonImplementationDelegatedRole = "review" | "research" | "design";
 const NON_IMPLEMENTATION_ROLES: ReadonlySet<string> = new Set<NonImplementationDelegatedRole>([
@@ -212,6 +216,14 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   // probing this host during a delegated launch never double-counts the parent's own reservation.
   const repoLocks = new Map<string, { readonly semaphore: Semaphore.Semaphore; users: number }>();
   const inFlightByRepoKey = new Map<string, number>();
+  const lastPeerAnswers = new Map<
+    EnvironmentId,
+    {
+      readonly countsByRepo: Readonly<Record<string, number>>;
+      readonly answeredAtNanos: bigint;
+    }
+  >();
+  const peerCountReuseWindowNanos = Duration.toNanosUnsafe(PEER_COUNT_REUSE_WINDOW);
 
   const maxInFlightForKeys = (targetKeys: ReadonlyArray<string>): number => {
     let max = 0;
@@ -336,19 +348,34 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
               .pipe(Effect.timeoutOption(probeTimeout), Effect.map(Option.flatten)),
             () => Option.none(),
           ).pipe(
-            Effect.map((response): RepoConcurrencyMachineCount => {
-              if (Option.isNone(response)) {
-                return { environmentId: link.environmentId, label: link.label, count: 0 };
-              }
-              const decoded = decodePeerCapacity(response.value);
-              const count = Option.isSome(decoded)
-                ? maxRepoCountForKeys(
-                    decoded.value.capacity?.activeImplementationThreadsByRepo,
-                    targetKeys,
-                  )
-                : 0;
-              return { environmentId: link.environmentId, label: link.label, count };
-            }),
+            Effect.flatMap((response) =>
+              Effect.map(Clock.monotonicTimeNanos, (nowNanos): RepoConcurrencyMachineCount => {
+                const countsByRepo = Option.isNone(response)
+                  ? undefined
+                  : Option.getOrUndefined(decodePeerCapacity(response.value))?.capacity
+                      ?.activeImplementationThreadsByRepo;
+                if (countsByRepo !== undefined) {
+                  lastPeerAnswers.set(link.environmentId, {
+                    countsByRepo,
+                    answeredAtNanos: nowNanos,
+                  });
+                  return {
+                    environmentId: link.environmentId,
+                    label: link.label,
+                    count: maxRepoCountForKeys(countsByRepo, targetKeys),
+                  };
+                }
+                const last = lastPeerAnswers.get(link.environmentId);
+                const reusable =
+                  last !== undefined &&
+                  nowNanos - last.answeredAtNanos <= peerCountReuseWindowNanos;
+                return {
+                  environmentId: link.environmentId,
+                  label: link.label,
+                  count: reusable ? maxRepoCountForKeys(last.countsByRepo, targetKeys) : 0,
+                };
+              }),
+            ),
           ),
         { concurrency: "unbounded" },
       );
