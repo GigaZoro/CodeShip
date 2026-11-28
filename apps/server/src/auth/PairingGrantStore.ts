@@ -1,18 +1,18 @@
 import {
   AuthAdministrativeClientScopes,
-  AuthStandardClientScopes,
   type AuthClientMetadata,
   type AuthConnectDevice,
   type AuthEnvironmentScope,
   type AuthMcpClientAccess,
   type AuthPairingLink,
+  AuthStandardClientScopes,
+  connectDeviceVerificationCode,
   mcpApprovalCode,
   PAIRING_CODE_ALPHABET,
   PAIRING_CODE_LENGTH,
   parseMcpApprovalCode,
   type ServerAuthBootstrapMethod,
-  connectDeviceVerificationCode,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
 import {
   DESKTOP_BOOTSTRAP_TOKEN_WINDOW_MS,
   isValidDesktopBootstrapToken,

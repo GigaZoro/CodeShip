@@ -1,7 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";

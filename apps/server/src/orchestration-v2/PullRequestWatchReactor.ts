@@ -1,17 +1,19 @@
+import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  CommandId,
   isOrchestrationV2WorkActive,
-  MessageId,
   type OrchestrationV2Notification,
-  type PullRequestActivity,
-  type PullRequestComment,
-  type PullRequestDetail,
-  type PullRequestRef,
-  type PullRequestThreadCommentsResult,
-  type ThreadPullRequestLink,
-  type ThreadId,
-  type ThreadPullRequestWatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type {
+  PullRequestActivity,
+  PullRequestComment,
+  PullRequestDetail,
+  PullRequestRef,
+  PullRequestThreadCommentsResult,
+} from "@t3tools/contracts/pullRequest";
+import type {
+  ThreadPullRequestLink,
+  ThreadPullRequestWatch,
+} from "@t3tools/contracts/threadPullRequest";
 import { commandIndicatesFailure } from "@t3tools/shared/toolOutput";
 import {
   changeRequestsClosedBy,
@@ -45,7 +47,7 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { isOrchestrationV2TerminalRunStatus } from "@t3tools/contracts";
+import { isOrchestrationV2TerminalRunStatus } from "@t3tools/contracts/orchestrationV2";
 import {
   combinePullRequestWatchWakes,
   evaluatePullRequestWatch,

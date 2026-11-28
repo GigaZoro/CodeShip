@@ -1,17 +1,16 @@
 // @effect-diagnostics nodeBuiltinImport:off - the guarded file read needs open
 // flags (O_NOFOLLOW, O_NONBLOCK) the FileSystem service does not expose.
+import {
+  EnvironmentTheme,
+  EnvironmentThemeFile,
+  environmentThemeFileHasColors,
+  EnvironmentThemeId,
+  THEME_CSS_MAX_LENGTH,
+} from "@t3tools/contracts/server";
+import type { DefaultAppearancePreference, ServerSettingsError } from "@t3tools/contracts/settings";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import {
-  type DefaultAppearancePreference,
-  EnvironmentTheme,
-  type ServerSettingsError,
-  EnvironmentThemeFile,
-  EnvironmentThemeId,
-  environmentThemeFileHasColors,
-  THEME_CSS_MAX_LENGTH,
-} from "@t3tools/contracts";
 import { fromJsonStringPretty } from "@t3tools/shared/schemaJson";
 import { themeCssLoadsRemoteFiles } from "@t3tools/shared/themeCss";
 import {

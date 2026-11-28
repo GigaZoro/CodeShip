@@ -1,3 +1,32 @@
+import { type ProjectId, type ThreadId, trimAsciiWhitespace } from "@t3tools/contracts/baseSchemas";
+import {
+  GitActionProgressEvent,
+  GitActionProgressPhase,
+  GitCommandError,
+  GitManagerError,
+  type GitManagerServiceError,
+  GitPreparePullRequestThreadInput,
+  GitPreparePullRequestThreadResult,
+  GitPullRequestMaterializationError,
+  GitPullRequestRefInput,
+  GitResolvePullRequestResult,
+  GitRunStackedActionInput,
+  GitRunStackedActionResult,
+  GitStackedAction,
+  type VcsCreateWorktreeInput,
+  type VcsCreateWorktreeResult,
+  VcsStatusInput,
+  type VcsStatusLocalResult,
+  type VcsStatusRemoteResult,
+  VcsStatusResult,
+} from "@t3tools/contracts/git";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { SourceControlWritingStyleSettings } from "@t3tools/contracts/settings";
+import { type ChangeRequest, SourceControlProviderError } from "@t3tools/contracts/sourceControl";
+import type { ThreadPullRequestKey } from "@t3tools/contracts/threadPullRequest";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
@@ -21,33 +50,6 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import {
-  GitActionProgressEvent,
-  GitActionProgressPhase,
-  GitCommandError,
-  GitPreparePullRequestThreadInput,
-  GitPreparePullRequestThreadResult,
-  GitPullRequestRefInput,
-  GitResolvePullRequestResult,
-  GitRunStackedActionInput,
-  GitRunStackedActionResult,
-  GitStackedAction,
-  VcsStatusInput,
-  type VcsStatusLocalResult,
-  type VcsStatusRemoteResult,
-  VcsStatusResult,
-  ModelSelection,
-  type OrchestrationV2TurnItem,
-  type ProjectId,
-  PROVIDER_DISPLAY_NAMES,
-  ProviderDriverKind,
-  SourceControlProviderError,
-  type SourceControlWritingStyleSettings,
-  type ThreadId,
-  type ThreadPullRequestKey,
-  type VcsCreateWorktreeInput,
-  type VcsCreateWorktreeResult,
-} from "@t3tools/contracts";
-import {
   hasProjectSettingsOverrides,
   resolveProjectSettings,
 } from "@t3tools/shared/projectSettings";
@@ -67,12 +69,6 @@ import {
   threadPullRequestKeyOf,
 } from "../sourceControl/threadPullRequests.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
-
-import {
-  GitManagerError,
-  GitPullRequestMaterializationError,
-  trimAsciiWhitespace,
-} from "@t3tools/contracts";
 import {
   historicalMessage,
   renderHistory,
@@ -101,13 +97,11 @@ import {
 } from "./repositorySnapshot.ts";
 import { detachStackFrame } from "./detachStackFrame.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import type { GitManagerServiceError } from "@t3tools/contracts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isNonRepositoryGitStderr } from "../vcs/GitVcsDriverCore.ts";
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
-import type { ChangeRequest } from "@t3tools/contracts";
 
 export interface GitActionProgressReporter {
   readonly publish: (event: GitActionProgressEvent) => Effect.Effect<void, never>;

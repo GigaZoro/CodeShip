@@ -1,9 +1,4 @@
 import {
-  type EnvironmentCloudLinkStateResult,
-  type EnvironmentCloudPreferencesRequest,
-  type EnvironmentCloudRelayConfigResult,
-} from "@t3tools/contracts";
-import {
   RelayCloudEnvironmentHealthProofPayload,
   type RelayCloudEnvironmentHealthRequest,
   RelayCloudMintCredentialProofPayload,
@@ -11,9 +6,9 @@ import {
   type RelayEnvironmentConfigRequest,
   type RelayEnvironmentHealthResponse,
   type RelayEnvironmentHealthResponseProofPayload,
+  RelayEnvironmentLinkChallengeResponse,
   type RelayEnvironmentLinkProof,
   type RelayEnvironmentLinkProofPayload,
-  RelayEnvironmentLinkChallengeResponse,
   RelayEnvironmentLinkResponse,
   type RelayEnvironmentMintResponse,
   type RelayEnvironmentMintResponseProofPayload,
@@ -25,6 +20,11 @@ import {
   type RelayManagedEndpointRuntimeConfig,
   RelayOkResponse,
 } from "@t3tools/contracts/relay";
+import type {
+  EnvironmentCloudLinkStateResult,
+  EnvironmentCloudPreferencesRequest,
+  EnvironmentCloudRelayConfigResult,
+} from "@t3tools/contracts/environmentHttp";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import {
   decodeRelayJwt,

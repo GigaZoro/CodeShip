@@ -1,26 +1,24 @@
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+  DEFAULT_TERMINAL_ID,
+  retainedTerminalHistory,
+  TERMINAL_BRACKETED_PASTE_END,
+  TERMINAL_BRACKETED_PASTE_START,
+  TerminalAttachStreamEvent,
+  TerminalCwdNotFoundError,
+  type TerminalEvent,
+  type TerminalOpenInput,
+  TerminalProviderInstanceNotFoundError,
+  terminalSequenceEnd,
+  terminalSequenceStateAfter,
+  type TerminalWriteInput,
+} from "@t3tools/contracts/terminal";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import {
-  DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
-  DEFAULT_TERMINAL_ID,
-  TERMINAL_BRACKETED_PASTE_START,
-  TERMINAL_BRACKETED_PASTE_END,
-  type TerminalWriteInput,
-  ProjectId,
-  ThreadId,
-  TerminalCwdNotFoundError,
-  TerminalAttachStreamEvent,
-  type TerminalEvent,
-  type TerminalOpenInput,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  retainedTerminalHistory,
-  terminalSequenceEnd,
-  terminalSequenceStateAfter,
-  TerminalProviderInstanceNotFoundError,
-} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as NodePtyAdapter from "./NodePtyAdapter.ts";

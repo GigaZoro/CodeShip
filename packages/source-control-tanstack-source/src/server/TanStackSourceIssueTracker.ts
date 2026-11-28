@@ -1,10 +1,10 @@
 import {
-  IssueTrackerKind,
   type IssueCapabilities,
   type IssueComment,
   type IssueEvent,
   type IssueState,
-} from "@t3tools/contracts";
+  IssueTrackerKind,
+} from "@t3tools/contracts/issue";
 import {
   IssueTrackerError,
   type IssueScopeTarget,

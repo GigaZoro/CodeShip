@@ -1,12 +1,10 @@
+import { ServerProviderUpdateError } from "@t3tools/contracts/provider";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
+import { AntigravitySettings } from "@t3tools/contracts/settings";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import {
-  AntigravitySettings,
-  ProviderDriverKind,
-  ProviderSetupError,
-  RuntimeMode,
-  ServerProviderUpdateError,
-  settingsSecretLiteral,
-} from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";

@@ -1,3 +1,29 @@
+import {
+  type PullRequestAction,
+  type PullRequestActor,
+  type PullRequestCheck,
+  type PullRequestComment,
+  type PullRequestCommit,
+  type PullRequestConversationThread,
+  type PullRequestInvolvement,
+  type PullRequestLabel,
+  type PullRequestLabelCandidateList,
+  type PullRequestListFilters,
+  type PullRequestListState,
+  type PullRequestMergeCapabilities,
+  type PullRequestOmittedFileStat,
+  type PullRequestReaction,
+  type PullRequestReactionContent,
+  type PullRequestReferenceCandidate,
+  type PullRequestReferenceSigil,
+  type PullRequestReviewCommentDraft,
+  type PullRequestReviewerCandidateList,
+  type PullRequestReviewPosition,
+  type PullRequestReviewVerdict,
+  resolvePullRequestAuthorFilter,
+} from "@t3tools/contracts/pullRequest";
+import type { PullRequestMergeMethod } from "@t3tools/contracts/settingsPrimitives";
+import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 import { removeAgentCredits } from "@t3tools/source-control-core/server/mergeMessage";
 import { isCommitSha } from "@t3tools/source-control-core/server/pullRequestUtils";
 import {
@@ -12,32 +38,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { resolvePullRequestAuthorFilter, VcsProcessExitError } from "@t3tools/contracts";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
-import type {
-  PullRequestAction,
-  PullRequestActor,
-  PullRequestReferenceCandidate,
-  PullRequestReferenceSigil,
-  PullRequestCheck,
-  PullRequestComment,
-  PullRequestCommit,
-  PullRequestInvolvement,
-  PullRequestLabel,
-  PullRequestLabelCandidateList,
-  PullRequestListFilters,
-  PullRequestListState,
-  PullRequestMergeCapabilities,
-  PullRequestMergeMethod,
-  PullRequestOmittedFileStat,
-  PullRequestReaction,
-  PullRequestReactionContent,
-  PullRequestReviewCommentDraft,
-  PullRequestReviewPosition,
-  PullRequestConversationThread,
-  PullRequestReviewVerdict,
-  PullRequestReviewerCandidateList,
-} from "@t3tools/contracts";
 
 import * as GitLabCli from "./GitLabCli.ts";
 import {

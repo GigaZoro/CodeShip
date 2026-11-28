@@ -1,18 +1,16 @@
-import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 import {
-  isListedThreadLineage,
-  type EnvironmentId,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2TurnItem,
-  type Project,
-  type RuntimeRequestId,
-  type ThreadId,
-} from "@t3tools/contracts";
-import {
-  RelayApi,
   type RelayAgentActivityPublishProofPayload,
   type RelayAgentActivityState,
+  RelayApi,
 } from "@t3tools/contracts/relay";
+import type { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  isListedThreadLineage,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import type { Project } from "@t3tools/contracts/project";
+import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 import {
   type SubagentRequestAwareness,
   projectThreadAwarenessV2,

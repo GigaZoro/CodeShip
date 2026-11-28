@@ -1,47 +1,48 @@
-import * as NodeSqlite from "node:sqlite";
-
-import { MODEL_NOT_SUPPORTED_FAILURE_CODE } from "@t3tools/provider-core/server/failure";
-import { assert, it, vi } from "@effect/vitest";
 import {
-  ChatAttachmentId,
-  EnvironmentId,
-  EventId,
-  CommandId,
   CheckpointId,
-  ContextTransferId,
   CheckpointRef,
   CheckpointScopeId,
+  CommandId,
   ContextHandoffId,
+  ContextTransferId,
+  EnvironmentId,
+  EventId,
   MessageId,
-  type ModelSelection,
+  NodeId,
+  PlanId,
+  ProjectId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
+  RuntimeRequestId,
+  ScheduledTaskId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  isListedThreadLineage,
+  isLiveSubagentShell,
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
-  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2RunStatus,
-  type OrchestrationV2TurnItem,
+  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadShellSnapshot,
-  NodeId,
-  PlanId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderSessionId,
-  ProviderThreadId,
-  ProviderTurnId,
-  RuntimeRequestId,
-  RunAttemptId,
-  RunId,
-  ScheduledTaskId,
-  ThreadId,
-  TurnItemId,
-  type ThreadPullRequestLink,
-  isLiveSubagentShell,
-  threadFolderKey,
-  isListedThreadLineage,
-} from "@t3tools/contracts";
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { threadFolderKey } from "@t3tools/contracts/threadFolders";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
+import * as NodeSqlite from "node:sqlite";
+
+import { MODEL_NOT_SUPPORTED_FAILURE_CODE } from "@t3tools/provider-core/server/failure";
+import { assert, it, vi } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";

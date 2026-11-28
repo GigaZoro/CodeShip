@@ -8,30 +8,33 @@ import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentS
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import { vi } from "vite-plus/test";
 import {
-  ChatAttachmentId,
-  COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS,
-  ComposerContextId,
   CommandId,
   EnvironmentId,
-  type ChatAttachment,
+  EventId,
   GuestMessageId,
   GuestShareId,
   MessageId,
-  EventId,
   NodeId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
   RuntimeRequestId,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ScheduledTaskId,
   ThreadId,
   TurnItemId,
-  type ModelSelection,
-  type OrchestrationV2DomainEvent,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type ChatAttachment,
+  ChatAttachmentId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+} from "@t3tools/contracts/chatAttachment";
+import {
+  COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS,
+  ComposerContextId,
+} from "@t3tools/contracts/composerContext";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   expandAssistantCitationsForProvider,
   serializeAssistantCitation,
@@ -61,7 +64,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { delegatedCompletionUpdated } from "./testkit/DelegatedCompletionCohort.ts";
 import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
-import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import { scratchWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 
@@ -92,7 +95,7 @@ it.effect.each(
   })),
 )("delivers $label when completion wins $timing", ({ mailbox, question, timing }) =>
   Effect.gen(function* () {
-    const cwd = yield* checkpointWorkspace(`steering-completion-${timing.replaceAll(" ", "-")}`);
+    const cwd = yield* scratchWorkspace(`steering-completion-${timing.replaceAll(" ", "-")}`);
     const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
     const started: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
     const steerEntered = yield* Deferred.make<void>();
@@ -544,7 +547,7 @@ it.effect.each(
         ProviderReplayHarness.layerWithRegistry(
           { name: `steering-completion-${timing}` },
           ProviderAdapterRegistry.layerSingle(adapter),
-          { runEffectWorker: false },
+          { runEffectWorker: false, inMemoryCheckpoints: true },
         ),
       ),
     );
@@ -577,7 +580,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
   steerRequiresNewTurn = false,
 ) {
   const driver = ProviderDriverKind.make(nativeGoals === undefined ? "codex" : "opencode");
-  const cwd = yield* checkpointWorkspace(name);
+  const cwd = yield* scratchWorkspace(name);
   const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
   const started: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
   const steered: string[] = [];
@@ -729,7 +732,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
   const layer = ProviderReplayHarness.layerWithRegistry(
     { name },
     ProviderAdapterRegistry.layerFromAdapters([adapter, ...extraAdapters]),
-    { runEffectWorker: false },
+    { runEffectWorker: false, inMemoryCheckpoints: true },
   );
   const createThread = Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

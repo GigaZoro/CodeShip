@@ -5,7 +5,6 @@
 import * as Schema from "effect/Schema";
 import type * as Effect from "effect/Effect";
 import type {
-  IssueState,
   IssueCandidates,
   IssueCapabilities,
   IssueComment,
@@ -13,19 +12,20 @@ import type {
   IssueCreateResult,
   IssueEvent,
   IssueInvolvement,
-  IssueListSort,
   IssueLinkedPullRequest,
+  IssueListSort,
   IssueListState,
   IssueReaction,
   IssueReactionContent,
+  IssueState,
   IssueSummary,
   IssueTemplateList,
   IssueTrackerKind,
   IssueTrackerScope,
   IssueViewerPermissions,
   StandaloneIssueTrackerDescriptor,
-} from "@t3tools/contracts";
-import { IssueTrackerKind as IssueTrackerKindSchema } from "@t3tools/contracts";
+} from "@t3tools/contracts/issue";
+import { IssueTrackerKind as IssueTrackerKindSchema } from "@t3tools/contracts/issue";
 import type { IssueLink } from "../shared/definition.ts";
 
 /**

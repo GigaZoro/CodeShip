@@ -1,4 +1,21 @@
 import {
+  CheckpointId,
+  EnvironmentId,
+  MessageId,
+  ProviderSessionId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2ProviderThread,
+  OrchestrationV2TurnItem,
+  OrchestrationV2UserInputQuestion,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
+import {
   extractCopilotSubagentUpdate,
   makeCopilotSubagentRouting,
   normalizeDevinSessionUpdate,
@@ -22,22 +39,6 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { assert, beforeAll, describe, it } from "@effect/vitest";
-import {
-  CheckpointId,
-  EnvironmentId,
-  MessageId,
-  type ModelSelection,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderSessionId,
-  RunId,
-  ThreadId,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2TurnItem,
-  type OrchestrationV2UserInputQuestion,
-  type ProviderOptionDescriptor,
-  type ProviderUserInputAnswers,
-} from "@t3tools/contracts";
 import { GrokSettings } from "@t3tools/provider-grok/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";

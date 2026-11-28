@@ -1,7 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type { IssueTrackerKind } from "@t3tools/contracts";
+import type { IssueTrackerKind } from "@t3tools/contracts/issue";
 import * as LinearDriver from "@t3tools/issue-tracker-linear/server/driver";
 import {
   isStandaloneIssueTracker,

@@ -1,41 +1,41 @@
+import type {
+  PullRequestActor,
+  PullRequestCheck,
+  PullRequestChecksState,
+  PullRequestCheckStatus,
+  PullRequestComment,
+  PullRequestCommit,
+  PullRequestFileViewedState,
+  PullRequestLabel,
+  PullRequestLabelCandidate,
+  PullRequestLabelCandidateList,
+  PullRequestMergeability,
+  PullRequestMergeCapabilities,
+  PullRequestMergeQueueRemoval,
+  PullRequestOmittedFileStat,
+  PullRequestPreview,
+  PullRequestReaction,
+  PullRequestReactionContent,
+  PullRequestReferenceCandidate,
+  PullRequestReviewCommentDraft,
+  PullRequestReviewDecision,
+  PullRequestReviewerCandidate,
+  PullRequestReviewerCandidateList,
+  PullRequestReviewerKind,
+  PullRequestReviewPosition,
+  PullRequestReviewThread,
+  PullRequestReviewVerdict,
+  PullRequestStackMembership,
+  PullRequestState,
+  PullRequestThreadComment,
+} from "@t3tools/contracts/pullRequest";
+import type { PullRequestMergeMethod } from "@t3tools/contracts/settingsPrimitives";
 import { trimOptionalString as trimmed } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { GraphQL } from "effect/graphql";
-import type {
-  PullRequestStackMembership,
-  PullRequestActor,
-  PullRequestReferenceCandidate,
-  PullRequestPreview,
-  PullRequestCheck,
-  PullRequestCheckStatus,
-  PullRequestChecksState,
-  PullRequestComment,
-  PullRequestCommit,
-  PullRequestFileViewedState,
-  PullRequestLabel,
-  PullRequestMergeCapabilities,
-  PullRequestMergeMethod,
-  PullRequestMergeQueueRemoval,
-  PullRequestOmittedFileStat,
-  PullRequestMergeability,
-  PullRequestReaction,
-  PullRequestReactionContent,
-  PullRequestReviewCommentDraft,
-  PullRequestReviewDecision,
-  PullRequestReviewPosition,
-  PullRequestReviewThread,
-  PullRequestReviewVerdict,
-  PullRequestReviewerCandidate,
-  PullRequestReviewerCandidateList,
-  PullRequestReviewerKind,
-  PullRequestLabelCandidate,
-  PullRequestLabelCandidateList,
-  PullRequestState,
-  PullRequestThreadComment,
-} from "@t3tools/contracts";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import {

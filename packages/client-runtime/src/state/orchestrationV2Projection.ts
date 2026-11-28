@@ -1,15 +1,13 @@
-import { applyThreadPullRequestLinkUpdate } from "../threadPullRequests.ts";
 import {
   applyOrchestrationV2ThreadVisit,
   isQueuedProviderThreadPlaceholder,
-} from "@t3tools/contracts";
-import type {
-  OrchestrationV2DomainEvent,
-  OrchestrationV2Run,
-  OrchestrationV2ThreadProjection,
-  OrchestrationV2TurnItem,
-} from "@t3tools/contracts";
-import { orchestrationV2RuntimeRequestUpdateApplies } from "@t3tools/contracts";
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
+  orchestrationV2RuntimeRequestUpdateApplies,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import { applyThreadPullRequestLinkUpdate } from "../threadPullRequests.ts";
 import {
   restoreSubagentBodies,
   restoreTurnItemBodies,

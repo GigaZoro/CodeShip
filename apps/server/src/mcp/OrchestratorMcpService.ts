@@ -1,65 +1,70 @@
 // @effect-diagnostics nodeBuiltinImport:off -- a short synchronous digest of a prompt; Effect Crypto is async and the summary is built synchronously.
-import * as NodeCrypto from "node:crypto";
-import { derive } from "@t3tools/provider-core/server/IdAllocator";
-import { providerConstraints } from "../provider/providerConstraints.ts";
 import {
   CommandId,
-  type RunId,
-  idleCompactionOf,
-  DEFAULT_SCHEDULED_TASK_MAX_LIVE_RUNS,
-  MessageId,
-  type ModelSelection,
   type EnvironmentId,
-  type ServerSettingsPatch,
+  MessageId,
   NodeId,
-  ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+  type ProjectId,
+  type RunId,
+  RuntimeRequestId,
+  ScheduledTaskId,
+  ThreadId,
   TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@t3tools/contracts/model";
+import type {
+  AutoRoutingConstraints,
+  AutoRoutingDegradationReason,
+  ModelSelection,
+} from "@t3tools/contracts/modelSelection";
+import {
+  idleCompactionOf,
+  isOrchestrationV2TerminalRunStatus,
+  isOrchestrationV2WorkActive,
+  latestProviderTurnForAttempt,
   type OrchestrationV2ReviewAssignment,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
-  type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type OrchestrationV2TurnItem,
-  OrchestratorMcpFailure,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+  type OrchestratorMcpAskUserInput,
+  type OrchestratorMcpAskUserResult,
   type OrchestratorMcpCapabilitiesInput,
   type OrchestratorMcpCapabilitiesResult,
-  type OrchestratorMcpLastRedemption,
-  type OrchestratorMcpModelOption,
+  type OrchestratorMcpClaimScheduledTaskOccurrenceInput,
+  type OrchestratorMcpClaimScheduledTaskOccurrenceResult,
+  type OrchestratorMcpCreatedThread,
   type OrchestratorMcpCreateThreadsInput,
   type OrchestratorMcpCreateThreadsResult,
-  type OrchestratorMcpCreatedThread,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpDelegateTaskResult,
   type OrchestratorMcpDeleteScheduledTaskInput,
-  type OrchestratorMcpAskUserInput,
-  type OrchestratorMcpAskUserResult,
-  type OrchestratorMcpRequestSecretInput,
-  type OrchestratorMcpRequestSecretResult,
-  RuntimeRequestId,
   type OrchestratorMcpDeleteScheduledTaskResult,
+  OrchestratorMcpFailure,
+  type OrchestratorMcpLastRedemption,
+  type OrchestratorMcpListScheduledTasksInput,
   type OrchestratorMcpListScheduledTasksResult,
-  type OrchestratorMcpSharedScheduledTasksInput,
-  type OrchestratorMcpSharedScheduledTasksResult,
-  type OrchestratorMcpClaimScheduledTaskOccurrenceInput,
-  type OrchestratorMcpClaimScheduledTaskOccurrenceResult,
+  type OrchestratorMcpModelOption,
+  type OrchestratorMcpModelTarget,
   type OrchestratorMcpReportScheduledRunInput,
   type OrchestratorMcpReportScheduledRunResult,
+  type OrchestratorMcpRequestSecretInput,
+  type OrchestratorMcpRequestSecretResult,
+  type OrchestratorMcpReviewAssignmentInput,
+  type OrchestratorMcpReviewAssignmentResult,
   type OrchestratorMcpScheduledTask,
   type OrchestratorMcpScheduleTaskInput,
   type OrchestratorMcpScheduleTaskResult,
-  type OrchestratorMcpModelTarget,
-  type OrchestratorMcpTaskRole,
+  type OrchestratorMcpSharedScheduledTasksInput,
+  type OrchestratorMcpSharedScheduledTasksResult,
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
-  type OrchestratorMcpReviewAssignmentInput,
-  type OrchestratorMcpReviewAssignmentResult,
-  type OrchestratorMcpUpdateScheduledTaskInput,
-  type OrchestratorMcpListScheduledTasksInput,
-  type ProjectId,
-  type ProviderCreditGrant,
-  type ProviderCreditUse,
-  type ProviderInstanceId,
+  type OrchestratorMcpTaskRole,
   type OrchestratorMcpThreadDetail,
   type OrchestratorMcpThreadInterruptInput,
   type OrchestratorMcpThreadInterruptResult,
@@ -74,34 +79,41 @@ import {
   type OrchestratorMcpThreadTimelineItem,
   type OrchestratorMcpThreadWaitInput,
   type OrchestratorMcpThreadWaitResult,
+  type OrchestratorMcpUpdateScheduledTaskInput,
+} from "@t3tools/contracts/orchestratorMcp";
+import { isProviderAvailable, type ServerProviderModel } from "@t3tools/contracts/provider";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
   type ProviderInteractionMode,
-  type ProviderOptionDescriptor,
   ProviderRequestKind,
   type RuntimeMode,
+} from "@t3tools/contracts/providerPolicy";
+import type {
+  ProviderCreditGrant,
+  ProviderCreditUse,
+} from "@t3tools/contracts/providerUsageLimits";
+import {
+  DEFAULT_SCHEDULED_TASK_MAX_LIVE_RUNS,
   MAX_SCHEDULED_TASK_CHANGED_BY_CLIENT_LENGTH,
   SCHEDULED_TASK_CLAIM_PROTOCOL,
   type ScheduledTask,
-  ScheduledTaskId,
   type ScheduledTaskProjectMachineOrder,
   type ScheduledTaskRecentRunCounts,
-  type ScheduledTaskUpsertInput,
+  scheduledTaskSharedProjectKey,
   scheduledTaskThreadMode,
-  type ServerProvider,
-  type ServerProviderModel,
-  type ServerSettings as ServerSettingsValue,
-  type AutoRoutingConstraints,
-  type AutoRoutingDegradationReason,
-  type ProviderOptionSelection,
-  ThreadId,
-  isOrchestrationV2WorkActive,
-  isProviderAvailable,
+  type ScheduledTaskUpsertInput,
+} from "@t3tools/contracts/scheduledTask";
+import { SECRET_REQUEST_UNSAVED_NOTE } from "@t3tools/contracts/secretRequest";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import {
   isProviderInstanceBackgroundAllowed,
   resolveProjectProviderInstanceEnabled,
-  scheduledTaskSharedProjectKey,
-  latestProviderTurnForAttempt,
-  SECRET_REQUEST_UNSAVED_NOTE,
-  isOrchestrationV2TerminalRunStatus,
-} from "@t3tools/contracts";
+  type ServerSettings as ServerSettingsValue,
+  type ServerSettingsPatch,
+} from "@t3tools/contracts/settings";
+import * as NodeCrypto from "node:crypto";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
+import { providerConstraints } from "../provider/providerConstraints.ts";
 import {
   acceptedOptionSelections,
   getProviderOptionCurrentValue,
@@ -200,6 +212,7 @@ import {
 import * as Metrics from "../observability/Metrics.ts";
 import {
   advertisedSlug,
+  delegatedTaskRolePreference,
   findAdvertisedModel,
   interactionModeRank,
   overrideOptions,
@@ -558,6 +571,7 @@ function scheduledTaskSummary(
       ? {}
       : { delegateProviders: task.delegateProviders }),
     ...(task.capExemption === undefined ? {} : { capExemption: task.capExemption }),
+    ...(task.routingConstraints == null ? {} : { routingConstraints: task.routingConstraints }),
     ...(liveRuns === null
       ? {}
       : { maxLiveRuns: task.maxLiveRuns ?? DEFAULT_SCHEDULED_TASK_MAX_LIVE_RUNS, liveRuns }),
@@ -966,11 +980,13 @@ const requireModelSelection = Effect.fn("OrchestratorMcpService.requireModelSele
   provider: ServerProvider,
   selection: ModelSelection,
   inheritedIds?: ReadonlySet<string>,
+  requireOptionCatalog = false,
 ) {
   const model = yield* requireAdvertisedModel(provider, selection.model);
+  const descriptors = model?.capabilities?.optionDescriptors;
   const options = yield* requireOfferedOptions(
     selection,
-    model?.capabilities?.optionDescriptors,
+    descriptors ?? (requireOptionCatalog ? [] : undefined),
     inheritedIds,
   );
   const { options: _named, ...rest } = selection;
@@ -987,11 +1003,60 @@ export const requireRegisteredModelSelection = Effect.fn(
   providers: ReadonlyArray<ServerProvider>,
   selection: ModelSelection,
   inheritedIds?: ReadonlySet<string>,
+  requireOptionCatalog = false,
 ) {
   const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
-  return provider === undefined
-    ? selection
-    : yield* requireModelSelection(provider, selection, inheritedIds);
+  if (provider !== undefined) {
+    return yield* requireModelSelection(provider, selection, inheritedIds, requireOptionCatalog);
+  }
+  if (requireOptionCatalog) {
+    return yield* failure(
+      "provider_unavailable",
+      `Provider instance ${selection.instanceId} is not registered.`,
+    );
+  }
+  return selection;
+});
+
+export const resolveLinkedDelegatedTaskModel = Effect.fn(
+  "OrchestratorMcpService.resolveLinkedDelegatedTaskModel",
+)(function* (input: {
+  readonly role: OrchestratorMcpTaskRole;
+  readonly explicitOptions?: ReadonlyArray<ProviderOptionSelection> | undefined;
+  readonly auto?: false | undefined;
+  readonly settings: ServerSettingsValue;
+  readonly projectId: ProjectId;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly adapterIds: ReadonlyArray<ProviderInstanceId>;
+}) {
+  const { role, explicitOptions, auto, settings, projectId, providers, adapterIds } = input;
+  const configured = settings.delegatedTaskModelSelections[role];
+  if (configured === undefined) return undefined;
+  const selection =
+    (auto === undefined && configured.autoAccount === true
+      ? autoModePick({ settings, accounts: providers, projectId })
+      : null) ?? configured;
+  const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
+  if (
+    provider === undefined ||
+    providerConstraints(provider, adapterIds.includes(provider.instanceId)).length > 0 ||
+    !resolveProjectProviderInstanceEnabled(settings, projectId, provider.instanceId)
+  ) {
+    return undefined;
+  }
+  const model = findAdvertisedModel(provider, selection.model);
+  if (model === undefined && provider.models.length > 0) return undefined;
+  const descriptors = model?.capabilities?.optionDescriptors;
+  const given =
+    explicitOptions === undefined
+      ? undefined
+      : yield* requireOfferedOptions({ ...selection, options: explicitOptions }, descriptors ?? []);
+  const options = overrideOptions(acceptedOptionSelections(descriptors, selection.options), given);
+  const { options: _settingsOptions, ...base } = selection;
+  const modelSelection: ModelSelection = options === undefined ? base : { ...base, options };
+  return auto === false || explicitOptions !== undefined
+    ? withAutoAccount(modelSelection, false)
+    : modelSelection;
 });
 
 const requireVerifiedModelSelection = Effect.fn(
@@ -2457,14 +2522,10 @@ const make = Effect.gen(function* () {
       readonly role?: OrchestratorMcpTaskRole | undefined;
       readonly target?: OrchestratorMcpModelTarget | undefined;
     }) {
-      if (
-        input.target?.providerInstanceId !== undefined ||
-        input.target?.driverKind !== undefined ||
-        input.target?.model !== undefined
-      )
-        return undefined;
+      const role = delegatedTaskRolePreference(input);
+      if (role === undefined) return undefined;
       const settings = yield* readSettings;
-      return settings.delegatedTaskModelSelections[input.role ?? "general"];
+      return settings.delegatedTaskModelSelections[role];
     },
   );
 
@@ -2474,6 +2535,8 @@ const make = Effect.gen(function* () {
     readonly providers: ReadonlyArray<ServerProvider>;
     readonly heldSelection?: ModelSelection;
     readonly skipAgentModeRefusal?: boolean;
+    readonly validateInheritedModel?: boolean;
+    readonly requireOptionCatalog?: boolean;
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
     const requestedInstanceId = input.target?.providerInstanceId;
     const requestedDriver = input.target?.driverKind;
@@ -2623,7 +2686,7 @@ const make = Effect.gen(function* () {
     // t3_thread_launch keeps a selection as given, so an inherited model can be an alias, and its
     // options values its model no longer offers.
     const slug =
-      (requestedModel === undefined
+      (requestedModel === undefined && input.validateInheritedModel !== true
         ? findAdvertisedModel(provider, model)
         : yield* requireAdvertisedModel(provider, model)
       )?.slug ?? model;
@@ -2635,7 +2698,7 @@ const make = Effect.gen(function* () {
         ? undefined
         : ((yield* requireOfferedOptions(
             { instanceId, model, options: input.target.options },
-            descriptors,
+            descriptors ?? (input.requireOptionCatalog === true ? [] : undefined),
           )) ?? []);
 
     const namedOptions =
@@ -3657,6 +3720,9 @@ const make = Effect.gen(function* () {
           : { delegateProviders: input.delegateProviders }),
         ...(input.maxLiveRuns === undefined ? {} : { maxLiveRuns: input.maxLiveRuns }),
         ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
+        ...(input.routingConstraints === undefined
+          ? {}
+          : { routingConstraints: input.routingConstraints }),
         // A replay saves over the task it created: what it does not mention stays.
         ...(input.shared === true ? { shared: sharedChoice(input, replayed?.shared) } : {}),
         ...(input.runCondition === undefined ? {} : { runCondition: input.runCondition }),
@@ -3945,6 +4011,9 @@ const make = Effect.gen(function* () {
             : { delegateProviders: input.delegateProviders }),
           ...(input.maxLiveRuns === undefined ? {} : { maxLiveRuns: input.maxLiveRuns }),
           ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
+          ...(input.routingConstraints === undefined
+            ? {}
+            : { routingConstraints: input.routingConstraints }),
           // Omitted keeps the stored choice.
           ...(input.shared === false
             ? { shared: null }
@@ -4595,9 +4664,11 @@ const make = Effect.gen(function* () {
         const projectId = foreignProjectId ?? parent.thread.projectId;
         // The role's provider and the parent's, its fallback, share the request's one wait.
         const recheckBy = yield* recheckDeadline;
-        // Auto's pick, or the role's model, stands in for the parent's, so the child inherits it the
-        // same way.
-        const resolveDelegateTarget = (modelSelection: ModelSelection) =>
+        // A role's or Auto's model replaces the parent's, but must still be advertised after rechecks.
+        const resolveDelegateTarget = (
+          modelSelection: ModelSelection,
+          validateInheritedModel = false,
+        ) =>
           resolveTargetRechecking(
             {
               parent: { thread: { ...parent.thread, projectId, modelSelection } },
@@ -4606,26 +4677,10 @@ const make = Effect.gen(function* () {
               cwd,
               heldSelection: parent.thread.modelSelection,
               skipAgentModeRefusal: isRetryOfAcceptedDelegation,
+              validateInheritedModel,
+              requireOptionCatalog: true,
             },
             recheckBy,
-          );
-        // A stand-in model replaces an inherited one, which resolution does not check against the
-        // account's models, so one the account no longer offers is caught here, in the snapshot
-        // after any recheck of the account.
-        const resolveStandIn = (standIn: ModelSelection) =>
-          resolveDelegateTarget(standIn).pipe(
-            Effect.tap(() =>
-              loadProviders.pipe(
-                Effect.flatMap((current) => {
-                  const standInProvider = withWorkspaceModels(current, cwd).find(
-                    (provider) => provider.instanceId === standIn.instanceId,
-                  );
-                  return standInProvider === undefined
-                    ? Effect.void
-                    : requireAdvertisedModel(standInProvider, standIn.model);
-                }),
-              ),
-            ),
           );
         // A role's model set to Auto runs where Auto mode starts a new chat, and on its saved model
         // while Auto mode cannot run, as the Settings picker shows it.
@@ -4813,8 +4868,8 @@ const make = Effect.gen(function* () {
             : standIn === undefined
               ? yield* resolveParentDelegateTarget
               : input.auto === true || constrainedRoute !== undefined
-                ? yield* resolveStandIn(standIn)
-                : yield* resolveStandIn(standIn).pipe(
+                ? yield* resolveDelegateTarget(standIn, true)
+                : yield* resolveDelegateTarget(standIn, true).pipe(
                     // Only a role model that is gone falls back; options it rejects fail as named.
                     Effect.catchIf(
                       (cause) =>

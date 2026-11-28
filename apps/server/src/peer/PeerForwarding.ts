@@ -1,20 +1,18 @@
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
-  OrchestratorMcpFailure,
   type OrchestratorMcpEnvironmentLinksResult,
+  OrchestratorMcpFailure,
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadReadInput,
   OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadWaitInput,
   OrchestratorMcpThreadWaitResult,
-  PEER_LINK_AGENTS_ONLY_NOTE,
-  type ThreadId,
-  type PeerLinkError,
-  RuntimeMode,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { PEER_LINK_AGENTS_ONLY_NOTE, type PeerLinkError } from "@t3tools/contracts/peerLink";
+import { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";

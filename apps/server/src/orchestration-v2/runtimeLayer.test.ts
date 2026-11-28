@@ -1,20 +1,60 @@
+import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
+import {
+  CheckpointId,
+  CheckpointRef,
+  CheckpointScopeId,
+  CommandId,
+  ContextTransferId,
+  EnvironmentId,
+  EventId,
+  MessageId,
+  NodeId,
+  ProjectId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
+  RuntimeRequestId,
+  ScheduledTaskId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import { IssueTrackerKind } from "@t3tools/contracts/issue";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  AUTHENTICATION_FAILED_FAILURE_CODE,
+  MAX_THREAD_STARRED_MESSAGES,
+  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+  type OrchestrationV2Command,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
+  orchestrationV2RunAwaitsMemory,
+  type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2ShellSnapshot,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  type PullRequestCheck,
+  type PullRequestComment,
+  type PullRequestDetail,
+  PullRequestOperationError,
+  PullRequestUnavailableError,
+} from "@t3tools/contracts/pullRequest";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import type { PullRequestWatchUntil } from "@t3tools/contracts/threadPullRequest";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as WorkflowForge from "../workflows/WorkflowForge.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
-import {
-  AUTHENTICATION_FAILED_FAILURE_CODE,
-  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
-  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
-  SourceControlProviderKind,
-  orchestrationV2RunAwaitsMemory,
-} from "@t3tools/contracts";
 import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { AccountRouting, autoRoute, runLiftsScope } from "./AccountRouting.ts";
 import { limitFailoverCommand, limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
-import { PullRequestUnavailableError } from "@t3tools/contracts";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
@@ -22,45 +62,6 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
-import {
-  type ApplicationStoredEvent,
-  CheckpointId,
-  CheckpointRef,
-  CheckpointScopeId,
-  CommandId,
-  ContextTransferId,
-  DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  EventId,
-  MAX_THREAD_STARRED_MESSAGES,
-  IssueTrackerKind,
-  MessageId,
-  NodeId,
-  RuntimeRequestId,
-  TurnItemId,
-  type ModelSelection,
-  type OrchestrationV2Command,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2Run,
-  type OrchestrationV2ShellSnapshot,
-  type OrchestrationV2RuntimeRequest,
-  ProjectId,
-  type PullRequestCheck,
-  type PullRequestDetail,
-  type PullRequestComment,
-  PullRequestOperationError,
-  type PullRequestWatchUntil,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderSessionId,
-  ProviderThreadId,
-  ProviderTurnId,
-  RunAttemptId,
-  RunId,
-  ScheduledTaskId,
-  type ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";

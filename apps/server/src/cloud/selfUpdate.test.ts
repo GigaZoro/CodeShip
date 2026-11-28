@@ -1,10 +1,8 @@
+import { DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE } from "@t3tools/contracts/desktopBootstrap";
+import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
+import { ServerSelfUpdateError } from "@t3tools/contracts/serverUpdate";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import {
-  DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
-  type ManagedPolicyDocument,
-  ServerSelfUpdateError,
-} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";

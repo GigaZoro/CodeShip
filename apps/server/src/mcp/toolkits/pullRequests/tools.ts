@@ -1,28 +1,34 @@
 import {
-  McpCapabilityUnavailableError,
   OrchestratorMcpEnvironmentTarget,
-  OrchestratorMcpFailure,
   PositiveInt,
-  PullRequestReviewGuide,
-  PullRequestReviewGuideRun,
-  PullRequestState,
-  PullRequestUnavailableError,
   ReaderLanguage,
-  ThreadPullRequestLinkSource,
-  TrimmedNonEmptyString,
   ThreadId,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { McpCapabilityUnavailableError } from "@t3tools/contracts/previewAutomation";
+import {
   PullRequestCheck,
-  PullRequestCommentKind,
   PullRequestChecksState,
+  PullRequestCommentKind,
   PullRequestInvolvement,
   PullRequestListState,
   PullRequestMergeability,
-  PullRequestMergeMethod,
-  PullRequestReviewVerdict,
   PullRequestReviewDecision,
+  PullRequestReviewVerdict,
+  PullRequestState,
+  PullRequestUnavailableError,
   PullRequestVisibility,
+} from "@t3tools/contracts/pullRequest";
+import {
+  PullRequestReviewGuide,
+  PullRequestReviewGuideRun,
+} from "@t3tools/contracts/pullRequestReviewGuide";
+import { PullRequestMergeMethod } from "@t3tools/contracts/settingsPrimitives";
+import {
   PullRequestWatchUntil,
-} from "@t3tools/contracts";
+  ThreadPullRequestLinkSource,
+} from "@t3tools/contracts/threadPullRequest";
 import * as Schema from "effect/Schema";
 import * as McpSchema from "effect/ai/McpSchema";
 import * as Tool from "effect/ai/Tool";

@@ -94,6 +94,7 @@ const unitTestProject = {
     setupFiles: [
       "../../packages/shared/src/testing/longTempDir.ts",
       "../../packages/shared/src/testing/providerEnv.ts",
+      "../../packages/shared/src/testing/gitEnv.ts",
       "../../packages/shared/src/testing/locale.ts",
       "../../packages/shared/src/testing/gitEnv.ts",
     ],

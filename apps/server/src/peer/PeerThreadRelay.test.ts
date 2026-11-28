@@ -1,16 +1,15 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import { EnvironmentId, EventId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
-  EventId,
   type OrchestrationV2StoredEvent,
   OrchestrationV2ThreadStreamItem,
-  type PeerLinkThreadReadError,
+} from "@t3tools/contracts/orchestrationV2";
+import {
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
+  type PeerLinkThreadReadError,
+} from "@t3tools/contracts/peerLink";
 import { expect, it } from "@effect/vitest";
 import type * as Cause from "effect/Cause";
 import * as Context from "effect/Context";

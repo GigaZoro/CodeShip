@@ -1,27 +1,29 @@
-import { deriveProviderInstanceConfigMap } from "./provider/ProviderInstanceRegistryHydration.ts";
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { SimlockDeviceHostConfig } from "@t3tools/contracts/device";
+import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProjectScript } from "@t3tools/contracts/project";
+import {
+  ProviderDriverKind,
+  type ProviderInstanceEnvironment,
+  ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
 import {
   ClaudeSettings,
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
-  type ManagedPolicyDocument,
-  ModelSelection,
-  ProjectId,
-  ProjectScript,
   ProjectScriptExistsError,
-  ProviderDriverKind,
-  type ProviderInstanceEnvironment,
-  ProviderInstanceId,
   resolveProviderInstanceEnabled,
-  SecretProviderId,
   ServerSettings,
   ServerSettingsPatch,
   UsageLimitSourceConfig,
-  UsageLimitSourceId,
-  type SettingsSecretValue,
-  type SimlockDeviceHostConfig,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
+import type { SettingsSecretValue } from "@t3tools/contracts/settingsSecretValue";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
+import { deriveProviderInstanceConfigMap } from "./provider/ProviderInstanceRegistryHydration.ts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { createModelSelection } from "@t3tools/shared/model";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";

@@ -1,5 +1,5 @@
 /** Instances sharing a login directory share credits; serialize redemptions and reads on it. */
-import type { ProviderConsumeResetCreditOutcome } from "@t3tools/contracts";
+import type { ProviderConsumeResetCreditOutcome } from "@t3tools/contracts/providerUsageLimits";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";

@@ -105,12 +105,21 @@ const SERVER_RESTRICTED_IMPORT_PATTERNS = [
   },
 ];
 
+const RESTRICTED_CONTRACTS_ROOT_IMPORT = {
+  name: "@t3tools/contracts",
+  message:
+    "Import from '@t3tools/contracts/<module>' instead of the root '@t3tools/contracts' barrel so Vite+ cache invalidation stays scoped.",
+};
+
 const RESTRICTED_CLAUDE_SETTINGS_RESOLVER = {
   name: "@anthropic-ai/claude-agent-sdk",
   importNames: ["resolveSettings"],
   message:
     "Read Claude's settings through apps/server/src/provider/Drivers/ClaudeSettingsCascade.ts: by itself, resolveSettings reads this process's account and organization cache.",
 };
+
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Vite+ loads this config without an Effect runtime or the workspace packages.
+const hostPlatform = process.platform;
 
 // Vite+ supports remote configuration before its published types include it.
 const cacheUrl = remoteCacheUrl(import.meta.dirname);
@@ -145,7 +154,9 @@ export default defineConfig({
     env: { VP_REMOTE_CACHE: "off", VP_REMOTE_CACHE_URL: "" },
     exclude: TEST_EXCLUDE,
     hookTimeout: 60_000,
-    testTimeout: 60_000,
+    // Windows starts processes several times slower, and runs no test group cached, so a
+    // check-changed.test.ts fixture that runs whole checks took up to 85 s there on an idle machine.
+    testTimeout: hostPlatform === "win32" ? 180_000 : 60_000,
     allowOnly: !process.env.CI,
     // Flaky tests are fixed, not retried.
     retry: 0,
@@ -491,6 +502,31 @@ export default defineConfig({
         rules: { "eslint/no-restricted-imports": ["error", { paths: RESTRICTED_IMPORT_PATHS }] },
       },
       {
+        files: [
+          "apps/server/**/*.{ts,tsx,mts,cts}",
+          "packages/shared/**/*.{ts,tsx,mts,cts}",
+          "packages/ssh/**/*.{ts,tsx,mts,cts}",
+          "packages/tailscale/**/*.{ts,tsx,mts,cts}",
+          "packages/provider-*/**/*.{ts,tsx,mts,cts}",
+          "packages/source-control-*/**/*.{ts,tsx,mts,cts}",
+          "packages/secret-provider-*/**/*.{ts,tsx,mts,cts}",
+          "infra/relay/**/*.{ts,tsx,mts,cts}",
+          "scripts/mobile-behavior/**/*.{ts,tsx,mts,cts}",
+        ],
+        rules: {
+          "eslint/no-restricted-imports": [
+            "error",
+            {
+              paths: [
+                ...RESTRICTED_IMPORT_PATHS,
+                RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS,
+                RESTRICTED_CONTRACTS_ROOT_IMPORT,
+              ],
+            },
+          ],
+        },
+      },
+      {
         // The server and every client load a forge's shared definition, so a UI runtime
         // imported there would break the server; client-only forge code goes in `src/client/`.
         files: ["packages/source-control-*/src/shared/**"],
@@ -498,7 +534,11 @@ export default defineConfig({
           "eslint/no-restricted-imports": [
             "error",
             {
-              paths: [...RESTRICTED_IMPORT_PATHS, RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS],
+              paths: [
+                ...RESTRICTED_IMPORT_PATHS,
+                RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS,
+                RESTRICTED_CONTRACTS_ROOT_IMPORT,
+              ],
               patterns: [
                 {
                   group: [
@@ -536,6 +576,7 @@ export default defineConfig({
               paths: [
                 ...RESTRICTED_IMPORT_PATHS,
                 RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS,
+                RESTRICTED_CONTRACTS_ROOT_IMPORT,
                 RESTRICTED_CLAUDE_SETTINGS_RESOLVER,
               ],
               patterns: SERVER_RESTRICTED_IMPORT_PATTERNS,
@@ -554,7 +595,11 @@ export default defineConfig({
           "eslint/no-restricted-imports": [
             "error",
             {
-              paths: [...RESTRICTED_IMPORT_PATHS, RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS],
+              paths: [
+                ...RESTRICTED_IMPORT_PATHS,
+                RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS,
+                RESTRICTED_CONTRACTS_ROOT_IMPORT,
+              ],
               patterns: SERVER_RESTRICTED_IMPORT_PATTERNS,
             },
           ],

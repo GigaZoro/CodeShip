@@ -15,6 +15,8 @@ const { test } = require("node:test");
 const { setMobileVersion } = require("./set-mobile-version.cjs");
 const { RELEASE_PACKAGE_FILES, setReleaseVersion } = require("./set-release-version.cjs");
 
+for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name];
+
 const read = (path) => readFileSync(join(__dirname, "..", path), "utf8");
 
 function jobs(path) {

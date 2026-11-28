@@ -3,19 +3,9 @@ import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudge
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
-  type ChatAttachment,
   EventId,
   MessageId,
-  type ModelSelection,
-  type OrchestrationV2Command,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2ProviderCapabilities,
-  type OrchestrationV2ProviderSession,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurnTokenUsage,
-  type OrchestrationV2ThreadProjection,
   ProjectId,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -23,8 +13,19 @@ import {
   ScheduledTaskId,
   ThreadId,
   TurnItemId,
-  ProviderDriverKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ProviderSession,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurnTokenUsage,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -67,10 +68,20 @@ import {
   GROK_MODEL_SELECTION,
 } from "./fixtures/shared.ts";
 import * as ProviderReplayHarness from "./ProviderReplayHarness.ts";
-import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import { checkpointWorkspace, scratchWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+const layerSwitchHarness = <Error>(
+  scenario: Parameters<typeof ProviderReplayHarness.layerWithRegistry<Error>>[0],
+  adapterRegistryLayer: Parameters<typeof ProviderReplayHarness.layerWithRegistry<Error>>[1],
+  options?: Parameters<typeof ProviderReplayHarness.layerWithRegistry<Error>>[2],
+) =>
+  ProviderReplayHarness.layerWithRegistry(scenario, adapterRegistryLayer, {
+    ...options,
+    inMemoryCheckpoints: true,
+  });
 
 const threadId = ThreadId.make("thread:provider-switch");
 const projectId = ProjectId.make("project:provider-switch");
@@ -597,7 +608,7 @@ describe("orchestration v2 provider switching", () => {
     "delivery-write-failure",
   ] as const)("preserves handoffs through %s", (scenario) =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace(`handoff-${scenario}`);
+      const cwd = yield* scratchWorkspace(`handoff-${scenario}`);
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
       const reasoningScenario = scenario.includes("reasoning-change");
@@ -1155,7 +1166,7 @@ describe("orchestration v2 provider switching", () => {
         }
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: `handoff-${scenario}`,
               runtimePolicyOverride: {
@@ -1179,7 +1190,7 @@ describe("orchestration v2 provider switching", () => {
     "recovers %s failure without duplicating history in the same native thread",
     (failure) =>
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace(`handoff-retry-${failure}`);
+        const cwd = yield* scratchWorkspace(`handoff-retry-${failure}`);
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
         const failOnce = yield* Ref.make(true);
@@ -1336,7 +1347,7 @@ describe("orchestration v2 provider switching", () => {
           );
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               {
                 name: `handoff-retry-${failure}`,
                 runtimePolicyOverride: {
@@ -1354,7 +1365,7 @@ describe("orchestration v2 provider switching", () => {
 
   it.live("keeps a native session whose stored prose is far below an unreported window", () =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("handoff-estimate-headroom");
+      const cwd = yield* scratchWorkspace("handoff-estimate-headroom");
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const generation = yield* Ref.make(0);
       // About 112 KB of ordinary English is about 25k tokens: a quarter of a 128k window.
@@ -1434,7 +1445,7 @@ describe("orchestration v2 provider switching", () => {
         assert.equal(yield* Ref.get(generation), 1);
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: "handoff-estimate-headroom",
               runtimePolicyOverride: {
@@ -1454,7 +1465,7 @@ describe("orchestration v2 provider switching", () => {
     scenario: "first-send" | "after-failed-switch" | "resume-fails",
   ) =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace(`imported-native-session-${scenario}`);
+      const cwd = yield* scratchWorkspace(`imported-native-session-${scenario}`);
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const claudeOrdinal = scenario === "after-failed-switch" ? 2 : 1;
       const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
@@ -1644,7 +1655,7 @@ describe("orchestration v2 provider switching", () => {
         assert.notInclude(claudeTurn?.text ?? "", "Remember the code word PELICAN.");
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: `imported-native-session-${scenario}`,
               runtimePolicyOverride: {
@@ -1678,7 +1689,7 @@ describe("orchestration v2 provider switching", () => {
   ] as const)("recovers invalid encrypted Codex history on the next prompt: %s", (scenario) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace("codex-rejected-history");
+        const cwd = yield* scratchWorkspace("codex-rejected-history");
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
         const generation = yield* Ref.make(0);
@@ -1865,7 +1876,7 @@ describe("orchestration v2 provider switching", () => {
           assert.equal(next.contextHandoffs.length, recovered.contextHandoffs.length);
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               {
                 name: "codex-rejected-history",
                 runtimePolicyOverride: {
@@ -1886,7 +1897,7 @@ describe("orchestration v2 provider switching", () => {
     "starts a replacement native thread as new after the resume fallback with %s attempts",
     (attempts) =>
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace("resume-fallback-native-turns");
+        const cwd = yield* scratchWorkspace("resume-fallback-native-turns");
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const failResumeOnce = yield* Ref.make(false);
         const generation = yield* Ref.make(0);
@@ -2003,7 +2014,7 @@ describe("orchestration v2 provider switching", () => {
           );
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               {
                 name: "resume-fallback-native-turns",
                 runtimePolicyOverride: {
@@ -2039,7 +2050,7 @@ describe("orchestration v2 provider switching", () => {
   ) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace(name);
+        const cwd = yield* scratchWorkspace(name);
         return yield* Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
@@ -2089,7 +2100,7 @@ describe("orchestration v2 provider switching", () => {
           });
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               {
                 name,
                 runtimePolicyOverride: {
@@ -2368,7 +2379,7 @@ describe("orchestration v2 provider switching", () => {
         // A run that fails before its provider turn starts is retried as a missed request.
         const missed = older === "a missed request";
         const name = `resume-fallback-handoff-order${missed ? "-missed" : ""}`;
-        const cwd = yield* checkpointWorkspace(name);
+        const cwd = yield* scratchWorkspace(name);
         const failStartOnce = yield* Ref.make(false);
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
@@ -2470,7 +2481,7 @@ describe("orchestration v2 provider switching", () => {
           assert.include(run4History, latestResult);
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               {
                 name,
                 runtimePolicyOverride: {
@@ -2566,7 +2577,7 @@ describe("orchestration v2 provider switching", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const name = `rollback-kept-context-${scenario.driver}-${scenario.history}`;
-          const cwd = yield* checkpointWorkspace(name);
+          const cwd = yield* scratchWorkspace(name);
           const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
           const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
           const failResumeOnce = yield* Ref.make(false);
@@ -2767,7 +2778,7 @@ describe("orchestration v2 provider switching", () => {
             }
           }).pipe(
             Effect.provide(
-              ProviderReplayHarness.layerWithRegistry(
+              layerSwitchHarness(
                 {
                   name,
                   runtimePolicyOverride: {
@@ -2827,7 +2838,7 @@ describe("orchestration v2 provider switching", () => {
     ],
   ] as const)("retains missed images after %s", ([, refusalCause, inject, loseSession]) =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("refused-start-keeps-native");
+      const cwd = yield* scratchWorkspace("refused-start-keeps-native");
       const failResumeOnce = yield* Ref.make(false);
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
@@ -2916,7 +2927,7 @@ describe("orchestration v2 provider switching", () => {
         assert.deepEqual(turns[1]?.attachments, [missedImage]);
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: "refused-start-keeps-native",
               runtimePolicyOverride: {
@@ -2952,7 +2963,7 @@ describe("orchestration v2 provider switching", () => {
     ),
   )("hands off %s", ([, { status, queued, returning, native, broken }]) =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace(`handoff-${status}-${queued}-${returning}`);
+      const cwd = yield* scratchWorkspace(`handoff-${status}-${queued}-${returning}`);
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
       const started = yield* Deferred.make<void>();
@@ -3115,7 +3126,7 @@ describe("orchestration v2 provider switching", () => {
         }
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: `handoff-${status}-${queued}-${returning}`,
               runtimePolicyOverride: {
@@ -3245,9 +3256,7 @@ describe("orchestration v2 provider switching", () => {
           }),
           [],
         );
-      }).pipe(
-        Effect.provide(ProviderReplayHarness.layerWithRegistry({ name: key }, layerRegistry)),
-      );
+      }).pipe(Effect.provide(layerSwitchHarness({ name: key }, layerRegistry)));
     }),
   );
 
@@ -3259,7 +3268,7 @@ describe("orchestration v2 provider switching", () => {
     ({ text: firstMessage, verbatim }) =>
       Effect.scoped(
         Effect.gen(function* () {
-          const cwd = yield* checkpointWorkspace(`slash-command-handoff-${verbatim}`);
+          const cwd = yield* scratchWorkspace(`slash-command-handoff-${verbatim}`);
           const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
           const originalPrompt = "Keep the release marker violet and preserve the existing API.";
           const codexResponse = "I checked the API and found the release configuration.";
@@ -3348,7 +3357,7 @@ describe("orchestration v2 provider switching", () => {
             assert.include(next.text, "User message:\nContinue");
           }).pipe(
             Effect.provide(
-              ProviderReplayHarness.layerWithRegistry(
+              layerSwitchHarness(
                 {
                   name: "slash-command-handoff",
                   runtimePolicyOverride: {
@@ -3376,7 +3385,7 @@ describe("orchestration v2 provider switching", () => {
         { activeSupportsQueue: true, selectedSupportsQueue: false },
       ]) {
         const key = `active-${scenario.activeSupportsQueue}-selected-${scenario.selectedSupportsQueue}`;
-        const cwd = yield* checkpointWorkspace(`queued-capability-${key}`);
+        const cwd = yield* scratchWorkspace(`queued-capability-${key}`);
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const started = yield* Deferred.make<void>();
         const scenarioThreadId = ThreadId.make(`thread:queued-capability:${key}`);
@@ -3470,7 +3479,7 @@ describe("orchestration v2 provider switching", () => {
           assert.deepEqual(projection.thread.modelSelection, CODEX_MODEL_SELECTION);
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               {
                 name: `queued-capability-${key}`,
                 runtimePolicyOverride: {
@@ -3495,7 +3504,7 @@ describe("orchestration v2 provider switching", () => {
     key: string,
     holdOpenSession?: Deferred.Deferred<void>,
   ) {
-    const cwd = yield* checkpointWorkspace(`steer-provider-switch-${key}`);
+    const cwd = yield* scratchWorkspace(`steer-provider-switch-${key}`);
     const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
     const started = yield* Deferred.make<void>();
     const release = yield* Deferred.make<void>();
@@ -3521,7 +3530,7 @@ describe("orchestration v2 provider switching", () => {
         capturedTurns,
       }),
     ]);
-    const layer = ProviderReplayHarness.layerWithRegistry(
+    const layer = layerSwitchHarness(
       {
         name: `steer-provider-switch-${key}`,
         runtimePolicyOverride: {
@@ -3769,7 +3778,7 @@ describe("orchestration v2 provider switching", () => {
 
   it.live("hands completed Grok steering context to earlier queued Codex and later Claude", () =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("queued-steer-provider-switch");
+      const cwd = yield* scratchWorkspace("queued-steer-provider-switch");
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const started = yield* Deferred.make<void>();
       const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
@@ -3937,7 +3946,7 @@ describe("orchestration v2 provider switching", () => {
         return yield* orchestrator.getThreadProjection(queuedThreadId);
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: "queued-steer-provider-switch",
               runtimePolicyOverride: {
@@ -3979,7 +3988,7 @@ describe("orchestration v2 provider switching", () => {
 
   it.live("resumes a queued account switch without requiring a portable handoff", () =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("queued-account-switch");
+      const cwd = yield* scratchWorkspace("queued-account-switch");
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const started = yield* Deferred.make<void>();
       const alternateSelection: ModelSelection = {
@@ -4126,7 +4135,7 @@ describe("orchestration v2 provider switching", () => {
         return delivered;
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: "queued-account-switch",
               runtimePolicyOverride: {
@@ -4160,7 +4169,7 @@ describe("orchestration v2 provider switching", () => {
 
   it.live("finishes earlier queued Codex turns before handing context to queued Claude", () =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("queued-provider-switch");
+      const cwd = yield* scratchWorkspace("queued-provider-switch");
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const started = yield* Deferred.make<void>();
       const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
@@ -4333,7 +4342,7 @@ describe("orchestration v2 provider switching", () => {
       }).pipe(
         Effect.provide(
           Layer.merge(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               {
                 name: "queued-provider-switch",
                 runtimePolicyOverride: {
@@ -4415,7 +4424,7 @@ describe("orchestration v2 provider switching", () => {
     ],
   ] as const)("%s", ([, { background, queued, sharedHistory }]) =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("handoff-releases-session");
+      const cwd = yield* scratchWorkspace("handoff-releases-session");
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const backgroundWork = yield* Ref.make(background);
       const closedSessions = yield* Ref.make<ReadonlyArray<string>>([]);
@@ -4599,7 +4608,7 @@ describe("orchestration v2 provider switching", () => {
         assert.deepEqual(yield* Ref.get(closedSessions), [firstSession!.id]);
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: "handoff-releases-session",
               runtimePolicyOverride: {
@@ -4626,8 +4635,8 @@ describe("orchestration v2 provider switching", () => {
     ["provider instance", "instance"],
   ] as const)("keeps background work alive when the %s changes on an idle thread", ([, change]) =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace(`settings-background-${change}`);
-      const nextCwd = yield* checkpointWorkspace(`settings-background-${change}-next`);
+      const cwd = yield* scratchWorkspace(`settings-background-${change}`);
+      const nextCwd = yield* scratchWorkspace(`settings-background-${change}-next`);
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const backgroundWork = yield* Ref.make(false);
       const closedSessions = yield* Ref.make<ReadonlyArray<string>>([]);
@@ -4703,7 +4712,7 @@ describe("orchestration v2 provider switching", () => {
         );
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: `settings-background-${change}`,
               runtimePolicyOverride: {
@@ -4747,7 +4756,7 @@ describe("orchestration v2 provider switching", () => {
     "refuses a later instance change while a retained hand-off session runs background work",
     () =>
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace("retained-session-background");
+        const cwd = yield* scratchWorkspace("retained-session-background");
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const codexBackgroundWork = yield* Ref.make(true);
         const firstStarted = yield* Deferred.make<void>();
@@ -4830,7 +4839,7 @@ describe("orchestration v2 provider switching", () => {
           );
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               {
                 name: "retained-session-background",
                 runtimePolicyOverride: {
@@ -4891,7 +4900,7 @@ describe("orchestration v2 provider switching", () => {
         const restarted = variant === "and recovers it after it breaks and the server restarts";
         const broken = restarted || variant === "and recovers it after it breaks";
         const key = queued ? "queued" : restarted ? "restarted" : broken ? "broken" : "immediate";
-        const cwd = yield* checkpointWorkspace(`fresh-context-${key}`);
+        const cwd = yield* scratchWorkspace(`fresh-context-${key}`);
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const closedSessions = yield* Ref.make<ReadonlyArray<string>>([]);
         const runtimeStarts = yield* Ref.make<ReadonlyArray<string>>([]);
@@ -5086,7 +5095,7 @@ describe("orchestration v2 provider switching", () => {
           assert.equal(projection.contextHandoffs.at(-1)!.coveredRunOrdinals.from, 3);
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               {
                 name: `fresh-context-${key}`,
                 runtimePolicyOverride: {
@@ -5110,7 +5119,7 @@ describe("orchestration v2 provider switching", () => {
     "starts a scheduled fresh run while the previous run's session still has background work",
     () =>
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace("scheduled-fresh-background");
+        const cwd = yield* scratchWorkspace("scheduled-fresh-background");
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const closedSessions = yield* Ref.make<ReadonlyArray<string>>([]);
         const backgroundWork = yield* Ref.make(false);
@@ -5178,7 +5187,7 @@ describe("orchestration v2 provider switching", () => {
           assert.deepEqual(yield* Ref.get(closedSessions), []);
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               {
                 name: "scheduled-fresh-background",
                 runtimePolicyOverride: {
@@ -5200,7 +5209,7 @@ describe("orchestration v2 provider switching", () => {
 
   it.live("keeps the user's conversation after a scheduled fresh run in the same thread", () =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("scheduled-fresh-user-chat");
+      const cwd = yield* scratchWorkspace("scheduled-fresh-user-chat");
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
         makeTestAdapter({
@@ -5328,7 +5337,7 @@ describe("orchestration v2 provider switching", () => {
         );
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: "scheduled-fresh-user-chat",
               runtimePolicyOverride: {
@@ -5352,7 +5361,7 @@ describe("orchestration v2 provider switching", () => {
     "keeps the post-clear conversation when the pre-clear session's background task settles",
     () =>
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace("fresh-context-old-session-wake");
+        const cwd = yield* scratchWorkspace("fresh-context-old-session-wake");
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const backgroundWork = yield* Ref.make(false);
         const started = yield* Deferred.make<void>();
@@ -5456,7 +5465,7 @@ describe("orchestration v2 provider switching", () => {
           );
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               {
                 name: "fresh-context-old-session-wake",
                 runtimePolicyOverride: {
@@ -5478,7 +5487,7 @@ describe("orchestration v2 provider switching", () => {
 
   it.live("keeps the thread a queued fresh run reserved for that run", () =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("fresh-context-reserved");
+      const cwd = yield* scratchWorkspace("fresh-context-reserved");
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const started = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
@@ -5566,7 +5575,7 @@ describe("orchestration v2 provider switching", () => {
         assert.equal(turnFor("delta").text, "Prompt delta");
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: "fresh-context-reserved",
               runtimePolicyOverride: {
@@ -5595,7 +5604,7 @@ describe("orchestration v2 provider switching", () => {
     "delivers a queued PR update on the current provider through %s (%s)",
     ([delivery, target]) =>
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace(`pr-wake-${delivery}`);
+        const cwd = yield* scratchWorkspace(`pr-wake-${delivery}`);
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const started = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
@@ -5816,7 +5825,7 @@ describe("orchestration v2 provider switching", () => {
           );
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               { name: `pr-wake-${delivery}`, runtimePolicyOverride: { cwd } },
               layerRegistry,
             ),
@@ -5837,7 +5846,7 @@ describe("orchestration v2 provider switching", () => {
         Effect.gen(function* () {
           const name = `usage-limit-move-${path}`;
           const withWaitingMessage = path !== "send";
-          const cwd = yield* checkpointWorkspace(name);
+          const cwd = yield* scratchWorkspace(name);
           const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
           const started = yield* Deferred.make<void>();
           const release = yield* Deferred.make<void>();
@@ -6066,12 +6075,7 @@ describe("orchestration v2 provider switching", () => {
               assert.equal(after.runs.find((run) => run.id === waiting.id)?.status, "completed");
             }
           }).pipe(
-            Effect.provide(
-              ProviderReplayHarness.layerWithRegistry(
-                { name, runtimePolicyOverride: { cwd } },
-                registry,
-              ),
-            ),
+            Effect.provide(layerSwitchHarness({ name, runtimePolicyOverride: { cwd } }, registry)),
           );
         }),
       ),
@@ -6079,7 +6083,7 @@ describe("orchestration v2 provider switching", () => {
 
   it.live("fails an unsupported queued handoff and advances to the next queued provider", () =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("queued-handoff-rejection");
+      const cwd = yield* scratchWorkspace("queued-handoff-rejection");
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const started = yield* Deferred.make<void>();
       const rejectedThreadId = ThreadId.make("thread:queued-handoff-rejection");
@@ -6281,7 +6285,7 @@ describe("orchestration v2 provider switching", () => {
         return yield* orchestrator.getThreadProjection(rejectedThreadId);
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: "queued-handoff-rejection",
               runtimePolicyOverride: {
@@ -6346,7 +6350,7 @@ describe("orchestration v2 provider switching", () => {
         const importedProjectId = ProjectId.make("project:provider-switch:legacy-import");
         const failedPrompt = "This first provider attempt should fail.";
         const recoveryPrompt = "What was the imported release marker?";
-        const cwd = yield* checkpointWorkspace("provider-switch-legacy-import");
+        const cwd = yield* scratchWorkspace("provider-switch-legacy-import");
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const firstTurnStarted = yield* Deferred.make<void>();
         const releaseFirstTurn = yield* Deferred.make<void>();
@@ -6387,7 +6391,7 @@ describe("orchestration v2 provider switching", () => {
         const layerMaintenanceProvided = ProjectionReplay.layer.pipe(
           Layer.provide(layerStoresProvided),
         );
-        const layerOrchestratorProvided = ProviderReplayHarness.layerWithRegistry(
+        const layerOrchestratorProvided = layerSwitchHarness(
           {
             name: "provider-switch-legacy-import",
             runtimePolicyOverride: {
@@ -6639,7 +6643,7 @@ describe("orchestration v2 provider switching", () => {
         const queued = variant !== "immediately";
         const cancelled = variant === "after a cancelled queued switch";
         const key = cancelled ? "cancelled" : queued ? "queued" : "immediate";
-        const cwd = yield* checkpointWorkspace(`fork-switch-history-${key}`);
+        const cwd = yield* scratchWorkspace(`fork-switch-history-${key}`);
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const started = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
@@ -6763,7 +6767,7 @@ describe("orchestration v2 provider switching", () => {
           assert.notInclude(returned, "Prompt source");
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
+            layerSwitchHarness(
               {
                 name: `fork-switch-history-${key}`,
                 runtimePolicyOverride: {
@@ -6791,7 +6795,7 @@ describe("orchestration v2 provider switching", () => {
     "persisted-failure",
   ] as const)("handles an inline context handoff after a failed returning turn (%s)", (variant) =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace(`dropped-handoff-${variant}`);
+      const cwd = yield* scratchWorkspace(`dropped-handoff-${variant}`);
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       // A restart cancels the turn with no adapter left to report the drop.
       const cutByRestart = variant === "cancelled-by-restart";
@@ -6935,7 +6939,7 @@ describe("orchestration v2 provider switching", () => {
         }
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: `dropped-handoff-${variant}`,
               runtimePolicyOverride: {
@@ -6957,7 +6961,7 @@ describe("orchestration v2 provider switching", () => {
 
   it.effect("resends a stopped request the provider dropped once its session closed", () =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("stopped-request-dropped");
+      const cwd = yield* scratchWorkspace("stopped-request-dropped");
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
         makeTestAdapter({
@@ -7027,7 +7031,7 @@ describe("orchestration v2 provider switching", () => {
         assert.equal(stoppedTurn?.promptDropped, true);
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: "stopped-request-dropped",
               runtimePolicyOverride: {
@@ -7049,7 +7053,7 @@ describe("orchestration v2 provider switching", () => {
 
   it.effect("restores a handoff that a turn cut by a restart carried from an earlier run", () =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("carried-handoff-cut-by-restart");
+      const cwd = yield* scratchWorkspace("carried-handoff-cut-by-restart");
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const refuseStarts = yield* Ref.make(0);
       const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
@@ -7144,7 +7148,7 @@ describe("orchestration v2 provider switching", () => {
         assert.equal(run4Turn?.promptDropped, true);
       }).pipe(
         Effect.provide(
-          ProviderReplayHarness.layerWithRegistry(
+          layerSwitchHarness(
             {
               name: "carried-handoff-cut-by-restart",
               runtimePolicyOverride: {

@@ -1,11 +1,9 @@
-import { assert, it } from "@effect/vitest";
 import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
   NodeId,
   ProjectId,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -13,9 +11,11 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
-  VcsProcessExitError,
-  type OrchestrationV2ThreadProjection,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { VcsProcessExitError } from "@t3tools/contracts/vcs";
+import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";

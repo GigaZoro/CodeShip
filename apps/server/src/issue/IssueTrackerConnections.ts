@@ -13,13 +13,13 @@ import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import {
   IssueTrackerAccountId,
-  IssueTrackerConnectionError,
-  IssueTrackerKind,
   type IssueTrackerBindProjectInput,
   type IssueTrackerConnectInput,
   type IssueTrackerConnection,
+  IssueTrackerConnectionError,
   type IssueTrackerConnectionList,
-} from "@t3tools/contracts";
+  IssueTrackerKind,
+} from "@t3tools/contracts/issue";
 import type { StandaloneIssueTrackerApi } from "@t3tools/source-control-core/server/IssueTracker";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";

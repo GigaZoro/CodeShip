@@ -1,11 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off - OAuth loopback listener uses Node APIs.
-import * as NodeHttp from "node:http";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
-  ProviderSetupError,
   type ChatGptReconnectProfile,
   type ChatGptTransferredProfile,
-  type ProviderInstanceId,
-} from "@t3tools/contracts";
+  ProviderSetupError,
+} from "@t3tools/contracts/providerSetup";
+import * as NodeHttp from "node:http";
 import { codexCallbackUrl } from "@t3tools/shared/codexAuthHandoff";
 import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";

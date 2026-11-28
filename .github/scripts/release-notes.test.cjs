@@ -12,6 +12,9 @@ const {
   requireNewReleaseNotes,
 } = require("./release-notes.cjs");
 
+// The fixtures' git init and git config must not reach the checkout whose hook exported GIT_DIR.
+for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name];
+
 const old = "## 2026-11-04 — Earlier change\n\n- Existing behavior.\n";
 const latest = "## 2026-11-05 — New change\n\n- New behavior.\n";
 const combined = `${latest}\n${old}`;

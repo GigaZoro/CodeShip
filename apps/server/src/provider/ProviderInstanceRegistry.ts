@@ -1,17 +1,19 @@
 import {
-  providerInstanceConfigEnabledFlag,
-  ProviderInstanceId,
+  type ProviderDriverKind,
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
   type ProviderInstanceEnvironment,
-  type ProviderDriverKind,
+  ProviderInstanceId,
   type ResolvedProviderInstanceEnvironment,
-  type SecretReference,
+} from "@t3tools/contracts/providerInstance";
+import type { SecretReference } from "@t3tools/contracts/secretReference";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { providerInstanceConfigEnabledFlag } from "@t3tools/contracts/settings";
+import {
   secretReferencesInSettings,
-  type ServerProvider,
   type SettingsSecretSlot,
   withSettingsSecrets,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settingsSecretValue";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";

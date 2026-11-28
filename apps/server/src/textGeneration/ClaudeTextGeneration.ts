@@ -1,3 +1,5 @@
+import { TextGenerationError } from "@t3tools/contracts/git";
+import type { ClaudeSettings } from "@t3tools/contracts/settings";
 import { TokenPricing } from "../usage/TokenPricing.ts";
 import {
   claudeProjectConfigRoot,
@@ -13,8 +15,6 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-
-import { type ClaudeSettings, TextGenerationError } from "@t3tools/contracts";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { deepMerge } from "@t3tools/shared/Struct";
 

@@ -1,14 +1,11 @@
+import { TextGenerationError } from "@t3tools/contracts/git";
+import type { ServerProviderModel } from "@t3tools/contracts/provider";
+import type { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import * as FileSystem from "effect/FileSystem";
 
 import type { AgentOptions, RunResult, SDKModel } from "@cursor/sdk";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-
-import {
-  type ProviderSetupError,
-  type ServerProviderModel,
-  TextGenerationError,
-} from "@t3tools/contracts";
 import type { CursorSettings } from "../settings.ts";
 
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";

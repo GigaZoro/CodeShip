@@ -1,3 +1,17 @@
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import {
+  type PullRequestDetail,
+  PullRequestOperationError,
+  type PullRequestRef,
+  type PullRequestStack,
+} from "@t3tools/contracts/pullRequest";
+import type {
+  PullRequestReviewGuide,
+  PullRequestReviewGuideInput,
+  PullRequestReviewGuideResult,
+  PullRequestReviewGuideRun,
+} from "@t3tools/contracts/pullRequestReviewGuide";
+import type { ThreadPullRequestKey } from "@t3tools/contracts/threadPullRequest";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -9,19 +23,6 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Semaphore from "effect/Semaphore";
-
-import {
-  PullRequestOperationError,
-  type PullRequestDetail,
-  type PullRequestRef,
-  type PullRequestReviewGuide,
-  type PullRequestReviewGuideInput,
-  type PullRequestReviewGuideResult,
-  type PullRequestReviewGuideRun,
-  type PullRequestStack,
-  type RepositoryIdentity,
-  type ThreadPullRequestKey,
-} from "@t3tools/contracts";
 import type { ReviewGuideStackLayer } from "@t3tools/provider-core/server/textGeneration";
 import { withoutRemoteUrlCredentials } from "@t3tools/shared/cloneUrl";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";

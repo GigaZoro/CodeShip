@@ -22,22 +22,17 @@ import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { assert, describe, it } from "@effect/vitest";
+import { MessageId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderMcpServer } from "@t3tools/contracts/providerMcp";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   DEFAULT_SERVER_SETTINGS,
-  MessageId,
-  type ModelSelection,
-  NodeId,
-  type OrchestrationV2Run,
-  type ProviderMcpServer,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
   type CodexCreditSpending,
-  type ServerProvider,
   type ServerSettings as ServerSettingsValue,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import {
   type AccountRoutingContext,
@@ -1941,6 +1936,327 @@ describe("a thread whose provider has no account with room", () => {
 
     it("shows none when an Auto chat's next turn moves on its own", () => {
       assert.isNull(stand(codexOut, { selection: onCodex(true) }));
+    });
+  });
+
+  describe("Antigravity per-meter Auto routing and known-room switching (AB#7597)", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const agMain = ProviderInstanceId.make("antigravity_asd");
+    const agSpare = ProviderInstanceId.make("antigravity_akucheri");
+    const meterReset = "2026-11-04T12:00:00.000Z";
+    const spareReset = "2026-11-04T10:00:00.000Z";
+    const refusedAt = "2026-11-03T11:50:00.000Z";
+
+    const thinkingXhigh = {
+      optionDescriptors: [
+        {
+          id: "thinking_level",
+          label: "Thinking",
+          type: "select" as const,
+          options: [
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra high" },
+          ],
+        },
+      ],
+    };
+    const agModels: ServerProvider["models"] = [
+      {
+        slug: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        isCustom: false,
+        isDefault: true,
+        capabilities: thinkingXhigh,
+      },
+      {
+        slug: "gemini-4-argon",
+        name: "Gemini 4 Argon",
+        isCustom: false,
+        capabilities: null,
+      },
+      {
+        slug: "claude-opus-5-5",
+        name: "Claude Opus 5.5",
+        isCustom: false,
+        capabilities: null,
+      },
+    ];
+
+    const agAccount = (
+      instanceId: ProviderInstanceId,
+      usage: {
+        readonly gemini?: number;
+        readonly argon?: number;
+        readonly thirdParty?: number;
+      } = {},
+    ) =>
+      provider(instanceId, {
+        driver: antigravity,
+        models: agModels,
+        usageLimits: {
+          checkedAt: "2026-11-03T11:59:00.000Z",
+          windows: [
+            {
+              id: "gemini-5h",
+              kind: "session" as const,
+              label: "Gemini",
+              usedPercent: usage.gemini ?? 10,
+              resetsAt: meterReset,
+            },
+            {
+              id: "gemini-argon-5h",
+              kind: "session" as const,
+              label: "Argon",
+              usedPercent: usage.argon ?? 10,
+              resetsAt: meterReset,
+            },
+            {
+              id: "3p-5h",
+              kind: "session" as const,
+              label: "Third-party",
+              usedPercent: usage.thirdParty ?? 10,
+              resetsAt: meterReset,
+            },
+          ],
+        },
+      });
+
+    const agSettings = (savedModel?: string) => ({
+      ...settings([agMain, agSpare, primary]),
+      autoModeProvider: antigravity,
+      autoModeModels: {
+        [claude]: { model: "claude-opus-5-5" },
+        ...(savedModel === undefined ? {} : { [antigravity]: { model: savedModel } }),
+      },
+      providerInstances: {
+        [agMain]: { driver: antigravity, enabled: true },
+        [agSpare]: { driver: antigravity, enabled: true },
+        [primary]: { driver: claude, enabled: true },
+      },
+    });
+
+    it.each([
+      {
+        meter: "third-party",
+        model: "claude-opus-5-5",
+        otherMeter: "gemini-default",
+      },
+      {
+        meter: "gemini-default",
+        model: "gemini-4-neon",
+        otherMeter: "third-party",
+      },
+      {
+        meter: "gemini-argon",
+        model: "gemini-4-argon",
+        otherMeter: "third-party",
+      },
+    ] as const)(
+      "routes a started Antigravity Auto chat on $meter by per-meter room",
+      ({ meter, model, otherMeter }) => {
+        const providers = [agAccount(agMain), agAccount(agSpare), provider(primary)];
+        const base = {
+          settings: agSettings(model),
+          providers,
+          mcpSignInsNeeded: new Map(),
+          nowMs,
+          projectId,
+          currentInstanceId: agMain,
+          started: true,
+          selection: { instanceId: agMain, model, autoAccount: true },
+        };
+
+        // Refused on agMain only -> moves to agSpare on the same provider.
+        const peerMove = autoRoute({
+          ...base,
+          recordedLimits: new Map([
+            [agMain, [{ resetAt: meterReset, refusedAt, modelScope: meter }]],
+          ]),
+        });
+        assert.isNull(peerMove.move);
+        assert.include(peerMove.selection, { instanceId: agSpare, model, autoAccount: true });
+
+        // Refused on every Antigravity account -> moves to Claude with a cross-provider notice.
+        const crossMove = autoRoute({
+          ...base,
+          recordedLimits: new Map([
+            [agMain, [{ resetAt: meterReset, refusedAt, modelScope: meter }]],
+            [agSpare, [{ resetAt: spareReset, refusedAt, modelScope: meter }]],
+          ]),
+        });
+        assert.include(crossMove.selection, {
+          instanceId: primary,
+          model: "claude-opus-5-5",
+          autoAccount: true,
+        });
+        assert.isNotNull(crossMove.move);
+        assert.equal(crossMove.move.from, agMain);
+        assert.equal(crossMove.move.until, spareReset);
+
+        // Another meter refused on every Antigravity account -> own meter still has room, so stays put.
+        const staysPut = autoRoute({
+          ...base,
+          recordedLimits: new Map([
+            [agMain, [{ resetAt: meterReset, refusedAt, modelScope: otherMeter }]],
+            [agSpare, [{ resetAt: spareReset, refusedAt, modelScope: otherMeter }]],
+          ]),
+        });
+        assert.isNull(staysPut.move);
+        assert.include(staysPut.selection, { instanceId: agMain, model, autoAccount: true });
+      },
+    );
+
+    it("falls back across Antigravity native Auto meters before leaving for another provider", () => {
+      const providers = [agAccount(agMain), agAccount(agSpare), provider(primary)];
+      const base = {
+        settings: agSettings(),
+        providers,
+        mcpSignInsNeeded: new Map(),
+        nowMs,
+        projectId,
+        currentInstanceId: agMain,
+        started: true,
+        selection: { instanceId: agMain, model: "claude-opus-5-5", autoAccount: true },
+      };
+
+      // Third-party refused on all Antigravity accounts, but Gemini still has room -> stays on Antigravity Gemini.
+      const geminiFallback = autoRoute({
+        ...base,
+        recordedLimits: new Map([
+          [agMain, [{ resetAt: meterReset, refusedAt, modelScope: "third-party" }]],
+          [agSpare, [{ resetAt: spareReset, refusedAt, modelScope: "third-party" }]],
+        ]),
+      });
+      assert.isNull(geminiFallback.move);
+      assert.include(geminiFallback.selection, {
+        instanceId: agMain,
+        model: "gemini-4-neon",
+        autoAccount: true,
+      });
+
+      // Both third-party and Gemini refused on every Antigravity account -> moves to Claude.
+      const crossMove = autoRoute({
+        ...base,
+        recordedLimits: new Map([
+          [
+            agMain,
+            [
+              { resetAt: meterReset, refusedAt, modelScope: "third-party" },
+              { resetAt: meterReset, refusedAt, modelScope: "gemini-default" },
+            ],
+          ],
+          [
+            agSpare,
+            [
+              { resetAt: spareReset, refusedAt, modelScope: "third-party" },
+              { resetAt: spareReset, refusedAt, modelScope: "gemini-default" },
+            ],
+          ],
+        ]),
+      });
+      assert.isNotNull(crossMove.move);
+      assert.include(crossMove.selection, {
+        instanceId: primary,
+        model: "claude-opus-5-5",
+        autoAccount: true,
+      });
+    });
+
+    it("gates account switching on known per-model room rather than only a driver allow-list", () => {
+      const customDriver = ProviderDriverKind.make("custom-quota-driver");
+      const customA = ProviderInstanceId.make("custom_a");
+      const customB = ProviderInstanceId.make("custom_b");
+      const customModels: ServerProvider["models"] = [
+        { slug: "custom-pro", name: "Custom Pro", isCustom: false, capabilities: null },
+      ];
+      const customAccount = (
+        instanceId: ProviderInstanceId,
+        usedPercent?: number,
+      ): ServerProvider =>
+        provider(instanceId, {
+          driver: customDriver,
+          models: customModels,
+          ...(usedPercent === undefined
+            ? {}
+            : {
+                usageLimits: {
+                  checkedAt: "2026-11-03T11:59:00.000Z",
+                  windows: [
+                    {
+                      id: "pro-5h",
+                      kind: "session" as const,
+                      label: "Pro",
+                      model: "custom-pro",
+                      usedPercent,
+                      resetsAt: meterReset,
+                    },
+                  ],
+                },
+              }),
+        });
+      const customSettings = {
+        ...settings([customA, customB, primary]),
+        autoModeProvider: claude,
+        autoModeModels: { [claude]: { model: "claude-opus-5-5" } },
+        providerInstances: {
+          [customA]: { driver: customDriver, enabled: true },
+          [customB]: { driver: customDriver, enabled: true },
+          [primary]: { driver: claude, enabled: true },
+        },
+      };
+
+      // Without usage windows or refusals, an unknown driver is not switched.
+      assert.deepEqual(
+        accountsWithRoom({
+          settings: customSettings,
+          providers: [customAccount(customA), customAccount(customB)],
+          recordedLimits: new Map(),
+          mcpSignInsNeeded: new Map(),
+          nowMs,
+          projectId,
+          driver: customDriver,
+          model: "custom-pro",
+        }),
+        [],
+      );
+
+      // With live per-model usage windows, switching moves from exhausted customA to customB.
+      const peerRoute = autoRoute({
+        settings: customSettings,
+        providers: [customAccount(customA, 100), customAccount(customB, 15), provider(primary)],
+        recordedLimits: new Map(),
+        mcpSignInsNeeded: new Map(),
+        nowMs,
+        projectId,
+        currentInstanceId: customA,
+        started: true,
+        selection: { instanceId: customA, model: "custom-pro", autoAccount: true },
+      });
+      assert.isNull(peerRoute.move);
+      assert.include(peerRoute.selection, {
+        instanceId: customB,
+        model: "custom-pro",
+        autoAccount: true,
+      });
+
+      // When every account of the custom driver is out on custom-pro, moves to Claude.
+      const crossRoute = autoRoute({
+        settings: customSettings,
+        providers: [customAccount(customA, 100), customAccount(customB, 100), provider(primary)],
+        recordedLimits: new Map(),
+        mcpSignInsNeeded: new Map(),
+        nowMs,
+        projectId,
+        currentInstanceId: customA,
+        started: true,
+        selection: { instanceId: customA, model: "custom-pro", autoAccount: true },
+      });
+      assert.isNotNull(crossRoute.move);
+      assert.include(crossRoute.selection, {
+        instanceId: primary,
+        model: "claude-opus-5-5",
+        autoAccount: true,
+      });
     });
   });
 });
@@ -4646,6 +4962,73 @@ describe("routeAutoAccountWithDetails declarative capability tier and dissimilar
     assert.equal(launchDissimilar.selection.instanceId, codexInstance);
     assert.equal(launchDissimilar.selection.model, "gpt-6.2-astra");
   });
+
+  it.effect(
+    "honors routingConstraints in failoverLaunch even when failoverLimitedThreads is false and avoids false usage blocks when the excluded vendor is limited",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const setup = multiVendorSetup();
+        const claudeLimited = new Map([
+          [
+            primary,
+            [{ resetAt: "2026-11-03T13:00:00.000Z", refusedAt: "2026-11-03T11:59:00.000Z" }],
+          ],
+        ]);
+        const layer = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                ...setup.settings,
+                failoverLimitedThreads: false,
+              }).pipe(Layer.orDie),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(setup.providers),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(claudeLimited),
+              }),
+              Layer.mock(ProviderMcp.ProviderMcp)({
+                listLoaded: () => Effect.succeedNone,
+                discover: () => Effect.succeedNone,
+              }),
+            ),
+          ),
+        );
+        const { routed, blockExcluded, blockDefault } = yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          const routed = yield* routing.failoverLaunch({
+            selection: setup.selection,
+            projectId,
+            scheduled: true,
+            routingConstraints: {
+              minTier: "deep",
+              excludeVendorFamily: "anthropic",
+            },
+          });
+          const blockExcluded = yield* routing.scheduledRunBlock({
+            selection: setup.selection,
+            projectId,
+            delegates: [],
+            routingConstraints: {
+              minTier: "deep",
+              excludeVendorFamily: "anthropic",
+            },
+          });
+          const blockDefault = yield* routing.scheduledRunBlock({
+            selection: setup.selection,
+            projectId,
+            delegates: [],
+          });
+          return { routed, blockExcluded, blockDefault };
+        }).pipe(Effect.provide(layer));
+        assert.equal(routed.degradedReason, undefined);
+        assert.equal(routed.selection.instanceId, codexInstance);
+        assert.equal(routed.selection.model, "gpt-6.2-astra");
+        assert.isNull(blockExcluded);
+        assert.isNotNull(blockDefault);
+      }),
+  );
 });
 
 describe("Operator Quota Firewall (allowBackground: false)", () => {

@@ -1,9 +1,9 @@
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  type ThreadId,
   type OrchestrationV2DomainEvent,
-  OrchestrationV2TurnItemJson,
   type OrchestrationV2TurnItem,
-} from "@t3tools/contracts";
+  OrchestrationV2TurnItemJson,
+} from "@t3tools/contracts/orchestrationV2";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Context from "effect/Context";

@@ -1,15 +1,14 @@
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import type { OrchestrationV2ServerCommand as OrchestrationCommand } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
-  ProjectId,
-  ProviderInstanceId,
-  ThreadId,
   PullRequestOperationError,
-  PullRequestUnavailableError,
   type PullRequestSummary,
-  type OrchestrationV2ServerCommand as OrchestrationCommand,
-  type OrchestrationProjectShell,
-  type ThreadPullRequestLink,
-  SourceControlProviderKind,
-} from "@t3tools/contracts";
+  PullRequestUnavailableError,
+} from "@t3tools/contracts/pullRequest";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import { describe, expect, it } from "@effect/vitest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";

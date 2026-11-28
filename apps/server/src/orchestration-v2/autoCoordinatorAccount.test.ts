@@ -1,11 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { autoCoordinatorAccounts, autoCoordinatorBriefInput } from "./autoCoordinatorAccount.ts";
 
 const first = ProviderInstanceId.make("codex_first");
@@ -298,6 +295,9 @@ it.each([false, true])(
       projectId: ProjectId.make("project:auto"),
       settings: {
         ...DEFAULT_SERVER_SETTINGS,
+        delegatedTaskModelSelections: {
+          implementation: { instanceId: first, model: "gpt-review" },
+        },
         autoModeModels: {
           [ProviderDriverKind.make("claudeAgent")]: primary,
           [ProviderDriverKind.make("codex")]: otherPrimary,
@@ -317,6 +317,7 @@ it.each([false, true])(
         }),
         provider(ownId, {
           driver: ProviderDriverKind.make("claudeAgent"),
+          version: reviewerLimited ? "2.1.291" : "2.1.292",
           auth: { status: "authenticated", type: "apiKey" },
           models: [model(primary.model), model("claude-sonnet-5-5"), model("legacy", true)],
           usageLimits: {
@@ -348,6 +349,10 @@ it.each([false, true])(
       ],
     });
     expect(result.primary).toEqual(primary);
+    expect(result.configuredWorkerRoles).toEqual(["implementation"]);
+    expect(result.nativeClaudeEfforts).toEqual(
+      reviewerLimited ? [] : ["low", "medium", "high", "xhigh", "max"],
+    );
     expect(result.model).toBe(primary.model);
     expect(result.models.map((model) => model.slug)).toEqual([primary.model]);
     expect(result.otherReviewer).toEqual(

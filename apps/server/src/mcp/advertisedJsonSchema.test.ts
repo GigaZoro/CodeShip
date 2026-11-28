@@ -1,9 +1,9 @@
+import { OrchestratorMcpSaveScheduledTaskInput } from "@t3tools/contracts/orchestratorMcp";
 import { expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
 import { Tool } from "effect/ai";
 
-import { OrchestratorMcpSaveScheduledTaskInput } from "@t3tools/contracts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 
 import { advertisedJsonSchema, unknownArguments } from "./advertisedJsonSchema.ts";

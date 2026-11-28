@@ -1,3 +1,50 @@
+import {
+  type ProviderThreadId,
+  type ProviderTurnId,
+  ThreadId,
+  type TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  AUTHENTICATION_FAILED_FAILURE_CODE,
+  isDelegatedAppThread,
+  isOrchestrationV2WorkActive,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2GoalCommand,
+  type OrchestrationV2PlanArtifact,
+  type OrchestrationV2PlanStep,
+  type OrchestrationV2ProviderCapabilities,
+  type OrchestrationV2ProviderFailure,
+  OrchestrationV2ProviderGoal,
+  type OrchestrationV2ProviderRetry,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2TurnItem,
+  parseGoalCommand,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderMcpSignInError, type ServerProviderModel } from "@t3tools/contracts/provider";
+import {
+  defaultInstanceIdForDriver,
+  ProviderDriverKind,
+  type ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
+import type {
+  ProviderApprovalDecision,
+  ProviderApprovalOption,
+  ProviderApprovalPushHooks,
+  ProviderRequestKind,
+  ProviderUserInputAnswers,
+  RuntimeMode,
+} from "@t3tools/contracts/providerPolicy";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
+import type { ServerProviderCompatibilityAdvisory } from "@t3tools/contracts/server";
+import { type AgentFeedbackMode, CodexSettings } from "@t3tools/contracts/settings";
 import { pipe } from "effect/Function";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
@@ -34,24 +81,6 @@ import {
   type ChatGptSharingLimitReading,
   type CodexRateLimitSnapshot,
 } from "../../provider/codexUsageLimits.ts";
-import {
-  AUTHENTICATION_FAILED_FAILURE_CODE,
-  CodexSettings,
-  defaultInstanceIdForDriver,
-  isOrchestrationV2WorkActive,
-  type OrchestrationV2GoalCommand,
-  OrchestrationV2ProviderGoal,
-  parseGoalCommand,
-  ProviderDriverKind,
-  ProviderSetupError,
-  type ServerProviderCompatibilityAdvisory,
-  type ServerProviderModel,
-  isDelegatedAppThread,
-  ThreadId,
-  type AgentFeedbackMode,
-  ProviderMcpSignInError,
-  type TurnItemId,
-} from "@t3tools/contracts";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { CHATGPT_APP_CAP_CODE } from "@t3tools/shared/usageLimits";
@@ -67,33 +96,6 @@ import { appendGeneratedImageEmbeds } from "@t3tools/shared/generatedImageMarkdo
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { mcpToolResultOutput } from "@t3tools/shared/toolOutput";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
-import type {
-  ChatAttachment,
-  OrchestrationV2AppThread,
-  OrchestrationV2ConversationMessage,
-  OrchestrationV2ExecutionNode,
-  ModelSelection,
-  OrchestrationV2PlanArtifact,
-  OrchestrationV2ProviderCapabilities,
-  OrchestrationV2ProviderFailure,
-  OrchestrationV2ProviderRetry,
-  OrchestrationV2ProviderSession,
-  OrchestrationV2ProviderThread,
-  OrchestrationV2ProviderTurn,
-  OrchestrationV2PlanStep,
-  OrchestrationV2RuntimeRequest,
-  OrchestrationV2Subagent,
-  OrchestrationV2TurnItem,
-  ProviderUserInputAnswers,
-  ProviderApprovalDecision,
-  ProviderApprovalOption,
-  ProviderApprovalPushHooks,
-  ProviderRequestKind,
-  ProviderThreadId,
-  ProviderTurnId,
-  ProviderInstanceId,
-  RuntimeMode,
-} from "@t3tools/contracts";
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexSchema from "effect-codex-app-server/schema";

@@ -1,9 +1,16 @@
 import {
-  authScopeRequiredResponse,
   AuthAccessTokenType,
   AuthAccessWriteScope,
-  AuthStandardClientScopes,
+  type AuthEnvironmentScope,
   AuthGrantScope,
+  authScopeRequiredResponse,
+  AuthStandardClientScopes,
+  mcpClientScopes,
+} from "@t3tools/contracts/auth";
+import type { DpopFailureReason } from "@t3tools/contracts/baseSchemas";
+import {
+  EnvironmentAuthenticatedAuth,
+  EnvironmentAuthenticatedPrincipal,
   EnvironmentAuthInvalidError,
   type EnvironmentAuthInvalidReason,
   EnvironmentConnectApprovalPendingError,
@@ -17,11 +24,7 @@ import {
   EnvironmentResourceNotFoundError,
   type EnvironmentResourceNotFoundReason,
   EnvironmentScopeRequiredError,
-  EnvironmentAuthenticatedAuth,
-  EnvironmentAuthenticatedPrincipal,
-  mcpClientScopes,
-} from "@t3tools/contracts";
-import type { AuthEnvironmentScope, DpopFailureReason } from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentHttp";
 import { parseOAuthScope } from "@t3tools/shared/oauthScope";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Clock from "effect/Clock";

@@ -1,14 +1,10 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import { expect, it } from "@effect/vitest";
-import {
-  AuthOrchestrationReadScope,
-  AuthSessionId,
-  AuthTerminalOperateScope,
-  DEFAULT_SERVER_SETTINGS,
-  type ManagedPolicySummary,
-  type ServerSettings,
-} from "@t3tools/contracts";
+import { AuthOrchestrationReadScope, AuthTerminalOperateScope } from "@t3tools/contracts/auth";
+import { AuthSessionId } from "@t3tools/contracts/baseSchemas";
+import type { ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import * as NodeNet from "node:net";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";

@@ -1,19 +1,21 @@
+import type {
+  NodeId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
 import {
-  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
-  OrchestrationV2ProviderFailure as ProviderFailureSchema,
   GoogleAccountVerificationUrl,
-  type NodeId,
+  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   type OrchestrationV2ProviderFailure,
+  OrchestrationV2ProviderFailure as ProviderFailureSchema,
   type OrchestrationV2ProviderFailureClass,
   type OrchestrationV2ProviderRetry,
   type OrchestrationV2TurnItem,
-  type ProviderDriverKind,
-  type ProviderThreadId,
-  type ProviderTurnId,
-  type RunId,
-  type ThreadId,
-  type TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { redactSensitiveText, stripTerminalEscapes } from "@t3tools/shared/redaction";
 import * as DateTime from "effect/DateTime";
 import * as Cause from "effect/Cause";

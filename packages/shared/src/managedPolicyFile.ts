@@ -1,8 +1,5 @@
-import {
-  ManagedPolicyClient,
-  ManagedPolicyDocument,
-  SERVER_EXIT_CODE_MANAGED_POLICY,
-} from "@t3tools/contracts";
+import { SERVER_EXIT_CODE_MANAGED_POLICY } from "@t3tools/contracts/desktopBootstrap";
+import { ManagedPolicyClient, ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";

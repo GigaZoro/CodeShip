@@ -1,49 +1,51 @@
-import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
-import type * as Stream from "effect/Stream";
 import type {
-  PullRequestStackMembership,
   PullRequestAction,
-  PullRequestStackHead,
   PullRequestActor,
-  PullRequestReferenceCandidate,
-  PullRequestReferenceSigil,
   PullRequestBaseComparison,
   PullRequestCapabilities,
-  PullRequestChecksState,
   PullRequestCheck,
   PullRequestChecks,
+  PullRequestChecksState,
   PullRequestComment,
-  PullRequestFileViewed,
   PullRequestCommit,
+  PullRequestFileViewed,
   PullRequestInvolvement,
   PullRequestLabel,
+  PullRequestLabelCandidateList,
   PullRequestListFilters,
   PullRequestListState,
-  PullRequestMergeCapabilities,
-  PullRequestMergeMethod,
-  PullRequestMergeQueueRemoval,
   PullRequestMergeability,
+  PullRequestMergeCapabilities,
+  PullRequestMergeQueueRemoval,
   PullRequestOmittedFileStat,
+  PullRequestOverviewThread,
+  PullRequestPreview,
   PullRequestReaction,
   PullRequestReactionContent,
+  PullRequestReferenceCandidate,
+  PullRequestReferenceSigil,
   PullRequestReviewCommentDraft,
   PullRequestReviewDecision,
-  PullRequestOverviewThread,
-  PullRequestReviewThread,
-  PullRequestThreadCommentsResult,
-  PullRequestReviewVerdict,
   PullRequestReviewerCandidateList,
   PullRequestReviewerKind,
-  PullRequestLabelCandidateList,
+  PullRequestReviewThread,
+  PullRequestReviewVerdict,
+  PullRequestStackHead,
+  PullRequestStackMembership,
   PullRequestState,
-  PullRequestPreview,
+  PullRequestThreadCommentsResult,
   PullRequestUpdateMethod,
   PullRequestViewerPermissions,
   PullRequestVisibility,
-  SourceControlProviderKind,
-} from "@t3tools/contracts";
-import { SourceControlProviderKind as SourceControlProviderKindSchema } from "@t3tools/contracts";
+} from "@t3tools/contracts/pullRequest";
+import type { PullRequestMergeMethod } from "@t3tools/contracts/settingsPrimitives";
+import {
+  type SourceControlProviderKind,
+  SourceControlProviderKind as SourceControlProviderKindSchema,
+} from "@t3tools/contracts/sourceControl";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import type * as Stream from "effect/Stream";
 
 export class PullRequestProviderError extends Schema.TaggedError<PullRequestProviderError>()(
   "PullRequestProviderError",

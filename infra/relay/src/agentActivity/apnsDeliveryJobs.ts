@@ -1,8 +1,8 @@
-import { ThreadNotificationLevel } from "@t3tools/contracts";
 import {
   RelayAgentActivityAggregateState,
   RelayAgentAwarenessPhase,
 } from "@t3tools/contracts/relay";
+import { ThreadNotificationLevel } from "@t3tools/contracts/threadPreferences";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Mac from "effect/crypto/Mac";
 import * as DateTime from "effect/DateTime";

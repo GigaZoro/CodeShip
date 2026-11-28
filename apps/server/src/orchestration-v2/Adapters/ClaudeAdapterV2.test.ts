@@ -1,4 +1,39 @@
 // @effect-diagnostics nodeBuiltinImport:off -- workflow fixtures use files and the fake Claude CLI uses Node streams
+import {
+  CheckpointId,
+  EnvironmentId,
+  MessageId,
+  NodeId,
+  ProjectId,
+  ProviderSessionId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type ChatAttachment,
+  ChatAttachmentId,
+  ChatFileAttachment,
+  ChatImageAttachment,
+} from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2PendingBackgroundTask,
+  type OrchestrationV2PinnedSystemInstructions,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurnTokenUsage,
+  type ProviderReplayTranscript,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ResolvedProviderInstanceEnvironment,
+} from "@t3tools/contracts/providerInstance";
+import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
+import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as NodeEvents from "node:events";
 
 import * as NodeFS from "node:fs";
@@ -39,38 +74,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 
-import {
-  ChatAttachmentId,
-  type ChatAttachment,
-  ChatFileAttachment,
-  ChatImageAttachment,
-  CheckpointId,
-  ClaudeSettings,
-  EnvironmentId,
-  MessageId,
-  type ModelSelection,
-  NodeId,
-  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2PendingBackgroundTask,
-  type OrchestrationV2PinnedSystemInstructions,
-  OrchestrationV2ProviderThread,
-  OrchestrationV2ProviderTurnTokenUsage,
-  ProjectId,
-  ProviderInstanceId,
-  type ResolvedProviderInstanceEnvironment,
-  ProviderDriverKind,
-  type ProviderReplayTranscript,
-  type ProviderApprovalDecision,
-  ProviderSessionId,
-  ProviderTurnId,
-  RunAttemptId,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
-
 import { mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
-
 import { assert, describe, it } from "@effect/vitest";
 
 import * as Cause from "effect/Cause";
@@ -214,10 +218,91 @@ import {
   projectionFor,
 } from "../testkit/fixtures/shared.ts";
 
-vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => ({
-  ...(await importOriginal<typeof ClaudeSdk>()),
-  resolveSettings: vi.fn(),
+const claudeSdkTestState = vi.hoisted(() => ({
+  realResolveSettings: undefined as typeof ClaudeSdk.resolveSettings | undefined,
+  envQueue: Promise.resolve(),
 }));
+
+vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof ClaudeSdk>();
+  claudeSdkTestState.realResolveSettings = actual.resolveSettings;
+  return {
+    ...actual,
+    resolveSettings: vi.fn(),
+  };
+});
+
+vi.mock("../../provider/Drivers/ClaudeWorker.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../provider/Drivers/ClaudeWorker.ts")>();
+  return {
+    ...actual,
+    runClaudeWorker: (input: {
+      readonly method: "forkSession" | "resolveSettings";
+      readonly input: string;
+      readonly options?: unknown;
+      readonly environment: NodeJS.ProcessEnv;
+    }) => {
+      if (input.method !== "resolveSettings") {
+        return actual.runClaudeWorker(input);
+      }
+      return Effect.tryPromise({
+        try: async () => {
+          const resolveSettings = claudeSdkTestState.realResolveSettings;
+          if (resolveSettings === undefined) {
+            throw new Error("Real ClaudeSdk.resolveSettings was not captured.");
+          }
+          const reads = JSON.parse(input.input) as ReadonlyArray<{
+            readonly cwd: string;
+            readonly settingSources: ReadonlyArray<"user" | "project" | "local">;
+          }>;
+          const run = async () => {
+            const hadConfigDir = Object.prototype.hasOwnProperty.call(
+              process.env,
+              "CLAUDE_CONFIG_DIR",
+            );
+            const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+            if (input.environment.CLAUDE_CONFIG_DIR === undefined) {
+              delete process.env.CLAUDE_CONFIG_DIR;
+            } else {
+              process.env.CLAUDE_CONFIG_DIR = input.environment.CLAUDE_CONFIG_DIR;
+            }
+            try {
+              const sources = await Promise.all(
+                reads.map(
+                  async (read) =>
+                    (
+                      await resolveSettings({
+                        cwd: read.cwd,
+                        settingSources: [...read.settingSources],
+                      })
+                    ).sources,
+                ),
+              );
+              return JSON.stringify(sources);
+            } finally {
+              if (!hadConfigDir || previousConfigDir === undefined) {
+                delete process.env.CLAUDE_CONFIG_DIR;
+              } else {
+                process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+              }
+            }
+          };
+          const result = claudeSdkTestState.envQueue.then(run, run);
+          claudeSdkTestState.envQueue = result.then(
+            () => undefined,
+            () => undefined,
+          );
+          return await result;
+        },
+        catch: (cause) =>
+          new actual.ClaudeWorkerError({
+            method: input.method,
+            cause,
+          }),
+      });
+    },
+  };
+});
 
 beforeEach(() => {
   vi.mocked(ClaudeSdk.resolveSettings).mockReset().mockResolvedValue({
@@ -308,6 +393,12 @@ const CLAUDE_TEST_RUNTIME_POLICY = ProviderAdapter.ProviderAdapterV2RuntimePolic
   cwd: "/workspace",
 });
 
+const useRealResolver = Effect.fn(function* () {
+  if (claudeSdkTestState.realResolveSettings === undefined) {
+    return yield* Effect.die("Real ClaudeSdk.resolveSettings was not captured.");
+  }
+  vi.mocked(ClaudeSdk.resolveSettings).mockImplementation(claudeSdkTestState.realResolveSettings);
+});
 function makeClaudeTestAppThread(input: {
   readonly threadId: ThreadId;
   readonly providerThread: OrchestrationV2ProviderThread;
@@ -16522,7 +16613,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           1,
         );
       }).pipe(
-        Effect.provide(layerProviderReplay(scenario, ClaudeOrchestratorReplayHarness)),
+        Effect.provide(
+          layerProviderReplay(scenario, ClaudeOrchestratorReplayHarness, {
+            inMemoryCheckpoints: true,
+          }),
+        ),
         provideDeterministicTestRuntime,
         Effect.scoped,
       );
@@ -33827,10 +33922,3 @@ describe("ClaudeAdapterV2 query message stream", () => {
 
 const POLICY_HELPER_REASON =
   "Your organization computes Claude's settings with a policy helper, which T3.CodeShip cannot run.";
-
-const useRealResolver = Effect.fn(function* () {
-  const sdk = yield* Effect.promise(() =>
-    vi.importActual<typeof ClaudeSdk>("@anthropic-ai/claude-agent-sdk"),
-  );
-  vi.mocked(ClaudeSdk.resolveSettings).mockImplementation(sdk.resolveSettings);
-});

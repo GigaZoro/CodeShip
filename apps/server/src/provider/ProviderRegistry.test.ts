@@ -1,3 +1,20 @@
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS } from "@t3tools/contracts/provider";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  ServerProvider,
+  type ServerProviderSlashCommand,
+  type ServerProviderUpdateState,
+  type ServerProviderVersionAdvisoryStatus,
+} from "@t3tools/contracts/server";
+import {
+  ClaudeSettings,
+  CodexSettings,
+  DEFAULT_SERVER_SETTINGS,
+  type ServerSettings as ContractServerSettings,
+  ServerSettings,
+  ServerSettingsError,
+} from "@t3tools/contracts/settings";
 import * as ApiCreditBalance from "./ApiCreditBalance.ts";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import { vi } from "vite-plus/test";
@@ -26,22 +43,6 @@ import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import {
-  EnvironmentId,
-  ClaudeSettings,
-  CodexSettings,
-  DEFAULT_SERVER_SETTINGS,
-  PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ServerSettings,
-  ServerSettingsError,
-  ServerProvider,
-  type ServerProviderSlashCommand,
-  type ServerProviderUpdateState,
-  type ServerProviderVersionAdvisoryStatus,
-  type ServerSettings as ContractServerSettings,
-} from "@t3tools/contracts";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";

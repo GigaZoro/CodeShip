@@ -1,21 +1,23 @@
 import {
+  CommandId,
+  type EnvironmentId,
+  type ProjectId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { isReadOnlyGuestShare } from "@t3tools/contracts/guestShare";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  isRuntimeModeAbove,
+  type ProviderInteractionMode,
+  type RuntimeMode,
+} from "@t3tools/contracts/providerPolicy";
+import {
   type ProjectionRecordField,
   type ProjectionRecordFilter,
   ProjectionStoreThreadNotFoundError,
 } from "../orchestration-v2/ProjectionStore.ts";
-import {
-  CommandId,
-  type EnvironmentId,
-  isReadOnlyGuestShare,
-  isRuntimeModeAbove,
-  OrchestratorMcpFailure,
-  type ProjectId,
-  type ProviderInstanceId,
-  type ProviderInteractionMode,
-  type RuntimeMode,
-  ThreadId,
-  type OrchestrationV2ThreadShell,
-} from "@t3tools/contracts";
 import {
   hasThreadLinks,
   parseThreadLinkHref,

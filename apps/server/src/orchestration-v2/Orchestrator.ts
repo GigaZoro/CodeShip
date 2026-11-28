@@ -1,11 +1,96 @@
-import type {
-  OrchestrationV2ThreadLinkMetadata,
-  GuestShareId,
-  OrchestrationV2SearchThreadInput,
-  OrchestrationV2SearchThreadResult,
-  OrchestrationV2ThreadHistoryPage,
-  ProjectId,
-} from "@t3tools/contracts";
+import {
+  CommandId,
+  type GuestMessageId,
+  type GuestShareId,
+  MessageId,
+  NodeId,
+  type ProjectId,
+  type ProviderSessionId,
+  type RunAttemptId,
+  RunId,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type ChatAttachment,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+} from "@t3tools/contracts/chatAttachment";
+import { isReadOnlyGuestShare } from "@t3tools/contracts/guestShare";
+import { threadIssueKeysEqual } from "@t3tools/contracts/issue";
+import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  DELEGATED_REVIEW_ROUND_LIMIT,
+  idleCompactionOf,
+  isAppOwnedTaskWork,
+  isCompactionCommandMessage,
+  isDeliveredProviderTurn,
+  isOrchestrationV2TerminalRunStatus,
+  isOrchestrationV2WorkActive,
+  isProviderNativeSubagentThread,
+  latestProviderTurnForAttempt,
+  MAX_THREAD_STARRED_MESSAGES,
+  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+  type OrchestrationV2AppThread,
+  OrchestrationV2Command,
+  type OrchestrationV2ContextHandoff,
+  type OrchestrationV2ContextSourcePoint,
+  type OrchestrationV2ContextTransfer,
+  type OrchestrationV2ContextTransferResolution,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2DelegatedCompletionCohort,
+  type OrchestrationV2DelegatedCompletionDelivery,
+  type OrchestrationV2DelegatedReviewRequest,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2InternalCommand,
+  type OrchestrationV2LimitRecoveryUpdate,
+  OrchestrationV2MessageStarRejection,
+  type OrchestrationV2ModelSwitch,
+  type OrchestrationV2Notification,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2RemoteTaskChild,
+  type OrchestrationV2Run,
+  type OrchestrationV2RunAttempt,
+  orchestrationV2RunAwaitsMemory,
+  orchestrationV2RunWorkStartedAt,
+  type OrchestrationV2SearchThreadInput,
+  type OrchestrationV2SearchThreadResult,
+  type OrchestrationV2ServerCommand,
+  type OrchestrationV2StoredEvent,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadHistoryPage,
+  type OrchestrationV2ThreadLinkMetadata,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShell,
+  type OrchestrationV2ThreadShellSnapshot,
+  type OrchestrationV2TurnItem,
+  parseGoalCommand,
+  repositoryRewindCheckpoint,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  isRuntimeModeAbove,
+  ProviderInteractionMode,
+  ProviderRequestKind,
+  RuntimeMode,
+} from "@t3tools/contracts/providerPolicy";
+import {
+  isProviderInstanceBackgroundAllowed,
+  resolveProjectProviderInstanceEnabled,
+  resolveProviderInstanceEnabled,
+} from "@t3tools/contracts/settings";
+import { sameThreadFolder } from "@t3tools/contracts/threadFolders";
+import {
+  type PullRequestWatchUntil,
+  ThreadLinkedPullRequest,
+  type ThreadPullRequestLink,
+  type ThreadPullRequestWatch,
+} from "@t3tools/contracts/threadPullRequest";
 import {
   isContinuableFailure,
   latestExecutedRun,
@@ -18,7 +103,6 @@ import {
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { originalDemandId } from "./demandId.ts";
 
-import { threadIssueKeysEqual } from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -27,82 +111,6 @@ import {
   threadPullRequestKeysEqual,
   legacyThreadPullRequestKey,
 } from "../sourceControl/threadPullRequests.ts";
-import {
-  DELEGATED_REVIEW_ROUND_LIMIT,
-  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
-  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
-  type ChatAttachment,
-  CommandId,
-  type GuestMessageId,
-  isAppOwnedTaskWork,
-  idleCompactionOf,
-  isCompactionCommandMessage,
-  isDeliveredProviderTurn,
-  isOrchestrationV2WorkActive,
-  isProviderNativeSubagentThread,
-  MAX_THREAD_STARRED_MESSAGES,
-  OrchestrationV2MessageStarRejection,
-  MessageId,
-  NodeId,
-  type ModelSelection,
-  OrchestrationV2Command,
-  type OrchestrationV2InternalCommand,
-  type OrchestrationV2LimitRecoveryUpdate,
-  type OrchestrationV2Notification,
-  type OrchestrationV2ServerCommand,
-  type ThreadPullRequestLink,
-  type ThreadPullRequestWatch,
-  type PullRequestWatchUntil,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2ContextHandoff,
-  type OrchestrationV2ContextSourcePoint,
-  type OrchestrationV2ContextTransfer,
-  type OrchestrationV2ContextTransferResolution,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2DelegatedCompletionCohort,
-  type OrchestrationV2DelegatedCompletionDelivery,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2ExecutionNode,
-  type OrchestrationV2ProviderSession,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurn,
-  type OrchestrationV2RemoteTaskChild,
-  type OrchestrationV2ModelSwitch,
-  type OrchestrationV2Run,
-  type OrchestrationV2RunAttempt,
-  type OrchestrationV2ThreadShell,
-  type OrchestrationV2ThreadShellSnapshot,
-  type OrchestrationV2StoredEvent,
-  type OrchestrationV2DelegatedReviewRequest,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2TurnItem,
-  latestProviderTurnForAttempt,
-  repositoryRewindCheckpoint,
-  parseGoalCommand,
-  orchestrationV2RunAwaitsMemory,
-  orchestrationV2RunWorkStartedAt,
-  ProviderInstanceId,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-  ProviderInteractionMode,
-  ProviderRequestKind,
-  isOrchestrationV2TerminalRunStatus,
-  isProviderInstanceBackgroundAllowed,
-  isReadOnlyGuestShare,
-  isRuntimeModeAbove,
-  resolveProviderInstanceEnabled,
-  resolveProjectProviderInstanceEnabled,
-  type ProviderSessionId,
-  type RunAttemptId,
-  RunId,
-  RuntimeMode,
-  ThreadLinkedPullRequest,
-  ThreadId,
-  TurnItemId,
-  TrimmedNonEmptyString,
-  managedRuntimeModeCeilingMessage,
-  sameThreadFolder,
-} from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   composerModelPicksEqual,
@@ -7508,7 +7516,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly messageId: OrchestrationV2ConversationMessage["id"];
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
-    readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
+    readonly context?:
+      | import("@t3tools/contracts/composerContext").OrchestrationMessageContext
+      | undefined;
     readonly createdBy: OrchestrationV2ConversationMessage["createdBy"];
     readonly creationSource: OrchestrationV2ConversationMessage["creationSource"];
     readonly scheduledTaskId?: OrchestrationV2ConversationMessage["scheduledTaskId"];
@@ -12748,8 +12758,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     >,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
-    const { subagents } = yield* projectionStore
-      .getThreadRecords(command.parentThreadId, ["subagents"])
+    const { subagents, turnItems } = yield* projectionStore
+      .getThreadRecords(command.parentThreadId, ["subagents", "turnItems"], {
+        turnItemTypes: ["subagent"],
+        turnItemNodeIds: [command.taskId],
+      })
       .pipe(
         Effect.mapError(
           (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
@@ -12768,8 +12781,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Delegated task ${command.taskId} is not a remote task of thread ${command.parentThreadId}.`,
       });
     }
-    // The first run named stands, and a finished task has no use for one.
-    if (task.result !== null || task.remoteChild.runId !== undefined) return;
+    // The first run named stands, and a finished task only needs the actual model.
+    const runId = task.result === null ? command.runId : undefined;
+    if (
+      task.remoteChild.runId !== undefined ||
+      (runId === undefined && command.modelSelection === undefined)
+    )
+      return;
+    const selection = command.modelSelection;
+    const remoteChild = runId === undefined ? task.remoteChild : { ...task.remoteChild, runId };
     const now = yield* DateTime.now;
     yield* emit(
       events,
@@ -12783,10 +12803,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: {
         ...task,
-        remoteChild: { ...task.remoteChild, runId: command.runId },
+        remoteChild,
+        ...(selection === undefined
+          ? {}
+          : {
+              providerInstanceId: selection.instanceId,
+              model: selection.model,
+              modelSelection: selection,
+            }),
         updatedAt: now,
       },
     });
+    const turnItem = turnItems.find(
+      (item): item is Extract<typeof item, { readonly type: "subagent" }> =>
+        item.type === "subagent" && item.subagentId === task.id,
+    );
+    if (turnItem !== undefined) {
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "turn-item.updated",
+        threadId: command.parentThreadId,
+        ...(turnItem.runId === null ? {} : { runId: turnItem.runId }),
+        nodeId: task.id,
+        driver: turnItem.driver,
+        occurredAt: now,
+        payload: {
+          ...turnItem,
+          remoteChild,
+          ...(selection === undefined ? {} : { providerInstanceId: selection.instanceId }),
+          updatedAt: now,
+        },
+      });
+    }
   });
 
   const emitRemoteStopOwed = Effect.fn("orchestrationV2.dispatch.remoteStopOwed")(function* (
@@ -19350,6 +19400,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               // A report the task already holds, or a stop a newer one superseded, is done; its
               // sender then fails only on a write that did not happen.
               command.type === "delegated_task.remote.complete" ||
+              command.type === "delegated_task.remote.attach-run" ||
               command.type === "thread.message.star" ||
               (command.type === "message.dispatch" &&
                 idleCompactionOf({ ...command, role: "user" }) !== undefined) ||

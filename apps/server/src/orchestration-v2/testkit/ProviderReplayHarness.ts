@@ -1,11 +1,10 @@
 import * as ProviderSkillsTestkit from "../../provider/ProviderSkills.testkit.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type {
-  ManagedPolicyDocument,
-  ProviderDriverKind,
-  ProviderReplayTranscript,
-} from "@t3tools/contracts";
+import type { CheckpointRef } from "@t3tools/contracts/baseSchemas";
+import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
+import type { ProviderReplayTranscript } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
@@ -112,6 +111,69 @@ export interface OrchestratorV2ProviderReplayHarness<
   >;
 }
 
+const makeMemoryCheckpointStoreLayer = (): Layer.Layer<CheckpointStore.CheckpointStore> =>
+  Layer.sync(CheckpointStore.CheckpointStore, () => {
+    const refsByCwd = new Map<string, Set<CheckpointRef>>();
+    const refsFor = (cwd: string) => {
+      let refs = refsByCwd.get(cwd);
+      if (refs === undefined) {
+        refs = new Set<CheckpointRef>();
+        refsByCwd.set(cwd, refs);
+      }
+      return refs;
+    };
+    return CheckpointStore.CheckpointStore.of({
+      isGitRepository: Effect.fn("CheckpointStore.CheckpointStore.isGitRepository")(function* (
+        cwd: string,
+      ) {
+        return cwd.trim().length > 0;
+      }),
+      captureCheckpoint: Effect.fn("CheckpointStore.CheckpointStore.captureCheckpoint")(function* ({
+        cwd,
+        checkpointRef,
+      }) {
+        refsFor(cwd).add(checkpointRef);
+        return null;
+      }),
+      resolveCleanHead: Effect.fn("CheckpointStore.CheckpointStore.resolveCleanHead")(function* () {
+        return null;
+      }),
+      captureHeadCheckpoint: Effect.fn("CheckpointStore.CheckpointStore.captureHeadCheckpoint")(
+        function* ({ cwd, checkpointRef }) {
+          refsFor(cwd).add(checkpointRef);
+        },
+      ),
+      hasCheckpointRef: Effect.fn("CheckpointStore.CheckpointStore.hasCheckpointRef")(function* ({
+        cwd,
+        checkpointRef,
+      }) {
+        return refsByCwd.get(cwd)?.has(checkpointRef) ?? false;
+      }),
+      restoreCheckpoint: Effect.fn("CheckpointStore.CheckpointStore.restoreCheckpoint")(function* ({
+        cwd,
+        checkpointRef,
+        fallbackToHead,
+      }) {
+        return (refsByCwd.get(cwd)?.has(checkpointRef) ?? false) || fallbackToHead === true;
+      }),
+      diffCheckpoints: Effect.fn("CheckpointStore.CheckpointStore.diffCheckpoints")(function* () {
+        return "";
+      }),
+      listAuthoredPaths: Effect.fn("CheckpointStore.CheckpointStore.listAuthoredPaths")(
+        function* () {
+          return null;
+        },
+      ),
+      deleteCheckpointRefs: Effect.fn("CheckpointStore.CheckpointStore.deleteCheckpointRefs")(
+        function* ({ cwd, checkpointRefs }) {
+          const refs = refsByCwd.get(cwd);
+          if (refs === undefined) return;
+          for (const ref of checkpointRefs) refs.delete(ref);
+        },
+      ),
+    });
+  });
+
 export function runOrchestratorV2ProviderReplayScenario<
   Transcript extends ProviderReplayTranscript,
   Error,
@@ -131,6 +193,7 @@ export function runOrchestratorV2ProviderReplayScenario<
     readonly providerInstances?: Partial<
       ProviderInstanceRegistry.ProviderInstanceRegistry["Service"]
     >;
+    readonly inMemoryCheckpoints?: boolean;
   } = {},
 ): Effect.Effect<
   OrchestratorV2ScenarioResult,
@@ -178,6 +241,7 @@ export function layerProviderReplay<Transcript extends ProviderReplayTranscript,
     readonly providerInstances?: Partial<
       ProviderInstanceRegistry.ProviderInstanceRegistry["Service"]
     >;
+    readonly inMemoryCheckpoints?: boolean;
   } = {},
 ): Layer.Layer<
   | Orchestrator.OrchestratorV2
@@ -221,6 +285,7 @@ export function layerWithRegistry<Error>(
     readonly providerInstances?: Partial<
       ProviderInstanceRegistry.ProviderInstanceRegistry["Service"]
     >;
+    readonly inMemoryCheckpoints?: boolean;
     /**
      * Real MCP credentials, and the review read broker when the layer has one. Without it the
      * session manager configures no MCP and refuses every restricted review.
@@ -342,10 +407,13 @@ export function layerWithRegistry<Error>(
     Layer.provide(layerServerConfig),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
-  const layerCheckpointStore = CheckpointStore.layer.pipe(
-    Layer.provide(layerVcsDriverRegistry),
-    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-  );
+  const layerCheckpointStore =
+    options.inMemoryCheckpoints === true
+      ? makeMemoryCheckpointStoreLayer()
+      : CheckpointStore.layer.pipe(
+          Layer.provide(layerVcsDriverRegistry),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
   const layerCheckpointServiceProvided = CheckpointService.layer.pipe(
     Layer.provide(
       Layer.mergeAll(

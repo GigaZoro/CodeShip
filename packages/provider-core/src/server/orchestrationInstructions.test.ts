@@ -1,4 +1,4 @@
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { assert, describe, expect, it } from "@effect/vitest";
 
 import {
@@ -320,19 +320,19 @@ it("notes a Codex native model whose effort differs from the others", () => {
   expect(brief).not.toMatch(/gpt-6-(astra|luna) \(`[^`]+`\)[^\n]*; effort/);
 });
 
-it("states Codex's spawn_agent effort values once and gives Claude's Agent none", () => {
+it("advertises native effort only when the harness supports it", () => {
   const efforts = ["low", "medium", "high"];
-  const model = (slug: string, name: string, aliases: string[] = []) => ({
+  const model = (slug: string, name: string, aliases: string[] = [], values = efforts) => ({
     slug,
     name,
     aliases,
     capabilities: {
       optionDescriptors: [
         {
-          id: "reasoningEffort",
+          id: aliases.length > 0 ? "effort" : "reasoningEffort",
           label: "Effort",
           type: "select" as const,
-          options: efforts.map((id) => ({ id, label: id })),
+          options: values.map((id) => ({ id, label: id })),
         },
       ],
     },
@@ -343,9 +343,22 @@ it("states Codex's spawn_agent effort values once and gives Claude's Agent none"
     models: [model("gpt-6-astra", "Astra"), model("gpt-6-luna", "Luna")],
   })!;
   expect(codex).toContain(
-    "native subagents (Codex `spawn_agent` with `model`, then wait), `reasoning_effort` low, medium, high:\n  - Astra (`gpt-6-astra`)",
+    "native subagents (Codex `spawn_agent`), `reasoning_effort` low, medium, high:\n  - Astra (`gpt-6-astra`)",
   );
   expect(codex.match(/low, medium, high/g)).toHaveLength(1);
+  const sparseCodex = autoCoordinatorInstructions({
+    ...input,
+    driver: ProviderDriverKind.make("codex"),
+    models: [
+      { slug: "gpt-6-plain-a", name: "Plain A" },
+      { slug: "gpt-6-plain-b", name: "Plain B" },
+      model("gpt-6-luna", "Luna"),
+    ],
+  })!;
+  expect(sparseCodex).toContain(
+    "Luna (`gpt-6-luna`): fast and cheap: easier tasks; `reasoning_effort`: low, medium, high",
+  );
+  expect(sparseCodex).not.toContain("`reasoningEffort`");
   const claude = autoCoordinatorInstructions({
     ...input,
     models: [model("claude-opus-5-5", "Opus", ["opus"])],
@@ -353,6 +366,31 @@ it("states Codex's spawn_agent effort values once and gives Claude's Agent none"
   expect(claude).toContain("native subagents (Claude `Agent` with `model`):\n  - Opus (`opus`)");
   expect(claude).not.toContain("reasoning_effort");
   expect(claude).not.toContain("low, medium, high");
+  const customOpus = model("custom-opus", "Custom Opus", ["opus"], ["low", "brutal"]);
+  const supportedClaude = autoCoordinatorInstructions({
+    ...input,
+    nativeClaudeEfforts: efforts,
+    models: [customOpus, model("custom-sonnet", "Custom Sonnet", ["sonnet"], ["brutal"])],
+  })!;
+  expect(supportedClaude).toContain("Claude `Agent` with `model`), `effort` low:");
+  expect(supportedClaude).toMatch(/Custom Sonnet \(`sonnet`\)[^\n]*; no effort option/);
+  expect(supportedClaude).not.toContain("brutal");
+
+  const managedClaude = autoCoordinatorInstructions({
+    ...input,
+    driver: ProviderDriverKind.make("codex"),
+    models: [model("gpt-6-astra", "Astra")],
+    otherProviders: [
+      {
+        providerInstanceId: "claude",
+        displayName: "Claude",
+        driver: ProviderDriverKind.make("claudeAgent"),
+        models: [customOpus],
+      },
+    ],
+  })!;
+  expect(managedClaude).toContain('"options":{"effort":"<effort>"}');
+  expect(managedClaude).toContain("effort low, brutal:");
 });
 
 it("leaves the brief untagged and wraps it once for the prompt", () => {

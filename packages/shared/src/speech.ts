@@ -1,9 +1,9 @@
 import {
   SPEECH_MAX_OPTIONS_BYTES,
-  type SpeechCustomWords,
   type SpeechBenchmarkTier,
+  type SpeechCustomWords,
   SpeechTranscriptionOptions,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/speech";
 import * as Schema from "effect/Schema";
 import recommendationPolicy from "./speechRecommendationPolicy.json" with { type: "json" };
 

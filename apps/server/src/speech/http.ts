@@ -1,17 +1,18 @@
 import { decodeSpeechPcmRequest } from "@t3tools/shared/speech";
 import {
+  type AuthEnvironmentScope,
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
-  type AuthEnvironmentScope,
+} from "@t3tools/contracts/auth";
+import {
   EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
-  type EnvironmentSpeechModels,
   EnvironmentVoiceBodyLimit,
-  requiredScopesForServerSettingsPatch,
-  SPEECH_MAX_OPTIONS_BYTES,
-  TextGenerationError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentHttp";
+import { TextGenerationError } from "@t3tools/contracts/git";
+import { requiredScopesForServerSettingsPatch } from "@t3tools/contracts/settings";
+import { type EnvironmentSpeechModels, SPEECH_MAX_OPTIONS_BYTES } from "@t3tools/contracts/speech";
 import * as ByteSize from "effect/ByteSize";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

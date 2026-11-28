@@ -1,3 +1,17 @@
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import {
+  ProviderDriverKind,
+  type ProviderInstanceConfigMap,
+  ProviderInstanceId,
+  type ResolvedProviderInstanceEnvironment,
+} from "@t3tools/contracts/providerInstance";
+import { SecretProviderId, type SecretReference } from "@t3tools/contracts/secretReference";
+import {
+  AntigravitySettings,
+  type ClaudeSettings,
+  type CodexSettings,
+} from "@t3tools/contracts/settings";
+import { SettingsSecretValue } from "@t3tools/contracts/settingsSecretValue";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "./CodexManagedTokenBroker.ts";
@@ -9,19 +23,6 @@ import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  AntigravitySettings,
-  EnvironmentId,
-  type ClaudeSettings,
-  type CodexSettings,
-  ProviderDriverKind,
-  type ProviderInstanceConfigMap,
-  type ResolvedProviderInstanceEnvironment,
-  ProviderInstanceId,
-  SecretProviderId,
-  SettingsSecretValue,
-  type SecretReference,
-} from "@t3tools/contracts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import { OpenCodeSettings } from "@t3tools/provider-opencode/settings";
 import { PiDriver } from "@t3tools/provider-pi/server";

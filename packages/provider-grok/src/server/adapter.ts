@@ -1,3 +1,11 @@
+import { NonNegativeInt } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
+import {
+  defaultInstanceIdForDriver,
+  ProviderDriverKind,
+} from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ThreadTokenUsageSnapshot } from "@t3tools/contracts/providerRuntime";
 import { makeProviderFailure, providerErrorClass } from "@t3tools/provider-core/server/failure";
 import {
   XAiPromptFailureText,
@@ -7,14 +15,6 @@ import {
 import { discoverGrokSkills, leadingGrokSkillMention } from "./skills.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
-import {
-  defaultInstanceIdForDriver,
-  NonNegativeInt,
-  ProviderDriverKind,
-  type OrchestrationV2ProviderCapabilities,
-  type RuntimeMode,
-  type ThreadTokenUsageSnapshot,
-} from "@t3tools/contracts";
 import { GrokSettings } from "../settings.ts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";

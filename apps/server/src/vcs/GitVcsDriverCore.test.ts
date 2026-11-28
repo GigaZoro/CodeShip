@@ -1,4 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off - real Git and child process integration fixtures exercise the native spawn boundary.
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { GitCommandError } from "@t3tools/contracts/git";
+import {
+  type ReviewDiffFileContentsInput,
+  ReviewDiffPreviewInput,
+} from "@t3tools/contracts/review";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
@@ -24,13 +31,6 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner, CommandLine } from "effect/process";
-import {
-  GitCommandError,
-  DEFAULT_SERVER_SETTINGS,
-  ProjectId,
-  ReviewDiffPreviewInput,
-  type ReviewDiffFileContentsInput,
-} from "@t3tools/contracts";
 import * as WorkerProcessSpawner from "../process/WorkerProcessSpawner.ts";
 import {
   GIT_REMOTE_TIMED_OUT_DETAIL,

@@ -2,13 +2,13 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import type * as NodeHttp from "node:http";
 import type * as NodeStream from "node:stream";
-import type { DatabaseMigrationProgress, ServerStartupStatus } from "@t3tools/contracts";
+import type { DatabaseMigrationProgress, ServerStartupStatus } from "@t3tools/contracts/server";
 
 import {
   ENVIRONMENT_DESCRIPTOR_PATH,
   type EnvironmentStartingResponse,
   type EnvironmentStartup,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environment";
 
 export function guardHttpResponseWriteErrors<T extends NodeHttp.Server>(
   server: T,

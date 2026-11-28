@@ -1,8 +1,23 @@
 import {
   CommandId,
   type EnvironmentId,
-  type ModelSelection,
   NodeId,
+  type ProjectId,
+  type RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type RepositoryIdentity,
+  repositoryKeysOf,
+  repositoryMatchRank,
+} from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2RemoteTaskChild,
+  OrchestrationV2Subagent,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import {
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpTaskCancelResult,
@@ -12,18 +27,8 @@ import {
   type OrchestratorMcpThreadSendResult,
   type OrchestratorMcpThreadReadResult,
   type OrchestratorMcpThreadTimelineItem,
-  type OrchestrationV2RemoteTaskChild,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2ThreadProjection,
-  type ProjectId,
-  type ProviderInstanceId,
-  ProviderDriverKind,
-  type RepositoryIdentity,
-  repositoryKeysOf,
-  repositoryMatchRank,
-  type RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { type ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -54,6 +59,7 @@ import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
   advertisedSlug,
+  delegatedTaskRolePreference,
   overrideOptions,
   requireOfferedOptions,
   providerOptionDescriptors,
@@ -554,6 +560,23 @@ const make = Effect.gen(function* () {
         title,
       };
       const modelSelection = { instanceId, model, ...(options === undefined ? {} : { options }) };
+      const role = delegatedTaskRolePreference(input);
+      const delegatedTaskRole =
+        role === undefined
+          ? undefined
+          : {
+              role,
+              ...(target.options === undefined ? {} : { options: target.options }),
+              ...(input.auto === false ? { auto: false as const } : {}),
+            };
+      // A peer that predates the repo cap counts every launch, so it may ignore these two.
+      const ignorableLaunchArguments = [
+        "matchedRemote",
+        "capExemption",
+        "delegatedRole",
+        ...(target.options === undefined ? ["inheritedOptionIds"] : []),
+        ...(input.role === undefined ? ["delegatedTaskRole"] : []),
+      ];
       const record = threads
         .dispatch({
           type: "delegated_task.remote.request",
@@ -661,6 +684,7 @@ const make = Effect.gen(function* () {
                     : { matchedRemote: where.matchedRemote }),
                   title,
                   ...selection,
+                  ...(delegatedTaskRole === undefined ? {} : { delegatedTaskRole }),
                   ...(runtimeMode === undefined ? {} : { runtimeMode }),
                   ...(interactionMode === undefined ? {} : { interactionMode }),
                   ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
@@ -676,8 +700,8 @@ const make = Effect.gen(function* () {
                     title: parent.thread.title,
                   },
                 },
-                // A peer that predates it checks no option, so it runs them all as before.
-                ["inheritedOptionIds", "matchedRemote", "capExemption", "delegatedRole"],
+                // An old peer must advertise support for a named role or explicitly chosen options.
+                ignorableLaunchArguments,
               );
             const launch = (
               staysAuto
@@ -716,24 +740,22 @@ const make = Effect.gen(function* () {
             const started = Effect.fnUntraced(function* (
               launched: Tool.Success<typeof ProjectToolkit.tools.t3_thread_launch>,
             ) {
-              // The follower waits on this run once it knows it; a failure here leaves it on the
-              // thread's latest run, which is the run it launched.
-              if (launched.runId !== null) {
-                yield* threads
-                  .dispatch({
-                    type: "delegated_task.remote.attach-run",
-                    commandId: CommandId.make(`${commandId}:attach-run`),
-                    parentThreadId: scope.thread.threadId,
-                    taskId,
-                    runId: launched.runId,
-                  })
-                  .pipe(
-                    Effect.tapError((cause) =>
-                      Effect.logWarning("remote-delegation.attach-run-failed", { taskId, cause }),
-                    ),
-                    Effect.ignore,
-                  );
-              }
+              // The destination may have chosen a role's model or its own Auto pick.
+              yield* threads
+                .dispatch({
+                  type: "delegated_task.remote.attach-run",
+                  commandId: CommandId.make(`${commandId}:attach-run`),
+                  parentThreadId: scope.thread.threadId,
+                  taskId,
+                  ...(launched.runId === null ? {} : { runId: launched.runId }),
+                  modelSelection: launched.modelSelection,
+                })
+                .pipe(
+                  Effect.tapError((cause) =>
+                    Effect.logWarning("remote-delegation.attach-run-failed", { taskId, cause }),
+                  ),
+                  Effect.ignore,
+                );
               yield* Ref.set(owed, owedStop);
             });
             // Nothing is left there to follow. A failure write that did not happen is owed, so the

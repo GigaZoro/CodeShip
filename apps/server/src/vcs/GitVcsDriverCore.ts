@@ -1,3 +1,15 @@
+import { trimAsciiWhitespace } from "@t3tools/contracts/baseSchemas";
+import { GitCommandError, type GitCommandFailureReason, type VcsRef } from "@t3tools/contracts/git";
+import type {
+  ReviewBranchCommitsInput,
+  ReviewDiffChangeType,
+  ReviewDiffFileContentsInput,
+  ReviewDiffFileStat,
+  ReviewDiffPreviewInput,
+  ReviewDiffPreviewSource,
+} from "@t3tools/contracts/review";
+import { MIN_AUTOMATIC_GIT_FETCH_INTERVAL } from "@t3tools/contracts/settings";
+import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
@@ -25,20 +37,6 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import {
-  GitCommandError,
-  MIN_AUTOMATIC_GIT_FETCH_INTERVAL,
-  type GitCommandFailureReason,
-  T3_PROJECT_FILE_NAME,
-  type ReviewBranchCommitsInput,
-  type ReviewDiffChangeType,
-  type ReviewDiffFileContentsInput,
-  type ReviewDiffPreviewInput,
-  type ReviewDiffFileStat,
-  type ReviewDiffPreviewSource,
-  trimAsciiWhitespace,
-  type VcsRef,
-} from "@t3tools/contracts";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { dedupeRemoteBranchesWithLocalMatches } from "@t3tools/shared/git";
 import { summarizeChangedFiles } from "@t3tools/shared/changedFileKind";

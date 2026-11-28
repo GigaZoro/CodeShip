@@ -1,12 +1,13 @@
+import { RelayOkResponse } from "@t3tools/contracts/relay";
+import { AuthRelayReadScope, AuthRelayWriteScope } from "@t3tools/contracts/auth";
 import {
-  AuthRelayReadScope,
-  AuthRelayWriteScope,
   type EnvironmentConnectReachability,
   formatConnectReachable,
-  type RelayClientInstallProgressEvent,
-  type RelayClientInstallProgressStage,
-} from "@t3tools/contracts";
-import { RelayOkResponse } from "@t3tools/contracts/relay";
+} from "@t3tools/contracts/environmentHttp";
+import type {
+  RelayClientInstallProgressEvent,
+  RelayClientInstallProgressStage,
+} from "@t3tools/contracts/relayClient";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";

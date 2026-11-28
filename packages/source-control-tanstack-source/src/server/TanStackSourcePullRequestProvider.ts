@@ -1,9 +1,9 @@
 import {
-  resolvePullRequestAuthorFilter,
   type PullRequestCapabilities,
   type PullRequestListState,
   type PullRequestViewerPermissions,
-} from "@t3tools/contracts";
+  resolvePullRequestAuthorFilter,
+} from "@t3tools/contracts/pullRequest";
 import {
   PullRequestProviderError,
   tailLogLines,

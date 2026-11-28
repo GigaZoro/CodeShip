@@ -1,4 +1,3 @@
-import { assert, it } from "@effect/vitest";
 import {
   MessageId,
   NodeId,
@@ -6,10 +5,13 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
-  type OrchestrationV2RestartCancelledBackgroundWork as Work,
-  type OrchestrationV2Run,
-  type OrchestrationV2Subagent,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2RestartCancelledBackgroundWork as Work,
+  OrchestrationV2Run,
+  OrchestrationV2Subagent,
+} from "@t3tools/contracts/orchestrationV2";
+import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 
 import {

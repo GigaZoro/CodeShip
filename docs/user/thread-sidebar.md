@@ -806,8 +806,8 @@ its own provider.
 To run delegated work on other models, set **Delegated tasks** in **Settings →
 Providers & models → Models** on web or desktop. Each role, such as implementation or review, can
 have its own model, including Auto. When an agent hands off a task
-without naming a model, the task runs on the model set for its role; unset roles
-use the thread's model.
+without naming a provider or model, the destination uses the role’s configured model when it can run there. An explicit
+effort applies when the destination model supports it. A linked host must support role-based selection to accept a role-only request, and must be able to check an explicitly requested effort. Unset roles follow the thread’s model or Auto setting.
 
 **Final review** has other models check what a request changed. Add reviewers
 under **Final review** in **Settings → Providers & models → Models** on web or desktop, and turn on

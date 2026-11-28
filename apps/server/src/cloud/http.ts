@@ -1,7 +1,9 @@
 import {
-  AuthRelayReadScope,
   AuthRelayConfigureScope,
+  AuthRelayReadScope,
   AuthRelayWriteScope,
+} from "@t3tools/contracts/auth";
+import {
   EnvironmentCloudEndpointUnavailableError,
   EnvironmentHttpApi,
   EnvironmentHttpBadRequestError,
@@ -9,7 +11,7 @@ import {
   EnvironmentHttpForbiddenError,
   EnvironmentHttpInternalServerError,
   EnvironmentHttpUnauthorizedError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentHttp";
 import * as Effect from "effect/Effect";
 import * as HttpEffect from "effect/http/HttpEffect";
 import { HttpServerResponse } from "effect/http";

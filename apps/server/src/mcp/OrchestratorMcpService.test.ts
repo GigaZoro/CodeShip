@@ -1,46 +1,48 @@
+import {
+  CommandId,
+  ContextTransferId,
+  EnvironmentId,
+  MessageId,
+  NodeId,
+  PlanId,
+  ProjectId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunId,
+  ScheduledTaskId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import { GitCommandError } from "@t3tools/contracts/git";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  isLiveSubagentShell,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ServerCommand,
+  type OrchestrationV2StoredEvent,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+  OrchestratorMcpCapabilitiesResult,
+  type OrchestratorMcpFailure,
+  type OrchestratorMcpListScheduledTasksInput,
+  OrchestratorMcpModelOption,
+  OrchestratorMcpProviderCapability,
+  OrchestratorMcpTarget,
+} from "@t3tools/contracts/orchestratorMcp";
+import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
+import type { Project } from "@t3tools/contracts/project";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ScheduledTask, ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import {
-  CommandId,
-  ContextTransferId,
-  EnvironmentId,
-  type PeerLinkSummary,
-  GitCommandError,
-  isLiveSubagentShell,
-  MessageId,
-  type ModelSelection,
-  NodeId,
-  ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
-  OrchestratorMcpCapabilitiesResult,
-  type OrchestratorMcpFailure,
-  OrchestratorMcpProviderCapability,
-  OrchestratorMcpModelOption,
-  type OrchestratorMcpListScheduledTasksInput,
-  type Project,
-  OrchestratorMcpTarget,
-  PlanId,
-  type OrchestrationV2ThreadShell,
-  type ScheduledTask,
-  type ScheduledTaskUpsertInput,
-  ScheduledTaskId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderThreadId,
-  ProviderTurnId,
-  RunId,
-  ThreadId,
-  TurnItemId,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2ServerCommand,
-  type OrchestrationV2StoredEvent,
-  type OrchestrationV2ThreadProjection,
-  type RepositoryIdentity,
-  type ServerProvider,
-} from "@t3tools/contracts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
@@ -1888,6 +1890,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     readonly instanceId: ProviderInstanceId;
     readonly driver: ProviderDriverKind;
     readonly model?: string;
+    readonly modelCapabilities?: ServerProvider["models"][number]["capabilities"];
     readonly enabled?: boolean;
   }): ServerProvider => ({
     instanceId: input.instanceId,
@@ -1904,10 +1907,37 @@ describe("OrchestratorMcpService provider resolution", () => {
     models:
       input.model === undefined
         ? []
-        : [{ slug: input.model, name: input.model, isCustom: false, capabilities: null }],
+        : [
+            {
+              slug: input.model,
+              name: input.model,
+              isCustom: false,
+              capabilities: input.modelCapabilities ?? null,
+            },
+          ],
     slashCommands: [],
     skills: [],
   });
+
+  const delegationCodexCapabilities = {
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Reasoning",
+        type: "select",
+        options: [
+          { id: "high", label: "High" },
+          { id: "max", label: "Max" },
+        ],
+      },
+      {
+        id: "serviceTier",
+        label: "Service tier",
+        type: "select",
+        options: [{ id: "priority", label: "Priority" }],
+      },
+    ],
+  } as const;
 
   const providerRegistryLayer = (providers: ReadonlyArray<ServerProvider>) =>
     Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -4916,6 +4946,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 instanceId: codexInstanceId,
                 driver,
                 model: "gpt-5.4",
+                modelCapabilities: delegationCodexCapabilities,
                 enabled: testCase.inheritedEnabled,
               }),
               ...(installed ? {} : { installed: false, status: "error" as const }),
@@ -7686,6 +7717,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           ],
         } as const;
         const override = [{ id: "reasoningEffort", value: "max" }] as const;
+        const parentWithoutCatalog = { ...inherited, model: "other-model" };
         const cases = [
           {
             name: "partial override",
@@ -7698,9 +7730,16 @@ describe("OrchestratorMcpService provider resolution", () => {
             expected: { ...inherited, options: [] },
           },
           {
-            name: "clear with object",
+            name: "clear with object while the catalog is absent",
+            parent: parentWithoutCatalog,
             target: { options: {} },
-            expected: { ...inherited, options: [] },
+            expected: { ...parentWithoutCatalog, options: [] },
+          },
+          {
+            name: "inherit while the catalog is absent",
+            parent: parentWithoutCatalog,
+            target: {},
+            expected: parentWithoutCatalog,
           },
           {
             name: "same model by alias",
@@ -7881,7 +7920,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                     slug: model,
                     name: model,
                     isCustom: false,
-                    capabilities: null,
+                    capabilities: model === inherited.model ? delegationCodexCapabilities : null,
                     ...(model === inherited.model ? { aliases: ["gpt"] } : {}),
                   })),
                   {
@@ -7905,7 +7944,12 @@ describe("OrchestratorMcpService provider resolution", () => {
                   },
                 ],
               },
-              providerSnapshot({ instanceId: peerId, driver, model: inherited.model }),
+              providerSnapshot({
+                instanceId: peerId,
+                driver,
+                model: inherited.model,
+                modelCapabilities: delegationCodexCapabilities,
+              }),
               {
                 ...providerSnapshot({
                   instanceId: antigravityId,
@@ -8079,7 +8123,10 @@ describe("OrchestratorMcpService provider resolution", () => {
       }
     }),
   );
-  it.effect("validates options against the model a target names by alias", () =>
+  it.effect.each([
+    { name: "a catalog that omits effort", catalog: true },
+    { name: "an absent option catalog", catalog: false },
+  ])("rejects a named effort before dispatch with $name", ({ catalog }) =>
     Effect.gen(function* () {
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
@@ -8104,9 +8151,9 @@ describe("OrchestratorMcpService provider resolution", () => {
                 name: "gpt-5.4",
                 aliases: ["gpt"],
                 isCustom: false,
-                capabilities: {
-                  optionDescriptors: [{ id: "fastMode", label: "Fast", type: "boolean" }],
-                },
+                capabilities: catalog
+                  ? { optionDescriptors: [{ id: "fastMode", label: "Fast", type: "boolean" }] }
+                  : null,
               },
             ],
           },
@@ -8124,13 +8171,13 @@ describe("OrchestratorMcpService provider resolution", () => {
           const error = yield* service
             .delegateTask(scope, {
               task: "Review the change.",
-              target: yield* decodeTarget({ model, options: { bogus: "x" } }),
+              target: yield* decodeTarget({ model, options: { reasoningEffort: "high" } }),
               mode: "async",
               clientRequestId: model,
             })
             .pipe(Effect.flip);
           assert.equal(error.code, "invalid_request", model);
-          assert.include(error.message, "Unknown option bogus", model);
+          assert.include(error.message, "Unknown option reasoningEffort", model);
         }
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
     }),
@@ -8284,6 +8331,16 @@ describe("OrchestratorMcpService provider resolution", () => {
           instanceId: codexInstanceId,
           driver: ProviderDriverKind.make("codex"),
           model: "gpt-5.4",
+          modelCapabilities: {
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select",
+                options: [{ id: "max", label: "Max" }],
+              },
+            ],
+          },
         }),
         {
           ...providerSnapshot({
@@ -8544,6 +8601,16 @@ describe("OrchestratorMcpService provider resolution", () => {
               instanceId: claudeInstanceId,
               driver: ProviderDriverKind.make("claudeAgent"),
               model: "claude-opus",
+              modelCapabilities: {
+                optionDescriptors: [
+                  {
+                    id: "effort",
+                    label: "Effort",
+                    type: "select",
+                    options: [{ id: "high", label: "High" }],
+                  },
+                ],
+              },
             }),
           ]),
           adapterRegistryLayer([codexInstanceId, claudeInstanceId]),
@@ -11234,8 +11301,13 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         });
         assert.isTrue(incidentBatch.dispatched > 0);
 
-        // saveScheduledTask forwards capExemption and listScheduledTasks exposes capExemption.
+        // saveScheduledTask forwards capExemption and routingConstraints and listScheduledTasks exposes them.
         const savedCapExemptions: Array<string | null | undefined> = [];
+        const savedRoutingConstraints: Array<ScheduledTaskUpsertInput["routingConstraints"]> = [];
+        const savedRouting = {
+          minTier: "deep" as const,
+          excludeVendorFamily: "anthropic",
+        };
         const savedTask = {
           id: ScheduledTaskId.make("task:cap"),
           title: "Fix broken main",
@@ -11249,6 +11321,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           runtimeMode: "full-access" as const,
           interactionMode: "default" as const,
           capExemption: "broken_main" as const,
+          routingConstraints: savedRouting,
           createdAt: "2026-11-28T00:00:00Z",
           updatedAt: "2026-11-28T00:00:00Z",
           nextRunAt: "2026-11-28T00:01:00Z",
@@ -11263,6 +11336,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           id: ScheduledTaskId.make("task:ordinary"),
           title: "Ordinary",
           capExemption: null,
+          routingConstraints: null,
         } as unknown as ScheduledTask;
         const scheduleDeps = Layer.mergeAll(
           NodeServices.layer,
@@ -11288,6 +11362,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({
             upsert: (upsertInput: ScheduledTaskUpsertInput) => {
               savedCapExemptions.push(upsertInput.capExemption);
+              savedRoutingConstraints.push(upsertInput.routingConstraints);
               return Effect.succeed({ task: savedTask, created: true });
             },
             list: () => Effect.succeed({ tasks: [savedTask, ordinaryTask] }),
@@ -11302,18 +11377,37 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             prompt: "Repair main",
             schedule: { type: "interval", everyMs: 60_000 },
             capExemption: "broken_main",
+            routingConstraints: savedRouting,
+          });
+          yield* service.updateScheduledTask(scope, {
+            scheduledTaskId: savedTask.id,
+            title: "Fix broken main (renamed)",
+          });
+          yield* service.updateScheduledTask(scope, {
+            scheduledTaskId: savedTask.id,
+            routingConstraints: null,
           });
           return yield* service.listScheduledTasks(scope, {});
         }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(scheduleDeps))));
-        assert.deepEqual(savedCapExemptions, ["broken_main"]);
+        assert.deepEqual(savedCapExemptions, ["broken_main", undefined, undefined]);
+        assert.deepEqual(savedRoutingConstraints, [savedRouting, undefined, null]);
         assert.deepEqual(
           listedScheduled.tasks.map((task) => ({
             scheduledTaskId: task.scheduledTaskId,
             capExemption: task.capExemption,
+            routingConstraints: task.routingConstraints,
           })),
           [
-            { scheduledTaskId: savedTask.id, capExemption: "broken_main" },
-            { scheduledTaskId: ordinaryTask.id, capExemption: null },
+            {
+              scheduledTaskId: savedTask.id,
+              capExemption: "broken_main",
+              routingConstraints: savedRouting,
+            },
+            {
+              scheduledTaskId: ordinaryTask.id,
+              capExemption: null,
+              routingConstraints: undefined,
+            },
           ],
         );
 

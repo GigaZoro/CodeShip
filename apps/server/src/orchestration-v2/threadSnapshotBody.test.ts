@@ -1,20 +1,21 @@
 import { assert, it } from "@effect/vitest";
 import {
-  EnvironmentHttpApi,
   EventId,
   MessageId,
   NodeId,
-  type OrchestrationV2ThreadDetailSnapshot,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   RunId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2TurnItem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ThreadDetailSnapshot,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

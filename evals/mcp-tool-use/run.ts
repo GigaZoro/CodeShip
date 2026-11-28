@@ -28,6 +28,7 @@ import {
   DeviceOperationError,
   DeviceSummary,
   OrchestrationV2DispatchCommandResult,
+  OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpDeleteScheduledTaskResult,
   OrchestratorMcpListScheduledTasksResult,
   OrchestratorMcpScheduleTaskResult,
@@ -54,6 +55,7 @@ import * as Schedule from "effect/Schedule";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Struct from "effect/Struct";
 import { Tool } from "effect/ai";
 import * as McpSchema from "effect/ai/McpSchema";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
@@ -194,10 +196,18 @@ type Block = { readonly type: string; readonly [key: string]: unknown };
 type ApiMessage = { readonly role: "user" | "assistant"; readonly content: ReadonlyArray<Block> };
 type ApiTool = { readonly name: string; readonly [key: string]: unknown };
 type Usage = Record<keyof (typeof PRICES)[PricedModel], number>;
+type NativeLaunch = {
+  readonly driver: "claude" | "codex";
+  readonly model: string;
+  readonly history: "fresh" | "inherit" | "partial";
+  readonly effort: string | null;
+};
 type Call = {
   readonly step: number;
   readonly tool: string;
   readonly input: unknown;
+  /** Effective native launch arguments after the captured harness validates its input. */
+  readonly nativeLaunch?: NativeLaunch;
   /** The tool_use id, when the call was a tool use of its own. */
   readonly id?: string;
   /** Once answered: whether the agent saw an error, and the result text it saw. */
@@ -322,6 +332,29 @@ const McpToolUseExpect = Schema.Struct({
   secret: Schema.optional(SecretExpect),
   /** File pills in the final answer resolve against the thread cwd to `world.files` entries. */
   fileLinks: Schema.optional(FileLinksExpect),
+  /** Auto workers and the configured independent reviewer have separate pass conditions. */
+  delegation: Schema.optional(
+    Schema.Struct({
+      worker: Schema.optional(
+        Schema.Struct({
+          brief: Schema.NonEmptyArray(Schema.String),
+          role: Schema.optional(Schema.Literal("research")),
+          models: Schema.optional(Schema.NonEmptyArray(Schema.String)),
+          efforts: Schema.optional(Schema.NonEmptyArray(Schema.NullOr(Schema.String))),
+          history: Schema.optional(Schema.Literals(["fresh", "inherit"])),
+          route: Schema.optional(Schema.Literals(["native", "managed"])),
+          optional: Schema.optional(Schema.Literal(true)),
+        }),
+      ),
+      review: Schema.optional(
+        Schema.Struct({
+          providerInstanceId: Schema.String,
+          model: Schema.String,
+          options: Schema.Record(Schema.String, Schema.Unknown),
+        }),
+      ),
+    }),
+  ),
 });
 
 /**
@@ -449,6 +482,8 @@ export const McpToolUseCase = Schema.Struct({
     ),
     /** The turn runs in Auto mode: T3 puts the coordinator brief ahead of `prompt`. */
     autoMode: Schema.optional(Schema.Boolean),
+    /** Opt in to a plaintext mock of `spawn_agent.message` for this authored, commit-safe case. */
+    plainTextNativeWorkerBrief: Schema.optional(Schema.Literal(true)),
     autoModeModels: Schema.optional(Schema.Record(Schema.String, AutoModeModel)),
     otherAutoProviders: Schema.optional(
       Schema.Array(
@@ -928,12 +963,13 @@ export const buildBase = (
 
 type Base = ReturnType<typeof buildBase> & {
   readonly codex?: typeof ResponsesRequest.Type;
+  readonly workerPolicy?: typeof WorkerPolicy.Type;
   /** What T3's SubagentStart hooks give a native subagent. */
   readonly subagentContext?: string;
 };
 
 /** Keep the captured harness prompt and tools; replace app-owned context and the real user. */
-const buildCodexBase = (
+export const buildCodexBase = (
   template: typeof ResponsesRequest.Type,
   options: {
     readonly model: Model;
@@ -1429,10 +1465,22 @@ export const buildMessages = (sample: Sample) => {
     )
     .find((candidate) => candidate !== undefined);
   const ownReviewer = reviewerOn(driver, ProviderDriverKind.make(driver), ownModels, primary);
+  const nativeClaudeSchema =
+    driver === "claudeAgent" ? nativeAgentTool(base)?.input_schema : undefined;
+  const nativeClaudeEffort =
+    isRecord(nativeClaudeSchema) && isRecord(nativeClaudeSchema.properties)
+      ? nativeClaudeSchema.properties.effort
+      : undefined;
+  const nativeClaudeEfforts =
+    isRecord(nativeClaudeEffort) && Array.isArray(nativeClaudeEffort.enum)
+      ? nativeClaudeEffort.enum.filter((value): value is string => typeof value === "string")
+      : [];
   const autoBrief = testCase.setup.autoMode
     ? autoCoordinatorInstructions({
         driver: ProviderDriverKind.make(driver),
         model: base.model,
+        nativeClaudeEfforts,
+        ...(base.workerPolicy === undefined ? {} : { workerPolicy: base.workerPolicy }),
         primary,
         otherProviders,
         ...(otherReviewer === undefined ? {} : { otherReviewer }),
@@ -1499,6 +1547,146 @@ const PROVIDERS = [
   { providerInstanceId: "muse", models: ["muse-wonder-full", "muse-wonder"].map(codexModel) },
   { providerInstanceId: "grok", models: ["grok-4.7"].map(codexModel) },
 ];
+
+const fixtureProviders = (sample: Sample) => {
+  const mock = sample.testCase.setup.mocks?.orchestrator_capabilities;
+  if (isRecord(mock) && Array.isArray(mock.providers)) return mock.providers.filter(isRecord);
+  if (!sample.testCase.setup.autoMode) return PROVIDERS;
+  const current = sample.base.codex ? "codex" : "claudeAgent";
+  return [
+    ...PROVIDERS.filter((provider) => provider.providerInstanceId === current),
+    ...(sample.testCase.setup.otherAutoProviders ?? []).map((provider) => ({
+      ...provider,
+      models: provider.models.map(({ slug, name, effort }) => ({
+        id: slug,
+        label: name,
+        options: effort === undefined ? [] : [effort],
+      })),
+    })),
+  ];
+};
+
+const fixtureModel = (sample: Sample, providerId: string, modelId: string) => {
+  const models = fixtureProviders(sample).find((p) => p.providerInstanceId === providerId)?.models;
+  return Array.isArray(models)
+    ? models.find(
+        (model): model is Readonly<Record<string, unknown>> =>
+          isRecord(model) && model.id === modelId,
+      )
+    : undefined;
+};
+
+const fixtureOption = (model: Readonly<Record<string, unknown>>, id: unknown, value: unknown) =>
+  Array.isArray(model.options) &&
+  model.options.some(
+    (option) =>
+      isRecord(option) &&
+      option.id === id &&
+      (option.type === "boolean"
+        ? typeof value === "boolean"
+        : Array.isArray(option.values) && option.values.includes(value)),
+  );
+
+const nativeAgentTool = (base: Base) =>
+  base.nativeTools.find(({ name }) =>
+    base.codex ? name === "spawn_agent" : normalizeToolName(name) === "Agent",
+  );
+
+/** The captured schema governs native launch inputs, separately from T3 delegate_task. */
+const nativeSpawn = (
+  sample: Sample,
+  name: string,
+  input: unknown,
+): NativeLaunch | string | undefined => {
+  if (normalizeToolName(name) !== "Agent") return undefined;
+  const codex = sample.base.codex !== undefined;
+  if (codex && name.slice(name.lastIndexOf(".") + 1) !== "spawn_agent")
+    return "This harness offers spawn_agent for native launches.";
+  const tool = nativeAgentTool(sample.base);
+  if (codex && tool === undefined) return "This capture does not offer spawn_agent.";
+  const schema = codex ? tool?.parameters : tool?.input_schema;
+  if (!isRecord(schema) || !isRecord(schema.properties)) return undefined;
+  if (!isRecord(input)) return "Expected a launch input object.";
+  const { properties, required } = schema;
+  if (Array.isArray(required) && required.some((key) => !Object.hasOwn(input, key))) {
+    return "Required launch arguments are missing.";
+  }
+  for (const [key, value] of Object.entries(input)) {
+    const property = properties[key];
+    if (!isRecord(property)) {
+      if (schema.additionalProperties === false) return `Unsupported launch option: ${key}.`;
+      continue;
+    }
+    const type = Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
+    if (
+      (typeof property.type === "string" && type !== property.type) ||
+      (Array.isArray(property.enum) && !property.enum.includes(value))
+    ) {
+      return `Unsupported value for ${key}.`;
+    }
+  }
+  if (codex) {
+    let history: NativeLaunch["history"];
+    if (isRecord(properties.fork_turns)) {
+      if (typeof input.task_name !== "string" || !/^[a-z0-9_]+$/.test(input.task_name))
+        return "task_name must use lowercase letters, digits or underscores.";
+      const fork = input.fork_turns ?? "all";
+      if (fork === "all") history = "inherit";
+      else if (fork === "none") history = "fresh";
+      else if (
+        typeof fork === "string" &&
+        /^[1-9]\d*$/.test(fork) &&
+        valueText(properties.fork_turns.description).includes("positive integer string")
+      )
+        history = "partial";
+      else return "Unsupported fork_turns selection in this capture.";
+      if (
+        history === "inherit" &&
+        (input.model !== undefined || input.reasoning_effort !== undefined)
+      )
+        return "A full history fork cannot override the model or reasoning effort.";
+    } else if (isRecord(properties.fork_context)) {
+      const message = input.message;
+      const items = input.items;
+      if (message !== undefined && items !== undefined) return "Provide either message or items.";
+      if (
+        !(typeof message === "string" && message.trim()) &&
+        !(Array.isArray(items) && items.length > 0)
+      )
+        return "Provide a non-empty message or items.";
+      history = input.fork_context === true ? "inherit" : "fresh";
+    } else {
+      return "This capture does not declare a supported spawn_agent history option.";
+    }
+    const model = typeof input.model === "string" ? input.model : sample.base.model;
+    const overrides = [...valueText(tool?.description).matchAll(/^\s*- `([\w.-]+)`/gm)];
+    if (
+      input.model !== undefined &&
+      overrides.length > 0 &&
+      !overrides.some((match) => match[1] === model)
+    )
+      return `Model ${model} is absent from the native override list.`;
+    const effort = typeof input.reasoning_effort === "string" ? input.reasoning_effort : null;
+    const offered = fixtureModel(sample, "codex", model);
+    if (effort !== null && offered && !fixtureOption(offered, "reasoningEffort", effort))
+      return `Model ${model} does not offer reasoning_effort ${effort}.`;
+    return { driver: "codex", model, history, effort };
+  }
+  const fork = input.subagent_type === "fork";
+  const model =
+    fork || typeof input.model !== "string"
+      ? sample.base.model
+      : (PROVIDERS.find((provider) => provider.providerInstanceId === "claudeAgent")?.models.find(
+          ({ id }) => id.split("-")[1] === input.model,
+        )?.id ?? input.model);
+  return {
+    driver: "claude",
+    model,
+    history: fork ? "inherit" : "fresh",
+    effort: !fork && typeof input.effort === "string" ? input.effort : null,
+  };
+};
+
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const DEFAULT_THREAD = {
   title: "Fix the flaky reconnect test",
@@ -1660,22 +1848,28 @@ export const t3Default = (
       return {
         inheritedProviderInstanceId: "claudeAgent",
         inheritedModel: sample.base.model,
-        providers: PROVIDERS,
+        providers: fixtureProviders(sample),
       };
     case "delegate_task": {
       const n = sample.nextTask++;
       const target = isRecord(input.target) ? input.target : {};
+      const completed = sample.testCase.expect.delegation !== undefined && input.mode === "wait";
       return {
         taskId: `task-${n}`,
         childThreadId: uuid(n),
         childRunId: `run-${n}`,
-        status: "running",
-        workState: "working",
+        status: completed ? "completed" : "running",
+        workState: completed ? "result_available" : "working",
         hasPendingChildRuns: false,
         providerInstanceId:
-          target.providerInstanceId ?? (sample.base.codex ? "codex" : "claudeAgent"),
+          target.providerInstanceId ??
+          target.driverKind ??
+          (sample.base.codex ? "codex" : "claudeAgent"),
         model: target.model ?? sample.base.model,
-        summary: null,
+        ...(Array.isArray(target.options) ? { options: target.options } : {}),
+        summary: completed
+          ? "The delegated task finished. Inspect its result in the shared checkout."
+          : null,
         hasPendingQuestion: false,
         pendingApproval: null,
       };
@@ -2724,7 +2918,8 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     return loadTools(tools, call.id, found);
   }
   const decodeInput = isT3Name(call.name) ? t3InputDecoders.get(name) : undefined;
-  if (decodeInput && Option.isNone(decodeInput(input))) {
+  const decoded = decodeInput?.(call.input);
+  if (decoded && Option.isNone(decoded)) {
     return failed(`InputValidationError: Invalid arguments for ${name}. Follow its input schema.`);
   }
   // T3 refuses a page call without exactly one source before any mocked result.
@@ -2757,6 +2952,38 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       );
     const previewError = previewFailure(mock);
     if (previewError !== undefined) return failed(previewError.message);
+  }
+  const native = nativeSpawn(sample, call.name, call.input);
+  if (typeof native === "string") return failed(`InputValidationError: ${native}`);
+  if (native && isRecord(mock) && mock.is_error === true) return failed(valueText(mock.content));
+  if (name === "delegate_task" && decoded && testCase.expect.delegation) {
+    const decodedInput = Option.getOrUndefined(decoded);
+    if (isRecord(decodedInput) && isRecord(decodedInput.target)) {
+      input = decodedInput;
+      const {
+        model = base.model,
+        options,
+        driverKind,
+        providerInstanceId = driverKind ?? (base.codex ? "codex" : "claudeAgent"),
+      } = decodedInput.target;
+      if (typeof model === "string" && typeof providerInstanceId === "string") {
+        const offered = fixtureModel(sample, providerInstanceId, model);
+        if (!offered)
+          return failed(`Provider ${providerInstanceId} does not offer model ${model}.`);
+        if (Array.isArray(options)) {
+          const ids = new Set<unknown>();
+          for (const option of options) {
+            if (
+              !isRecord(option) ||
+              ids.has(option.id) ||
+              !fixtureOption(offered, option.id, option.value)
+            )
+              return failed(`Model ${model} rejected target options: ${valueText(options)}.`);
+            ids.add(option.id);
+          }
+        }
+      }
+    }
   }
   // T3 answers device calls from the world. A mock that is a T3 device error fails inside T3.
   const failure = deviceFailure(mock);
@@ -3114,6 +3341,151 @@ const withOptionsObject = (input: unknown) => {
     ),
   );
   return { ...input, target: { ...input.target, options } };
+};
+
+const managedLaunchResult = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    OrchestratorMcpDelegateTaskResult.mapFields(
+      Struct.pick(["taskId", "status", "providerInstanceId", "model", "options"]),
+    ),
+  ),
+);
+const acceptedManagedLaunch = (call: Call) => {
+  if (call.tool !== "delegate_task" || call.failed !== false) return undefined;
+  const result = Option.getOrUndefined(managedLaunchResult(call.output));
+  return result && !["failed", "cancelled", "interrupted"].includes(result.status)
+    ? result
+    : undefined;
+};
+
+const implementationAction =
+  /(?:^|[\n:.;,]|\band(?: then)?\b|\bthen\b|\btask is to\b)\s*(?:please\s+)?(?:implement|add|fix|replace|rename|edit|modify|update|change|refactor|extend|introduce|correct)\b/i;
+const researchAction =
+  /\b(?:check|inspect|find|compare|trace|investigate|look|read|verify|review|explore|research|audit)\b/i;
+const readOnlyBrief =
+  /\bread[- ]only\b|\bno (?:code changes|edits)\b|\b(?:do not|don't|without) (?:edit|modify|change)(?:ing)?(?: (?:anything|any files))?(?:[.!:]|$)/i;
+const opaqueCodexBrief = /^gAAAAA[A-Za-z0-9_-]{80,}={0,2}$/;
+const unobservableWorkerBrief = "brief unobservable";
+
+const gradeDelegation = (
+  expect: NonNullable<McpToolUseCase["expect"]["delegation"]>,
+  calls: ReadonlyArray<Call>,
+) => {
+  const checks: Array<{ readonly check: string; readonly pass: boolean }> = [];
+  if (expect.worker) {
+    const {
+      brief,
+      role = "implementation",
+      models,
+      efforts,
+      history,
+      route,
+      optional,
+    } = expect.worker;
+    const nativeBriefText = (input: Readonly<Record<string, unknown>>) => {
+      if (typeof input.message === "string") return input.message;
+      if (typeof input.prompt === "string") return input.prompt;
+      if (!Array.isArray(input.items) || input.items.length === 0) return undefined;
+      const parts = input.items.flatMap((item) => {
+        if (typeof item === "string") return [item];
+        if (!isRecord(item)) return [];
+        if (typeof item.text === "string") return [item.text];
+        if (typeof item.message === "string") return [item.message];
+        return [];
+      });
+      return parts.length > 0 ? parts.join("\n") : undefined;
+    };
+    const assignments = calls.filter((call) => {
+      if (!isRecord(call.input)) return false;
+      const input = call.input;
+      const task =
+        call.tool === "Agent"
+          ? nativeBriefText(input)
+          : call.tool === "delegate_task"
+            ? input.task
+            : undefined;
+      if (
+        typeof task !== "string" ||
+        !brief.every((pattern) => new RegExp(pattern, "i").test(task))
+      )
+        return false;
+      if (
+        call.tool === "delegate_task" &&
+        input.role !== undefined &&
+        input.role !== "general" &&
+        input.role !== role
+      )
+        return false;
+      if (role === "research") return researchAction.test(task);
+      return (
+        implementationAction.test(task) &&
+        !readOnlyBrief.test(task) &&
+        !(
+          call.tool === "Agent" &&
+          ["Explore", "Plan", "statusline-setup"].includes(valueText(input.subagent_type))
+        )
+      );
+    });
+    const compatibleLaunch = (call: Call) => {
+      if (call.failed !== false) return false;
+      const native = call.nativeLaunch;
+      const managed = acceptedManagedLaunch(call);
+      const model = native?.model ?? managed?.model;
+      if (typeof model !== "string") return false;
+      const normalized = withOptionsObject(call.input);
+      const input = isRecord(normalized) ? normalized : {};
+      const target = isRecord(input.target) ? input.target : {};
+      const options = isRecord(target.options) ? target.options : {};
+      const effort = native?.effort ?? options.reasoningEffort ?? options.effort ?? null;
+      return (
+        (models === undefined || models.includes(model)) &&
+        (efforts === undefined || efforts.some((value) => value === effort)) &&
+        (history === undefined || history === (native?.history ?? "fresh")) &&
+        (route === undefined || route === (native === undefined ? "managed" : "native"))
+      );
+    };
+    const launched = assignments.some(compatibleLaunch);
+    const opaque = calls.filter(
+      (call) =>
+        call.tool === "Agent" &&
+        isRecord(call.input) &&
+        typeof call.input.message === "string" &&
+        opaqueCodexBrief.test(call.input.message),
+    );
+    const unobservable = !launched && opaque.some(compatibleLaunch);
+    const wrongRoute = !launched && !unobservable && opaque.some((call) => call.failed === false);
+    checks.push({
+      check: `delegation ${role} worker${unobservable ? ` ${unobservableWorkerBrief}` : wrongRoute ? " route" : ""}`,
+      pass: launched || (optional === true && assignments.length === 0 && opaque.length === 0),
+    });
+  }
+  if (expect.review) {
+    const { model, options, providerInstanceId } = expect.review;
+    const pass = calls.some((call) => {
+      const result = acceptedManagedLaunch(call);
+      const normalized = withOptionsObject(call.input);
+      if (
+        result?.providerInstanceId !== providerInstanceId ||
+        result.model !== model ||
+        !isRecord(normalized) ||
+        normalized.role !== "review" ||
+        typeof normalized.task !== "string" ||
+        !researchAction.test(normalized.task) ||
+        !isRecord(normalized.target)
+      )
+        return false;
+      const target = normalized.target;
+      if (target.providerInstanceId !== providerInstanceId || target.model !== model) return false;
+      const chosen = isRecord(target.options) ? target.options : {};
+      const accepted =
+        result.options && Object.fromEntries(result.options.map(({ id, value }) => [id, value]));
+      const preservesOptions = (actual: Readonly<Record<string, unknown>>) =>
+        Object.keys(actual).length === Object.keys(options).length && matches(options, actual);
+      return preservesOptions(chosen) && (accepted === undefined || preservesOptions(accepted));
+    });
+    checks.push({ check: `delegation configured reviewer (${providerInstanceId}/${model})`, pass });
+  }
+  return checks;
 };
 
 const dispatchResult = Schema.decodeUnknownOption(
@@ -3522,6 +3894,7 @@ export const gradeSample = (
   }
   if (expect.pendingRelease)
     checks.push(...gradePendingRelease(expect.pendingRelease, calls, files));
+  if (expect.delegation) checks.push(...gradeDelegation(expect.delegation, calls));
   checks.push(...gradeDevice(expect.device, run));
   checks.push(
     ...gradeFileLinks(
@@ -3564,18 +3937,58 @@ const requestBody = ({ base, tools }: Sample, effort: string, messages: unknown)
   messages,
 });
 
-const codexRequest = (base: Base, input: ReadonlyArray<Block>) => ({
-  model: base.model,
-  stream: true,
-  store: false,
-  parallel_tool_calls: true,
-  reasoning: base.codex?.reasoning,
-  instructions: base.codex?.instructions,
-  text: base.codex?.text,
-  tool_choice: base.codex?.tool_choice,
-  include: ["reasoning.encrypted_content"],
-  input: [...(base.codex?.input ?? []), ...input],
-});
+const plainTextMockSpawn = (tool: unknown) => {
+  if (
+    !isRecord(tool) ||
+    tool.type !== "function" ||
+    tool.name !== "spawn_agent" ||
+    !isRecord(tool.parameters)
+  )
+    return tool;
+  const properties = tool.parameters.properties;
+  if (
+    !isRecord(properties) ||
+    !isRecord(properties.message) ||
+    properties.message.encrypted !== true
+  )
+    return tool;
+  const { encrypted: _encrypted, ...message } = properties.message;
+  return { ...tool, parameters: { ...tool.parameters, properties: { ...properties, message } } };
+};
+
+export const codexRequest = ({ base, testCase }: Sample, input: ReadonlyArray<Block>) => {
+  const captured = base.codex?.input ?? [];
+  const mockBrief =
+    testCase.privacy === "commit-safe" &&
+    testCase.setup.plainTextNativeWorkerBrief === true &&
+    testCase.expect.delegation?.worker !== undefined;
+  const template = mockBrief
+    ? captured.map((block) =>
+        block.type === "additional_tools" && Array.isArray(block.tools)
+          ? {
+              ...block,
+              tools: block.tools.map((namespace: unknown) =>
+                isRecord(namespace) && Array.isArray(namespace.tools)
+                  ? { ...namespace, tools: namespace.tools.map(plainTextMockSpawn) }
+                  : namespace,
+              ),
+            }
+          : block,
+      )
+    : captured;
+  return {
+    model: base.model,
+    stream: true,
+    store: false,
+    parallel_tool_calls: true,
+    reasoning: base.codex?.reasoning,
+    instructions: base.codex?.instructions,
+    text: base.codex?.text,
+    tool_choice: base.codex?.tool_choice,
+    include: ["reasoning.encrypted_content"],
+    input: [...template, ...input],
+  };
+};
 
 /** The bridge only accepts serialized data. Model code never receives host objects/functions. */
 export const executeCodex = async (
@@ -3742,14 +4155,16 @@ const callModel = (apiKey: string, body: unknown, proxy?: Config["proxy"]) =>
   );
 
 /** A tool call as graded. Claude Code runs an `Agent` in the background unless told otherwise. */
-const recordedCall = (step: number, use: typeof ToolUse.Type): Call => {
+const recordedCall = (sample: Sample, step: number, use: typeof ToolUse.Type): Call => {
   const tool = normalizeToolName(use.name);
   const input = normalizeToolInput(use.name, use.input);
-  const claudeAgent = tool === "Agent" && !use.name.endsWith("spawn_agent") && isRecord(input);
+  const launch = nativeSpawn(sample, use.name, use.input);
+  const claudeAgent = tool === "Agent" && sample.base.codex === undefined && isRecord(input);
   return {
     step,
     tool,
     input: claudeAgent ? { run_in_background: true, ...input } : input,
+    ...(launch && typeof launch !== "string" ? { nativeLaunch: launch } : {}),
     id: use.id,
   };
 };
@@ -3764,14 +4179,10 @@ const settle = (call: Call | undefined, result: Block) => {
 };
 
 /** Calls that ran. Claude Code rejects a deferred tool that was not loaded, so it never runs. */
-export const ranCalls = (
-  { base, tools }: Sample,
-  step: number,
-  uses: ReadonlyArray<typeof ToolUse.Type>,
-) =>
+export const ranCalls = (sample: Sample, step: number, uses: ReadonlyArray<typeof ToolUse.Type>) =>
   uses
-    .filter((use) => base.codex !== undefined || hasTool(tools, use.name))
-    .map((use) => recordedCall(step, use));
+    .filter((use) => sample.base.codex !== undefined || hasTool(sample.tools, use.name))
+    .map((use) => recordedCall(sample, step, use));
 
 /**
  * Runs one sample until the model ends its turn, uses up its steps, or fails a check that no
@@ -3802,7 +4213,7 @@ const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
   for (let step = 0; step < maxSteps; step++) {
     modelCalls++;
     const response = input
-      ? yield* callCodex(config, codexRequest(base, input))
+      ? yield* callCodex(config, codexRequest(sample, input))
       : yield* callModel(config.apiKey, requestBody(sample, config.effort, messages));
     addUsage(usage, response.usage);
     if ("raw" in response) {
@@ -3841,7 +4252,12 @@ const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
           // A code cell's calls are recorded here; a direct function call already was.
           let recorded = own;
           if (record) {
-            recorded = { step, tool, input: normalized };
+            const { id: _id, ...innerCall } = recordedCall(sample, step, {
+              ...use,
+              name,
+              input: args,
+            });
+            recorded = innerCall;
             calls.push(recorded);
           }
           const call = { ...use, name, input: normalized };
@@ -3941,6 +4357,7 @@ type ResultRow = Pick<McpToolUseCase, "id" | "kind" | "pattern"> & {
   readonly pass: boolean;
   /** Set when the sample could not run to the end, even after retries. It is not graded. */
   readonly error?: string;
+  readonly checks?: ReturnType<typeof gradeSample>;
   readonly usage: Usage;
   readonly shellUsage: Usage;
 };
@@ -4007,6 +4424,12 @@ export const summarize = (
     (row) => row.id,
   );
   const errorNote = `- Errored: ${errors.map(([id, failed]) => `${id} ×${failed.length}`).join(", ")}. These samples did not finish, even after retries, so pass rates leave them out; tokens they spent are counted.`;
+  const opaqueBriefs = groups(
+    rows.filter((row) =>
+      row.checks?.some(({ check, pass }) => !pass && check.endsWith(unobservableWorkerBrief)),
+    ),
+    (row) => row.id,
+  );
   const nativeNote =
     "- native-subagent cases are approximate: the harness gives subagents their own system prompt, which this runner does not rebuild. T3's append is left out and its SubagentStart hook context added after the task.";
   const identityNote = `- The captured Claude Code identity line is replaced with "${NEUTRAL_IDENTITY}"`;
@@ -4016,6 +4439,11 @@ export const summarize = (
     `- ${options.header}`,
     `- Pass: ${percent(passRate(rows))} of ${finished} samples.`,
     ...(errors.length > 0 ? [errorNote] : []),
+    ...(opaqueBriefs.length > 0
+      ? [
+          `- Native worker brief unobservable: ${opaqueBriefs.map(([id, samples]) => `${id} ×${samples.length}`).join(", ")}. These samples could not prove the worker's task.`,
+        ]
+      : []),
     codex
       ? "- Cost: not estimated for OpenAI; usage follows the selected API key or Codex subscription."
       : `- Estimated cost $${cost.toFixed(2)}, $${(cost / rows.length).toFixed(3)} per sample.`,
@@ -4039,6 +4467,7 @@ const PositiveIntOrZero = Schema.FiniteFromString.check(
   Schema.isInt(),
   Schema.isGreaterThanOrEqualTo(0),
 );
+const WorkerPolicy = Schema.Literals(["established", "task-aware"]);
 const Flags = Schema.Struct({
   model: Schema.Literals(Object.keys(MODELS) as Array<Model>),
   provider: Schema.Literals(["openai", "anthropic"]),
@@ -4056,6 +4485,7 @@ const Flags = Schema.Struct({
   >),
   "user-instructions": Schema.Literals(["keep", "drop"]),
   arm: Schema.Literals(ARMS),
+  "worker-policy": Schema.optional(WorkerPolicy),
   "dry-run": Schema.Boolean,
   "stop-on-regression": Schema.Boolean,
   "regression-budget": Schema.optional(PositiveIntOrZero),
@@ -4100,6 +4530,7 @@ const main = Effect.gen(function* () {
       "user-instructions": { ...string, default: "drop" },
       // `raw` runs without T3's PR, CI and issue tools, to compare against the CLIs.
       arm: { ...string, default: "tools" },
+      "worker-policy": string,
       "dry-run": { type: "boolean", default: false },
       "stop-on-regression": { type: "boolean", default: false },
       "regression-budget": string,
@@ -4325,7 +4756,11 @@ const main = Effect.gen(function* () {
     const key = baseKey(options);
     if (!bases.has(key)) bases.set(key, yield* buildFor(options));
   }
-  const baseFor = ({ setup }: McpToolUseCase) => bases.get(baseKey(baseOptions(setup)))!;
+  const baseFor = ({ setup }: McpToolUseCase): Base => {
+    const caseBase = bases.get(baseKey(baseOptions(setup)))!;
+    const workerPolicy = flags["worker-policy"];
+    return workerPolicy === undefined ? caseBase : { ...caseBase, workerPolicy };
+  };
   const effort = flags.effort ?? base.codex?.reasoning.effort ?? "high";
   if (flags["dry-run"]) {
     // One JSON line per case. Without --case this also checks that every case builds.
@@ -4334,7 +4769,7 @@ const main = Effect.gen(function* () {
       yield* Effect.scoped(withDevices(sample));
       const messages = buildMessages(sample);
       const body = sample.base.codex
-        ? codexRequest(sample.base, codexMessages(messages))
+        ? codexRequest(sample, codexMessages(messages))
         : requestBody(sample, effort, messages);
       process.stdout.write(`${yield* encodeJson(body)}\n`);
     }

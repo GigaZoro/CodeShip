@@ -1,6 +1,5 @@
+import type { ProjectSettingsOverrides } from "@t3tools/contracts/settings";
 import * as NodeUtil from "node:util";
-
-import { type ProjectSettingsOverrides } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";

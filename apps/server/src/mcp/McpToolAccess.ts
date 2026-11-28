@@ -1,12 +1,11 @@
 import {
   type EnvironmentId,
-  type OrchestrationV2LinkOrigin,
   OrchestratorMcpEnvironmentTarget,
-  OrchestratorMcpFailure,
-  type ProviderInteractionMode,
-  type RuntimeMode,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2LinkOrigin } from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -581,12 +580,17 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
-        // The peer trusts `delegatedFrom` and `delegatedRole` from this link, so only RemoteDelegation sets them, never a caller.
+        // The peer trusts `delegatedFrom`, `delegatedRole` and `delegatedTaskRole` from this link, so only RemoteDelegation sets them, never a caller.
         const {
           delegatedFrom: _claimed,
           delegatedRole: _claimedRole,
+          delegatedTaskRole: _claimedTaskRole,
           ...safeParams
-        } = params as { delegatedFrom?: unknown; delegatedRole?: unknown };
+        } = params as {
+          delegatedFrom?: unknown;
+          delegatedRole?: unknown;
+          delegatedTaskRole?: unknown;
+        };
         const result = yield* forwarding.value.call(scope, tool, target, {
           ...safeParams,
           environmentId,

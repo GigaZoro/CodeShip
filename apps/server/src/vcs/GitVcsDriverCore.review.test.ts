@@ -1,4 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off - Git clone URLs use the host file URL encoding.
+import { GitCommandError } from "@t3tools/contracts/git";
+import type {
+  ReviewDiffFileContentsInput,
+  ReviewDiffPreviewResult,
+} from "@t3tools/contracts/review";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
@@ -12,11 +17,6 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import {
-  GitCommandError,
-  type ReviewDiffFileContentsInput,
-  type ReviewDiffPreviewResult,
-} from "@t3tools/contracts";
 import { makeGitVcsDriverCore, splitNullSeparatedGitStdoutPaths } from "./GitVcsDriverCore.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";

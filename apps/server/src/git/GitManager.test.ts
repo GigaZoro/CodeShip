@@ -1,7 +1,30 @@
+import {
+  EventId,
+  MessageId,
+  ProjectId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type GitActionProgressEvent,
+  GitCommandError,
+  type GitPreparePullRequestThreadInput,
+  TextGenerationError,
+} from "@t3tools/contracts/git";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { PullRequestActionInput } from "@t3tools/contracts/pullRequest";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  type ChangeRequest,
+  SourceControlProviderError as SourceControlProviderFailure,
+  SourceControlProviderKind,
+} from "@t3tools/contracts/sourceControl";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
-import { type PullRequestActionInput, SourceControlProviderKind } from "@t3tools/contracts";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -26,28 +49,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { ChildProcessSpawner } from "effect/process";
 import { expect } from "vite-plus/test";
-import type {
-  ChangeRequest,
-  GitActionProgressEvent,
-  GitPreparePullRequestThreadInput,
-  ModelSelection,
-  ServerProvider,
-} from "@t3tools/contracts";
 
-import {
-  DEFAULT_SERVER_SETTINGS,
-  EventId,
-  GitCommandError,
-  MessageId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  SourceControlProviderError as SourceControlProviderFailure,
-  TextGenerationError,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { TextGenerationAttribution } from "../textGeneration/TextGenerationUsage.ts";

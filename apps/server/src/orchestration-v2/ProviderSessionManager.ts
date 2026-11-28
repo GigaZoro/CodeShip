@@ -1,31 +1,32 @@
+import {
+  CommandId,
+  ProviderSessionId,
+  type ProviderThreadId,
+  type ProviderTurnId,
+  type RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  isOrchestrationV2WorkActive,
+  type OrchestrationV2AppThread,
+  OrchestrationV2DomainEvent,
+  type OrchestrationV2PendingBackgroundTask,
+  type OrchestrationV2PromptSuggestion,
+  OrchestrationV2ProviderSession,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2RestartCancelledBackgroundWork as Work,
+  type OrchestrationV2ReviewAssignment,
+  type OrchestrationV2Run,
+  OrchestrationV2RuntimeRequest,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import { type ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import {
-  CommandId,
-  isOrchestrationV2WorkActive,
-  ModelSelection,
-  type OrchestrationV2AppThread,
-  OrchestrationV2DomainEvent,
-  type OrchestrationV2PendingBackgroundTask,
-  OrchestrationV2ProviderSession,
-  type OrchestrationV2PromptSuggestion,
-  type OrchestrationV2RestartCancelledBackgroundWork as Work,
-  type OrchestrationV2ReviewAssignment,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2Run,
-  OrchestrationV2RuntimeRequest,
-  type OrchestrationV2Subagent,
-  ProviderInstanceId,
-  type ProviderDriverKind,
-  ProviderSessionId,
-  type RunId,
-  ThreadId,
-  type OrchestrationV2TurnItem,
-  type ProviderThreadId,
-  type ProviderTurnId,
-} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -1760,9 +1761,9 @@ export const layerWithOptions = (
           const { threadId, providerSessionId, lostTasks, lostItems, cause } = released;
           const wakes = released.wakes ?? true;
           if (lostTasks.length === 0 && lostItems.length === 0) return;
-          const { runs, turnItems } = yield* projectionStore.getThreadRecords(
+          const { providerThreads, runs, turnItems } = yield* projectionStore.getThreadRecords(
             threadId,
-            ["runs", "turnItems"],
+            ["providerThreads", "runs", "turnItems"],
             { turnItemTypes: lostWorkItemTypes, turnItemStatuses: lostTurnItemStatuses },
           );
           // Either this release or the run's consumer ended it; a late completion means it finished.
@@ -1792,6 +1793,29 @@ export const layerWithOptions = (
           const now = yield* DateTime.now;
           const events: Array<OrchestrationV2DomainEvent> = [];
           const effects: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
+          if (lostTasks.length > 0) {
+            const lostTaskIds = new Set(lostTasks.map((task) => task.taskId));
+            const providerThread = providerThreads.find(
+              (candidate) => candidate.id === released.providerThreadId,
+            );
+            const tasks = providerThread?.pendingBackgroundTasks ?? [];
+            const remaining = tasks.filter((task) => !lostTaskIds.has(task.taskId));
+            if (providerThread !== undefined && remaining.length !== tasks.length) {
+              events.push({
+                id: yield* idAllocator.allocate.event({ threadId, providerSessionId }),
+                type: "provider-thread.updated",
+                threadId,
+                driver: providerThread.driver,
+                providerInstanceId: providerThread.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  ...providerThread,
+                  pendingBackgroundTasks: remaining,
+                  updatedAt: now,
+                },
+              });
+            }
+          }
           for (const { run, work } of workByRun.values()) {
             const record = lostBackgroundWorkRecord({ run, cause, work, now });
             events.push({

@@ -1,23 +1,25 @@
-import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
-  type ModelSelection,
-  NodeId,
-  RunId,
-  RunAttemptId,
-  MessageId,
   EventId,
+  MessageId,
+  NodeId,
   PlanId,
-  TurnItemId,
-  type OrchestrationV2Run,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2TurnItem,
   ProjectId,
-  ProviderInstanceId,
   ProviderThreadId,
+  RunAttemptId,
+  RunId,
   ThreadId,
-} from "@t3tools/contracts";
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2Run,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

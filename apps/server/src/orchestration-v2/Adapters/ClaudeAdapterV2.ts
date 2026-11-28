@@ -1,3 +1,63 @@
+import {
+  type MessageId,
+  type ProviderThreadId,
+  type RunId,
+  type ThreadId,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type ChatAttachment,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+} from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  AUTHENTICATION_FAILED_FAILURE_CODE,
+  isCompactionCommandMessage,
+  isDelegatedAppThread,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2PendingBackgroundTask,
+  type OrchestrationV2PinnedSystemInstructions,
+  type OrchestrationV2PlanArtifact,
+  type OrchestrationV2PlanStep,
+  type OrchestrationV2ProviderCapabilities,
+  type OrchestrationV2ProviderFailure,
+  OrchestrationV2ProviderGoal,
+  type OrchestrationV2ProviderRetry,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2SubagentWorkflow,
+  type OrchestrationV2SystemNotice,
+  type OrchestrationV2TurnItem,
+  type OrchestrationV2UserInputQuestion,
+  type OrchestrationV2WebSearchResult,
+  type OrchestrationV2WorkflowRunHandles,
+  parseGoalCommand,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderMcpSignInError } from "@t3tools/contracts/provider";
+import {
+  defaultInstanceIdForDriver,
+  ProviderDriverKind,
+  type ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
+import type {
+  ProviderApprovalDecision,
+  ProviderApprovalFullAccessOverride,
+  ProviderApprovalOption,
+  ProviderApprovalPushHooks,
+  ProviderRequestKind,
+  ProviderUserInputAnswers,
+} from "@t3tools/contracts/providerPolicy";
+import type { ProviderRuntimeModeLimitReason } from "@t3tools/contracts/server";
+import {
+  type AgentFeedbackMode,
+  ClaudeSettings,
+  resolveIdleCompaction,
+} from "@t3tools/contracts/settings";
 import { WindowsJobHost, windowsJobOf } from "@t3tools/shared/windowsJob";
 import { windowsJobSpawn } from "@t3tools/shared/windowsJobNode";
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
@@ -108,56 +168,6 @@ import {
   CLAUDE_RESUME_COMPACTION_NEVER_ANSWER,
   formatClaudeResumeCompactionQuestion,
 } from "@t3tools/shared/claudeCompaction";
-import {
-  AUTHENTICATION_FAILED_FAILURE_CODE,
-  type AgentFeedbackMode,
-  type ChatAttachment,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-  ClaudeSettings,
-  TrimmedNonEmptyString,
-  defaultInstanceIdForDriver,
-  isCompactionCommandMessage,
-  parseGoalCommand,
-  type MessageId,
-  type ModelSelection,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2ExecutionNode,
-  type OrchestrationV2ProviderCapabilities,
-  type OrchestrationV2ProviderFailure,
-  OrchestrationV2ProviderGoal,
-  type OrchestrationV2PlanArtifact,
-  type OrchestrationV2PlanStep,
-  type OrchestrationV2PendingBackgroundTask,
-  type OrchestrationV2ProviderRetry,
-  type OrchestrationV2ProviderSession,
-  type OrchestrationV2PinnedSystemInstructions,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurn,
-  type OrchestrationV2RuntimeRequest,
-  type OrchestrationV2UserInputQuestion,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2SubagentWorkflow,
-  type OrchestrationV2WorkflowRunHandles,
-  type OrchestrationV2TurnItem,
-  type OrchestrationV2SystemNotice,
-  type OrchestrationV2WebSearchResult,
-  type ProviderApprovalDecision,
-  type ProviderApprovalFullAccessOverride,
-  ProviderMcpSignInError,
-  type ProviderApprovalOption,
-  type ProviderApprovalPushHooks,
-  ProviderDriverKind,
-  type ProviderInstanceId,
-  type ProviderRuntimeModeLimitReason,
-  type ProviderRequestKind,
-  type ProviderUserInputAnswers,
-  type ProviderThreadId,
-  type RunId,
-  type ThreadId,
-  resolveIdleCompaction,
-  isDelegatedAppThread,
-} from "@t3tools/contracts";
 
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure note filter.
@@ -9023,6 +9033,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (remembered === undefined) {
             return;
           }
+          if (hadRoster || hadPersistedRoster || (lostTasks?.tasks.length ?? 0) > 0) {
+            const activeContext = yield* Ref.get(activeTurn);
+            const status =
+              options?.status ??
+              (activeContext === null
+                ? ("idle" as const)
+                : remembered.status === "idle"
+                  ? ("active" as const)
+                  : remembered.status);
+            yield* emitProviderThreadRoster({
+              nativeThreadId,
+              providerThread: remembered,
+              status,
+              ...(lostTasks === undefined ? {} : { lost: lostTasks }),
+            });
+          }
           if (interruptedTasks.length > 0 && remembered.appThreadId !== null) {
             yield* emitProviderEvent({
               type: "background_work.lost",
@@ -9032,23 +9058,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               tasks: interruptedTasks,
             });
           }
-          if (!hadRoster && !hadPersistedRoster && (lostTasks?.tasks.length ?? 0) === 0) {
-            return;
-          }
-          const activeContext = yield* Ref.get(activeTurn);
-          const status =
-            options?.status ??
-            (activeContext === null
-              ? ("idle" as const)
-              : remembered.status === "idle"
-                ? ("active" as const)
-                : remembered.status);
-          yield* emitProviderThreadRoster({
-            nativeThreadId,
-            providerThread: remembered,
-            status,
-            ...(lostTasks === undefined ? {} : { lost: lostTasks }),
-          });
         });
 
         const claudeSubagentIds = (context: ActiveClaudeTurnContext, taskId: string) => ({

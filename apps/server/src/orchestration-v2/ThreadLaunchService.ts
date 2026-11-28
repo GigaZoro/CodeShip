@@ -1,36 +1,42 @@
+import {
+  CommandId,
+  type MessageId,
+  ProjectId,
+  type RunId,
+  type ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import {
+  GitCommandError,
+  type GitManagerServiceError,
+  TextGenerationError,
+} from "@t3tools/contracts/git";
+import type {
+  AutoRoutingConstraints,
+  AutoRoutingDegradationReason,
+  ModelSelection,
+} from "@t3tools/contracts/modelSelection";
+import {
+  type OrchestrationV2Actor,
+  type OrchestrationV2CreationSource,
+  type OrchestrationV2DelegatedFrom,
+  type OrchestrationV2LinkOrigin,
+  type OrchestrationV2ProviderThreadNativeMetadata,
+  orchestrationV2RunAwaitsMemory,
+  type OrchestrationV2ThreadLaunchWorkspaceStrategy,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2WorkflowOrigin,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ThreadFolder } from "@t3tools/contracts/threadFolders";
+import type { ThreadTag } from "@t3tools/contracts/threadTags";
+import { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import {
-  CommandId,
-  type ChatAttachment,
-  GitCommandError,
-  type MessageId,
-  type ModelSelection,
-  type OrchestrationV2Actor,
-  type OrchestrationV2CreationSource,
-  type OrchestrationV2DelegatedFrom,
-  type OrchestrationV2WorkflowOrigin,
-  type OrchestrationV2LinkOrigin,
-  type OrchestrationV2ProviderThreadNativeMetadata,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2ThreadLaunchWorkspaceStrategy,
-  orchestrationV2RunAwaitsMemory,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-  type ProviderInteractionMode,
-  ProjectId,
-  type RunId,
-  type RuntimeMode,
-  type ScheduledTaskId,
-  type GitManagerServiceError,
-  TaskFolderError,
-  TextGenerationError,
-  ThreadId,
-  type ThreadFolder,
-  type ThreadTag,
-} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -90,10 +96,14 @@ export interface ThreadLaunchInitialMessage {
   readonly messageId?: MessageId;
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly crossProviderFailoverFrom?: ProviderInstanceId;
+  readonly routingConstraints?: AutoRoutingConstraints;
+  readonly degradedReason?: AutoRoutingDegradationReason;
   readonly senderThreadId?: ThreadId;
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
-  readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
+  readonly context?:
+    | import("@t3tools/contracts/composerContext").OrchestrationMessageContext
+    | undefined;
   /** Ask the first run for a result as data matching this JSON Schema. */
   readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
 }
@@ -1720,6 +1730,12 @@ const make = Effect.gen(function* () {
                 ...(input.initialMessage.senderThreadId === undefined
                   ? {}
                   : { senderThreadId: input.initialMessage.senderThreadId }),
+                ...(input.initialMessage.routingConstraints === undefined
+                  ? {}
+                  : { routingConstraints: input.initialMessage.routingConstraints }),
+                ...(input.initialMessage.degradedReason === undefined
+                  ? {}
+                  : { degradedReason: input.initialMessage.degradedReason }),
                 attachments: input.initialMessage.attachments,
                 ...(input.initialMessage.context ? { context: input.initialMessage.context } : {}),
                 ...(input.initialMessage.outputSchema === undefined

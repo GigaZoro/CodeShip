@@ -1,34 +1,39 @@
-import { McpAttachmentInput } from "../attachment/input.ts";
 import {
   clampedPositiveInt,
-  DelegatedTaskRole,
   NonNegativeInt,
-  ModelSelection,
-  RepoCapExemption,
-  TrimmedNonEmptyString,
-  ThreadId,
+  OrchestratorMcpEnvironmentTarget,
+  ProjectId,
   RunId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts/baseSchemas";
+import { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
+import { ProviderOptionSelection } from "@t3tools/contracts/model";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
   OrchestrationV2DelegatedFrom,
-  OrchestrationV2WorkflowOrigin,
   OrchestrationV2RunStatus,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
-  RuntimeMode,
-  ProviderInteractionMode,
-  Project,
-  ProjectCreatePayload,
-  ProjectUpdatePayload,
-  ProjectId,
+  OrchestrationV2WorkflowOrigin,
+} from "@t3tools/contracts/orchestrationV2";
+import {
   OrchestratorMcpClientRequestId,
-  OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
+} from "@t3tools/contracts/orchestratorMcp";
+import { Project, ProjectCreatePayload, ProjectUpdatePayload } from "@t3tools/contracts/project";
+import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { RepoCapExemption } from "@t3tools/contracts/scheduledTask";
+import {
   SourceControlCloneRepositoryInput,
   SourceControlCloneRepositoryResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/sourceControl";
+import { McpAttachmentInput } from "../attachment/input.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import * as MemoryAdmission from "../../../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as ThreadLaunchService from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as Digest from "effect/crypto/Digest";
@@ -210,8 +215,16 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
     matchedRemote: Schema.optional(TrimmedNonEmptyString),
     capExemption: Schema.optional(RepoCapExemption),
-    /** Set by a linked environment launching its agent's delegated task here; ignored otherwise. */
+    /** Set by a linked environment launching its agent's delegated task here, for the repo cap; ignored otherwise. */
     delegatedRole: Schema.optional(DelegatedTaskRole),
+    /** A linked delegate's role and named overrides, resolved against this environment's settings. */
+    delegatedTaskRole: Schema.optional(
+      Schema.Struct({
+        role: DelegatedTaskRole,
+        options: Schema.optional(Schema.Array(ProviderOptionSelection)),
+        auto: Schema.optional(Schema.Literal(false)),
+      }),
+    ),
   }),
   success: Schema.Struct({
     threadId: ThreadId,
@@ -230,6 +243,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     ServerConfig.ServerConfig,
     ServerSettings.ServerSettingsService,
     ProviderRegistry.ProviderRegistry,
+    ProviderAdapterRegistry.ProviderAdapterRegistryV2,
     DocumentText.DocumentText,
     MemoryAdmission.MemoryAdmission,
     Digest.Digest,

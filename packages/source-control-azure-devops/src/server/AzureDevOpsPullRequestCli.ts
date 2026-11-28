@@ -11,8 +11,8 @@ import type {
   PullRequestInvolvement,
   PullRequestLabel,
   PullRequestListState,
-  PullRequestMergeMethod,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pullRequest";
+import type { PullRequestMergeMethod } from "@t3tools/contracts/settingsPrimitives";
 
 import { sortChecks } from "@t3tools/source-control-core/server/pullRequestChecks";
 

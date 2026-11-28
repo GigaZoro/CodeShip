@@ -1,20 +1,22 @@
 import {
   CommandId,
-  type OrchestrationV2DomainEvent,
+  ProviderSessionId,
   type ProviderThreadId,
   type RunAttemptId,
+  type RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  isAppOwnedTaskWork,
+  isOrchestrationV2WorkActive,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2RestartHold,
   type OrchestrationV2RestartHoldTurn,
   type OrchestrationV2RestartHoldWork,
-  type OrchestrationV2ThreadProjection,
-  isAppOwnedTaskWork,
-  isOrchestrationV2WorkActive,
   orchestrationV2RunAwaitsMemory,
-  ProviderSessionId,
-  type RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

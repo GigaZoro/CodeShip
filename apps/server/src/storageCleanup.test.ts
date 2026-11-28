@@ -1,3 +1,26 @@
+import {
+  CheckpointScopeId,
+  EventId,
+  ProjectId,
+  ProviderSessionId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { GitCommandError } from "@t3tools/contracts/git";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ServerCommand,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  type ServerSettings,
+  type StorageCleanupSettings,
+  type WorktreeKeepWhen,
+} from "@t3tools/contracts/settings";
+import type { TerminalMetadataStreamEvent, TerminalSummary } from "@t3tools/contracts/terminal";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Link identity requires native lstat, including dangling links.
 import * as NodeFSP from "node:fs/promises";
@@ -23,14 +46,6 @@ import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Sqlite from "./persistence/Sqlite.ts";
 import { checkpointRefForScopeOrdinal } from "./orchestration-v2/CheckpointService.ts";
-import {
-  DEFAULT_SERVER_SETTINGS,
-  GitCommandError,
-  type WorktreeKeepWhen,
-  type StorageCleanupSettings,
-  type TerminalMetadataStreamEvent,
-  type TerminalSummary,
-} from "@t3tools/contracts";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -56,20 +71,7 @@ import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAd
 import { ServerActivation } from "./serverActivation.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import { describe, expect, it } from "@effect/vitest";
-import {
-  CheckpointScopeId,
-  EventId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderSessionId,
-  RunId,
-  RuntimeRequestId,
-  ThreadId,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2ServerCommand,
-  type OrchestrationV2ThreadShell,
-} from "@t3tools/contracts";
+import { afterAll } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import {
   storageCleanupActivityAt,
@@ -352,6 +354,66 @@ const underWorktrees = (
   relative: string,
 ) => NodePath.resolve(fixture.config.worktreesDir, relative);
 
+const cleanupTemplateRepos = new Map<
+  boolean,
+  { readonly root: string; readonly repo: string; readonly worktree: string }
+>();
+
+const toGitMetadataPath = (filePath: string) => filePath.replaceAll("\\", "/");
+
+afterAll(async () => {
+  for (const template of cleanupTemplateRepos.values()) {
+    await NodeFSP.rm(template.root, { recursive: true, force: true, maxRetries: 3 });
+  }
+  cleanupTemplateRepos.clear();
+});
+
+const getCleanupTemplateRepo = (
+  fs: FileSystem.FileSystem,
+  command: (
+    cwd: string,
+    args: string[],
+  ) => Effect.Effect<{ readonly stdout: string }, GitCommandError>,
+  managedLayout: boolean,
+) =>
+  Effect.gen(function* () {
+    const existing = cleanupTemplateRepos.get(managedLayout);
+    if (
+      existing !== undefined &&
+      (yield* fs.exists(existing.repo)) &&
+      (yield* fs.exists(existing.worktree))
+    ) {
+      return existing;
+    }
+    const root = yield* fs.realPath(
+      yield* fs.makeTempDirectory({ prefix: "cleanup-repo-template-" }),
+    );
+    const templateRepo = NodePath.join(root, "repo");
+    const templateWorktree = NodePath.join(root, "feature");
+    yield* fs.makeDirectory(templateRepo, { recursive: true });
+    yield* command(templateRepo, ["init", "-b", "main"]);
+    yield* command(templateRepo, ["config", "user.email", "cleanup@example.test"]);
+    yield* command(templateRepo, ["config", "user.name", "Cleanup test"]);
+    yield* fs.writeFileString(`${templateRepo}/tracked.txt`, "original\n");
+    yield* fs.writeFileString(`${templateRepo}/.gitignore`, ".env\ndist/\nnode_modules/\n");
+    yield* command(templateRepo, ["add", "."]);
+    yield* command(templateRepo, ["commit", "-m", "initial"]);
+    if (managedLayout) {
+      const base = (yield* command(templateRepo, ["rev-parse", "HEAD"])).stdout.trim();
+      yield* command(templateRepo, [
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000," + base + ",vendor/empty",
+      ]);
+      yield* command(templateRepo, ["commit", "-m", "Record an uninitialized gitlink"]);
+    }
+    yield* command(templateRepo, ["worktree", "add", "-b", "feature", templateWorktree]);
+    const template = { root, repo: templateRepo, worktree: templateWorktree };
+    cleanupTemplateRepos.set(managedLayout, template);
+    return template;
+  });
+
 const cleanupFixture = (
   storageCleanup: StorageCleanupSettings = {
     ...DEFAULT_SERVER_SETTINGS.storageCleanup,
@@ -368,30 +430,26 @@ const cleanupFixture = (
     const repo = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-repo-" }));
     const command = (cwd: string, args: string[]) =>
       git.execute({ operation: "cleanup-test", cwd, args });
-    yield* command(repo, ["init", "-b", "main"]);
-    yield* command(repo, ["config", "user.email", "cleanup@example.test"]);
-    yield* command(repo, ["config", "user.name", "Cleanup test"]);
-    yield* fs.writeFileString(`${repo}/tracked.txt`, "original\n");
-    yield* fs.writeFileString(`${repo}/.gitignore`, ".env\ndist/\nnode_modules/\n");
-    yield* command(repo, ["add", "."]);
-    yield* command(repo, ["commit", "-m", "initial"]);
-    if (managedLayout) {
-      const base = (yield* command(repo, ["rev-parse", "HEAD"])).stdout.trim();
-      yield* command(repo, [
-        "update-index",
-        "--add",
-        "--cacheinfo",
-        "160000," + base + ",vendor/empty",
-      ]);
-      yield* command(repo, ["commit", "-m", "Record an uninitialized gitlink"]);
-    }
+    const template = yield* getCleanupTemplateRepo(fs, command, managedLayout);
+    yield* fs.copy(template.repo, repo, { overwrite: true });
     yield* fs.makeDirectory(config.worktreesDir, { recursive: true });
     const worktree = NodePath.resolve(
       config.worktreesDir,
       ...(managedLayout ? ["project", "feature"] : ["feature"]),
     );
-    yield* command(repo, ["worktree", "add", "-b", "feature", worktree]);
-    let settings: import("@t3tools/contracts").ServerSettings = {
+    yield* fs.makeDirectory(NodePath.dirname(worktree), { recursive: true });
+    yield* fs.copy(template.worktree, worktree, { overwrite: true });
+    const realWorktree = yield* fs.realPath(worktree);
+    yield* overwriteGitFile(
+      fs,
+      NodePath.join(worktree, ".git"),
+      `gitdir: ${toGitMetadataPath(NodePath.join(repo, ".git", "worktrees", "feature"))}\n`,
+    );
+    yield* fs.writeFileString(
+      NodePath.join(repo, ".git", "worktrees", "feature", "gitdir"),
+      `${toGitMetadataPath(NodePath.join(realWorktree, ".git"))}\n`,
+    );
+    let settings: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
       storageCleanup,
     };

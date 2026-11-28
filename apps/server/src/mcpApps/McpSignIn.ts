@@ -1,10 +1,10 @@
 import {
-  ProviderMcpSignInError,
   type ProviderMcpSignInCompleteInput,
   type ProviderMcpSignInCompleteResult,
+  ProviderMcpSignInError,
   type ProviderMcpSignInStartInput,
   type ProviderMcpSignInStartResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/provider";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

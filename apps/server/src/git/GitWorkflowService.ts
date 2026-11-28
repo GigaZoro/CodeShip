@@ -32,9 +32,9 @@ import {
   type VcsStatusRemoteResult,
   type VcsStatusResult,
   type VcsUnmergedWorkResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/git";
 
-import { trimAsciiWhitespace } from "@t3tools/contracts";
+import { trimAsciiWhitespace } from "@t3tools/contracts/baseSchemas";
 import * as GitManager from "./GitManager.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";

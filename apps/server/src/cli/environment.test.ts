@@ -1,10 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off - CLI integration exercises the filesystem boundary.
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import { PEER_LINK_AGENTS_ONLY_NOTE } from "@t3tools/contracts/peerLink";
 import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import { describe, expect, it } from "@effect/vitest";
@@ -18,7 +20,6 @@ import { cli } from "../binCli.ts";
 import * as ServerConfig from "../config.ts";
 import { descriptorOf, servePeer } from "../peer/PeerLinks.testkit.ts";
 
-import { EnvironmentId, PEER_LINK_AGENTS_ONLY_NOTE } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
 import { formatLinked, formatLinks } from "./environment.ts";

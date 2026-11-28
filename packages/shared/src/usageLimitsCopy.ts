@@ -1,4 +1,4 @@
-import type { ServerProviderUsageWindow } from "@t3tools/contracts";
+import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
 import { msg, t } from "./i18n.ts";
 import { formatDuration, resetCountdown } from "./usageLimits.ts";
 

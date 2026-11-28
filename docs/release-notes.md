@@ -1,3 +1,47 @@
+## 2026-11-28 — check:changed fixture tests no longer time out under load
+
+- For people who work on T3.CodeShip: the fixture projects in `scripts/check-changed.test.ts` ran their tests with vitest's 5-second default, so a fixture that clones a checkout timed out on a busy machine and failed the landing check. They now run under the outer test's timeout only.
+
+## 2026-11-28 — Auto worker selection and linked task roles
+
+- Auto takes account of the context a native worker needs when selecting its model and effort. Workers that need the full conversation inherit the coordinator’s settings.
+- Linked tasks use the destination’s configured role model and check explicitly requested effort. A retry keeps the selection that started the task.
+
+## 2026-11-28 — A test run started by a git hook no longer turns the checkout bare
+
+- For people who work on T3.CodeShip: tests started from a git hook or `rebase --exec` inherited git's repository variables, such as `GIT_DIR`, so a test's own `git init` and `git config` changed the checkout instead of the test's folder. From a linked worktree that set `core.bare=true` and a test author in the shared `.git/config`, and new worktrees failed with "this operation must be run in a work tree". Tests now clear these variables before they start.
+
+## 2026-11-28 — Upgrade Vite+ to 1.8.0 so Windows cached checks stop crashing Git Bash
+
+- Maintainers: upgraded `vite-plus` from `1.4.0` to `1.8.0` (with `@voidzero-dev/vite-plus-core@8.3.8001` and `@vitest/browser-playwright@5.1.1`), picking up the `vite-task` / `fspy` Windows shared-memory fix so cached `check:changed` test runs no longer crash Git for Windows `sh.exe` with `MapViewOfFileEx 'shared.5' Win32 error 487`.
+
+## 2026-11-28 — Test checks on Windows no longer fail every local git push
+
+- On Windows, `vp run check:changed` and `vp run test:cached` failed every test that pushes to a local repository, for example 92 of the 119 tests in `GitManager.test.ts`, with `Could not read from remote repository`. Vite+'s file tracker, which a cached test group runs under, crashes Git for Windows' `sh`, and git runs a local push through `sh`. Test groups now run uncached on Windows, so a rerun there repeats every group. Other systems keep their cache. A check whose output goes to a log or pipe now passes `NO_COLOR` and drops an inherited `FORCE_COLOR`, so Windows logs no longer fill with color codes. A test there may take 180 s instead of 60 s, because a fixture test that runs whole checks now runs each of their test groups too. No change to the app.
+
+## 2026-11-28 — Duration-weighted server test scheduling and faster server test runs
+
+- Maintainers: `scripts/lib/cached-tests.ts` now assigns `apps/server` test files to parallel chains using duration-weighted Longest Processing Time (LPT) scheduling from `apps/server/src/testUtils/shardWeights.json`, keeping the slowest server test files off the same chain while preserving commands and cache keys.
+- Maintainers: cut combined runtime of the 7 slowest `apps/server` test files by ~3x (442.7s → 142.5s across all 864 tests) via per-worker SQLite `:memory:` migration snapshot caching, event-driven scenario waits, in-memory checkpointing and scratch workspaces for non-git replay tests, pre-initialized git/worktree templates, in-process Claude settings worker resolution in `ClaudeAdapterV2.test.ts`, and immediate turn-interrupted completion in `SteeringCompletion.integration.test.ts`.
+
+## 2026-11-28 — Explicit domain subpath exports for `@t3tools/contracts`
+
+- Maintainers: `@t3tools/contracts` now exports each domain module as an explicit subpath (`@t3tools/contracts/<module>`), decouples shared leaf primitives (`settingsPrimitives`, `wsMethods`, `serverUpdate`), migrates shared packages, provider/source-control/secret-provider adapters, `infra/relay`, `scripts/mobile-behavior`, and all `apps/server` source and test files off the root barrel (zero root-barrel server imports, preserving `@t3tools/contracts` for backward compatibility), and enforces the boundary via a `vite.config.ts` `no-restricted-imports` lint rule so isolated contract edits no longer invalidate unrelated package and server test caches across rebases.
+
+## 2026-11-28 — Remote landing defaults, self-host skipping, and `~/Projects/CodeShip` auto-discovery
+
+- Maintainers: `landing-turn.cjs land` now auto-discovers `~/Projects/CodeShip` alongside `~/projects/CodeShip` on case-sensitive POSIX hosts, skips remote candidates matching the current machine (hostname, short hostname, or loopback) to land locally without SSH overhead, supports validated `t3.landingRemoteHost` and `t3.landingRemoteDir` Git config defaults (`--local` > `--remote` > env > Git config), and always passes `--local` to the remote lander so remote Git config cannot recurse.
+
+## 2026-11-28 — Antigravity per-meter Auto failover and known-room account switching
+
+- Antigravity Auto chats whose refused meter has no room on any Antigravity account now fail over on both send and the usage-limit recovery sweep—falling back to an available Antigravity Auto meter first, or continuing on another provider with room—while chats on meters with room stay put.
+- Account switching and cross-provider failover in `AccountRouting` are now gated on whether CodeShip knows an account's per-model room (via live usage windows, active refusals, or native failover support) rather than only a static driver allow-list.
+
+## 2026-11-28 — Scheduled tasks support declarative Auto routing constraints and central delivery manifest onboarding
+
+- Scheduled tasks (`schedule_task`, `list_scheduled_tasks`, SQLite persistence, and shared-task sync) now accept optional `routingConstraints` (`capabilityTier`, `minTier`, `excludeVendorFamily`) and forward them into Auto account routing, usage-block admission, and thread launch—enforcing tier floors, excluding specified vendor families, degrading gracefully with `degradedReason` when no dissimilar provider has quota, and staying fully backward compatible when omitted.
+- Maintainers: added a root `project.agent.yaml` manifest (`version: 1`, `extends: active`) onboarding CodeShip to the generic delivery engine.
+
 ## 2026-11-28 — Harder landing worktree locks, dynamic pre-turn check budgets, and faster landing script tests
 
 - Maintainers: pre-turn and speculative `landing-turn.cjs` checks now receive a dynamic `CHECK_CHANGED_TEST_STEP_MAX` budget scaled to the landing turn cap (`10800s`, or explicit caller `CHECK_CHANGED_TEST_STEP_MAX` / `CHECK_CHANGED_TIMEOUT`) instead of falling back to `3600s`, while under-turn checks stay capped at the remaining lease budget.

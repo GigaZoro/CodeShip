@@ -1,7 +1,50 @@
-import type {
-  OrchestrationV2SearchThreadInput,
-  OrchestrationV2SearchThreadResult,
-} from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  ProjectId,
+  type ProviderSessionId,
+  RunId,
+  type ScheduledTaskId,
+  ThreadId,
+  type TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type ChatAttachment,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+} from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  isDelegatedAppThread,
+  isListedThreadLineage,
+  isOrchestrationV2TerminalRunStatus,
+  isOrchestrationV2WorkActive,
+  type OrchestrationV2Actor,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2Command,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2CreationSource,
+  OrchestrationV2ForceStopThreadError,
+  type OrchestrationV2ForceStopThreadInput,
+  type OrchestrationV2ForceStopThreadResult,
+  type OrchestrationV2GetTurnItemResult,
+  type OrchestrationV2LinkedSender,
+  type OrchestrationV2Run,
+  type OrchestrationV2SearchThreadInput,
+  type OrchestrationV2SearchThreadResult,
+  type OrchestrationV2ServerCommand,
+  OrchestrationV2StopWorkflowError,
+  type OrchestrationV2StopWorkflowInput,
+  type OrchestrationV2TerminalRunStatus,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShellSnapshot,
+  type OrchestrationV2ThreadTranscript,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  isProviderInstanceBackgroundAllowed,
+  resolveProjectProviderInstanceEnabled,
+} from "@t3tools/contracts/settings";
 import type {
   ActiveThreadListEntry,
   ProjectionRecordField,
@@ -9,45 +52,6 @@ import type {
   ProjectionRecords,
   ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
-import {
-  type ChatAttachment,
-  CommandId,
-  isDelegatedAppThread,
-  isListedThreadLineage,
-  isProviderInstanceBackgroundAllowed,
-  MessageId,
-  OrchestrationV2StopWorkflowError,
-  type OrchestrationV2StopWorkflowInput,
-  OrchestrationV2ForceStopThreadError,
-  type OrchestrationV2ForceStopThreadInput,
-  type OrchestrationV2ForceStopThreadResult,
-  type ModelSelection,
-  type OrchestrationV2Actor,
-  type OrchestrationV2Command,
-  type OrchestrationV2GetTurnItemResult,
-  type OrchestrationV2ServerCommand,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2CreationSource,
-  type OrchestrationV2LinkedSender,
-  type OrchestrationV2Run,
-  isOrchestrationV2WorkActive,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2ThreadShellSnapshot,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2ThreadTranscript,
-  type OrchestrationV2TurnItem,
-  ProjectId,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-  ProviderInstanceId,
-  type ProviderSessionId,
-  resolveProjectProviderInstanceEnabled,
-  RunId,
-  type ScheduledTaskId,
-  ThreadId,
-  type TurnItemId,
-  isOrchestrationV2TerminalRunStatus,
-  type OrchestrationV2TerminalRunStatus,
-} from "@t3tools/contracts";
 import {
   delegatedTaskProgress,
   delegatedWorkPending,
@@ -176,6 +180,7 @@ export interface ThreadManagementSendInput {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
+  readonly routingConstraints?: AccountRouting.AutoRoutingConstraints;
   readonly mode: ThreadManagementSendMode;
   /** Starts only while this stopped run is still the thread's latest (see the Orchestrator). */
   readonly manualContinuationOfRunId?: RunId;
@@ -1268,6 +1273,9 @@ const make = Effect.gen(function* () {
             command.dispatchMode.type === "restart_active" ||
             (command.dispatchMode.type === "start_immediately" &&
               (command.deliveryIntent === "steer" || command.deliveryIntent === "restart")),
+          ...(command.routingConstraints === undefined
+            ? {}
+            : { routingConstraints: command.routingConstraints }),
           ...(isServerContinuationOrWake
             ? { preservePreviousSelection: true }
             : {
@@ -1523,6 +1531,9 @@ const make = Effect.gen(function* () {
         text: input.text,
         attachments: input.attachments,
         ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+        ...(input.routingConstraints === undefined
+          ? {}
+          : { routingConstraints: input.routingConstraints }),
         ...(input.manualContinuationOfRunId === undefined
           ? {}
           : { manualContinuationOfRunId: input.manualContinuationOfRunId }),

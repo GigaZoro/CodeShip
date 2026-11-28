@@ -1,14 +1,11 @@
 import {
-  AcpRegistryOperationError,
-  CommandId,
-  ThreadId,
   type AcpRegistryImportSessionInput,
   type AcpRegistryImportSessionResult,
-  type Project,
-  type ProjectId,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-} from "@t3tools/contracts";
+  AcpRegistryOperationError,
+} from "@t3tools/contracts/acpRegistry";
+import { CommandId, type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { Project } from "@t3tools/contracts/project";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";

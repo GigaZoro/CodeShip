@@ -1,3 +1,4 @@
+import type { NodeId, RunId } from "@t3tools/contracts/baseSchemas";
 import {
   isDeliveredProviderTurn,
   isOrchestrationV2WorkActive,
@@ -11,9 +12,7 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
-  type RunId,
-  type NodeId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import {
   isExecutionTurnItemType,
   waitsOnAnotherThread,

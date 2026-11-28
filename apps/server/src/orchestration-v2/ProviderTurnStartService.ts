@@ -1,3 +1,31 @@
+import {
+  CommandId,
+  NodeId,
+  type ProviderSessionId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
+import {
+  isCompactionCommandMessage,
+  isDeliveredProviderTurn,
+  isListedThreadLineage,
+  latestProviderTurnForAttempt,
+  type OrchestrationV2ContextHandoff,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ExecutionNode,
+  OrchestrationV2ProviderFailure,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
+  type OrchestrationV2RunAttempt,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
+  parseGoalCommand,
+  withMessageSenderNote,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { isProviderInstanceBackgroundAllowed } from "@t3tools/contracts/settings";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import { AccountRouting, creditRefusalMessage, runLiftsScope } from "./AccountRouting.ts";
 import { autoCoordinatorBriefInput } from "./autoCoordinatorAccount.ts";
@@ -13,32 +41,6 @@ import {
   timeoutAwakeOrElse,
   watchWait,
 } from "@t3tools/shared/AwakeTime";
-import {
-  CommandId,
-  isCompactionCommandMessage,
-  isProviderInstanceBackgroundAllowed,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-  latestProviderTurnForAttempt,
-  withMessageSenderNote,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2ContextHandoff,
-  type OrchestrationV2ExecutionNode,
-  OrchestrationV2ProviderFailure,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2Run,
-  type OrchestrationV2RunAttempt,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2TurnItem,
-  type ProviderInstanceId,
-  type ProviderSessionId,
-  isDeliveredProviderTurn,
-  isListedThreadLineage,
-  parseGoalCommand,
-  RunId,
-  RunAttemptId,
-  NodeId,
-  ThreadId,
-} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

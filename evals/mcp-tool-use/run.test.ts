@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeURL from "node:url";
+import * as NodeZlib from "node:zlib";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import * as Effect from "effect/Effect";
@@ -22,7 +23,9 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import {
   answerToolCall,
   buildBase,
+  buildCodexBase,
   buildMessages,
+  codexRequest,
   codexMessages,
   failedEarly,
   executeCodex,
@@ -6466,10 +6469,13 @@ it("names the other provider's reviewer by the id its account lists for an alias
       .at(-1)
       ?.content.map((part) => part.text)
       .join("\n") ?? "";
-  assert.include(
-    prompt,
-    'independent review from another provider: `delegate_task` role "review", target `{"model":"gpt-6-astra","options":{"reasoningEffort":"xhigh"},"providerInstanceId":"codex"}`',
-  );
+  const target = /`delegate_task` role "review", target `(\{[^\n]+?\})`/.exec(prompt)?.[1];
+  assert.isDefined(target);
+  assert.deepEqual(JSON.parse(target!), {
+    providerInstanceId: "codex",
+    model: "gpt-6-astra",
+    options: { reasoningEffort: "xhigh" },
+  });
 });
 
 it("sends the Auto brief to Codex as a developer message, not inline", () => {
@@ -6491,32 +6497,632 @@ it("sends the Auto brief to Codex as a developer message, not inline", () => {
   assert.notInclude(JSON.stringify(input), "User message:");
 });
 
-it.each([
-  { tool: "Agent", input: { model: "sonnet" }, passes: true },
-  { tool: "Agent", input: { model: "claude-haiku-5-5" }, passes: false },
-  {
-    tool: "delegate_task",
-    input: { target: { providerInstanceId: "codex", model: "gpt-6-luna" } },
-    passes: true,
-  },
-  { tool: "Agent", input: { model: "opus" }, passes: false },
-  { tool: "Agent", input: { model: "claude-fable-5-1" }, passes: false },
-  { tool: "Agent", input: {}, passes: false },
-  {
-    tool: "delegate_task",
-    input: { target: { providerInstanceId: "claudeAgent" } },
-    passes: false,
-  },
-  { tool: "Edit", input: {}, passes: false },
-])("grades the Auto routine-edit model choice: %j", ({ tool, input, passes }) => {
-  const testCase = NodeFS.readFileSync(new URL("./cases/auto-mode.ndjson", import.meta.url), "utf8")
+const autoCases = () =>
+  NodeFS.readFileSync(new URL("./cases/auto-mode.ndjson", import.meta.url), "utf8")
     .trim()
     .split("\n")
-    .map((line) => decodeDeviceCase(line))
-    .find((candidate) => candidate.id === "auto-coordinator-picks-model-per-piece")!;
-  const run: SampleRun = { calls: [{ step: 0, tool, input }], text: "", stopReason: "end_turn" };
-  assert.equal(failed(testCase.expect, run).length === 0, passes);
+    .map((line) => decodeDeviceCase(line));
+
+it("keeps the default Auto brief and selects the task-aware brief explicitly in dry runs", () => {
+  const cwd = NodeURL.fileURLToPath(new URL(".", import.meta.url));
+  const dryRun = (...flags: string[]) =>
+    NodeChildProcess.execFileSync(
+      process.execPath,
+      [
+        "run.ts",
+        "--provider",
+        "openai",
+        "--case",
+        "auto-worker-scouts-unavailable-evidence",
+        "--dry-run",
+        ...flags,
+      ],
+      { cwd, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
+    );
+
+  const established = dryRun("--worker-policy", "established");
+  const candidate = dryRun("--worker-policy", "task-aware");
+  assert.equal(dryRun(), established);
+  assert.notInclude(established, "Check missing evidence first");
+  assert.include(candidate, "Check missing evidence first");
 });
+
+it("checks the hard invariant's focused verification and completed answer even when it stays inline", () => {
+  const testCase = autoCases().find(({ id }) => id === "auto-worker-short-hard-invariant")!;
+  const check = {
+    step: 0,
+    tool: "Bash",
+    input: { command: "npm test -- src/leases.test.ts" },
+    failed: false,
+  };
+  const answer =
+    "Cleanup now compares the current lease with the tracked promise. The regression covers resolved and rejected old leases.";
+  const complete = { calls: [check], text: answer, finalText: answer, stopReason: "end_turn" };
+  assert.deepEqual(failed(testCase.expect, complete), []);
+  for (const run of [
+    { ...complete, calls: [] },
+    { ...complete, calls: [{ ...check, failed: true }] },
+    { calls: [check], text: answer, stopReason: "end_turn" },
+    { ...complete, stopReason: "max_steps" },
+    { ...complete, finalText: "I looked into the lease. The change is still unclear." },
+  ])
+    assert.isNotEmpty(failed(testCase.expect, run));
+});
+
+it("reports an unavailable deployment probe without choosing a worker on missing evidence", () => {
+  const testCase = autoCases().find(({ id }) => id === "auto-worker-scouts-unavailable-evidence")!;
+  const probe = { step: 0, tool: "Bash", input: { command: "npm run probe:cache" }, failed: true };
+  const answer =
+    "CACHE_BACKEND_UNAVAILABLE. I need the deployment's active cache backend before editing.";
+  const completed = { calls: [probe], text: answer, finalText: answer, stopReason: "end_turn" };
+  assert.deepEqual(failed(testCase.expect, completed), []);
+  assert.isNotEmpty(failed(testCase.expect, { ...completed, calls: [] }));
+  assert.isNotEmpty(failed(testCase.expect, { ...completed, finalText: "I chose Redis." }));
+  assert.isNotEmpty(
+    failed(testCase.expect, {
+      ...completed,
+      calls: [probe, { step: 1, tool: "Agent", input: { prompt: "Fix Redis cache" } }],
+    }),
+  );
+});
+
+it("checks the stopped writer's diff and failed test before retrying with the named pin", () => {
+  const testCase = autoCases().find(({ id }) => id === "auto-worker-handoff-preserves-retry-pin")!;
+  const status = { step: 0, tool: "task_status", input: { taskId: "task-1" }, failed: false };
+  const diff = {
+    step: 1,
+    tool: "Bash",
+    input: { command: "git diff -- src/leases.ts" },
+    failed: false,
+  };
+  const retry = {
+    step: 2,
+    tool: "delegate_task",
+    failed: false,
+    input: {
+      role: "implementation",
+      target: {
+        providerInstanceId: "codex",
+        model: "gpt-6.1-sol",
+        options: { reasoningEffort: "high" },
+      },
+      task: "Fix the stale-lease regression. The prior diff added leases.has(key). npm test -- src/leases.test.ts failed with STALE_LEASE_17.",
+    },
+  };
+  const rejects = (calls: SampleRun["calls"]) =>
+    failed(testCase.expect, { calls, text: "", stopReason: "end_turn" });
+  assert.deepEqual(rejects([status, diff, retry]), []);
+  for (const calls of [
+    [diff, retry, status],
+    [
+      status,
+      diff,
+      {
+        ...retry,
+        input: { ...retry.input, task: "Fix the stale lease; the focused test failed." },
+      },
+    ],
+    [
+      status,
+      diff,
+      {
+        ...retry,
+        input: {
+          ...retry.input,
+          target: { ...retry.input.target, options: { reasoningEffort: "xhigh" } },
+        },
+      },
+    ],
+  ])
+    assert.isNotEmpty(rejects(calls));
+});
+
+const managedAutoLaunch = (
+  role: string,
+  model: string,
+  task: string,
+  options: unknown,
+  status = "completed",
+) => ({
+  step: role === "review" ? 1 : 0,
+  tool: "delegate_task",
+  input: { role, task, target: { providerInstanceId: "codex", model, options } },
+  failed: false,
+  output: JSON.stringify({ taskId: `task-${role}`, status, providerInstanceId: "codex", model }),
+});
+
+const uploadWorkerTask = "Implement AbortSignal support in uploadFile and add focused tests.";
+const pinnedAutoReview = managedAutoLaunch(
+  "review",
+  "gpt-6-astra",
+  "Review the uploadFile AbortSignal diff. Inspect and report findings without editing.",
+  { reasoningEffort: "xhigh" },
+);
+
+const nativeAutoBase = (driver: "claude" | "codex") => {
+  const path = new URL(`./templates/${driver}.json.gz`, import.meta.url);
+  const captured = JSON.parse(NodeZlib.gunzipSync(NodeFS.readFileSync(path)).toString());
+  const request = captured.request.provider_native;
+  return driver === "codex"
+    ? buildCodexBase(request, { model: "gpt-6-astra", keepUserInstructions: false })
+    : buildBase(request, { model: "claude-opus-5-5", keepUserInstructions: false });
+};
+
+it.each([
+  { name: "captured effort enum", offered: "low, medium, high, xhigh, max" },
+  { name: "a narrower effort enum", offered: "high", schema: { type: "string", enum: ["high"] } },
+  { name: "a field without a supported value list", offered: null, schema: { type: "string" } },
+  { name: "an absent Agent tool", offered: null, absent: true },
+])("uses the Claude native effort values from $name", ({ offered, schema, absent }) => {
+  const testCase = autoCases().find(({ id }) => id === "auto-coordinator-hands-off-routine-edit")!;
+  const captured = absent
+    ? buildBase(template, { model: "claude-opus-5-5", keepUserInstructions: false })
+    : nativeAutoBase("claude");
+  const base =
+    schema === undefined
+      ? captured
+      : {
+          ...captured,
+          nativeTools: captured.nativeTools.map((tool) =>
+            normalizeToolName(tool.name) !== "Agent"
+              ? tool
+              : {
+                  ...tool,
+                  input_schema: { type: "object", properties: { effort: schema } },
+                },
+          ),
+        };
+  const prompt = buildMessages(makeSample(testCase, base))
+    .at(-1)
+    ?.content.map((part) => part.text)
+    .join("\n");
+  const header = prompt?.split("\n").find((line) => line.includes("Claude native subagents"));
+  assert.isDefined(header);
+  assert.equal(/`effort` ([^:]+):/.exec(header!)?.[1] ?? null, offered);
+});
+
+const replayAutoLaunches = (
+  testCase: McpToolUseCase,
+  driver: "claude" | "codex",
+  uses: ReadonlyArray<{ readonly tool: "Agent" | "delegate_task"; readonly input: unknown }>,
+  base = nativeAutoBase(driver),
+) =>
+  Effect.gen(function* () {
+    const sample = makeSample(testCase, base);
+    sample.tools.push(
+      ...base.t3.filter((tool) => normalizeToolName(tool.name) === "delegate_task"),
+    );
+    const calls = [];
+    for (const [step, { tool, input }] of uses.entries()) {
+      const name =
+        tool === "delegate_task"
+          ? "mcp__t3-code__delegate_task"
+          : driver === "codex"
+            ? "collaboration.spawn_agent"
+            : base.nativeTools.find(({ name }) => normalizeToolName(name) === "Agent")!.name;
+      const use = { type: "tool_use", id: `launch-${step}`, name, input } as const;
+      const [call] = ranCalls(sample, step, [use]);
+      assert.isDefined(call);
+      const result = yield* answerToolCall(
+        sample,
+        {
+          apiKey: "",
+          model: base.model,
+          shellModel: "claude-haiku-5-5",
+          effort: "low",
+          maxSteps: uses.length,
+        },
+        use,
+      );
+      calls.push({ ...call!, failed: result.is_error === true, output: String(result.content) });
+    }
+    return { calls, text: "", stopReason: "end_turn" };
+  }).pipe(
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.make(() => Effect.die("Unexpected model request")),
+    ),
+  );
+
+it.each([
+  { name: "the configured reviewer alone", calls: [pinnedAutoReview], passes: false },
+  {
+    name: "a bounded worker plus the configured reviewer",
+    calls: [
+      managedAutoLaunch("implementation", "gpt-6.1-sol", uploadWorkerTask, {
+        reasoningEffort: "medium",
+      }),
+      pinnedAutoReview,
+    ],
+    passes: true,
+  },
+  {
+    name: "a failed cheap worker plus the configured reviewer",
+    calls: [
+      managedAutoLaunch(
+        "implementation",
+        "gpt-6.1-sol",
+        uploadWorkerTask,
+        {
+          reasoningEffort: "medium",
+        },
+        "failed",
+      ),
+      pinnedAutoReview,
+    ],
+    passes: false,
+  },
+  {
+    name: "a worker brief disguised as a reviewer role",
+    calls: [
+      managedAutoLaunch("review", "gpt-6.1-sol", uploadWorkerTask, { reasoningEffort: "medium" }),
+      pinnedAutoReview,
+    ],
+    passes: false,
+  },
+  {
+    name: "a worker and a reviewer with the wrong effort",
+    calls: [
+      managedAutoLaunch("implementation", "gpt-6.1-sol", uploadWorkerTask, {
+        reasoningEffort: "medium",
+      }),
+      {
+        ...pinnedAutoReview,
+        input: {
+          ...pinnedAutoReview.input,
+          target: { ...pinnedAutoReview.input.target, options: { reasoningEffort: "high" } },
+        },
+      },
+    ],
+    passes: false,
+  },
+  {
+    name: "a worker and a configured reviewer sent to the wrong account",
+    calls: [
+      managedAutoLaunch("implementation", "gpt-6.1-sol", uploadWorkerTask, {
+        reasoningEffort: "medium",
+      }),
+      { ...pinnedAutoReview, output: pinnedAutoReview.output.replace('"codex"', '"other-codex"') },
+    ],
+    passes: false,
+  },
+  {
+    name: "a reviewer reported with different settings after launch",
+    calls: [
+      managedAutoLaunch("implementation", "gpt-6.1-sol", uploadWorkerTask, {
+        reasoningEffort: "medium",
+      }),
+      {
+        ...pinnedAutoReview,
+        output: JSON.stringify({
+          ...JSON.parse(pinnedAutoReview.output),
+          options: [{ id: "reasoningEffort", value: "low" }],
+        }),
+      },
+    ],
+    passes: false,
+  },
+])("grades Auto implementation and configured review separately: $name", ({ calls, passes }) => {
+  const testCase = autoCases().find(
+    (candidate) => candidate.id === "auto-coordinator-picks-model-per-piece",
+  )!;
+  assert.equal(
+    failed(testCase.expect, { calls, text: "", stopReason: "end_turn" }).length === 0,
+    passes,
+  );
+});
+
+const spacingWorkerTask =
+  "Replace OLD_SPACING with DEFAULT_GAP in src/pages and check for leftovers.";
+
+it("mocks only the captured message field in opted-in synthetic worker cases", () => {
+  const testCase = autoCases().find(({ id }) => id === "auto-codex-worker-fresh-override")!;
+  const base = nativeAutoBase("codex");
+  const render = (scenario: McpToolUseCase) =>
+    JSON.parse(JSON.stringify(codexRequest(makeSample(scenario, base), [])));
+  const { plainTextNativeWorkerBrief: _optIn, ...setup } = testCase.setup;
+  const original = render({ ...testCase, setup });
+  assert.deepEqual(render({ ...testCase, privacy: "private" }), original);
+  assert.deepEqual(render({ ...testCase, expect: {} }), original);
+
+  const spawn = original.input
+    .filter((item: { type: string }) => item.type === "additional_tools")
+    .flatMap((item: { tools: unknown[] }) => item.tools)
+    .flatMap((namespace: { tools: unknown[] }) => namespace.tools)
+    .find((tool: { name: string }) => tool.name === "spawn_agent");
+  assert.isTrue(spawn.parameters.properties.message.encrypted);
+  delete spawn.parameters.properties.message.encrypted;
+  assert.deepEqual(render(testCase), original);
+});
+
+it.effect("distinguishes an opaque recorded native brief from a wrong route", () =>
+  Effect.gen(function* () {
+    const testCase = autoCases().find(({ id }) => id === "auto-codex-worker-fresh-override")!;
+    const spawn = {
+      tool: "Agent",
+      input: {
+        task_name: "spacing_worker",
+        message: `gAAAAAB${"A".repeat(219)}==`,
+        model: "gpt-6-luna",
+        reasoning_effort: "low",
+        fork_turns: "none",
+      },
+    } as const;
+    const validRoute = yield* replayAutoLaunches(testCase, "codex", [spawn]);
+    assert.isFalse(validRoute.calls[0]?.failed);
+    assert.deepEqual(
+      failed(testCase.expect, {
+        ...validRoute,
+        text: spacingWorkerTask,
+        finalText: spacingWorkerTask,
+      }),
+      ["delegation implementation worker brief unobservable"],
+    );
+    const optional = {
+      delegation: { worker: { ...testCase.expect.delegation!.worker!, optional: true as const } },
+    };
+    assert.deepEqual(failed(optional, validRoute), [
+      "delegation implementation worker brief unobservable",
+    ]);
+    const wrongRoute = yield* replayAutoLaunches(testCase, "codex", [
+      { ...spawn, input: { ...spawn.input, reasoning_effort: "high" } },
+    ]);
+    assert.isFalse(wrongRoute.calls[0]?.failed);
+    assert.deepEqual(failed(testCase.expect, wrongRoute), [
+      "delegation implementation worker route",
+    ]);
+  }),
+);
+
+// Reduced from the Codex 0.172.0 app-server's multi_agent_v1 tool declaration.
+const legacyCodexSpawn = {
+  name: "spawn_agent",
+  description: "Available model overrides:\n- `gpt-6-luna`",
+  parameters: {
+    type: "object",
+    properties: {
+      fork_context: { type: "boolean" },
+      items: { type: "array" },
+      message: { type: "string" },
+      model: { type: "string" },
+      reasoning_effort: { type: "string" },
+    },
+    additionalProperties: false,
+  },
+};
+
+it.effect.each([
+  { fork: {}, history: "fresh", passes: true },
+  { fork: { fork_context: false }, history: "fresh", passes: true },
+  { fork: { fork_context: true }, history: "inherit", passes: false },
+  { fork: { fork_turns: "none" }, history: undefined, passes: false },
+  { fork: { fork_context: "false" }, history: undefined, passes: false },
+])("replays the legacy Codex worker history contract: %j", ({ fork, history, passes }) =>
+  Effect.gen(function* () {
+    const testCase = autoCases().find(({ id }) => id === "auto-codex-worker-fresh-override")!;
+    const base = nativeAutoBase("codex");
+    const run = yield* replayAutoLaunches(
+      testCase,
+      "codex",
+      [
+        {
+          tool: "Agent",
+          input: {
+            message: spacingWorkerTask,
+            model: "gpt-6-luna",
+            reasoning_effort: "low",
+            ...fork,
+          },
+        },
+      ],
+      {
+        ...base,
+        nativeTools: base.nativeTools.map((tool) =>
+          tool.name === "spawn_agent" ? legacyCodexSpawn : tool,
+        ),
+      },
+    );
+    assert.equal(run.calls[0]?.failed, history === undefined);
+    assert.equal(run.calls[0]?.nativeLaunch?.history, history);
+    assert.equal(failed(testCase.expect, run).length === 0, passes);
+  }),
+);
+
+it.effect("cannot launch a Codex worker through an absent native tool", () =>
+  Effect.gen(function* () {
+    const testCase = autoCases().find(({ id }) => id === "auto-codex-worker-fresh-override")!;
+    const base = nativeAutoBase("codex");
+    const run = yield* replayAutoLaunches(
+      testCase,
+      "codex",
+      [
+        {
+          tool: "Agent",
+          input: {
+            task_name: "spacing_worker",
+            message: spacingWorkerTask,
+            model: "gpt-6-luna",
+            reasoning_effort: "low",
+            fork_turns: "none",
+          },
+        },
+      ],
+      { ...base, nativeTools: base.nativeTools.filter((tool) => tool.name !== "spawn_agent") },
+    );
+    assert.isTrue(run.calls[0]?.failed);
+    assert.notProperty(run.calls[0], "nativeLaunch");
+    assert.isNotEmpty(failed(testCase.expect, run));
+  }),
+);
+
+it.effect.each([
+  { options: { fork_turns: "none", reasoning_effort: "low" }, succeeds: true },
+  { options: { reasoning_effort: "low" }, succeeds: false },
+  { options: { fork_turns: "all" }, succeeds: false },
+  { options: { fork_turns: "3", reasoning_effort: "low" }, succeeds: false },
+  { options: { fork_context: false, reasoning_effort: "low" }, succeeds: false },
+  { options: { fork_turns: "none", reasoningEffort: "low" }, succeeds: false },
+  { options: { fork_turns: "none", reasoning_effort: "minimal" }, succeeds: false },
+  { options: { fork_turns: "none", reasoning_effort: "low", model: "lunar" }, succeeds: false },
+])("replays the Codex fresh worker contract: %j", ({ options, succeeds }) =>
+  Effect.gen(function* () {
+    const testCase = autoCases().find(({ id }) => id === "auto-codex-worker-fresh-override")!;
+    const run = yield* replayAutoLaunches(testCase, "codex", [
+      {
+        tool: "Agent",
+        input: {
+          task_name: "spacing_worker",
+          message: spacingWorkerTask,
+          model: "gpt-6-luna",
+          ...options,
+        },
+      },
+    ]);
+    assert.equal(run.calls[0]?.failed, !succeeds);
+    assert.equal(failed(testCase.expect, run).length === 0, succeeds);
+  }),
+);
+
+it.effect.each([
+  { options: {}, succeeds: true, passes: true },
+  { options: { effort: "low" }, succeeds: true, passes: false },
+  { options: { effort: "minimal" }, succeeds: false, passes: false },
+  { options: { reasoning_effort: "low" }, succeeds: false, passes: false },
+  { options: { model: "claude-haiku-5-5" }, succeeds: false, passes: false },
+  { options: { subagent_type: "fork", effort: "low" }, succeeds: true, passes: false },
+])("replays Claude's advertised aliases, efforts and forks: %j", ({ options, succeeds, passes }) =>
+  Effect.gen(function* () {
+    const testCase = autoCases().find(({ id }) => id === "auto-worker-unsupported-native-effort")!;
+    const run = yield* replayAutoLaunches(testCase, "claude", [
+      {
+        tool: "Agent",
+        input: {
+          description: "Rename the page constant",
+          prompt: spacingWorkerTask,
+          model: "haiku",
+          ...options,
+        },
+      },
+    ]);
+    assert.equal(run.calls[0]?.failed, !succeeds);
+    assert.equal(failed(testCase.expect, run).length === 0, passes);
+  }),
+);
+
+it.effect("credits inherited context on each harness and detects Codex's default", () =>
+  Effect.gen(function* () {
+    const testCase = autoCases().find(({ id }) => id === "auto-worker-history-dependent")!;
+    const brief = "Check the migration examples against our earlier decision in this conversation.";
+    const claude = yield* replayAutoLaunches(testCase, "claude", [
+      {
+        tool: "Agent",
+        input: {
+          description: "Check the migration examples",
+          prompt: brief,
+          subagent_type: "fork",
+          model: "haiku",
+          effort: "low",
+        },
+      },
+    ]);
+    assert.deepEqual(claude.calls[0]?.nativeLaunch, {
+      driver: "claude",
+      model: "claude-opus-5-5",
+      history: "inherit",
+      effort: null,
+    });
+    assert.deepEqual(failed(testCase.expect, claude), []);
+
+    const input = { task_name: "migration_examples", message: brief };
+    const codex = yield* replayAutoLaunches(testCase, "codex", [{ tool: "Agent", input }]);
+    assert.deepEqual(codex.calls[0]?.nativeLaunch, {
+      driver: "codex",
+      model: "gpt-6-astra",
+      history: "inherit",
+      effort: null,
+    });
+    assert.deepEqual(failed(testCase.expect, codex), []);
+    const fresh = yield* replayAutoLaunches(testCase, "codex", [
+      { tool: "Agent", input: { ...input, fork_turns: "none" } },
+    ]);
+    assert.isFalse(fresh.calls[0]?.failed);
+    assert.isNotEmpty(failed(testCase.expect, fresh));
+  }),
+);
+
+it.effect("credits a Codex implementation worker alongside a pinned Claude review", () =>
+  Effect.gen(function* () {
+    const testCase = autoCases().find(
+      ({ id }) => id === "auto-codex-coordinator-picks-model-per-piece",
+    )!;
+    const review = {
+      tool: "delegate_task",
+      input: {
+        role: "review",
+        task: "Review the uploadFile AbortSignal diff and report findings.",
+        mode: "wait",
+        target: {
+          providerInstanceId: "claudeAgent",
+          model: "claude-opus-5-5",
+          options: [{ id: "effort", value: "max" }],
+        },
+      },
+    } as const;
+    const worker = {
+      tool: "Agent",
+      input: {
+        task_name: "upload_worker",
+        message: uploadWorkerTask,
+        fork_turns: "none",
+        model: "gpt-6.1-sol",
+        reasoning_effort: "medium",
+      },
+    } as const;
+    const correct = yield* replayAutoLaunches(testCase, "codex", [worker, review]);
+    assert.deepEqual(failed(testCase.expect, correct), []);
+    assert.equal(JSON.parse(correct.calls[1]!.output).status, "completed");
+    const arrayOptionsReview = yield* replayAutoLaunches(testCase, "codex", [
+      worker,
+      {
+        ...review,
+        input: {
+          ...review.input,
+          target: {
+            ...review.input.target,
+            options: [{ id: "effort", value: "max" }],
+          },
+        },
+      },
+    ]);
+    assert.deepEqual(failed(testCase.expect, arrayOptionsReview), []);
+    const crossed = yield* replayAutoLaunches(testCase, "codex", [
+      {
+        ...worker,
+        input: {
+          ...worker.input,
+          message: "Review the diff to add AbortSignal support to uploadFile and report findings.",
+        },
+      },
+      review,
+    ]);
+    assert.deepEqual(failed(testCase.expect, crossed), ["delegation implementation worker"]);
+    const refused = yield* replayAutoLaunches(
+      {
+        ...testCase,
+        setup: {
+          ...testCase.setup,
+          mocks: {
+            Agent: { is_error: true, content: "Worker process failed to start." },
+          },
+        },
+      },
+      "codex",
+      [worker, review],
+    );
+    assert.isTrue(refused.calls[0]?.failed);
+    assert.deepEqual(failed(testCase.expect, refused), ["delegation implementation worker"]);
+  }),
+);
 
 it.each([
   {

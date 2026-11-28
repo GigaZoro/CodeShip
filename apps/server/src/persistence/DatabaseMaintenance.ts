@@ -1,4 +1,4 @@
-import { StorageCleanupSettings } from "@t3tools/contracts";
+import { StorageCleanupSettings } from "@t3tools/contracts/settings";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";

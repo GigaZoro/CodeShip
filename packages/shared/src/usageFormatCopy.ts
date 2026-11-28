@@ -1,4 +1,4 @@
-import type { UsageSource } from "@t3tools/contracts";
+import type { UsageSource } from "@t3tools/contracts/usage";
 import { msg, t, tn } from "./i18n.ts";
 
 import {

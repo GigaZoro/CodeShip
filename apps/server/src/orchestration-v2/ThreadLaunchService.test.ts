@@ -1,3 +1,21 @@
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  RunId,
+  ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { type ChatAttachment, ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import { ComposerContextId } from "@t3tools/contracts/composerContext";
+import { GitCommandError, TextGenerationError } from "@t3tools/contracts/git";
+import { OrchestrationV2ThreadProjectionJson } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, ServerSettingsError } from "@t3tools/contracts/settings";
+import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
@@ -12,28 +30,6 @@ import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentS
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import { assert, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import {
-  ChatAttachmentId,
-  ComposerContextId,
-  type ChatAttachment,
-  CommandId,
-  DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  GitCommandError,
-  MessageId,
-  RunId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  OrchestrationV2ThreadProjectionJson,
-  type ScheduledTask,
-  ScheduledTaskId,
-  type ServerProvider,
-  ThreadId,
-  TextGenerationError,
-  ServerSettingsError,
-  VcsProcessExitError,
-} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";

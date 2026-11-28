@@ -1,4 +1,3 @@
-import { ServerProviderApiCredit } from "./server.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
@@ -6,12 +5,14 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import { AuthMcpClientAccess } from "./auth.ts";
 import { DelegatedTaskRole } from "./delegatedTaskRole.ts";
 import {
+  clampedPositiveInt,
   ContextTransferId,
   EnvironmentId,
   IsoDateTime,
   MessageId,
   NodeId,
   NonNegativeInt,
+  OrchestratorMcpEnvironmentTarget,
   PositiveInt,
   ProjectId,
   RunId,
@@ -22,6 +23,7 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import { ServerProviderApiCredit } from "./provider.ts";
 import {
   RepoCapExemption,
   RUN_CONDITION_FAILING_STREAK,
@@ -30,7 +32,6 @@ import {
   ScheduledTaskGroupLabel,
   ScheduledTaskFailingCheck,
   ScheduledTaskNoWorkSkip,
-  ScheduledTaskPlacement,
   ScheduledTaskPromptFile,
   ScheduledTaskPromptFilePath,
   ScheduledTaskRecentRunCounts,
@@ -45,6 +46,7 @@ import {
   ScheduledTaskSharedDeletion,
   ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
+import { ScheduledTaskPlacement } from "./settingsPrimitives.ts";
 import { ProviderInteractionMode, ProviderRequestKind, RuntimeMode } from "./providerPolicy.ts";
 import {
   ProviderCreditGrant,
@@ -167,7 +169,7 @@ export const OrchestratorMcpTarget = Schema.Struct({
     EnvironmentId.pipe(
       Schema.annotateEncoded({
         description:
-          "Linked environment to run in. Provider and model default to yours; others come from `orchestrator_capabilities` with this `environmentId`.",
+          "Linked environment to run in. Its delegated-role setting applies when no provider or model is named. Use `orchestrator_capabilities` with this `environmentId` for its catalog.",
       }),
     ),
   ),
@@ -561,27 +563,6 @@ const OrchestratorMcpProjectTarget = Schema.optional(
     }),
   ),
 );
-
-/**
- * A linked environment to act in; the call is forwarded there, under the link's access and the
- * caller's own modes. No description: over forty tools take it, and the orchestration
- * instructions every provider with T3 tools gets explain it once.
- */
-export const OrchestratorMcpEnvironmentTarget = Schema.optional(EnvironmentId);
-
-// Codex hides `minimum` and `maximum` from the model, so a value above the maximum clamps on
-// decode instead of failing the call; pagination returns the rest. Values below 1 still fail:
-// 0 asks for nothing, and answering it with one item would be a different request.
-export const clampedPositiveInt = (maximum: number) =>
-  PositiveInt.pipe(
-    Schema.decodeTo(
-      PositiveInt.check(Schema.isLessThanOrEqualTo(maximum)),
-      SchemaTransformation.transform({
-        decode: (value) => Math.min(value, maximum),
-        encode: (value) => value,
-      }),
-    ),
-  );
 
 export const OrchestratorMcpThreadListInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
@@ -1290,6 +1271,10 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   delegateProviders: Schema.optional(OrchestratorMcpDelegateProviders),
   maxLiveRuns: Schema.optional(OrchestratorMcpMaxLiveRuns),
   capExemption: Schema.optional(Schema.NullOr(RepoCapExemption)),
+  routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)).annotate({
+    description:
+      "Auto routing constraints (`capabilityTier`, `minTier`, `excludeVendorFamily`) when running in Auto mode; ignored for explicit non-Auto model pins. Null clears; omit to keep.",
+  }),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });
 export type OrchestratorMcpScheduleTaskInput = typeof OrchestratorMcpScheduleTaskInput.Type;
@@ -1384,6 +1369,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
   capExemption: Schema.optional(Schema.NullOr(RepoCapExemption)),
+  routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)),
   liveRuns: Schema.optional(NonNegativeInt).annotate({
     description:
       "New-thread repeating task: its runs here that still work, delegated tasks included.",
@@ -1525,6 +1511,7 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
   freshSession: Schema.optional(Schema.Boolean),
   capExemption: OrchestratorMcpScheduleTaskInput.fields.capExemption,
+  routingConstraints: OrchestratorMcpScheduleTaskInput.fields.routingConstraints,
 });
 export type OrchestratorMcpUpdateScheduledTaskInput =
   typeof OrchestratorMcpUpdateScheduledTaskInput.Type;

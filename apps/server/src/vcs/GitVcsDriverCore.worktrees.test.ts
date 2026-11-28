@@ -1,4 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - these fixtures observe native filesystem paths or Node child process behavior directly.
+import type { WorktreeSubmodules } from "@t3tools/contracts/environment";
+import { GitCommandError } from "@t3tools/contracts/git";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
@@ -16,7 +18,6 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { GitCommandError, type WorktreeSubmodules } from "@t3tools/contracts";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import {
   gitErrorLines,

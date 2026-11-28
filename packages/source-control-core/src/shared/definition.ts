@@ -1,14 +1,11 @@
+import { TrimmedNonEmptyString, TrimmedString } from "@t3tools/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import type { PullRequestAction, PullRequestReviewVerdict } from "@t3tools/contracts/pullRequest";
+import { secretSetting, SettingsSecretValue } from "@t3tools/contracts/settingsSecretValue";
 import {
-  type PullRequestAction,
-  type PullRequestReviewVerdict,
-  type RepositoryIdentity,
-  secretSetting,
-  SettingsSecretValue,
-  SourceControlProviderKind,
   type SourceControlProviderInfo,
-  TrimmedNonEmptyString,
-  TrimmedString,
-} from "@t3tools/contracts";
+  SourceControlProviderKind,
+} from "@t3tools/contracts/sourceControl";
 import {
   canonicalRepositoryPath,
   normalizeGitRemoteUrl,

@@ -1,10 +1,10 @@
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import {
-  SourceControlProviderKind,
   type VcsError,
   VcsProcessExitError,
   VcsProcessSpawnError,
   VcsProcessTimeoutError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/vcs";
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
