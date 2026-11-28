@@ -24,9 +24,19 @@ import * as PeerMcpClient from "./PeerMcpClient.ts";
 const DEFAULT_MAX_ACTIVE_IMPLEMENTATION_THREADS_PER_REPO = 4;
 export const REPO_IMPLEMENTATION_CAP_ENV = "T3CODE_REPO_IMPLEMENTATION_CAP";
 const DEFAULT_REPO_CONCURRENCY_PEER_PROBE_TIMEOUT = Duration.millis(1500);
-// A reachable peer whose probe misses keeps its last answer this long, so one slow answer
-// cannot admit launches past the cap; a peer that never answered still counts as 0.
+// A reachable peer whose probe times out keeps its last answer this long, so one slow answer
+// cannot admit launches past the cap; a peer that never answered or refused counts as 0.
 const PEER_COUNT_REUSE_WINDOW = Duration.minutes(10);
+const TRANSIENT_PEER_FAILURE_CODES: ReadonlySet<OrchestratorMcpFailure["code"]> = new Set([
+  "no_answer",
+  "unreachable",
+]);
+
+type PeerProbeOutcome =
+  | { readonly _tag: "answered"; readonly countsByRepo: Readonly<Record<string, number>> }
+  | { readonly _tag: "missed"; readonly transient: boolean };
+const TRANSIENT_MISS: PeerProbeOutcome = { _tag: "missed", transient: true };
+const DEFINITE_MISS: PeerProbeOutcome = { _tag: "missed", transient: false };
 
 export type NonImplementationDelegatedRole = "review" | "research" | "design";
 const NON_IMPLEMENTATION_ROLES: ReadonlySet<string> = new Set<NonImplementationDelegatedRole>([
@@ -220,7 +230,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     EnvironmentId,
     {
       readonly countsByRepo: Readonly<Record<string, number>>;
-      readonly answeredAtNanos: bigint;
+      readonly probeStartedAtNanos: bigint;
     }
   >();
   const peerCountReuseWindowNanos = Duration.toNanosUnsafe(PEER_COUNT_REUSE_WINDOW);
@@ -289,6 +299,71 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       ),
     );
 
+  const probePeer = (
+    client: PeerMcpClient.PeerMcpClient["Service"],
+    environmentId: EnvironmentId,
+  ): Effect.Effect<PeerProbeOutcome> =>
+    client
+      .callIfAvailable({
+        environmentId,
+        tool: "orchestrator_capabilities",
+        arguments: {},
+        limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+        success: Schema.Unknown,
+      })
+      .pipe(
+        Effect.map((response): PeerProbeOutcome => {
+          const countsByRepo = Option.isNone(response)
+            ? undefined
+            : Option.getOrUndefined(decodePeerCapacity(response.value))?.capacity
+                ?.activeImplementationThreadsByRepo;
+          return countsByRepo === undefined ? DEFINITE_MISS : { _tag: "answered", countsByRepo };
+        }),
+        Effect.timeoutOption(probeTimeout),
+        Effect.map(Option.getOrElse(() => TRANSIENT_MISS)),
+        Effect.catch((failure) =>
+          Effect.succeed(
+            TRANSIENT_PEER_FAILURE_CODES.has(failure.code) ? TRANSIENT_MISS : DEFINITE_MISS,
+          ),
+        ),
+        Effect.catchDefect(() => Effect.succeed(DEFINITE_MISS)),
+      );
+
+  const countPeer = Effect.fnUntraced(function* (
+    client: PeerMcpClient.PeerMcpClient["Service"],
+    link: { readonly environmentId: EnvironmentId; readonly label: string },
+    targetKeys: ReadonlyArray<string>,
+  ) {
+    const probeStartedAtNanos = yield* Clock.monotonicTimeNanos;
+    const outcome = yield* probePeer(client, link.environmentId);
+    const last = lastPeerAnswers.get(link.environmentId);
+    if (outcome._tag === "answered") {
+      // Concurrent checks probe the same peer; an answer to an older probe must not win.
+      if (last === undefined || probeStartedAtNanos >= last.probeStartedAtNanos) {
+        lastPeerAnswers.set(link.environmentId, {
+          countsByRepo: outcome.countsByRepo,
+          probeStartedAtNanos,
+        });
+      }
+      return {
+        environmentId: link.environmentId,
+        label: link.label,
+        count: maxRepoCountForKeys(outcome.countsByRepo, targetKeys),
+      } satisfies RepoConcurrencyMachineCount;
+    }
+    if (!outcome.transient) lastPeerAnswers.delete(link.environmentId);
+    const nowNanos = yield* Clock.monotonicTimeNanos;
+    const reusable =
+      outcome.transient &&
+      last !== undefined &&
+      nowNanos - last.probeStartedAtNanos <= peerCountReuseWindowNanos;
+    return {
+      environmentId: link.environmentId,
+      label: reusable ? `${link.label} (last answer)` : link.label,
+      count: reusable ? maxRepoCountForKeys(last.countsByRepo, targetKeys) : 0,
+    } satisfies RepoConcurrencyMachineCount;
+  });
+
   const evaluateForKeys = Effect.fn("RepoConcurrencyAdmission.evaluateForKeys")(function* (
     targetKeys: ReadonlyArray<string>,
     requestedCount: number,
@@ -330,53 +405,16 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           link.status === "reachable" &&
           (Option.isNone(hereEnvironmentId) || link.environmentId !== hereEnvironmentId.value),
       );
+      // A peer that dropped off may come back restarted, so its old answer must not outlive that.
+      for (const link of listed) {
+        if (link.status !== "reachable") lastPeerAnswers.delete(link.environmentId);
+      }
       if (reachablePeers.length === 0) {
         return [] as ReadonlyArray<RepoConcurrencyMachineCount>;
       }
       return yield* Effect.forEach(
         reachablePeers,
-        (link) =>
-          fallbackOnNonInterrupt(
-            peerMcpClient.value
-              .callIfAvailable({
-                environmentId: link.environmentId,
-                tool: "orchestrator_capabilities",
-                arguments: {},
-                limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
-                success: Schema.Unknown,
-              })
-              .pipe(Effect.timeoutOption(probeTimeout), Effect.map(Option.flatten)),
-            () => Option.none(),
-          ).pipe(
-            Effect.flatMap((response) =>
-              Effect.map(Clock.monotonicTimeNanos, (nowNanos): RepoConcurrencyMachineCount => {
-                const countsByRepo = Option.isNone(response)
-                  ? undefined
-                  : Option.getOrUndefined(decodePeerCapacity(response.value))?.capacity
-                      ?.activeImplementationThreadsByRepo;
-                if (countsByRepo !== undefined) {
-                  lastPeerAnswers.set(link.environmentId, {
-                    countsByRepo,
-                    answeredAtNanos: nowNanos,
-                  });
-                  return {
-                    environmentId: link.environmentId,
-                    label: link.label,
-                    count: maxRepoCountForKeys(countsByRepo, targetKeys),
-                  };
-                }
-                const last = lastPeerAnswers.get(link.environmentId);
-                const reusable =
-                  last !== undefined &&
-                  nowNanos - last.answeredAtNanos <= peerCountReuseWindowNanos;
-                return {
-                  environmentId: link.environmentId,
-                  label: link.label,
-                  count: reusable ? maxRepoCountForKeys(last.countsByRepo, targetKeys) : 0,
-                };
-              }),
-            ),
-          ),
+        (link) => countPeer(peerMcpClient.value, link, targetKeys),
         { concurrency: "unbounded" },
       );
     });

@@ -462,7 +462,7 @@ describe("RepoConcurrencyAdmission.check", () => {
   );
 
   it.effect(
-    "fails open for unreachable, self, older, missing-tool, failing, and timed-out peers while still counting healthy peers",
+    "counts 0 for unreachable, self, and never-answered older, missing-tool, failing, and timed-out peers while still counting healthy peers",
     () =>
       Effect.gen(function* () {
         const envOffline = EnvironmentId.make("env:offline");
@@ -532,22 +532,26 @@ describe("RepoConcurrencyAdmission.check", () => {
   );
 
   it.effect(
-    "keeps a peer's last answered count when its probe later misses, until the reuse window passes",
+    "keeps a peer's last answered count when its probe later times out, until the reuse window passes or the peer refuses",
     () =>
       Effect.gen(function* () {
         const stalled = yield* Deferred.make<never>();
-        let answering = true;
+        let peer: "answering" | "stalled" | "refusing" = "answering";
         const layer = makeAdmissionLayer({
           peerLinks: [makeLink(PEER_A_ID, { label: "Zoro-PC" })],
           options: { limit: 4 },
           onPeerCallIfAvailable: () =>
-            answering
+            peer === "answering"
               ? Effect.succeedSome({
                   capacity: {
                     activeImplementationThreadsByRepo: { "github.com/gigazoro/codeship": 3 },
                   },
                 })
-              : Deferred.await(stalled),
+              : peer === "stalled"
+                ? Deferred.await(stalled)
+                : Effect.fail(
+                    new OrchestratorMcpFailure({ code: "capability_denied", message: "revoked" }),
+                  ),
         });
 
         yield* Effect.gen(function* () {
@@ -567,15 +571,24 @@ describe("RepoConcurrencyAdmission.check", () => {
           assert.equal(answered.activeCount, 3);
           assert.isFalse(answered.allowed);
 
-          answering = false;
+          peer = "stalled";
           const missed = yield* checkWithProbeTimeout;
           assert.equal(missed.activeCount, 3);
           assert.isFalse(missed.allowed);
+          assert.equal(missed.breakdown[1]?.label, "Zoro-PC (last answer)");
 
           yield* TestClock.adjust(Duration.minutes(11));
           const expired = yield* checkWithProbeTimeout;
           assert.equal(expired.activeCount, 0);
           assert.isTrue(expired.allowed);
+
+          peer = "answering";
+          yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          peer = "refusing";
+          yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          peer = "stalled";
+          const afterRefusal = yield* checkWithProbeTimeout;
+          assert.equal(afterRefusal.activeCount, 0);
         }).pipe(Effect.provide(layer));
       }),
   );
