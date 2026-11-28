@@ -612,8 +612,12 @@ const make = Effect.gen(function* () {
                     title: parent.thread.title,
                   },
                 },
-                // An old peer must advertise support for a named role or explicitly chosen options.
-                ignorableLaunchArguments,
+                {
+                  // An old peer must advertise support for a named role or explicitly chosen options.
+                  ignorableArguments: ignorableLaunchArguments,
+                  // A resend after the parent moved on still serves the demand it was accepted for.
+                  demandId: accepted.demandId ?? null,
+                },
               );
             const launch = (
               staysAuto

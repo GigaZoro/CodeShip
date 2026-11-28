@@ -25,8 +25,8 @@
 ## 2026-11-28 — Usage from scheduled runs, agent launches and linked machines is charged to the work that caused it
 
 - Every scheduled run (fixed time, interval, one-time, webhook and **Run now**, in a new or a bound thread) now serves a demand of its own, so its model and token use count toward one piece of work. A retry of the same occurrence keeps that demand, and for a task shared to run on one machine, every machine names the same occurrence the same way.
-- Threads that `t3_thread_launch` starts and messages `t3_thread_send` delivers from outside any thread now start a demand of their own. A call from another linked environment's agent carries that agent's demand, so a task it delegates, and the branch name generated for it, are charged to the work that asked for them. A machine still on an older version starts its own demand there instead.
-- A compaction that runs before a thread's prompt cache expires counts toward the work of the run it compacts.
+- Threads that `t3_thread_launch` starts and messages `t3_thread_send` or `t3_thread_send_attachments` delivers from outside any thread now start a demand of their own. A call from another linked environment's agent carries that agent's demand, so a task it delegates, and the branch name generated for it, are charged to the work that asked for them, even when the launch is sent again after the parent moved on. A machine still on an older version starts its own demand there instead.
+- A compaction that runs before a thread's prompt cache expires counts toward the work of the run it compacts, and the message `t3_worktree_handoff` queues to continue in the new worktree counts toward the run that handed off.
 
 ## 2026-11-28 — Open delegated tasks and commands stay visible after compaction
 

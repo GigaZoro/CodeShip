@@ -63,14 +63,18 @@ export class PeerForwarding extends Context.Service<
     /**
      * Runs `tool` in the linked environment `environmentId` with `params`. A
      * `t3_thread_wait` goes in pieces short enough to survive any route.
-     * `ignorableArguments` are as for `PeerMcpClient.call`.
+     * `ignorableArguments` are as for `PeerMcpClient.call`. The work it starts there serves
+     * `demandId` (`null`: none); left out, the demand the caller's run serves now.
      */
     readonly call: <T extends Tool.Any>(
       scope: Scope,
       tool: T,
       environmentId: EnvironmentId,
       params: Tool.Parameters<T>,
-      ignorableArguments?: ReadonlyArray<string>,
+      options?: {
+        readonly ignorableArguments?: ReadonlyArray<string>;
+        readonly demandId?: string | null;
+      },
     ) => Effect.Effect<Tool.Success<T>, OrchestratorMcpFailure>;
     /** `orchestrator_capabilities` there. */
     readonly readCapabilities: (
@@ -147,8 +151,14 @@ const make = Effect.gen(function* () {
     const threadId = scope.thread?.threadId;
     return threadId === undefined
       ? Effect.succeed(scope.client?.demandId)
-      : threads.getThreadRecords(threadId, ["runs"]).pipe(
-          Effect.map((records) => ThreadManagement.latestActiveRun(records)?.demandId ?? undefined),
+      : threads.getThreadShell(threadId).pipe(
+          Effect.flatMap((shell) =>
+            shell === null || shell.activeRunId === null
+              ? Effect.undefined
+              : threads
+                  .getThreadRecords(threadId, ["runs"], { runIds: [shell.activeRunId] })
+                  .pipe(Effect.map((records) => records.runs[0]?.demandId ?? undefined)),
+          ),
           Effect.catch((cause) =>
             Effect.logWarning(
               "Could not read the caller's demand; the linked environment starts its own",
@@ -290,13 +300,8 @@ const make = Effect.gen(function* () {
     Effect.flatMap((enabled) => (enabled ? Effect.void : Effect.fail(linkedEnvironmentsOff))),
   );
 
-  const call: PeerForwarding["Service"]["call"] = (
-    scope,
-    tool,
-    environmentId,
-    params,
-    ignorableArguments,
-  ) => {
+  const call: PeerForwarding["Service"]["call"] = (scope, tool, environmentId, params, options) => {
+    const demandId = options?.demandId;
     const forwarded: Effect.Effect<
       Tool.Success<typeof tool>,
       OrchestratorMcpFailure
@@ -306,16 +311,18 @@ const make = Effect.gen(function* () {
           environmentId,
           params as OrchestratorMcpThreadWaitInput,
         ) as Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure>)
-      : Effect.flatMap(callerDemand(scope), (demandId) =>
-          forward<Tool.Success<typeof tool>>(
-            scope,
-            tool.name,
-            tool.parametersSchema,
-            tool.successSchema,
-            environmentId,
-            params,
-            { ignorableArguments, demandId },
-          ),
+      : Effect.flatMap(
+          demandId === undefined ? callerDemand(scope) : Effect.succeed(demandId ?? undefined),
+          (served) =>
+            forward<Tool.Success<typeof tool>>(
+              scope,
+              tool.name,
+              tool.parametersSchema,
+              tool.successSchema,
+              environmentId,
+              params,
+              { ignorableArguments: options?.ignorableArguments, demandId: served },
+            ),
         );
     return Effect.andThen(requireEnabled, forwarded);
   };

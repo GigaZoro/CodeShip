@@ -80,7 +80,16 @@ export const layer = McpToolAccess.toLayer(
                   threadId: projection.thread.id,
                   commandId,
                   messageId,
-                  ...(caller === undefined ? {} : { senderThreadId: caller.id }),
+                  ...(caller === undefined
+                    ? {
+                        demandId: McpInvocationContext.demandWithoutCaller(
+                          context.scope,
+                          "thread-send-attachments",
+                          projection.thread.id,
+                          messageId,
+                        ),
+                      }
+                    : { senderThreadId: caller.id }),
                   text: input.message ?? "",
                   attachments,
                   mode: "auto",

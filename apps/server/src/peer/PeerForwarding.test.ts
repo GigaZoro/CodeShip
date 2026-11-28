@@ -317,26 +317,26 @@ const makeLaptop = Effect.gen(function* () {
                   threadId,
                   threadId === ThreadId.make("thread:laptop-plan")
                     ? { runtimeMode: "full-access", interactionMode: "plan" }
-                    : { runtimeMode: "full-access" },
+                    : { runtimeMode: "full-access", activeRunId: RunId.make("run:laptop-full") },
                 ),
           ),
         getProjectThreadRecords: ({ threadId }) =>
           Effect.succeed({
             thread: liveThreadShell(threadId, { runtimeMode: "full-access" }),
           } as never),
-        getThreadRecords: (threadId) =>
+        getThreadRecords: (threadId, _fields, filter) =>
           Effect.succeed({
-            runs:
-              threadId === ThreadId.make("thread:laptop-full")
-                ? [
-                    {
-                      id: RunId.make("run:laptop-full"),
-                      ordinal: 1,
-                      status: "running",
-                      demandId: laptopDemand,
-                    },
-                  ]
-                : [],
+            runs: (threadId === ThreadId.make("thread:laptop-full")
+              ? [
+                  {
+                    id: RunId.make("run:laptop-full"),
+                    ordinal: 1,
+                    status: "running",
+                    demandId: laptopDemand,
+                  },
+                ]
+              : []
+            ).filter((run) => filter?.runIds?.includes(run.id) ?? true),
           } as never),
       }),
     ),

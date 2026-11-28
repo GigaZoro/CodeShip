@@ -220,6 +220,14 @@ const make = Effect.gen(function* () {
     }
 
     const ids = yield* handoffIds(scope);
+    // Binding can detach and stop the calling run, so its continuation names that run first.
+    const callingShell =
+      input.continuationPrompt === undefined
+        ? null
+        : yield* threadManagement
+            .getThreadShell(scope.thread.threadId)
+            .pipe(asOperationFailed(`Unable to read thread ${scope.thread.threadId}`));
+    const callingRunId = callingShell?.activeRunId ?? null;
 
     // Mask interruption after worktree creation through setup; binding can detach and interrupt the caller.
     return yield* Effect.uninterruptibleMask((restore) =>
@@ -315,6 +323,7 @@ const make = Effect.gen(function* () {
                     text: input.continuationPrompt,
                     attachments: [],
                     mode: "queue",
+                    ...(callingRunId === null ? {} : { demandSourceRunId: callingRunId }),
                     createdBy: "agent",
                     creationSource: "mcp",
                   })
