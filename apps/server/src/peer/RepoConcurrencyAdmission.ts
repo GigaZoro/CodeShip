@@ -329,7 +329,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         Effect.catchDefect(() => Effect.succeed(DEFINITE_MISS)),
       );
 
-  const countPeer = Effect.fnUntraced(function* (
+  const countPeer = Effect.fn("RepoConcurrencyAdmission.countPeer")(function* (
     client: PeerMcpClient.PeerMcpClient["Service"],
     link: { readonly environmentId: EnvironmentId; readonly label: string },
     targetKeys: ReadonlyArray<string>,
@@ -337,9 +337,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const probeStartedAtNanos = yield* Clock.monotonicTimeNanos;
     const outcome = yield* probePeer(client, link.environmentId);
     const last = lastPeerAnswers.get(link.environmentId);
+    // Concurrent checks probe the same peer; an older probe's outcome must not replace a newer one.
+    const newest = last === undefined || probeStartedAtNanos >= last.probeStartedAtNanos;
     if (outcome._tag === "answered") {
-      // Concurrent checks probe the same peer; an answer to an older probe must not win.
-      if (last === undefined || probeStartedAtNanos >= last.probeStartedAtNanos) {
+      if (newest) {
         lastPeerAnswers.set(link.environmentId, {
           countsByRepo: outcome.countsByRepo,
           probeStartedAtNanos,
@@ -351,7 +352,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         count: maxRepoCountForKeys(outcome.countsByRepo, targetKeys),
       } satisfies RepoConcurrencyMachineCount;
     }
-    if (!outcome.transient) lastPeerAnswers.delete(link.environmentId);
+    if (!outcome.transient && newest) lastPeerAnswers.delete(link.environmentId);
     const nowNanos = yield* Clock.monotonicTimeNanos;
     const reusable =
       outcome.transient &&

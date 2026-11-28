@@ -537,8 +537,9 @@ describe("RepoConcurrencyAdmission.check", () => {
       Effect.gen(function* () {
         const stalled = yield* Deferred.make<never>();
         let peer: "answering" | "stalled" | "refusing" = "answering";
+        const links = [makeLink(PEER_A_ID, { label: "Zoro-PC" })];
         const layer = makeAdmissionLayer({
-          peerLinks: [makeLink(PEER_A_ID, { label: "Zoro-PC" })],
+          peerLinks: links,
           options: { limit: 4 },
           onPeerCallIfAvailable: () =>
             peer === "answering"
@@ -585,10 +586,68 @@ describe("RepoConcurrencyAdmission.check", () => {
           peer = "answering";
           yield* admission.check({ projectId: TARGET_PROJECT_ID });
           peer = "refusing";
-          yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          const refused = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          assert.equal(refused.activeCount, 0);
           peer = "stalled";
           const afterRefusal = yield* checkWithProbeTimeout;
           assert.equal(afterRefusal.activeCount, 0);
+
+          peer = "answering";
+          yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          links[0] = makeLink(PEER_A_ID, { label: "Zoro-PC", status: "unreachable" });
+          yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          links[0] = makeLink(PEER_A_ID, { label: "Zoro-PC" });
+          peer = "stalled";
+          const afterRestart = yield* checkWithProbeTimeout;
+          assert.equal(afterRestart.activeCount, 0);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "an answer or refusal to an older concurrent probe does not replace a newer probe's answer",
+    () =>
+      Effect.gen(function* () {
+        const stalled = yield* Deferred.make<never>();
+        const answer = (count: number) =>
+          Effect.succeedSome({
+            capacity: {
+              activeImplementationThreadsByRepo: { "github.com/gigazoro/codeship": count },
+            },
+          });
+        const probes: Array<() => Effect.Effect<Option.Option<unknown>, OrchestratorMcpFailure>> =
+          [];
+        const layer = makeAdmissionLayer({
+          peerLinks: [makeLink(PEER_A_ID)],
+          onPeerCallIfAvailable: () => probes.shift()?.() ?? Deferred.await(stalled),
+        });
+
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const check = admission.check({ projectId: TARGET_PROJECT_ID });
+          const raceOlderProbe = (
+            older: Effect.Effect<Option.Option<unknown>, OrchestratorMcpFailure>,
+            newerCount: number,
+          ) =>
+            Effect.gen(function* () {
+              const releaseOlder = yield* Deferred.make<void>();
+              probes.push(() => Deferred.await(releaseOlder).pipe(Effect.andThen(older)));
+              const olderCheck = yield* check.pipe(Effect.forkChild);
+              yield* TestClock.adjust(Duration.millis(1));
+              probes.push(() => answer(newerCount));
+              yield* check;
+              yield* Deferred.succeed(releaseOlder, undefined);
+              yield* Fiber.join(olderCheck);
+              const fiber = yield* check.pipe(Effect.forkChild);
+              yield* TestClock.adjust(Duration.millis(1500));
+              return (yield* Fiber.join(fiber)).activeCount;
+            });
+
+          assert.equal(yield* raceOlderProbe(answer(3), 2), 2);
+          const revoked = Effect.fail(
+            new OrchestratorMcpFailure({ code: "capability_denied", message: "revoked" }),
+          );
+          assert.equal(yield* raceOlderProbe(revoked, 1), 1);
         }).pipe(Effect.provide(layer));
       }),
   );
