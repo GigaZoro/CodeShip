@@ -78,3 +78,13 @@ Preserve the full delivery ref and verify that it contains the delivered tip. Ke
 ## 8. Report and settle
 
 Report the landed SHA and title, the requested checks and their observed results, the Windows check's result, and the disposition of any checkout or topic branch. When the full request is complete, settle this thread with `t3_thread_organize` using action `settle` and no `threadId`, if available. Honor an explicit request to close the thread.
+
+## Stack: a Story's Tasks in one landing
+
+Grouped work, a Story with several Tasks, lands as one linear stack from one integrator chat, never through a shared feature branch. A feature branch adds lease and hook surface, loses the release worktree's ancestry when squashed, and saves no checks. `land` pushes the whole stack in one fast-forward (`landing-turn.land.test.cjs`, "a stack of three commits").
+
+- **One commit per Task.** Each Task's commit carries its own dated entry in `docs/release-notes.md` and `AB#<id>` in its subject, so each Task's change and SHA stand alone.
+- **Children only commit.** A delegated child commits its Task on its own branch and never lands it. The integrator cherry-picks the children's commits in Predecessor order, so each builds on the Tasks it needs.
+- **Test between Tasks, check once.** After each cherry-pick, run the targeted tests for that Task (`vp test run <files>`). Run `vp run check:changed` and `land` (step 5) once, for the whole stack.
+- **Drop a Task that fails twice.** When a Task's commit fails its tests or checks a second time, drop it from the stack (`git rebase --onto <commit>^ <commit>`), and drop the Tasks that name it as their Predecessor with it. Set each dropped Task back to New with the failure: `node ~/.agents/tools/long-term-fix.mjs set <id> New --comment "<failure>"`. Land the rest.
+- **Close each Task with its landed SHA.** Once the stack is on main, close each landed Task with the SHA of its own commit there: `node ~/.agents/tools/long-term-fix.mjs set <id> Closed --comment "<sha on main> <checks>"`.

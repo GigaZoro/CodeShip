@@ -492,6 +492,51 @@ test("a landing and a push of a commit checked elsewhere each move main and give
   }
 });
 
+test("a stack of three commits rebases onto a main that moved and lands whole, in order, in one push", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    const transactions = logTransactions(origin);
+    const tasks = ["task-1.txt", "task-2.txt", "task-3.txt"];
+    for (const task of tasks) commit(dir, task);
+    const mover = clone("mover");
+    commit(mover, "moved.txt");
+    git(mover, "push", "-q", "origin", "HEAD:main");
+    const moved = git(mover, "rev-parse", "HEAD");
+
+    assert.equal((await land({ cwd: dir, remote: origin, check: () => true })).status, "rebased");
+    assert.equal((await land({ cwd: dir, remote: origin, check: () => true })).status, "landed");
+
+    const head = git(dir, "rev-parse", "HEAD");
+    assert.equal(git(origin, "rev-parse", "main"), head);
+    assert.deepEqual(
+      git(origin, "log", "--format=%s", "--reverse", `${moved}..main`).split("\n"),
+      tasks,
+    );
+    assert.equal(git(origin, "rev-list", "--merges", `${moved}..main`), "");
+    // One transaction moves main from where the mover left it to the stack's tip and gives the turn back.
+    const pushes = transactions().filter((updates) =>
+      updates.some(({ ref }) => ref === "refs/heads/main"),
+    );
+    assert.deepEqual(
+      pushes
+        .at(-1)
+        .filter(({ ref }) => ref !== "HEAD")
+        .map(({ oldSha, newSha, ref }) => [
+          ref,
+          ref === LEASE_REF ? newSha : `${oldSha}..${newSha}`,
+        ])
+        .sort(),
+      [
+        [LEASE_REF, ZERO],
+        ["refs/heads/main", `${moved}..${head}`],
+      ],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a landing's git calls leave the event loop free, so its renewals run while it rebases", async () => {
   const { root, origin, git, clone, commit } = setup();
   let renew;
