@@ -1,3 +1,7 @@
+## 2026-11-28 — Upgrade Vite+ to 1.8.0 so Windows cached checks stop crashing Git Bash
+
+- Maintainers: upgraded `vite-plus` from `1.4.0` to `1.8.0` (with `@voidzero-dev/vite-plus-core@8.3.8001` and `@vitest/browser-playwright@5.1.1`), picking up the `vite-task` / `fspy` Windows shared-memory fix so cached `check:changed` test runs no longer crash Git for Windows `sh.exe` with `MapViewOfFileEx 'shared.5' Win32 error 487`.
+
 ## 2026-11-28 — Test checks on Windows no longer fail every local git push
 
 - On Windows, `vp run check:changed` and `vp run test:cached` failed every test that pushes to a local repository, for example 92 of the 119 tests in `GitManager.test.ts`, with `Could not read from remote repository`. Vite+'s file tracker, which a cached test group runs under, crashes Git for Windows' `sh`, and git runs a local push through `sh`. Test groups now run uncached on Windows, so a rerun there repeats every group. Other systems keep their cache. A check whose output goes to a log or pipe now passes `NO_COLOR` and drops an inherited `FORCE_COLOR`, so Windows logs no longer fill with color codes. A test there may take 180 s instead of 60 s, because a fixture test that runs whole checks now runs each of their test groups too. No change to the app.
