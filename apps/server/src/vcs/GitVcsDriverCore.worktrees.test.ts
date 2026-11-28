@@ -40,6 +40,7 @@ import {
 import {
   layerServerConfig,
   layerTest,
+  makeFailedGitHandle,
   makeSuccessfulHandle,
   makeTmpDir,
   writeTextFile,
@@ -498,6 +499,107 @@ it.layer(layerTest)("Git worktree creation", (it) => {
           `refs/remotes/origin/${initialBranch}`,
         );
       }
+    }),
+  );
+
+  const siblingRegistrationFailure = (commonDir: string) =>
+    "Preparing worktree (checking out 'feature/racing')\n" +
+    `fatal: failed to read ${commonDir}: Undefined error: 0`;
+
+  // Raced adds on one repository fail at random; each case fails one attempt on purpose.
+  const raceOnce = (
+    matches: (args: ReadonlyArray<string>) => boolean,
+    stderr: string,
+    beforeFailing: Effect.Effect<void> = Effect.void,
+  ) =>
+    Effect.gen(function* () {
+      const spawned = yield* Ref.make(0);
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const spawner = ChildProcessSpawner.make((command) =>
+        ChildProcess.isStandardCommand(command) && matches(command.args)
+          ? Ref.updateAndGet(spawned, (count) => count + 1).pipe(
+              Effect.flatMap((count) =>
+                count === 1
+                  ? beforeFailing.pipe(Effect.as(makeFailedGitHandle(stderr)))
+                  : delegate.spawn(command),
+              ),
+            )
+          : delegate.spawn(command),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+      return { driver, spawned };
+    });
+  const isWorktreeAdd = (args: ReadonlyArray<string>) =>
+    args.includes("worktree") && args.includes("add");
+
+  it.effect.each([
+    ".git/worktrees/sibling/commondir",
+    "/Users/alice/My Repo/.git/worktrees/sibling with space/commondir",
+    String.raw`C:\Users\alice\repo\.git\worktrees\sibling\gitdir`,
+  ])("repeats a worktree add that died on sibling %s Git was still registering", (commonDir) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["branch", "feature/racing"]);
+      const path = yield* Path.Path;
+      const { driver, spawned } = yield* raceOnce(
+        isWorktreeAdd,
+        siblingRegistrationFailure(commonDir),
+      );
+      const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "racing");
+
+      // The retry waits on the real clock.
+      yield* TestClock.withLive(
+        driver.createWorktree({ cwd, path: worktreePath, refName: "feature/racing" }),
+      );
+
+      assert.equal(yield* Ref.get(spawned), 2);
+      assert.equal(yield* git(worktreePath, ["branch", "--show-current"]), "feature/racing");
+    }),
+  );
+
+  it.effect("keeps the failure of a worktree add whose checkout Git had already created", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["branch", "feature/racing"]);
+      const path = yield* Path.Path;
+      const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "racing");
+      // A post-checkout hook that lists worktrees hits the race after the checkout exists.
+      const { driver, spawned } = yield* raceOnce(
+        isWorktreeAdd,
+        siblingRegistrationFailure(".git/worktrees/sibling/commondir"),
+        Effect.sync(() => NodeFS.mkdirSync(worktreePath, { recursive: true })),
+      );
+
+      const error = yield* TestClock.withLive(
+        driver.createWorktree({ cwd, path: worktreePath, refName: "feature/racing" }),
+      ).pipe(Effect.flip);
+
+      assert.equal(yield* Ref.get(spawned), 1);
+      assert.equal(error.reason, "worktree_registration_incomplete");
+    }),
+  );
+
+  it.effect("does not repeat another command that died on a sibling worktree", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const args = ["worktree", "add", "-b", "feature/racing", "../racing"];
+      const { driver, spawned } = yield* raceOnce(
+        (commandArgs) => commandArgs.join(" ") === args.join(" "),
+        siblingRegistrationFailure(".git/worktrees/sibling/commondir"),
+      );
+
+      const error = yield* TestClock.withLive(
+        driver.execute({ operation: "test.addWorktree", cwd, args }),
+      ).pipe(Effect.flip);
+
+      assert.equal(yield* Ref.get(spawned), 1);
+      assert.equal(error.reason, "worktree_registration_incomplete");
     }),
   );
 

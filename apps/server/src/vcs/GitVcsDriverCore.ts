@@ -482,8 +482,8 @@ function gitCommandContext(
 }
 
 // Stderr can echo credentials from argv/URLs; classify fixed patterns without exposing matched text.
-const CONFIG_UNREADABLE_RETRIES = 10;
-const CONFIG_UNREADABLE_RETRY_DELAY = "50 millis";
+const TRANSIENT_FAILURE_RETRIES = 10;
+const TRANSIENT_FAILURE_RETRY_DELAY = "50 millis";
 
 const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFailureReason]> = [
   [/would clobber existing tag/i, "tag_would_be_clobbered"],
@@ -494,6 +494,12 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
   // On Windows a reader that opens .git/config while another git renames config.lock over it
   // gets an access error instead of ENOENT. Git dies before it acts, so repeating is safe.
   [/unknown error occurred while reading the configuration files/i, "config_unreadable"],
+  // Git (seen on 2.39) lists every worktree to refuse a branch checked out twice, and dies on
+  // one a parallel `worktree add` is still registering. It dies before creating anything.
+  [
+    /^fatal: failed to read (?:[^\r\n]*[\\/])?worktrees[\\/][^\\/\r\n]+[\\/](?:commondir|gitdir)\b/im,
+    "worktree_registration_incomplete",
+  ],
   [
     /(?:authentication failed|could not read Username|could not read Password|permission denied \([a-z-]+(?:,[a-z-]+)*\)|permission denied, please try again)/i,
     "authentication_failed",
@@ -532,6 +538,8 @@ const GIT_FAILURE_REASON_DETAILS: Partial<Record<GitCommandFailureReason, string
     "Another Git process kept the repository's config locked. Wait for it to finish, then retry.",
   config_unreadable:
     "Git could not read the repository's config while another Git process replaced it. Retry.",
+  worktree_registration_incomplete:
+    "Git refused while another worktree of this repository was still being created. Retry.",
 };
 
 function gitFailureDetail(reason: GitCommandFailureReason | null): string {
@@ -1449,9 +1457,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // Git reads its config before doing anything, so a command that died reading it did nothing.
   const executeRetryingUnreadableConfig = (
     input: GitVcsDriver.ExecuteGitInput,
-    attemptsLeft = CONFIG_UNREADABLE_RETRIES,
+    attemptsLeft = TRANSIENT_FAILURE_RETRIES,
   ): ReturnType<GitVcsDriver.GitVcsDriver["Service"]["execute"]> => {
-    const again = Effect.sleep(CONFIG_UNREADABLE_RETRY_DELAY).pipe(
+    const again = Effect.sleep(TRANSIENT_FAILURE_RETRY_DELAY).pipe(
       Effect.andThen(
         Effect.suspend(() => executeRetryingUnreadableConfig(input, attemptsLeft - 1)),
       ),
@@ -4637,7 +4645,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { concurrency: "unbounded" },
     );
     const checkoutWorkers = configuredCheckoutWorkers ?? "0";
-    yield* executeGitWithStableDiagnostics(
+    const addCheckout = executeGitWithStableDiagnostics(
       "GitVcsDriver.createWorktree",
       input.cwd,
       ["-c", `checkout.workers=${checkoutWorkers}`, ...args],
@@ -4662,6 +4670,33 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           : {}),
       },
     );
+    // Git can die listing a sibling worktree another `worktree add` is still registering. That
+    // add created nothing, so it is repeated; a checkout already on disk means Git got further
+    // (a post-checkout hook can hit the same race) and its failure stands.
+    const addCheckoutRetryingSiblingRegistration = (
+      attemptsLeft: number,
+    ): Effect.Effect<unknown, GitCommandError> =>
+      addCheckout.pipe(
+        Effect.catchIf(
+          (error) => attemptsLeft > 0 && error.reason === "worktree_registration_incomplete",
+          (error) =>
+            fileSystem.exists(worktreePath).pipe(
+              Effect.orElseSucceed(() => true),
+              Effect.flatMap((checkoutExists) =>
+                checkoutExists
+                  ? Effect.fail(error)
+                  : Effect.sleep(TRANSIENT_FAILURE_RETRY_DELAY).pipe(
+                      Effect.andThen(
+                        Effect.suspend(() =>
+                          addCheckoutRetryingSiblingRegistration(attemptsLeft - 1),
+                        ),
+                      ),
+                    ),
+              ),
+            ),
+        ),
+      );
+    yield* addCheckoutRetryingSiblingRegistration(TRANSIENT_FAILURE_RETRIES);
 
     if (options?.releasedFamily) {
       const cwd = worktreePath;
