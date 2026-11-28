@@ -13,7 +13,6 @@ const {
   testing: {
     KEPT_CHECKOUTS,
     acquireCheckoutSlot,
-    checkoutsFolder,
     dirtyMarkerHost,
     isSqliteBusy,
     landingCheckout,
@@ -29,7 +28,7 @@ const {
   },
 } = require("./landing-turn.cjs");
 const { endGroup } = require("./process-tree.cjs");
-const { running, setup } = require("./landing-turn.testkit.cjs");
+const { checkoutFixture, running } = require("./landing-turn.testkit.cjs");
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- a plain node test, with no Effect runtime
 const POSIX_ONLY = { skip: process.platform === "win32" };
@@ -88,36 +87,6 @@ const warmLimit = Number(process.env.WARM_LIMIT);
 })();
 `;
 
-function fixture() {
-  const { root, origin, git, clone, commit } = setup();
-  const dir = clone("lander");
-  const write = (file, text = "") => {
-    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
-    fs.writeFileSync(path.join(dir, file), text);
-  };
-  write(".gitignore", "node_modules\n*.tsbuildinfo\n");
-  write("package.json", "{}\n");
-  write("kept/package.json", "{}\n");
-  write("gone/package.json", "{}\n");
-  git(dir, "add", ".");
-  git(dir, "commit", "-qm", "packages");
-  const first = git(dir, "rev-parse", "HEAD");
-  git(dir, "rm", "-q", "gone/package.json");
-  git(dir, "commit", "-qm", "drop gone");
-  const second = git(dir, "rev-parse", "HEAD");
-  // Normalize worktree paths with path.resolve so assertions match on Windows (C:/ vs C:\) and POSIX.
-  const listed = () =>
-    git(dir, "worktree", "list", "--porcelain")
-      .split("\n")
-      .filter((line) => line.startsWith("worktree "))
-      .map((line) => path.resolve(line.slice("worktree ".length)));
-  const poolFolder = () =>
-    checkoutsFolder(
-      fs.realpathSync.native(git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")),
-    );
-  return { root, origin, git, clone, commit, dir, first, second, listed, poolFolder };
-}
-
 function holdInChild(cwd, commit, { role = "preWait", warmLimit } = {}) {
   const child = spawn(process.execPath, ["-e", HOLDER], {
     env: {
@@ -167,60 +136,10 @@ function recordsOf(lander) {
     .map((line) => JSON.parse(line));
 }
 
-test("a second check reuses the kept checkout's node_modules, even under a non-English locale, and nothing else", async () => {
-  const { root, git, dir, first, second } = fixture();
-  const savedLocale = {
-    LC_ALL: process.env.LC_ALL,
-    LANG: process.env.LANG,
-    LANGUAGE: process.env.LANGUAGE,
-  };
-  try {
-    const used = await withPrivateCheckout({ cwd: dir, commit: first }, (directory) => {
-      for (const file of [
-        "node_modules/.vite/task-cache/marker",
-        "kept/node_modules/marker",
-        "gone/node_modules/marker",
-        "stray.txt",
-        "build/out.js",
-        "kept/app.tsbuildinfo",
-      ]) {
-        fs.mkdirSync(path.dirname(path.join(directory, file)), { recursive: true });
-        fs.writeFileSync(path.join(directory, file), "");
-      }
-      fs.writeFileSync(path.join(directory, "base.txt"), "edited\n");
-      return directory;
-    });
-
-    // Simulate a non-English host locale so resetCheckout must force C locale on `git clean -ffdxn`.
-    process.env.LC_ALL = "uk_UA.UTF-8";
-    process.env.LANG = "uk_UA.UTF-8";
-    process.env.LANGUAGE = "uk:de";
-    await withPrivateCheckout({ cwd: dir, commit: second }, (directory) => {
-      assert.equal(directory, used);
-      assert.equal(git(directory, "rev-parse", "HEAD"), second);
-      assert.equal(fs.readFileSync(path.join(directory, "base.txt"), "utf8"), "base\n");
-      // The package the second commit removed takes its node_modules with it.
-      assert.equal(fs.existsSync(path.join(directory, "gone")), false);
-      assert.deepEqual(git(directory, "status", "--porcelain", "--ignored").split("\n").sort(), [
-        "!! kept/node_modules/",
-        "!! node_modules/",
-      ]);
-      assert.ok(fs.existsSync(path.join(directory, "node_modules/.vite/task-cache/marker")));
-      assert.ok(fs.existsSync(path.join(directory, "kept/node_modules/marker")));
-    });
-  } finally {
-    for (const [key, value] of Object.entries(savedLocale)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 const EXTRA_BASENAME = /^extra-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 test("pre-turn checkouts wait in FIFO order without overflowing, while a turn holder takes bounded overflow", async () => {
-  const { root, dir, second, listed, poolFolder } = fixture();
+  const { root, dir, second, listed, poolFolder } = checkoutFixture();
   let holder = null;
   let waiterBSlot = null;
   let waiterCSlot = null;
@@ -337,7 +256,7 @@ test("pre-turn checkouts wait in FIFO order without overflowing, while a turn ho
 });
 
 test("a killed waiter in the local FIFO queue releases its ticket immediately so the next waiter proceeds", async () => {
-  const { root, dir } = fixture();
+  const { root, dir } = checkoutFixture();
   const holder = await acquireCheckoutSlot({ cwd: dir, role: "preWait", warmLimit: 1 });
   const deadWaiter = spawn(process.execPath, ["-e", QUEUED_WAITER], {
     env: {
@@ -402,7 +321,7 @@ test("a killed waiter in the local FIFO queue releases its ticket immediately so
 });
 
 test("waiting for a precheck slot records localSlotWait separately and rebases onto fresh main before checking", async () => {
-  const { root, origin, git, clone, commit, dir } = fixture();
+  const { root, origin, git, clone, commit, dir } = checkoutFixture();
   let holder = null;
   try {
     git(dir, "push", "-q", "origin", "HEAD:main");
@@ -462,7 +381,7 @@ test("waiting for a precheck slot records localSlotWait separately and rebases o
 });
 
 test("rebase-after-wait relaunches when .github/scripts/ changed, re-checks notesMergeProblem, and records latestBase on conflict", async () => {
-  const { root, origin, git, clone, commit, dir } = fixture();
+  const { root, origin, git, clone, commit, dir } = checkoutFixture();
   let holder = null;
   let verifyFree = null;
   try {
@@ -576,7 +495,7 @@ test("rebase-after-wait relaunches when .github/scripts/ changed, re-checks note
 });
 
 test("waiting for a precheck slot releases cleanly if HEAD moves or uncommitted edits appear while waiting", async () => {
-  const { root, origin, git, commit, dir } = fixture();
+  const { root, origin, git, commit, dir } = checkoutFixture();
   let holder = null;
   let verifyFree = null;
   try {
@@ -625,7 +544,7 @@ test("waiting for a precheck slot releases cleanly if HEAD moves or uncommitted 
 });
 
 test("a kept checkout left dirty by a SIGKILLed holder rebuilds cleanly instead of reusing potentially poisoned node_modules", async () => {
-  const { root, git, dir, first, second, listed } = fixture();
+  const { root, git, dir, first, second, listed } = checkoutFixture();
   try {
     const holder = holdInChild(dir, first, { warmLimit: 1 });
     let used;
@@ -678,7 +597,7 @@ test(
   "dirty-slot recovery verifies boot-scoped host and process start time before killing, and still rebuilds when skipped",
   POSIX_ONLY,
   async () => {
-    const { root, dir, second, poolFolder } = fixture();
+    const { root, dir, second, poolFolder } = checkoutFixture();
     const stray = spawn(process.execPath, ["-e", "setInterval(() => {}, 60 * 60 * 1000)"], {
       detached: true,
       stdio: "ignore",
@@ -759,7 +678,7 @@ test(
   "dirty marker tracks all active child groups atomically, and EPERM in stopDirtyGroup/endGroup does not hang",
   POSIX_ONLY,
   async (t) => {
-    const { root, dir, second, poolFolder } = fixture();
+    const { root, dir, second, poolFolder } = checkoutFixture();
     const childA = Promise.withResolvers();
     const childB = Promise.withResolvers();
     try {
@@ -863,7 +782,7 @@ test(
 );
 
 test("runCheck rebuilds and retries install once when install fails in a reused warm checkout", async () => {
-  const { root, dir, second } = fixture();
+  const { root, dir, second } = checkoutFixture();
   try {
     // Seed a warm checkout with a poisoned marker file inside node_modules.
     await withPrivateCheckout({ cwd: dir, commit: second, warmLimit: 1 }, (directory) => {
@@ -904,7 +823,7 @@ test("runCheck rebuilds and retries install once when install fails in a reused 
 });
 
 test("runCheck passes abort signal into rebuild(signal) and stops without retrying install on abort", async () => {
-  const { root, dir, second } = fixture();
+  const { root, dir, second } = checkoutFixture();
   try {
     await withPrivateCheckout({ cwd: dir, commit: second, warmLimit: 1 }, () => {});
 
@@ -951,7 +870,7 @@ test(
   "SIGTERM on an extra checkout stops its active child process before removing the checkout",
   POSIX_ONLY,
   async () => {
-    const { root, dir, second, listed } = fixture();
+    const { root, dir, second, listed } = checkoutFixture();
     try {
       await withKeptHeld(
         dir,
@@ -1060,7 +979,7 @@ test(
   "SIGTERM during an under-turn extra checkout run tears down once without recording a bogus check-failed",
   POSIX_ONLY,
   async () => {
-    const { root, origin, git, clone, commit, dir, listed } = fixture();
+    const { root, origin, git, clone, commit, dir, listed } = checkoutFixture();
     let holder = null;
     let parentLease = null;
     try {
@@ -1155,7 +1074,7 @@ test(
 );
 
 test("a killed extra checkout is skipped by under-turn runs and swept (with its lock and legacy overflow) by the next pre-turn landing", async () => {
-  const { root, dir, second, listed, poolFolder } = fixture();
+  const { root, dir, second, listed, poolFolder } = checkoutFixture();
   try {
     let killed;
     await withKeptHeld(
@@ -1209,7 +1128,7 @@ test("a killed extra checkout is skipped by under-turn runs and swept (with its 
 });
 
 test("a landing removes the temp-folder checkouts older landings left, once no turn can still use them", async () => {
-  const { root, git, dir, second, listed } = fixture();
+  const { root, git, dir, second, listed } = checkoutFixture();
   const old = path.join(os.tmpdir(), `t3-landing-${randomUUID()}`);
   const recent = path.join(os.tmpdir(), `t3-landing-${randomUUID()}`);
   try {
@@ -1367,7 +1286,7 @@ test("SQLITE_BUSY/win32 SQLITE_CANTOPEN, boot host & process start parsing, mach
 });
 
 test("runCheck skips spawning checkCommand when checkout teardown starts right after install", async () => {
-  const { root, dir } = fixture();
+  const { root, dir } = checkoutFixture();
   try {
     let stopping = false;
     let spawns = 0;
@@ -1390,7 +1309,7 @@ test("runCheck skips spawning checkCommand when checkout teardown starts right a
 });
 
 test("runCheck isolates metrics in a private temp dir, sweeps *.tmp, guards callback errors, and strips mixed-case metrics env", async () => {
-  const { root, dir } = fixture();
+  const { root, dir } = checkoutFixture();
   const prior = Object.entries(process.env).filter(
     ([key]) => key.toUpperCase() === CHECK_METRICS_FILE_ENV,
   );

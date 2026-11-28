@@ -5,7 +5,10 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 
-const { LEASE_REF } = require("./landing-turn.cjs");
+const {
+  LEASE_REF,
+  testing: { checkoutsFolder },
+} = require("./landing-turn.cjs");
 
 // `land` runs git itself, so its rebase needs an identity on a runner without one. A hook exports GIT_DIR
 // and GIT_INDEX_FILE. Git for Windows opens /dev/null, not os.devNull (\\.\nul).
@@ -396,7 +399,39 @@ done
   return { ...env, cloneGated, commitChange, readMainPushes };
 }
 
+/** A lander clone whose second commit removes the `gone` package, for tests of kept warm checkouts. */
+function checkoutFixture() {
+  const { root, origin, git, clone, commit } = setup();
+  const dir = clone("lander");
+  const write = (file, text = "") => {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), text);
+  };
+  write(".gitignore", "node_modules\n*.tsbuildinfo\n");
+  write("package.json", "{}\n");
+  write("kept/package.json", "{}\n");
+  write("gone/package.json", "{}\n");
+  git(dir, "add", ".");
+  git(dir, "commit", "-qm", "packages");
+  const first = git(dir, "rev-parse", "HEAD");
+  git(dir, "rm", "-q", "gone/package.json");
+  git(dir, "commit", "-qm", "drop gone");
+  const second = git(dir, "rev-parse", "HEAD");
+  // Normalize worktree paths with path.resolve so assertions match on Windows (C:/ vs C:\) and POSIX.
+  const listed = () =>
+    git(dir, "worktree", "list", "--porcelain")
+      .split("\n")
+      .filter((line) => line.startsWith("worktree "))
+      .map((line) => path.resolve(line.slice("worktree ".length)));
+  const poolFolder = () =>
+    checkoutsFolder(
+      fs.realpathSync.native(git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")),
+    );
+  return { root, origin, git, clone, commit, dir, first, second, listed, poolFolder };
+}
+
 module.exports = {
+  checkoutFixture,
   QUEUE_PREFIX,
   ELSEWHERE,
   ZERO,
