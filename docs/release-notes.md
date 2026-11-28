@@ -1,3 +1,7 @@
+## 2026-11-29 — Usage-limit alerts name the machine
+
+- With more than one machine connected, usage-limit and provider-outage alerts in the sidebar, composer, toasts and notifications now name the machine whose accounts ran out, such as "Claude on Work PC usage limit · 7 threads stopped", since each machine switches only between its own accounts.
+
 ## 2026-11-29 — PDF previews reuse a shared worker and workspace PDF tests stay fast under load
 
 - PDF previews now reuse a single `pdf.js` worker across document opens and auto-reloads (with automatic idle teardown and reset on load timeout), eliminating repeated worker cold starts when switching or editing PDFs.

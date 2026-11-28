@@ -98,12 +98,21 @@ export function threadIncidentNames(
   }>,
   providersByEnvironment: ReadonlyMap<EnvironmentId, ReadonlyArray<ServerProvider>>,
 ): ThreadIncidentNames {
+  const machineLabel = (environmentId: EnvironmentId) =>
+    environments.find((environment) => environment.environmentId === environmentId)
+      ?.environmentLabel ?? environmentId;
   return {
-    machineLabel: (environmentId) =>
-      environments.find((environment) => environment.environmentId === environmentId)
-        ?.environmentLabel ?? environmentId,
-    providerName: (cause) =>
-      threadIncidentProviderName(providersByEnvironment.get(cause.environmentId), cause),
+    machineLabel,
+    // Every machine has its own accounts, so "Claude" alone does not say where the limit holds.
+    providerName: (cause) => {
+      const provider = threadIncidentProviderName(
+        providersByEnvironment.get(cause.environmentId),
+        cause,
+      );
+      return environments.length > 1
+        ? t("{provider} on {machine}", { provider, machine: machineLabel(cause.environmentId) })
+        : provider;
+    },
   };
 }
 
