@@ -463,7 +463,7 @@ it.live("retries a failed selection restart session open before completing", () 
               threadId,
               runId: activeRunId,
               nodeId: taskId,
-              driver,
+              driver: codexDriver,
               occurredAt: published,
               payload: {
                 id: taskId,
@@ -472,7 +472,7 @@ it.live("retries a failed selection restart session open before completing", () 
                 parentNodeId: activeRun.rootNodeId,
                 origin: "app_owned",
                 createdBy: "agent",
-                driver,
+                driver: codexDriver,
                 providerInstanceId,
                 providerThreadId: null,
                 childThreadId: null,
