@@ -298,6 +298,7 @@ function setupGatedRepo({ extraHooks = [] } = {}) {
     "process-tree.cjs",
     "release-notes.cjs",
     "check-changed-receipt.cjs",
+    "windows-check.cjs",
   ]) {
     fs.copyFileSync(path.join(__dirname, file), path.join(scriptsTarget, file));
   }

@@ -15,11 +15,19 @@ const { startLandingRecord } = require("./landing-record.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
 const { STOP_TREE_MS, endGroup, probeGroup, spawnChild, spawnTree } = require("./process-tree.cjs");
 const { MERGE_DRIVER_CONFIG, notesMergeProblem } = require("./release-notes.cjs");
+const {
+  dispatchWindowsCheck,
+  prePushWindowsCheckPlan,
+  resolveGitHubToken,
+  windowsCheckPassed,
+} = require("./windows-check.cjs");
 
 const LEASE_REF = "refs/heads/landing-lease/main";
 const CANDIDATE_REF = "refs/heads/landing-lease/candidate";
 // Staging refs live outside refs/heads/landing-lease/ so lease/queue scans stay strictly scoped.
 const STAGING_REF_PREFIX = "refs/heads/landing-staging/";
+// Temporary branch pushed for pre-push Windows check:changed runs; deleted as soon as the check settles.
+const WIN_CHECK_REF_PREFIX = "refs/heads/landing-win-check/";
 // .gitattributes names this driver. Only a landing's own rebase configures it; a manual one merges the file as text.
 const BUDGET_MERGE_CONFIG = [
   [
@@ -2841,12 +2849,122 @@ function acquireWorktreeLock({
   };
 }
 
+function reportWindowsCheckFailure(report, result) {
+  const parts = [`landing turn: Windows check:changed did not pass (${result.status})`];
+  if (result.url) parts.push(`run: ${result.url}`);
+  if (result.reason) parts.push(result.reason);
+  if (Array.isArray(result.failures) && result.failures.length > 0) {
+    parts.push(`failures:\n  - ${result.failures.join("\n  - ")}`);
+  }
+  report(parts.join(" | "));
+}
+
+/**
+ * Runs the pre-push Windows check for `commit` against `base`: pushes `commit` to a temporary ref under
+ * WIN_CHECK_REF_PREFIX, dispatches windows-check-fork.yml (or invokes an injected `windowsCheck` seam in tests),
+ * waits for completion, and deletes the temporary ref before returning.
+ */
+function planManagedWindowsCheck({
+  cwd,
+  remote,
+  commit,
+  base,
+  windowsCheck,
+  platform = os.platform(),
+}) {
+  if (windowsCheck === false) {
+    return {
+      run: false,
+      custom: false,
+      repository: null,
+      result: { status: "none", url: null, reason: "Windows check disabled." },
+    };
+  }
+  if (typeof windowsCheck === "function") {
+    return { run: true, custom: true, repository: null, result: null };
+  }
+  const plan = prePushWindowsCheckPlan({ cwd, remote, commit, base, platform });
+  return { ...plan, custom: false };
+}
+
+async function runManagedWindowsCheck({
+  cwd,
+  remote,
+  commit,
+  base,
+  signal,
+  mainCallMs = MAIN_CALL_MS,
+  after = runAfter,
+  windowsCheck,
+  platform = os.platform(),
+  plan: givenPlan,
+}) {
+  const plan =
+    givenPlan ?? planManagedWindowsCheck({ cwd, remote, commit, base, windowsCheck, platform });
+  if (!plan.run) return plan.result;
+  const { custom } = plan;
+  const repository = plan.repository ?? null;
+  let token = null;
+  if (!custom) {
+    token = resolveGitHubToken();
+    if (!token) {
+      return {
+        status: "unreadable",
+        url: `https://github.com/${repository}/actions/workflows/windows-check-fork.yml`,
+        reason: `Cannot dispatch windows-check-fork.yml for ${repository}: no GitHub token (GH_TOKEN, GITHUB_TOKEN, or \`gh auth login\`).`,
+      };
+    }
+  }
+  if (signal?.aborted) {
+    return { status: "aborted", url: null, reason: "Windows check aborted." };
+  }
+  const ref = `${WIN_CHECK_REF_PREFIX}${randomUUID()}`;
+  let pushed = false;
+  try {
+    const pushResult = await gitAsync(cwd, ["push", "--quiet", remote, `${commit}:${ref}`], {
+      allowFailure: true,
+      timeoutMs: mainCallMs,
+      after,
+    });
+    if (!pushResult.ok) {
+      return {
+        status: "unreadable",
+        url: repository
+          ? `https://github.com/${repository}/actions/workflows/windows-check-fork.yml`
+          : null,
+        reason: `could not push temporary ref ${ref} for Windows check: ${pushResult.stderr || "push failed"}`,
+      };
+    }
+    pushed = true;
+    if (signal?.aborted) {
+      return { status: "aborted", url: null, reason: "Windows check aborted." };
+    }
+    if (custom) {
+      return await windowsCheck({ commit, base, ref, signal });
+    }
+    return await dispatchWindowsCheck({
+      repository,
+      ref,
+      commit,
+      base,
+      token,
+      signal,
+    });
+  } finally {
+    if (pushed) {
+      await cleanupStagingRef({ cwd, remote, stagingRef: ref, after });
+    }
+  }
+}
+
 async function runLanding(
   {
     cwd,
     remote,
     check,
     finalize,
+    windowsCheck,
+    platform = os.platform(),
     rebased,
     branch = "main",
     mainCallMs = MAIN_CALL_MS,
@@ -2912,6 +3030,7 @@ async function runLanding(
     } finally {
       endSlotWait?.();
     }
+    let preTurnWindowsChecked = null;
     const recordSlotWait = (ms) => record.add("checkSlotWait", ms);
     try {
       if (preSlot.waited) {
@@ -2948,15 +3067,62 @@ async function runLanding(
           checked = latestBase;
         }
       }
-      const preWaitPassed = await record.time("preWaitCheck", () =>
-        runInCheckoutSlot(preSlot, tip, (directory, checkoutContext) =>
-          check(null, checked, undefined, directory, undefined, {
-            ...checkoutContext,
-            recordSlotWait,
-          }),
-        ),
-      );
-      if (!preWaitPassed) return { status: "check-failed" };
+      const preWinPlan = planManagedWindowsCheck({
+        cwd,
+        remote,
+        commit: tip,
+        base: checked,
+        windowsCheck,
+        platform,
+      });
+      const preWinController = preWinPlan.run ? new AbortController() : null;
+      let preWinPromise = null;
+      let preWinResult = preWinPlan.run ? null : preWinPlan.result;
+      try {
+        if (preWinPlan.run) {
+          preWinPromise = runManagedWindowsCheck({
+            cwd,
+            remote,
+            commit: tip,
+            base: checked,
+            signal: preWinController.signal,
+            mainCallMs,
+            after,
+            windowsCheck,
+            platform,
+            plan: preWinPlan,
+          });
+        }
+        const preWaitPassed = await record.time("preWaitCheck", () =>
+          runInCheckoutSlot(preSlot, tip, (directory, checkoutContext) =>
+            check(null, checked, undefined, directory, undefined, {
+              ...checkoutContext,
+              recordSlotWait,
+            }),
+          ),
+        );
+        if (!preWaitPassed) {
+          if (preWinController) preWinController.abort();
+          return { status: "check-failed" };
+        }
+        if (preWinPromise) {
+          preWinResult = await record.time("preWaitWindowsCheck", () => preWinPromise);
+          preWinPromise = null;
+        }
+      } finally {
+        if (preWinController) preWinController.abort();
+        if (preWinPromise) await preWinPromise.catch(() => {});
+      }
+      if (!windowsCheckPassed(preWinResult)) {
+        reportWindowsCheckFailure(report, preWinResult);
+        return {
+          status: "windows-check-failed",
+          commit: tip,
+          base: checked,
+          windowsCheck: preWinResult,
+        };
+      }
+      preTurnWindowsChecked = { commit: tip, base: checked };
     } finally {
       preSlot.release();
     }
@@ -3162,121 +3328,173 @@ async function runLanding(
               await stopSpeculative("turn lost");
               return lostTurn();
             }
-            let speculativeReused = false;
-            let candidatePublished = false;
-            if (rebasedUnderTurn && specTask && specTask.candidate === base) {
-              const activeSpec = specTask;
-              const tipTree = git(cwd, ["rev-parse", "HEAD^{tree}"]).stdout;
-              if (activeSpec.passed && activeSpec.specTree === tipTree) {
-                specTask = null;
-                await activeSpec.promise;
-                if (signal.aborted) return lostTurn();
-                speculativeReused = true;
-                record.note({ speculativeReused: true });
-              } else if (
-                !activeSpec.settled &&
-                activeSpec.checkingStarted &&
-                activeSpec.specTree === tipTree
-              ) {
-                if (!signal.aborted) {
-                  publishCandidate(tip);
-                  candidatePublished = true;
+            const needsTurnWindowsCheck = !(
+              preTurnWindowsChecked &&
+              preTurnWindowsChecked.commit === tip &&
+              preTurnWindowsChecked.base === base
+            );
+            const turnWinPlan = needsTurnWindowsCheck
+              ? planManagedWindowsCheck({ cwd, remote, commit: tip, base, windowsCheck, platform })
+              : { run: false, result: null };
+            const turnWinController = turnWinPlan.run ? new AbortController() : null;
+            const onTurnAbortForWin = turnWinController
+              ? () => {
+                  turnWinController.abort();
+                }
+              : null;
+            if (onTurnAbortForWin) {
+              signal.addEventListener("abort", onTurnAbortForWin, { once: true });
+              if (signal.aborted) turnWinController.abort();
+            }
+            let turnWinPromise = turnWinPlan.run
+              ? runManagedWindowsCheck({
+                  cwd,
+                  remote,
+                  commit: tip,
+                  base,
+                  signal: turnWinController.signal,
+                  mainCallMs,
+                  after,
+                  windowsCheck,
+                  platform,
+                  plan: turnWinPlan,
+                })
+              : null;
+            try {
+              let speculativeReused = false;
+              let candidatePublished = false;
+              if (rebasedUnderTurn && specTask && specTask.candidate === base) {
+                const activeSpec = specTask;
+                const tipTree = git(cwd, ["rev-parse", "HEAD^{tree}"]).stdout;
+                if (activeSpec.passed && activeSpec.specTree === tipTree) {
+                  specTask = null;
+                  await activeSpec.promise;
+                  if (signal.aborted) return lostTurn();
+                  speculativeReused = true;
+                  record.note({ speculativeReused: true });
+                } else if (
+                  !activeSpec.settled &&
+                  activeSpec.checkingStarted &&
+                  activeSpec.specTree === tipTree
+                ) {
+                  if (!signal.aborted) {
+                    publishCandidate(tip);
+                    candidatePublished = true;
+                    if (signal.aborted) return lostTurn();
+                  }
+                  const onTurnLost = () => {
+                    if (!activeSpec.controller.signal.aborted) {
+                      activeSpec.controller.abort(new Error("turn lost"));
+                    }
+                  };
+                  signal.addEventListener("abort", onTurnLost, { once: true });
+                  if (signal.aborted) onTurnLost();
+                  try {
+                    await activeSpec.promise;
+                  } finally {
+                    signal.removeEventListener("abort", onTurnLost);
+                  }
+                  specTask = null;
+                  if (signal.aborted) return lostTurn();
+                  speculativeReused =
+                    activeSpec.passed &&
+                    activeSpec.candidate === base &&
+                    activeSpec.specTree === tipTree;
+                  if (speculativeReused) record.note({ speculativeReused: true });
+                } else {
+                  await stopSpeculative(
+                    activeSpec.settled
+                      ? "speculative check did not pass"
+                      : activeSpec.checkingStarted
+                        ? "speculative tree mismatch"
+                        : "speculative check not started before turn",
+                  );
                   if (signal.aborted) return lostTurn();
                 }
-                const onTurnLost = () => {
-                  if (!activeSpec.controller.signal.aborted) {
-                    activeSpec.controller.abort(new Error("turn lost"));
-                  }
-                };
-                signal.addEventListener("abort", onTurnLost, { once: true });
-                if (signal.aborted) onTurnLost();
-                try {
-                  await activeSpec.promise;
-                } finally {
-                  signal.removeEventListener("abort", onTurnLost);
-                }
-                specTask = null;
+              }
+              if (
+                !candidatePublished &&
+                ((rebasedUnderTurn && !speculativeReused) || Boolean(finalize)) &&
+                !signal.aborted
+              ) {
+                publishCandidate(tip);
+                candidatePublished = true;
                 if (signal.aborted) return lostTurn();
-                speculativeReused =
-                  activeSpec.passed &&
-                  activeSpec.candidate === base &&
-                  activeSpec.specTree === tipTree;
-                if (speculativeReused) record.note({ speculativeReused: true });
-              } else {
-                await stopSpeculative(
-                  activeSpec.settled
-                    ? "speculative check did not pass"
-                    : activeSpec.checkingStarted
-                      ? "speculative tree mismatch"
-                      : "speculative check not started before turn",
+              }
+              const verifyUnchanged = async (expectedTip, expectedBase) => {
+                const currentHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
+                if (currentHead !== expectedTip) {
+                  return { status: "head-moved", expected: expectedTip, actual: currentHead };
+                }
+                const currentBase = await remoteBranchSha(cwd, remote, branch, mainCall);
+                if (signal.aborted) return lostTurn();
+                if (currentBase !== expectedBase) {
+                  return { status: "base-moved", expected: expectedBase, actual: currentBase };
+                }
+                return null;
+              };
+              if (finalize) {
+                const finalizedTip = tip;
+                const finalizedBase = base;
+                const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
+                const approved = await record.time("finalize", () =>
+                  withPrivateCheckout(
+                    { cwd, commit: finalizedTip, role: "underTurn", warmLimit, now },
+                    (directory, checkoutContext) =>
+                      finalize({
+                        turn,
+                        commit: finalizedTip,
+                        base: finalizedBase,
+                        rebased: rebasedUnderTurn,
+                        budgetSeconds: budget,
+                        directory,
+                        signal,
+                        trackChild: checkoutContext.trackChild,
+                        isStopping: checkoutContext.isStopping,
+                      }),
+                  ),
                 );
                 if (signal.aborted) return lostTurn();
+                if (!approved) {
+                  return { status: "finalize-failed", commit: finalizedTip, base: finalizedBase };
+                }
+                const drift = await verifyUnchanged(finalizedTip, finalizedBase);
+                if (drift) return drift;
               }
-            }
-            if (
-              !candidatePublished &&
-              ((rebasedUnderTurn && !speculativeReused) || Boolean(finalize)) &&
-              !signal.aborted
-            ) {
-              publishCandidate(tip);
-              candidatePublished = true;
-              if (signal.aborted) return lostTurn();
-            }
-            const verifyUnchanged = async (expectedTip, expectedBase) => {
-              const currentHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
-              if (currentHead !== expectedTip) {
-                return { status: "head-moved", expected: expectedTip, actual: currentHead };
+              if (rebasedUnderTurn && !speculativeReused) {
+                const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
+                const passed = await record.time("underTurnCheck", () =>
+                  checkUnderTurn(turn, base, budget, signal),
+                );
+                if (signal.aborted) return lostTurn();
+                if (!passed) return { status: "check-failed" };
+                const drift = await verifyUnchanged(tip, base);
+                if (drift) return drift;
+              } else if (rebasedUnderTurn && speculativeReused && !finalize) {
+                const drift = await verifyUnchanged(tip, base);
+                if (drift) return drift;
               }
-              const currentBase = await remoteBranchSha(cwd, remote, branch, mainCall);
-              if (signal.aborted) return lostTurn();
-              if (currentBase !== expectedBase) {
-                return { status: "base-moved", expected: expectedBase, actual: currentBase };
+              if (turnWinPromise) {
+                const turnWinResult = await record.time("windowsCheck", () => turnWinPromise);
+                turnWinPromise = null;
+                if (signal.aborted) return lostTurn();
+                if (!windowsCheckPassed(turnWinResult)) {
+                  reportWindowsCheckFailure(report, turnWinResult);
+                  return {
+                    status: "windows-check-failed",
+                    commit: tip,
+                    base,
+                    windowsCheck: turnWinResult,
+                  };
+                }
               }
-              return null;
-            };
-            if (finalize) {
-              const finalizedTip = tip;
-              const finalizedBase = base;
-              const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
-              const approved = await record.time("finalize", () =>
-                withPrivateCheckout(
-                  { cwd, commit: finalizedTip, role: "underTurn", warmLimit, now },
-                  (directory, checkoutContext) =>
-                    finalize({
-                      turn,
-                      commit: finalizedTip,
-                      base: finalizedBase,
-                      rebased: rebasedUnderTurn,
-                      budgetSeconds: budget,
-                      directory,
-                      signal,
-                      trackChild: checkoutContext.trackChild,
-                      isStopping: checkoutContext.isStopping,
-                    }),
-                ),
-              );
-              if (signal.aborted) return lostTurn();
-              if (!approved) {
-                return { status: "finalize-failed", commit: finalizedTip, base: finalizedBase };
-              }
-              const drift = await verifyUnchanged(finalizedTip, finalizedBase);
-              if (drift) return drift;
+              if (!(await record.time("push", () => pushMain(branch, tip)))) return lostTurn();
+              return { status: "landed", commit: tip };
+            } finally {
+              if (onTurnAbortForWin) signal.removeEventListener("abort", onTurnAbortForWin);
+              if (turnWinController) turnWinController.abort();
+              if (turnWinPromise) await turnWinPromise.catch(() => {});
             }
-            if (rebasedUnderTurn && !speculativeReused) {
-              const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
-              const passed = await record.time("underTurnCheck", () =>
-                checkUnderTurn(turn, base, budget, signal),
-              );
-              if (signal.aborted) return lostTurn();
-              if (!passed) return { status: "check-failed" };
-              const drift = await verifyUnchanged(tip, base);
-              if (drift) return drift;
-            } else if (rebasedUnderTurn && speculativeReused && !finalize) {
-              const drift = await verifyUnchanged(tip, base);
-              if (drift) return drift;
-            }
-            if (!(await record.time("push", () => pushMain(branch, tip)))) return lostTurn();
-            return { status: "landed", commit: tip };
           } finally {
             await stopSpeculative("turn ended");
           }
@@ -3847,6 +4065,7 @@ const REMOTE_TERMINAL_STATUSES = new Set([
   "uncommitted",
   "marked-files",
   "rebase-in-progress",
+  "windows-check-failed",
 ]);
 
 function isValidRemoteLandingResult(parsed) {
@@ -4762,6 +4981,7 @@ module.exports = {
   LEASE_REF,
   CANDIDATE_REF,
   STAGING_REF_PREFIX,
+  WIN_CHECK_REF_PREFIX,
   TURN_ENV,
   RECORD_ENV,
   TEST_STEP_MAX_ENV,

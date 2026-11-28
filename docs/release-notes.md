@@ -1,3 +1,7 @@
+## 2026-11-29 — Pre-push Windows check:changed gate in landing-turn
+
+- Maintainers: `landing-turn.cjs land` now pushes the rebased tree to a temporary `refs/heads/landing-win-check/*` ref, dispatches `.github/workflows/windows-check-fork.yml` (`workflow_dispatch` with `ref` and `base` inputs) alongside the local `check:changed`, waits for Windows to pass before pushing to `main`, refuses the push on failure, and deletes the temporary ref. The post-push `main` trigger stays as a backstop for pushes outside the turn.
+
 ## 2026-11-29 — Faster, fairer `check:changed` runs with slow-test reporting and Windows fixture safety
 
 - Maintainers: `vp run check:changed` now stops pending and in-flight slow test and suite steps as soon as any fast static check (`format`, `lint`, `translations`, `knip`, `typecheck`, `release notes`, `unused patches`, `third-party licenses`, `graphql`, or `server loads`) fails or times out, while letting sibling static checks finish (`--landing` still stops all steps at the first failure).
