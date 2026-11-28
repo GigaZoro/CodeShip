@@ -114,6 +114,7 @@ function makeAdmissionDependencies(input: {
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
+  readonly onPeerList?: () => Effect.Effect<ReadonlyArray<PeerLinkSummary>>;
   readonly peerLinksEnabled?: boolean;
   readonly onPeerCall?: (
     environmentId: EnvironmentId,
@@ -153,7 +154,7 @@ function makeAdmissionDependencies(input: {
     }),
     Layer.mock(PeerLinks.PeerLinks)({
       enabled: Effect.succeed(input.peerLinksEnabled ?? true),
-      list: Effect.succeed(input.peerLinks ?? []),
+      list: Effect.suspend(() => input.onPeerList?.() ?? Effect.succeed(input.peerLinks ?? [])),
     }),
     Layer.mock(PeerMcpClient.PeerMcpClient)({
       callIfAvailable: (callInput) =>
@@ -172,6 +173,7 @@ function makeAdmissionLayer(input: {
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
+  readonly onPeerList?: () => Effect.Effect<ReadonlyArray<PeerLinkSummary>>;
   readonly peerLinksEnabled?: boolean;
   readonly onPeerCall?: (
     environmentId: EnvironmentId,
@@ -605,7 +607,7 @@ describe("RepoConcurrencyAdmission.check", () => {
   );
 
   it.effect(
-    "an answer or refusal to an older concurrent probe does not replace a newer probe's answer",
+    "an older concurrent check's late probe outcome or peer listing does not replace a newer one",
     () =>
       Effect.gen(function* () {
         const stalled = yield* Deferred.make<never>();
@@ -615,26 +617,31 @@ describe("RepoConcurrencyAdmission.check", () => {
               activeImplementationThreadsByRepo: { "github.com/gigazoro/codeship": count },
             },
           });
-        const probes: Array<() => Effect.Effect<Option.Option<unknown>, OrchestratorMcpFailure>> =
-          [];
+        type Probe = Effect.Effect<Option.Option<unknown>, OrchestratorMcpFailure>;
+        const probes: Array<() => Probe> = [];
+        const lists: Array<() => Effect.Effect<ReadonlyArray<PeerLinkSummary>>> = [];
         const layer = makeAdmissionLayer({
           peerLinks: [makeLink(PEER_A_ID)],
+          onPeerList: () => lists.shift()?.() ?? Effect.succeed([makeLink(PEER_A_ID)]),
           onPeerCallIfAvailable: () => probes.shift()?.() ?? Deferred.await(stalled),
         });
 
         yield* Effect.gen(function* () {
           const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
           const check = admission.check({ projectId: TARGET_PROJECT_ID });
-          const raceOlderProbe = (
-            older: Effect.Effect<Option.Option<unknown>, OrchestratorMcpFailure>,
-            newerCount: number,
+          const revoked = Effect.fail(
+            new OrchestratorMcpFailure({ code: "capability_denied", message: "revoked" }),
+          );
+          const countAfterRace = (
+            holdOlder: (release: Deferred.Deferred<void>) => void,
+            newer: Probe,
           ) =>
             Effect.gen(function* () {
               const releaseOlder = yield* Deferred.make<void>();
-              probes.push(() => Deferred.await(releaseOlder).pipe(Effect.andThen(older)));
+              holdOlder(releaseOlder);
               const olderCheck = yield* check.pipe(Effect.forkChild);
               yield* TestClock.adjust(Duration.millis(1));
-              probes.push(() => answer(newerCount));
+              probes.push(() => newer);
               yield* check;
               yield* Deferred.succeed(releaseOlder, undefined);
               yield* Fiber.join(olderCheck);
@@ -642,12 +649,19 @@ describe("RepoConcurrencyAdmission.check", () => {
               yield* TestClock.adjust(Duration.millis(1500));
               return (yield* Fiber.join(fiber)).activeCount;
             });
+          const olderProbe = (older: Probe) => (release: Deferred.Deferred<void>) =>
+            probes.push(() => Deferred.await(release).pipe(Effect.andThen(older)));
+          const olderUnreachableListing = (release: Deferred.Deferred<void>) =>
+            lists.push(() =>
+              Deferred.await(release).pipe(
+                Effect.as([makeLink(PEER_A_ID, { status: "unreachable" })]),
+              ),
+            );
 
-          assert.equal(yield* raceOlderProbe(answer(3), 2), 2);
-          const revoked = Effect.fail(
-            new OrchestratorMcpFailure({ code: "capability_denied", message: "revoked" }),
-          );
-          assert.equal(yield* raceOlderProbe(revoked, 1), 1);
+          assert.equal(yield* countAfterRace(olderProbe(answer(3)), answer(2)), 2);
+          assert.equal(yield* countAfterRace(olderProbe(revoked), answer(1)), 1);
+          assert.equal(yield* countAfterRace(olderProbe(answer(3)), revoked), 0);
+          assert.equal(yield* countAfterRace(olderUnreachableListing, answer(3)), 3);
         }).pipe(Effect.provide(layer));
       }),
   );

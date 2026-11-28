@@ -226,14 +226,28 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   // probing this host during a delegated launch never double-counts the parent's own reservation.
   const repoLocks = new Map<string, { readonly semaphore: Semaphore.Semaphore; users: number }>();
   const inFlightByRepoKey = new Map<string, number>();
-  const lastPeerAnswers = new Map<
+  // A cleared peer keeps its entry, with no counts, so an older answer that arrives late
+  // cannot bring the count back.
+  const lastPeerObservations = new Map<
     EnvironmentId,
     {
-      readonly countsByRepo: Readonly<Record<string, number>>;
-      readonly probeStartedAtNanos: bigint;
+      readonly countsByRepo: Readonly<Record<string, number>> | undefined;
+      readonly observedAtNanos: bigint;
     }
   >();
   const peerCountReuseWindowNanos = Duration.toNanosUnsafe(PEER_COUNT_REUSE_WINDOW);
+
+  // Concurrent checks observe the same peer; only the newest observation may replace the stored one.
+  const recordPeerObservation = (
+    environmentId: EnvironmentId,
+    observedAtNanos: bigint,
+    countsByRepo: Readonly<Record<string, number>> | undefined,
+  ) => {
+    const last = lastPeerObservations.get(environmentId);
+    if (last === undefined || observedAtNanos >= last.observedAtNanos) {
+      lastPeerObservations.set(environmentId, { countsByRepo, observedAtNanos });
+    }
+  };
 
   const maxInFlightForKeys = (targetKeys: ReadonlyArray<string>): number => {
     let max = 0;
@@ -336,32 +350,25 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   ) {
     const probeStartedAtNanos = yield* Clock.monotonicTimeNanos;
     const outcome = yield* probePeer(client, link.environmentId);
-    const last = lastPeerAnswers.get(link.environmentId);
-    // Concurrent checks probe the same peer; an older probe's outcome must not replace a newer one.
-    const newest = last === undefined || probeStartedAtNanos >= last.probeStartedAtNanos;
     if (outcome._tag === "answered") {
-      if (newest) {
-        lastPeerAnswers.set(link.environmentId, {
-          countsByRepo: outcome.countsByRepo,
-          probeStartedAtNanos,
-        });
-      }
+      recordPeerObservation(link.environmentId, probeStartedAtNanos, outcome.countsByRepo);
       return {
         environmentId: link.environmentId,
         label: link.label,
         count: maxRepoCountForKeys(outcome.countsByRepo, targetKeys),
       } satisfies RepoConcurrencyMachineCount;
     }
-    if (!outcome.transient && newest) lastPeerAnswers.delete(link.environmentId);
+    if (!outcome.transient)
+      recordPeerObservation(link.environmentId, probeStartedAtNanos, undefined);
+    const lastCounts = outcome.transient ? lastPeerObservations.get(link.environmentId) : undefined;
     const nowNanos = yield* Clock.monotonicTimeNanos;
     const reusable =
-      outcome.transient &&
-      last !== undefined &&
-      nowNanos - last.probeStartedAtNanos <= peerCountReuseWindowNanos;
+      lastCounts?.countsByRepo !== undefined &&
+      nowNanos - lastCounts.observedAtNanos <= peerCountReuseWindowNanos;
     return {
       environmentId: link.environmentId,
       label: reusable ? `${link.label} (last answer)` : link.label,
-      count: reusable ? maxRepoCountForKeys(last.countsByRepo, targetKeys) : 0,
+      count: reusable ? maxRepoCountForKeys(lastCounts.countsByRepo, targetKeys) : 0,
     } satisfies RepoConcurrencyMachineCount;
   });
 
@@ -400,6 +407,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       if (!enabled) {
         return [] as ReadonlyArray<RepoConcurrencyMachineCount>;
       }
+      const listStartedAtNanos = yield* Clock.monotonicTimeNanos;
       const listed = yield* fallbackOnNonInterrupt(peerLinks.value.list, () => []);
       const reachablePeers = listed.filter(
         (link) =>
@@ -408,7 +416,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       );
       // A peer that dropped off may come back restarted, so its old answer must not outlive that.
       for (const link of listed) {
-        if (link.status !== "reachable") lastPeerAnswers.delete(link.environmentId);
+        if (link.status !== "reachable") {
+          recordPeerObservation(link.environmentId, listStartedAtNanos, undefined);
+        }
       }
       if (reachablePeers.length === 0) {
         return [] as ReadonlyArray<RepoConcurrencyMachineCount>;
