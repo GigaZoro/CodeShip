@@ -12,12 +12,14 @@ import type { ThreadId } from "@t3tools/contracts";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
+import { holdProcessGroup, ownProcessGroup } from "@t3tools/shared/processGroup";
 
 import { APP_ID, DeviceError, makeDevice, SCHEME, type ProbeState } from "./device.ts";
 import { freePort, startEnvironment, uuid, type EnvironmentOptions } from "./environment.ts";
 import { serveReleaseBytecode } from "./release-bytecode.ts";
 
 const REPO_ROOT = NodePath.resolve(import.meta.dirname, "../..");
+const METRO_HOLDER_FD = 3;
 
 /** This machine's address as the simulator sees it: the tailnet address, else the first LAN IPv4. */
 export function reachableHost(): string {
@@ -51,39 +53,59 @@ export const startMetro = Effect.fn("session.startMetro")(function* (input: {
   // In release mode the app opens the bytecode proxy on `port`, which fronts Metro.
   const metroPort = release ? yield* freePort() : port;
   const log = NodeFS.openSync(NodePath.join(input.out, "metro.log"), "w");
+  const launch = {
+    command: "npx",
+    args: [
+      "expo",
+      "start",
+      "--dev-client",
+      "--scheme",
+      SCHEME,
+      "--lan",
+      "--port",
+      String(metroPort),
+      ...(release ? ["--no-dev", "--minify"] : []),
+    ],
+    cwd: NodePath.join(checkout, "apps/mobile"),
+    env: {
+      ...process.env,
+      APP_VARIANT: "development",
+      CI: "1",
+      // Lazily fetched chunks sometimes arrive broken on pool emulators and throw SyntaxErrors.
+      EXPO_NO_METRO_LAZY: "1",
+      EXPO_PUBLIC_T3_BEHAVIOR_PROBE: "1",
+      REACT_NATIVE_PACKAGER_HOSTNAME: input.host,
+      ...input.env,
+    },
+  };
+  const held = holdProcessGroup(launch, { fd: METRO_HOLDER_FD });
   yield* Effect.acquireRelease(
-    Effect.sync(() =>
-      NodeChildProcess.spawn(
-        "npx",
-        [
-          "expo",
-          "start",
-          "--dev-client",
-          "--scheme",
-          SCHEME,
-          "--lan",
-          "--port",
-          String(metroPort),
-          ...(release ? ["--no-dev", "--minify"] : []),
-        ],
+    Effect.sync(() => {
+      const child = NodeChildProcess.spawn(
+        held?.command ?? launch.command,
+        held?.args ?? launch.args,
         {
-          cwd: NodePath.join(checkout, "apps/mobile"),
+          cwd: launch.cwd,
           detached: true,
-          stdio: ["ignore", log, log],
-          env: {
-            ...process.env,
-            APP_VARIANT: "development",
-            CI: "1",
-            // Lazily fetched chunks sometimes arrive broken on pool emulators and throw SyntaxErrors.
-            EXPO_NO_METRO_LAZY: "1",
-            EXPO_PUBLIC_T3_BEHAVIOR_PROBE: "1",
-            REACT_NATIVE_PACKAGER_HOSTNAME: input.host,
-            ...input.env,
-          },
+          stdio: ["ignore", log, log, held === undefined ? "ignore" : "pipe"],
+          env: launch.env,
         },
-      ),
-    ),
-    (child) => Effect.sync(() => child.pid !== undefined && process.kill(-child.pid, "SIGTERM")),
+      );
+      return {
+        child,
+        group: ownProcessGroup(child, held === undefined ? undefined : METRO_HOLDER_FD),
+      };
+    }),
+    ({ child, group }) =>
+      Effect.sync(() => {
+        if (child.pid === undefined) return;
+        try {
+          group.signal("SIGTERM");
+        } catch (error) {
+          if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
+        }
+        group.release();
+      }),
   );
   const metro = `http://${input.host}:${port}`;
   for (let attempt = 0; ; attempt++) {

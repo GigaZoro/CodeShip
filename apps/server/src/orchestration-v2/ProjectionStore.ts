@@ -28,6 +28,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   isUndeliveredFailure,
+  latestExecutedRun,
   latestRootProviderFailure,
   NON_WORK_TURN_ITEM_TYPES,
   latestUnheldRun,
@@ -1219,8 +1220,10 @@ export const writeThreadTouches = Effect.fnUntraced(function* (
 export const ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION = 2;
 
 // Absent unless set, so shells of the many threads without such a link stay as small as before.
-const readOnlyGuestShareField = (share: ThreadGuestShare | null | undefined) =>
-  isReadOnlyGuestShare(share) ? { readOnlyGuestShare: true as const } : {};
+const readOnlyGuestShareField = (
+  share: ThreadGuestShare | null | undefined,
+  lastRunReadOnly: boolean,
+) => (isReadOnlyGuestShare(share) || lastRunReadOnly ? { readOnlyGuestShare: true as const } : {});
 
 function upsertById<T extends { readonly id: string }>(items: ReadonlyArray<T>, next: T): Array<T> {
   const index = items.findIndex((item) => item.id === next.id);
@@ -1599,6 +1602,7 @@ type ShellThreadRow = {
   readonly latest_run_stop_requested: number;
   readonly latest_run_background_wake: number;
   readonly queue_held: number;
+  readonly last_run_read_only: number | null;
   readonly active_run_id: string | null;
   readonly active_run_status: string | null;
   readonly activity_run_status: string | null;
@@ -2378,7 +2382,10 @@ export function threadShellFromProjection(
     ),
     pendingRuntimeRequest,
     pendingGuestMessageCount: pendingGuestMessageCount(projection.thread.guestShare),
-    ...readOnlyGuestShareField(projection.thread.guestShare),
+    ...readOnlyGuestShareField(
+      projection.thread.guestShare,
+      latestExecutedRun(projection.runs)?.readOnlyGuestShare === true,
+    ),
     // Thread detail owns message bodies. Keeping them out of shell rows makes
     // initial hydration and streaming updates independent of transcript size.
     latestVisibleMessage: null,
@@ -2504,6 +2511,7 @@ function isActivityRunForShell(
 
 type ShellThreadState = {
   readonly thread: OrchestrationV2ThreadProjection["thread"];
+  readonly lastRunReadOnly: boolean;
   readonly latestRunId: RunId | null;
   readonly latestRunStatus: OrchestrationV2ShellThreadStatus;
   readonly latestRunRequestedAt: DateTime.Utc | null;
@@ -2706,7 +2714,7 @@ function shellFromState(input: {
     usageLimitResetAt: input.state.usageLimitResetAt,
     pendingRuntimeRequest: input.state.pendingRuntimeRequest,
     pendingGuestMessageCount: pendingGuestMessageCount(input.state.thread.guestShare),
-    ...readOnlyGuestShareField(input.state.thread.guestShare),
+    ...readOnlyGuestShareField(input.state.thread.guestShare, input.state.lastRunReadOnly),
     latestVisibleMessage: null,
     latestUserMessageAt: input.state.latestUserMessageAt,
     latestUserAuthoredMessageAt: input.state.latestUserAuthoredMessageAt,
@@ -9913,6 +9921,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 WHERE held.thread_id = t.thread_id AND held.status = 'queued'
                   AND json_extract(held.payload_json, '$.queueHeld') IS 1
               ) AS queue_held,
+              json_extract(executed.payload_json, '$.readOnlyGuestShare') AS last_run_read_only,
               active.run_id AS active_run_id,
               active.status AS active_run_status,
               (
@@ -10067,7 +10076,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             )
             LEFT JOIN orchestration_v2_projection_runs presented
               ON presented.run_id = ${presentedShellRunId(sql.literal("t.thread_id"))}
-            LEFT JOIN orchestration_v2_projection_runs blocked ON blocked.run_id = (
+            LEFT JOIN orchestration_v2_projection_runs executed ON executed.run_id = (
               SELECT candidate.run_id
               FROM orchestration_v2_projection_runs candidate
               WHERE candidate.thread_id = t.thread_id
@@ -10080,7 +10089,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ORDER BY candidate.completed_at IS NULL DESC, candidate.completed_at DESC,
                 candidate.ordinal DESC, candidate.run_id DESC
               LIMIT 1
-            ) AND blocked.status = 'failed'
+            )
+            LEFT JOIN orchestration_v2_projection_runs blocked
+              ON executed.status = 'failed' AND blocked.run_id = executed.run_id
             WHERE ${includeDeleted ? sql`1 = 1` : sql`t.deleted_at IS NULL`}${
               listedOnly
                 ? sql` AND json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
@@ -10884,6 +10895,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           latestRunStopRequested,
           latestRunBackgroundWake,
           queueHeld: row.queue_held === 1,
+          lastRunReadOnly: row.last_run_read_only === 1,
           activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
           blockedOnThreadWait: deriveBlockedOnThreadWait({
             activeRun:

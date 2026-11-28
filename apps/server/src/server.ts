@@ -298,6 +298,7 @@ import { closeNonPrivateNetworkConnections, loopbackUrlHostForAddress } from "./
 import * as OrchestrationHttp from "./orchestration-v2/http.ts";
 import * as ProjectHttp from "./project/http.ts";
 import * as NetService from "@t3tools/shared/Net";
+import { layerHeldProcessGroups } from "@t3tools/shared/processGroup";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import {
   disableTailscaleServe,
@@ -537,6 +538,7 @@ const layerMigrationProgress = Layer.effect(
 
 export const layerPlatformServices = DocumentText.layer.pipe(
   Layer.provideMerge(layerServerSpawner),
+  Layer.provideMerge(layerHeldProcessGroups),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerSpawner)),
 );
 

@@ -23,22 +23,6 @@ export const KernelRelease = Context.Reference<string>(
   },
 );
 
-export const LinuxLibc = Context.Reference<"gnu" | "musl">(
-  "@t3tools/shared/HostProcess/LinuxLibc",
-  {
-    defaultValue: () => {
-      try {
-        const report = process.report?.getReport() as
-          | { header?: { glibcVersionRuntime?: unknown } }
-          | undefined;
-        return typeof report?.header?.glibcVersionRuntime === "string" ? "gnu" : "musl";
-      } catch {
-        return "musl";
-      }
-    },
-  },
-);
-
 export const Hostname = Context.Reference<string>("@t3tools/shared/HostProcess/Hostname", {
   defaultValue: () => NodeOS.hostname(),
 });
@@ -137,5 +121,27 @@ export const EffectiveUserId = Context.Reference<number | undefined>(
   "@t3tools/shared/HostProcess/EffectiveUserId",
   { defaultValue: () => process.geteuid?.() ?? process.getuid?.() },
 );
+
+export type LinuxLibc = "gnu" | "musl";
+
+/**
+ * The C library of this Node on Linux. Its report leaves out the network section, which looks up
+ * each open socket's host by a blocking reverse DNS query, a minute and more where DNS is down.
+ */
+export const LinuxLibc = Context.Reference<LinuxLibc>("@t3tools/shared/HostProcess/LinuxLibc", {
+  defaultValue: () => {
+    const report = process.report as NodeJS.ProcessReport & { excludeNetwork: boolean };
+    const excludeNetwork = report.excludeNetwork;
+    report.excludeNetwork = true;
+    try {
+      const { header } = report.getReport() as {
+        readonly header?: { readonly glibcVersionRuntime?: unknown };
+      };
+      return typeof header?.glibcVersionRuntime === "string" ? "gnu" : "musl";
+    } finally {
+      report.excludeNetwork = excludeNetwork;
+    }
+  },
+});
 
 export const isWindows = Effect.map(Platform, (platform) => platform === "win32");

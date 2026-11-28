@@ -67,6 +67,7 @@ describe("startOpenCodeServerProcess", () => {
               Layer.succeed(
                 OpenCodeServerLedger.OpenCodeServerLedger,
                 OpenCodeServerLedger.OpenCodeServerLedger.of({
+                  holderFifo: Effect.undefined,
                   track: () => Effect.succeed(Effect.void),
                 }),
               ),

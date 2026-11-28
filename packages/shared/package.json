@@ -411,6 +411,18 @@
       "types": "./src/HostProcess.ts",
       "import": "./src/HostProcess.ts"
     },
+    "./processGroup": {
+      "types": "./src/processGroup.ts",
+      "import": "./src/processGroup.ts"
+    },
+    "./processProbe": {
+      "types": "./src/processProbe.ts",
+      "import": "./src/processProbe.ts"
+    },
+    "./windowsProcessTree": {
+      "types": "./src/windowsProcessTree.ts",
+      "import": "./src/windowsProcessTree.ts"
+    },
     "./testing/gitRepositoryEnv": {
       "types": "./src/testing/gitRepositoryEnv.ts",
       "import": "./src/testing/gitRepositoryEnv.ts"
@@ -430,6 +442,26 @@
     "./testing/longTempDir": {
       "types": "./src/testing/longTempDir.ts",
       "import": "./src/testing/longTempDir.ts"
+    },
+    "./testing/leftoverChild": {
+      "types": "./src/testing/leftoverChild.ts",
+      "import": "./src/testing/leftoverChild.ts"
+    },
+    "./testing/hostPlatform": {
+      "types": "./src/testing/hostPlatform.ts",
+      "import": "./src/testing/hostPlatform.ts"
+    },
+    "./testing/hostCapabilities": {
+      "types": "./src/testing/hostCapabilities.ts",
+      "import": "./src/testing/hostCapabilities.ts"
+    },
+    "./testing/hostCapabilityProbe": {
+      "types": "./src/testing/hostCapabilityProbe.ts",
+      "import": "./src/testing/hostCapabilityProbe.ts"
+    },
+    "./testing/freedProcessGroups": {
+      "types": "./src/testing/freedProcessGroups.ts",
+      "import": "./src/testing/freedProcessGroups.ts"
     },
     "./testing/symlinks": {
       "types": "./src/testing/symlinks.ts",
@@ -734,30 +766,6 @@
     "./commandLine": {
       "types": "./src/commandLine.ts",
       "import": "./src/commandLine.ts"
-    },
-    "./processProbe": {
-      "types": "./src/processProbe.ts",
-      "import": "./src/processProbe.ts"
-    },
-    "./windowsProcessTree": {
-      "types": "./src/windowsProcessTree.ts",
-      "import": "./src/windowsProcessTree.ts"
-    },
-    "./testing/leftoverChild": {
-      "types": "./src/testing/leftoverChild.ts",
-      "import": "./src/testing/leftoverChild.ts"
-    },
-    "./testing/hostPlatform": {
-      "types": "./src/testing/hostPlatform.ts",
-      "import": "./src/testing/hostPlatform.ts"
-    },
-    "./testing/hostCapabilities": {
-      "types": "./src/testing/hostCapabilities.ts",
-      "import": "./src/testing/hostCapabilities.ts"
-    },
-    "./testing/hostCapabilityProbe": {
-      "types": "./src/testing/hostCapabilityProbe.ts",
-      "import": "./src/testing/hostCapabilityProbe.ts"
     },
     "./usageScanSettings": {
       "types": "./src/usageScanSettings.ts",

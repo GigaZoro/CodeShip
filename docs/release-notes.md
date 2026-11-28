@@ -1,3 +1,45 @@
+## 2026-11-28 — Harder landing worktree locks, dynamic pre-turn check budgets, and faster landing script tests
+
+- Maintainers: pre-turn and speculative `landing-turn.cjs` checks now receive a dynamic `CHECK_CHANGED_TEST_STEP_MAX` budget scaled to the landing turn cap (`10800s`, or explicit caller `CHECK_CHANGED_TEST_STEP_MAX` / `CHECK_CHANGED_TIMEOUT`) instead of falling back to `3600s`, while under-turn checks stay capped at the remaining lease budget.
+- Maintainers: active local and remote landings now guard their worktree with `<git-dir>/t3-landing-active.json`, `.vite-hooks/pre-commit`, `.vite-hooks/pre-rebase`, and `.vite-hooks/reference-transaction` (with stale-lock auto-cleanup, exclusive lock acquisition, and an internal token for the lander's own rebase and post-remote sync while keeping `git worktree add`, `pack-refs`, and `gc` working), and waiting landers abort immediately on worktree `HEAD` drift instead of waiting for the turn.
+- Maintainers: split the heaviest `.github/scripts/landing-turn.*.test.cjs` suites, fixed a speculative-check test deadlock, replaced wall-clock stalls with deterministic signals, and tightened `process-tree.cjs` exit polling so `node --test .github/scripts/*.test.cjs` runs more than 2× faster.
+
+## 2026-11-28 — Hardened `check:changed` slot locking, pass caching, and launcher tests
+
+- Maintainers: `check:changed` budget slots, landing markers, and staged test-cache partition locks now treat transient `SQLITE_NOTADB` (26) as contended instead of failing, initialize 0-byte SQLite lock files with a committed header page on first acquisition, and warn once with a recovery hint if a slot stays unreadable across polls.
+- Maintainers: `check:changed` now excludes Astro's derived `.astro/` folder (including `.astro/*.d.ts`) from `ignoredInputs` and reports offending paths when generated files invalidate pass caching; removing unused `"composite": true` from `scripts/tsconfig.json` and `oxlint-plugin-t3code/tsconfig.json` stops `tsc --noEmit` from emitting `tsconfig.tsbuildinfo` and busting Vite+ `typecheck` caching.
+- Maintainers: `scripts/check-changed.test.ts` launcher and checkout-Git rerun tests now use `pool: "threads"`, hardlink/`COPYFILE_FICLONE` package copies in `checkout()`, `--concurrency 8` for the two-worker worktree cache-reuse run, and a lightweight `cachedGroupFixture` for direct `run-cached-test-group` cases.
+
+## 2026-11-28 — Safer process cleanup on macOS and Linux
+
+- Stopping a command or agent session now keeps its process group number reserved through cleanup on supported hosts. This prevents a late stop from reaching a different program that inherited the same number. Claude also cleans up its MCP servers when the CLI exits or CodeShip shuts down.
+- Background commands and OpenCode servers can retain their group across a CodeShip restart. If a process-spawner worker stops unexpectedly after losing its holder, its unheld group can keep running. Recovery of older OpenCode records without a holder still relies on a process identity check.
+- The holder adds about 2.2 ms to a command start on macOS and 0.5 ms on Linux in the measured workloads.
+
+## 2026-11-28 — Chats move to another provider when every account of theirs is out of usage
+
+- With **Switch to another account, else resume when the limit resets** on, an Auto chat can continue on another provider when its own provider runs out of plan usage, even if the provider is holding an active turn. The chat shows the original provider's plan reset and the new provider, account and model. Queued messages follow the move, and the chat stays there when the original provider has room again. If all eligible providers are out, the chat waits for the earliest reset it can use.
+- Chats pinned to an account or provider, and delegates told to use a provider, stay put. Their composer (web, desktop and mobile) says every account of the provider is out of usage, names the first reset, lists the accounts that can run now and offers **Continue on** each one, which switches the chat and resumes its queue. The same notice shows before you send.
+- Prepaid credits are spent only when no provider has plan usage left. With the same setting on, new chats, and Auto chats at their next message or when resumed, move to another provider's account with plan usage left before they spend an account's prepaid credits. A chat pinned to the account still runs on its credits.
+
+## 2026-11-28 — Antigravity turns fail fast and retry once when a model request stalls
+
+- Antigravity turns now watch for awake stream progress and abort a stalled model request after 10 minutes of silence instead of waiting ~55 minutes for a backend 502.
+- The adapter retries the stalled request once within the same turn, fails with a retryable `model_request_stalled` transport failure if the retry also stalls, and reports partial token usage collected before the stall.
+
+## 2026-11-28 — Antigravity quota checks support signed-in Gemini Enterprise profiles
+
+- Antigravity subscription quota probes and staged sign-in profiles now check `acp_business_token.json` for Gemini Enterprise (`oauth-business`) accounts instead of hardcoding `acp_token.json`, while continuing to avoid interactive sign-in when a profile is signed out.
+
+## 2026-11-28 — Read-only guest links isolate connected tools
+
+- On supported Macs, guests can search and read files on Claude threads with a verified personal Pro or Max login. The guest turn runs with shell commands, connected tools, plugins, and hooks disabled. Choose **Wait for me** on other hosts or providers to review each guest message. A read-only turn keeps its restrictions after the link closes.
+
+## 2026-11-28 — Antigravity Usage > Limits loads reliably and deduplicates accounts
+
+- Antigravity quota checks now run one at a time with a 90-second launch budget and never cache failed probes for 5 minutes, so refreshing multiple Antigravity accounts no longer times out into an empty **Usage > Limits** panel.
+- Antigravity 1.5.2's `Five Hour Limit Remaining` bucket is now recognized as a 5-hour session window, and **Usage > Limits** deduplicates the same Google account across linked environments again.
+
 ## 2026-11-28 — Auto mode and account failover now include Antigravity
 
 - When every Claude and Codex account is out of usage, new Auto mode chats can fail over to Antigravity (choosing Gemini 4 Neon with headroom before falling back to Antigravity's Claude Opus pool), and Antigravity now participates in multi-account failover, Auto primary provider selection, Settings Auto model defaults, and signed-out login recovery.

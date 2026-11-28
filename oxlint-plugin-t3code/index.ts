@@ -28,6 +28,7 @@ import noPlatformEarlyReturnInTests from "./rules/no-platform-early-return-in-te
 import noPollingLoopInTests from "./rules/no-polling-loop-in-tests.ts";
 import noLayoutCommandApprovalWrites from "./rules/no-layout-command-approval-writes.ts";
 import noRawMcpRegistration from "./rules/no-raw-mcp-registration.ts";
+import noRawProcessGroupSignal from "./rules/no-raw-process-group-signal.ts";
 import noRawProcessProbe from "./rules/no-raw-process-probe.ts";
 import noRawTaskkill from "./rules/no-raw-taskkill.ts";
 import noRetiredEventTable from "./rules/no-retired-event-table.ts";
@@ -84,6 +85,7 @@ export default definePlugin({
     "no-polling-loop-in-tests": noPollingLoopInTests,
     "no-layout-command-approval-writes": noLayoutCommandApprovalWrites,
     "no-raw-mcp-registration": noRawMcpRegistration,
+    "no-raw-process-group-signal": noRawProcessGroupSignal,
     "no-raw-process-probe": noRawProcessProbe,
     "no-raw-taskkill": noRawTaskkill,
     "no-retired-event-table": noRetiredEventTable,

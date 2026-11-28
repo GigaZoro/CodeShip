@@ -454,7 +454,12 @@ export interface AcpAdapterV2Flavor {
     readonly resolveAttachmentPath: (attachment: ChatAttachment) => string | null;
     readonly promptCapabilities: EffectAcpSchema.AgentCapabilities["promptCapabilities"];
   }) => Effect.Effect<ReadonlyArray<EffectAcpSchema.ContentBlock>, EffectAcpErrors.AcpError>;
-  readonly promptFailure?: (cause: unknown) => OrchestrationV2ProviderFailure;
+  readonly promptFailure?: (cause: unknown) => OrchestrationV2ProviderFailure | undefined;
+  /**
+   * Partial per-turn usage accumulated before a prompt failed (for example, a stalled
+   * model request aborted after earlier tool calls).
+   */
+  readonly extractPromptFailureUsage?: (cause: unknown) => EffectAcpSchema.Usage | undefined;
   /** The flavor's runtime refuses a version the policy rates broken when it starts. */
   readonly checksVersionAtHandshake?: boolean;
   /**
@@ -1058,6 +1063,8 @@ export const AcpProviderCapabilitiesV2 = {
     enforcement: "client-boundary",
     // The client policy denies every non-read tool call and terminal.
     readOnlySandbox: true,
+    // ACP agents can operate outside the client permission handlers.
+    readOnlyGuestAnalysis: false,
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
@@ -3512,6 +3519,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               yield* cancelPendingRuntimeRequests();
               const context = yield* Ref.get(activeTurn);
               if (context !== null) {
+                if (flavor.reportsPerTurnPromptUsage === true && !context.finalized) {
+                  const partialUsage = flavor.extractPromptFailureUsage?.(error);
+                  if (partialUsage !== undefined) {
+                    context.promptUsage = partialUsage;
+                  }
+                }
                 if (!context.finalized && !context.interrupted) {
                   yield* terminalizeOpenForegroundTools(context, "failed");
                 }
@@ -10739,6 +10752,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       error.success._tag === "AcpRequestError" &&
                       error.success.code === -32800);
                   const failure = Cause.squash(cause);
+                  if (flavor.reportsPerTurnPromptUsage === true && !context.finalized) {
+                    const partialUsage = flavor.extractPromptFailureUsage?.(failure);
+                    if (partialUsage !== undefined) {
+                      context.promptUsage = partialUsage;
+                    }
+                  }
                   // A resumed prompt stands in for an outcome failure, which always restarts.
                   if (
                     !interrupted &&

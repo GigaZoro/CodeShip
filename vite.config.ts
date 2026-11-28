@@ -337,6 +337,7 @@ export default defineConfig({
       "t3code/no-polling-loop-in-tests": "error",
       "t3code/no-layout-command-approval-writes": "error",
       "t3code/no-raw-mcp-registration": "error",
+      "t3code/no-raw-process-group-signal": "error",
       "t3code/no-raw-process-probe": "error",
       "t3code/no-raw-taskkill": "error",
       "t3code/no-retired-event-table": "error",
@@ -467,6 +468,10 @@ export default defineConfig({
           "apps/server/src/workspace/TaskFolders.testkit.ts",
         ],
         rules: { "t3code/no-layout-command-approval-writes": "off" },
+      },
+      {
+        files: ["packages/shared/src/processGroup.ts", "packages/shared/src/processGroup.test.ts"],
+        rules: { "t3code/no-raw-process-group-signal": "off" },
       },
       {
         files: ["apps/web/src/**"],

@@ -125,6 +125,9 @@ interface AntigravityInstallationService {
   readonly remove: (
     protectedBinaryPaths?: ReadonlyArray<string>,
   ) => Effect.Effect<void, AntigravityInstallationError>;
+  readonly withQuotaProbePermit: <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>;
 }
 
 export class AntigravityInstallation extends Context.Service<
@@ -219,6 +222,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
       }),
     );
   const gate = yield* Semaphore.make(1);
+  const quotaProbeGate = yield* Semaphore.make(1);
   const leases = new Map<string, number>();
   let running: { readonly operationId: string; readonly fiber: Fiber.Fiber<void> } | undefined;
   const state = yield* SubscriptionRef.make<ProviderInstallState>({
@@ -1652,5 +1656,6 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     changes: SubscriptionRef.changes(state),
     checkForUpdate: refreshRelease().pipe(Effect.ignore),
     remove,
+    withQuotaProbePermit: quotaProbeGate.withPermit,
   });
 });

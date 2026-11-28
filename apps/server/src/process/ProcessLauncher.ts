@@ -134,6 +134,7 @@ const syncRef = (launcher: Launcher) => {
 
 const killGroup = (pid: number) => {
   try {
+    // oxlint-disable-next-line t3code/no-raw-process-group-signal -- ProcessLauncher only kills tracked live children when its worker dies
     process.kill(-pid, "SIGKILL");
   } catch {
     // The group is already gone.

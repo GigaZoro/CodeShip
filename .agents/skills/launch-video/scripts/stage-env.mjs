@@ -102,7 +102,9 @@ function spawn(args, env, log) {
   });
   const handle = {
     kill: (s) => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
       try {
+        // oxlint-disable-next-line t3code/no-raw-process-group-signal -- standalone script guards on child exitCode/signalCode before signaling
         process.kill(-child.pid, s);
       } catch {}
     },

@@ -74,6 +74,7 @@ import { TestClock } from "effect/testing";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Scope from "effect/Scope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { layerHeldProcessGroups, signalSpawnedGroup } from "@t3tools/shared/processGroup";
 
 import packageJson from "../../../package.json" with { type: "json" };
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -3575,6 +3576,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
   it.effect("adds the session MCP server and gives stdio servers the thread id", () =>
     Effect.gen(function* () {
+      const { runtimePolicy } = CodexAdapterV2.CodexProviderCapabilitiesV2;
+      assert.isTrue(runtimePolicy.readOnlySandbox);
+      assert.isFalse(runtimePolicy.readOnlyGuestAnalysis);
       const scenario = "launch-mcp-servers";
       yield* (yield* McpProviderSessions.McpProviderSessions).set({
         environmentId: EnvironmentId.make("environment-codex-mcp"),
@@ -15603,13 +15607,8 @@ describe("CodexAdapterV2 app-server process", () => {
         const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const scope = yield* Scope.make();
         const child = yield* spawner.spawn(command).pipe(Scope.provide(scope));
-        const pid = Number(child.pid);
-        const killGroup = () => {
-          try {
-            process.kill(-pid, "SIGKILL");
-          } catch {}
-        };
-        yield* Effect.addFinalizer(() => Effect.sync(killGroup));
+        const killGroup = signalSpawnedGroup(child, "SIGKILL").pipe(Effect.ignore);
+        yield* Effect.addFinalizer(() => killGroup);
         // Stop it only once its SIGTERM trap is set; an early exit would pass without testing it.
         const firstLine = yield* child.stdout.pipe(
           Stream.decodeText(),
@@ -15625,16 +15624,19 @@ describe("CodexAdapterV2 app-server process", () => {
           Effect.andThen(
             Effect.sync(() => {
               rescued = true;
-              killGroup();
             }),
           ),
+          Effect.andThen(killGroup),
           Effect.forkChild,
         );
         yield* Scope.close(scope, Exit.void);
         yield* Fiber.interrupt(rescue);
         assert.isFalse(rescued, "the app-server was stopped by its own kill deadline");
         assert.isFalse(yield* child.isRunning.pipe(Effect.orElseSucceed(() => true)));
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(layerHeldProcessGroups.pipe(Layer.provideMerge(NodeServices.layer))),
+      ),
   );
 });
 

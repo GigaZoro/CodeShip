@@ -65,6 +65,7 @@ export function runProcessLauncher(): void {
   process.on("disconnect", () => {
     for (const child of children.values()) {
       try {
+        // oxlint-disable-next-line t3code/no-raw-process-group-signal -- worker deletes each child on exit, so its leader still owns the group
         process.kill(-child.pid!, "SIGKILL");
       } catch {
         child.kill("SIGKILL");

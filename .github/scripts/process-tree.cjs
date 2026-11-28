@@ -10,6 +10,7 @@ const GONE_POLL_MS = 50;
 /** Signals every process of `group`; false when it has none left. */
 function signalGroup(group, name) {
   try {
+    // oxlint-disable-next-line t3code/no-raw-process-group-signal -- standalone script: anchor keeps the root group id and frozen parents keep child group ids
     process.kill(-group, name);
     return true;
   } catch (error) {
@@ -21,6 +22,7 @@ function signalGroup(group, name) {
 /** Whether `group` has a process we can signal ("alive"), only ones we cannot ("eperm"), or none ("gone"). */
 function probeGroup(group) {
   try {
+    // oxlint-disable-next-line t3code/no-raw-process-group-signal -- a probe, which delivers nothing
     process.kill(-group, 0);
     return "alive";
   } catch (error) {
@@ -107,6 +109,7 @@ async function endGroup(group) {
   }
   // Only wait on groups we still have permission to signal; EPERM means only another user's processes remain
   // (e.g. a recycled PGID), which will never respond to our SIGKILL.
+  let pollMs = 1;
   while (groups.some((each) => probeGroup(each) === "alive")) {
     if (performance.now() > deadline) {
       failure ??= new Error(
@@ -114,7 +117,8 @@ async function endGroup(group) {
       );
       break;
     }
-    await new Promise((resolve) => setTimeout(resolve, GONE_POLL_MS));
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    pollMs = Math.min(GONE_POLL_MS, pollMs * 2);
   }
   if (failure) throw failure;
 }
@@ -239,6 +243,7 @@ function anchor(spec) {
       detached: true,
       stdio: "ignore",
     });
+    // oxlint-disable-next-line t3code/no-raw-process-group-signal -- anchor itself is live and leads this group
     stopper.on("error", () => process.kill(-process.pid, "SIGKILL"));
     stopper.unref();
   });

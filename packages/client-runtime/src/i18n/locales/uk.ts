@@ -5137,6 +5137,7 @@ const catalog: MessageCatalog = {
   "Continue as {email} on OpenAI.": "Продовжити як {email} на OpenAI.",
   "Continue authentication": "Продовжити автентифікацію",
   "Continue here": "Продовжити тут",
+  "Continue on {account}": "Продовжити на {account}",
   "Continue setup": "Продовжити налаштування",
   "Continue thread": "Продовжити чат",
   "continue threads after restarts": "продовження чатів після перезапусків",
@@ -6001,6 +6002,7 @@ const catalog: MessageCatalog = {
   "Could not switch backend on": "Не вдалося ввімкнути бекенд",
   "Could not switch branch": "Не вдалося перемкнути гілку",
   "Could not switch machine": "Не вдалося змінити комп’ютер",
+  "Could not switch provider": "Не вдалося змінити провайдера",
   "Could not switch to {channel}": "Не вдалося перейти на {channel}",
   "Could not sync messages": "Не вдалося синхронізувати повідомлення",
   "Could not synchronize environment data.": "Не вдалося синхронізувати дані середовища.",
@@ -7413,6 +7415,7 @@ const catalog: MessageCatalog = {
   "Every {host} host is turned off.": "Усі хости {host} вимкнено.",
   "Every {interval}": "Кожні {interval}",
   "Every {minutes} min": "Кожні {minutes} хв",
+  "Every {provider} account is out of usage": "Усі облікові записи {provider} вичерпали ліміт",
   "Every {provider} account this task can use was out of usage until {time}.":
     "В усіх облікових записах {provider}, які може використати це завдання, ліміт використання було вичерпано до {time}.",
   "Every {provider} host is turned off.": "Усі хости {provider} вимкнено.",
@@ -15881,6 +15884,7 @@ const catalog: MessageCatalog = {
   "Switching to WebRTC.": "Перехід на WebRTC.",
   "Switching uses another subscription account of the same provider. Some providers' terms forbid using extra accounts to get around limits. Custom keeps account switching without automatic resume until you choose an action.":
     "Перемикання використовує інший обліковий запис із підпискою того самого провайдера. Умови деяких провайдерів забороняють використовувати додаткові облікові записи для обходу лімітів. Власний варіант зберігає перемикання облікових записів без автоматичного відновлення, доки ви не виберете дію.",
+  "Switching...": "Перемикаємо...",
   "Sync ref": "Синхронізувати посилання",
   "Syncing messages...": "Синхронізація повідомлень…",
   "Syncing messages…": "Синхронізація повідомлень…",
@@ -16516,6 +16520,8 @@ const catalog: MessageCatalog = {
     "Файл не знайдено на комп’ютері {machine} за шляхом {path}.",
   "The filter checks file names and folder paths.":
     "Фільтр перевіряє імена файлів і шляхи до папок.",
+  "The first one has room again {time}. Another provider can run this chat now.":
+    "Перший відновиться {time}. Цей чат уже може виконати інший провайдер.",
   "The first run starts a thread with the workspace and model below. Later runs continue that conversation.":
     "Перший запуск створює чат із робочим простором і моделлю нижче. Наступні запуски продовжують цю розмову.",
   "The first run starts a thread with the workspace and model below. Later runs post there, each in a fresh session without earlier runs' context.":
@@ -17141,6 +17147,7 @@ const catalog: MessageCatalog = {
     "У цій зміні більше файлів, ніж хост повертає позначок за одне читання, тому підрахунок неповний, а деякі прапорці нижче спочатку порожні.",
   "This change has no files to tour.": "У цій зміні немає файлів для туру.",
   "This change request has no file changes.": "У цьому запиті немає змін у файлах.",
+  "This chat can run again {time}.": "Чат зможе продовжити роботу {time}.",
   "This chat has reached the limit of {limit} starred messages.":
     "У цьому чаті досягнуто ліміту позначених зірочкою повідомлень ({limit}).",
   "This chat is not settled, not analyzed, or no longer exists.":

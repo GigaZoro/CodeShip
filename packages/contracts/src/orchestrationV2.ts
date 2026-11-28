@@ -433,11 +433,10 @@ export type OrchestrationV2CheckpointCapabilities =
 
 export const OrchestrationV2RuntimePolicyCapabilities = Schema.Struct({
   enforcement: Schema.Literals(["native", "client-boundary"]),
-  /**
-   * The adapter refuses every change under approvalPolicy "never" with a read-only sandbox,
-   * instead of asking or writing. Read-only guest links need it.
-   */
+  /** The adapter can enforce its read-only filesystem policy without asking for approval. */
   readOnlySandbox: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Guest turns also require isolation from external tools that could modify files. */
+  readOnlyGuestAnalysis: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2RuntimePolicyCapabilities =
   typeof OrchestrationV2RuntimePolicyCapabilities.Type;
@@ -1518,6 +1517,7 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   ),
   /** MCP app notes already in the Claude session's history: note key to a digest of its text. */
   claudeDeliveredAppContext: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  claudeReadOnlyGuestShare: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;
@@ -2812,7 +2812,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   pendingRuntimeRequest: Schema.NullOr(OrchestrationV2PendingRuntimeRequestSummary),
   /** Guest messages waiting for the owner to send or dismiss. Absent from older servers. */
   pendingGuestMessageCount: Schema.optional(NonNegativeInt),
-  /** Set only while a read-only guest link keeps the thread from changing the environment. */
+  /** The share or the last executed run restricts the thread's provider tools. */
   readOnlyGuestShare: Schema.optional(Schema.Literal(true)),
   latestVisibleMessage: Schema.NullOr(OrchestrationV2LatestVisibleMessageSummary),
   latestUserMessageAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -4342,6 +4342,8 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     modelSelection: ModelSelection,
+    /** Continue queued messages that used this pick when the person switched away from it. */
+    continueQueuedFrom: Schema.optional(ModelSelection),
   }),
 ]);
 export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
@@ -4713,6 +4715,7 @@ type LaunchCommand =
       readonly sendToProjectId?: ProjectId;
       readonly demandId?: string | null;
       readonly demandSourceRunId?: RunId;
+      readonly expectedHeldAttemptId?: RunAttemptId;
     })
   | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;
@@ -4720,6 +4723,12 @@ export type OrchestrationV2ServerCommand =
   | Exclude<OrchestrationV2Command, LaunchCommand | ThreadCreateCommand>
   | (LaunchCommand & {
       readonly crossProviderFailoverFrom?: ProviderInstanceId;
+      /** A thread that already ran moved to another provider because every account of its own was out of usage. */
+      readonly usageLimitMove?: {
+        readonly expectedSourceSelection: ModelSelection;
+        readonly from: ProviderInstanceId;
+        readonly notice: string;
+      };
       readonly requestedModelSelection?: ModelSelection;
       readonly launchAlreadyRouted?: true;
       /** Server-only: the delegate tool validated it, so a client cannot start a restricted child. */

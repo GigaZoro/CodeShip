@@ -32,7 +32,7 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
+import { HoldThroughFifo, signalSpawnedGroup } from "@t3tools/shared/processGroup";
 import {
   commandFailureReason,
   withProviderFailureReason,
@@ -554,11 +554,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       // On Windows the spawner's release ends a command still running, and what it left running.
       if (hostPlatform !== "win32") {
         yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            try {
-              signalProcessGroup(Number(child.pid), "SIGKILL");
-            } catch {}
-          }),
+          signalSpawnedGroup(child, "SIGKILL").pipe(Effect.ignore({ log: true })),
         );
       }
       const [stdout, stderr, code] = yield* Effect.all(
@@ -651,6 +647,10 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     // Scopes close in reverse order. Forking this before the group kill is
     // registered forgets the ledger entry only once the group is stopped.
     const ledgerScope = yield* Scope.fork(runtimeScope);
+    // Removed after the ledger entry, and after the spawner's release lets its holder quit.
+    const holder = yield* serverLedger.holderFifo.pipe(
+      Effect.provideService(Scope.Scope, ledgerScope),
+    );
     // On Windows what the server left running ends with it, also after it exited.
     const child = yield* endingWindowsTrees(spawner, hostPlatform)
       .spawn(
@@ -669,6 +669,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       )
       .pipe(
         Effect.provideService(Scope.Scope, runtimeScope),
+        Effect.provideService(HoldThroughFifo, holder),
         Effect.mapError(
           (cause) =>
             new OpenCodeRuntimeError({
@@ -683,11 +684,17 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     // so a group that exits promptly does not hold up the scope that closes it.
     const terminateChild = child
       .kill({ killSignal: "SIGTERM", forceKillAfter: OPENCODE_SERVER_TERMINATE_GRACE })
-      .pipe(Effect.ignore);
+      .pipe(Effect.ignore({ log: true }));
+
     // Registered before recording, so an interrupt while the ledger writes
     // still stops the group.
     yield* Scope.addFinalizer(runtimeScope, terminateChild);
-    const forgetServer = yield* serverLedger.track({ pid: Number(child.pid), port, args });
+    const forgetServer = yield* serverLedger.track({
+      pid: Number(child.pid),
+      port,
+      args,
+      holder: holder?.fifo,
+    });
     yield* Scope.addFinalizer(ledgerScope, forgetServer);
 
     const stdoutRef = yield* Ref.make<string | null>("");
