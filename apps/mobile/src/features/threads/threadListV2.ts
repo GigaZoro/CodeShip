@@ -49,7 +49,17 @@ import {
   type ThreadLastActivityOrder,
   type ThreadListSort,
 } from "@t3tools/client-runtime/state/thread-sort";
-import { isListedThreadLineage, type EnvironmentId, type ProjectId } from "@t3tools/contracts";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import {
+  threadTreeChildFamilyPlan,
+  type ThreadTreeOmittedChild,
+} from "@t3tools/client-runtime/state/thread-tree";
+import {
+  isListedThreadLineage,
+  type EnvironmentId,
+  type ProjectId,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 
 import type { ThreadListProvider } from "../../state/thread-list-environments";
@@ -420,6 +430,28 @@ export interface ThreadListV2ThreadListItem {
   readonly folderKind: ThreadListV2Folder["kind"] | null;
   readonly inMachineFolder: boolean;
   readonly inProjectFolder: boolean;
+  readonly childCount: number;
+  readonly childrenExpanded: boolean;
+}
+
+export interface ThreadListV2ChildThreadListItem {
+  readonly type: "v2-child-thread";
+  readonly key: string;
+  readonly thread: EnvironmentThreadShell;
+  readonly parentKey: string;
+  readonly depth: number;
+  readonly childCount: number;
+  readonly childrenExpanded: boolean;
+  readonly timeLabel: string;
+  readonly showTrailingDivider: boolean;
+}
+
+export interface ThreadListV2TreeInput {
+  readonly childrenByParent: ReadonlyMap<string, ReadonlyArray<EnvironmentThreadShell>>;
+  readonly omittedChildren: ReadonlyMap<string, ReadonlyArray<ThreadTreeOmittedChild>>;
+  readonly loadedThreads: ReadonlyMap<string, EnvironmentThreadShell>;
+  readonly expandedParents: ReadonlySet<string>;
+  readonly filtered: boolean;
 }
 
 export interface ThreadListV2PendingListItem {
@@ -490,6 +522,7 @@ export interface ThreadListV2SettledShelfListItem {
 
 export type ThreadListV2ListItem =
   | ThreadListV2ThreadListItem
+  | ThreadListV2ChildThreadListItem
   | ThreadListV2PendingListItem
   | ThreadListV2FolderListItem
   | ThreadListV2FolderMoreListItem
@@ -504,6 +537,7 @@ export function isThreadListV2ListItem(value: {
 }): value is ThreadListV2ListItem {
   return (
     value.type === "v2-thread" ||
+    value.type === "v2-child-thread" ||
     value.type === "v2-pending" ||
     value.type === "v2-folder" ||
     value.type === "v2-folder-more" ||
@@ -542,7 +576,21 @@ export function threadListV2ListItemsAreEqual(
         previous.canMoveDown === item.canMoveDown &&
         previous.folderKind === item.folderKind &&
         previous.inMachineFolder === item.inMachineFolder &&
-        previous.inProjectFolder === item.inProjectFolder
+        previous.inProjectFolder === item.inProjectFolder &&
+        previous.childCount === item.childCount &&
+        previous.childrenExpanded === item.childrenExpanded
+      );
+    case "v2-child-thread":
+      return (
+        previous.type === "v2-child-thread" &&
+        previous.key === item.key &&
+        previous.thread === item.thread &&
+        previous.parentKey === item.parentKey &&
+        previous.depth === item.depth &&
+        previous.childCount === item.childCount &&
+        previous.childrenExpanded === item.childrenExpanded &&
+        previous.timeLabel === item.timeLabel &&
+        previous.showTrailingDivider === item.showTrailingDivider
       );
     case "v2-pending":
       return (
@@ -655,6 +703,110 @@ function resolveThreadListV2ItemTimeLabel(
   );
 }
 
+function resolveThreadListV2ChildTimeLabel(thread: EnvironmentThreadShell): string {
+  if (resolveThreadStatus(thread) !== "ready" || threadHasUnseenCompletion(thread)) return "";
+  return relativeTime(thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt);
+}
+
+const NO_TREE_CHILDREN: ReadonlyArray<EnvironmentThreadShell> = [];
+const NO_OMITTED_CHILDREN: ReadonlyArray<ThreadTreeOmittedChild> = [];
+
+function resolveNodeTreeState(
+  rootRef: ScopedThreadRef,
+  thread: EnvironmentThreadShell,
+  tree: ThreadListV2TreeInput,
+) {
+  const nodeKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+  const directChildren = tree.childrenByParent.get(nodeKey) ?? NO_TREE_CHILDREN;
+  const hints = tree.omittedChildren.get(nodeKey) ?? NO_OMITTED_CHILDREN;
+  const expanded = tree.expandedParents.has(nodeKey);
+  const plan = threadTreeChildFamilyPlan(
+    rootRef,
+    hints,
+    tree.loadedThreads,
+    tree.filtered,
+    expanded,
+  );
+  const childCount = directChildren.length + plan.missingCount;
+  return {
+    nodeKey,
+    directChildren,
+    childCount,
+    childrenExpanded: childCount > 0 && expanded,
+    families: plan.families,
+  };
+}
+
+function collectChildThreadItems(
+  rootRef: ScopedThreadRef,
+  parentKey: string,
+  children: ReadonlyArray<EnvironmentThreadShell>,
+  depth: number,
+  tree: ThreadListV2TreeInput,
+  visited: Set<string>,
+  out: ThreadListV2ListItem[],
+): void {
+  for (const child of children) {
+    const childKey = scopedThreadKey(scopeThreadRef(child.environmentId, child.id));
+    if (visited.has(childKey)) continue;
+    visited.add(childKey);
+    const state = resolveNodeTreeState(rootRef, child, tree);
+    out.push({
+      type: "v2-child-thread",
+      key: `v2-child-thread:${parentKey}>${childKey}`,
+      thread: child,
+      parentKey,
+      depth,
+      childCount: state.childCount,
+      childrenExpanded: state.childrenExpanded,
+      timeLabel: resolveThreadListV2ChildTimeLabel(child),
+      showTrailingDivider: false,
+    });
+    if (state.childrenExpanded && state.directChildren.length > 0) {
+      collectChildThreadItems(
+        rootRef,
+        childKey,
+        state.directChildren,
+        depth + 1,
+        tree,
+        visited,
+        out,
+      );
+    }
+  }
+}
+
+/** Omitted thread families that should stay mounted so expanded or filtered parents show their children. */
+export function planThreadListV2TreeFamilies(
+  items: ReadonlyArray<ThreadListV2Item>,
+  tree: ThreadListV2TreeInput,
+): ScopedThreadRef[] {
+  const families = new Map<string, ScopedThreadRef>();
+  const visit = (
+    rootRef: ScopedThreadRef,
+    thread: EnvironmentThreadShell,
+    visited: Set<string>,
+  ) => {
+    const state = resolveNodeTreeState(rootRef, thread, tree);
+    for (const family of state.families) {
+      families.set(scopedThreadKey(family), family);
+    }
+    if (!state.childrenExpanded) return;
+    for (const child of state.directChildren) {
+      const childKey = scopedThreadKey(scopeThreadRef(child.environmentId, child.id));
+      if (visited.has(childKey)) continue;
+      visited.add(childKey);
+      visit(rootRef, child, visited);
+    }
+  };
+  for (const item of items) {
+    if (item.copy === true) continue;
+    const rootRef = scopeThreadRef(item.thread.environmentId, item.thread.id);
+    visit(rootRef, item.thread, new Set([scopedThreadKey(rootRef)]));
+  }
+  return [...families.values()];
+}
+
 export function buildThreadListV2ListItems(input: {
   readonly items: ReadonlyArray<ThreadListV2Item>;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
@@ -679,9 +831,11 @@ export function buildThreadListV2ListItems(input: {
   readonly queuedThreadKeys?: ReadonlySet<string>;
   readonly moveAvailability?: ReadonlyMap<string, ThreadMoveAvailability>;
   readonly shelfPreferencesLoading?: boolean;
+  readonly tree?: ThreadListV2TreeInput;
 }): ThreadListV2ListItem[] {
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
-  const threadItems = input.items.map((item): ThreadListV2ListItem => {
+  const tree = input.tree;
+  const threadItems = input.items.map((item): ThreadListV2ThreadListItem => {
     const snoozeWakeLabelText =
       item.snoozed && item.thread.snoozedUntil != null && input.snoozeLabelNow !== undefined
         ? snoozeWakeLabel(item.thread.snoozedUntil, { now: input.snoozeLabelNow })
@@ -698,6 +852,14 @@ export function buildThreadListV2ListItems(input: {
       item.variant === "card" && item.needsYou !== true && item.finishedNotSeen !== true
         ? input.moveAvailability?.get(`${item.thread.environmentId}:${item.thread.id}`)
         : undefined;
+    const treeState =
+      tree !== undefined && item.copy !== true
+        ? resolveNodeTreeState(
+            scopeThreadRef(item.thread.environmentId, item.thread.id),
+            item.thread,
+            tree,
+          )
+        : null;
     return {
       type: "v2-thread",
       key: `v2-thread:${item.copy === true ? "copy:" : ""}${item.thread.environmentId}:${item.thread.id}`,
@@ -713,8 +875,28 @@ export function buildThreadListV2ListItems(input: {
       folderKind: null,
       inMachineFolder: false,
       inProjectFolder: false,
+      childCount: treeState?.childCount ?? 0,
+      childrenExpanded: treeState?.childrenExpanded ?? false,
     };
   });
+  const pushThreadWithChildren = (
+    out: ThreadListV2ListItem[],
+    threadItem: ThreadListV2ThreadListItem,
+  ) => {
+    out.push(threadItem);
+    if (tree === undefined || !threadItem.childrenExpanded || threadItem.item.copy === true) return;
+    const rootRef = scopeThreadRef(threadItem.item.thread.environmentId, threadItem.item.thread.id);
+    const parentKey = scopedThreadKey(rootRef);
+    const directChildren = tree.childrenByParent.get(parentKey);
+    if (directChildren === undefined || directChildren.length === 0) return;
+    collectChildThreadItems(rootRef, parentKey, directChildren, 1, tree, new Set([parentKey]), out);
+  };
+  const pushThreadSlice = (
+    out: ThreadListV2ListItem[],
+    slice: ReadonlyArray<ThreadListV2ThreadListItem>,
+  ) => {
+    for (const threadItem of slice) pushThreadWithChildren(out, threadItem);
+  };
   const pendingItems = input.pendingTasks.map((pendingTask, index): ThreadListV2ListItem => ({
     type: "v2-pending",
     key: `v2-${pendingTask.key}`,
@@ -736,37 +918,30 @@ export function buildThreadListV2ListItems(input: {
   const nowCount = needsYouCount - laterCount;
   const finishedCount = input.finishedNotSeenCount ?? 0;
   const finishedEnd = needsYouCount + finishedCount;
-  const result: ThreadListV2ListItem[] = [
-    ...(nowCount > 0
-      ? [
-          { type: "v2-needs-you", key: "v2-needs-you", count: nowCount, later: false } as const,
-          ...threadItems.slice(0, nowCount),
-        ]
-      : []),
-    ...(laterCount > 0
-      ? [
-          {
-            type: "v2-needs-you",
-            key: "v2-needs-you-later",
-            count: laterCount,
-            later: true,
-          } as const,
-          ...threadItems.slice(nowCount, needsYouCount),
-        ]
-      : []),
-    ...(finishedCount > 0
-      ? [
-          {
-            type: "v2-finished-not-seen",
-            key: "v2-finished-not-seen",
-            count: finishedCount,
-            threads: input.items.slice(needsYouCount, finishedEnd).map((item) => item.thread),
-          } as const,
-          ...threadItems.slice(needsYouCount, finishedEnd),
-        ]
-      : []),
-    ...pendingItems,
-  ];
+  const result: ThreadListV2ListItem[] = [];
+  if (nowCount > 0) {
+    result.push({ type: "v2-needs-you", key: "v2-needs-you", count: nowCount, later: false });
+    pushThreadSlice(result, threadItems.slice(0, nowCount));
+  }
+  if (laterCount > 0) {
+    result.push({
+      type: "v2-needs-you",
+      key: "v2-needs-you-later",
+      count: laterCount,
+      later: true,
+    });
+    pushThreadSlice(result, threadItems.slice(nowCount, needsYouCount));
+  }
+  if (finishedCount > 0) {
+    result.push({
+      type: "v2-finished-not-seen",
+      key: "v2-finished-not-seen",
+      count: finishedCount,
+      threads: input.items.slice(needsYouCount, finishedEnd).map((item) => item.thread),
+    });
+    pushThreadSlice(result, threadItems.slice(needsYouCount, finishedEnd));
+  }
+  result.push(...pendingItems);
   const folderHeaders = input.folderHeaders ?? [];
   const folderFooters = input.folderFooters ?? [];
   let folderHeaderIndex = 0;
@@ -814,10 +989,15 @@ export function buildThreadListV2ListItems(input: {
       }
     }
     const threadItem = index < activeEnd ? threadItems[index] : undefined;
-    if (threadItem?.type === "v2-thread" && folderKind !== null) {
-      result.push({ ...threadItem, folderKind, inMachineFolder, inProjectFolder });
+    if (threadItem !== undefined && folderKind !== null) {
+      pushThreadWithChildren(result, {
+        ...threadItem,
+        folderKind,
+        inMachineFolder,
+        inProjectFolder,
+      });
     } else if (threadItem !== undefined) {
-      result.push(threadItem);
+      pushThreadWithChildren(result, threadItem);
     }
   }
   const shelfDisabled = input.shelfPreferencesLoading === true;
@@ -829,7 +1009,7 @@ export function buildThreadListV2ListItems(input: {
       expanded: input.workingShelfExpanded === true,
       disabled: shelfDisabled,
     });
-    result.push(...threadItems.slice(workingShelfHeaderIndex, workingEnd));
+    pushThreadSlice(result, threadItems.slice(workingShelfHeaderIndex, workingEnd));
   }
   if (snoozedShelfHeaderIndex !== null && snoozedCount > 0) {
     result.push({
@@ -839,7 +1019,7 @@ export function buildThreadListV2ListItems(input: {
       expanded: input.snoozedShelfExpanded === true,
       disabled: shelfDisabled,
     });
-    result.push(...threadItems.slice(snoozedShelfHeaderIndex, snoozedEnd));
+    pushThreadSlice(result, threadItems.slice(snoozedShelfHeaderIndex, snoozedEnd));
   }
   if (settledShelfHeaderIndex !== null && (settledCount > 0 || input.settledUncounted === true)) {
     result.push({
@@ -849,10 +1029,16 @@ export function buildThreadListV2ListItems(input: {
       expanded: input.settledShelfExpanded !== false,
       disabled: shelfDisabled,
     });
-    result.push(...threadItems.slice(settledShelfHeaderIndex));
+    pushThreadSlice(result, threadItems.slice(settledShelfHeaderIndex));
   }
   return result.map((entry, index) => {
-    if (entry.type !== "v2-thread" && entry.type !== "v2-pending") return entry;
+    if (
+      entry.type !== "v2-thread" &&
+      entry.type !== "v2-child-thread" &&
+      entry.type !== "v2-pending"
+    ) {
+      return entry;
+    }
     const next = result[index + 1];
     const showTrailingDivider =
       next?.type === "v2-thread" || (next?.type === "v2-pending" && !next.showPendingDivider);

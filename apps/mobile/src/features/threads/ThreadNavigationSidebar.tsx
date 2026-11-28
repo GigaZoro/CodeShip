@@ -59,7 +59,11 @@ import { useThreadListV2 } from "./useThreadListV2";
 import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
 import { requestThreadMessageJump } from "./threadMessageJump";
 import { useThreadListSearchMatches } from "./useThreadListSearchMatches";
-import { environmentThreadShells, threadFilterTagsAtom } from "../../state/threads";
+import {
+  environmentThreadShells,
+  omittedSidebarChildrenAtom,
+  threadFilterTagsAtom,
+} from "../../state/threads";
 import { useHomeListOptions } from "../home/home-list-options";
 import {
   ARCHIVED_THREADS_EVENT,
@@ -98,6 +102,7 @@ import { SidebarFilterButton } from "./sidebar-filter-button";
 import { createSidebarHeaderItems } from "./sidebar-native-header-items";
 import { SidebarNavigationShell } from "./sidebar-navigation-shell";
 import {
+  ThreadListV2ChildRow,
   ThreadListV2FolderHeader,
   ThreadListV2PendingRow,
   ThreadListV2Row,
@@ -191,6 +196,9 @@ function ThreadNavigationSidebarPane(
   const floatingTabs = floatingTabsMetrics(enabledTabs.length + 1, scale, fabSize, props.width);
   const projects = useProjects();
   const threads = useAtomValue(environmentThreadShells.listedThreadShellsAtom);
+  const allThreads = useAtomValue(environmentThreadShells.quietThreadShellsAtom);
+  const delegatedUnderParent = useAtomValue(environmentThreadShells.delegatedUnderParentAtom);
+  const omittedChildren = useAtomValue(omittedSidebarChildrenAtom);
   const openArchivedThreads = useOpenArchivedThreads();
   const openArtifacts = useOpenArtifacts();
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
@@ -319,9 +327,12 @@ function ThreadNavigationSidebarPane(
     workingShelfExpanded,
     grouping: groupBy,
     folderExpanded,
+    expandedThreadParents,
     setProjectGrouping,
     toggleMachineGrouping,
     toggleFolder,
+    toggleThreadParent,
+    expandThreadParents,
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,
@@ -394,6 +405,11 @@ function ThreadNavigationSidebarPane(
     getListedArrangement,
   } = useThreadListV2({
     threads,
+    allThreads,
+    delegatedUnderParent,
+    omittedChildren,
+    expandedThreadParents,
+    expandThreadParents,
     pendingTasks,
     environmentId: options.selectedEnvironmentId,
     projectRefs: selectedProjectScope === null ? null : selectedProjectScope.projectRefs,
@@ -693,6 +709,24 @@ function ThreadNavigationSidebarPane(
           />
         );
       }
+      case "v2-child-thread":
+        return (
+          <ThreadListV2ChildRow
+            thread={item.thread}
+            depth={item.depth}
+            childCount={item.childCount}
+            childrenExpanded={item.childrenExpanded}
+            timeLabel={item.timeLabel}
+            pane="sidebar"
+            selected={
+              !activeNewTask &&
+              scopedThreadKey(item.thread.environmentId, item.thread.id) === props.selectedThreadKey
+            }
+            showTrailingDivider={item.showTrailingDivider}
+            onSelectThread={handleSelectThread}
+            onToggleChildren={toggleThreadParent}
+          />
+        );
       case "v2-thread": {
         const thread = item.item.thread;
         const scopeKey = scopedProjectKey(thread.environmentId, thread.projectId);
@@ -709,6 +743,9 @@ function ThreadNavigationSidebarPane(
             snoozePresetMinute={item.snoozePresetMinute ?? ""}
             snoozeWakeLabelText={item.snoozeWakeLabelText}
             timeLabel={item.timeLabel}
+            childCount={item.childCount}
+            childrenExpanded={item.childrenExpanded}
+            onToggleChildren={toggleThreadParent}
             project={projectByKey.get(scopeKey) ?? null}
             providerInstance={resolveProviderInstance(thread)}
             providers={providersByEnvironmentId.get(thread.environmentId)}

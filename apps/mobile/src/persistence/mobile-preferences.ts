@@ -160,6 +160,8 @@ export interface Preferences {
   readonly threadListGroupByMachine?: boolean;
   /** Folders the user opened or closed, by folder key; the rest keep their default. */
   readonly threadListFolderExpanded?: Readonly<Record<string, boolean>>;
+  /** Parent chats whose nested child chats are expanded, by scoped thread key. */
+  readonly threadListExpandedParents?: readonly string[];
   readonly threadListFilters?: ThreadListFilters;
   readonly pullRequestListFilters?: PullRequestListPreferences;
   readonly workspaceSelections?: WorkspaceSelections;
@@ -316,6 +318,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     threadListGroupByProject?: boolean;
     threadListGroupByMachine?: boolean;
     threadListFolderExpanded?: Readonly<Record<string, boolean>>;
+    threadListExpandedParents?: readonly string[];
     threadListFilters?: ThreadListFilters;
     pullRequestListFilters?: PullRequestListPreferences;
     workspaceSelections?: WorkspaceSelections;
@@ -501,6 +504,11 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (isFolderExpanded(parsed.threadListFolderExpanded)) {
     preferences.threadListFolderExpanded = parsed.threadListFolderExpanded;
+  }
+  if (Array.isArray(parsed.threadListExpandedParents)) {
+    preferences.threadListExpandedParents = parsed.threadListExpandedParents.filter(
+      (key): key is string => typeof key === "string",
+    );
   }
   if (isThreadListFilters(parsed.threadListFilters)) {
     preferences.threadListFilters = parsed.threadListFilters;

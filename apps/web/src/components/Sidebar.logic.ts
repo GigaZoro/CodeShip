@@ -21,7 +21,12 @@ import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
-import { threadKey } from "@t3tools/client-runtime/state/entities";
+import {
+  groupThreadTreeChildren,
+  resolveThreadTreeRoutePath,
+  threadTreeChildFamilyPlan,
+  type ThreadTreeOmittedChild,
+} from "@t3tools/client-runtime/state/thread-tree";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import * as React from "react";
 import {
@@ -38,11 +43,9 @@ import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/sh
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import {
   isListedThreadLineage,
-  isProviderNativeSubagentThread,
   threadFolderKeyOf,
   type ContextMenuItem,
   type EnvironmentId,
-  type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
 import type { SidebarGrouping, SidebarThreadSortOrder } from "@t3tools/contracts/settings";
@@ -713,73 +716,9 @@ export function isSidebarHiddenThread(thread: Pick<SidebarThreadSummary, "lineag
   return !isListedThreadLineage(thread.lineage);
 }
 
-type SidebarTreeThread = Pick<
-  SidebarThreadSummary,
-  | "archivedAt"
-  | "createdAt"
-  | "creationSource"
-  | "delegatedFrom"
-  | "environmentId"
-  | "id"
-  | "lineage"
->;
+export type SidebarOmittedChild = ThreadTreeOmittedChild;
 
-// The thread whose row a thread without its own row shows under; null for a listed thread.
-function sidebarParentKey(
-  thread: SidebarTreeThread,
-  delegatedUnderParent: ReadonlySet<string>,
-): string | null {
-  if (!isListedThreadLineage(thread.lineage)) {
-    const parentId = thread.lineage.parentThreadId;
-    return parentId === null
-      ? null
-      : scopedThreadKey(scopeThreadRef(thread.environmentId, parentId));
-  }
-  const delegatedFrom = thread.delegatedFrom;
-  return delegatedFrom != null &&
-    delegatedUnderParent.has(
-      threadKey({ environmentId: thread.environmentId, threadId: thread.id }),
-    )
-    ? scopedThreadKey(scopeThreadRef(delegatedFrom.environmentId, delegatedFrom.threadId))
-    : null;
-}
-
-// Provider-native subagents stay in their parent chat's task list, as Claude desktop keeps them
-// out of its session list; open side chats, CodeShip subagents and delegated tasks nest in the tree.
-function sidebarTreeParentKey(
-  thread: SidebarTreeThread,
-  delegatedUnderParent: ReadonlySet<string>,
-): string | null {
-  return thread.archivedAt !== null || isProviderNativeSubagentThread(thread)
-    ? null
-    : sidebarParentKey(thread, delegatedUnderParent);
-}
-
-export interface SidebarOmittedChild {
-  readonly child: ScopedThreadRef;
-  readonly delegated: boolean;
-  readonly hidesTags: boolean;
-}
-
-export function sidebarChildFamilyPlan(
-  parentRoot: ScopedThreadRef,
-  hints: readonly SidebarOmittedChild[],
-  loaded: ReadonlyMap<string, unknown>,
-  filtered: boolean,
-  expanded: boolean,
-) {
-  let missingCount = 0;
-  const families = new Map<string, ScopedThreadRef>();
-  for (const { child, delegated, hidesTags } of hints) {
-    const needsRow = filtered || hidesTags;
-    if (!needsRow && !loaded.has(scopedThreadKey(child))) missingCount++;
-    if (needsRow || expanded) {
-      const family = delegated ? child : parentRoot;
-      families.set(scopedThreadKey(family), family);
-    }
-  }
-  return { missingCount, families: [...families.values()] };
-}
+export const sidebarChildFamilyPlan = threadTreeChildFamilyPlan;
 
 /** The open child chats nested under each sidebar row, by the parent's scoped key, newest first. */
 export function groupSidebarTreeChildren<T extends EnvironmentThreadShell>(
@@ -789,33 +728,16 @@ export function groupSidebarTreeChildren<T extends EnvironmentThreadShell>(
     readonly scopedProjectKeys: ReadonlySet<string> | null;
   },
 ): ReadonlyMap<string, readonly T[]> {
-  const children = new Map<string, T[]>();
-  for (const thread of threads) {
-    const parentKey = sidebarTreeParentKey(thread, delegatedUnderParent);
-    if (parentKey === null) continue;
-    if (
-      filters &&
-      ((filters.scopedProjectKeys !== null &&
-        !filters.scopedProjectKeys.has(`${thread.environmentId}:${thread.projectId}`)) ||
-        !matchesSidebarThreadFilters(thread, filters))
-    )
-      continue;
-    const siblings = children.get(parentKey);
-    if (siblings) siblings.push(thread);
-    else children.set(parentKey, [thread]);
-  }
-  for (const siblings of children.values()) {
-    siblings.sort((left, right) =>
-      left.createdAt === right.createdAt
-        ? left.id < right.id
-          ? 1
-          : -1
-        : left.createdAt < right.createdAt
-          ? 1
-          : -1,
-    );
-  }
-  return children;
+  return groupThreadTreeChildren(
+    threads,
+    delegatedUnderParent,
+    filters === undefined
+      ? undefined
+      : (thread) =>
+          (filters.scopedProjectKeys === null ||
+            filters.scopedProjectKeys.has(`${thread.environmentId}:${thread.projectId}`)) &&
+          matchesSidebarThreadFilters(thread, filters),
+  );
 }
 
 /**
@@ -824,29 +746,7 @@ export function groupSidebarTreeChildren<T extends EnvironmentThreadShell>(
  * archived child resolves to the chat that started it. A broken chain (missing parent, cycle) resolves to
  * the thread alone, which then matches no row.
  */
-export function resolveSidebarRoutePath<T extends SidebarTreeThread>(
-  routeKey: string,
-  findThread: (key: string) => T | undefined,
-  delegatedUnderParent: ReadonlySet<string>,
-): readonly string[] {
-  const chain: T[] = [];
-  const visited = new Set<string>();
-  let key: string | null = routeKey;
-  while (key !== null) {
-    const thread = findThread(key);
-    if (thread === undefined || visited.has(key)) return [routeKey];
-    visited.add(key);
-    chain.push(thread);
-    key = sidebarParentKey(thread, delegatedUnderParent);
-  }
-  const path: string[] = [];
-  for (let index = chain.length - 1; index >= 0; index -= 1) {
-    const thread = chain[index]!;
-    if (path.length > 0 && sidebarTreeParentKey(thread, delegatedUnderParent) === null) break;
-    path.push(sidebarThreadKey(thread));
-  }
-  return path;
-}
+export const resolveSidebarRoutePath = resolveThreadTreeRoutePath;
 
 /**
  * `delegatedUnderParent` holds the tasks linked environments run for a thread

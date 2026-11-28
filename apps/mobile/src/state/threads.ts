@@ -12,6 +12,7 @@ import {
   createThreadEnvironmentAtoms,
   createThreadFamilyAtoms,
 } from "@t3tools/client-runtime/state/threads";
+import { createOmittedSidebarChildrenAtom } from "@t3tools/client-runtime/state/thread-tree";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 
@@ -86,6 +87,11 @@ export const olderSettledThreads = createOlderSettledThreadAtoms(
 export const childThreadApprovalsAtom = createChildThreadApprovalsAtom({
   childThreadInputsAtom: environmentThreadShells.childThreadInputsAtom,
   pendingRequestsAtom: environmentThreadDetails.pendingRequestsAtom,
+});
+export const omittedSidebarChildrenAtom = createOmittedSidebarChildrenAtom({
+  catalogValueAtom: environmentCatalog.catalogValueAtom,
+  stateValueAtom: environmentShell.stateValueAtom,
+  hiddenThreadTagsAtom: serverEnvironment.hiddenThreadTagsAtom,
 });
 
 // Long enough for the opened screen to subscribe; its subscription keeps the thread after this.

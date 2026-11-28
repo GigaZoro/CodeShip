@@ -32,10 +32,13 @@ import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import { makeRawThreadShell, makeThreadShellFixture } from "../../test-fixtures";
 import { buildHomeChatFolders } from "../home/homeThreadList";
 import { threadJumpTarget } from "../keyboard/threadKeyboardShortcuts";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { groupThreadTreeChildren } from "@t3tools/client-runtime/state/thread-tree";
 import {
   buildThreadListV2Items,
   buildThreadListV2ListItems,
   getThreadListV2OrderedSection,
+  planThreadListV2TreeFamilies,
   resolveThreadListV2SnoozeMenuSelection,
   resolveThreadListV2SnoozePresets,
   resolveThreadListV2WokeAt,
@@ -2352,5 +2355,158 @@ describe("chat folders", () => {
     ]);
     expect(layout.items.map((item) => item.thread.id)).toEqual(["pinned"]);
     expect(layout.snoozedCount).toBe(1);
+  });
+});
+
+describe("buildThreadListV2ListItems child-chat tree", () => {
+  it("nests open side chats and subagents under an expanded parent, newest first, across levels", () => {
+    const parent = makeThread({
+      id: ThreadId.make("parent"),
+      title: "Parent",
+      createdAt: "2026-06-01T10:00:00.000Z",
+    });
+    const sibling = makeThread({
+      id: ThreadId.make("sibling"),
+      title: "Sibling",
+      createdAt: "2026-06-01T09:00:00.000Z",
+    });
+    const olderChild = makeThread({
+      id: ThreadId.make("child-old"),
+      title: "Older side chat",
+      createdAt: "2026-06-01T10:05:00.000Z",
+      lineage: {
+        parentThreadId: parent.id,
+        rootThreadId: parent.id,
+        relationshipToParent: "fork",
+        sideChat: true,
+      },
+    });
+    const newerChild = makeThread({
+      id: ThreadId.make("child-new"),
+      title: "Newer subagent",
+      createdAt: "2026-06-01T10:10:00.000Z",
+      lineage: {
+        parentThreadId: parent.id,
+        rootThreadId: parent.id,
+        relationshipToParent: "subagent",
+      },
+    });
+    const grandchild = makeThread({
+      id: ThreadId.make("grandchild"),
+      title: "Nested side chat",
+      createdAt: "2026-06-01T10:15:00.000Z",
+      lineage: {
+        parentThreadId: newerChild.id,
+        rootThreadId: parent.id,
+        relationshipToParent: "fork",
+        sideChat: true,
+      },
+    });
+    const providerNative = makeThread({
+      id: ThreadId.make("native-subagent"),
+      title: "Provider native",
+      creationSource: "provider",
+      lineage: {
+        parentThreadId: parent.id,
+        rootThreadId: parent.id,
+        relationshipToParent: "subagent",
+      },
+    });
+    const allThreads = [parent, sibling, olderChild, newerChild, grandchild, providerNative];
+    const layout = buildThreadListV2Items({
+      threads: [parent, sibling],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+    });
+    const loadedThreads = new Map(
+      allThreads.map((thread) => [
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+        thread,
+      ]),
+    );
+    const childrenByParent = groupThreadTreeChildren(allThreads, new Set());
+    const parentKey = scopedThreadKey(scopeThreadRef(parent.environmentId, parent.id));
+    const newerChildKey = scopedThreadKey(scopeThreadRef(newerChild.environmentId, newerChild.id));
+
+    const collapsed = buildThreadListV2ListItems({
+      items: layout.items,
+      pendingTasks: [],
+      tree: {
+        childrenByParent,
+        omittedChildren: new Map(),
+        loadedThreads,
+        expandedParents: new Set(),
+        filtered: false,
+      },
+    });
+    const expanded = buildThreadListV2ListItems({
+      items: layout.items,
+      pendingTasks: [],
+      tree: {
+        childrenByParent,
+        omittedChildren: new Map(),
+        loadedThreads,
+        expandedParents: new Set([parentKey, newerChildKey]),
+        filtered: false,
+      },
+    });
+
+    expect(
+      collapsed.map((row) =>
+        row.type === "v2-thread"
+          ? `${row.item.thread.id}:${row.childCount}:${row.childrenExpanded}`
+          : row.key,
+      ),
+    ).toEqual(["parent:2:false", "sibling:0:false"]);
+    expect(
+      expanded.map((row) =>
+        row.type === "v2-thread"
+          ? `root:${row.item.thread.id}:${row.childCount}:${row.childrenExpanded}:${row.showTrailingDivider}`
+          : row.type === "v2-child-thread"
+            ? `child:${row.thread.id}:d${row.depth}:c${row.childCount}:${row.childrenExpanded}:${row.showTrailingDivider}`
+            : row.key,
+      ),
+    ).toEqual([
+      "root:parent:2:true:false",
+      "child:child-new:d1:c1:true:false",
+      "child:grandchild:d2:c0:false:false",
+      "child:child-old:d1:c0:false:true",
+      "root:sibling:0:false:false",
+    ]);
+    expect(threadListV2ListItemsAreEqual(collapsed[0]!, expanded[0]!)).toBe(false);
+  });
+
+  it("counts omitted children before loading and mounts their family only when needed", () => {
+    const parent = makeThread({ id: ThreadId.make("parent"), title: "Parent" });
+    const parentRef = scopeThreadRef(parent.environmentId, parent.id);
+    const parentKey = scopedThreadKey(parentRef);
+    const omittedChildRef = scopeThreadRef(parent.environmentId, ThreadId.make("omitted-child"));
+    const layout = buildThreadListV2Items({
+      threads: [parent],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+    });
+    const baseTree = {
+      childrenByParent: new Map<string, ReadonlyArray<EnvironmentThreadShell>>(),
+      omittedChildren: new Map([
+        [parentKey, [{ child: omittedChildRef, delegated: false, hidesTags: false }]],
+      ]),
+      loadedThreads: new Map([[parentKey, parent]]),
+      filtered: false,
+    };
+
+    const collapsedTree = { ...baseTree, expandedParents: new Set<string>() };
+    const collapsedItems = buildThreadListV2ListItems({
+      items: layout.items,
+      pendingTasks: [],
+      tree: collapsedTree,
+    });
+    expect(collapsedItems[0]?.type === "v2-thread" && collapsedItems[0].childCount).toBe(1);
+    expect(planThreadListV2TreeFamilies(layout.items, collapsedTree)).toEqual([]);
+
+    const expandedTree = { ...baseTree, expandedParents: new Set([parentKey]) };
+    expect(planThreadListV2TreeFamilies(layout.items, expandedTree)).toEqual([parentRef]);
   });
 });

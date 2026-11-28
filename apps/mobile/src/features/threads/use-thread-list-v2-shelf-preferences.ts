@@ -20,6 +20,9 @@ export function useThreadListV2ShelfPreferences() {
     machine: loaded && preferencesResult.value.threadListGroupByMachine === true,
   };
   const folderExpanded = loaded ? preferencesResult.value.threadListFolderExpanded : undefined;
+  const expandedThreadParents = loaded
+    ? (preferencesResult.value.threadListExpandedParents ?? EMPTY_EXPANDED_THREAD_PARENTS)
+    : EMPTY_EXPANDED_THREAD_PARENTS;
 
   // Transforms read optimistic state so same-frame presses toggle twice.
   const toggleSnoozedShelf = () => {
@@ -71,14 +74,41 @@ export function useThreadListV2ShelfPreferences() {
       }),
     });
   };
+  const toggleThreadParent = (key: string) => {
+    if (!loaded) return;
+    savePreferences({
+      transform: (current) => {
+        const previous = current.threadListExpandedParents ?? [];
+        return {
+          threadListExpandedParents: previous.includes(key)
+            ? previous.filter((entry) => entry !== key)
+            : [...previous, key],
+        };
+      },
+    });
+  };
+  const expandThreadParents = (keys: ReadonlyArray<string>) => {
+    if (!loaded || keys.length === 0) return;
+    savePreferences({
+      transform: (current) => {
+        const previous = current.threadListExpandedParents ?? [];
+        const missing = keys.filter((key) => !previous.includes(key));
+        if (missing.length === 0) return {};
+        return { threadListExpandedParents: [...previous, ...missing] };
+      },
+    });
+  };
 
   return {
     loaded,
     grouping,
     folderExpanded,
+    expandedThreadParents,
     setProjectGrouping,
     toggleMachineGrouping,
     toggleFolder,
+    toggleThreadParent,
+    expandThreadParents,
     settledShelfExpanded,
     snoozedShelfExpanded,
     workingShelfEnabled,
@@ -88,3 +118,5 @@ export function useThreadListV2ShelfPreferences() {
     toggleWorkingShelf,
   } as const;
 }
+
+const EMPTY_EXPANDED_THREAD_PARENTS: readonly string[] = [];

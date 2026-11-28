@@ -63,6 +63,7 @@ import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
 import { useReconnectMachines } from "../connection/useReconnectMachines";
 import { machineAvailabilityOf } from "../threads/thread-row-emphasis";
 import {
+  ThreadListV2ChildRow,
   ThreadListV2FolderHeader,
   ThreadListV2PendingRow,
   ThreadListV2Row,
@@ -73,6 +74,7 @@ import {
   ThreadListV2NeedsYouHeader,
   ThreadListV2WorkingShelfHeader,
 } from "../threads/thread-list-v2-items";
+import type { ThreadTreeOmittedChild } from "@t3tools/client-runtime/state/thread-tree";
 import { useThreadRowProviderInstanceResolver } from "../threads/thread-provider-instance";
 import { useOpenThreadPullRequests } from "../threads/use-open-thread-pull-requests";
 import type { ThreadPrPresentation } from "../../state/thread-pr-presentation";
@@ -113,6 +115,9 @@ import { useThreadListEstimatedRowHeight } from "../threads/useThreadListRowDens
 interface HomeScreenProps {
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly allThreads?: ReadonlyArray<EnvironmentThreadShell>;
+  readonly delegatedUnderParent?: ReadonlySet<string>;
+  readonly omittedChildren?: ReadonlyMap<string, ReadonlyArray<ThreadTreeOmittedChild>>;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly catalogState: WorkspaceState;
   readonly savedConnectionsById: Readonly<Record<string, SavedRemoteConnection>>;
@@ -388,9 +393,12 @@ export function HomeScreen(props: HomeScreenProps) {
     workingShelfExpanded,
     grouping: groupBy,
     folderExpanded,
+    expandedThreadParents,
     setProjectGrouping,
     toggleMachineGrouping,
     toggleFolder,
+    toggleThreadParent,
+    expandThreadParents,
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,
@@ -452,6 +460,11 @@ export function HomeScreen(props: HomeScreenProps) {
     getListedArrangement,
   } = useThreadListV2({
     threads: props.threads,
+    allThreads: props.allThreads,
+    delegatedUnderParent: props.delegatedUnderParent,
+    omittedChildren: props.omittedChildren,
+    expandedThreadParents,
+    expandThreadParents,
     pendingTasks: props.pendingTasks,
     environmentId: props.selectedEnvironmentId,
     projectRefs: v2ScopedProjectGroup === null ? null : v2ScopedProjectGroup.projectRefs,
@@ -613,6 +626,24 @@ export function HomeScreen(props: HomeScreenProps) {
         />
       );
     }
+    if (item.type === "v2-child-thread") {
+      return (
+        <ThreadListV2ChildRow
+          thread={item.thread}
+          depth={item.depth}
+          childCount={item.childCount}
+          childrenExpanded={item.childrenExpanded}
+          timeLabel={item.timeLabel}
+          pane={primaryColumn ? "sidebar" : "screen"}
+          selected={
+            scopedThreadKey(item.thread.environmentId, item.thread.id) === selectedThreadKey
+          }
+          showTrailingDivider={item.showTrailingDivider}
+          onSelectThread={selectThread}
+          onToggleChildren={toggleThreadParent}
+        />
+      );
+    }
     const thread = item.item.thread;
     return (
       <ThreadListV2Row
@@ -631,6 +662,9 @@ export function HomeScreen(props: HomeScreenProps) {
         snoozeWakeLabelText={item.snoozeWakeLabelText}
         timeLabel={item.timeLabel}
         showTrailingDivider={item.showTrailingDivider}
+        childCount={item.childCount}
+        childrenExpanded={item.childrenExpanded}
+        onToggleChildren={toggleThreadParent}
         project={projectByKey.get(scopedProjectKey(thread.environmentId, thread.projectId)) ?? null}
         providerInstance={resolveProviderInstance(thread)}
         providers={providersByEnvironmentId.get(thread.environmentId)}

@@ -18,7 +18,7 @@ import {
 
 import { NativeStackScreenOptions } from "../../native/StackHeader";
 import { useProjects } from "../../state/entities";
-import { environmentThreadShells } from "../../state/threads";
+import { environmentThreadShells, omittedSidebarChildrenAtom } from "../../state/threads";
 import { usePendingNewTasks } from "../../state/use-pending-new-tasks";
 import { useWorkspaceState } from "../../state/workspace";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
@@ -55,6 +55,15 @@ export function HomeRouteScreen() {
   // Stop arranging the thread list while Thread covers Home.
   const visible = useHomeRouteVisible();
   const threads = useAtomValueWhileVisible(environmentThreadShells.listedThreadShellsAtom, visible);
+  const allThreads = useAtomValueWhileVisible(
+    environmentThreadShells.quietThreadShellsAtom,
+    visible,
+  );
+  const delegatedUnderParent = useAtomValueWhileVisible(
+    environmentThreadShells.delegatedUnderParentAtom,
+    visible,
+  );
+  const omittedChildren = useAtomValueWhileVisible(omittedSidebarChildrenAtom, visible);
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
   const { savedConnectionsById } = useSavedRemoteConnections();
   const navigation = useNavigation();
@@ -303,6 +312,9 @@ export function HomeRouteScreen() {
           selectedEnvironmentId={selectedEnvironmentId}
           selectedProjectKey={selectedProjectKey}
           threads={threads}
+          allThreads={allThreads}
+          delegatedUnderParent={delegatedUnderParent}
+          omittedChildren={omittedChildren}
         />
         <ThreadUndoNotice visible={visible} aboveHomeFab />
       </>

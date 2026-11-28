@@ -1,3 +1,14 @@
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { matchesAnyThreadTag } from "@t3tools/client-runtime/state/thread-tag-filter";
+import {
+  isThreadStalled,
+  matchesThreadListStatus,
+} from "@t3tools/client-runtime/state/thread-status";
+import {
+  groupThreadTreeChildren,
+  resolveThreadTreeRoutePath,
+  type ThreadTreeOmittedChild,
+} from "@t3tools/client-runtime/state/thread-tree";
 import {
   olderSettledViewRequestSetters,
   type OlderSettledScope,
@@ -24,6 +35,8 @@ import {
   buildThreadListV2Items,
   buildThreadListV2ListItems,
   isThreadListV2Filtered,
+  planThreadListV2TreeFamilies,
+  resolveThreadListV2WokeAt,
   threadListInboxReturns,
   threadListV2LayoutTime,
   THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
@@ -34,6 +47,7 @@ import {
   type ThreadListV2Grouping,
 } from "./threadListV2";
 import { computeThreadMoveAvailability } from "./threadOrder";
+import { useRevealThreadTreeRoute, useThreadTreeFamilies } from "./useThreadTree";
 
 /**
  * Screens' select handlers read the content-only key set; a fresh one per list rebuild gave
@@ -50,6 +64,12 @@ function useKeySet(newlineSeparatedKeys: string): ReadonlySet<string> {
 type LayoutInput = Parameters<typeof buildThreadListV2Items>[0];
 
 const NO_FOLDERS: ReadonlyArray<ThreadListV2Folder> = [];
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_OMITTED_CHILDREN: ReadonlyMap<
+  string,
+  ReadonlyArray<ThreadTreeOmittedChild>
+> = new Map();
+const EMPTY_STRINGS: ReadonlyArray<string> = [];
 
 /**
  * The React Compiler drops unread dependencies, so pass the expired-grace version through
@@ -68,6 +88,12 @@ function observeInbox(
  */
 export function useThreadListV2(input: {
   readonly threads: LayoutInput["threads"];
+  /** Full thread set including non-listed child chats, used to nest child rows under parents. */
+  readonly allThreads?: LayoutInput["threads"];
+  readonly delegatedUnderParent?: ReadonlySet<string>;
+  readonly omittedChildren?: ReadonlyMap<string, ReadonlyArray<ThreadTreeOmittedChild>>;
+  readonly expandedThreadParents?: ReadonlyArray<string>;
+  readonly expandThreadParents?: (keys: ReadonlyArray<string>) => void;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly environmentId: EnvironmentId | null;
   readonly projectRefs: LayoutInput["projectRefs"];
@@ -97,6 +123,30 @@ export function useThreadListV2(input: {
   readonly chatFolders: ThreadListV2ChatFolders | null;
 }) {
   const { threads, workingShelfEnabled, grouping, chatFolders } = input;
+  const allThreads = input.allThreads ?? threads;
+  const delegatedUnderParent = input.delegatedUnderParent ?? EMPTY_STRING_SET;
+  const omittedChildren = input.omittedChildren ?? EMPTY_OMITTED_CHILDREN;
+  const expandedThreadParents = input.expandedThreadParents ?? EMPTY_STRINGS;
+  const loadedThreads = useMemo(() => {
+    const map = new Map<string, LayoutInput["threads"][number]>();
+    for (const thread of allThreads) {
+      map.set(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)), thread);
+    }
+    return map;
+  }, [allThreads]);
+  const routePath = useMemo(
+    () =>
+      input.selectedThreadKey === null
+        ? EMPTY_STRINGS
+        : resolveThreadTreeRoutePath(
+            input.selectedThreadKey,
+            (key) => loadedThreads.get(key),
+            delegatedUnderParent,
+          ),
+    [input.selectedThreadKey, loadedThreads, delegatedUnderParent],
+  );
+  useRevealThreadTreeRoute(routePath, input.expandThreadParents);
+  const listedSelectedThreadKey = routePath[0] ?? input.selectedThreadKey;
   const layoutTime = useMemo(
     () => threadListV2LayoutTime({ threads, now: input.now, searchQuery: input.searchQuery }),
     [threads, input.now, input.searchQuery],
@@ -248,7 +298,7 @@ export function useThreadListV2(input: {
         isWorking: inbox.isWorking,
         snoozedShelfExpanded: input.snoozedShelfExpanded,
         settledShelfExpanded: input.settledShelfExpanded,
-        selectedThreadKey: input.selectedThreadKey,
+        selectedThreadKey: listedSelectedThreadKey,
         grouping,
         chatFolders,
         chatFolderOlder,
@@ -280,7 +330,7 @@ export function useThreadListV2(input: {
       inbox.isWorking,
       input.snoozedShelfExpanded,
       input.settledShelfExpanded,
-      input.selectedThreadKey,
+      listedSelectedThreadKey,
       grouping,
       chatFolders,
       chatFolderOlder,
@@ -401,6 +451,63 @@ export function useThreadListV2(input: {
         (searchQuery.length === 0 || pendingTask.title.toLocaleLowerCase().includes(searchQuery)),
     );
   }, [input.projectRefs, input.searchQuery, input.pendingTasks, input.environmentId]);
+  const childrenByParent = useMemo(() => {
+    const scopedProjectKeys =
+      input.projectRefs == null
+        ? null
+        : new Set(
+            input.projectRefs.map((ref) => scopedProjectKey(ref.environmentId, ref.projectId)),
+          );
+    const statusFilter = input.statusFilter ?? "all";
+    const selectedTags = new Set(input.selectedTags);
+    const nowMs = Date.parse(layoutTime);
+    return groupThreadTreeChildren(allThreads, delegatedUnderParent, (thread) => {
+      if (input.environmentId !== null && thread.environmentId !== input.environmentId) {
+        return false;
+      }
+      if (
+        scopedProjectKeys !== null &&
+        !scopedProjectKeys.has(scopedProjectKey(thread.environmentId, thread.projectId))
+      ) {
+        return false;
+      }
+      if (!matchesAnyThreadTag(thread.source.tags, selectedTags)) return false;
+      if (
+        statusFilter !== "all" &&
+        !matchesThreadListStatus(thread, statusFilter, {
+          woke: resolveThreadListV2WokeAt(thread, { now: layoutTime }) !== null,
+          stalled: isThreadStalled(thread, nowMs),
+        })
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    allThreads,
+    delegatedUnderParent,
+    input.environmentId,
+    input.projectRefs,
+    input.statusFilter,
+    input.selectedTags,
+    layoutTime,
+  ]);
+  const expandedParents = useMemo(() => new Set(expandedThreadParents), [expandedThreadParents]);
+  const tree = useMemo(
+    () => ({
+      childrenByParent,
+      omittedChildren,
+      loadedThreads,
+      expandedParents,
+      filtered,
+    }),
+    [childrenByParent, omittedChildren, loadedThreads, expandedParents, filtered],
+  );
+  const treeFamilies = useMemo(
+    () => planThreadListV2TreeFamilies(layout.items, tree),
+    [layout.items, tree],
+  );
+  useThreadTreeFamilies(treeFamilies);
   const items = useMemo(
     () =>
       buildThreadListV2ListItems({
@@ -426,6 +533,7 @@ export function useThreadListV2(input: {
         queuedThreadKeys: input.queuedThreadKeys,
         moveAvailability,
         shelfPreferencesLoading: !input.shelfPreferencesLoaded,
+        tree,
       }),
     [
       layout,
@@ -439,6 +547,7 @@ export function useThreadListV2(input: {
       moveAvailability,
       input.shelfPreferencesLoaded,
       olderSettledShelf.failed,
+      tree,
     ],
   );
   return {

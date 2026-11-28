@@ -1095,6 +1095,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly searchMatch?: EnvironmentThreadSearchMatch;
   readonly searchQuery?: string;
   readonly simultaneousSwipeGesture?: ComponentProps<typeof ThreadSwipeable>["simultaneousWith"];
+  readonly childCount?: number;
+  readonly childrenExpanded?: boolean;
+  readonly onToggleChildren?: (threadKey: string) => void;
 }) {
   const rowContentClassName = useThreadListRowContentClassName();
   const slimRowClassName = useThreadListSlimRowClassName();
@@ -2009,6 +2012,16 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
               type="monochrome"
             />
           ) : null}
+          {(props.childCount ?? 0) > 0 && props.onToggleChildren ? (
+            <ThreadListV2TreeToggle
+              count={props.childCount ?? 0}
+              expanded={props.childrenExpanded === true}
+              selected={selected}
+              mutedTintClassName={rowAppearance.mutedIconTintClassName}
+              mutedForegroundClassName={rowAppearance.tertiaryForegroundClassName}
+              onPress={() => props.onToggleChildren?.(rowIdentity)}
+            />
+          ) : null}
           {showsWoke ? (
             <Pressable
               className="-m-2.5 flex-row items-center gap-1 p-2.5"
@@ -2341,6 +2354,16 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
               type="monochrome"
             />
           ) : null}
+          {(props.childCount ?? 0) > 0 && props.onToggleChildren ? (
+            <ThreadListV2TreeToggle
+              count={props.childCount ?? 0}
+              expanded={props.childrenExpanded === true}
+              selected={selected}
+              mutedTintClassName={rowAppearance.mutedIconTintClassName}
+              mutedForegroundClassName={rowAppearance.tertiaryForegroundClassName}
+              onPress={() => props.onToggleChildren?.(rowIdentity)}
+            />
+          ) : null}
           <Text
             className={cn(
               "text-sm tabular-nums",
@@ -2455,6 +2478,186 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           sidebarPane={sidebarPane}
         />
       ) : null}
+    </View>
+  );
+});
+
+function ThreadListV2TreeToggle(props: {
+  readonly count: number;
+  readonly expanded: boolean;
+  readonly selected: boolean;
+  readonly mutedTintClassName: string;
+  readonly mutedForegroundClassName: string;
+  readonly onPress: () => void;
+}) {
+  const label = props.expanded
+    ? tn(props.count, "Hide {count} child chat", "Hide {count} child chats")
+    : tn(props.count, "Show {count} child chat", "Show {count} child chats");
+  return (
+    <Pressable
+      className="-m-1.5 flex-row items-center gap-0.5 rounded px-1.5 py-1.5"
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ expanded: props.expanded }}
+      hitSlop={6}
+      onPress={props.onPress}
+      onLongPress={() => undefined}
+      style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
+    >
+      <SymbolView
+        name={props.expanded ? "chevron.down" : "chevron.right"}
+        size={11}
+        tintColorClassName={
+          props.selected ? selectedThreadRowColors.iconTintClassName : props.mutedTintClassName
+        }
+        type="monochrome"
+        weight="semibold"
+      />
+      <Text
+        className={cn(
+          "text-xs tabular-nums",
+          props.selected
+            ? selectedThreadRowColors.mutedForegroundClassName
+            : props.mutedForegroundClassName,
+        )}
+      >
+        {props.count}
+      </Text>
+    </Pressable>
+  );
+}
+
+export const ThreadListV2ChildRow = memo(function ThreadListV2ChildRow(props: {
+  readonly thread: EnvironmentThreadShell;
+  readonly depth: number;
+  readonly childCount: number;
+  readonly childrenExpanded: boolean;
+  readonly timeLabel: string;
+  readonly pane?: "screen" | "sidebar";
+  readonly selected?: boolean;
+  readonly showTrailingDivider?: boolean;
+  readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
+  readonly onToggleChildren: (threadKey: string) => void;
+}) {
+  const thread =
+    useThreadShell(scopeThreadRef(props.thread.environmentId, props.thread.id)) ?? props.thread;
+  const theme = useUniwindTheme();
+  const sidebarPane = props.pane === "sidebar";
+  const selected = props.selected === true;
+  const rowAppearance = getThreadListV2RowAppearance(theme, sidebarPane, selected);
+  const { statusColors } = useAppearancePreferences();
+  const status = resolveThreadStatus(thread);
+  const stall = useThreadStall(thread);
+  const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
+  const workingLabel = stall !== null ? STALLED_STATUS_LABEL : STATUS_LABEL_BY_STATUS[status];
+  const statusLabel =
+    (status === "working" &&
+    stall === null &&
+    workingLabel !== undefined &&
+    thread.goal?.status === "active"
+      ? { ...workingLabel, label: THREAD_STATUS_DISPLAY.goal.label }
+      : workingLabel) ?? (isUnread ? DONE_STATUS_LABEL : undefined);
+  const isSideChat = thread.lineage.sideChat === true;
+  const relationLabel = isSideChat ? t("Side chat") : t("Subagent");
+  const rowIdentity = `${thread.environmentId}:${thread.id}`;
+  const indentPadding = (sidebarPane ? 12 : 20) + Math.max(0, props.depth - 1) * 14;
+
+  return (
+    <View style={rowAppearance.swipeContainerStyle}>
+      <RowPressable
+        interactionClassName={rowAppearance.interactionClassName}
+        interactionOpacity={rowAppearance.interactionOpacity}
+        className={rowAppearance.className}
+        accessibilityHint={t("Opens the thread")}
+        accessibilityLabel={`${relationLabel}: ${thread.title}`}
+        accessibilityRole="button"
+        accessibilityState={{ selected }}
+        onPress={() => props.onSelectThread(thread)}
+        style={rowAppearance.style}
+      >
+        <View>
+          <View
+            className={cn("flex-row items-center gap-2 py-2", sidebarPane ? "pr-3" : "pr-5")}
+            style={{ paddingLeft: indentPadding }}
+          >
+            <View accessible={false} className="mr-1 w-px self-stretch bg-border-subtle" />
+            <SymbolView
+              name={isSideChat ? "bubble.left" : "bot"}
+              size={13}
+              tintColorClassName={
+                selected
+                  ? selectedThreadRowColors.iconTintClassName
+                  : rowAppearance.mutedIconTintClassName
+              }
+              type="monochrome"
+            />
+            <Text
+              className={cn(
+                "min-w-0 flex-1 text-sm",
+                selected
+                  ? cn("font-t3-medium", selectedThreadRowColors.foregroundClassName)
+                  : status !== "ready" || isUnread
+                    ? cn("font-t3-medium", rowAppearance.foregroundClassName)
+                    : rowAppearance.mutedForegroundClassName,
+              )}
+              numberOfLines={1}
+            >
+              {thread.title}
+            </Text>
+            {props.childCount > 0 ? (
+              <ThreadListV2TreeToggle
+                count={props.childCount}
+                expanded={props.childrenExpanded}
+                selected={selected}
+                mutedTintClassName={rowAppearance.mutedIconTintClassName}
+                mutedForegroundClassName={rowAppearance.tertiaryForegroundClassName}
+                onPress={() => props.onToggleChildren(rowIdentity)}
+              />
+            ) : null}
+            {statusLabel ? (
+              <View className="shrink-0 flex-row items-center gap-1">
+                <SymbolView
+                  name={statusLabel.icon}
+                  size={12}
+                  tintColorClassName={
+                    selected
+                      ? selectedThreadRowColors.iconTintClassName
+                      : threadStatusToneClasses(statusLabel.tone, statusColors).iconTintClassName
+                  }
+                  type="monochrome"
+                  weight="semibold"
+                />
+                <Text
+                  className={cn(
+                    "text-xs font-t3-bold",
+                    selected
+                      ? selectedThreadRowColors.foregroundClassName
+                      : threadStatusToneClasses(statusLabel.tone, statusColors).className,
+                  )}
+                  numberOfLines={1}
+                >
+                  {t(statusLabel.label)}
+                </Text>
+              </View>
+            ) : props.timeLabel !== "" ? (
+              <Text
+                className={cn(
+                  "shrink-0 text-xs tabular-nums",
+                  selected
+                    ? selectedThreadRowColors.mutedForegroundClassName
+                    : rowAppearance.tertiaryForegroundClassName,
+                )}
+                style={{ fontFamily: MONO_FONT }}
+              >
+                {props.timeLabel}
+              </Text>
+            ) : null}
+          </View>
+          {!sidebarPane && THREAD_LIST_V2_ROW_DIVIDERS && props.showTrailingDivider === true ? (
+            <View className="ml-5 h-px bg-border-subtle" />
+          ) : null}
+        </View>
+      </RowPressable>
     </View>
   );
 });
