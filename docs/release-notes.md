@@ -394,6 +394,12 @@
 - Maintainers: raised `scripts/lib/staged-test-cache.ts`'s shared test-cache partition limit from 256 MiB to 1 GiB so a single full-repo `check:changed` run (~320–380 MiB) no longer overflows on creation, compacted active `task_fingerprints`-referenced and newest `cache_entries` rows (up to half the limit) into the next generation on rollover instead of wiping to an empty database, and skipped rewriting identical rows during unseeded concurrent publishes.
 - Maintainers: excluded transient Vite+ shim and runner variables (`VP_RUN`, `VP_PATH_INJECTED_TOOLS`, `VP_CLI_BIN`, `VP_RAW_SUBCOMMAND`, `VP_USER_AGENT`, `VP_PACKAGE_NAME`, `VP_RUN_IPC_NAME`, `VP_RUN_NODE_CLIENT_PATH`, `VP_RUN_CONCURRENCY_LIMIT`, `VP_TOOL_RECURSION`, `VP_SHIM_TOOL`, `VP_EMIT_MILESTONES`, and `VP_RESOLVING_CONFIG_METADATA`) from `scripts/lib/cached-tests.ts`'s `VP_*` cache fingerprint so switching between `vp run` and direct `node` invocations no longer busts cached test groups.
 
+## 2026-11-28 — Child chats nest under their parent in the sidebar
+
+- On web and desktop, click the child count beside a chat’s title, or press Right Arrow on its row, to see its side chats, subagents and delegated tasks. Children appear newest first and can have children of their own. The sidebar remembers which chats you expanded.
+- Opening a child chat expands the chats above it and highlights its row. A side chat opens beside its parent. Subagents a provider runs on its own, such as Claude's Task tool, stay in the parent's **Agents** list, and archived child chats stay out of the tree.
+- The **Settled** count stays the same when you expand a chat whose older delegated task runs on another machine.
+
 ## 2026-11-28 — Usage from scheduled runs, agent launches and linked machines is charged to the work that caused it
 
 - Every scheduled run (fixed time, interval, one-time, webhook and **Run now**, in a new or a bound thread) now serves a demand of its own, so its model and token use count toward one piece of work. A retry of the same occurrence keeps that demand, and for a task shared to run on one machine, every machine names the same occurrence the same way.
@@ -583,12 +589,6 @@
 
 - **Settings → Appearance** and the command palette now include a **Calm preset** action (**Apply Calm** / **Apply Calm preset**) that switches to compact spacing, Essentials thread details, folding older finished turns, and calm status colors in one step on web and desktop, and compact spacing plus calm status colors on mobile.
 - Applying the preset leaves notification settings untouched, lists each setting it changed, and offers **Undo** (inline in Settings, in the confirmation toast on web and desktop, and as **Undo Calm preset** in the mobile command palette) to restore your prior values.
-
-## 2026-11-27 — Child chats nest under their parent in the sidebar
-
-- On web and desktop, click the child count beside a chat’s title, or press Right Arrow on its row, to see its side chats, subagents and delegated tasks. Children appear newest first and can have children of their own. The sidebar remembers which chats you expanded.
-- Opening a child chat expands the chats above it and highlights its row. A side chat opens beside its parent. Subagents a provider runs on its own, such as Claude's Task tool, stay in the parent's **Agents** list, and archived child chats stay out of the tree.
-- The **Settled** count stays the same when you expand a chat whose older delegated task runs on another machine.
 
 ## 2026-11-27 — Update drain barrier, pre-staging, and clean turn-boundary updates
 

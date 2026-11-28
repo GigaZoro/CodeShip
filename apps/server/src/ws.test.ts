@@ -537,7 +537,9 @@ it.effect("shell snapshots omit idle children and older settled threads only on 
     );
     assert.isUndefined(full?.olderSettled);
     const withoutChildren = yield* firstSnapshot({ omitIdleSubagents: true });
-    assert.deepEqual(withoutChildren?.omittedSidebarChildren, { idle: "parent" });
+    assert.deepEqual(withoutChildren?.omittedSidebarChildren, {
+      idle: ThreadId.make("parent"),
+    });
     assert.deepEqual(
       withoutChildren?.threads.map((thread) => thread.id),
       ["parent", "live", ...recent, "old", "delegated"],
@@ -551,10 +553,13 @@ it.effect("shell snapshots omit idle children and older settled threads only on 
       { projectId: ProjectId.make("project"), count: 2 },
     ]);
     assert.deepEqual(withoutOld?.omittedSidebarChildren, {
-      idle: "parent",
+      idle: ThreadId.make("parent"),
       delegated: {
-        delegatedFrom: { environmentId: "origin", threadId: "remote-parent" },
-        projectId: "project",
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("origin"),
+          threadId: ThreadId.make("remote-parent"),
+        },
+        projectId: ProjectId.make("project"),
         settledAt: DateTime.makeUnsafe(-30 * 86_400_000),
       },
     });

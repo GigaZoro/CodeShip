@@ -253,6 +253,9 @@ function makeRowProps(
     onPin: vi.fn(),
     onUnpin: vi.fn(),
     onAcknowledgeWoke: vi.fn(),
+    childCount: 0,
+    childrenExpanded: false,
+    onToggleChildren: vi.fn(),
     ...overrides,
   };
 }
