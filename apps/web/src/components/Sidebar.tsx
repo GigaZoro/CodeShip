@@ -256,7 +256,7 @@ import {
   resolveSidebarMachineFolderExpanded,
   resolveSidebarChosenScope,
   capSidebarFolderThreads,
-  resolveSidebarFolderDot,
+  keepsSidebarFolderPreviewPlace,
   hasUnseenServerWake,
   matchesSidebarThreadFilters,
   sidebarSectionsListThread,
@@ -815,19 +815,11 @@ export function useSidebarThreads(input: {
   const visibleWorkingThreads = workingShelfExpanded
     ? workingThreads
     : routeThreadOnly(workingThreads, routeRowThreadKey);
-  const { locallyUnreadKeys } = input;
-  // A capped folder still lists the open thread, a woken snooze, and any thread its closed dot
-  // would flag. Visits come from the server; reading local ones would re-render on every tick.
-  const keepInFolderPreview = (thread: EnvironmentThreadShell) => {
-    const key = threadShellKey(thread);
-    return (
-      key === routeRowThreadKey ||
-      locallyUnreadKeys.has(key) ||
-      hasUnseenServerWake(thread, partition.snoozeNow) ||
-      resolveSidebarFolderDot([{ ...thread, lastVisitedAt: thread.lastVisitedAt ?? undefined }]) !==
-        null
-    );
-  };
+  // A capped folder still lists the open thread, a woken snooze, and work that needs the user.
+  const keepInFolderPreview = (thread: EnvironmentThreadShell) =>
+    threadShellKey(thread) === routeRowThreadKey ||
+    hasUnseenServerWake(thread, partition.snoozeNow) ||
+    keepsSidebarFolderPreviewPlace(thread);
   // A closed folder still shows the open thread, and hints at the rest. An open one shows a
   // preview, then lists the rest and pages in its older threads, a page per press.
   const folderContents = (

@@ -9,6 +9,7 @@ import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import {
   capSidebarFolderThreads,
+  keepsSidebarFolderPreviewPlace,
   resolveSidebarSelectableThreads,
   partitionSidebarUserFolders,
   newThreadAsksForProject,
@@ -2034,6 +2035,17 @@ describe("resolveSidebarFolderDot", () => {
     expect(resolveSidebarFolderDot([idle, working])).toBe("working");
     expect(resolveSidebarFolderDot([working, unread])).toBe("unread");
     expect(resolveSidebarFolderDot([unread, limited])).toBe("attention");
+    // Past a folder's preview, an unread completion folds; work that needs the user stays.
+    expect(keepsSidebarFolderPreviewPlace(unread)).toBe(false);
+    expect(keepsSidebarFolderPreviewPlace(idle)).toBe(false);
+    expect(keepsSidebarFolderPreviewPlace(limited)).toBe(true);
+    expect(keepsSidebarFolderPreviewPlace(working)).toBe(true);
+    expect(
+      keepsSidebarFolderPreviewPlace({
+        ...unread,
+        latestRun: { ...makeLatestRun(), status: "failed" as const },
+      }),
+    ).toBe(true);
   });
 });
 

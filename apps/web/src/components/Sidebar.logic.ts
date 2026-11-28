@@ -1025,6 +1025,16 @@ export function resolveSidebarFolderDot(
   return null;
 }
 
+/**
+ * Whether a thread past an open folder's preview stays listed. Only work that needs the user or is
+ * running does: an unread completion folds, since every scheduled run ends unread and would
+ * otherwise keep a busy folder from ever folding.
+ */
+export function keepsSidebarFolderPreviewPlace(thread: ThreadRowStatusInput): boolean {
+  const status = resolveThreadStatus(thread);
+  return status !== "ready" && status !== "waiting";
+}
+
 /** How many threads an open folder lists before the rest fold behind "Show more". */
 export const SIDEBAR_FOLDER_PREVIEW_COUNT = 5;
 

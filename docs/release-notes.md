@@ -1,3 +1,7 @@
+## 2026-11-29 — Busy sidebar folders fold again
+
+- An open sidebar folder lists its first 5 chats and folds the rest behind "Show more". Unread finished chats no longer stay listed past those 5, so a folder that collects scheduled runs, which all finish unread, no longer lists every chat. Chats that need you, are working or were woken from snooze still stay listed. Project cards on the Projects page fold the same way.
+
 ## 2026-11-29 — Structured multi-stage provider workflow requirements for brainstorms and reviews
 
 - Added a provider-agnostic workflow contract (`ProviderWorkflowRequirements`) and evaluator for representing required rounds, named vs compatible participant targets, inline vs separate synthesis runs, and permitted fallbacks (dropping a seat, using a fallback target, or falling back to same-provider review), wired into `AccountRouting.usageBlock` without hard-coding provider pairs or seat counts.
