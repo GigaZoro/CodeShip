@@ -445,6 +445,22 @@ export async function runSessionHostBroker(args: ReadonlyArray<string>): Promise
       if (windowsChildRoot !== undefined) {
         await killWindowsProcessTree(windowsChildRoot);
       }
+      if (!childExited) {
+        await new Promise<void>((resolve) => {
+          if (childExited) {
+            resolve();
+            return;
+          }
+          const done = () => {
+            childDoneCallbacks.delete(done);
+            clearTimeout(killTimer);
+            resolve();
+          };
+          const killTimer = setTimeout(done, KILL_CONFIRM_MS);
+          killTimer.unref();
+          childDoneCallbacks.add(done);
+        });
+      }
     } else if (!childExited && child.pid !== undefined) {
       signalChildTree(child, childGroup, signal, config.platform);
       await new Promise<void>((resolve) => {
@@ -473,6 +489,10 @@ export async function runSessionHostBroker(args: ReadonlyArray<string>): Promise
       });
     }
     childGroup?.release();
+
+    // Remove the ready file before closing the client so Windows callers deleting stateDir on
+    // terminate completion do not race post-shutdown file operations.
+    safeUnlink(config.readyFilePath);
 
     // The client goes after the child, so it receives the exit frame and knows the process is gone.
     if (activeClient !== null) {
@@ -507,7 +527,6 @@ export async function runSessionHostBroker(args: ReadonlyArray<string>): Promise
     if (isPosix) {
       safeUnlink(config.socketPath);
     }
-    safeUnlink(config.readyFilePath);
     resolveDone?.();
   };
 

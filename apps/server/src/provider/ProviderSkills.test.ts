@@ -15,6 +15,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
@@ -251,11 +252,20 @@ it.layer(NodeServices.layer)("ProviderSkills", (it) => {
         "scripts/run.sh": "echo hi",
         "assets/icon.bin": binary,
       });
-      yield* h.fs.writeFile(h.path.join(h.root, "outside.txt"), new TextEncoder().encode("secret"));
-      yield* h.fs.symlink(
-        h.path.join(h.root, "outside.txt"),
-        h.path.join(h.sourceSkills, "review", "leak.txt"),
-      );
+      const outsideDir = h.path.join(h.root, "outside-dir");
+      yield* h.fs.makeDirectory(outsideDir, { recursive: true });
+      yield* h.fs.writeFileString(h.path.join(outsideDir, "secret.txt"), "secret");
+      yield* linkDirectory(outsideDir, h.path.join(h.sourceSkills, "review", "leak-dir"));
+      if (symlinksSupported) {
+        yield* h.fs.writeFile(
+          h.path.join(h.root, "outside.txt"),
+          new TextEncoder().encode("secret"),
+        );
+        yield* h.fs.symlink(
+          h.path.join(h.root, "outside.txt"),
+          h.path.join(h.sourceSkills, "review", "leak.txt"),
+        );
+      }
 
       yield* Effect.gen(function* () {
         const service = yield* ProviderSkills.ProviderSkills;
@@ -459,7 +469,7 @@ it.layer(NodeServices.layer)("ProviderSkills", (it) => {
       yield* h.fs.makeDirectory(managed, { recursive: true });
       yield* h.fs.writeFileString(h.path.join(managed, "SKILL.md"), "managed");
       yield* h.fs.makeDirectory(h.sourceSkills, { recursive: true });
-      yield* h.fs.symlink(managed, h.path.join(h.sourceSkills, "linked"));
+      yield* linkDirectory(managed, h.path.join(h.sourceSkills, "linked"));
       const skillPath = h.path.join(h.sourceSkills, "linked", "SKILL.md");
       yield* Effect.sync(() => void h.reported.push({ path: skillPath }));
 
@@ -474,7 +484,7 @@ it.layer(NodeServices.layer)("ProviderSkills", (it) => {
         const outside = h.path.join(h.root, "elsewhere");
         yield* h.fs.makeDirectory(outside, { recursive: true });
         yield* h.fs.makeDirectory(h.targetSkills, { recursive: true });
-        yield* h.fs.symlink(outside, h.path.join(h.targetSkills, "linked"));
+        yield* linkDirectory(outside, h.path.join(h.targetSkills, "linked"));
         const refused = yield* service
           .installSkill({
             instanceId: targetId,
@@ -485,7 +495,11 @@ it.layer(NodeServices.layer)("ProviderSkills", (it) => {
           .pipe(Effect.flip);
         assert.equal(refused.reason, "linkedSkill");
         assert.deepEqual(yield* h.fs.readDirectory(outside), []);
-        assert.equal(yield* h.fs.readLink(h.path.join(h.targetSkills, "linked")), outside);
+        // Windows directory junctions include a trailing backslash from readLink.
+        assert.equal(
+          h.path.resolve(yield* h.fs.readLink(h.path.join(h.targetSkills, "linked"))),
+          outside,
+        );
 
         // A skill kept in a git checkout is managed there even without a link.
         const tracked = h.path.join(h.sourceSkills, "tracked");
@@ -563,34 +577,37 @@ it.layer(NodeServices.layer)("ProviderSkills", (it) => {
     }),
   );
 
-  it.effect("follows links that stay inside the skill and counts the ones that leave it", () =>
-    Effect.gen(function* () {
-      const h = yield* makeHarness();
-      const skillPath = yield* h.writeSkill("linky", {
-        "SKILL.md": "body",
-        "real/data.txt": "data",
-      });
-      const root = h.path.join(h.sourceSkills, "linky");
-      yield* h.fs.writeFileString(h.path.join(h.root, "outside.txt"), "secret");
-      yield* h.fs.symlink("real", h.path.join(root, "alias"));
-      yield* h.fs.symlink("real/data.txt", h.path.join(root, "shortcut.txt"));
-      yield* h.fs.symlink(h.path.join(h.root, "outside.txt"), h.path.join(root, "leak.txt"));
-      yield* h.fs.symlink("missing", h.path.join(root, "broken"));
-      yield* h.fs.symlink(".", h.path.join(root, "real", "loop"));
+  // File, relative, broken, and loop symlinks require elevated privileges or Developer Mode on Windows.
+  it.effect.skipIf(!symlinksSupported)(
+    "follows links that stay inside the skill and counts the ones that leave it",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const skillPath = yield* h.writeSkill("linky", {
+          "SKILL.md": "body",
+          "real/data.txt": "data",
+        });
+        const root = h.path.join(h.sourceSkills, "linky");
+        yield* h.fs.writeFileString(h.path.join(h.root, "outside.txt"), "secret");
+        yield* h.fs.symlink("real", h.path.join(root, "alias"));
+        yield* h.fs.symlink("real/data.txt", h.path.join(root, "shortcut.txt"));
+        yield* h.fs.symlink(h.path.join(h.root, "outside.txt"), h.path.join(root, "leak.txt"));
+        yield* h.fs.symlink("missing", h.path.join(root, "broken"));
+        yield* h.fs.symlink(".", h.path.join(root, "real", "loop"));
 
-      yield* Effect.gen(function* () {
-        const service = yield* ProviderSkills.ProviderSkills;
-        const exported = yield* service.exportSkill({ instanceId: sourceId, skillPath });
-        assert.deepEqual(exported.files.map((entry) => entry.path).toSorted(), [
-          "SKILL.md",
-          "alias/data.txt",
-          "real/data.txt",
-          "shortcut.txt",
-        ]);
-        // leak, broken, and the loop, which is seen under both real/ and alias/.
-        assert.equal(exported.skippedLinks, 4);
-      }).pipe(Effect.provide(h.layer));
-    }),
+        yield* Effect.gen(function* () {
+          const service = yield* ProviderSkills.ProviderSkills;
+          const exported = yield* service.exportSkill({ instanceId: sourceId, skillPath });
+          assert.deepEqual(exported.files.map((entry) => entry.path).toSorted(), [
+            "SKILL.md",
+            "alias/data.txt",
+            "real/data.txt",
+            "shortcut.txt",
+          ]);
+          // leak, broken, and the loop, which is seen under both real/ and alias/.
+          assert.equal(exported.skippedLinks, 4);
+        }).pipe(Effect.provide(h.layer));
+      }),
   );
 
   // Windows has no execute bits.

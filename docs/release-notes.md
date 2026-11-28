@@ -1,3 +1,8 @@
+## 2026-11-29 — Windows session-host shutdown and cross-platform test fixes
+
+- Detached Windows session-host brokers now run from the system temp directory instead of holding a directory handle on the workspace folder, await child exit before closing the client connection, and remove their ready file prior to closing the client so workspace and temp directories can be deleted immediately after shutdown.
+- For people who work on T3.CodeShip: fixed all 10 pre-existing Windows and race test failures across symlink tests (using unprivileged directory junctions via `linkDirectory` and gating file-only symlink cases on `symlinksSupported`), OpenCode path/Windows-job test mocks, Pi replay Windows job ownership, and async turn-interrupt queue promotion races in `SteeringCompletion.integration.test.ts`.
+
 ## 2026-11-29 — Isolated signing runner for desktop releases
 
 - Maintainers: split `.github/workflows/release-desktop.yml` into separate `build`, `sign`, and `verify` jobs so signing credentials only exist on a fresh runner that installs packaging tools with `--ignore-scripts --frozen-lockfile`, never runs dependency install scripts, native builds, or packaged app binaries, and verifies every file in the signed app against the stage manifest (allowing only executable signature rewrites, code-signature/provisioning metadata, `app-update.yml`, and macOS signing flags in `app.asar` package metadata).

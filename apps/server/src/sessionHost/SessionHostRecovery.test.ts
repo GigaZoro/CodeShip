@@ -46,6 +46,9 @@ const sessionHostLayer = SessionHostService.layer.pipe(
   Layer.provide(ProcessRunner.layer),
 );
 
+const removeTempDir = (dir: string) =>
+  NodeFS.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+
 const ECHO_CHILD_SCRIPT = `
 const readline = require("node:readline");
 process.stdout.write(JSON.stringify({ kind: "ready", pid: process.pid }) + "\\n");
@@ -442,7 +445,7 @@ it.live(
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
-          NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+          removeTempDir(tempBaseDir);
         }),
       ),
       Effect.provide(baseLayer),
@@ -541,7 +544,7 @@ it.live(
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
-          NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+          removeTempDir(tempBaseDir);
         }),
       ),
       Effect.provide(baseLayer),
@@ -691,7 +694,7 @@ it.live(
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
-          NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+          removeTempDir(tempBaseDir);
         }),
       ),
       Effect.provide(baseLayer),
@@ -752,7 +755,7 @@ it.live(
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
-          NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+          removeTempDir(tempBaseDir);
         }),
       ),
       Effect.provide(baseLayer),
@@ -806,7 +809,7 @@ it.live(
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
-          NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+          removeTempDir(tempBaseDir);
         }),
       ),
       Effect.provide(baseLayer),
@@ -901,7 +904,7 @@ it.live(
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
-          NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+          removeTempDir(tempBaseDir);
         }),
       ),
       Effect.provide(baseLayer),
@@ -1025,7 +1028,7 @@ it.live(
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
-          NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+          removeTempDir(tempBaseDir);
         }),
       ),
       Effect.provide(baseLayer),
@@ -1146,7 +1149,7 @@ it.live(
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
-          NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+          removeTempDir(tempBaseDir);
         }),
       ),
       Effect.provide(baseLayer),
@@ -1239,7 +1242,7 @@ it.live(
               // Already stopped by the terminate the gap triggered.
             }
           }
-          NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+          removeTempDir(tempBaseDir);
         }),
       ),
       Effect.provide(baseLayer),
@@ -1281,9 +1284,7 @@ it.live("keeps the broker auth token in the secret store and removes it when the
     assert.deepEqual(yield* sql`SELECT id FROM session_hosts`, []);
   }).pipe(
     Effect.provide(sessionHostLayer),
-    Effect.ensuring(
-      Effect.sync(() => NodeFS.rmSync(tempBaseDir, { recursive: true, force: true })),
-    ),
+    Effect.ensuring(Effect.sync(() => removeTempDir(tempBaseDir))),
     Effect.provide(baseLayer),
   );
 });
@@ -1333,9 +1334,7 @@ it.live.skipIf(isWindowsHost)(
     }).pipe(
       Effect.provide(sessionHostLayer),
       Effect.provideService(AgentScope, recordingScope),
-      Effect.ensuring(
-        Effect.sync(() => NodeFS.rmSync(tempBaseDir, { recursive: true, force: true })),
-      ),
+      Effect.ensuring(Effect.sync(() => removeTempDir(tempBaseDir))),
       Effect.provide(isolatedBaseLayer(tempBaseDir)),
     );
   },
@@ -1406,7 +1405,7 @@ it.live("ends hosts a stopped server left running and forgets them with their to
     Effect.ensuring(
       Effect.sync(() => {
         stopSpawned([spawned?.childPid ?? null, spawned?.brokerPid ?? null]);
-        NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+        removeTempDir(tempBaseDir);
       }),
     ),
     Effect.provide(isolatedBaseLayer(tempBaseDir)),
@@ -1459,7 +1458,7 @@ it.live("stops a host instead of detaching it when what was queued for it is not
     Effect.ensuring(
       Effect.sync(() => {
         stopSpawned([childPid, brokerPid]);
-        NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+        removeTempDir(tempBaseDir);
       }),
     ),
     Effect.provide(isolatedBaseLayer(tempBaseDir)),
@@ -1496,7 +1495,7 @@ const refusesReattach = (
       Effect.ensuring(
         Effect.sync(() => {
           stopSpawned([spawned?.childPid ?? null, spawned?.brokerPid ?? null]);
-          NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+          removeTempDir(tempBaseDir);
         }),
       ),
       Effect.provide(isolatedBaseLayer(tempBaseDir)),
@@ -1577,7 +1576,7 @@ if (!isWindowsHost) {
         Effect.ensuring(
           Effect.sync(() => {
             stopSpawned([spawned?.childPid ?? null, spawned?.brokerPid ?? null]);
-            NodeFS.rmSync(tempBaseDir, { recursive: true, force: true });
+            removeTempDir(tempBaseDir);
           }),
         ),
         Effect.provide(isolatedBaseLayer(tempBaseDir)),

@@ -598,6 +598,9 @@ const make = Effect.gen(function* () {
             .join("\0"),
           "utf8",
         ).toString("base64");
+        // Run the broker itself from tmpdir; it spawns the child in config.cwd, and holding a Windows
+        // directory handle on input.cwd would keep workspace/temp directories locked while the broker exits.
+        const brokerCwd = NodeOS.tmpdir();
         const created = yield* processRunner
           .run({
             command: "powershell.exe",
@@ -605,7 +608,7 @@ const make = Effect.gen(function* () {
               "-NoProfile",
               "-NonInteractive",
               "-Command",
-              `$entries = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())).Split([char]0); $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ EnvironmentVariables = $entries; ShowWindow = [uint16]${SW_HIDE} }; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ${escapePowerShellStringLiteral(commandLine)}; CurrentDirectory = ${escapePowerShellStringLiteral(cwd)}; ProcessStartupInformation = $startup }; if ($r.ReturnValue -ne 0) { exit 1 }`,
+              `$entries = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())).Split([char]0); $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ EnvironmentVariables = $entries; ShowWindow = [uint16]${SW_HIDE} }; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ${escapePowerShellStringLiteral(commandLine)}; CurrentDirectory = ${escapePowerShellStringLiteral(brokerCwd)}; ProcessStartupInformation = $startup }; if ($r.ReturnValue -ne 0) { exit 1 }`,
             ],
             stdin: envBase64,
             timeout: Duration.seconds(15),
@@ -621,7 +624,7 @@ const make = Effect.gen(function* () {
         try: () =>
           new Promise<number | null>((resolve, reject) => {
             const child = NodeChildProcess.spawn(runtime, brokerArgs, {
-              cwd,
+              cwd: NodeOS.tmpdir(),
               env: brokerEnv,
               detached: true,
               stdio: "ignore",

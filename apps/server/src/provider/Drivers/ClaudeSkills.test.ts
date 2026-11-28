@@ -3,7 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
-import { linkDirectory } from "@t3tools/shared/testing/symlinks";
+import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -335,7 +335,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, isolatedHome))("discoverClaudeSkills
       yield* writeSkill(path.join(plugin, "skills"), "plain", "# Plain");
       yield* writeSkill(plugin, "custom", "---\nname: custom.review\n---\n");
       yield* writeSkill(outside, "escaped", "# Outside");
-      yield* fs.symlink(outside, path.join(plugin, "escape"));
+      yield* linkDirectory(outside, path.join(plugin, "escape"));
       yield* fs.makeDirectory(path.join(plugin, ".claude-plugin"));
       yield* fs.writeFileString(
         path.join(plugin, ".claude-plugin", "plugin.json"),
@@ -539,7 +539,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, isolatedHome))("discoverClaudeSkills
       const elsewhere = path.join(tempDir, "elsewhere");
       yield* fs.makeDirectory(elsewhere);
       yield* fs.makeDirectory(path.dirname(link), { recursive: true });
-      yield* fs.symlink(elsewhere, link);
+      yield* linkDirectory(elsewhere, link);
       for (let attempt = 0; attempt < 2; attempt++) {
         assert.equal(yield* linkShared(bridge), bridge);
         assert.isTrue(yield* fs.exists(path.join(link, "review", "SKILL.md")));
@@ -572,7 +572,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, isolatedHome))("discoverClaudeSkills
       assert.equal(yield* linkClaudeSharedSkills(bridge, configDir).pipe(withHome), bridge);
 
       // A machine setup links only the shared skills it switches on, here not audit-full.
-      yield* fs.symlink(path.join(shared, "review"), path.join(configDir, "skills", "review"));
+      yield* linkDirectory(path.join(shared, "review"), path.join(configDir, "skills", "review"));
 
       assert.isUndefined(yield* linkClaudeSharedSkills(bridge, configDir).pipe(withHome));
       assert.isFalse(yield* fs.exists(path.join(link, "audit-full")));
@@ -1246,30 +1246,33 @@ it.layer(Layer.mergeAll(NodeServices.layer, isolatedHome))("setClaudeSkillOverri
     }),
   );
 
-  it.effect("keeps both overrides when two accounts share a linked settings file", () =>
-    Effect.gen(function* () {
-      const { fs, configDir, settingsPath } = yield* makeConfigDir;
-      const path = yield* Path.Path;
-      const secondDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-override-" });
-      yield* fs.writeFileString(settingsPath, "{}");
-      yield* fs.symlink(settingsPath, path.join(secondDir, "settings.json"));
-      const names = ["a", "b", "c", "d", "e", "f"];
-      yield* Effect.forEach(
-        names,
-        (name, index) =>
-          setClaudeSkillOverride({
-            configDir: index % 2 === 0 ? configDir : secondDir,
-            name,
-            enabled: false,
-          }),
-        { concurrency: "unbounded", discard: true },
-      );
-      assert.deepEqual(
-        Object.keys(JSON.parse(yield* fs.readFileString(settingsPath)).skillOverrides).toSorted(),
-        names,
-      );
-      assert.isTrue((yield* fs.readLink(path.join(secondDir, "settings.json"))) === settingsPath);
-    }),
+  // File symlinks require elevated privileges or Developer Mode on Windows.
+  it.effect.skipIf(!symlinksSupported)(
+    "keeps both overrides when two accounts share a linked settings file",
+    () =>
+      Effect.gen(function* () {
+        const { fs, configDir, settingsPath } = yield* makeConfigDir;
+        const path = yield* Path.Path;
+        const secondDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-override-" });
+        yield* fs.writeFileString(settingsPath, "{}");
+        yield* fs.symlink(settingsPath, path.join(secondDir, "settings.json"));
+        const names = ["a", "b", "c", "d", "e", "f"];
+        yield* Effect.forEach(
+          names,
+          (name, index) =>
+            setClaudeSkillOverride({
+              configDir: index % 2 === 0 ? configDir : secondDir,
+              name,
+              enabled: false,
+            }),
+          { concurrency: "unbounded", discard: true },
+        );
+        assert.deepEqual(
+          Object.keys(JSON.parse(yield* fs.readFileString(settingsPath)).skillOverrides).toSorted(),
+          names,
+        );
+        assert.isTrue((yield* fs.readLink(path.join(secondDir, "settings.json"))) === settingsPath);
+      }),
   );
 
   // Windows has no POSIX mode bits to keep.
