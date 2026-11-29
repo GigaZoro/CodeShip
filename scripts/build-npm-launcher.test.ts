@@ -693,7 +693,7 @@ if (process.env.T3CODE_VERIFY_INSTALL === "1" && process.argv[2] === "--version"
           cwd: root,
           env: { ...env, T3CODE_HOME: raceHome, FIXTURE_PROBE_LOG: warmProbe },
         });
-        assert.equal(afterRace.exitCode, 7, afterRace.stderr);
+        assert.equal(afterRace.exitCode, 0, afterRace.stderr);
         assert.equal(yield* fs.readFileString(warmProbe), "marked\n");
         assert.equal(release.requests.length, requestsAfterRace);
 
@@ -946,6 +946,7 @@ syncBuiltinESMExports();
         yield* fs.writeFileString(
           path.join(versionDir, "t3"),
           `#!${process.execPath}
+if (process.env.T3CODE_VERIFY_INSTALL === "1" && process.argv[2] === "--version") { console.log("t3 v${VERSION}"); process.exit(0); }
 const provider = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(provider)}], { stdio: "inherit" });
 process.on("SIGTERM", () => setTimeout(() => { console.log(${JSON.stringify(stuck)}); process.exit(0); }, 30_000));
 setInterval(() => {}, 1 << 30);

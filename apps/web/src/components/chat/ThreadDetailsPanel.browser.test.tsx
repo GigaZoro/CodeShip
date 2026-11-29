@@ -1,4 +1,5 @@
 import {
+  DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
   ProjectId,
   ThreadId,
@@ -124,6 +125,7 @@ vi.mock(import("~/state/vcs"), async (importOriginal) => {
 
 import { render } from "../../../test/render";
 import { DraftId } from "../../composerDraftStore";
+import { __setClientSettingsForTests } from "../../hooks/useSettings";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { PopoverCreateHandle } from "../ui/popover";
 import { ChatCanvasContext } from "./ChatCanvasContext";
@@ -157,7 +159,14 @@ function setup(input: {
   state.workspaceRoot = input.workspaceRoot;
   state.folder = input.folder;
   state.pullRequests = input.pullRequests ?? [];
-  useRightPanelStore.setState({ threadPanelVisibilityByThreadKey: {} });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    threadDetailsItems: { gitActions: true, scripts: true },
+  });
+  useRightPanelStore.setState({
+    threadPanelInlineOpen: true,
+    threadPanelVisibilityByThreadKey: {},
+  });
   const anchor = document.createElement("div");
   document.body.append(anchor);
   return {

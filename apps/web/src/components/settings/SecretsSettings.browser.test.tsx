@@ -35,7 +35,8 @@ vi.mock(import("./SettingsScopeContext"), () => ({
   })) as never,
 }));
 
-vi.mock(import("../../state/session"), () => ({
+vi.mock(import("../../state/session"), async (importOriginal) => ({
+  ...(await importOriginal()),
   useEnvironmentSessionState: () => ({
     data: {
       authenticated: true,

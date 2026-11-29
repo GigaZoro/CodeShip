@@ -742,10 +742,11 @@ describe("command-line scripts", () => {
   });
 
   it.each(["--help", "-h"])("writes standalone %s to stdout", (flag) => {
+    const { FORCE_COLOR: _, ...env } = process.env;
     const result = NodeChildProcess.spawnSync(
       process.execPath,
       [NodePath.join(root, "scripts/metrics/web/client-metrics.ts"), flag],
-      { encoding: "utf8" },
+      { encoding: "utf8", env: { ...env, NO_COLOR: "1" } },
     );
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toMatch(/^USAGE$/m);

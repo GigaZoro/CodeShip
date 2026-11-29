@@ -494,6 +494,10 @@ it("finishes an off-screen recording with the keyboard while Settings is open", 
   );
   await page.getByRole("button", { name: "Settings control" }).click();
   await userEvent.keyboard("{Tab}");
+  await expect.element(page.getByRole("button", { name: "Untitled thread" })).toHaveFocus();
+  await userEvent.keyboard("{Tab}");
+  await expect.element(page.getByRole("button", { name: "Cancel voice input" })).toHaveFocus();
+  await userEvent.keyboard("{Tab}");
   await expect.element(page.getByRole("button", { name: "Finish voice input" })).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   await vi.waitFor(() => expect(mocks.storedDraft).toBe("Earlier text dictated"));

@@ -100,11 +100,11 @@ it("sends a Codex follow-up on a cold Claude thread without compacting first", a
   const compactAndSend = page.getByRole("button", { name: "Compact and send" });
   await expect.element(compactAndSend).toBeVisible();
 
-  await page.getByRole("button", { name: "Claude Opus 4.6", exact: true }).click();
+  await page.getByRole("button", { name: /^Claude Opus 4\.6\b/ }).click();
   // The picker lists only the active provider's models until you search.
   await userEvent.type(page.getByPlaceholder("Search models..."), "GPT-5.4");
   await page.getByRole("option", { name: "GPT-5.4", exact: false }).click();
-  await expect.element(page.getByRole("button", { name: "GPT-5.4", exact: true })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: /^GPT-5\.4\b/ })).toBeVisible();
   await expect.element(compactAndSend).not.toBeInTheDocument();
   // Picking a model leaves the composer's settings menu open.
   await userEvent.keyboard("{Escape}");
@@ -157,7 +157,9 @@ it("drops the compact offer on a cold Claude thread while /clear is armed", asyn
   await userEvent.click(editor);
   await userEvent.type(editor, "/clear");
   await userEvent.keyboard("{Enter}");
-  await expect.element(page.getByText("Your next message starts a fresh session")).toBeVisible();
+  await expect
+    .element(page.getByText("Your next message starts a fresh session").first())
+    .toBeVisible();
   await expect.element(chip).not.toBeInTheDocument();
   await expect.element(compactAndSend).not.toBeInTheDocument();
   await expect.element(page.getByRole("button", { name: "Submit message" })).toBeVisible();

@@ -282,7 +282,10 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
   await userEvent.click(issueRow);
   expect(router.history.location.pathname).toBe(`/${ENVIRONMENT_ID}/${linked.id}`);
   await expect.element(page.getByRole("heading", { name: liveTitle })).toBeVisible();
-  await act(() => useRightPanelStore.getState().close(scopeThreadRef(ENVIRONMENT_ID, linked.id)));
+  await act(() => {
+    useRightPanelStore.setState({ threadPanelInlineOpen: true });
+    useRightPanelStore.getState().close(scopeThreadRef(ENVIRONMENT_ID, linked.id));
+  });
   const threadDetails = page.getByRole("region", { name: "Thread details" });
   await threadDetails.getByRole("button", { name: /^Workspace and Git controls/ }).click();
   await expect
@@ -1145,7 +1148,11 @@ it("opening Settings without a page event closes the composer model picker and p
   await expect.element(search).not.toBeInTheDocument();
 
   await act(() => router.navigate({ to: "/draft/$draftId", params: { draftId } }));
-  await page.getByRole("button", { name: /^Permissions: / }).click();
+  const permissionsTrigger = document.querySelector<HTMLElement>(
+    "[data-chat-provider-model-picker]",
+  );
+  if (!permissionsTrigger) throw new Error("composer model picker trigger missing");
+  await userEvent.click(permissionsTrigger);
   const permissions = page.getByText("Allow commands and edits without prompts.").last();
   await expect.element(permissions).toBeVisible();
   await act(() => router.navigate({ to: "/settings" }));

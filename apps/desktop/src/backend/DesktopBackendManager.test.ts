@@ -369,6 +369,7 @@ describe("DesktopBackendManager", () => {
           const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
           const instance = yield* makeTestInstance({
             id: DesktopBackendManager.BackendInstanceId("wsl"),
+            config: pollingConfig,
             spawnerLayer: Layer.succeed(
               ChildProcessSpawner.ChildProcessSpawner,
               ChildProcessSpawner.make(() =>

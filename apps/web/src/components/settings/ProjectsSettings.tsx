@@ -16,7 +16,9 @@ import { SettingsPageContainer } from "./settingsLayout";
 import { NewProjectsSettingsSection } from "./SettingsPanels";
 import {
   ALL_ENVIRONMENTS_VALUE,
+  projectScopeMenuGroups,
   selectEnvironmentAxis,
+  selectProjectAxis,
   settingsScopeProjectMachines,
 } from "./settingsScopeAxis";
 import { t } from "~/i18n";
@@ -70,19 +72,20 @@ export function ProjectsSettings() {
 }
 
 function ProjectChooser() {
-  const { groups, selectScope } = useSettingsScope();
+  const { search, groups, selectScope } = useSettingsScope();
   const { environments } = useEnvironments();
-  if (groups.length === 0) return null;
+  const visibleGroups = projectScopeMenuGroups(groups, search);
+  if (visibleGroups.length === 0) return null;
   return (
     <div className="space-y-3">
       <p className="px-3 text-sm text-muted-foreground sm:px-4">
         {t("Choose a project to manage its name, icon, checkouts and actions.")}
       </p>
       <SettingsGroup>
-        {groups.map((group) => {
+        {visibleGroups.map((group) => {
           const secondary = [
             ...(group.archived ? [t("Archived")] : []),
-            ...(groups.some(
+            ...(visibleGroups.some(
               (other) =>
                 other.projectKey !== group.projectKey && other.displayName === group.displayName,
             )
@@ -98,7 +101,7 @@ function ProjectChooser() {
                 ITEM_ROW_CLASSNAME,
                 "flex w-full min-w-0 cursor-pointer items-center gap-3 text-left outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
               )}
-              onClick={() => selectScope({ project: group.projectKey })}
+              onClick={() => selectScope(selectProjectAxis(search, group.projectKey))}
             >
               <ProjectFavicon project={group} className="size-4 shrink-0" />
               <span className="min-w-0 flex-1">

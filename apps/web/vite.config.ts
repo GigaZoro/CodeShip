@@ -96,7 +96,6 @@ const unitTestProject = {
       "../../packages/shared/src/testing/providerEnv.ts",
       "../../packages/shared/src/testing/gitEnv.ts",
       "../../packages/shared/src/testing/locale.ts",
-      "../../packages/shared/src/testing/gitEnv.ts",
     ],
   },
 } satisfies TestProjectInlineConfiguration;

@@ -32,7 +32,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
@@ -163,7 +163,7 @@ function makeTestAdapter(input: {
     openSession: (sessionInput) =>
       Effect.gen(function* () {
         if (input.holdOpenSession !== undefined) yield* Deferred.await(input.holdOpenSession);
-        const events = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         if (input.runtimeStarts !== undefined) {
           yield* Ref.update(input.runtimeStarts, (starts) => [
             ...starts,
@@ -195,7 +195,7 @@ function makeTestAdapter(input: {
           driver: input.driver,
           providerSessionId: sessionInput.providerSessionId,
           providerSession,
-          events: Stream.fromPubSub(events),
+          events: Stream.fromQueue(events),
           ...(input.backgroundTasksEndWithProcess === undefined
             ? {}
             : { backgroundTasksEndWithProcess: input.backgroundTasksEndWithProcess }),
@@ -343,7 +343,7 @@ function makeTestAdapter(input: {
               ) {
                 if (input.heldRunningToolCall !== undefined) {
                   const startedAt = yield* DateTime.now;
-                  yield* PubSub.publish(events, {
+                  yield* Queue.offer(events, {
                     type: "provider_turn.updated",
                     driver: input.driver,
                     providerTurn: {
@@ -358,7 +358,7 @@ function makeTestAdapter(input: {
                       completedAt: null,
                     },
                   });
-                  yield* PubSub.publish(events, {
+                  yield* Queue.offer(events, {
                     type: "turn_item.updated",
                     driver: input.driver,
                     turnItem: {
@@ -493,7 +493,7 @@ function makeTestAdapter(input: {
               const reportedUsage = input.tokenUsageByRunOrdinal?.[turnInput.runOrdinal];
               const turnEvent = providerEvents[0];
               if (reportedUsage && turnEvent?.type === "provider_turn.updated") {
-                yield* PubSub.publish(events, {
+                yield* Queue.offer(events, {
                   ...turnEvent,
                   providerTurn: {
                     ...turnEvent.providerTurn,
@@ -504,7 +504,7 @@ function makeTestAdapter(input: {
                 });
               }
               if (input.brokenRunOrdinals?.has(turnInput.runOrdinal)) {
-                yield* PubSub.publish(events, {
+                yield* Queue.offer(events, {
                   type: "provider_thread.updated",
                   driver: input.driver,
                   providerThread: {
@@ -515,7 +515,7 @@ function makeTestAdapter(input: {
                 });
               }
               for (const event of providerEvents) {
-                yield* PubSub.publish(events, event);
+                yield* Queue.offer(events, event);
               }
             }),
           steerTurn: () => Effect.void,

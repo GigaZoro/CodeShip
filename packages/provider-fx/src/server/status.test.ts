@@ -174,7 +174,10 @@ it.effect.each([
     } else {
       assert.isNull(capabilities.update);
     }
-  }).pipe(Effect.provide(NodeServices.layer)),
+  }).pipe(
+    Effect.provideService(HostProcess.KernelRelease, "24.0.0"),
+    Effect.provide(NodeServices.layer),
+  ),
 );
 
 describe("checkFxProviderStatus", () => {

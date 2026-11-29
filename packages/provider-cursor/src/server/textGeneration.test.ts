@@ -331,8 +331,10 @@ describe("CursorTextGeneration", () => {
     Effect.gen(function* () {
       const onDispatch = vi.fn();
       let observedBeforeWait = false;
-      cursorSdkMock.prompt.mockImplementationOnce(async () => {
-        observedBeforeWait = onDispatch.mock.calls.length === 1;
+      cursorSdkMock.prompt.mockImplementation(async () => {
+        if (cursorSdkMock.prompt.mock.calls.length === 1) {
+          observedBeforeWait = onDispatch.mock.calls.length === 1;
+        }
         return { id: "invalid-title", status: "finished", result: '{"title":123}' };
       });
       const generation = yield* makeCursorTextGeneration(cursorSettings, { CURSOR_API_KEY: "key" });
@@ -345,8 +347,8 @@ describe("CursorTextGeneration", () => {
           })
           .pipe(Effect.provideService(OnDispatch, onDispatch)),
       );
-      expect(cursorSdkMock.send).toHaveBeenCalledOnce();
-      expect(onDispatch).toHaveBeenCalledExactlyOnceWith();
+      expect(cursorSdkMock.send).toHaveBeenCalledTimes(2);
+      expect(onDispatch).toHaveBeenCalledTimes(2);
       expect(failure).toBeInstanceOf(TextGenerationError);
       expect(failure.operation).toBe("generateThreadTitle");
       expect(failure.detail).toBe("Cursor SDK returned invalid structured output.");

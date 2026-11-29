@@ -17,10 +17,9 @@ module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => 
     return;
   }
 
-  const product = packager.appInfo.productFilename;
-  const resources =
+  const resolveResources = () =>
     electronPlatformName === "darwin"
-      ? path.join(appOutDir, `${product}.app`, "Contents", "Resources")
+      ? path.join(appOutDir, `${packager.appInfo.productFilename}.app`, "Contents", "Resources")
       : path.join(appOutDir, "resources");
 
   // In a split signing job, never run the packaged Electron executable while signing credentials
@@ -28,7 +27,7 @@ module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => 
   const prebuiltDir = process.env.T3CODE_PREBUILT_SERVER_COMPILE_CACHE_DIR;
   if (prebuiltDir) {
     if (fs.existsSync(prebuiltDir)) {
-      const targetDir = path.join(resources, "server-compile-cache");
+      const targetDir = path.join(resolveResources(), "server-compile-cache");
       fs.rmSync(targetDir, { recursive: true, force: true });
       fs.cpSync(prebuiltDir, targetDir, { recursive: true });
       console.log("[server-compile-cache] Copied prebuilt server bytecode cache from stage");
@@ -54,6 +53,8 @@ module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => 
     );
     return;
   }
+  const product = packager.appInfo.productFilename;
+  const resources = resolveResources();
   const executable =
     electronPlatformName === "darwin"
       ? path.join(appOutDir, `${product}.app`, "Contents", "MacOS", product)

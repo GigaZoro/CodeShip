@@ -157,6 +157,7 @@ it("switches back to the thread's stored model while the session runs on another
       selectedModel: stored.model,
       modelOptions: { [cursor]: stored.options },
       autoAccount: false,
+      quotaAwareAutoSelection: null,
     });
   });
 });

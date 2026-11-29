@@ -27,7 +27,12 @@ vi.mock(import("./useScopedSettings"), async (original) => ({
 }));
 vi.mock(import("./settingsLayout"), async (original) => ({
   ...(await original()),
-  SettingsRow: ({ children }) => <div>{children}</div>,
+  SettingsRow: ({ control, children }) => (
+    <div>
+      {control}
+      {children}
+    </div>
+  ),
 }));
 
 import { SnoozePresetsRow } from "./SnoozePresetsSettings";
@@ -48,6 +53,7 @@ describe("SnoozePresetsRow", () => {
       void screen.rerender(<SnoozePresetsRow />);
     });
 
+    await userEvent.click(page.getByRole("button", { name: "Edit" }));
     const add = page.getByRole("button", { name: "Add option" });
     await userEvent.click(add);
 

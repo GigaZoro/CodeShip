@@ -161,15 +161,21 @@ describe("when: on default ref without open PR", () => {
 });
 
 describe("when: local changes are behind upstream", () => {
-  it("keeps the commit action available without pushing, with or without an open PR", () => {
+  it("pulls first when only behind, and commits without pushing once diverged", () => {
     const behind = status({ hasWorkingTreeChanges: true, behindCount: 2 });
+    const pull = {
+      label: "Pull",
+      disabled: false,
+      kind: "run_pull",
+    } as const;
     const commit = {
       label: "Commit",
       disabled: false,
       kind: "run_action",
       action: "commit",
     } as const;
-    assert.deepEqual(resolveQuickAction(gitState(behind)), commit);
+    assert.deepEqual(resolveQuickAction(gitState(behind)), pull);
+    assert.deepEqual(resolveQuickAction(gitState({ ...behind, aheadCount: 1 })), commit);
     assert.equal(
       pushDisabledReason({ ...behind, aheadCount: 1 }),
       "Branch is behind upstream. Pull/rebase before pushing.",
@@ -188,7 +194,7 @@ describe("when: local changes are behind upstream", () => {
           },
         }),
       ),
-      commit,
+      pull,
     );
   });
 });

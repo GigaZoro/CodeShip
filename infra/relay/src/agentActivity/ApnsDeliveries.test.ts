@@ -1014,7 +1014,7 @@ describe("ApnsDeliveries", () => {
           threadId: "thread",
           deviceId: target.device_id,
           ...(activityRecheckFails
-            ? { apnsReason: "Stale agent activity state skipped." }
+            ? { apnsReason: "Notification is disabled, superseded, or no longer fresh." }
             : { apnsStatus: 200 }),
         },
       ]);

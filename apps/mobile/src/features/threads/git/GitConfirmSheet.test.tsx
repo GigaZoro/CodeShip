@@ -99,7 +99,7 @@ it("describes the action it runs on the branch that is checked out", async () =>
     filePaths: "a.ts,b.ts",
   });
   expect(state.intro).toMatchObject({
-    title: "Commit & push to default branch?",
+    title: "Commit & push to default ref?",
     description: expect.stringContaining('commit and push changes on "main"'),
   });
   expect(screen.continueButton.label).toBe("Commit & push to main");

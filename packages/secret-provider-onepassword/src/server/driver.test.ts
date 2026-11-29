@@ -211,7 +211,13 @@ describe("1Password driver", () => {
             "--no-newline",
             reference,
           ],
-          options: { cwd: "/", env: {}, extendEnv: false, shell: false },
+          options: {
+            cwd: "/",
+            env: {},
+            extendEnv: false,
+            forceKillAfter: "1 second",
+            shell: false,
+          },
         })),
       );
     }).pipe(Effect.provide(op.layer), Effect.provideService(HostProcess.Platform, "linux"));

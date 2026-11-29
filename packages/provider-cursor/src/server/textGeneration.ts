@@ -268,7 +268,12 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
 
       const apiKey = yield* resolveCursorApiKey(operation);
       const sdkFailure = (detail: string) => (cause: unknown) =>
-        new TextGenerationError({ operation, detail, cause });
+        new TextGenerationError({
+          operation,
+          detail,
+          cause,
+          ...(isNonRetryableCursorCause(cause) ? { retryable: false } : {}),
+        });
       // sandbox.json expands writable paths independently of settingSources; the public API cannot override it.
       if (yield* fs.exists(`${yield* HostProcess.HomeDirectory}/.cursor/sandbox.json`)) {
         return yield* new TextGenerationError({
@@ -343,6 +348,9 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
             operation,
             detail: cursorSdkResultDetail(promptResult),
             ...(promptResult.error ? { cause: promptResult.error } : {}),
+            ...(promptResult.error && isNonRetryableCursorCause(promptResult.error)
+              ? { retryable: false }
+              : {}),
           });
         }
 

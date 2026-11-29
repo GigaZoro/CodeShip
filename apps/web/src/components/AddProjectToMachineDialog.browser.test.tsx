@@ -155,6 +155,7 @@ describe("AddProjectToMachineDialog", () => {
         repository: null,
         phase: "running",
         stage: "connecting",
+        stalled: true,
         percent: null,
         detail: null,
         error: null,

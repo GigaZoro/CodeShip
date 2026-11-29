@@ -742,8 +742,8 @@ const SidebarPinnedTaskRow = memo(function SidebarPinnedTaskRow(props: {
         <TooltipTrigger
           render={
             <div
-              role="button"
-              tabIndex={0}
+              role="treeitem"
+              tabIndex={-1}
               data-sidebar-row={rowId}
               data-sidebar-parent={props.parentRowId}
               aria-label={accessibility.label}
@@ -1097,6 +1097,8 @@ export const SidebarPinnedTasksBlock = memo(function SidebarPinnedTasksBlock(pro
     <>
       <li className="mx-0.5 h-8 shrink-0 list-none">
         <CollapsibleSectionHeader
+          role="treeitem"
+          tabIndex={-1}
           data-sidebar-row="shelf:scheduled"
           expanded={expanded}
           onClick={() => setExpanded((value) => !value)}
