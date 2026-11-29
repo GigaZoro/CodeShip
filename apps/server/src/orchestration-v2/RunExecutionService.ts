@@ -2360,28 +2360,31 @@ export const layer: Layer.Layer<
         // The commit batch runs a barrier as a control, after the snapshots before it commit, and
         // text held back for streaming is stored in full here: a wake or a detach waiting on the
         // barrier then reads everything the provider sent before it.
-        const passStoreBarrier = (barrier: ProviderAdapter.ProviderAdapterV2EventBarrier) =>
-          Effect.gen(function* () {
-            const now = DateTime.toEpochMillis(yield* DateTime.now);
-            const rootSettled = yield* Ref.get(rootRunFinalized);
-            for (const event of assistantStreaming.flushHeld(now)) {
-              // Settling the root run closed its messages; only children may still stream.
-              if (rootSettled && streamedThreadId(event) === input.run.threadId) continue;
-              // The held text's child may have been handed to another run since it arrived.
-              if (!routeProviderEvent(event, routeIdentity, yield* Ref.get(eventRouting))[0])
-                continue;
-              yield* ingestDelivered(event, event);
-              yield* trackChildLifecycle(event, true);
-            }
-          }).pipe(
-            Effect.as(true),
-            Effect.catchCause((cause) =>
-              Effect.logError("Held assistant text could not be stored", cause).pipe(
-                Effect.as(false),
-              ),
+        const storeHeldText = Effect.gen(function* () {
+          const now = DateTime.toEpochMillis(yield* DateTime.now);
+          const rootSettled = yield* Ref.get(rootRunFinalized);
+          for (const event of assistantStreaming.flushHeld(now)) {
+            // Settling the root run closed its messages; only children may still stream.
+            if (rootSettled && streamedThreadId(event) === input.run.threadId) continue;
+            // The held text's child may have been handed to another run since it arrived.
+            if (!routeProviderEvent(event, routeIdentity, yield* Ref.get(eventRouting))[0])
+              continue;
+            yield* ingestDelivered(event, event);
+            yield* trackChildLifecycle(event, true);
+          }
+        }).pipe(
+          Effect.as(true),
+          Effect.catchCause((cause) =>
+            Effect.logError("Held assistant text could not be stored", cause).pipe(
+              Effect.as(false),
             ),
-            Effect.flatMap(barrier.pass),
-          );
+          ),
+        );
+        const passStoreBarrier = Effect.fn("RunExecutionService.passStoreBarrier")(function* (
+          barrier: ProviderAdapter.ProviderAdapterV2EventBarrier,
+        ) {
+          yield* barrier.pass(yield* storeHeldText);
+        });
         const providerEventFiber = yield* eventSink
           .consumeProviderEvents(
             (eventSubscription.withBarriers?.events ?? eventSubscription.events).pipe(

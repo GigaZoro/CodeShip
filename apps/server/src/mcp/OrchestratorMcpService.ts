@@ -2888,11 +2888,9 @@ const make = Effect.gen(function* () {
       returned: Pick<OrchestratorMcpDelegateTaskResult, "status" | "summary">,
     ) {
       if (delivery === undefined || !isTerminalTaskStatus(returned.status)) return;
-      // The task row read before its child settled has no result to fingerprint yet, so the
-      // row is read again; one still without a result is observed by a later read. Only the
-      // result this read returns is acknowledged: a newer one that settled in between would
-      // otherwise count as delivered although the caller never saw it. A rerun can end with the
-      // same text and another status, so the status must match too.
+      // A row read before its child settled has no result yet, so it is read again. Only the
+      // result and status this read returned are acknowledged: a newer run that settled in
+      // between, even with the same text, would otherwise count as delivered unseen.
       const observedTask =
         terminalTaskResultFingerprint(currentTask) !== null
           ? currentTask
