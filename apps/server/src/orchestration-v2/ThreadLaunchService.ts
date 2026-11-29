@@ -209,7 +209,7 @@ export class ThreadLaunchBaseRefError extends Schema.TaggedError<ThreadLaunchBas
 
 type BaseRefRefusal = Pick<ThreadLaunchBaseRefError, "lookup" | "remoteNames">;
 
-const isCommitSha = (ref: string) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(ref);
+export const isCommitSha = (ref: string) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(ref);
 
 export class ThreadLaunchService extends Context.Service<
   ThreadLaunchService,

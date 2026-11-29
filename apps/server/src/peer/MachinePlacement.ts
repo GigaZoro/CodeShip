@@ -15,6 +15,9 @@ import type {
   OrchestratorMcpProviderCapability,
 } from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { isCommitSha } from "../orchestration-v2/ThreadLaunchService.ts";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Duration from "effect/Duration";
@@ -390,7 +393,8 @@ function peerSatisfiesTarget(
   return providerOffersModel(provider, requestedModel);
 }
 
-const peerHasUniqueMatchingProject = Effect.fn("MachinePlacement.peerHasUniqueMatchingProject")(
+/** The peer's one project with the parent's repository, best match first; none when several tie. */
+const peerUniqueMatchingProject = Effect.fn("MachinePlacement.peerUniqueMatchingProject")(
   function* (input: {
     readonly scope: McpInvocationScope;
     readonly environmentId: EnvironmentId;
@@ -398,6 +402,7 @@ const peerHasUniqueMatchingProject = Effect.fn("MachinePlacement.peerHasUniqueMa
     readonly peerForwarding: Pick<PeerForwarding.PeerForwarding["Service"], "call">;
   }) {
     let matchesCount = 0;
+    let matched: ProjectId | undefined;
     let bestRank = Number.POSITIVE_INFINITY;
     let cursor: number | null = 0;
     while (cursor !== null) {
@@ -414,13 +419,14 @@ const peerHasUniqueMatchingProject = Effect.fn("MachinePlacement.peerHasUniqueMa
         if (rank < bestRank) {
           bestRank = rank;
           matchesCount = 1;
+          matched = project.id;
         } else {
           matchesCount += 1;
         }
       }
       cursor = listed.nextCursor;
     }
-    return matchesCount === 1;
+    return matchesCount === 1 ? matched : undefined;
   },
 );
 
@@ -456,8 +462,6 @@ export const resolveAutomaticPlacement = Effect.fn("MachinePlacement.resolveAuto
     // Preserve explicit pinning, local-tree isolation, non-implementation roles, and no multi-hop.
     if (input.target?.environmentId !== undefined) return undefined;
     if (input.target?.projectId !== undefined) return undefined;
-    if (hasLinkedOrigin(scope, parentLinkOrigin)) return undefined;
-    if (scope.linkedEnvironments === false) return undefined;
     if (input.isolation !== "worktree") return undefined;
     if (input.role !== "implementation") return undefined;
     if (input.routing !== undefined) return undefined;
@@ -481,83 +485,241 @@ export const resolveAutomaticPlacement = Effect.fn("MachinePlacement.resolveAuto
       return undefined;
     }
 
-    const links = yield* fallbackOnNonInterrupt(peerLinks.list, () => []);
-    const reachablePeers = links.filter(
-      (link) =>
-        link.status === "reachable" &&
-        link.access === "full-access" &&
-        link.environmentId !== scope.environmentId,
-    );
-    if (reachablePeers.length === 0) return undefined;
+    const inherited = { instanceId: inheritedInstanceId, parentModel: inheritedParentModel };
+    const placed = yield* placeOnLeastLoadedPeer({
+      scope,
+      projectId: parentProjectId,
+      linkOrigin: parentLinkOrigin,
+      // A peer worktree starts from this checkout's HEAD, so it must be on a remote.
+      pushedRevision: { cwd: parentWorktreePath ?? undefined, revision: "HEAD", asCommit: false },
+      peerAccepts: (providers) => peerSatisfiesTarget(providers, input.target, inherited),
+      localCapacity: params.localCapacity,
+      peerLinks,
+      peerForwarding,
+      projects,
+      git,
+      probeTimeout: params.probeTimeout,
+    });
+    return placed?.environmentId;
+  },
+);
 
-    const parentProject = yield* fallbackOnNonInterrupt(
-      projects.getWithRepositoryIdentity(parentProjectId),
-      () => Option.none(),
-    );
-    const parentIdentity = Option.isSome(parentProject)
-      ? (parentProject.value.repositoryIdentity ?? null)
-      : null;
-    if (Option.isNone(parentProject) || parentIdentity === null) return undefined;
+interface PeerPlacementInput {
+  readonly scope: McpInvocationScope;
+  readonly projectId: ProjectId;
+  readonly linkOrigin: OrchestrationV2LinkOrigin | undefined;
+  /** A revision a peer worktree starts from, which must be on a remote-tracking branch here. */
+  readonly pushedRevision:
+    | {
+        readonly cwd: string | undefined;
+        readonly revision: string;
+        /** Resolve it to the commit returned as `commitSha`, for a call that names it there. */
+        readonly asCommit: boolean;
+      }
+    | undefined;
+  readonly peerAccepts: (providers: ReadonlyArray<OrchestratorMcpProviderCapability>) => boolean;
+  readonly localCapacity: ResolveAutomaticPlacementInput["localCapacity"];
+  readonly peerLinks: ResolveAutomaticPlacementInput["peerLinks"];
+  readonly peerForwarding: ResolveAutomaticPlacementInput["peerForwarding"];
+  readonly projects: ResolveAutomaticPlacementInput["projects"];
+  readonly git: ResolveAutomaticPlacementInput["git"];
+  readonly probeTimeout?: Duration.Input | undefined;
+}
 
-    // Verify locally (no network) that HEAD is contained in at least one remote-tracking branch so
-    // a peer worktree starting from HEAD will not fail with ThreadLaunchBaseRefError.
-    const parentCwd = parentWorktreePath ?? parentProject.value.workspaceRoot;
-    const headIsPushed = yield* fallbackOnNonInterrupt(
+/** The least-loaded reachable full-access peer holding the project's repository, unless here wins. */
+const placeOnLeastLoadedPeer = Effect.fn("MachinePlacement.placeOnLeastLoadedPeer")(function* (
+  params: PeerPlacementInput,
+): Effect.fn.Return<
+  | {
+      readonly environmentId: EnvironmentId;
+      readonly projectId: ProjectId;
+      /** `pushedRevision` as a commit, when one was given. */
+      readonly commitSha: string | undefined;
+    }
+  | undefined
+> {
+  const { scope, peerLinks, peerForwarding, projects, git } = params;
+  // No multi-hop: work a link started stays on the machine it was sent to.
+  if (hasLinkedOrigin(scope, params.linkOrigin)) return undefined;
+  if (scope.linkedEnvironments === false) return undefined;
+
+  const links = yield* fallbackOnNonInterrupt(peerLinks.list, () => []);
+  const reachablePeers = links.filter(
+    (link) =>
+      link.status === "reachable" &&
+      link.access === "full-access" &&
+      link.environmentId !== scope.environmentId,
+  );
+  if (reachablePeers.length === 0) return undefined;
+
+  const project = yield* fallbackOnNonInterrupt(
+    projects.getWithRepositoryIdentity(params.projectId),
+    () => Option.none(),
+  );
+  const parentIdentity = Option.isSome(project) ? (project.value.repositoryIdentity ?? null) : null;
+  if (Option.isNone(project) || parentIdentity === null) return undefined;
+
+  // Checked locally (no network): a revision on no remote-tracking branch would fail there with
+  // ThreadLaunchBaseRefError.
+  let commitSha: string | undefined;
+  if (params.pushedRevision !== undefined) {
+    const { revision, asCommit } = params.pushedRevision;
+    const cwd = params.pushedRevision.cwd ?? project.value.workspaceRoot;
+    if (asCommit) {
+      commitSha = yield* fallbackOnNonInterrupt(
+        git
+          .execute({
+            operation: "MachinePlacement.resolveRevision",
+            cwd,
+            args: ["rev-parse", "--verify", "--end-of-options", `${revision}^{commit}`],
+          })
+          .pipe(Effect.map((result) => result.stdout.trim() || undefined)),
+        () => undefined,
+      );
+      if (commitSha === undefined) return undefined;
+    }
+    const isPushed = yield* fallbackOnNonInterrupt(
       git
         .execute({
-          operation: "MachinePlacement.checkHeadPushed",
-          cwd: parentCwd,
-          args: ["branch", "-r", "--contains", "HEAD"],
+          operation: "MachinePlacement.checkRevisionPushed",
+          cwd,
+          args: ["branch", "-r", "--contains", commitSha ?? revision],
         })
         .pipe(Effect.map((result) => result.stdout.trim().length > 0)),
       () => false,
     );
-    if (!headIsPushed) return undefined;
+    if (!isPushed) return undefined;
+  }
 
-    const inherited = { instanceId: inheritedInstanceId, parentModel: inheritedParentModel };
-    const probeTimeout = params.probeTimeout ?? PEER_PLACEMENT_PROBE_TIMEOUT;
-    const probePeer = Effect.fn("MachinePlacement.probePeer")(
-      function* (link: PeerLinkSummary) {
-        const capabilities = yield* peerForwarding.readCapabilities(scope, link.environmentId);
-        const capacity = capabilities.capacity;
-        if (capacity === undefined || capacity.memoryShort) {
-          return Option.none<MachinePlacementCandidate>();
-        }
-        if (!peerSatisfiesTarget(capabilities.providers, input.target, inherited)) {
-          return Option.none<MachinePlacementCandidate>();
-        }
-        const hasUniqueProject = yield* peerHasUniqueMatchingProject({
-          scope,
-          environmentId: link.environmentId,
-          parentIdentity,
-          peerForwarding,
-        });
-        if (!hasUniqueProject) return Option.none<MachinePlacementCandidate>();
-        return Option.some<MachinePlacementCandidate>({
-          environmentId: link.environmentId,
-          capacity,
-        });
-      },
-      Effect.orElseSucceed(Option.none<MachinePlacementCandidate>),
-      Effect.timeoutOption(probeTimeout),
-      Effect.map(Option.flatten),
-    );
+  const probePeer = Effect.fn("MachinePlacement.probePeer")(
+    function* (link: PeerLinkSummary) {
+      const capabilities = yield* peerForwarding.readCapabilities(scope, link.environmentId);
+      const capacity = capabilities.capacity;
+      if (capacity === undefined || capacity.memoryShort) {
+        return Option.none<PeerCandidate>();
+      }
+      if (!params.peerAccepts(capabilities.providers)) return Option.none<PeerCandidate>();
+      const projectId = yield* peerUniqueMatchingProject({
+        scope,
+        environmentId: link.environmentId,
+        parentIdentity,
+        peerForwarding,
+      });
+      if (projectId === undefined) return Option.none<PeerCandidate>();
+      return Option.some<PeerCandidate>({ environmentId: link.environmentId, capacity, projectId });
+    },
+    Effect.orElseSucceed(Option.none<PeerCandidate>),
+    Effect.timeoutOption(params.probeTimeout ?? PEER_PLACEMENT_PROBE_TIMEOUT),
+    Effect.map(Option.flatten),
+  );
 
-    const probed = yield* Effect.forEach(reachablePeers, probePeer, { concurrency: "unbounded" });
-    const eligiblePeers = probed.filter(Option.isSome).map((candidate) => candidate.value);
-    if (eligiblePeers.length === 0) return undefined;
+  const probed = yield* Effect.forEach(reachablePeers, probePeer, { concurrency: "unbounded" });
+  const eligiblePeers = probed.filter(Option.isSome).map((candidate) => candidate.value);
+  if (eligiblePeers.length === 0) return undefined;
 
-    const localCapacity =
-      typeof params.localCapacity === "function"
-        ? yield* params.localCapacity()
-        : params.localCapacity;
+  const localCapacity =
+    typeof params.localCapacity === "function"
+      ? yield* params.localCapacity()
+      : params.localCapacity;
 
-    const winner = selectLeastLoadedMachine([
-      { environmentId: "local", capacity: localCapacity },
-      ...eligiblePeers,
-    ]);
-    return winner === undefined || winner.environmentId === "local"
-      ? undefined
-      : winner.environmentId;
+  const winner = selectLeastLoadedMachine([
+    { environmentId: "local", capacity: localCapacity },
+    ...eligiblePeers,
+  ]);
+  const peer = eligiblePeers.find((candidate) => candidate.environmentId === winner?.environmentId);
+  return peer === undefined
+    ? undefined
+    : { environmentId: peer.environmentId, projectId: peer.projectId, commitSha };
+});
+
+interface PeerCandidate extends MachinePlacementCandidate {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+}
+
+export interface ResolveLaunchPlacementInput {
+  readonly scope: McpInvocationScope;
+  readonly projectId: ProjectId;
+  readonly linkOrigin: OrchestrationV2LinkOrigin | undefined;
+  readonly workspaceStrategy:
+    | {
+        readonly type: string;
+        readonly baseRef?: string | undefined;
+        readonly startFromOrigin?: boolean | undefined;
+      }
+    | undefined;
+  /** The launch's model, by the slug its provider advertises. */
+  readonly modelSelection: ModelSelection;
+  /** The mode the caller asked for, which the other machine's provider must offer. */
+  readonly runtimeMode: RuntimeMode | undefined;
+  readonly hasAttachments: boolean;
+  readonly localCapacity: ResolveAutomaticPlacementInput["localCapacity"];
+  readonly peerLinks: ResolveAutomaticPlacementInput["peerLinks"];
+  readonly peerForwarding: ResolveAutomaticPlacementInput["peerForwarding"];
+  readonly projects: ResolveAutomaticPlacementInput["projects"];
+  readonly git: ResolveAutomaticPlacementInput["git"];
+  readonly probeTimeout?: Duration.Input;
+}
+
+/** The peer offers this provider instance, model and every chosen option value. */
+function peerOffersSelection(
+  providers: ReadonlyArray<OrchestratorMcpProviderCapability>,
+  selection: ModelSelection,
+  runtimeMode: RuntimeMode | undefined,
+): boolean {
+  const provider = providers.find(
+    (candidate) => candidate.providerInstanceId === selection.instanceId,
+  );
+  if (provider === undefined || !isRunnablePeerProvider(provider)) return false;
+  if (
+    runtimeMode !== undefined &&
+    provider.runtimeModes !== undefined &&
+    !provider.runtimeModes.includes(runtimeMode)
+  )
+    return false;
+  const model = provider.models.find((candidate) => candidate.id === selection.model);
+  if (model === undefined || model.usageLimited === true) return false;
+  return (selection.options ?? []).every((chosen) =>
+    model.options?.some(
+      (option) => option.id === chosen.id && option.values.some((value) => value === chosen.value),
+    ),
+  );
+}
+
+/**
+ * Selects the least-loaded linked environment for a new top-level thread in its own worktree
+ * that names no environment, with the matching project there, or returns `undefined` to launch here.
+ */
+export const resolveLaunchPlacement = Effect.fn("MachinePlacement.resolveLaunchPlacement")(
+  function* (params: ResolveLaunchPlacementInput) {
+    const strategy = params.workspaceStrategy;
+    if (strategy?.type !== "worktree") return undefined;
+    // A local start can name a branch the other machine has never seen.
+    if (strategy.startFromOrigin === false) return undefined;
+    // A pending upload lives here, so it cannot go with the call.
+    if (params.hasAttachments) return undefined;
+    // Auto picks its account from each machine's own settings.
+    if (params.modelSelection.autoAccount === true || params.modelSelection.quotaAwareAuto === true)
+      return undefined;
+    return yield* placeOnLeastLoadedPeer({
+      scope: params.scope,
+      projectId: params.projectId,
+      linkOrigin: params.linkOrigin,
+      // Without a base the peer starts from its own default branch, fetched first, and a base
+      // started from origin is fetched there too; another base is this machine's commit.
+      pushedRevision:
+        strategy.baseRef === undefined ||
+        (strategy.startFromOrigin === true && !isCommitSha(strategy.baseRef))
+          ? undefined
+          : { cwd: undefined, revision: strategy.baseRef, asCommit: true },
+      peerAccepts: (providers) =>
+        peerOffersSelection(providers, params.modelSelection, params.runtimeMode),
+      localCapacity: params.localCapacity,
+      peerLinks: params.peerLinks,
+      peerForwarding: params.peerForwarding,
+      projects: params.projects,
+      git: params.git,
+      probeTimeout: params.probeTimeout,
+    });
   },
 );

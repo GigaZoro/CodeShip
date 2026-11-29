@@ -1,5 +1,6 @@
 import { McpAttachmentInput } from "../attachment/input.ts";
 import {
+  EnvironmentId,
   NonNegativeInt,
   TrimmedNonEmptyString,
   ThreadId,
@@ -217,6 +218,8 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     modelSelection: ModelSelection,
     runId: Schema.NullOr(RunId),
     status: Schema.NullOr(OrchestrationV2RunStatus),
+    /** The linked machine a worktree launch that named none was placed on, least loaded. */
+    environmentId: Schema.optional(EnvironmentId),
   }),
   dependencies: [
     ...shared.dependencies,
