@@ -393,6 +393,14 @@ it.each([
   expect(harness.createWorktree).toHaveBeenCalledTimes(input.recreated ? 1 : 0);
 });
 
+/** What an adapter fails with when this account may not replay a conversation's history. */
+const foreignHistoryCause = () =>
+  new ProviderAdapter.ProviderAdapterProtocolError({
+    driver: ProviderDriverKind.make("claudeAgent"),
+    reason: "history_from_another_account",
+    detail: "The session holds another account's thinking.",
+  });
+
 function makeLocalCommandHarness(input: {
   readonly text: string;
   readonly worktreePath?: string;
@@ -435,6 +443,8 @@ function makeLocalCommandHarness(input: {
   readonly sideChat?: {
     readonly contextRun: "current" | "failed" | "cancelled" | "delivered";
     readonly nativeForkFrom?: "idle" | "busy";
+    /** The provider refuses to copy the parent's native history to this account. */
+    readonly forkRefused?: boolean;
     readonly switchedProvider?: boolean;
   };
   /** Opens a session and starts an ordinary provider turn, like a prompt. */
@@ -967,7 +977,17 @@ function makeLocalCommandHarness(input: {
       strength: "strong" as const,
     },
   };
-  const forkThread = vi.fn(() => Effect.succeed(sideChatThread));
+  const forkThread = vi.fn(() =>
+    input.sideChat?.forkRefused === true
+      ? Effect.fail(
+          new ProviderAdapter.ProviderAdapterForkThreadError({
+            driver: providerThread.driver,
+            providerThreadId,
+            cause: foreignHistoryCause(),
+          }),
+        )
+      : Effect.succeed(sideChatThread),
+  );
   const sideChatSession = {
     driver: providerThread.driver,
     providerSession,
@@ -3442,30 +3462,47 @@ effectIt.effect.each([
 );
 
 effectIt.effect.each([
-  { nativeForkFrom: "idle", forks: true, transferStatus: "consumed", handoffIds: [] },
   {
+    parent: "is idle",
+    nativeForkFrom: "idle",
+    forkRefused: false,
+    forkCalls: 1,
+    transferStatus: "consumed",
+    handoffIds: [],
+  },
+  {
+    parent: "is busy",
     nativeForkFrom: "busy",
-    forks: false,
+    forkRefused: false,
+    forkCalls: 0,
+    transferStatus: "resolved_portable",
+    handoffIds: ["side-chat-fork-context"],
+  },
+  {
+    parent: "holds history another account produced",
+    nativeForkFrom: "idle",
+    forkRefused: true,
+    forkCalls: 1,
     transferStatus: "resolved_portable",
     handoffIds: ["side-chat-fork-context"],
   },
 ] as const)(
-  "runs a planned native side chat fork when the parent is $nativeForkFrom",
-  ({ nativeForkFrom, forks, transferStatus, handoffIds }) =>
+  "runs a planned native side chat fork when the parent $parent",
+  ({ nativeForkFrom, forkRefused, forkCalls, transferStatus, handoffIds }) =>
     Effect.gen(function* () {
       const harness = makeLocalCommandHarness({
         text: "What is the main thread doing?",
-        sideChat: { contextRun: "current", nativeForkFrom },
+        sideChat: { contextRun: "current", nativeForkFrom, forkRefused },
       });
 
       yield* harness.start;
 
-      expect(harness.forkThread).toHaveBeenCalledTimes(forks ? 1 : 0);
+      expect(harness.forkThread).toHaveBeenCalledTimes(forkCalls);
       expect(harness.projection().contextTransfers).toMatchObject([
         { id: "side-chat-fork", status: transferStatus },
       ]);
       expect(harness.startTurn.mock.calls[0]?.[0].message.text.includes("PARENT_HISTORY")).toBe(
-        !forks,
+        transferStatus === "resolved_portable",
       );
       expect(harness.projection().providerThreads[0]?.handoffIds).toEqual(handoffIds);
     }),
@@ -5644,9 +5681,45 @@ effectIt.effect(
     }),
 );
 
-effectIt.effect(
-  "detaches a non-resumable alternate whose handoff exceeds budget and falls back to a natively-resumable alternate",
-  () =>
+effectIt.effect.each([
+  { path: "an account switch before the turn", limited: false },
+  { path: "a usage-limit switch during the turn", limited: true },
+])("continues fresh with a handoff when history may not be replayed after $path", ({ limited }) =>
+  Effect.gen(function* () {
+    const accountA = ProviderInstanceId.make("codex-account-a");
+    const accountB = ProviderInstanceId.make("codex-account-b");
+    const refusing = limited ? accountB : accountA;
+    const harness = makeUsageLimitFailoverHarness({
+      startedThread: { nativeThreadId: "native-account-a" },
+      ...(limited ? { resumeUsageLimitInstances: new Set([accountA]) } : {}),
+      resumeNonLimitErrors: new Map([
+        [refusing, new Error("resume refused", { cause: foreignHistoryCause() })],
+      ]),
+      accountsWithRoom: [{ instanceId: accountB, model: "gpt-5.4" }],
+      adapterMetadataByInstance: new Map([
+        [accountA, { continuationKey: "shared-home" }],
+        [accountB, { continuationKey: "shared-home" }],
+      ]),
+    });
+
+    yield* harness.start;
+
+    expect(harness.startedTurns).toHaveLength(1);
+    expect(harness.startedTurns[0]?.instanceId).toBe(refusing);
+    expect(harness.startedTurns[0]?.text).toContain("SUMMARY_FROM_RUN_1");
+    expect(
+      harness.projection().providerThreads.find((row) => row.id === harness.providerThreadId)
+        ?.nativeThreadRef?.nativeId,
+    ).toBe(`native-${refusing}`);
+  }),
+);
+
+effectIt.effect.each([
+  { nativeAlternate: "resumes it", refuses: false },
+  { nativeAlternate: "may not replay it", refuses: true },
+])(
+  "detaches a non-resumable alternate whose handoff exceeds budget and tries a natively-resumable one that $nativeAlternate",
+  ({ refuses }) =>
     Effect.gen(function* () {
       const accountA = ProviderInstanceId.make("codex-account-a");
       const accountB = ProviderInstanceId.make("codex-account-b");
@@ -5663,6 +5736,13 @@ effectIt.effect(
           [accountB, { continuationKey: "isolated-codex-home" }],
           [accountC, { continuationKey: "shared-codex-home" }],
         ]),
+        ...(refuses
+          ? {
+              resumeNonLimitErrors: new Map([
+                [accountC, new Error("resume refused", { cause: foreignHistoryCause() })],
+              ]),
+            }
+          : {}),
         // Make B's context window too small to fit the recovery handoff.
         modelContextWindowByInstance: new Map([[accountB, 10]]),
         prepareProviderHandoff: (handoff) =>
@@ -5693,11 +5773,13 @@ effectIt.effect(
         { instanceId: accountA, nativeThreadId: "native-account-a" },
         { instanceId: accountC, nativeThreadId: "native-account-a" },
       ]);
-      expect(harness.startedTurns).toEqual([{ instanceId: accountC, text: "Fix the parser bug" }]);
-      expect(harness.projection().thread.activeProviderThreadId).toBe(harness.providerThreadId);
-      expect(
-        harness.projection().runs.find((r) => r.id === harness.runId)?.providerInstanceId,
-      ).toBe(accountC);
+      // C was chosen to keep the history, so a refusal must not start it on an empty session.
+      expect(harness.startedTurns).toEqual(
+        refuses ? [] : [{ instanceId: accountC, text: "Fix the parser bug" }],
+      );
+      expect(harness.projection().runs.find((r) => r.id === harness.runId)).toMatchObject(
+        refuses ? { status: "failed" } : { providerInstanceId: accountC },
+      );
     }),
 );
 

@@ -1784,6 +1784,8 @@ export const layer: Layer.Layer<
       let activeProviderThread: OrchestrationV2ProviderThread = providerThread;
       let activeRuntimePolicy = resolvedRuntimePolicy;
       let activeCanResumeNatively = false;
+      // The account was chosen because no handoff could carry the history, only native resume.
+      let activeRequiresNativeResume = false;
       let openedAlternateSessionId: ProviderSessionId | null = null;
 
       const catchNonInterrupt =
@@ -2088,6 +2090,7 @@ export const layer: Layer.Layer<
           activeProviderThread = nextProviderThread;
           activeRuntimePolicy = nextPolicy.success;
           activeCanResumeNatively = canResumeAcrossInstances;
+          activeRequiresNativeResume = selectInput.requireNativeResume;
 
           yield* Effect.logInfo("orchestration-v2.provider-turn-start.usage-limit-failover", {
             threadId: projection.thread.id,
@@ -2250,7 +2253,7 @@ export const layer: Layer.Layer<
         const loadFromProvider = Effect.fn("ProviderTurnStartService.loadFromProvider")(function* (
           load: Effect.Effect<
             OrchestrationV2ProviderThread,
-            ProviderAdapter.ProviderAdapterV2Error
+            ProviderAdapter.ProviderAdapterV2Error | ProviderStartStepTimeoutError
           >,
         ): Effect.fn.Return<
           ProviderThreadLoadOutcome,
@@ -2685,8 +2688,8 @@ export const layer: Layer.Layer<
               !sourceBusy &&
               sourceProviderThread.providerInstanceId === activeRun.providerInstanceId
             ) {
-              return yield* loadFromProvider(
-                session.forkThread({
+              const forked = yield* session
+                .forkThread({
                   sourceProviderThread,
                   sourceProviderTurns: sourceProjection.providerTurns,
                   targetThreadId: projection.thread.id,
@@ -2695,8 +2698,22 @@ export const layer: Layer.Layer<
                   ...(sourceProviderTurn === undefined
                     ? {}
                     : { providerTurnId: sourceProviderTurn.id }),
-                }),
-              );
+                })
+                .pipe(withStartStepTimeout("load the conversation"), Effect.result);
+              // A fork copies native history, so a refused one carries the context portably.
+              if (
+                forked._tag === "Success" ||
+                !ProviderAdapter.refusesHistoryFromAnotherAccount(forked.failure)
+              ) {
+                return yield* loadFromProvider(Effect.fromResult(forked));
+              }
+              yield* Effect.logWarning("Forking provider context through a handoff", {
+                driver: session.driver,
+                providerThreadId: activeProviderThread.id,
+                runId,
+                reason: "history_from_another_account",
+                errorTag: forked.failure._tag,
+              });
             }
             const sourceItems = yield* ContextHandoffService.readForkHistoryItems(
               projectionStore,
@@ -2890,8 +2907,16 @@ export const layer: Layer.Layer<
           ) {
             return { _tag: "retry_failover" as const };
           }
+          // History this account may not replay continues in a fresh session with a handoff.
+          const refusedHistory =
+            resumed._tag === "Failure" &&
+            ProviderAdapter.refusesHistoryFromAnotherAccount(resumed.failure);
           // If an alternate account fails to resume after failover, do not blame it or run blank.
-          if (resumed._tag === "Failure" && failoverState.initialUsageLimitFailure !== undefined) {
+          if (
+            resumed._tag === "Failure" &&
+            failoverState.initialUsageLimitFailure !== undefined &&
+            (!refusedHistory || activeRequiresNativeResume)
+          ) {
             yield* detachOpenedAlternateSession("Detaching failover session after resume failure.");
             yield* settleWithInitialUsageLimitOr({
               signal: "provider-thread-load-failure",
@@ -2926,9 +2951,11 @@ export const layer: Layer.Layer<
             runId,
             reason: uncertainDelivery
               ? "uncertain_history_delivery"
-              : resumed._tag === "Success"
-                ? "handoff_budget_exhausted"
-                : "resume_failed",
+              : refusedHistory
+                ? "history_from_another_account"
+                : resumed._tag === "Success"
+                  ? "handoff_budget_exhausted"
+                  : "resume_failed",
             errorTag:
               resumed._tag === "Failure" ? resumed.failure._tag : "ContextHandoffBudgetError",
           });

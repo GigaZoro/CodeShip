@@ -1,3 +1,8 @@
+## 2026-11-29 — A Claude thread keeps the account that wrote its saved thinking
+
+- Claude accepts saved thinking only from the account that produced it. CodeShip no longer resumes or forks a Claude conversation with another account's thinking, which failed with "can't use thinking from another organization"; the thread continues in a fresh Claude session that gets a text summary of the conversation instead.
+- With account switching on, an Auto thread with saved thinking stays on its account while that account has plan usage left, even when a higher account in your order has room or it needs an MCP sign-in. When its account is out of usage, your usage-limit settings decide as before: wait for the reset, or continue on another account in a fresh session.
+
 ## 2026-11-29 — More desktop, mobile and server tests pass on Windows
 
 - For people who work on T3.CodeShip: the remaining desktop, mobile and server tests that failed on Windows now pass there, and cases that need file symlinks are skipped when Windows cannot create them. A new test checks that an agent installed with `uvx` is found when `uv` lists its package under an equivalent spelling.

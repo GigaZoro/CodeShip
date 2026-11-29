@@ -173,6 +173,13 @@ import {
   supportsClaudeGuestAnalysis,
   type ClaudeGuestSandbox,
 } from "./ClaudeGuestSandbox.ts";
+import {
+  holdsClaudeThinking,
+  isClaudeThinkingContent,
+  isForeignClaudeThinking,
+  readClaudeSavedThinking,
+  readClaudeThinkingOrganization,
+} from "./ClaudeThinkingAccount.ts";
 import { STALL_LOG_NOTE } from "../../observability/EventLoopMonitor.ts";
 import {
   resolveClaudeSdkExecutablePath,
@@ -5825,6 +5832,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         });
         const openedNativeThreads = yield* Ref.make(new Set<string>());
         const pdfBudgets = new Map<string, ReturnType<typeof makeClaudeAttachmentBudget>>();
+        // Native sessions this account added thinking to, and the organization it had at each load.
+        const nativeThreadsWithOwnThinking = new Set<string>();
+        const loadedThinkingOrganizations = new Map<string, string | undefined>();
         const pinnedSystemInstructionsByNativeThread = new Map<
           string,
           OrchestrationV2PinnedSystemInstructions
@@ -6088,7 +6098,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
         const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterV2Event) => {
           if (event.type === "provider_thread.updated") {
-            const budget = pdfBudgets.get(event.providerThread.nativeThreadRef?.nativeId ?? "");
+            const nativeThreadId = event.providerThread.nativeThreadRef?.nativeId ?? "";
+            if (nativeThreadsWithOwnThinking.has(nativeThreadId)) {
+              event = {
+                ...event,
+                providerThread: {
+                  ...event.providerThread,
+                  nativeMetadata: {
+                    ...event.providerThread.nativeMetadata,
+                    claudeThinkingInstanceId: adapterOptions.instanceId,
+                  },
+                },
+              };
+            }
+            const budget = pdfBudgets.get(nativeThreadId);
             if (budget !== undefined) {
               event = {
                 ...event,
@@ -6108,7 +6131,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           return Queue.offer(events, event).pipe(Effect.asVoid);
         };
 
-        const persistAttachmentBudget = Effect.fnUntraced(function* (nativeThreadId: string) {
+        const persistNativeThreadMetadata = Effect.fnUntraced(function* (nativeThreadId: string) {
           const providerThread = (yield* Ref.get(lastProviderThreadByNativeThread)).get(
             nativeThreadId,
           );
@@ -10198,6 +10221,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (
             message.type === "assistant" &&
             !message.parent_tool_use_id &&
+            !nativeThreadsWithOwnThinking.has(context.nativeThreadId) &&
+            isClaudeThinkingContent(message.message.content)
+          ) {
+            nativeThreadsWithOwnThinking.add(context.nativeThreadId);
+            yield* persistNativeThreadMetadata(context.nativeThreadId);
+          }
+          if (
+            message.type === "assistant" &&
+            !message.parent_tool_use_id &&
             !context.reasoning.snapshots.has(message.uuid)
           ) {
             context.reasoning.snapshots.add(message.uuid);
@@ -10383,7 +10415,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 budget.committed.bytes -= compacted.bytes;
               }
               budget.compacting = null;
-              yield* persistAttachmentBudget(context.nativeThreadId);
+              yield* persistNativeThreadMetadata(context.nativeThreadId);
             }
             if (context.streamUsage !== null) context.streamUsage.usage = null;
             const postTokens = message.compact_metadata.post_tokens;
@@ -13273,7 +13305,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
             const pdfReservation = yield* reserveClaudePdfBudget(
               pdfBudgets.get(nativeThreadId)!,
-              persistAttachmentBudget(nativeThreadId),
+              persistNativeThreadMetadata(nativeThreadId),
             );
             const promptText =
               turnInput.autoModeInstructions === undefined
@@ -13848,7 +13880,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   pagesUsed: CLAUDE_ATTACHMENT_MAX_PAGES,
                   bytesUsed: CLAUDE_ATTACHMENT_MAX_BYTES,
                 }),
-              persistAttachmentBudget(existing.nativeThreadId),
+              persistNativeThreadMetadata(existing.nativeThreadId),
             );
             const userMessage = yield* makeClaudeUserMessageWithAttachments({
               text: applyClaudePromptEffortPrefix(
@@ -14041,6 +14073,45 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           },
         );
 
+        const readThinkingOrganization = readClaudeThinkingOrganization({
+          environment: adapterOptions.environment,
+          cwd: session.cwd,
+          payPerUse: paid,
+        }).pipe(
+          Effect.provideService(Path.Path, path),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+        );
+
+        /** Refuses to replay another account's thinking; true when the history holds thinking. */
+        const assertReplayableThinking = Effect.fn("ClaudeAdapterV2.assertReplayableThinking")(
+          function* (providerThread: OrchestrationV2ProviderThread, nativeThreadId: string) {
+            const transcripts = yield* findClaudeTranscripts(fileSystem, path, {
+              configDir: adapterOptions.environment.CLAUDE_CONFIG_DIR,
+              cwd: session.cwd,
+              sessionId: nativeThreadId,
+            });
+            const saved = yield* readClaudeSavedThinking(transcripts).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+            );
+            if (!holdsClaudeThinking(saved)) return false;
+            if (
+              isForeignClaudeThinking({
+                saved,
+                organization: yield* readThinkingOrganization,
+                instanceId: adapterOptions.instanceId,
+                recordedInstanceId: providerThread.nativeMetadata?.claudeThinkingInstanceId,
+              })
+            ) {
+              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: CLAUDE_PROVIDER,
+                reason: "history_from_another_account",
+                detail: `Claude session ${nativeThreadId} holds another account's thinking.`,
+              });
+            }
+            return true;
+          },
+        );
+
         const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
           instanceId: adapterOptions.instanceId,
           driver: CLAUDE_PROVIDER,
@@ -14110,10 +14181,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ).size > 0
             );
           }),
+          loadedThreadNeedsResume: Effect.fn("ClaudeAdapterV2.loadedThreadNeedsResume")(
+            function* (providerThread) {
+              const nativeThreadId = providerThread.nativeThreadRef?.nativeId ?? "";
+              return (
+                loadedThinkingOrganizations.has(nativeThreadId) &&
+                loadedThinkingOrganizations.get(nativeThreadId) !==
+                  (yield* readThinkingOrganization)
+              );
+            },
+          ),
           ensureThread: Effect.fn("ClaudeAdapterV2.ensureThread")(
             function* (threadInput: ProviderAdapter.ProviderAdapterV2EnsureThreadInput) {
               const createdAt = yield* DateTime.now;
               const nativeThreadId = yield* queryRunner.allocateSessionId;
+              loadedThinkingOrganizations.set(nativeThreadId, yield* readThinkingOrganization);
               return makeProviderThread({
                 idAllocator,
                 providerInstanceId: adapterOptions.instanceId,
@@ -14155,6 +14237,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     "The analysis-only session requires a fresh Claude process with the thread history.",
                 });
               }
+              // Checked for a live process too: its account can change under it.
+              const holdsThinking =
+                nativeThreadId !== undefined &&
+                nativeThreadId !== null &&
+                (yield* assertReplayableThinking(threadInput.providerThread, nativeThreadId));
               if (
                 nativeThreadId !== undefined &&
                 nativeThreadId !== null &&
@@ -14170,9 +14257,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   detail: `Claude session ${nativeThreadId} has no conversation to resume.`,
                 });
               }
+              if (nativeThreadId !== undefined && nativeThreadId !== null) {
+                loadedThinkingOrganizations.set(nativeThreadId, yield* readThinkingOrganization);
+              }
               const updatedAt = yield* DateTime.now;
               return {
                 ...threadInput.providerThread,
+                ...(holdsThinking &&
+                threadInput.providerThread.nativeMetadata?.claudeThinkingInstanceId === undefined
+                  ? {
+                      nativeMetadata: {
+                        ...threadInput.providerThread.nativeMetadata,
+                        claudeThinkingInstanceId: adapterOptions.instanceId,
+                      },
+                    }
+                  : {}),
                 providerSessionId: input.providerSessionId,
                 status: "idle" as const,
                 updatedAt,
@@ -14442,6 +14541,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
               const sourceNativeThreadId = yield* getNativeThreadId(forkInput.sourceProviderThread);
               yield* closeLiveQueryForNativeThread(sourceNativeThreadId);
+              const holdsThinking = yield* assertReplayableThinking(
+                forkInput.sourceProviderThread,
+                sourceNativeThreadId,
+              );
               const upToMessageId = yield* resolveClaudeForkUpToMessageId(forkInput);
               const forkOptions: ForkSessionOptions = {
                 ...(input.runtimePolicy.cwd === null ? {} : { dir: input.runtimePolicy.cwd }),
@@ -14464,6 +14567,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               // usage even at an earlier fork point; this is conservative.
               const claudeAttachmentBudget =
                 forkInput.sourceProviderThread.nativeMetadata?.claudeAttachmentBudget;
+              const claudeThinkingInstanceId =
+                forkInput.sourceProviderThread.nativeMetadata?.claudeThinkingInstanceId ??
+                (holdsThinking ? adapterOptions.instanceId : undefined);
+              const nativeMetadata = {
+                ...(forked.headMessageId === undefined
+                  ? {}
+                  : { forkHeadMessageId: forked.headMessageId }),
+                ...(claudeAttachmentBudget === undefined ? {} : { claudeAttachmentBudget }),
+                ...(claudeThinkingInstanceId === undefined ? {} : { claudeThinkingInstanceId }),
+              };
+              loadedThinkingOrganizations.set(forked.sessionId, yield* readThinkingOrganization);
               const inheritedPinnedSystemInstructions =
                 pinnedSystemInstructionsByNativeThread.get(sourceNativeThreadId) ??
                 forkInput.sourceProviderThread.pinnedSystemInstructions ??
@@ -14487,16 +14601,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ? {}
                     : { providerTurnId: forkInput.providerTurnId }),
                 },
-                ...(forked.headMessageId === undefined && claudeAttachmentBudget === undefined
-                  ? {}
-                  : {
-                      nativeMetadata: {
-                        ...(forked.headMessageId === undefined
-                          ? {}
-                          : { forkHeadMessageId: forked.headMessageId }),
-                        ...(claudeAttachmentBudget === undefined ? {} : { claudeAttachmentBudget }),
-                      },
-                    }),
+                ...(Object.keys(nativeMetadata).length === 0 ? {} : { nativeMetadata }),
                 now,
               });
             },

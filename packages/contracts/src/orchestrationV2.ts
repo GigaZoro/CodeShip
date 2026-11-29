@@ -1340,6 +1340,8 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
     Schema.Struct({ bytesUsed: NonNegativeInt, pagesUsed: NonNegativeInt }),
   ),
   claudeReadOnlyGuestShare: Schema.optional(Schema.Boolean),
+  /** The instance whose account produced thinking in this native history. */
+  claudeThinkingInstanceId: Schema.optional(ProviderInstanceId),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;
