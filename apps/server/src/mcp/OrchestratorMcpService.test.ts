@@ -22,6 +22,7 @@ import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import { GitCommandError } from "@t3tools/contracts/git";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
+  OrchestrationV2ConversationMessage,
   OrchestrationV2ThreadShell,
   OrchestrationV2AppThread,
   OrchestrationV2ServerCommand,
@@ -8505,12 +8506,47 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly interactionMode?: "default" | "plan";
           readonly capExemption?: "broken_main" | "incident";
           readonly targetEnvironmentId?: EnvironmentId;
+          /** Who wrote the message that began the parent's turn; unset leaves no projection store. */
+          readonly turnStartedBy?: "person" | "agent";
         }) =>
           Effect.gen(function* () {
             const dispatchedLocally = yield* Ref.make(0);
             const dispatchedTags = yield* Ref.make<
               ReadonlyArray<ReadonlyArray<string> | undefined>
             >([]);
+            const dispatchedBypasses = yield* Ref.make<ReadonlyArray<string | undefined>>([]);
+            const parentRecords = (
+              subagents: OrchestrationV2ThreadProjection["subagents"],
+            ): OrchestrationV2ThreadProjection => {
+              const records = parentProjection(subagents);
+              return {
+                ...records,
+                thread: {
+                  ...records.thread,
+                  createdBy: "user",
+                  lineage: { rootThreadId: parentThreadId },
+                },
+              } as OrchestrationV2ThreadProjection;
+            };
+            const projectionStore =
+              input.turnStartedBy === undefined
+                ? Layer.empty
+                : Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                    getActiveTurnWorkspaces: () => Effect.succeed([]),
+                    getOpenCommandTasks: Effect.succeed([]),
+                    getRunUserMessages: () =>
+                      Effect.succeed([
+                        {
+                          id: "message:turn",
+                          role: "user",
+                          createdBy: input.turnStartedBy === "person" ? "user" : "agent",
+                          creationSource: input.turnStartedBy === "person" ? "web" : "mcp",
+                        } as OrchestrationV2ConversationMessage,
+                      ]),
+                    getThreadOrigin: () =>
+                      Effect.succeed({ startedByScheduledTask: false, launchedByThreadId: null }),
+                    getThreadShell: () => Effect.succeed(null),
+                  });
             const remoteDelegations = yield* Ref.make<
               ReadonlyArray<{
                 readonly environmentId: EnvironmentId;
@@ -8544,7 +8580,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               Layer.mock(ThreadManagementService.ThreadManagementService)({
                 getThreadRecords: () =>
                   Effect.succeed(
-                    parentProjection(createdRemoteSubagent === null ? [] : [createdRemoteSubagent]),
+                    parentRecords(createdRemoteSubagent === null ? [] : [createdRemoteSubagent]),
                   ),
                 hasReceipt: () => Effect.succeed(input.hasReceipt ?? false),
                 getThreadShell: () => Effect.succeed(null),
@@ -8554,6 +8590,14 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                       Ref.update(dispatchedTags, (items) => [
                         ...items,
                         command.type === "delegated_task.request" ? command.tags : undefined,
+                      ]),
+                    ),
+                    Effect.andThen(
+                      Ref.update(dispatchedBypasses, (items) => [
+                        ...items,
+                        command.type === "delegated_task.request"
+                          ? command.repoCapBypass
+                          : undefined,
                       ]),
                     ),
                     Effect.andThen(
@@ -8605,6 +8649,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               }),
               Layer.mock(CommandRunner.CommandRunner)({}),
               Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+              projectionStore,
             );
 
             const layer = layerOrchestratorServiceWithGit({
@@ -8633,6 +8678,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               outcome,
               localDispatches: yield* Ref.get(dispatchedLocally),
               dispatchedTags: yield* Ref.get(dispatchedTags),
+              dispatchedBypasses: yield* Ref.get(dispatchedBypasses),
               remoteDelegations: yield* Ref.get(remoteDelegations),
             };
           });
@@ -8649,6 +8695,20 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           assert.equal(fifth.outcome.failure.code, "repo_capacity_full");
         }
         assert.equal(fifth.localDispatches, 0);
+
+        // At 4/4 active: a person's own turn passes and records why; an agent's message does not.
+        const personRequested = yield* runDelegate({ activeCount: 4, turnStartedBy: "person" });
+        assert.deepEqual(personRequested.dispatchedBypasses, ["user_requested"]);
+        const agentRequested = yield* runDelegate({ activeCount: 4, turnStartedBy: "agent" });
+        assert.equal(agentRequested.outcome._tag, "Failure");
+        if (agentRequested.outcome._tag === "Failure") {
+          assert.equal(agentRequested.outcome.failure.code, "repo_capacity_full");
+        }
+        assert.equal(agentRequested.localDispatches, 0);
+        const exempted = yield* runDelegate({ activeCount: 4, capExemption: "incident" });
+        assert.deepEqual(exempted.dispatchedBypasses, ["incident"]);
+        const underCap = yield* runDelegate({ activeCount: 3, turnStartedBy: "person" });
+        assert.deepEqual(underCap.dispatchedBypasses, [undefined]);
 
         // At 4/4 active: review, research, design bypass the cap AND stamp their role tag.
         for (const role of ["review", "research", "design"] as const) {

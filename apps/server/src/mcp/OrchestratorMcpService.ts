@@ -4089,9 +4089,10 @@ const make = Effect.gen(function* () {
         !isRetryOfAcceptedDelegation &&
         reviewAssignment === undefined &&
         nonImplementationRole === undefined &&
-        !isPlanInteractionMode &&
-        input.capExemption === undefined;
-      const dispatchDelegation = Effect.gen(function* () {
+        !isPlanInteractionMode;
+      const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(function* (
+        repoCapBypass: RepoCapBypass | undefined,
+      ) {
         if (explicitEnvironmentId !== undefined) {
           return yield* delegateToEnvironment(explicitEnvironmentId);
         }
@@ -4113,9 +4114,11 @@ const make = Effect.gen(function* () {
           committedThread === null && input.auto !== true
             ? yield* delegatedTaskRoleSelection(input)
             : undefined;
+        // A person's request passed this machine's cap; another machine's cap never saw it.
         const automaticEnvironmentId =
           original === undefined &&
           !isRetryOfAcceptedDelegation &&
+          repoCapBypass !== "user_requested" &&
           input.target?.environmentId === undefined &&
           Option.isSome(peerForwarding)
             ? yield* MachinePlacement.resolveAutomaticPlacement({
@@ -4502,6 +4505,7 @@ const make = Effect.gen(function* () {
             ...(review === undefined ? {} : { review }),
             ...(reviewAssignment === undefined ? {} : { reviewAssignment }),
             ...(nonImplementationRole === undefined ? {} : { tags: [nonImplementationRole] }),
+            ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
           })
           .pipe(
             Effect.mapError((error) =>
@@ -4545,13 +4549,18 @@ const make = Effect.gen(function* () {
         return taskId;
       });
 
-      const taskId = needsRepoSlot
-        ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-            admission: repoConcurrencyAdmission,
-            projectId: input.target?.projectId ?? parent.thread.projectId,
-            use: () => dispatchDelegation,
-          })
-        : yield* dispatchDelegation;
+      const taskId = !needsRepoSlot
+        ? yield* dispatchDelegation(undefined)
+        : input.capExemption !== undefined
+          ? yield* dispatchDelegation(input.capExemption)
+          : yield* withRepoSlotOrUserRequest({
+              admission: repoConcurrencyAdmission,
+              projections,
+              projectId: input.target?.projectId ?? parent.thread.projectId,
+              caller: parent.thread,
+              runId: parentRun.id,
+              use: dispatchDelegation,
+            });
 
       if (input.mode !== "wait") {
         return yield* readTask(scope, taskId, false, parentRun);
@@ -5101,6 +5110,7 @@ const make = Effect.gen(function* () {
             : requestedImplementationCount > 0
               ? yield* withRepoSlotOrUserRequest({
                   admission: repoConcurrencyAdmission,
+                  projections,
                   projectId: parent.thread.projectId,
                   requestedCount: requestedImplementationCount,
                   caller: parent.thread,

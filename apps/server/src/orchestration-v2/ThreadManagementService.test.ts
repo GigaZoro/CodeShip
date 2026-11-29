@@ -59,7 +59,8 @@ it("stamps authoritative provenance on commands that create threads or messages"
     interactionMode: "default",
     branch: null,
     worktreePath: null,
-    // A client cannot claim a linked environment's origin, a parent there, or a launching chat.
+    // A client cannot claim a linked environment's origin, a parent there, a launching chat or a cap bypass.
+    repoCapBypass: "user_requested",
     linkOrigin: { sessionId: "forged", label: "Somewhere else" },
     delegatedFrom: {
       environmentId: EnvironmentId.make("environment:elsewhere"),
@@ -80,6 +81,7 @@ it("stamps authoritative provenance on commands that create threads or messages"
   expect(stamped).not.toHaveProperty("linkOrigin");
   expect(stamped).not.toHaveProperty("delegatedFrom");
   expect(stamped).not.toHaveProperty("launchedFrom");
+  expect(stamped).not.toHaveProperty("repoCapBypass");
 });
 
 const layerReceiptsTest = CommandReceiptStore.layer.pipe(

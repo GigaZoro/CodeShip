@@ -64,6 +64,7 @@ import {
   isOrchestrationV2TerminalRunStatus,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { isPassiveThreadIntentTag } from "@t3tools/contracts/repoCap";
 import {
   ProviderInteractionMode,
   ProviderRequestKind,
@@ -9397,12 +9398,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         createdBy: command.createdBy,
         creationSource: command.creationSource,
       });
+      // The child's intent and cap bypass are its own, never the parent's.
+      const { repoCapBypass: _parentBypass, ...inheritedChildThread } = baseChildThread;
+      const inheritedTags = baseChildThread.tags?.filter((tag) => !isPassiveThreadIntentTag(tag));
       const mergedTags =
         command.tags === undefined || command.tags.length === 0
-          ? baseChildThread.tags
-          : [...new Set([...(baseChildThread.tags ?? []), ...command.tags])];
+          ? inheritedTags
+          : [...new Set([...(inheritedTags ?? []), ...command.tags])];
       const childThread: OrchestrationV2AppThread = {
-        ...baseChildThread,
+        ...inheritedChildThread,
         runtimeMode: command.runtimeMode,
         interactionMode: command.interactionMode,
         ...(mergedTags === undefined ? {} : { tags: mergedTags }),
@@ -9411,6 +9415,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.reviewAssignment === undefined
           ? {}
           : { reviewAssignment: command.reviewAssignment }),
+        ...(command.repoCapBypass === undefined ? {} : { repoCapBypass: command.repoCapBypass }),
       };
       // Matches latestActiveRun in withSenderDemand; the rare stale-credential case is accepted so multi-demand threads stay attributed.
       const childDemand = parentRun.demandId ?? null;
@@ -12067,7 +12072,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const dispatchQueuedRunEdit = Effect.fn("Orchestrator.dispatchQueuedRunEdit")(function* (
-    command: Extract<OrchestrationV2Command, { readonly type: "queued-run.edit" }>,
+    command: Extract<OrchestrationV2ServerCommand, { readonly type: "queued-run.edit" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
     if (command.text.trim().length === 0) {
@@ -12130,6 +12135,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const emitEvent = emit(events, command);
     const editedAttachments =
       command.attachments === undefined ? {} : { attachments: command.attachments };
+    const editor = command.editedByAgent
+      ? { createdBy: "agent" as const, creationSource: "mcp" as const }
+      : {};
     yield* emitEvent({
       type: "message.updated",
       threadId: command.threadId,
@@ -12142,6 +12150,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         text: command.text,
         ...editedAttachments,
         ...(command.context ? { context: command.context } : {}),
+        ...editor,
         updatedAt: now,
       }),
     });
@@ -12158,6 +12167,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           text: command.text,
           ...editedAttachments,
           ...(command.context ? { context: command.context } : {}),
+          ...editor,
           updatedAt: now,
         }),
       });

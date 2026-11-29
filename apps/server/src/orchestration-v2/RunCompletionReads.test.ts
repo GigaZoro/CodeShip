@@ -117,6 +117,27 @@ it.effect.each(["sqlite"] as const)(
         assert.equal((yield* Effect.exit(store.getThreadProjection(threadId)))._tag, "Failure");
       }
       assert.deepEqual(yield* store.getRunMessage(threadId, runId), message);
+      // Steered user messages join the opening one; replies and other runs' messages stay out.
+      const steered = {
+        ...message,
+        id: MessageId.make("message:steered"),
+        createdAt: DateTime.add(now, { seconds: 1 }),
+      };
+      for (const extra of [
+        steered,
+        { ...message, id: MessageId.make("message:reply"), role: "assistant" as const },
+        { ...message, id: MessageId.make("message:elsewhere"), runId: RunId.make("run:other") },
+      ]) {
+        yield* store.apply({
+          id: EventId.make(`event:${extra.id}`),
+          type: "message.updated",
+          threadId,
+          runId: extra.runId,
+          occurredAt: now,
+          payload: extra,
+        });
+      }
+      assert.deepEqual(yield* store.getRunUserMessages(threadId, runId), [message, steered]);
       assert.isTrue(yield* store.canStartQueuedRun(threadId));
       yield* putRun({ ...run, queueHeld: true });
       assert.isFalse(yield* store.canStartQueuedRun(threadId));
@@ -139,6 +160,7 @@ it.effect.each(["sqlite"] as const)(
       yield* putThread({ ...thread, id: otherId });
       assert.isUndefined(yield* store.getRunMessage(otherId, runId));
       assert.isUndefined(yield* store.getRunMessage(threadId, RunId.make("missing-run")));
+      assert.deepEqual(yield* store.getRunUserMessages(threadId, RunId.make("missing-run")), []);
       const missing = ThreadId.make("missing-thread");
       assert.instanceOf(
         yield* store.canStartQueuedRun(missing).pipe(Effect.flip),

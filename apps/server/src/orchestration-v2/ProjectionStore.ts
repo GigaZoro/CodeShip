@@ -897,6 +897,11 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     runId: RunId,
   ) => Effect.Effect<OrchestrationV2ConversationMessage | undefined, ProjectionStoreV2Error>;
+  /** The run's opening message, then every user message steered into it, oldest first. */
+  readonly getRunUserMessages: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2ConversationMessage>, ProjectionStoreV2Error>;
   /** How the thread's first user message reached it: a scheduled task, or another thread's launch. */
   readonly getThreadOrigin: (threadId: ThreadId) => Effect.Effect<
     {
@@ -6632,6 +6637,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const getRunUserMessages: ProjectionStoreV2Shape["getRunUserMessages"] = (threadId, runId) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* requireThread(threadId);
+            const rows = yield* sql<PayloadRow>`
+          SELECT message.payload_json FROM orchestration_v2_projection_messages AS message
+          WHERE message.thread_id = ${threadId} AND message.role = 'user'
+            AND (message.run_id = ${runId} OR message.message_id = (
+              SELECT json_extract(run.payload_json, '$.userMessageId')
+              FROM orchestration_v2_projection_runs AS run
+              WHERE run.thread_id = ${threadId} AND run.run_id = ${runId}))
+          ORDER BY message.created_at ASC, message.message_id ASC`;
+            return yield* Effect.forEach(rows, (row) => decodeMessagePayload(row.payload_json));
+          }),
+        )
+        .pipe(Effect.mapError(controlReadError(threadId)));
+
     // Matches `started_by_scheduled_task` in the shell rows: the first user message decides.
     const getThreadOrigin: ProjectionStoreV2Shape["getThreadOrigin"] = (threadId) =>
       sql<{
@@ -8949,6 +8972,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getCheckpointCaptureContext: readOnReader(getCheckpointCaptureContext),
       getCheckpointRollbackContext: readOnReader(getCheckpointRollbackContext),
       getRunMessage: readOnReader(getRunMessage),
+      getRunUserMessages: readOnReader(getRunUserMessages),
       getThreadOrigin: readOnReader(getThreadOrigin),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),

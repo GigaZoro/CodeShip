@@ -4237,8 +4237,13 @@ type LaunchCommand =
       readonly expectedHeldAttemptId?: RunAttemptId;
     })
   | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
+type QueuedRunEditCommand = Extract<OrchestrationV2Command, { readonly type: "queued-run.edit" }>;
 export type OrchestrationV2ServerCommand =
-  | Exclude<OrchestrationV2Command, LaunchCommand>
+  | Exclude<OrchestrationV2Command, LaunchCommand | QueuedRunEditCommand>
+  | (QueuedRunEditCommand & {
+      /** Server-only: an agent rewrote the message, so it no longer counts as the person's. */
+      readonly editedByAgent?: true;
+    })
   | (LaunchCommand & {
       readonly crossProviderFailoverFrom?: ProviderInstanceId;
       /** A thread that already ran moved to another provider because every account of its own was out of usage. */
@@ -4251,6 +4256,8 @@ export type OrchestrationV2ServerCommand =
       readonly launchAlreadyRouted?: true;
       /** Server-only: the delegate tool validated it, so a client cannot start a restricted child. */
       readonly reviewAssignment?: OrchestrationV2ReviewAssignment;
+      /** Server-only: why the delegated task's admission let it past the repository cap. */
+      readonly repoCapBypass?: RepoCapBypass;
       readonly routingConstraints?: AutoRoutingConstraints;
       readonly degradedReason?: AutoRoutingDegradationReason;
     })

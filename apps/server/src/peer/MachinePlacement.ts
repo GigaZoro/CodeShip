@@ -191,8 +191,9 @@ export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")
     for (const workspace of activeWorkspaces) {
       activeThreadIds.add(workspace.threadId);
     }
-    for (const command of landingCommands) {
-      activeThreadIds.add(command.parentThreadId);
+    const landingThreadIds = new Set(landingCommands.map((command) => command.parentThreadId));
+    for (const threadId of landingThreadIds) {
+      activeThreadIds.add(threadId);
     }
     // Idle between turns, these hold their repository slot but add no host load.
     const countedThreadIds = new Set(activeThreadIds);
@@ -221,7 +222,11 @@ export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")
 
       const implementationCountByProject = new Map<ProjectId, number>();
       for (const { threadId, thread } of liveThreads) {
-        if (threadId === deps.excludeThreadId || isNonImplementationThread(thread)) {
+        // A thread switched to a passive intent mid-landing still lands, so it keeps its slot.
+        if (
+          threadId === deps.excludeThreadId ||
+          (isNonImplementationThread(thread) && !landingThreadIds.has(threadId))
+        ) {
           continue;
         }
         implementationCountByProject.set(

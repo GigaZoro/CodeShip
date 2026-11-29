@@ -9,6 +9,7 @@ import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadShell,
   OrchestrationV2Command,
+  OrchestrationV2ServerCommand,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { type ThreadIntent, passiveIntentOf, passiveIntentOfTag } from "@t3tools/contracts/repoCap";
@@ -29,6 +30,7 @@ import {
 import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import { withRepoSlotOrUserRequest } from "../../../peer/RepoCapUserRequest.ts";
+import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
 import { isNonImplementationThread } from "../../../peer/ThreadIntent.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
@@ -52,7 +54,7 @@ function queueEntry(
 }
 const dispatch = Effect.fn("mcp.dispatchThreadCommand")(function* (
   threadId: ThreadId | undefined,
-  command: (common: { commandId: CommandId; threadId: ThreadId }) => OrchestrationV2Command,
+  command: (common: { commandId: CommandId; threadId: ThreadId }) => OrchestrationV2ServerCommand,
 ) {
   const { threads, projection } = yield* readThread(threadId);
   const result = yield* threads
@@ -61,9 +63,13 @@ const dispatch = Effect.fn("mcp.dispatchThreadCommand")(function* (
   return { sequence: result.sequence };
 });
 
-const intentOfThread = (thread: Pick<OrchestrationV2AppThread, "tags">): ThreadIntent =>
-  (thread.tags ?? []).map(passiveIntentOfTag).find((intent) => intent !== undefined) ??
-  "implementation";
+const intentOfThread = (
+  thread: Pick<OrchestrationV2AppThread, "tags" | "reviewAssignment" | "interactionMode">,
+): ThreadIntent =>
+  thread.reviewAssignment !== undefined
+    ? "review"
+    : ((thread.tags ?? []).map(passiveIntentOfTag).find((intent) => intent !== undefined) ??
+      (thread.interactionMode === "plan" ? "plan" : "implementation"));
 
 const threadConfiguration = (thread: OrchestrationV2AppThread) => ({
   threadId: thread.id,
@@ -83,16 +89,17 @@ const setThreadIntent = Effect.fn("mcp.setThreadIntent")(function* (input: {
   const { threads, caller, thread } = input;
   const target = passiveIntentOf(input.intent);
   const tags = thread.tags ?? [];
+  // The new tag goes on first, so a passive-to-passive switch never passes through implementation.
   const changes = [
+    ...(target === undefined || tags.some((tag) => passiveIntentOfTag(tag) === target)
+      ? []
+      : [{ tag: target, tagged: true }]),
     ...tags
       .filter((tag) => {
         const intent = passiveIntentOfTag(tag);
         return intent !== undefined && intent !== target;
       })
       .map((tag) => ({ tag, tagged: false })),
-    ...(target === undefined || tags.some((tag) => passiveIntentOfTag(tag) === target)
-      ? []
-      : [{ tag: target, tagged: true }]),
   ];
   const retagged = {
     ...thread,
@@ -128,6 +135,7 @@ const setThreadIntent = Effect.fn("mcp.setThreadIntent")(function* (input: {
     return yield* apply;
   return yield* withRepoSlotOrUserRequest({
     admission: yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission),
+    projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
     projectId: thread.projectId,
     caller,
     runId: caller?.activeRunId ?? null,
@@ -408,6 +416,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               type: "queued-run.edit",
               runId,
               text,
+              editedByAgent: true,
             }));
           }
           case "reorder": {

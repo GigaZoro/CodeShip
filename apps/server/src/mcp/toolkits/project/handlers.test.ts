@@ -1813,6 +1813,7 @@ it.effect(
       const launchFrom = (
         caller: OrchestrationV2ThreadShell,
         message: Partial<OrchestrationV2ConversationMessage>,
+        steered: ReadonlyArray<Partial<OrchestrationV2ConversationMessage>> = [],
       ) =>
         Effect.gen(function* () {
           const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
@@ -1823,11 +1824,15 @@ it.effect(
               (shell) => ({ shell, attachments: [] }),
             ),
             projections: {
-              getRunMessage: (threadId, runId) =>
+              getRunUserMessages: (threadId, runId) =>
                 Effect.succeed(
                   threadId === caller.id && runId === caller.activeRunId
-                    ? ({ id: "message:turn", threadId, ...message } as never)
-                    : undefined,
+                    ? ([message, ...steered].map((entry, index) => ({
+                        id: `message:turn-${index}`,
+                        threadId,
+                        ...entry,
+                      })) as never)
+                    : [],
                 ),
               getThreadShell: (threadId) =>
                 Effect.succeed(shells.find((shell) => shell.id === threadId) ?? null),
@@ -1867,6 +1872,27 @@ it.effect(
         [launchedByScheduled, human],
       ] as const) {
         const refused = yield* launchFrom(caller, message as never);
+        expect(refused.result).toMatchObject({ code: "repo_capacity_full" });
+        expect(refused.launched).toHaveLength(0);
+      }
+
+      // A person's turn with another thread's, a delegate's, or an agent-edited message steered in.
+      for (const [message, steered] of [
+        [
+          human,
+          [
+            {
+              ...human,
+              createdBy: "agent",
+              creationSource: "mcp",
+              senderThreadId: scheduledRoot.id,
+            },
+          ],
+        ],
+        [human, [{ ...human, delegatedCompletion: {} }]],
+        [human, [{ ...human, createdBy: "agent", creationSource: "mcp" }]],
+      ] as const) {
+        const refused = yield* launchFrom(personRoot, message as never, steered as never);
         expect(refused.result).toMatchObject({ code: "repo_capacity_full" });
         expect(refused.launched).toHaveLength(0);
       }

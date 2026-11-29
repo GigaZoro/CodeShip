@@ -1,4 +1,5 @@
 import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2ThreadShell,
@@ -17,28 +18,38 @@ type ShellOrigin = Pick<
   "id" | "createdBy" | "lineage" | "delegatedFrom" | "linkOrigin"
 >;
 
-/** Typed by a person in a client: not a scheduled prompt, a notification, or another thread's message. */
-export const isHumanWrittenMessage = (message: OrchestrationV2ConversationMessage): boolean =>
+/**
+ * Typed by a person in a client: not a scheduled prompt, a notification, a delegate's result, or
+ * another thread's message. An agent's edit of a queued message makes it the agent's.
+ */
+const isHumanWrittenMessage = (message: OrchestrationV2ConversationMessage): boolean =>
   message.role === "user" &&
   message.createdBy === "user" &&
   (message.creationSource === "web" || message.creationSource === "mobile") &&
+  !message.id.startsWith("scheduled-task-message:") &&
   message.scheduledTaskId === undefined &&
   message.notification === undefined &&
   message.senderThreadId === undefined &&
+  message.delegatedCompletion === undefined &&
+  message.workflowScript !== true &&
   message.idleCompaction === undefined;
 
 /**
- * Whether the caller's turn `runId` began from a person's message, in a thread no scheduled task
- * started, directly or through the threads that launched or delegated it. The server derives this
- * so no agent can claim it; any unreadable or ambiguous link answers false.
+ * Whether the caller's turn `runId` began from a person's message and received no other kind, in a
+ * thread no scheduled task started, directly or through the threads that launched or delegated it.
+ * The server derives this so no agent can claim it; any unreadable or ambiguous link answers false.
  */
-export const isUserRequestedLaunch = Effect.fn("RepoCapUserRequest.isUserRequestedLaunch")(
-  function* (caller: ShellOrigin, runId: RunId | null) {
-    const store = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+const isUserRequestedLaunch = Effect.fn("RepoCapUserRequest.isUserRequestedLaunch")(
+  function* (
+    store: Option.Option<ProjectionStore.ProjectionStoreV2["Service"]>,
+    caller: ShellOrigin,
+    runId: RunId | null,
+  ) {
     if (Option.isNone(store) || runId === null) return false;
     const projections = store.value;
-    const message = yield* projections.getRunMessage(caller.id, runId);
-    if (message === undefined || !isHumanWrittenMessage(message)) return false;
+    // Another thread can steer a message into a person's running turn, so every one must be theirs.
+    const messages = yield* projections.getRunUserMessages(caller.id, runId);
+    if (messages.length === 0 || !messages.every(isHumanWrittenMessage)) return false;
     let thread: ShellOrigin = caller;
     const seen = new Set<ThreadId>();
     for (let hop = 0; hop < MAX_LAUNCH_HOPS; hop += 1) {
@@ -67,25 +78,35 @@ export const isUserRequestedLaunch = Effect.fn("RepoCapUserRequest.isUserRequest
  */
 export const withRepoSlotOrUserRequest = <A, E, R>(input: {
   readonly admission: Option.Option<RepoConcurrencyAdmission.RepoConcurrencyAdmission["Service"]>;
+  readonly projections: Option.Option<ProjectionStore.ProjectionStoreV2["Service"]>;
   readonly projectId: ProjectId;
   readonly requestedCount?: number;
   readonly caller: ShellOrigin | undefined;
   readonly runId: RunId | null;
   readonly use: (bypass: "user_requested" | undefined) => Effect.Effect<A, E, R>;
-}) =>
-  RepoConcurrencyAdmission.withRepoConcurrencySlot({
-    admission: input.admission,
-    projectId: input.projectId,
-    ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
-    use: () => input.use(undefined),
-  }).pipe(
-    Effect.catchIf(RepoConcurrencyAdmission.isRepoCapacityFull, (full) =>
-      input.caller === undefined
-        ? Effect.fail(full)
-        : isUserRequestedLaunch(input.caller, input.runId).pipe(
-            Effect.flatMap((requested) =>
-              requested ? input.use("user_requested") : Effect.fail(full),
-            ),
-          ),
-    ),
-  );
+}): Effect.Effect<A, E | OrchestratorMcpFailure, R> =>
+  Effect.suspend(() => {
+    // Only the admission's own refusal falls back; a cap failure from inside `use` is its own.
+    let admitted = false;
+    return RepoConcurrencyAdmission.withRepoConcurrencySlot({
+      admission: input.admission,
+      projectId: input.projectId,
+      ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
+      use: () => {
+        admitted = true;
+        return input.use(undefined);
+      },
+    }).pipe(
+      Effect.catchIf(
+        (error): error is OrchestratorMcpFailure =>
+          !admitted && RepoConcurrencyAdmission.isRepoCapacityFull(error),
+        (full) =>
+          Effect.gen(function* () {
+            const requested =
+              input.caller !== undefined &&
+              (yield* isUserRequestedLaunch(input.projections, input.caller, input.runId));
+            return requested ? yield* input.use("user_requested") : yield* full;
+          }),
+      ),
+    );
+  });

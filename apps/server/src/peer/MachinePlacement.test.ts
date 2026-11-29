@@ -308,7 +308,7 @@ function makeGit(
 
 describe("MachinePlacement.readLocalCapacity", () => {
   it.effect(
-    "deduplicates active+landing threads, excludes archived/deleted threads from activeThreads and repo map, excludes plan/review/research from repo map, and handles Windows null loadAverage",
+    "deduplicates active+landing threads, excludes archived/deleted threads from activeThreads and repo map, excludes plan/review/research/brainstorm from repo map unless still landing, and handles Windows null loadAverage",
     () =>
       Effect.gen(function* () {
         const implBoth = ThreadId.make("thread:impl-both");
@@ -316,6 +316,8 @@ describe("MachinePlacement.readLocalCapacity", () => {
         const planThread = ThreadId.make("thread:plan");
         const reviewThread = ThreadId.make("thread:review");
         const researchThread = ThreadId.make("thread:research");
+        const brainstormThread = ThreadId.make("thread:brainstorm");
+        const switchedMidLanding = ThreadId.make("thread:switched-mid-landing");
         const archivedActiveThread = ThreadId.make("thread:archived-active");
         const deletedActiveThread = ThreadId.make("thread:deleted-active");
         const archivedCommandThread = ThreadId.make("thread:archived-cmd");
@@ -325,6 +327,7 @@ describe("MachinePlacement.readLocalCapacity", () => {
           { threadId: planThread, projectId: PARENT_PROJECT_ID, worktreePath: "/wt/2" },
           { threadId: reviewThread, projectId: PARENT_PROJECT_ID, worktreePath: "/wt/3" },
           { threadId: researchThread, projectId: PARENT_PROJECT_ID, worktreePath: "/wt/4" },
+          { threadId: brainstormThread, projectId: PARENT_PROJECT_ID, worktreePath: "/wt/7" },
           { threadId: archivedActiveThread, projectId: PARENT_PROJECT_ID, worktreePath: "/wt/5" },
           { threadId: deletedActiveThread, projectId: PARENT_PROJECT_ID, worktreePath: "/wt/6" },
         ];
@@ -352,6 +355,14 @@ describe("MachinePlacement.readLocalCapacity", () => {
             threadClosed: null,
             label: "unit",
             command: "vp test run foo.test.ts",
+          },
+          {
+            parentThreadId: switchedMidLanding,
+            taskId: NodeId.make("cmd:5"),
+            threadTitle: "Switched",
+            threadClosed: null,
+            label: "land",
+            command: "node .github/scripts/landing-turn.cjs land",
           },
           {
             parentThreadId: archivedCommandThread,
@@ -405,6 +416,18 @@ describe("MachinePlacement.readLocalCapacity", () => {
               archivedAt: null,
             } as unknown as OrchestrationV2AppThread,
           ],
+          ...[brainstormThread, switchedMidLanding].map(
+            (threadId) =>
+              [
+                threadId,
+                {
+                  projectId: PARENT_PROJECT_ID,
+                  interactionMode: "default",
+                  tags: ["Brainstorm"],
+                  archivedAt: null,
+                } as unknown as OrchestrationV2AppThread,
+              ] as const,
+          ),
           [
             archivedActiveThread,
             {
@@ -450,19 +473,20 @@ describe("MachinePlacement.readLocalCapacity", () => {
         assert.equal(capacity.loadAverage1m, 0);
         assert.equal(capacity.cpuCores, 16);
         assert.equal(capacity.loadPerCore, 0);
-        // 4 live active turn threads + 1 landing-only thread (archived + deleted excluded)
-        assert.equal(capacity.activeThreads, 5);
-        assert.equal(capacity.activeLandingCommands, 2);
+        // 5 live active turn threads + 2 landing-only threads (archived + deleted excluded)
+        assert.equal(capacity.activeThreads, 7);
+        assert.equal(capacity.activeLandingCommands, 3);
         // min(floor(16/2)=8, floor(24GiB/6GiB)=4) = 4
         assert.equal(capacity.checkSlots, 4);
-        assert.equal(capacity.freeCheckSlots, 2);
+        assert.equal(capacity.freeCheckSlots, 1);
         assert.equal(capacity.availableMemoryBytes, 24 * GIB);
         assert.equal(capacity.totalMemoryBytes, 64 * GIB);
         assert.equal(capacity.memoryShort, false);
-        // Only live implBoth + implLandingOnly count (archived, deleted, plan, review, research excluded).
+        // Live implementation threads count, and so does a passive thread still landing (archived,
+        // deleted, plan, review, research and brainstorm excluded).
         assert.deepEqual(capacity.activeImplementationThreadsByRepo, {
-          "github.com/gigazoro/codeship": 2,
-          "github.com/pingdotgg/t3code": 2,
+          "github.com/gigazoro/codeship": 3,
+          "github.com/pingdotgg/t3code": 3,
         });
       }),
   );

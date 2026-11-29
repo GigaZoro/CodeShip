@@ -1165,8 +1165,8 @@ it.effect(
       const research = yield* configure("brainstorm-thread", "research");
       expect(research.isError).toBe(false);
       expect(commands).toMatchObject([
-        { type: "thread.tag.set", tag: "Brainstorm", tagged: false },
         { type: "thread.tag.set", tag: "research", tagged: true },
+        { type: "thread.tag.set", tag: "Brainstorm", tagged: false },
       ]);
       commands.length = 0;
 
@@ -1174,6 +1174,8 @@ it.effect(
       expect(declaredFailure(refused)).toMatchObject({ code: "repo_capacity_full" });
       expect(commands).toEqual([]);
 
+      const reviewRead = yield* configure("review-thread");
+      expect(reviewRead.structuredContent).toMatchObject({ intent: "review" });
       const review = yield* configure("review-thread", "implementation");
       expect(declaredFailure(review)).toMatchObject({ code: "invalid_request" });
       expect(commands).toEqual([]);

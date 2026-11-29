@@ -11,13 +11,7 @@ export type RepoCapExemption = typeof RepoCapExemption.Type;
 export const RepoCapBypass = Schema.Literals([...RepoCapExemption.literals, "user_requested"]);
 export type RepoCapBypass = typeof RepoCapBypass.Type;
 
-export const PASSIVE_THREAD_INTENTS = [
-  "research",
-  "review",
-  "plan",
-  "design",
-  "brainstorm",
-] as const;
+const PASSIVE_THREAD_INTENTS = ["research", "review", "plan", "design", "brainstorm"] as const;
 export type PassiveThreadIntent = (typeof PASSIVE_THREAD_INTENTS)[number];
 
 /** What a thread is for. A passive intent is stamped as the thread's tag and holds no repo slot. */

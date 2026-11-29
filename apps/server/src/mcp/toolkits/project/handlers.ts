@@ -722,6 +722,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 admission: yield* Effect.serviceOption(
                   RepoConcurrencyAdmission.RepoConcurrencyAdmission,
                 ),
+                projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
                 projectId,
                 caller,
                 runId: caller?.activeRunId ?? null,

@@ -1475,6 +1475,9 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         "node .github/scripts/landing-turn.cjs land",
         "vp run check:changed",
         "node scripts/check-changed.ts",
+        "vp run 'check':'changed'",
+        "node .github/scripts/landing-turn''.cjs land",
+        "node scripts/upstream-sync.ts land",
       ]) {
         const refused = yield* withServer((runner) =>
           runner.run(callerOf(chat.threadId), keyed({ command })),

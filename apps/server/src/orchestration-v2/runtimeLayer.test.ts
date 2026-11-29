@@ -8775,6 +8775,25 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         ["runtime-layer-queued-edit-attachment"],
         "an edit without attachments must leave the stored attachments untouched",
       );
+      const provenanceOf = (projection: typeof afterTextOnlyEdit) => {
+        const message = projection.messages.find((entry) => entry.id === queuedRun.userMessageId);
+        return [message?.createdBy, message?.creationSource];
+      };
+      assert.deepEqual(provenanceOf(afterTextOnlyEdit), ["user", "web"]);
+
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("runtime-layer-queued-edit-agent"),
+        threadId,
+        runId: queuedRun.id,
+        text: "An agent rewrote this.",
+        editedByAgent: true,
+      });
+      assert.deepEqual(
+        provenanceOf(yield* orchestrator.getThreadProjection(threadId)),
+        ["agent", "mcp"],
+        "an agent's words must not keep the person's provenance",
+      );
 
       const emptyEditError = yield* orchestrator
         .dispatch({
