@@ -840,8 +840,11 @@ for you to send.
 
 To choose what the thread details card shows, right-click the card or open
 **Settings → Chat & diffs → Thread details**. **Essentials** is the standard set, **Review** keeps
-the branch, changes and Git actions, and **Debug** shows everything. Hidden rows keep their keyboard
-shortcuts, such as Open in editor and project scripts.
+the branch, changes and Git actions, and **Debug** shows everything. The menu lists the workspace and
+Git controls separately: they appear once you select the summary line at the top of the card. The
+other items show whenever they have something to show; a long card scrolls rather than dropping
+items you turned on. Hidden rows keep their keyboard shortcuts, such as Open in editor and project
+scripts.
 
 ## Side chats
 

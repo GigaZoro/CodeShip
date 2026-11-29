@@ -85,11 +85,7 @@ function PromptOutline({ threadKey }: { readonly threadKey: string }) {
   }, [currentId]);
   if (outline === null || outline.prompts.length < OUTLINE_MIN_PROMPTS) return null;
   return (
-    <ThreadDetailsSection
-      data-thread-details-flexible
-      headingId="thread-details-outline-heading"
-      title={t("Your prompts")}
-    >
+    <ThreadDetailsSection headingId="thread-details-outline-heading" title={t("Your prompts")}>
       {/* Scrolls on its own, so a long thread keeps the sections above it in view. */}
       <ol
         ref={listRef}

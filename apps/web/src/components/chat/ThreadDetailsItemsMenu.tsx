@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import {
   getClientSettings,
   updateClientSettings,
@@ -13,6 +14,7 @@ import {
   MenuSeparator,
 } from "../ui/menu";
 import {
+  isFoldedThreadDetailsItem,
   matchingThreadDetailsPreset,
   resolveThreadDetailsVisibility,
   setThreadDetailsItem,
@@ -47,23 +49,34 @@ export function ThreadDetailsItemsMenuItems() {
           ))}
         </MenuRadioGroup>
       </MenuGroup>
-      <MenuSeparator />
-      <MenuGroup>
-        <MenuGroupLabel>{t("Show in thread details")}</MenuGroupLabel>
-        {THREAD_DETAILS_ITEMS.map((item) => (
-          <MenuCheckboxItem
-            key={item.id}
-            checked={visibility[item.id]}
-            onCheckedChange={(checked) =>
-              updateClientSettings({
-                threadDetailsItems: setThreadDetailsItem(getClientSettings(), item, checked),
-              })
-            }
-          >
-            {t(item.label)}
-          </MenuCheckboxItem>
-        ))}
-      </MenuGroup>
+      {(
+        [
+          { label: t("Show in thread details"), folded: false },
+          { label: t("Show when the summary line is open"), folded: true },
+        ] as const
+      ).map((group) => (
+        <Fragment key={String(group.folded)}>
+          <MenuSeparator />
+          <MenuGroup>
+            <MenuGroupLabel>{group.label}</MenuGroupLabel>
+            {THREAD_DETAILS_ITEMS.filter(
+              (item) => isFoldedThreadDetailsItem(item) === group.folded,
+            ).map((item) => (
+              <MenuCheckboxItem
+                key={item.id}
+                checked={visibility[item.id]}
+                onCheckedChange={(checked) =>
+                  updateClientSettings({
+                    threadDetailsItems: setThreadDetailsItem(getClientSettings(), item, checked),
+                  })
+                }
+              >
+                {t(item.label)}
+              </MenuCheckboxItem>
+            ))}
+          </MenuGroup>
+        </Fragment>
+      ))}
     </>
   );
 }

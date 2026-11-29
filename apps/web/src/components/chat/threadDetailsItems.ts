@@ -3,14 +3,15 @@ import { msg } from "~/i18n";
 
 // Ids are stored in client settings, so never rename one. Settings keep only choices that differ
 // from these defaults, so a changed default reaches everyone who never touched that item.
+// Folded items are controls under the workspace summary line, shown once it is opened.
 export const THREAD_DETAILS_ITEMS = [
-  { id: "environment", label: msg("Environment and worktree"), defaultVisible: true },
-  { id: "openIn", label: msg("Open in editor"), defaultVisible: false },
-  { id: "scripts", label: msg("Project scripts"), defaultVisible: false },
-  { id: "assistants", label: msg("Web assistants"), defaultVisible: false },
-  { id: "branch", label: msg("Branch and pull request"), defaultVisible: true },
-  { id: "gitActions", label: msg("Git actions"), defaultVisible: false },
-  { id: "changes", label: msg("Changes"), defaultVisible: true },
+  { id: "environment", label: msg("Environment and worktree"), defaultVisible: true, folded: true },
+  { id: "openIn", label: msg("Open in editor"), defaultVisible: false, folded: true },
+  { id: "scripts", label: msg("Project scripts"), defaultVisible: false, folded: true },
+  { id: "assistants", label: msg("Web assistants"), defaultVisible: false, folded: true },
+  { id: "branch", label: msg("Branch and pull request"), defaultVisible: true, folded: true },
+  { id: "gitActions", label: msg("Git actions"), defaultVisible: false, folded: true },
+  { id: "changes", label: msg("Changes"), defaultVisible: true, folded: true },
   { id: "status", label: msg("Agent status"), defaultVisible: true },
   { id: "context", label: msg("Context window"), defaultVisible: true },
   { id: "usage", label: msg("Usage limits"), defaultVisible: false },
@@ -34,6 +35,9 @@ const DRAFT_THREAD_DETAILS_ITEMS: ReadonlySet<ThreadDetailsItemId> = new Set([
 ]);
 
 type ThreadDetailsItem = (typeof THREAD_DETAILS_ITEMS)[number];
+
+export const isFoldedThreadDetailsItem = (item: ThreadDetailsItem) =>
+  "folded" in item && item.folded;
 type ThreadDetailsItemSettings = Pick<ClientSettings, "threadDetailsItems">;
 
 export function resolveThreadDetailsVisibility(

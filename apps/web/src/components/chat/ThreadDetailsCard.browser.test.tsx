@@ -1,11 +1,11 @@
 import { StrictMode } from "react";
 import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { act, render } from "../../../test/render";
 import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
 import { PopoverCreateHandle } from "../ui/popover";
-import { ChatCanvasContext } from "./ChatCanvasContext";
+import { ChatCanvasContext, type DetailsCardMeasurement } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
 
@@ -42,15 +42,14 @@ function Card({
   inline,
   fixture,
   rows = 1,
-  automationRows = 0,
+  measureDetailsCard = () => {},
 }: {
   threadRef: ScopedThreadRef;
   inline: boolean;
   fixture: ReturnType<typeof setup>;
-  /** Rows of 100px shown at full density. Compact always takes 50px. */
+  /** Rows of 100px. */
   rows?: number;
-  /** Rows of 100px in an automations list shown at full density. */
-  automationRows?: number;
+  measureDetailsCard?: (measurement: DetailsCardMeasurement) => void;
 }) {
   return (
     // The web root renders in StrictMode, which re-runs ref callbacks on every mount.
@@ -62,7 +61,7 @@ function Card({
           layout: resolveChatCanvasLayout({ container, preview: null }),
           previewKey: null,
           registerTimeline: () => {},
-          measureDetailsCard: () => {},
+          measureDetailsCard,
           detailsCardTopInset: 0,
           preferredDetailsCard: placement,
           detailsCardPlacement: inline ? placement : null,
@@ -73,18 +72,8 @@ function Card({
           isDraft={false}
           anchor={fixture.anchor}
           handle={fixture.handle}
-          contentKey={String(rows)}
         >
-          {(density) => (
-            <>
-              <p style={{ height: density === "full" ? rows * 100 : 50 }}>
-                Details for {threadRef.threadId}
-              </p>
-              {density === "full" && automationRows > 0 ? (
-                <section data-thread-automations-panel style={{ height: automationRows * 100 }} />
-              ) : null}
-            </>
-          )}
+          <p style={{ height: rows * 100 }}>Details for {threadRef.threadId}</p>
         </ThreadDetailsCard>
       </ChatCanvasContext>
     </StrictMode>
@@ -172,23 +161,41 @@ it("reopens after a normal close", async () => {
   await expect.element(page.getByText("Details for thread-b")).toBeVisible();
 });
 
-it("returns to full density when hidden items make the content fit", async () => {
+it("reports the card's height to the canvas each time its content grows, even past the column", async () => {
   using fixture = setup();
-  await using screen = await render(<Card threadRef={threadB} inline fixture={fixture} rows={6} />);
-  const card = page.getByRole("region", { name: "Thread details" });
-  await expect.element(card).toHaveAttribute("data-density", "compact");
-
-  await screen.rerender(<Card threadRef={threadB} inline fixture={fixture} rows={2} />);
-  await expect.element(card).toHaveAttribute("data-density", "full");
-});
-
-it("keeps full density when many automations make the content tall", async () => {
-  using fixture = setup();
-  await using _screen = await render(
-    <Card threadRef={threadB} inline fixture={fixture} rows={2} automationRows={6} />,
+  const reported: number[] = [];
+  const measureDetailsCard = (card: DetailsCardMeasurement) =>
+    reported.push(card.fullContentHeight);
+  await using screen = await render(
+    <Card
+      threadRef={threadB}
+      inline
+      fixture={fixture}
+      rows={2}
+      measureDetailsCard={measureDetailsCard}
+    />,
   );
-  await expect.element(page.getByText("Details for thread-b")).toBeVisible();
-  await expect
-    .element(page.getByRole("region", { name: "Thread details" }))
-    .toHaveAttribute("data-density", "full");
+  await vi.waitFor(() => expect(reported.at(-1)).toBeGreaterThanOrEqual(200));
+
+  await screen.rerender(
+    <Card
+      threadRef={threadB}
+      inline
+      fixture={fixture}
+      rows={6}
+      measureDetailsCard={measureDetailsCard}
+    />,
+  );
+  await vi.waitFor(() => expect(reported.at(-1)).toBeGreaterThanOrEqual(600));
+
+  await screen.rerender(
+    <Card
+      threadRef={threadB}
+      inline
+      fixture={fixture}
+      rows={8}
+      measureDetailsCard={measureDetailsCard}
+    />,
+  );
+  await vi.waitFor(() => expect(reported.at(-1)).toBeGreaterThanOrEqual(800));
 });

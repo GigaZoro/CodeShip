@@ -124,7 +124,6 @@ import { useOpenLink } from "~/browser/useOpenLink";
 interface GitActionsControlProps {
   gitCwd: string | null;
   activeThreadRef: ScopedThreadRef | null;
-  compact?: boolean;
   showActions?: boolean;
   showChanges?: boolean;
   onOpenChanges?: () => void;
@@ -886,7 +885,6 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
 export default function GitActionsControl({
   gitCwd,
   activeThreadRef,
-  compact = false,
   showActions = true,
   showChanges = true,
   onOpenChanges,
@@ -1424,7 +1422,7 @@ export default function GitActionsControl({
             {initAction.isPending ? t("Initializing...") : t("Initialize Git")}
           </span>
         </ThreadDetailsControl>
-      ) : quietEmptyThread || (compact && !gitActionProgress && !visibleInlineSuccess) ? null : (
+      ) : quietEmptyThread ? null : (
         <>
           <div
             role="group"

@@ -1,3 +1,8 @@
+## 2026-11-29 — Thread details items you turn on always show
+
+- Usage limits, Machine load, Servers, Automations, Ask the agent, Git actions, Environment, Open in editor and Web assistants no longer disappear from the thread details card when it runs out of room. Turning more items on used to hide exactly those items; the card now scrolls instead.
+- The card's item menu lists the workspace and Git controls in their own group, which says they appear once you open the summary line.
+
 ## 2026-11-29 — A Story's Tasks land as one linear stack
 
 - The ship skill has a Stack section: one integrator chat lands a Story's Tasks as one linear stack, one commit and release-notes entry per Task, with children only committing, targeted tests between Tasks, one `check:changed` and landing at the end, and failed Tasks dropped and set back to New.

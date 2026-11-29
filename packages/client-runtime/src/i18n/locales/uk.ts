@@ -11281,6 +11281,7 @@ const catalog: MessageCatalog = {
   "Shorten comment": "Скоротити коментар",
   "Shorten selection": "Скоротити виділення",
   Show: "Показати",
+  "Show when the summary line is open": "Показувати, коли рядок підсумку відкрито",
   "Show {color} usage": "Показати використання: {color}",
   "Show {count} hidden test files": {
     one: "Показати {count} прихований файл тестів",
