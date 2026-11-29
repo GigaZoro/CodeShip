@@ -37,7 +37,7 @@ describe("resolveProjectThreadState", () => {
       seen: idle,
       unread: { ...idle, lastVisitedAt: "2026-03-09T10:04:00.000Z" },
       working: { ...idle, runtime },
-      // Waiting on its own background work, so nothing is asked of the user yet.
+      // Waiting on its own background work: nothing is asked of the user, and work goes on.
       waiting: { ...idle, runtime: { ...runtime, status: "idle" as const } },
       approval: { ...idle, hasPendingApprovals: true },
       failed: { ...idle, runtime: { ...runtime, status: "failed" as const } },
@@ -57,7 +57,7 @@ describe("resolveProjectThreadState", () => {
       seen: "quiet",
       unread: "done",
       working: "working",
-      waiting: "quiet",
+      waiting: "working",
       approval: "attention",
       failed: "attention",
       failedWithoutRuntime: "attention",
@@ -81,7 +81,7 @@ describe("resolveProjectThreadState", () => {
     expect(matchesThreadListStatus(threads.seen, "unread", { locallyUnread: true })).toBe(true);
     expect(countProjectThreads(Object.values(threads), resolveProjectThreadState)).toEqual({
       attention: 3,
-      working: 1,
+      working: 2,
       done: 1,
       open: 7,
     });

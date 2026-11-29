@@ -1,10 +1,14 @@
 import { ProviderInstanceId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { isThreadWorking } from "./threadInbox.ts";
 import {
+  isFailedThreadHoldingWork,
   isThreadWaitingOnWork,
   matchesThreadListStatus,
   resolveThreadStatus,
+  threadWaitingLabel,
+  threadWaitingOnCount,
   THREAD_STATUS_DISPLAY,
   THREAD_STATUS_TONE_SALIENCE,
   type ThreadStatusDisplayKey,
@@ -165,5 +169,98 @@ describe("isThreadWaitingOnWork", () => {
       }),
     ).toBe(false);
     expect(isThreadWaitingOnWork({ runtime: null })).toBe(false);
+  });
+});
+
+describe("work a parent waits on", () => {
+  const runtime = {
+    activeRunId: null,
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    providerName: "Codex",
+    lastError: null,
+    updatedAt: "2026-03-09T10:00:00.000Z",
+  };
+  const quiet = {
+    hasActionableProposedPlan: false,
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    pendingSubagentRequest: null,
+    interactionMode: "default" as const,
+    latestRun: null,
+    lastVisitedAt: "2026-03-09T10:05:00.000Z",
+  };
+  const child = { kind: "subagent" as const };
+  const devServer = { kind: "command" as const };
+  const rows = {
+    working: {
+      ...quiet,
+      runtime: { ...runtime, status: "running" as const },
+      pendingBackgroundTasks: [],
+    },
+    waitingOnTwo: {
+      ...quiet,
+      runtime: { ...runtime, status: "idle" as const },
+      pendingBackgroundTasks: [child, { kind: "background_task" as const }, devServer],
+    },
+    failedHoldingOne: {
+      ...quiet,
+      runtime: { ...runtime, status: "failed" as const },
+      pendingBackgroundTasks: [child, devServer],
+    },
+    leftADevServer: {
+      ...quiet,
+      runtime: { ...runtime, status: "completed" as const },
+      pendingBackgroundTasks: [devServer],
+    },
+  };
+
+  it("counts held work and files a waiting parent under Working wherever lists sort it", () => {
+    const actual = Object.fromEntries(
+      Object.entries(rows).map(([name, thread]) => [
+        name,
+        {
+          status: resolveThreadStatus(thread),
+          workingFilter: matchesThreadListStatus(thread, "working"),
+          workingShelf: isThreadWorking(thread),
+          waitingOn: threadWaitingOnCount(thread),
+          failedHoldingWork: isFailedThreadHoldingWork(thread),
+        },
+      ]),
+    );
+
+    expect(actual).toEqual({
+      working: {
+        status: "working",
+        workingFilter: true,
+        workingShelf: true,
+        waitingOn: 0,
+        failedHoldingWork: false,
+      },
+      waitingOnTwo: {
+        status: "waiting",
+        workingFilter: true,
+        workingShelf: true,
+        waitingOn: 2,
+        failedHoldingWork: false,
+      },
+      failedHoldingOne: {
+        status: "failed",
+        workingFilter: false,
+        workingShelf: false,
+        waitingOn: 1,
+        failedHoldingWork: true,
+      },
+      leftADevServer: {
+        status: "ready",
+        workingFilter: false,
+        workingShelf: false,
+        waitingOn: 0,
+        failedHoldingWork: false,
+      },
+    });
+  });
+
+  it("names the count only when there is held work", () => {
+    expect([threadWaitingLabel(0), threadWaitingLabel(3)]).toEqual(["Waiting", "Waiting on 3"]);
   });
 });

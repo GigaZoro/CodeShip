@@ -421,6 +421,28 @@ describe("resolveThreadStatusPill", () => {
     ).toMatchObject({ label: "Limited" });
   });
 
+  it("counts the held work, and shows it once a failed parent's failure was seen", () => {
+    const children = [
+      { taskId: "child-1", description: "Review", kind: "subagent" as const },
+      { taskId: "dev", description: "Dev server", kind: "command" as const },
+    ];
+    const failed = {
+      ...baseThread,
+      latestRun: { ...makeLatestRun(), status: "failed" as const },
+      pendingBackgroundTasks: children,
+      runtime: { ...baseThread.runtime, status: "failed" as const, activeRunId: null },
+    };
+    expect(
+      [failed, { ...failed, lastVisitedAt: "2026-03-09T10:06:00.000Z" }].map((thread) => {
+        const pill = resolveThreadStatusPill({ thread });
+        return [pill?.label, pill?.waitingOn];
+      }),
+    ).toEqual([
+      ["Failed", undefined],
+      ["Waiting", 1],
+    ]);
+  });
+
   it("shows plan ready when a settled plan turn has a proposed plan ready for follow-up", () => {
     expect(
       resolveThreadStatusPill({

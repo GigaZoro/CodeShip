@@ -1,6 +1,8 @@
 import {
   hasUnseenCompletion,
+  isFailedThreadHoldingWork,
   isThreadWaitingOnWork,
+  threadWaitingOnCount,
   resolveThreadStatus,
   THREAD_STATUS_DISPLAY,
   THREAD_STATUS_TONE_SALIENCE,
@@ -792,6 +794,8 @@ export interface ThreadStatusPill {
   colorClass: string;
   dotClass: string;
   pulse: boolean;
+  /** For the waiting pill: the child threads and tasks the run waits on. */
+  waitingOn?: number;
 }
 
 type ThreadStatusInput = Pick<
@@ -1572,10 +1576,13 @@ export function resolveThreadStatusPill(input: {
     return input.stalled === true ? statusPill("stalled") : statusPill("starting", true);
   }
   if (isThreadWaitingOnWork(thread)) {
-    return statusPill("waiting");
+    return { ...statusPill("waiting"), waitingOn: threadWaitingOnCount(thread) };
   }
   if (hasUnseenFailure(thread)) {
     return statusPill(thread.runtime?.lastErrorClass === "usage_limit" ? "limited" : "failed");
+  }
+  if (isFailedThreadHoldingWork(thread)) {
+    return { ...statusPill("waiting"), waitingOn: threadWaitingOnCount(thread) };
   }
   const hasPlanReadyPrompt =
     !thread.hasPendingUserInput &&

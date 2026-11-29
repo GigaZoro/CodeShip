@@ -1,6 +1,9 @@
 import { threadPreferenceLabels } from "@t3tools/client-runtime/thread-preferences";
 import type { ThreadColor } from "@t3tools/contracts";
-import { resolveThreadStatus } from "@t3tools/client-runtime/state/thread-status";
+import {
+  resolveThreadStatus,
+  threadWaitingOnCount,
+} from "@t3tools/client-runtime/state/thread-status";
 import { ThreadHoverCard, ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { resolveThreadRowStatus, ThreadRowStatusContent } from "./threadRowStatus";
 import { useThreadMachineNamedByIncident } from "../../state/threadIncidents";
@@ -1041,6 +1044,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     goalActive: thread.goal?.status === "active",
     isWoke,
     isUnread,
+    waitingOn: threadWaitingOnCount(thread),
     stalled: stall !== null,
     machine,
     machineNamedByIncident,

@@ -1,7 +1,8 @@
 import * as Schema from "effect/Schema";
-import { msg, type Message } from "@t3tools/shared/i18n";
+import { msg, t, tn, type Message } from "@t3tools/shared/i18n";
 import { quietPastLimit } from "@t3tools/shared/orchestrationTiming";
 import {
+  backgroundTaskHoldsCompletion,
   backgroundWorkHoldsCompletion,
   type PendingBackgroundWorkTask,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -135,6 +136,33 @@ export function isThreadWaitingOnWork(thread: {
   );
 }
 
+type HeldWorkInput = {
+  readonly pendingBackgroundTasks?:
+    | ReadonlyArray<Pick<PendingBackgroundWorkTask, "kind" | "awaited">>
+    | undefined;
+};
+
+/** How many child threads and tasks the thread's run waits on, as "Waiting on N" counts them. */
+export function threadWaitingOnCount(thread: HeldWorkInput): number {
+  return (thread.pendingBackgroundTasks ?? []).filter(backgroundTaskHoldsCompletion).length;
+}
+
+/** A failed run that still holds work: the failure is told once, then the held work shows. */
+export function isFailedThreadHoldingWork(
+  thread: HeldWorkInput & {
+    readonly runtime: Pick<NonNullable<EnvironmentThreadShell["runtime"]>, "status"> | null;
+  },
+): boolean {
+  return thread.runtime?.status === "failed" && threadWaitingOnCount(thread) > 0;
+}
+
+/** The waiting status as rows say it: with the held work's count when there is any. */
+export function threadWaitingLabel(count: number): string {
+  return count > 0
+    ? tn(count, "Waiting on {count}", "Waiting on {count}")
+    : t(THREAD_STATUS_DISPLAY.waiting.label);
+}
+
 /**
  * The colour role of a status. Each client maps it to its own classes, so a status
  * keeps one meaning everywhere while each platform keeps its palette.
@@ -251,9 +279,9 @@ function classifyThreadStatus(
     case "ready":
       if (flags.woke) return "attention";
       return flags.locallyUnread || hasUnseenCompletion(thread) ? "done" : "quiet";
+    // Work the run waits on is still going, as the Working shelf counts it.
     case "waiting":
-      if (flags.woke) return "attention";
-      return flags.locallyUnread ? "done" : "quiet";
+      return flags.woke ? "attention" : "working";
   }
 }
 

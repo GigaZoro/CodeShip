@@ -2,6 +2,7 @@ import {
   isThreadStalled,
   resolveProjectThreadState,
   resolveThreadStatus,
+  threadWaitingOnCount,
   THREAD_LIST_STATUS_LABELS,
   type ProjectThreadState,
 } from "@t3tools/client-runtime/state/thread-status";
@@ -971,6 +972,7 @@ function ProjectThreadRow(props: {
     goalActive: thread.goal?.status === "active",
     isWoke: props.woke,
     isUnread: props.state === "done",
+    waitingOn: threadWaitingOnCount(thread),
     stalled: stall !== null,
   });
   return (

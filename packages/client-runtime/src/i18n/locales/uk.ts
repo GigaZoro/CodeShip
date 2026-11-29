@@ -14747,6 +14747,12 @@ const catalog: MessageCatalog = {
   Waiting: "Очікування",
   "Waiting · {label}": "Очікування · {label}",
   "Waiting · {task}": "Очікування · {task}",
+  "Waiting on {count}": {
+    one: "Чекає на {count}",
+    few: "Чекає на {count}",
+    many: "Чекає на {count}",
+    other: "Чекає на {count}",
+  },
   "Waiting for {count} chats to finish": {
     one: "Очікування завершення {count} чату",
     few: "Очікування завершення {count} чатів",

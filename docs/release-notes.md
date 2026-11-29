@@ -1,3 +1,9 @@
+## 2026-11-29 — Quiet parents say how much work they wait on
+
+- A chat that is quiet but still waits on child chats or background tasks now reads "Waiting on N" in the sidebar and the mobile thread list. Narrow sidebar rows keep the count beside the dot.
+- The Working filter and the Projects page now count a parent waiting on its children as working, as the Working shelf already did.
+- A failed chat that still has child work running shows "Waiting on N" once you have seen the failure, instead of no status at all.
+
 ## 2026-11-29 — Desktop no longer runs out of memory after an agent closes a preview tab
 
 - Fixed the desktop app crashing a minute or so after an agent closed a browser preview tab it was showing. When the page dropped its debugger connection while closing, the desktop reconnected it again and again, flooding the server with attach messages until the app ran out of memory. It now stops reconnecting a page that drops the connection more than three times in ten seconds, and a tab closed while reconnecting no longer stays connected.

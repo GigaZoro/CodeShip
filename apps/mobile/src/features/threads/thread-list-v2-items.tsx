@@ -5,6 +5,8 @@ import { useThreadStall } from "./useThreadStall";
 import {
   pickRowMarker,
   resolveThreadStatus,
+  threadWaitingLabel,
+  threadWaitingOnCount,
   THREAD_STATUS_DISPLAY,
   type RowMarkerKind,
   type ThreadStatus,
@@ -1159,6 +1161,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     thread.goal?.status === "active"
       ? { ...workingLabel, label: THREAD_STATUS_DISPLAY.goal.label }
       : workingLabel) ?? (isUnread ? DONE_STATUS_LABEL : undefined);
+  const statusText =
+    statusLabel === undefined
+      ? ""
+      : statusLabel === STATUS_LABEL_BY_STATUS.waiting
+        ? threadWaitingLabel(threadWaitingOnCount(thread))
+        : t(statusLabel.label);
   const lastKnownMachine = threadRowLastKnownMachine(status, props.machineAvailability);
   const lastKnownMachineLabel =
     lastKnownMachine === null ? null : machineAvailabilityLabel(lastKnownMachine);
@@ -1197,7 +1205,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       variant === "card"
         ? {
             title: thread.title,
-            status: statusLabel ? { label: t(statusLabel.label), duration: spokenDuration } : null,
+            status: statusLabel ? { label: statusText, duration: spokenDuration } : null,
             lastKnownMachine: lastKnownMachineLabel,
             woke: showsWoke,
             time: timeLabel,
@@ -1851,7 +1859,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           )}
           numberOfLines={1}
         >
-          {t(statusLabel.label)}
+          {statusText}
         </Text>
       </View>
     ) : null;
@@ -1989,7 +1997,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
               >
                 {t("{machine} · {status}", {
                   machine: lastKnownMachineLabel,
-                  status: t(statusLabel.label),
+                  status: statusText,
                 })}
               </Text>
             </View>
@@ -2016,7 +2024,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
                 )}
                 numberOfLines={1}
               >
-                {t(statusLabel.label)}
+                {statusText}
                 {durationStartedAt !== null ? (
                   <ThreadListV2Duration startedAt={durationStartedAt} />
                 ) : null}
