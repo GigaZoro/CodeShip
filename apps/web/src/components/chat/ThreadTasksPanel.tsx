@@ -40,7 +40,6 @@ export function ThreadTasksPanel(props: {
   return (
     <ThreadDetailsSection
       // It comes and goes with each run, so it scrolls rather than changing the card's density.
-      data-thread-details-flexible
       headingId="thread-details-tasks-heading"
       title={t("Tasks")}
       actions={

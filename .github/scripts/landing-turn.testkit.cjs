@@ -212,6 +212,10 @@ async function signalServer(root, onSignal) {
     // The hook client exits immediately after reading "go\n", which can RST the socket on Node 26+.
     socket.on("error", () => {});
     socket.on("close", () => sockets.delete(socket));
+    // Windows resets the connection when the hook exits on "go"; a hook that fails exits 1 and fails its git call.
+    socket.on("error", (error) => {
+      if (error.code !== "ECONNRESET") throw error;
+    });
     socket.once("data", (data) => onSignal(String(data).trim(), () => socket.end("go\n")));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -355,6 +359,9 @@ function setupGatedRepo({ extraHooks = [] } = {}) {
   ]) {
     fs.copyFileSync(path.join(__dirname, file), path.join(scriptsTarget, file));
   }
+  // process-tree.cjs loads it on Windows only.
+  const windowsTree = "packages/shared/src/windowsProcessTreeScript.ts";
+  fs.cpSync(path.resolve(__dirname, "../..", windowsTree), path.join(seed, windowsTree));
   const viteHooksTarget = path.join(seed, ".vite-hooks");
   fs.mkdirSync(viteHooksTarget, { recursive: true });
   for (const hook of ["pre-push", ...extraHooks]) {

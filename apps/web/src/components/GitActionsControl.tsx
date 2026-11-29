@@ -156,7 +156,6 @@ export interface GitActionsBranchFollower {
 }
 
 interface GitActionsViewProps {
-  compact?: boolean;
   showActions?: boolean;
   showChanges?: boolean;
   onOpenChanges?: () => void;
@@ -970,7 +969,6 @@ function CheckoutGitActionsControl({
   branchFollower,
   quietUntilWork = false,
   changesBaseRef = null,
-  compact = false,
   showActions = true,
   showChanges = true,
   onOpenChanges,
@@ -1456,7 +1454,7 @@ function CheckoutGitActionsControl({
             {initAction.isPending ? t("Initializing...") : t("Initialize Git")}
           </span>
         </ThreadDetailsControl>
-      ) : quietEmptyThread || (compact && !gitActionProgress && !visibleInlineSuccess) ? null : (
+      ) : quietEmptyThread ? null : (
         <>
           <div
             role="group"
