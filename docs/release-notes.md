@@ -1,3 +1,7 @@
+## 2026-11-29 — Antigravity test databases fit Windows paths
+
+- Maintainers: two tests put Antigravity's database below a long temp folder name, past the 260 characters Windows allows, so a landing that selected one failed its Windows check. Their temp folder names are shorter, and the Antigravity test helper now fails on every OS when its database path would not fit.
+
 ## 2026-11-29 — Two server test groups no longer fail on a busy machine
 
 - Maintainers: the command-runner "Linux process identity" stop tests now wait for the stopped command's child to exit before checking what it wrote, since delivery of a stop can be recorded first.

@@ -2350,7 +2350,8 @@ describe("UsageService", () => {
   it.live("reads Antigravity history from each instance's data directory", () =>
     Effect.gen(function* () {
       const { settings, home } = yield* setup;
-      const prefix = "usage-service-antigravity-instances-test";
+      // Short: the database below Antigravity's profile must fit Windows MAX_PATH.
+      const prefix = "agy";
       const first = NodePath.join(home, "antigravity-first");
       const second = NodePath.join(home, "antigravity-second");
       const { profile } = yield* resolveAntigravityInstanceDirectories(

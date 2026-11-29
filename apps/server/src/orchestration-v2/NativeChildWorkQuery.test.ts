@@ -90,7 +90,8 @@ const readChildren = (olderRun: string) =>
 it.layer(
   Layer.mergeAll(
     NodeServices.layer,
-    ServerConfig.layerTest(process.cwd(), { prefix: "native-child-work-" }).pipe(
+    // Short: Antigravity's database below it must fit Windows MAX_PATH.
+    ServerConfig.layerTest(process.cwd(), { prefix: "t3-ncw-" }).pipe(
       Layer.provide(NodeServices.layer),
     ),
   ),
