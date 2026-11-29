@@ -2684,6 +2684,8 @@ const findClaudeTranscripts = Effect.fn("ClaudeAdapterV2.findClaudeTranscripts")
     readonly configDir: string | undefined;
     readonly cwd: string;
     readonly sessionId: string;
+    /** Passes over folders this user may not read instead of failing the lookup. */
+    readonly skipUnreadableFolders?: boolean;
   },
 ) {
   const configuredDir = input.configDir?.trim() ?? "";
@@ -2697,15 +2699,16 @@ const findClaudeTranscripts = Effect.fn("ClaudeAdapterV2.findClaudeTranscripts")
   const transcripts: string[] = [];
   for (const project of yield* fileSystem.readDirectory(projectsDir)) {
     const transcriptPath = path.join(projectsDir, project, `${input.sessionId}.jsonl`);
-    // Stray files beside the project dirs fail with ENOTDIR. A folder this user may not read holds
-    // nothing the CLI could replay. Other failures leave the answer unknown.
+    // Stray files beside the project dirs fail with ENOTDIR; other failures leave it unknown.
     const exists = yield* fileSystem.exists(transcriptPath).pipe(
       Effect.catchReason("PlatformError", "BadResource", () => Effect.succeed(false)),
-      Effect.catchReason("PlatformError", "PermissionDenied", (_reason, cause) =>
-        Effect.logWarning("orchestration-v2.claude-transcript-folder-unreadable", {
-          sessionId: input.sessionId,
-          cause,
-        }).pipe(Effect.as(false)),
+      Effect.catchIf(
+        (error) => input.skipUnreadableFolders === true && error.reason._tag === "PermissionDenied",
+        (cause) =>
+          Effect.logWarning("orchestration-v2.claude-transcript-folder-unreadable", {
+            sessionId: input.sessionId,
+            cause,
+          }).pipe(Effect.as(false)),
       ),
     );
     if (exists) {
@@ -14096,6 +14099,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               configDir: adapterOptions.environment.CLAUDE_CONFIG_DIR,
               cwd: session.cwd,
               sessionId: nativeThreadId,
+              // The CLI cannot replay a transcript from a folder this user may not read.
+              skipUnreadableFolders: true,
             });
             const saved = yield* readClaudeSavedThinking(transcripts).pipe(
               Effect.provideService(FileSystem.FileSystem, fileSystem),
