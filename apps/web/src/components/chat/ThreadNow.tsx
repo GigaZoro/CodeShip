@@ -30,9 +30,10 @@ const lineClassName = cn(
   "transition-opacity duration-150 ease-out starting:opacity-0 motion-reduce:transition-none",
 );
 
-// Indented past the line's icon so each row reads as part of it.
+// Indented past the line's icon so each row reads as part of it. On touch, the space between rows,
+// and between the line and the first row, is both hit-area insets, so stacked targets never overlap.
 const rowsClassName = cn(
-  "mx-auto -mt-1 flex w-full min-w-0 max-w-(--chat-content-max-width) flex-col gap-1.5 ps-6 pe-1 pb-2 text-xs text-muted-foreground",
+  "mx-auto -mt-1 pointer-coarse:mt-5 flex w-full min-w-0 max-w-(--chat-content-max-width) flex-col gap-1.5 pointer-coarse:gap-7 ps-6 pe-1 pb-2 text-xs text-muted-foreground",
   inlineButtonHitArea,
 );
 

@@ -477,9 +477,12 @@ export function resolveSubagentStopTarget(
 
 export type SubagentStopTarget = NonNullable<ReturnType<typeof resolveSubagentStopTarget>>;
 
-/** The subagent a pending background task tracks: by its child thread, else by its native task id. */
+/**
+ * The subagent a pending background task tracks: by its native task id, else by its child thread.
+ * A follow-up to a child thread adds a newer subagent on the same child, so the live, newest wins.
+ */
 export function pendingTaskSubagent<
-  Subagent extends Pick<OrchestrationV2Subagent, "childThreadId" | "nativeTaskRef">,
+  Subagent extends Pick<OrchestrationV2Subagent, "childThreadId" | "nativeTaskRef" | "status">,
 >(
   task: {
     readonly taskId: string;
@@ -489,10 +492,15 @@ export function pendingTaskSubagent<
   subagents: ReadonlyArray<Subagent>,
 ): Subagent | undefined {
   if (task.kind !== "subagent") return undefined;
-  return (
-    (task.childThreadId == null
-      ? undefined
-      : subagents.find((subagent) => subagent.childThreadId === task.childThreadId)) ??
-    subagents.find((subagent) => subagent.nativeTaskRef?.nativeId === task.taskId)
-  );
+  const native = subagents.find((subagent) => subagent.nativeTaskRef?.nativeId === task.taskId);
+  if (native !== undefined || task.childThreadId == null) return native;
+  let newest: Subagent | undefined;
+  // Hermes has no `findLast`.
+  for (let index = subagents.length - 1; index >= 0; index -= 1) {
+    const subagent = subagents[index]!;
+    if (subagent.childThreadId !== task.childThreadId) continue;
+    if (isActiveSubagentStatus(subagent.status)) return subagent;
+    newest ??= subagent;
+  }
+  return newest;
 }

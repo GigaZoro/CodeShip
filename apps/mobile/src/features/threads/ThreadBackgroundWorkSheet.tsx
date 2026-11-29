@@ -127,7 +127,7 @@ function BackgroundWorkRow(props: {
   readonly onOpen: (threadId: ThreadId) => void;
 }) {
   const { item } = props;
-  const childThreadId = item.childThreadId;
+  const childThreadId = item.childThreadId ?? props.subagent?.childThreadId ?? undefined;
   const summary = (
     <View className="min-w-0 flex-1 flex-row items-center gap-3 py-3.5">
       <SymbolView

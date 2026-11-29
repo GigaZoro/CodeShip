@@ -472,25 +472,24 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   const stopWorkflow = useAtomCommand(orchestrationEnvironment.stopWorkflow, {
     reportFailure: false,
   });
-  const [stoppingTask, setStoppingTask] = useState<{
-    readonly threadKey: string;
-    readonly taskId: string;
-  } | null>(null);
-  const stoppingTaskId =
-    stoppingTask?.threadKey === `${environmentId}:${activeThreadId}` ? stoppingTask.taskId : null;
+  // By thread: the chat view stays mounted across threads, so one thread's Stop must not block another's.
+  const [stoppingTaskIds, setStoppingTaskIds] = useState<Record<string, string | undefined>>({});
+  const stoppingTaskId = stoppingTaskIds[`${environmentId}:${activeThreadId}`] ?? null;
   const handleStopBackgroundTask = async (taskId: string, target: SubagentStopTarget) => {
+    const threadKey = `${environmentId}:${activeThreadId}`;
     if (
-      stoppingTask !== null ||
+      stoppingTaskIds[threadKey] !== undefined ||
       !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
     )
       return;
-    const request = { threadKey: `${environmentId}:${activeThreadId}`, taskId };
-    setStoppingTask(request);
+    setStoppingTaskIds((current) => ({ ...current, [threadKey]: taskId }));
     const result =
       target.kind === "workflow"
         ? await stopWorkflow({ environmentId, input: target.input })
         : await interruptThreadTurn({ environmentId, input: target.input });
-    setStoppingTask((current) => (current === request ? null : current));
+    setStoppingTaskIds((current) =>
+      current[threadKey] === taskId ? { ...current, [threadKey]: undefined } : current,
+    );
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       toastManager.add({
         type: "error",

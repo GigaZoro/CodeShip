@@ -208,6 +208,11 @@ describe("work a parent waits on", () => {
       runtime: { ...runtime, status: "failed" as const },
       pendingBackgroundTasks: [child, devServer],
     },
+    limitedHoldingOne: {
+      ...quiet,
+      runtime: { ...runtime, status: "failed" as const, lastErrorClass: "usage_limit" as const },
+      pendingBackgroundTasks: [child, devServer],
+    },
     leftADevServer: {
       ...quiet,
       runtime: { ...runtime, status: "completed" as const },
@@ -250,6 +255,13 @@ describe("work a parent waits on", () => {
         workingShelf: false,
         waitingOn: 1,
         failedHoldingWork: true,
+      },
+      limitedHoldingOne: {
+        status: "limited",
+        workingFilter: false,
+        workingShelf: false,
+        waitingOn: 1,
+        failedHoldingWork: false,
       },
       leftADevServer: {
         status: "ready",

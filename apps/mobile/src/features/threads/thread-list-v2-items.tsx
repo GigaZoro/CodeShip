@@ -1742,8 +1742,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       ) : null}
     </View>
   ) : null;
+  const holdsWork = threadWaitingOnCount(thread) > 0;
   const readOnlyMenuActions: MenuAction[] = [
-    ...(threadWaitingOnCount(thread) > 0
+    ...(holdsWork
       ? [{ id: "show-running-work", title: t("Show running work"), image: "list.bullet" }]
       : []),
     { id: "copy-thread", title: t("Copy thread"), image: "text.bubble" },
@@ -1762,9 +1763,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         snoozePresets: secondaryAction === null ? null : snoozePresets,
         pullRequest: variant === "card" ? prBadgeLabel : null,
         dismissWoke: variant === "card" && showsWoke,
+        showRunningWork: holdsWork,
       }),
     [
       canOperateThread,
+      holdsWork,
       prBadgeLabel,
       primaryAction,
       secondaryAction,

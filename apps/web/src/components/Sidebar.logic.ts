@@ -1,6 +1,5 @@
 import {
   hasUnseenCompletion,
-  isFailedThreadHoldingWork,
   isThreadWaitingOnWork,
   threadWaitingOnCount,
   resolveThreadStatus,
@@ -1591,7 +1590,8 @@ export function resolveThreadStatusPill(input: {
   if (hasUnseenFailure(thread)) {
     return statusPill(thread.runtime?.lastErrorClass === "usage_limit" ? "limited" : "failed");
   }
-  if (isFailedThreadHoldingWork(thread)) {
+  // Only a failed or usage-limited run still holds work here; once its failure was seen, the work shows.
+  if (threadWaitingOnCount(thread) > 0) {
     return { ...statusPill("waiting"), waitingOn: threadWaitingOnCount(thread) };
   }
   const hasPlanReadyPrompt =

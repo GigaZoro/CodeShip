@@ -147,13 +147,20 @@ export function threadWaitingOnCount(thread: HeldWorkInput): number {
   return (thread.pendingBackgroundTasks ?? []).filter(backgroundTaskHoldsCompletion).length;
 }
 
-/** A failed run that still holds work: the failure is told once, then the held work shows. */
+/** A failed run that still holds work. A usage limit is not a failure, as `resolveThreadStatus` says. */
 export function isFailedThreadHoldingWork(
   thread: HeldWorkInput & {
-    readonly runtime: Pick<NonNullable<EnvironmentThreadShell["runtime"]>, "status"> | null;
+    readonly runtime: Pick<
+      NonNullable<EnvironmentThreadShell["runtime"]>,
+      "status" | "lastErrorClass"
+    > | null;
   },
 ): boolean {
-  return thread.runtime?.status === "failed" && threadWaitingOnCount(thread) > 0;
+  return (
+    thread.runtime?.status === "failed" &&
+    thread.runtime.lastErrorClass !== "usage_limit" &&
+    threadWaitingOnCount(thread) > 0
+  );
 }
 
 /** The waiting status as rows say it: with the held work's count when there is any. */

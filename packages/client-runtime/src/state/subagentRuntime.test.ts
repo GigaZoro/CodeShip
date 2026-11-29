@@ -367,7 +367,8 @@ describe("resolveSubagentStopTarget", () => {
 });
 
 describe("pendingTaskSubagent", () => {
-  const appOwned = { childThreadId: ThreadId.make("child"), nativeTaskRef: null };
+  const child = ThreadId.make("child");
+  const appOwned = { childThreadId: child, nativeTaskRef: null, status: "running" as const };
   const native = {
     childThreadId: null,
     nativeTaskRef: {
@@ -375,18 +376,27 @@ describe("pendingTaskSubagent", () => {
       strength: "strong" as const,
       nativeId: "native-task",
     },
+    status: "running" as const,
   };
 
-  it("finds the subagent by child thread, else by native task id, and never for a command", () => {
+  it("finds the subagent by native task id, else by child thread, and never for a command", () => {
     const subagents = [appOwned, native];
     expect([
-      pendingTaskSubagent(
-        { taskId: "x", kind: "subagent", childThreadId: ThreadId.make("child") },
-        subagents,
-      ),
+      pendingTaskSubagent({ taskId: "x", kind: "subagent", childThreadId: child }, subagents),
       pendingTaskSubagent({ taskId: "native-task", kind: "subagent" }, subagents),
       pendingTaskSubagent({ taskId: "native-task", kind: "command" }, subagents),
       pendingTaskSubagent({ taskId: "other", kind: "subagent" }, subagents),
     ]).toEqual([appOwned, native, undefined, undefined]);
+  });
+
+  it("picks the live follow-up on a child thread over the finished task before it", () => {
+    const finished = { ...appOwned, status: "completed" as const };
+    const followUp = { ...appOwned, status: "running" as const };
+    const later = { ...appOwned, status: "failed" as const };
+    const task = { taskId: "x", kind: "subagent", childThreadId: child };
+    expect([
+      pendingTaskSubagent(task, [finished, followUp, later]),
+      pendingTaskSubagent(task, [finished, later]),
+    ]).toEqual([followUp, later]);
   });
 });

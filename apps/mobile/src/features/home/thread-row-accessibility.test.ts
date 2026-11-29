@@ -81,6 +81,7 @@ describe("thread row accessibility actions", () => {
         snoozePresets: presets,
         pullRequest: null,
         dismissWoke: false,
+        showRunningWork: false,
       }).map((action) => action.name),
     ).toEqual(["settle", "snooze:tomorrow", "snooze:custom", "delete", "export-markdown"]);
   });
@@ -93,7 +94,8 @@ describe("thread row accessibility actions", () => {
         snoozePresets: presets,
         pullRequest: "Open #12 pull request open",
         dismissWoke: true,
+        showRunningWork: true,
       }).map((action) => action.name),
-    ).toEqual(["export-markdown", "openPullRequests", "dismissWoke"]);
+    ).toEqual(["show-running-work", "export-markdown", "openPullRequests", "dismissWoke"]);
   });
 });
