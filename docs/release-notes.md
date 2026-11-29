@@ -1,3 +1,8 @@
+## 2026-11-29 — Retired settings stop following you between machines
+
+- Settings that are no longer shared between machines are now dropped from each machine's shared settings and refused when a linked machine still sends them, instead of being passed between machines forever.
+- Maintainers: `RETIRED_SHARED_SETTING_KEYS` in `packages/contracts/src/sharedSettings.ts` lists shared keys that are gone, and `migrateRetiredSettingsKeys` in `apps/server/src/serverSettings.ts` is the one place a retired or renamed `settings.json` key is mapped to the keys that replace it when settings load.
+
 ## 2026-11-29 — Windows desktop releases build their verification scripts again
 
 - The Windows release job failed to bundle its post-build verification script after the installer-file check started loading electron-builder's helpers, because the bundler followed that import into a package it cannot resolve. The check now loads those helpers only when it runs, and a test bundles every verification script the release builds, so this fails before main instead of in the release.

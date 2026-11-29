@@ -69,6 +69,20 @@ const MACHINE_SHARED_SETTING_KEY_SET: ReadonlySet<string> = new Set(MACHINE_SHAR
 export const isMachineSharedSettingKey = (key: string): key is MachineSharedSettingKey =>
   MACHINE_SHARED_SETTING_KEY_SET.has(key);
 
+/**
+ * Shared keys this build no longer reads. A machine keeps and passes on a key it does not know, so
+ * one left off this list would live on across machines forever: a machine drops what it holds of
+ * these and takes none from another. A key moves here when it leaves `MACHINE_SHARED_SETTING_KEYS`.
+ */
+export const RETIRED_SHARED_SETTING_KEYS: ReadonlyArray<string> = [
+  "autoUseResetCredits",
+  "minHoursBetweenAutomaticUpdates",
+];
+
+const RETIRED_SHARED_SETTING_KEY_SET: ReadonlySet<string> = new Set(RETIRED_SHARED_SETTING_KEYS);
+
+export const isRetiredSharedSettingKey = (key: string) => RETIRED_SHARED_SETTING_KEY_SET.has(key);
+
 /** The shared settings a write changes; the legacy idle compaction flag sets the mode. */
 export const sharedSettingKeysIn = (
   patch: ServerSettingsPatch,
