@@ -1,3 +1,7 @@
+## 2026-11-29 — Windows desktop releases build their verification scripts again
+
+- The Windows release job failed to bundle its post-build verification script after the installer-file check started loading electron-builder's helpers, because the bundler followed that import into a package it cannot resolve. The check now loads those helpers only when it runs, and a test bundles every verification script the release builds, so this fails before main instead of in the release.
+
 ## 2026-11-29 — The desktop release checks installer-added files byte for byte
 
 - The release's post-signing check now compares the files the Windows and Linux installers add after staging with what electron-builder itself writes. The Windows elevation helper must be electron-builder's own `elevate.exe` apart from its signature (before, any Windows program passed), the AppArmor profile must match electron-builder's rendered template (before, any content passed), and each file is accepted only on its own platform. The release also uploads its dependency verification record again, so the signing jobs no longer warn that it is missing.

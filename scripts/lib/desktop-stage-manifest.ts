@@ -873,7 +873,10 @@ export const resolveElectronBuilderTargetAddedFiles = Effect.fn(
         config.win?.target.some((target) => target === "nsis" || target === "nsis-web") &&
         (config.nsis?.packElevateHelper !== false || config.nsis?.perMachine === true)
       ) {
-        const { getNsisElevatePath } = await import("app-builder-lib/out/toolsets/windows.js");
+        // Loaded at runtime so bundlers do not pull app-builder-lib into the release's verify bundle.
+        const { getNsisElevatePath } = NodeModule.createRequire(appBuilderPackageJson)(
+          "./out/toolsets/windows.js",
+        ) as typeof import("app-builder-lib/out/toolsets/windows.js");
         files.push({
           relPath: "resources/elevate.exe",
           kind: "signed-copy-of-pe",
