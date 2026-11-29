@@ -1,3 +1,7 @@
+## 2026-11-30 — Final review removed
+
+- Removed **Final review**. Agents already ask other models to review their changes, so the setting, the thread menu switch and the follow-up review message are gone.
+
 ## 2026-11-30 — API credit bars share the standard quota warning thresholds
 
 - Claude API credit bars on web and mobile now use the shared `usageLimitTone` warning and critical thresholds instead of a separate 20% cutoff, keeping credit and subscription meters consistent across surfaces.

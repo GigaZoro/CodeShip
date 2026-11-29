@@ -58,9 +58,6 @@ export type ThreadActionMenuId =
   | "auto-settle"
   | "auto-settle:enabled"
   | "auto-settle:disabled"
-  | "final-review"
-  | "final-review:on"
-  | "final-review:off"
   | "snooze"
   | `snooze:${string}`
   | "unsnooze"
@@ -134,8 +131,6 @@ export interface ThreadActionMenuState {
   readonly isPinned: boolean;
   readonly isSettled: boolean;
   readonly autoSettleEnabled: boolean;
-  /** The thread's own choice, else the environment default. */
-  readonly finalReviewEnabled: boolean;
   readonly isSnoozed: boolean;
   readonly canSnoozeNow: boolean;
   /** Whether the thread waits on the user now, was put off with "Decide later", or neither. */
@@ -146,7 +141,6 @@ export interface ThreadActionMenuState {
   readonly supports: {
     readonly settlement: boolean;
     readonly autoSettleOptOut: boolean;
-    readonly finalReview: boolean;
     readonly snooze: boolean;
     readonly later?: boolean;
     readonly pinning: boolean;
@@ -344,23 +338,6 @@ export function buildThreadActionMenuItems(
                 id: "auto-settle:disabled" as const,
                 label: t("Disabled"),
                 checked: !state.autoSettleEnabled,
-              },
-            ],
-          },
-        ]
-      : []),
-    ...(state.supports.finalReview
-      ? [
-          {
-            id: "final-review" as const,
-            label: t("Final review"),
-            icon: "circle-check",
-            children: [
-              { id: "final-review:on" as const, label: t("On"), checked: state.finalReviewEnabled },
-              {
-                id: "final-review:off" as const,
-                label: t("Off"),
-                checked: !state.finalReviewEnabled,
               },
             ],
           },

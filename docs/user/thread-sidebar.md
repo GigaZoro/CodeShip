@@ -764,17 +764,6 @@ have its own model, including Auto. When an agent hands off a task
 without naming a provider or model, the destination uses the role’s configured model when it can run there. An explicit
 effort applies when the destination model supports it. A linked host must support role-based selection to accept a role-only request, and must be able to check an explicitly requested effort. Unset roles follow the thread’s model or Auto setting.
 
-**Final review** has other models check what a request changed. Add reviewers
-under **Final review** in **Settings → Providers & models → Models** on web or desktop, and turn on
-**Review new threads** to review every thread. Turn it on or off for one thread
-from the thread's menu on web and desktop, or its settings sheet on mobile. After
-a request you send changes files, the thread's agent starts one read-only review
-task per reviewer, then checks their findings and fixes the ones that hold up.
-Those fixes are not reviewed again. **Review instructions** are added to every
-reviewer's brief. Reviews use turns on the reviewers' accounts. A reviewer set to
-Auto runs where Auto mode starts a new chat, and on its saved model while Auto mode
-is off.
-
 On web and desktop, use **Agents** to follow work delegated to subagents.
 On mobile, open a subagent from its conversation card or **Agents**. On iOS
 layouts with an inspector, its thread opens beside the parent. Maximize it to

@@ -1057,9 +1057,6 @@ export function applyServerSettingsPatch(
     ...(patch.scheduledTaskModelSelection !== undefined
       ? { scheduledTaskModelSelection: patch.scheduledTaskModelSelection }
       : {}),
-    ...(patch.finalReviewModelSelections !== undefined
-      ? { finalReviewModelSelections: patch.finalReviewModelSelections }
-      : {}),
     ...(patch.defaultProjectScripts !== undefined
       ? { defaultProjectScripts: patch.defaultProjectScripts }
       : {}),

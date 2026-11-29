@@ -218,16 +218,16 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         const service = yield* ServerSettingsModule.ServerSettingsService;
         const seen = yield* Ref.make<ReadonlyArray<boolean>>([]);
         const skipped = yield* service.updateSettings(
-          { finalReviewByDefault: true },
+          { snoozeLimitedThreads: true },
           {
             // @effect-diagnostics-next-line effectSucceedWithVoid:off - A skipped write is undefined, not the wider void type.
             prepare: () => Effect.succeed(undefined),
             persisted: () => Ref.update(seen, (all) => [...all, true]),
           },
         );
-        assert.equal(skipped.finalReviewByDefault, false);
+        assert.equal(skipped.snoozeLimitedThreads, false);
         assert.deepEqual(yield* Ref.get(seen), []);
-        assert.equal((yield* service.getSettings).finalReviewByDefault, false);
+        assert.equal((yield* service.getSettings).snoozeLimitedThreads, false);
         const selection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
         yield* service.updateSettings({
           scheduledTaskModelSelection: {
@@ -236,17 +236,17 @@ it.layer(NodeServices.layer)("server settings", (it) => {
           },
         });
         const saved = yield* service.updateSettings(
-          { finalReviewByDefault: false },
+          { snoozeLimitedThreads: false },
           {
             prepare: (current) =>
               Effect.succeed({
-                patch: { finalReviewByDefault: !current.finalReviewByDefault },
+                patch: { snoozeLimitedThreads: !current.snoozeLimitedThreads },
                 replace: { scheduledTaskModelSelection: selection },
               }),
-            persisted: (stored) => Ref.update(seen, (all) => [...all, stored.finalReviewByDefault]),
+            persisted: (stored) => Ref.update(seen, (all) => [...all, stored.snoozeLimitedThreads]),
           },
         );
-        assert.equal(saved.finalReviewByDefault, true);
+        assert.equal(saved.snoozeLimitedThreads, true);
         // Merged, the stored options would survive.
         assert.deepEqual(saved.scheduledTaskModelSelection, selection);
         assert.deepEqual(yield* Ref.get(seen), [true]);

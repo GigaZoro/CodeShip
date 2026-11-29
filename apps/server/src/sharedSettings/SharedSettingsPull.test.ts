@@ -28,7 +28,7 @@ const link = (environmentId: EnvironmentId, expiresAt: string) =>
 const answer: OrchestratorMcpSharedSettingsResult = {
   versions: [
     {
-      key: "finalReviewByDefault",
+      key: "snoozeLimitedThreads",
       value: true,
       updatedAt: "2026-09-10T00:00:00.000Z",
       origin: GOOD,
@@ -119,7 +119,7 @@ it.effect("asks each live link for its shared settings and applies what it answe
     // The expired link is skipped; the failing peer neither blocks nor hides the good one.
     expect(made.map((call) => call.environmentId).toSorted()).toEqual([DOWN, GOOD, OLDER_BUILD]);
     expect(made.every((call) => call.tool === "t3_shared_settings")).toBe(true);
-    expect(yield* Ref.get(state.applied)).toEqual([`${GOOD}:finalReviewByDefault`]);
+    expect(yield* Ref.get(state.applied)).toEqual([`${GOOD}:snoozeLimitedThreads`]);
     expect(yield* Ref.get(state.retries)).toBe(1);
     // The peer that failed is worth a warning; the one too old to share settings is not.
     expect(state.warnings).toEqual(["Could not pull shared settings from a linked machine"]);

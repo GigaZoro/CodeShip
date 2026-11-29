@@ -4187,11 +4187,7 @@ const make = Effect.gen(function* () {
           (roleSelection?.quotaAwareAuto === true ||
             (input.auto === true &&
               (currentSettings.defaultModelSelection?.quotaAwareAuto === true ||
-                parent.thread.modelSelection.quotaAwareAuto === true ||
-                (input.role === "review" &&
-                  currentSettings.finalReviewModelSelections.some(
-                    (selection) => selection.quotaAwareAuto === true,
-                  )))));
+                parent.thread.modelSelection.quotaAwareAuto === true)));
         const freshAutoResult = usesQuotaAwareFreshAuto
           ? yield* accountRouting.value.selectFreshAuto!({
               ...(roleSelection?.quotaAwareAuto === true ? { selection: roleSelection } : {}),

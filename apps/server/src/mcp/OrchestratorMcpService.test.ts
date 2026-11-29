@@ -6741,9 +6741,6 @@ describe("OrchestratorMcpService provider resolution", () => {
             // Its account read unusable with the model, and once rechecked offers it no more.
             design: { instanceId: staleInstanceId, model: "claude-retired" },
           },
-          finalReviewModelSelections: [
-            { instanceId: claudeInstanceId, model: "claude-opus", autoAccount: true },
-          ],
         }),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
           getProviders: Effect.sync(() => providers()),

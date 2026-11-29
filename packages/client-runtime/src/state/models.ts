@@ -189,8 +189,6 @@ export interface EnvironmentThreadShell {
   readonly autoSettleDisabledAt?: string | null;
   /** When the user put off what the thread waits on; a wait that starts afterwards needs them. */
   readonly laterAt?: string | null;
-  /** Absent follows the environment's `finalReviewByDefault`. */
-  readonly finalReview?: boolean;
   readonly pinOrderKey: string | null;
   readonly activeOrderKey: string | null;
   readonly notificationLevel?: OrchestrationV2ThreadShell["notificationLevel"];
@@ -349,7 +347,6 @@ export function presentThreadShell(
     pinnedAt: nullableIso(thread.pinnedAt ?? null),
     autoSettleDisabledAt: nullableIso(thread.autoSettleDisabledAt ?? null),
     laterAt: nullableIso(thread.laterAt ?? null),
-    ...(thread.finalReview === undefined ? {} : { finalReview: thread.finalReview }),
     pinOrderKey: thread.pinOrderKey ?? null,
     activeOrderKey: thread.activeOrderKey ?? null,
     folder: thread.folder ?? null,

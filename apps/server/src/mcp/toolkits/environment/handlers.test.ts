@@ -645,7 +645,6 @@ const SHARED_SETTING_EXCLUSIONS = {
     "The user controls the instructions for generated thread titles in Settings.",
   sourceControlWriterModelSelection: "The user selects the model that writes commits and PR text.",
   reviewGuideModelSelection: "The user selects the model that generates review guides.",
-  finalReviewByDefault: "The user sets when new threads should request a final review.",
   defaultRuntimeMode: "The user chooses the default approval mode for future agent turns.",
   responseStreamingMode: "The user controls how streamed responses appear in clients.",
   idleCompaction: "The user controls automatic compaction of idle conversation context.",

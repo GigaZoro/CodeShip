@@ -4877,7 +4877,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(command.title === undefined ? {} : { title: command.title }),
             ...(command.branch === undefined ? {} : { branch: command.branch }),
             ...(command.worktreePath === undefined ? {} : { worktreePath: command.worktreePath }),
-            ...(command.finalReview === undefined ? {} : { finalReview: command.finalReview }),
             ...(command.linkedPullRequest === undefined
               ? {}
               : {

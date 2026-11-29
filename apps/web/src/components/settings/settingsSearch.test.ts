@@ -261,7 +261,6 @@ describe("searchSettings", () => {
       ["Auto mode", "auto-mode"],
       ["Titles and background text", "text-generation-model"],
       ["Commit and pull request writing", "source-control-writer-model"],
-      ["Final review", "final-review"],
       ["Delegated tasks", "delegated-task-models"],
     ] as const) {
       expect(searchSettings(title)[0]?.id, title).toBe(id);

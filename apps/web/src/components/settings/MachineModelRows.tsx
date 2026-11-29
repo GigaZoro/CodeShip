@@ -16,8 +16,7 @@ import {
   supportsAutoCoordinator,
 } from "@t3tools/shared/serverSettings";
 import { createModelSelection } from "@t3tools/shared/model";
-import { PlusIcon, Trash2Icon } from "lucide-react";
-import { createContext, use, useRef, type ComponentProps, type ReactNode } from "react";
+import { createContext, use, type ComponentProps, type ReactNode } from "react";
 
 import { useEnvironmentSettings, useUpdateEnvironmentSettings } from "../../hooks/useSettings";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
@@ -28,10 +27,7 @@ import {
   serverEnvironment,
 } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
-import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
-import { Switch } from "../ui/switch";
-import { Textarea } from "../ui/textarea";
 import { ModelSelectionControl } from "./ModelSelectionControl";
 import { ModelSubRow } from "./ModelSubRow";
 import {
@@ -68,7 +64,6 @@ interface MachineModels {
   readonly readOnly: boolean;
   readonly supportsAccountFailover: boolean;
   readonly supportsAutoMode: boolean;
-  readonly supportsFinalReview: boolean;
   readonly supportsDelegatedTaskModels: boolean;
 }
 
@@ -77,7 +72,7 @@ const MachineModelsContext = createContext<MachineModels | null>(null);
 
 function useCapability(
   environmentId: EnvironmentId,
-  key: "usageLimitAccountFailover" | "autoMode" | "finalReview" | "delegatedTaskModels",
+  key: "usageLimitAccountFailover" | "autoMode" | "delegatedTaskModels",
 ) {
   return useAtomValue(
     serverEnvironment.configValueAtom(environmentId),
@@ -103,7 +98,6 @@ function ConnectedMachineModels({
     readOnly: !canWriteSettings,
     supportsAccountFailover: useCapability(environmentId, "usageLimitAccountFailover"),
     supportsAutoMode: useCapability(environmentId, "autoMode"),
-    supportsFinalReview: useCapability(environmentId, "finalReview"),
     supportsDelegatedTaskModels: useCapability(environmentId, "delegatedTaskModels"),
   };
   return <MachineModelsContext value={value}>{children}</MachineModelsContext>;
@@ -329,123 +323,6 @@ export function AutoModeModelRow() {
           />
         );
       })}
-    </SettingsRow>
-  );
-}
-
-/** Final review: whether new threads are reviewed, the reviewers' models, and their brief. */
-export function FinalReviewModelRow() {
-  const machine = use(MachineModelsContext);
-  const updateSettings = useUpdateEnvironmentSettings(machine?.environmentId ?? null);
-  const instructionsEdited = useRef(false);
-  if (!machine || !machine.supportsFinalReview) return null;
-  const { settings, providers, readOnly } = machine;
-  const reviewers = settings.finalReviewModelSelections;
-  const setReviewers = (next: ReadonlyArray<ModelSelection>) =>
-    updateSettings({ finalReviewModelSelections: next });
-  const firstReady = providerInstanceEntriesFor(providers, settings, null).find(
-    isProviderInstancePickerReady,
-  );
-
-  return (
-    <SettingsRow
-      {...searchableSetting("final-review")}
-      description={t(
-        "After a request changes files, each reviewer checks the changes and the agent fixes what they confirm, using turns on the reviewers' accounts.",
-      )}
-      control={
-        <Switch
-          aria-label={t("Review new threads")}
-          checked={settings.finalReviewByDefault}
-          disabled={readOnly}
-          onCheckedChange={(checked) => updateSettings({ finalReviewByDefault: checked })}
-        />
-      }
-    >
-      <ModelSubRow
-        title={t("Reviewers")}
-        description={
-          reviewers.length === 0
-            ? t(
-                "Add at least one reviewer. Reviewers on different providers catch different issues.",
-              )
-            : t("Each reviews the same changes on its own.")
-        }
-        control={
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={readOnly || firstReady === undefined}
-            onClick={() => {
-              if (firstReady === undefined) return;
-              setReviewers([
-                ...reviewers,
-                createModelSelection(firstReady.instanceId, firstReady.models[0]?.slug ?? ""),
-              ]);
-            }}
-          >
-            <PlusIcon />
-            {t("Add reviewer")}
-          </Button>
-        }
-      />
-      {reviewers.map((reviewer, index) => (
-        <ModelSubRow
-          // Reviewers have no id of their own, and the same model may be listed twice.
-          // oxlint-disable-next-line react/no-array-index-key -- a reviewer is its position in the list
-          key={index}
-          title={t("Reviewer {number}", { number: index + 1 })}
-          control={
-            <div className="flex min-w-0 items-center justify-end gap-1.5">
-              <MachineModelControl
-                machine={machine}
-                label={t("Reviewer {number} model", { number: index + 1 })}
-                selection={reviewer}
-                onChange={(next) =>
-                  setReviewers(reviewers.map((current, at) => (at === index ? next : current)))
-                }
-              />
-              <Button
-                variant="ghost-muted"
-                size="icon-sm"
-                aria-label={t("Remove reviewer {number}", { number: index + 1 })}
-                disabled={readOnly}
-                onClick={() => setReviewers(reviewers.filter((_, at) => at !== index))}
-              >
-                <Trash2Icon />
-              </Button>
-            </div>
-          }
-        />
-      ))}
-      <ModelSubRow
-        title={t("Review instructions")}
-        description={t(
-          "Added to every reviewer's brief, such as project rules, checklists, or the checks to run.",
-        )}
-      >
-        <div className="mt-3 max-w-2xl">
-          <Textarea
-            key={settings.finalReviewInstructions}
-            aria-label={t("Review instructions")}
-            rows={4}
-            disabled={readOnly}
-            defaultValue={settings.finalReviewInstructions}
-            placeholder={t(
-              "Check tenant and permission boundaries. Run the focused tests for changed services.",
-            )}
-            onChange={() => {
-              instructionsEdited.current = true;
-            }}
-            onBlur={(event) => {
-              const value = event.target.value.trim();
-              if (instructionsEdited.current && value !== settings.finalReviewInstructions)
-                updateSettings({ finalReviewInstructions: value });
-              instructionsEdited.current = false;
-            }}
-          />
-        </div>
-      </ModelSubRow>
     </SettingsRow>
   );
 }

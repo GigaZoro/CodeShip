@@ -198,16 +198,16 @@ const withWarnings = <A, E, R>(body: Effect.Effect<A, E, R>) =>
     return { result, warnings };
   });
 
-const finalReview = (settings: Settings.ServerSettingsService["Service"]) =>
-  settings.getSettings.pipe(Effect.map((current) => current.finalReviewByDefault));
+const snoozeLimited = (settings: Settings.ServerSettingsService["Service"]) =>
+  settings.getSettings.pipe(Effect.map((current) => current.snoozeLimitedThreads));
 
 it.effect("a write saved for all machines becomes the shared version of the keys it sets", () =>
   run((shared) =>
     Effect.gen(function* () {
-      yield* shared.update({}, share({ finalReviewByDefault: true }, EARLIER));
+      yield* shared.update({}, share({ snoozeLimitedThreads: true }, EARLIER));
       const versions = yield* served(shared);
-      expect(versions.finalReviewByDefault).toEqual(
-        version("finalReviewByDefault", true, EARLIER, HERE),
+      expect(versions.snoozeLimitedThreads).toEqual(
+        version("snoozeLimitedThreads", true, EARLIER, HERE),
       );
     }),
   ),
@@ -221,8 +221,8 @@ it.effect("a write that leaves the provider instances alone does not wait for th
       const shared = yield* SharedSettings.SharedSettings;
       const settings = yield* Settings.ServerSettingsService;
       yield* shared.update({ defaultRuntimeMode: "full-access" }, undefined);
-      yield* shared.updateForAllMachines({ finalReviewByDefault: true });
-      expect(yield* finalReview(settings)).toBe(true);
+      yield* shared.updateForAllMachines({ snoozeLimitedThreads: true });
+      expect(yield* snoozeLimited(settings)).toBe(true);
     }).pipe(Effect.provide(machine({}, instances, undefined, undefined, HERE, layerRegistryStuck)));
   }),
 );
@@ -303,13 +303,13 @@ it.effect("a machine that does not follow shared settings refuses a write saved 
     (shared, settings) =>
       Effect.gen(function* () {
         const error = yield* Effect.flip(
-          shared.update({}, share({ finalReviewByDefault: true }, EARLIER)),
+          shared.update({}, share({ snoozeLimitedThreads: true }, EARLIER)),
         );
         expect(error.operation).toBe("take-shared-setting-unfollowed");
-        expect(yield* finalReview(settings)).toBe(false);
+        expect(yield* snoozeLimited(settings)).toBe(false);
         // Chosen by name, it is this machine's own change.
-        yield* shared.update({ finalReviewByDefault: true }, undefined);
-        expect(yield* finalReview(settings)).toBe(true);
+        yield* shared.update({ snoozeLimitedThreads: true }, undefined);
+        expect(yield* snoozeLimited(settings)).toBe(true);
       }),
     { followSharedSettings: false },
   ),
@@ -319,8 +319,8 @@ it.effect("a machine that does not follow shared settings takes nothing from a p
   run(
     (shared, settings) =>
       Effect.gen(function* () {
-        yield* shared.applyPulled(PEER, [version("finalReviewByDefault", true, LATER)]);
-        expect(yield* finalReview(settings)).toBe(false);
+        yield* shared.applyPulled(PEER, [version("snoozeLimitedThreads", true, LATER)]);
+        expect(yield* snoozeLimited(settings)).toBe(false);
         expect(yield* shared.servedVersions).toEqual([]);
       }),
     { followSharedSettings: false },
@@ -333,7 +333,7 @@ it.effect("takes nothing when following is turned off while a pull waits for the
       Effect.gen(function* () {
         const selection = { instanceId: "cursor-work", model: "gpt-x" };
         yield* shared.applyPulled(PEER, [
-          version("finalReviewByDefault", true, LATER),
+          version("snoozeLimitedThreads", true, LATER),
           version("scheduledTaskModelSelection", selection, LATER),
           version("defaultRuntimeMode", "full-access", AN_HOUR_AHEAD),
         ]);
@@ -342,11 +342,11 @@ it.effect("takes nothing when following is turned off while a pull waits for the
         yield* shared.retryWaiting;
         const current = yield* settings.getSettings;
         expect([
-          current.finalReviewByDefault,
+          current.snoozeLimitedThreads,
           current.scheduledTaskModelSelection,
           current.defaultRuntimeMode,
         ]).toEqual([
-          DEFAULT_SERVER_SETTINGS.finalReviewByDefault,
+          DEFAULT_SERVER_SETTINGS.snoozeLimitedThreads,
           DEFAULT_SERVER_SETTINGS.scheduledTaskModelSelection,
           DEFAULT_SERVER_SETTINGS.defaultRuntimeMode,
         ]);
@@ -361,11 +361,11 @@ it.effect("takes nothing when following is turned off while a pull waits for the
 it.effect("takes a peer's newer version and serves it on", () =>
   run((shared, settings) =>
     Effect.gen(function* () {
-      yield* shared.update({}, share({ finalReviewByDefault: true }, EARLIER));
-      yield* shared.applyPulled(PEER, [version("finalReviewByDefault", false, LATER)]);
-      expect(yield* finalReview(settings)).toBe(false);
-      expect((yield* served(shared)).finalReviewByDefault).toEqual(
-        version("finalReviewByDefault", false, LATER, PEER),
+      yield* shared.update({}, share({ snoozeLimitedThreads: true }, EARLIER));
+      yield* shared.applyPulled(PEER, [version("snoozeLimitedThreads", false, LATER)]);
+      expect(yield* snoozeLimited(settings)).toBe(false);
+      expect((yield* served(shared)).snoozeLimitedThreads).toEqual(
+        version("snoozeLimitedThreads", false, LATER, PEER),
       );
     }),
   ),
@@ -375,11 +375,11 @@ it.effect("takes every shared setting from a machine that has never had any", ()
   run((shared, settings) =>
     Effect.gen(function* () {
       yield* shared.applyPulled(PEER, [
-        version("finalReviewByDefault", true, EARLIER),
+        version("snoozeLimitedThreads", true, EARLIER),
         version("defaultRuntimeMode", "full-access", EARLIER),
       ]);
       const current = yield* settings.getSettings;
-      expect([current.finalReviewByDefault, current.defaultRuntimeMode]).toEqual([
+      expect([current.snoozeLimitedThreads, current.defaultRuntimeMode]).toEqual([
         true,
         "full-access",
       ]);
@@ -390,10 +390,10 @@ it.effect("takes every shared setting from a machine that has never had any", ()
 it.effect("ignores a peer's older version", () =>
   run((shared, settings) =>
     Effect.gen(function* () {
-      yield* shared.update({}, share({ finalReviewByDefault: true }, LATER));
-      yield* shared.applyPulled(PEER, [version("finalReviewByDefault", false, EARLIER)]);
-      expect(yield* finalReview(settings)).toBe(true);
-      expect((yield* served(shared)).finalReviewByDefault?.updatedAt).toBe(LATER);
+      yield* shared.update({}, share({ snoozeLimitedThreads: true }, LATER));
+      yield* shared.applyPulled(PEER, [version("snoozeLimitedThreads", false, EARLIER)]);
+      expect(yield* snoozeLimited(settings)).toBe(true);
+      expect((yield* served(shared)).snoozeLimitedThreads?.updatedAt).toBe(LATER);
     }),
   ),
 );
@@ -401,12 +401,12 @@ it.effect("ignores a peer's older version", () =>
 it.effect("a change saved here alone outranks an older shared version it has not seen", () =>
   run((shared, settings) =>
     Effect.gen(function* () {
-      yield* shared.update({ finalReviewByDefault: true }, undefined);
-      yield* shared.applyPulled(PEER, [version("finalReviewByDefault", false, LATER)]);
-      expect(yield* finalReview(settings)).toBe(true);
+      yield* shared.update({ snoozeLimitedThreads: true }, undefined);
+      yield* shared.applyPulled(PEER, [version("snoozeLimitedThreads", false, LATER)]);
+      expect(yield* snoozeLimited(settings)).toBe(true);
       // A version made after the change still applies.
-      yield* shared.applyPulled(PEER, [version("finalReviewByDefault", false, SOON)]);
-      expect(yield* finalReview(settings)).toBe(false);
+      yield* shared.applyPulled(PEER, [version("snoozeLimitedThreads", false, SOON)]);
+      expect(yield* snoozeLimited(settings)).toBe(false);
     }),
   ),
 );
@@ -414,20 +414,20 @@ it.effect("a change saved here alone outranks an older shared version it has not
 it.effect("a write saved for all machines keeps a newer version's value, and its version", () =>
   run((shared, settings) =>
     Effect.gen(function* () {
-      yield* shared.applyPulled(PEER, [version("finalReviewByDefault", true, LATER)]);
+      yield* shared.applyPulled(PEER, [version("snoozeLimitedThreads", true, LATER)]);
       // A delayed write stamped before the version this machine already took.
       yield* shared.update(
         {},
-        share({ finalReviewByDefault: false, defaultRuntimeMode: "full-access" }, EARLIER, OTHER),
+        share({ snoozeLimitedThreads: false, defaultRuntimeMode: "full-access" }, EARLIER, OTHER),
       );
       const current = yield* settings.getSettings;
-      expect([current.finalReviewByDefault, current.defaultRuntimeMode]).toEqual([
+      expect([current.snoozeLimitedThreads, current.defaultRuntimeMode]).toEqual([
         true,
         "full-access",
       ]);
       const versions = yield* served(shared);
-      expect(versions.finalReviewByDefault).toEqual(
-        version("finalReviewByDefault", true, LATER, PEER),
+      expect(versions.snoozeLimitedThreads).toEqual(
+        version("snoozeLimitedThreads", true, LATER, PEER),
       );
       expect(versions.defaultRuntimeMode).toEqual(
         version("defaultRuntimeMode", "full-access", EARLIER, OTHER),
@@ -439,12 +439,12 @@ it.effect("a write saved for all machines keeps a newer version's value, and its
 it.effect("a write saved for all machines does not undo a newer change saved here alone", () =>
   run((shared, settings) =>
     Effect.gen(function* () {
-      yield* shared.update({ finalReviewByDefault: true }, undefined);
-      yield* shared.update({}, share({ finalReviewByDefault: false }, LATER, OTHER));
-      expect(yield* finalReview(settings)).toBe(true);
+      yield* shared.update({ snoozeLimitedThreads: true }, undefined);
+      yield* shared.update({}, share({ snoozeLimitedThreads: false }, LATER, OTHER));
+      expect(yield* snoozeLimited(settings)).toBe(true);
       // Still passed on, so machines behind this one get it.
-      expect((yield* served(shared)).finalReviewByDefault).toEqual(
-        version("finalReviewByDefault", false, LATER, OTHER),
+      expect((yield* served(shared)).snoozeLimitedThreads).toEqual(
+        version("snoozeLimitedThreads", false, LATER, OTHER),
       );
     }),
   ),
@@ -453,13 +453,13 @@ it.effect("a write saved for all machines does not undo a newer change saved her
 it.effect("breaks a tie on the same time by the larger origin", () =>
   run((shared, settings) =>
     Effect.gen(function* () {
-      yield* shared.update({}, share({ finalReviewByDefault: true }, EARLIER, PEER));
+      yield* shared.update({}, share({ snoozeLimitedThreads: true }, EARLIER, PEER));
       // The smaller origin loses, the larger one wins, and the same version again changes nothing.
-      yield* shared.applyPulled(HERE, [version("finalReviewByDefault", false, EARLIER, HERE)]);
-      expect(yield* finalReview(settings)).toBe(true);
-      yield* shared.applyPulled(OTHER, [version("finalReviewByDefault", false, EARLIER, OTHER)]);
-      expect(yield* finalReview(settings)).toBe(false);
-      expect((yield* served(shared)).finalReviewByDefault?.origin).toBe(OTHER);
+      yield* shared.applyPulled(HERE, [version("snoozeLimitedThreads", false, EARLIER, HERE)]);
+      expect(yield* snoozeLimited(settings)).toBe(true);
+      yield* shared.applyPulled(OTHER, [version("snoozeLimitedThreads", false, EARLIER, OTHER)]);
+      expect(yield* snoozeLimited(settings)).toBe(false);
+      expect((yield* served(shared)).snoozeLimitedThreads?.origin).toBe(OTHER);
     }),
   ),
 );
@@ -467,9 +467,9 @@ it.effect("breaks a tie on the same time by the larger origin", () =>
 it.effect("a change saved here is not undone by a version that arrives with the same stamp", () =>
   run((shared, settings) =>
     Effect.gen(function* () {
-      yield* shared.update({}, share({ finalReviewByDefault: true }, EARLIER));
-      yield* shared.applyPulled(HERE, [version("finalReviewByDefault", false, EARLIER, HERE)]);
-      expect(yield* finalReview(settings)).toBe(true);
+      yield* shared.update({}, share({ snoozeLimitedThreads: true }, EARLIER));
+      yield* shared.applyPulled(HERE, [version("snoozeLimitedThreads", false, EARLIER, HERE)]);
+      expect(yield* snoozeLimited(settings)).toBe(true);
     }),
   ),
 );
@@ -483,6 +483,7 @@ it.effect("refuses settings this build keeps to one machine, and never passes th
         version("followSharedSettings", false, LATER),
         version("providerInstances", {}, LATER),
         version("defaultProjectScripts", [], LATER),
+        version("finalReviewByDefault", true, LATER),
       ]);
       const current = yield* settings.getSettings;
       expect([
@@ -500,7 +501,7 @@ it.effect("passes on a version this build cannot read without applying it, sayin
     Effect.gen(function* () {
       const unknownKey = version("fromANewerBuild", { on: true }, LATER);
       const newValue = version("defaultRuntimeMode", "a-newer-mode", LATER);
-      const misfit = version("finalReviewByDefault", "yes", LATER);
+      const misfit = version("snoozeLimitedThreads", "yes", LATER);
       const { warnings } = yield* withWarnings(
         Effect.gen(function* () {
           yield* shared.applyPulled(PEER, [unknownKey, newValue, misfit]);
@@ -509,7 +510,7 @@ it.effect("passes on a version this build cannot read without applying it, sayin
         }),
       );
       const before = yield* settings.getSettings;
-      expect([before.defaultRuntimeMode, before.finalReviewByDefault]).toEqual([
+      expect([before.defaultRuntimeMode, before.snoozeLimitedThreads]).toEqual([
         DEFAULT_SERVER_SETTINGS.defaultRuntimeMode,
         false,
       ]);
@@ -517,13 +518,13 @@ it.effect("passes on a version this build cannot read without applying it, sayin
       expect([
         versions.fromANewerBuild,
         versions.defaultRuntimeMode,
-        versions.finalReviewByDefault,
+        versions.snoozeLimitedThreads,
       ]).toEqual([unknownKey, newValue, misfit]);
       expect(warnings.filter((warning) => warning.includes("cannot read"))).toHaveLength(3);
 
       // A newer version this build reads replaces it, and a stamped write keeps the rest it can.
-      yield* shared.applyPulled(PEER, [version("finalReviewByDefault", true, SOON)]);
-      expect(yield* finalReview(settings)).toBe(true);
+      yield* shared.applyPulled(PEER, [version("snoozeLimitedThreads", true, SOON)]);
+      expect(yield* snoozeLimited(settings)).toBe(true);
       yield* TestClock.adjust("2 minutes");
       yield* shared.update(
         {},
@@ -613,13 +614,13 @@ it.effect("refuses a write saved for all machines on a device whose clock runs a
   run((shared, settings) =>
     Effect.gen(function* () {
       const error = yield* Effect.flip(
-        shared.update({}, share({ finalReviewByDefault: true }, AN_HOUR_AHEAD, PEER)),
+        shared.update({}, share({ snoozeLimitedThreads: true }, AN_HOUR_AHEAD, PEER)),
       );
       expect(error.operation).toBe("take-shared-setting-clock-ahead");
-      expect(yield* finalReview(settings)).toBe(false);
+      expect(yield* snoozeLimited(settings)).toBe(false);
       // Within five minutes, it is an ordinary difference between clocks.
-      yield* shared.update({}, share({ finalReviewByDefault: true }, SOON, PEER));
-      expect(yield* finalReview(settings)).toBe(true);
+      yield* shared.update({}, share({ snoozeLimitedThreads: true }, SOON, PEER));
+      expect(yield* snoozeLimited(settings)).toBe(true);
     }),
   ),
 );
@@ -629,20 +630,20 @@ it.effect("a client's own stamp may run only 30 seconds ahead, a server's five m
     Effect.gen(function* () {
       // Clients from before `server.shareSettings` stamp by their own clock, values in the patch.
       const error = yield* Effect.flip(
-        shared.update({ finalReviewByDefault: true }, { updatedAt: SOON, origin: PEER }),
+        shared.update({ snoozeLimitedThreads: true }, { updatedAt: SOON, origin: PEER }),
       );
       expect(error.operation).toBe("take-shared-setting-clock-ahead");
-      expect(yield* finalReview(settings)).toBe(false);
+      expect(yield* snoozeLimited(settings)).toBe(false);
 
       const close = "2026-11-11T14:00:20.000Z";
-      yield* shared.update({ finalReviewByDefault: true }, { updatedAt: close, origin: PEER });
-      expect(yield* finalReview(settings)).toBe(true);
-      expect((yield* served(shared)).finalReviewByDefault).toEqual(
-        version("finalReviewByDefault", true, close, PEER),
+      yield* shared.update({ snoozeLimitedThreads: true }, { updatedAt: close, origin: PEER });
+      expect(yield* snoozeLimited(settings)).toBe(true);
+      expect((yield* served(shared)).snoozeLimitedThreads).toEqual(
+        version("snoozeLimitedThreads", true, close, PEER),
       );
       // A server's stamp, a minute ahead, is an ordinary difference between machines' clocks.
-      yield* shared.update({}, share({ finalReviewByDefault: false }, SOON, PEER));
-      expect(yield* finalReview(settings)).toBe(false);
+      yield* shared.update({}, share({ snoozeLimitedThreads: false }, SOON, PEER));
+      expect(yield* snoozeLimited(settings)).toBe(false);
     }),
   ),
 );
@@ -650,30 +651,30 @@ it.effect("a client's own stamp may run only 30 seconds ahead, a server's five m
 it.effect("a version from a fast clock waits for its time and does not keep undoing saves", () =>
   run((shared, settings) =>
     Effect.gen(function* () {
-      const ahead = version("finalReviewByDefault", true, AN_HOUR_AHEAD);
+      const ahead = version("snoozeLimitedThreads", true, AN_HOUR_AHEAD);
       yield* shared.applyPulled(PEER, [ahead]);
-      expect(yield* finalReview(settings)).toBe(false);
+      expect(yield* snoozeLimited(settings)).toBe(false);
       // It is not passed on while it waits.
-      expect((yield* served(shared)).finalReviewByDefault).toBeUndefined();
+      expect((yield* served(shared)).snoozeLimitedThreads).toBeUndefined();
 
       yield* TestClock.adjust("1 minute");
-      yield* shared.update({ finalReviewByDefault: false }, undefined);
+      yield* shared.update({ snoozeLimitedThreads: false }, undefined);
       yield* TestClock.adjust("1 minute");
       yield* shared.applyPulled(PEER, [ahead]);
       yield* shared.retryWaiting;
-      expect(yield* finalReview(settings)).toBe(false);
+      expect(yield* snoozeLimited(settings)).toBe(false);
 
       // Within five minutes of its stamp it applies, once, and keeps the stamp it was made with.
       yield* TestClock.adjust("54 minutes");
       yield* shared.retryWaiting;
-      expect(yield* finalReview(settings)).toBe(true);
-      expect((yield* served(shared)).finalReviewByDefault).toEqual(ahead);
+      expect(yield* snoozeLimited(settings)).toBe(true);
+      expect((yield* served(shared)).snoozeLimitedThreads).toEqual(ahead);
 
       yield* TestClock.adjust("5 minutes");
-      yield* shared.update({ finalReviewByDefault: false }, undefined);
+      yield* shared.update({ snoozeLimitedThreads: false }, undefined);
       yield* shared.applyPulled(PEER, [ahead]);
       yield* shared.retryWaiting;
-      expect(yield* finalReview(settings)).toBe(false);
+      expect(yield* snoozeLimited(settings)).toBe(false);
     }),
   ),
 );
@@ -812,16 +813,16 @@ it.effect("passes on a version it does not apply because a change made here alon
   run((shared, settings, instances) =>
     Effect.gen(function* () {
       // B changed the setting on its own after A saved a version for all machines.
-      yield* shared.update({ finalReviewByDefault: true }, undefined);
-      yield* shared.applyPulled(PEER, [version("finalReviewByDefault", false, LATER)]);
-      expect(yield* finalReview(settings)).toBe(true);
+      yield* shared.update({ snoozeLimitedThreads: true }, undefined);
+      yield* shared.applyPulled(PEER, [version("snoozeLimitedThreads", false, LATER)]);
+      expect(yield* snoozeLimited(settings)).toBe(true);
       // C, which only B reaches, still gets A's version from B.
-      expect((yield* served(shared)).finalReviewByDefault).toEqual(
-        version("finalReviewByDefault", false, LATER, PEER),
+      expect((yield* served(shared)).snoozeLimitedThreads).toEqual(
+        version("snoozeLimitedThreads", false, LATER, PEER),
       );
       // An older version is not passed on in its place.
-      yield* shared.applyPulled(OTHER, [version("finalReviewByDefault", true, EARLIER, OTHER)]);
-      expect((yield* served(shared)).finalReviewByDefault?.updatedAt).toBe(LATER);
+      yield* shared.applyPulled(OTHER, [version("snoozeLimitedThreads", true, EARLIER, OTHER)]);
+      expect((yield* served(shared)).snoozeLimitedThreads?.updatedAt).toBe(LATER);
 
       // A version kept only to pass on never applies here later, even once it could.
       const selection = { instanceId: "cursor-work", model: "gpt-x" };
@@ -834,7 +835,7 @@ it.effect("passes on a version it does not apply because a change made here alon
       yield* shared.retryWaiting;
       const current = yield* settings.getSettings;
       expect([
-        current.finalReviewByDefault,
+        current.snoozeLimitedThreads,
         current.scheduledTaskModelSelection?.instanceId,
       ]).toEqual([true, "codex"]);
       expect((yield* served(shared)).scheduledTaskModelSelection?.value).toEqual(selection);
@@ -848,13 +849,13 @@ it.effect(
     run(
       (shared, settings) =>
         Effect.gen(function* () {
-          yield* shared.applyPulled(PEER, [version("finalReviewByDefault", true, LATER)]);
-          expect(yield* finalReview(settings)).toBe(false);
-          expect((yield* served(shared)).finalReviewByDefault?.value).toBe(true);
+          yield* shared.applyPulled(PEER, [version("snoozeLimitedThreads", true, LATER)]);
+          expect(yield* snoozeLimited(settings)).toBe(false);
+          expect((yield* served(shared)).snoozeLimitedThreads?.value).toBe(true);
         }),
       {},
       undefined,
-      { organization: "Example Corp", lockedSettings: ["finalReviewByDefault"] },
+      { organization: "Example Corp", lockedSettings: ["snoozeLimitedThreads"] },
     ),
 );
 
@@ -911,10 +912,10 @@ it.effect("keeps a model selection a direct write names until this machine has i
       const selection = { instanceId: "cursor-work", model: "gpt-x" };
       yield* shared.update(
         {},
-        share({ scheduledTaskModelSelection: selection, finalReviewByDefault: true }, LATER, OTHER),
+        share({ scheduledTaskModelSelection: selection, snoozeLimitedThreads: true }, LATER, OTHER),
       );
       const current = yield* settings.getSettings;
-      expect([current.scheduledTaskModelSelection, current.finalReviewByDefault]).toEqual([
+      expect([current.scheduledTaskModelSelection, current.snoozeLimitedThreads]).toEqual([
         null,
         true,
       ]);
@@ -1003,13 +1004,13 @@ it.effect("stamps a change saved for all machines here by this server's clock", 
         // A version taken earlier that is newer than the change keeps its value and stays out.
         yield* shared.applyPulled(PEER, [version("defaultRuntimeMode", "full-access", SOON)]);
         const result = yield* shared.updateForAllMachines({
-          finalReviewByDefault: true,
+          snoozeLimitedThreads: true,
           defaultRuntimeMode: "approval-required",
           scheduledTaskModelSelection: { instanceId: "codex" as never, model: "gpt-5.4" },
         });
         expect(result.settings.defaultRuntimeMode).toBe("full-access");
-        expect((yield* served(shared)).finalReviewByDefault).toEqual(
-          version("finalReviewByDefault", true, NOW, HERE),
+        expect((yield* served(shared)).snoozeLimitedThreads).toEqual(
+          version("snoozeLimitedThreads", true, NOW, HERE),
         );
         return result.share;
       }),
@@ -1021,7 +1022,7 @@ it.effect("stamps a change saved for all machines here by this server's clock", 
         value: { instanceId: "codex", model: "gpt-5.4" },
         instanceDriver: "codex",
       },
-      { key: "finalReviewByDefault", value: true },
+      { key: "snoozeLimitedThreads", value: true },
     ]);
 
     // Another follower takes it with that stamp.
@@ -1029,14 +1030,14 @@ it.effect("stamps a change saved for all machines here by this server's clock", 
       Effect.gen(function* () {
         yield* shared.update({}, saved);
         return {
-          finalReview: (yield* settings.getSettings).finalReviewByDefault,
-          served: (yield* served(shared)).finalReviewByDefault,
+          snoozeLimited: (yield* settings.getSettings).snoozeLimitedThreads,
+          served: (yield* served(shared)).snoozeLimitedThreads,
         };
       }),
     );
     expect(elsewhere).toEqual({
-      finalReview: true,
-      served: version("finalReviewByDefault", true, NOW, HERE),
+      snoozeLimited: true,
+      served: version("snoozeLimitedThreads", true, NOW, HERE),
     });
   }),
 );
@@ -1435,17 +1436,17 @@ it.effect("a change for all machines shares each account it names, even one alre
       Effect.gen(function* () {
         const asked = { [WORK]: { autoCompactWindow: "300000" } };
         // The value is already this one here, so a change for this machine has nothing to share.
-        yield* shared.updateAccountConfigs(asked, { patch: { finalReviewByDefault: true } });
+        yield* shared.updateAccountConfigs(asked, { patch: { snoozeLimitedThreads: true } });
         expect(yield* shared.servedVersions).toEqual([]);
-        expect(yield* finalReview(settings)).toBe(true);
+        expect(yield* snoozeLimited(settings)).toBe(true);
         // Settings saved with the accounts in the same write are shared as a change for all is.
         yield* TestClock.adjust("1 minute");
         yield* shared.updateAccountConfigs(asked, {
-          patch: { finalReviewByDefault: false },
+          patch: { snoozeLimitedThreads: false },
           forAllMachines: true,
         });
         expect(yield* served(shared)).toEqual({
-          finalReviewByDefault: version("finalReviewByDefault", false, SOON, HERE),
+          snoozeLimitedThreads: version("snoozeLimitedThreads", false, SOON, HERE),
           [WORK_KEY]: version(WORK_KEY, WORK_SHARED, SOON, HERE),
         });
       }),

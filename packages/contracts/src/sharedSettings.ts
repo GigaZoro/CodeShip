@@ -18,7 +18,6 @@ export const MACHINE_SHARED_SETTING_KEYS = [
   "threadTitleInstructions",
   "sourceControlWriterModelSelection",
   "reviewGuideModelSelection",
-  "finalReviewByDefault",
   "defaultRuntimeMode",
   "defaultThreadEnvMode",
   "responseStreamingMode",

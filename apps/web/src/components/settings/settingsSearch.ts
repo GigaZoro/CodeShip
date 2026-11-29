@@ -1032,16 +1032,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     providerSettingsOnly: true,
   },
   {
-    id: "final-review",
-    title: msg("Final review"),
-    to: "/settings/providers",
-    scope: "environment",
-    searchTerms: [
-      "final review reviewer reviewers review instructions cross model second opinion gates checks quality pre-merge code review after request",
-    ],
-    providerSettingsOnly: true,
-  },
-  {
     id: "delegated-task-models",
     title: msg("Delegated tasks"),
     to: "/settings/providers",

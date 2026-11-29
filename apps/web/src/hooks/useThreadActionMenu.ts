@@ -39,7 +39,6 @@ import { readEnvironmentScope } from "../state/session";
 import {
   readEnvironmentCapabilities,
   readEnvironmentServerConfigLoaded,
-  readEnvironmentFinalReviewDefault,
   readEnvironmentSupportsAutoSettleOptOut,
   readEnvironmentSupportsThreadLater,
   readThreadNeedsYou,
@@ -99,7 +98,6 @@ export function useThreadActionMenu(input: {
     confirmAndUnpinThread,
     setThreadAutoSettle,
     setThreadLater,
-    setThreadFinalReview,
     archiveThread,
     deleteThread,
     markThreadUnread,
@@ -148,11 +146,9 @@ export function useThreadActionMenu(input: {
       if (!thread) return;
       const now = new Date();
       const configLoaded = readEnvironmentServerConfigLoaded(threadRef.environmentId);
-      const finalReviewDefault = readEnvironmentFinalReviewDefault(threadRef.environmentId);
       const supports = {
         settlement: configLoaded,
         autoSettleOptOut: readEnvironmentSupportsAutoSettleOptOut(threadRef.environmentId),
-        finalReview: finalReviewDefault !== null,
         snooze: configLoaded,
         later: readEnvironmentSupportsThreadLater(threadRef.environmentId),
         pinning: configLoaded,
@@ -168,7 +164,6 @@ export function useThreadActionMenu(input: {
         isPinned: thread.pinnedAt != null,
         isSettled: supports.settlement && thread.settledOverride === "settled",
         autoSettleEnabled: thread.autoSettleDisabledAt == null,
-        finalReviewEnabled: thread.finalReview ?? finalReviewDefault === true,
         isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),
         canSnoozeNow: canSnooze(thread, { now: now.toISOString() }),
         needsYou: readThreadNeedsYou(threadRef),
@@ -293,12 +288,6 @@ export function useThreadActionMenu(input: {
           await reportFailure(t("Failed to unpin thread"), () => confirmAndUnpinThread(threadRef));
           return;
         }
-        case "final-review:on":
-        case "final-review:off":
-          await reportFailure(t("Failed to update final review"), () =>
-            setThreadFinalReview(threadRef, action === "final-review:on"),
-          );
-          return;
         case "auto-settle:enabled":
         case "auto-settle:disabled":
           await reportFailure(t("Failed to update auto-settle"), () =>

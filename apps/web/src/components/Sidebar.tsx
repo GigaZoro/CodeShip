@@ -189,7 +189,6 @@ import {
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import {
-  readEnvironmentFinalReviewDefault,
   readThreadNeedsYou,
   readThreadShell,
   useAllEnvironmentProjectSnapshotsReady,
@@ -1595,7 +1594,6 @@ export default function Sidebar({
     confirmAndUnpinThread,
     setThreadAutoSettle,
     setThreadLater,
-    setThreadFinalReview,
     turnThreadIntoProject,
     reorderPinnedThread,
     reorderActiveThread,
@@ -3901,7 +3899,6 @@ export default function Sidebar({
         const supportsAutoSettleOptOut =
           serverConfigs.get(thread.environmentId)?.environment.capabilities
             .threadAutoSettleOptOut === true;
-        const finalReviewDefault = readEnvironmentFinalReviewDefault(thread.environmentId);
         const isRegeneratingTitle = thread.titleRegeneration != null;
         const isSettled = settledThreadKeysRef.current.has(threadKey);
         const isSnoozed = snoozedThreadKeysRef.current.has(threadKey);
@@ -3939,7 +3936,6 @@ export default function Sidebar({
               isPinned,
               isSettled,
               autoSettleEnabled: thread.autoSettleDisabledAt == null,
-              finalReviewEnabled: thread.finalReview ?? finalReviewDefault === true,
               isSnoozed,
               canSnoozeNow: canSnooze(thread, { now: new Date().toISOString() }),
               needsYou: readThreadNeedsYou(threadRef),
@@ -3962,7 +3958,6 @@ export default function Sidebar({
               supports: {
                 settlement: configLoaded,
                 autoSettleOptOut: supportsAutoSettleOptOut,
-                finalReview: finalReviewDefault !== null,
                 snooze: configLoaded,
                 later:
                   serverConfigs.get(thread.environmentId)?.environment.capabilities.threadLater ===
@@ -4079,24 +4074,6 @@ export default function Sidebar({
                 stackedThreadToast({
                   type: "error",
                   title: t("Could not turn thread into a project"),
-                  description: error instanceof Error ? error.message : t("An error occurred."),
-                }),
-              );
-            }
-            return;
-          }
-          case "final-review:on":
-          case "final-review:off": {
-            const result = await setThreadFinalReview(
-              threadRef,
-              clicked.value === "final-review:on",
-            );
-            if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-              const error = squashAtomCommandFailure(result);
-              toastManager.add(
-                stackedThreadToast({
-                  type: "error",
-                  title: t("Failed to update final review"),
                   description: error instanceof Error ? error.message : t("An error occurred."),
                 }),
               );

@@ -1,13 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import {
-  CheckpointRef,
-  CommandId,
-  MessageId,
-  NodeId,
-  ProjectId,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts/baseSchemas";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
@@ -22,7 +14,6 @@ import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as AccountRouting from "./AccountRouting.ts";
-import { finalReviewCommand } from "./FinalReview.ts";
 import {
   createFreshAutoRotationState,
   evaluateFreshAutoCandidates,
@@ -410,93 +401,4 @@ describe("FreshAutoSelector (AB#7420)", () => {
       }).pipe(Effect.provide(layer));
     },
   );
-
-  it("FinalReview emits Auto mode for quotaAwareAuto reviewers even without legacy autoModeProvider while preserving pinned reviewers", () => {
-    const providers = [makeProvider("acme_1", ACME, "acme-frontier")];
-    const runId = RunId.make("run:final-review");
-    const messageId = MessageId.make("msg:final-review");
-    const nodeId = NodeId.make("node:final-review");
-    const threadId = ThreadId.make("thread:final-review");
-    const command = finalReviewCommand({
-      runId,
-      providers,
-      settings: {
-        ...makeSettings(providers, { autoModeProvider: null }),
-        finalReviewByDefault: true,
-        finalReviewInstructions: "",
-        finalReviewModelSelections: [
-          {
-            instanceId: ProviderInstanceId.make("acme_1"),
-            model: "placeholder",
-            quotaAwareAuto: true,
-          },
-          {
-            instanceId: ProviderInstanceId.make("acme_1"),
-            model: "acme-frontier",
-          },
-        ],
-      },
-      projection: {
-        thread: {
-          id: threadId,
-          projectId: PROJECT_ID,
-          title: "Test",
-          modelSelection: {
-            instanceId: ProviderInstanceId.make("acme_1"),
-            model: "acme-frontier",
-          },
-          providerInstanceId: ProviderInstanceId.make("acme_1"),
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          latestRunId: runId,
-          activeProviderThreadId: null,
-          archivedAt: null,
-          createdAt: NOW_ISO,
-          updatedAt: NOW_ISO,
-          lineage: {
-            rootThreadId: threadId,
-            parentThreadId: null,
-            relationshipToParent: null,
-          },
-        } as never,
-        runs: [
-          {
-            id: runId,
-            status: "completed",
-            userMessageId: messageId,
-            rootNodeId: nodeId,
-          } as never,
-        ],
-        messages: [
-          {
-            id: messageId,
-            createdBy: "user",
-            creationSource: "web",
-          } as never,
-        ],
-        checkpoints: [
-          {
-            id: "cp:1",
-            runId,
-            nodeId,
-            ordinalWithinScope: 1,
-            status: "ready",
-            ref: CheckpointRef.make("refs/t3/cp/1"),
-            parentCheckpointId: null,
-            files: [{ path: "apps/server/src/example.ts", additions: 1, deletions: 0 }],
-          } as never,
-        ],
-      },
-    });
-
-    assert.isNotNull(command);
-    assert.include(command!.text, `- Auto mode: {"auto":true}`);
-    assert.include(
-      command!.text,
-      `{"target":{"providerInstanceId":"acme_1","model":"acme-frontier"}}`,
-    );
-    assert.isNotNull(CommandId.make(command!.commandId));
-  });
 });

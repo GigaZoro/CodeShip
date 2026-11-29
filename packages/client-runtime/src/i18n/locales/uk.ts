@@ -2250,8 +2250,6 @@ const catalog: MessageCatalog = {
   "Add argument": "Додати аргумент",
   "Add at least one color role to the theme file.":
     "Додайте до файлу теми принаймні одну роль кольору.",
-  "Add at least one reviewer. Reviewers on different providers catch different issues.":
-    "Додайте принаймні одного рецензента. Рецензенти від різних провайдерів знаходять різні проблеми.",
   "Add attachment": "Додати вкладення",
   "Add ChatGPT account": "Додати обліковий запис ChatGPT",
   "Add choice": "Додати варіант",
@@ -2296,7 +2294,6 @@ const catalog: MessageCatalog = {
   "Add project starts in": "Додавання проєкту починається в",
   "Add provider": "Додати провайдера",
   "Add review comment": "Додати коментар до рев’ю",
-  "Add reviewer": "Додати рецензента",
   "Add route": "Додати маршрут",
   "Add secret provider": "Додати провайдера секретів",
   "Add server": "Додати сервер",
@@ -2331,8 +2328,6 @@ const catalog: MessageCatalog = {
   "Added to {target} for {environment}. {cookies} skipped.":
     "Додано до {target} для {environment}. Пропущено: {cookies}.",
   "Added to chat": "Додано до чату",
-  "Added to every reviewer's brief, such as project rules, checklists, or the checks to run.":
-    "Додаються до завдання кожного рецензента, наприклад правила проєкту, чек-листи або перевірки для запуску.",
   "Added to the composer": "Додано до поля повідомлення",
   "Adding account…": "Додавання облікового запису…",
   "Adding...": "Додавання...",
@@ -2347,8 +2342,6 @@ const catalog: MessageCatalog = {
   "admin request": "запит до адміністратора",
   Advanced: "Додатково",
   "Advanced (one environment)": "Додатково (одне середовище)",
-  "After a request changes files, each reviewer checks the changes and the agent fixes what they confirm, using turns on the reviewers' accounts.":
-    "Після запиту, що змінює файли, кожен рев’юер перевіряє зміни, а агент виправляє підтверджене, витрачаючи ходи на акаунтах рев’юерів.",
   "After the last run ended, until the chat was settled.":
     "Після завершення останнього запуску, доки чат не завершили.",
   "After the turn": "Після ходу",
@@ -3350,8 +3343,6 @@ const catalog: MessageCatalog = {
   "Check simulator support": "Перевірити підтримку симуляторів",
   "Check T3.CodeShip SnapShots in GNOME Extensions, then try again.":
     "Перевірте T3.CodeShip SnapShots у «Розширеннях GNOME» і спробуйте ще раз.",
-  "Check tenant and permission boundaries. Run the focused tests for changed services.":
-    "Перевірте межі тенантів і дозволів. Запустіть цільові тести для змінених сервісів.",
   "Check that its environment is connected and up to date, then try again.":
     "Переконайтеся, що його середовище підключене й оновлене, і спробуйте ще раз.",
   "Check that the branch still exists and is not checked out elsewhere, then try again.":
@@ -5590,7 +5581,6 @@ const catalog: MessageCatalog = {
     "Кожен абзац або блок коду з’являється, щойно він готовий.",
   "Each request runs the prompt. Use {{body.path}}, {{headers.name}}, {{query.name}}, {{body}} or {{request}} in the prompt; only what it names reaches the agent.":
     "Кожен запит запускає цей запит до агента. Використовуйте {{body.path}}, {{headers.name}}, {{query.name}}, {{body}} або {{request}} у запиті; до агента потрапляє лише те, що ви назвали.",
-  "Each reviews the same changes on its own.": "Кожен самостійно перевіряє ті самі зміни.",
   "Each run continues this conversation, in its workspace and with its current model.":
     "Кожен запуск продовжує цю розмову в її робочому просторі та з її поточною моделлю.",
   "Each run happens on one machine: the first in the order that is online and finishes it.":
@@ -6140,7 +6130,6 @@ const catalog: MessageCatalog = {
   "Failed to unpin thread": "Не вдалося відкріпити чат",
   'Failed to update "{title}"': "Не вдалося оновити «{title}»",
   "Failed to update auto-settle": "Не вдалося оновити автозавершення",
-  "Failed to update final review": "Не вдалося оновити підсумкове рев’ю",
   "Failed to update Needs you": "Не вдалося оновити «Потрібні ви»",
   "Failed to update network exposure.": "Не вдалося оновити мережевий доступ.",
   "Failed to update project": "Не вдалося оновити проєкт",
@@ -6247,7 +6236,6 @@ const catalog: MessageCatalog = {
   Filters: "Фільтри",
   "Filters, {count} active": "Фільтри, активних: {count}",
   "Final localhost URL": "Остаточна URL-адреса localhost",
-  "Final review": "Фінальне рев’ю",
   Find: "Знайти",
   "Find a branch": "Знайти гілку",
   "Find a model": "Знайти модель",
@@ -10156,7 +10144,6 @@ const catalog: MessageCatalog = {
   "Remove review request": "Скасувати запит рев’ю",
   "Remove review request from {login}": "Скасувати запит рев’ю від {login}",
   "Remove review request from {login} team": "Скасувати запит рев’ю від команди {login}",
-  "Remove reviewer {number}": "Видалити рецензента {number}",
   "Remove route": "Видалити маршрут",
   "Remove row": "Видалити рядок",
   "Remove selected": "Видалити вибране",
@@ -10546,9 +10533,7 @@ const catalog: MessageCatalog = {
   "Review guides are disabled for this server.": "Посібники з рев’ю вимкнено для цього сервера.",
   "Review guides are off. Turn them on in Source control & worktrees.":
     "Посібники з рев’ю вимкнено. Увімкніть їх у розділі «Система керування версіями й worktree».",
-  "Review instructions": "Інструкції для рев’ю",
   "Review link…": "Переглянути зв’язок…",
-  "Review new threads": "Рев’ю нових чатів",
   "Review request to {login} taken back": "Запит на рев’ю до {login} відкликано",
   "Review requested": "Запитано рев’ю",
   "Review requested from {login}": "Запитано рев’ю в {login}",
@@ -10569,8 +10554,6 @@ const catalog: MessageCatalog = {
     "Перегляньте, що працює в цьому середовищі, перш ніж використовувати симулятори й емулятори.",
   "Review your usage settings in ChatGPT.": "Перегляньте налаштування використання в ChatGPT.",
   "Reviewed {time}": "Перевірено {time}",
-  "Reviewer {number}": "Рецензент {number}",
-  "Reviewer {number} model": "Модель рецензента {number}",
   "Reviewer ID": "ID рецензента",
   "Reviewer login or ID": "Логін або ID рецензента",
   Reviewers: "Рецензенти",
