@@ -242,11 +242,12 @@ test("a take whose push fails or times out is the lander's when origin took it, 
 
     const stall = path.join(origin, "stall");
     fs.writeFileSync(stall, "");
+    // Git Bash's `$$` is an MSYS id, not the Windows pid `running` probes; /proc/$$/winpid holds that one.
     git(
       lander,
       "config",
       "remote.origin.receivepack",
-      'stall() { echo $$ > "$1/stall.pid"; cd / && while [ -f "$1/stall" ]; do sleep 0.1; done; exit 1; }; stall',
+      'stall() { cat /proc/$$/winpid > "$1/stall.pid" 2>/dev/null || echo $$ > "$1/stall.pid"; cd / && while [ -f "$1/stall" ]; do sleep 0.1; done; exit 1; }; stall',
     );
     try {
       assert.throws(

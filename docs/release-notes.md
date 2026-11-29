@@ -1,3 +1,7 @@
+## 2026-11-30 — Windows landing checks stop failing on a mismatched process id
+
+- Maintainers: a landing-turn test that stalls origin's receive-pack now records the stalled shell's Windows process id instead of Git Bash's MSYS id, so its "transport still runs" check no longer fails a Windows check whenever an unrelated process happens to have that number.
+
 ## 2026-11-30 — See what a waiting chat still waits on
 
 - Hovering a waiting chat in the sidebar lists the subagents and tasks it still waits on, up to five with a count of the rest. A failed chat that left work running reads "Failed · N still running".
