@@ -159,6 +159,10 @@ async function signalServer(root, onSignal) {
   const server = net.createServer((socket) => {
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
+    // Windows resets the connection when the hook exits on "go"; a hook that fails exits 1 and fails its git call.
+    socket.on("error", (error) => {
+      if (error.code !== "ECONNRESET") throw error;
+    });
     socket.once("data", (data) => onSignal(String(data).trim(), () => socket.end("go\n")));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));

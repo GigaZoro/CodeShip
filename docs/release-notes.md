@@ -2,6 +2,7 @@
 
 - The ship skill has a Stack section: one integrator chat lands a Story's Tasks as one linear stack, one commit and release-notes entry per Task, with children only committing, targeted tests between Tasks, one `check:changed` and landing at the end, and failed Tasks dropped and set back to New.
 - A landing-turn test proves a three-commit stack rebases onto a main that moved and lands in order in one push.
+- Landing tests that pause a git hook no longer fail on Windows when the hook's connection is reset as it exits.
 
 ## 2026-11-29 — Per-day landing metrics report
 
