@@ -1657,6 +1657,7 @@ const catalog: MessageCatalog = {
   "{pool} {window}: {percent}% left": "{pool} {window}: залишилося {percent}%",
   "{position} of {size}": "{position} з {size}",
   "{position} of {total}": "{position} з {total}",
+  "{position}. {machine} (always-on witness)": "{position}. {machine} (постійний свідок)",
   "{preset} ({when})": "{preset} ({when})",
   "{preview}, tool call failed": "{preview}, виклик інструмента не вдався",
   "{pro} {upgradeLink} to Premier for {premier}.": "{pro} {upgradeLink} до Premier: {premier}.",
@@ -2494,6 +2495,7 @@ const catalog: MessageCatalog = {
     "Також призупиняє фонові перевірки, коли хост або клієнт працює від батареї.",
   Always: "Завжди",
   "Always allow this session": "Завжди дозволяти в цій сесії",
+  "Always-on witness": "Постійний свідок",
   Amber: "Бурштиновий",
   Amount: "Кількість",
   "An accessibility call": "Рішення щодо доступності",
@@ -7072,6 +7074,8 @@ const catalog: MessageCatalog = {
     "Ліміт використання все ще блокує його до {time}.",
   "Its usage limit still holds it until about {time}.":
     "Ліміт використання все ще блокує його приблизно до {time}.",
+  "Its vote counts twice and breaks ties, so with three machines the task still runs while both of the others are off. It also votes for tasks that leave it out, without running them. It can be set once every machine in the order runs this version.":
+    "Його голос рахується двічі й вирішує нічию, тож із трьома машинами завдання виконується, навіть коли обидві інші вимкнені. Він також голосує за завдання, що його виключають, але не виконує їх. Його можна задати, коли всі машини в порядку працюють на цій версії.",
   "Its worktree could not be checked for changes that are not merged yet.":
     "Не вдалося перевірити його worktree на ще не злиті зміни.",
   "Its worktree has changes that are not merged yet: {summary}.":

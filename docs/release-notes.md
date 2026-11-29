@@ -1,3 +1,7 @@
+## 2026-11-29 — Always-on witness for one-machine scheduled tasks
+
+- A project's machine order for **One machine** scheduled tasks can name an **Always-on witness** (web Settings, or `machineWitness` in `schedule_task`). Its vote counts twice and breaks ties, so with an always-on server and two machines that go off together, the server runs each time on its own, and a task that leaves the server out still runs on whichever other machine is up and reaches the server. Mobile shows the witness in the order. Saving a witness, or adding a machine under one, is refused until each machine new to it is confirmed to run this version; a machine that joins the order and brings in other linked machines clears the witness.
+
 ## 2026-11-29 — Speculative Windows check frees the main lease on rebased landings
 
 - Maintainers: `landing-turn.cjs land` now dispatches the Windows `check:changed` for its speculative tip alongside the speculative local check while it waits for the turn. Under the turn, a speculative pass for the same tree and base stands in for a new Windows dispatch, so a rebased landing no longer holds the main lease while a cold `windows-2025` runner runs; without such a pass it still runs the Windows check under the turn. The landing record gains a `speculativeWindowsCheck` phase.

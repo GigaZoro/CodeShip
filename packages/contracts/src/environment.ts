@@ -143,6 +143,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   scheduledTaskPromptFiles: Schema.optionalKey(Schema.Boolean),
   /** Stores a task's description. */
   scheduledTaskDescriptions: Schema.optionalKey(Schema.Boolean),
+  /** Stores and counts the machine order's `witnessEnvironmentId`; hide the witness where absent. */
+  scheduledTaskMachineWitness: Schema.optionalKey(Schema.Boolean),
   /** Stores a task's `group`, serves `scheduledTasks.setGroupPaused` and `scheduledTasks.stats`; hide groups where absent. */
   scheduledTaskGroups: Schema.optionalKey(Schema.Boolean),
   /** Supports changing a task's folder without resaving the whole task. */

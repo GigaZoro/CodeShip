@@ -39,7 +39,11 @@ import {
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ScheduledTask, ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
+import {
+  ScheduledTaskError,
+  type ScheduledTask,
+  type ScheduledTaskUpsertInput,
+} from "@t3tools/contracts/scheduledTask";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -5192,6 +5196,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                         {
                           project: sharing("one").project,
                           order: [vps, here],
+                          witnessEnvironmentId: vps,
                           revision: { at: "2026-11-10T00:00:00.000Z", environmentId: here },
                         },
                       ],
@@ -5265,6 +5270,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               task.runCondition,
               task.lastSkipped,
               task.machineOrder,
+              task.machineWitness,
               task.definedOn,
               task.definedAt,
             ]),
@@ -5273,11 +5279,12 @@ describe("OrchestratorMcpService provider resolution", () => {
                 runCondition,
                 { ...lastNoWorkSkip, occurrence: lastNoWorkSkip.scheduledFor },
                 [vps, here],
+                vps,
                 here,
                 "2026-11-10T00:00:00.000Z",
               ],
-              [undefined, undefined, undefined, here, "2026-11-10T00:00:00.000Z"],
-              [undefined, undefined, [], here, "2026-11-10T00:00:00.000Z"],
+              [undefined, undefined, undefined, undefined, here, "2026-11-10T00:00:00.000Z"],
+              [undefined, undefined, [], undefined, here, "2026-11-10T00:00:00.000Z"],
             ],
           );
         }),
@@ -5828,6 +5835,11 @@ describe("OrchestratorMcpService provider resolution", () => {
                 shared: true,
                 oneMachine: true,
                 machineOrder: [cpc, client.environmentId],
+                machineWitness: cpc,
+              });
+              yield* mcp.updateScheduledTask(client, {
+                scheduledTaskId: existing.id,
+                machineWitness: null,
               });
               assert.deepEqual(sharedAs(yield* Ref.get(saves)), [
                 {
@@ -5839,7 +5851,9 @@ describe("OrchestratorMcpService provider resolution", () => {
                   excludedEnvironmentIds: [],
                   runOn: "one",
                   machineOrder: [cpc, client.environmentId],
+                  witnessEnvironmentId: cpc,
                 },
+                { excludedEnvironmentIds: [], runOn: "one", witnessEnvironmentId: null },
               ]);
 
               const refusals = [
@@ -5855,6 +5869,10 @@ describe("OrchestratorMcpService provider resolution", () => {
                   machineOrder: [vps],
                 }),
                 mcp.updateScheduledTask(client, {
+                  scheduledTaskId: everyMachine,
+                  machineWitness: vps,
+                }),
+                mcp.updateScheduledTask(client, {
                   scheduledTaskId: existing.id,
                   machineOrder: [EnvironmentId.make("environment:stranger")],
                 }),
@@ -5863,14 +5881,60 @@ describe("OrchestratorMcpService provider resolution", () => {
               for (const refused of refusals)
                 messages.push((yield* refused.pipe(Effect.flip)).message);
               assert.deepEqual(messages, [
-                "machineOrder orders the machines of one-machine tasks: pass shared: true and oneMachine: true as well.",
-                "machineOrder orders the machines of one-machine tasks: pass shared: true and oneMachine: true as well.",
+                "machineOrder and machineWitness set up the machines of one-machine tasks: pass shared: true and oneMachine: true as well.",
+                "machineOrder and machineWitness set up the machines of one-machine tasks: pass shared: true and oneMachine: true as well.",
+                "machineOrder and machineWitness set up the machines of one-machine tasks: pass shared: true and oneMachine: true as well.",
                 `machineOrder names environment:stranger, which is not this machine (${client.environmentId}), not linked from it, not in the project's machine order and has not pulled shared tasks from here in the last 30 days. Use environmentId values from t3_environment_links.`,
               ]);
-              assert.lengthOf(yield* Ref.get(saves), 2);
+              assert.lengthOf(yield* Ref.get(saves), 3);
             }),
         );
       });
+
+      it.effect.each([
+        { reason: "witness_not_in_order", update: true },
+        { reason: "witness_unconfirmed", update: false },
+      ] as const)(
+        "answers a witness the service refuses ($reason) as an invalid request",
+        ({ reason, update }) =>
+          Effect.gen(function* () {
+            const saved = yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]);
+            const message = "Refused for its witness.";
+            const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+              Effect.provide(
+                service(
+                  masterRepository,
+                  saved,
+                  [],
+                  {},
+                  {
+                    knownMachineIds: () => Effect.succeed([]),
+                    list: () => Effect.succeed({ tasks: [sharedTask(sharing([], "one"))] }),
+                    upsert: () => Effect.fail(new ScheduledTaskError({ message, reason })),
+                  },
+                  [],
+                  [work, vps],
+                ),
+              ),
+            );
+            const refused = yield* (
+              update
+                ? mcp.updateScheduledTask(client, {
+                    scheduledTaskId: existing.id,
+                    machineWitness: vps,
+                  })
+                : mcp.scheduleTask(client, {
+                    projectId,
+                    prompt: "Check the build",
+                    schedule,
+                    shared: true,
+                    oneMachine: true,
+                    machineWitness: vps,
+                  })
+            ).pipe(Effect.flip);
+            assert.deepEqual([refused.code, refused.message], ["invalid_request", message]);
+          }),
+      );
 
       it.effect("refuses excludedMachines on a task that is not shared", () =>
         run([existing], (mcp, saves) =>

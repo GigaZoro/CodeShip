@@ -102,6 +102,7 @@ import {
   type ScheduledTaskProjectMachineOrder,
   type ScheduledTaskRecentRunCounts,
   type ScheduledTaskUpsertInput,
+  scheduledTaskMachineOrderWitness,
   scheduledTaskSharedProjectKey,
 } from "@t3tools/contracts/scheduledTask";
 import type { ServerProvider } from "@t3tools/contracts/server";
@@ -420,7 +421,7 @@ const ONE_MACHINE_NEEDS_SHARED = "oneMachine needs a shared task: pass shared: t
 const EXCLUDED_MACHINES_NEED_SHARED =
   "excludedMachines needs a shared task: pass shared: true as well.";
 const MACHINE_ORDER_NEEDS_ONE_MACHINE =
-  "machineOrder orders the machines of one-machine tasks: pass shared: true and oneMachine: true as well.";
+  "machineOrder and machineWitness set up the machines of one-machine tasks: pass shared: true and oneMachine: true as well.";
 const PROMPT_AND_PROMPT_FILE =
   "Pass `prompt` or `promptFile`, not both: a task with a prompt file runs what the file says.";
 const CATCH_UP_NEEDS_FIXED_TIME =
@@ -435,6 +436,7 @@ function sharedChoice(
     readonly oneMachine?: boolean | undefined;
     readonly excludedMachines?: ReadonlyArray<EnvironmentId> | undefined;
     readonly machineOrder?: ReadonlyArray<EnvironmentId> | undefined;
+    readonly machineWitness?: EnvironmentId | null | undefined;
   },
   stored: ScheduledTask["shared"] | undefined,
 ): NonNullable<ScheduledTaskUpsertInput["shared"]> {
@@ -450,6 +452,7 @@ function sharedChoice(
       : (stored?.excludedEnvironmentIds ?? []),
     ...(runOn === undefined ? {} : { runOn }),
     ...(input.machineOrder === undefined ? {} : { machineOrder: [...new Set(input.machineOrder)] }),
+    ...(input.machineWitness === undefined ? {} : { witnessEnvironmentId: input.machineWitness }),
   };
 }
 
@@ -472,6 +475,20 @@ function scheduledTaskChanger(
   if (scope.thread !== undefined) return { kind: "mcp", threadId: scope.thread.threadId };
   const client = scope.client?.label.trim().slice(0, MAX_SCHEDULED_TASK_CHANGED_BY_CLIENT_LENGTH);
   return { kind: "mcp", threadId: null, ...(client ? { client } : {}) };
+}
+
+function machineOrderSummary(
+  machineOrders: ReadonlyArray<ScheduledTaskProjectMachineOrder>,
+  projectKey: string | null,
+) {
+  const stored = machineOrders.find(
+    (order) => scheduledTaskSharedProjectKey(order.project) === projectKey,
+  );
+  const witness = scheduledTaskMachineOrderWitness(stored);
+  return {
+    machineOrder: stored?.order ?? [],
+    ...(witness === null ? {} : { machineWitness: witness }),
+  };
 }
 
 function scheduledTaskSummary(
@@ -518,14 +535,7 @@ function scheduledTaskSummary(
     ...(task.shared == null || task.shared.excludedEnvironmentIds.length === 0
       ? {}
       : { excludedMachines: task.shared.excludedEnvironmentIds }),
-    ...(task.shared?.runOn === "one"
-      ? {
-          machineOrder:
-            machineOrders.find(
-              (order) => scheduledTaskSharedProjectKey(order.project) === projectKey,
-            )?.order ?? [],
-        }
-      : {}),
+    ...(task.shared?.runOn === "one" ? machineOrderSummary(machineOrders, projectKey) : {}),
     ...(task.shared == null
       ? {}
       : { definedOn: task.shared.revision.environmentId, definedAt: task.shared.revision.at }),
@@ -3176,7 +3186,10 @@ const make = Effect.gen(function* () {
       if (input.excludedMachines !== undefined && input.shared !== true) {
         return yield* failure("invalid_request", EXCLUDED_MACHINES_NEED_SHARED);
       }
-      if (input.machineOrder !== undefined && input.oneMachine !== true) {
+      if (
+        (input.machineOrder !== undefined || input.machineWitness !== undefined) &&
+        input.oneMachine !== true
+      ) {
         return yield* failure("invalid_request", MACHINE_ORDER_NEEDS_ONE_MACHINE);
       }
       if (input.prompt !== undefined && input.promptFile != null) {
@@ -3288,7 +3301,9 @@ const make = Effect.gen(function* () {
         .upsert(upsertInput, scheduledTaskChanger(scope))
         .pipe(
           Effect.mapError((error) =>
-            failure("orchestration_error", `Could not schedule task: ${error.message}`),
+            error.reason !== undefined
+              ? failure("invalid_request", error.message)
+              : failure("orchestration_error", `Could not schedule task: ${error.message}`),
           ),
         );
       return yield* summarizeScheduledTask(scope, { parent, limits }, task);
@@ -3438,12 +3453,14 @@ const make = Effect.gen(function* () {
         if (input.oneMachine === true && !sharedAfter) {
           return yield* failure("invalid_request", ONE_MACHINE_NEEDS_SHARED);
         }
-        if (input.machineOrder !== undefined) {
+        if (input.machineOrder !== undefined || input.machineWitness !== undefined) {
           const oneMachineAfter =
             sharedAfter && (input.oneMachine ?? existing.shared?.runOn === "one");
           if (!oneMachineAfter) {
             return yield* failure("invalid_request", MACHINE_ORDER_NEEDS_ONE_MACHINE);
           }
+        }
+        if (input.machineOrder !== undefined) {
           yield* assertOrderableMachines(scope, input.machineOrder, existing.projectId);
         }
         if (input.prompt !== undefined && input.promptFile != null) {
@@ -3548,7 +3565,8 @@ const make = Effect.gen(function* () {
                 (input.shared === true ||
                   input.oneMachine !== undefined ||
                   input.excludedMachines !== undefined ||
-                  input.machineOrder !== undefined)
+                  input.machineOrder !== undefined ||
+                  input.machineWitness !== undefined)
               ? { shared: sharedChoice(input, existing.shared) }
               : {}),
         };
@@ -3556,7 +3574,12 @@ const make = Effect.gen(function* () {
           .upsert(upsertInput, scheduledTaskChanger(scope))
           .pipe(
             Effect.mapError((error) =>
-              failure("orchestration_error", `Could not update scheduled task: ${error.message}`),
+              error.reason !== undefined
+                ? failure("invalid_request", error.message)
+                : failure(
+                    "orchestration_error",
+                    `Could not update scheduled task: ${error.message}`,
+                  ),
             ),
           );
         return yield* summarizeScheduledTask(scope, { parent, limits }, task);

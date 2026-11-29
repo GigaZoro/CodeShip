@@ -47,6 +47,7 @@ import {
   MAX_SCHEDULED_TASK_DESCRIPTION_LENGTH,
   MAX_SCHEDULED_TASK_MAX_LIVE_RUNS,
   RUN_CONDITION_FAILING_STREAK,
+  scheduledTaskMachineOrderWitness,
 } from "@t3tools/contracts";
 import {
   DEFAULT_WEBHOOK_PROMPT,
@@ -131,7 +132,7 @@ import {
   describeOneMachineLinkWarning,
   effectiveOneMachineOrder,
   groupSharedScheduledTasks,
-  mergeMachineOrder,
+  machineOrderToSave,
   moveMachine,
   newestProjectMachineOrder,
   oneMachineLinkWarnings,
@@ -331,6 +332,7 @@ const EMPTY_DRAFT: DraftState = {
   sharedExcludedEnvironmentIds: [],
   sharedRunOn: "every",
   sharedMachineOrder: null,
+  sharedWitness: null,
   signatureEnabled: false,
   ...WEBHOOK_SIGNATURE_DEFAULTS,
   signatureSecret: "",
@@ -1659,10 +1661,12 @@ function useSharedTaskView(task: ScheduledTask) {
   const notSynced = [...failures.values()].filter(
     (failure) => failure.subject === task.id || failure.subject === orderSubject,
   );
+  const storedOrder =
+    oneMachine && shared ? newestProjectMachineOrder(snapshots, shared.project) : null;
   const order =
     oneMachine && shared
       ? effectiveOneMachineOrder(
-          newestProjectMachineOrder(snapshots, shared.project)?.order ?? [],
+          storedOrder?.order ?? [],
           shared.excludedEnvironmentIds,
           sharingIds,
         )
@@ -1678,9 +1682,12 @@ function useSharedTaskView(task: ScheduledTask) {
         ? [snapshot.environmentId]
         : [],
     ),
-    linkWarnings: oneMachineLinkWarnings(snapshots, order, Date.parse(`${nowMinute}:00.000Z`)).map(
-      (warning) => describeOneMachineLinkWarning(warning, labelOf),
-    ),
+    linkWarnings: oneMachineLinkWarnings(
+      snapshots,
+      order,
+      Date.parse(`${nowMinute}:00.000Z`),
+      scheduledTaskMachineOrderWitness(storedOrder),
+    ).map((warning) => describeOneMachineLinkWarning(warning, labelOf)),
     notSyncedIds: [...new Set(notSynced.map((failure) => failure.environmentId))],
     /** Every failed sync of the task, or only those to one machine. */
     syncWarnings: (environmentId?: EnvironmentId) =>
@@ -2912,11 +2919,23 @@ function ScheduledTaskEditorForm({
       seedMachineOrder(storedMachineOrder, sharedMachineIds, environmentId),
     sharedMachineIds,
   );
+  const machineWitness =
+    draft.sharedWitness === null
+      ? scheduledTaskMachineOrderWitness(storedMachineOrder)
+      : draft.sharedWitness === "none"
+        ? null
+        : draft.sharedWitness;
+  // A witness ranked anywhere, or left out of the task, is still asked for its vote.
+  const witnessChoices =
+    machineWitness === null || machineOrder.includes(machineWitness)
+      ? machineOrder
+      : [...machineOrder, machineWitness];
   const editorNowMinute = useNowMinute();
   const editorLinkWarnings = oneMachineLinkWarnings(
     sharedSnapshots,
     effectiveOneMachineOrder(machineOrder, draft.sharedExcludedEnvironmentIds, sharedMachineIds),
     Date.parse(`${editorNowMinute}:00.000Z`),
+    machineWitness,
   ).map((warning) =>
     describeOneMachineLinkWarning(
       warning,
@@ -2940,6 +2959,7 @@ function ScheduledTaskEditorForm({
     targetCapabilities === null ? null : targetCapabilities.scheduledTaskPromptFiles === true;
   const supportsDescriptions =
     targetCapabilities === null ? null : targetCapabilities.scheduledTaskDescriptions === true;
+  const offersWitness = targetCapabilities?.scheduledTaskMachineWitness === true;
   const descriptionField = scheduledTaskDescriptionField({
     supported: supportsDescriptions,
     description: draft.description,
@@ -3182,6 +3202,17 @@ function ScheduledTaskEditorForm({
       document.getElementById("scheduled-task-check-command")?.focus();
       return;
     }
+    // Until the project resolves there is no stored order to keep, so a witness can't go with it.
+    const witnessChosen = offersWitness && sharedProject !== null && draft.sharedWitness !== null;
+    const savedMachineOrder =
+      draft.sharedMachineOrder === null && sharedProject === null
+        ? undefined
+        : machineOrderToSave({
+            visible: machineOrder,
+            edited: draft.sharedMachineOrder,
+            stored: storedMachineOrder?.order ?? null,
+            witness: witnessChosen ? machineWitness : null,
+          });
     const input: ScheduledTaskUpsertInput = {
       ...(draft.editingId ? { id: draft.editingId as ScheduledTaskId, requireExisting: true } : {}),
       title: draft.title.trim(),
@@ -3219,10 +3250,8 @@ function ScheduledTaskEditorForm({
         wasShared: (liveTask ?? task)?.shared != null,
         excludedEnvironmentIds: draft.sharedExcludedEnvironmentIds,
         runOn: draft.sharedRunOn,
-        ...(draft.sharedMachineOrder !== null ||
-        (sharedProject !== null && storedMachineOrder === null)
-          ? { machineOrder: mergeMachineOrder(machineOrder, storedMachineOrder?.order ?? []) }
-          : {}),
+        ...(savedMachineOrder === undefined ? {} : { machineOrder: savedMachineOrder }),
+        ...(witnessChosen ? { witnessEnvironmentId: machineWitness } : {}),
       }),
     };
     // Lock before React renders, and keep successful creates locked until the form closes.
@@ -3495,6 +3524,50 @@ function ScheduledTaskEditorForm({
                     },
                   )}
                 </ol>
+              ) : null}
+              {draft.shared && draft.sharedRunOn === "one" && offersWitness ? (
+                <Field label={t("Always-on witness")} htmlFor="scheduled-task-witness">
+                  <Select
+                    value={machineWitness ?? "none"}
+                    disabled={saving || sharedProject === null}
+                    onValueChange={(value) => {
+                      if (value === null) return;
+                      setDraft((current) => ({
+                        ...current,
+                        sharedWitness: value === "none" ? "none" : (value as EnvironmentId),
+                      }));
+                    }}
+                  >
+                    <SelectTrigger id="scheduled-task-witness" size="sm">
+                      <SelectValue>
+                        {machineWitness === null
+                          ? t("None")
+                          : (sharedMachines.find((entry) => entry.environmentId === machineWitness)
+                              ?.label ?? machineWitness)}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      <SelectItem value="none" label={t("None")}>
+                        {t("None")}
+                      </SelectItem>
+                      {witnessChoices.map((machineId) => {
+                        const label =
+                          sharedMachines.find((item) => item.environmentId === machineId)?.label ??
+                          machineId;
+                        return (
+                          <SelectItem key={machineId} value={machineId} label={label}>
+                            {label}
+                          </SelectItem>
+                        );
+                      })}
+                    </SelectPopup>
+                  </Select>
+                  <p className="text-xs text-muted-foreground">
+                    {t(
+                      "Its vote counts twice and breaks ties, so with three machines the task still runs while both of the others are off. It also votes for tasks that leave it out, without running them. It can be set once every machine in the order runs this version.",
+                    )}
+                  </p>
+                </Field>
               ) : null}
               {draft.shared && draft.sharedRunOn === "one" ? (
                 <div className="space-y-1 text-sm text-warning-foreground" role="status">

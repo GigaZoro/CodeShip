@@ -79,6 +79,7 @@ const plainProject: TestSharedProject = {
 };
 const NOW = Date.parse("2026-09-09T12:00:00.000Z");
 const OTHER = "environment-other";
+const THIRD = "environment-third";
 
 const decodeUpsert = Schema.decodeUnknownSync(ScheduledTaskUpsertInput);
 const decodeApply = Schema.decodeUnknownSync(ScheduledTaskApplySharedInput);
@@ -798,21 +799,31 @@ const sharedWith = (at: string, project: Record<string, unknown>) => ({
   excludedEnvironmentIds: [],
 });
 
-const order = (at: string, ids: string[], project: Record<string, unknown> = { type: "none" }) =>
+/** Without `witness`, the order as a machine before witnesses sends it: no such field. */
+const order = (
+  at: string,
+  ids: string[],
+  project: Record<string, unknown> = { type: "none" },
+  witness?: string,
+) =>
   decodeApply({
     type: "projectMachineOrder",
     order: {
       project,
       order: ids,
+      ...(witness === undefined ? {} : { witnessEnvironmentId: witness }),
       revision: { at, environmentId: OTHER },
     },
   });
 
 it.effect("a project's machine order keeps the newest revision", () =>
-  withService((service) =>
+  withService((service, sql) =>
     Effect.gen(function* () {
       const at = "2026-09-10T00:00:00.000Z";
-      expect(yield* service.applyShared(order(at, [OTHER]))).toEqual({ outcome: "applied" });
+      expect(yield* service.applyShared(order(at, [OTHER], { type: "none" }, OTHER))).toEqual({
+        outcome: "applied",
+      });
+      expect((yield* service.list()).projectMachineOrders?.[0]?.witnessEnvironmentId).toBe(OTHER);
       expect(yield* service.applyShared(order("2026-09-09T00:00:00.000Z", []))).toEqual({
         outcome: "stale",
       });
@@ -820,8 +831,30 @@ it.effect("a project's machine order keeps the newest revision", () =>
       expect(
         yield* service.applyShared(order("2026-09-11T00:00:00.000Z", [HERE_ENVIRONMENT_ID])),
       ).toEqual({ outcome: "applied" });
+      // A newer copy from a machine before witnesses has none, so the witness goes.
       const stored = (yield* service.list()).projectMachineOrders;
       expect(stored?.map((entry) => entry.order)).toEqual([[HERE_ENVIRONMENT_ID]]);
+      expect(stored?.[0]?.witnessEnvironmentId).toBeNull();
+      // That machine passes the next revision on without its witness; the copy with it fills it in.
+      const next = "2026-09-12T00:00:00.000Z";
+      const both = [HERE_ENVIRONMENT_ID, OTHER];
+      expect(yield* service.applyShared(order(next, both))).toEqual({ outcome: "applied" });
+      expect(yield* service.applyShared(order(next, both, { type: "none" }, OTHER))).toEqual({
+        outcome: "applied",
+      });
+      expect((yield* service.list()).projectMachineOrders?.[0]?.witnessEnvironmentId).toBe(OTHER);
+      expect(yield* service.applyShared(order(next, both))).toEqual({ outcome: "stale" });
+      expect(yield* service.applyShared(order(next, both, { type: "none" }, OTHER))).toEqual({
+        outcome: "stale",
+      });
+      // A witness the order leaves out is never stored.
+      const later = "2026-09-13T00:00:00.000Z";
+      expect(
+        yield* service.applyShared(order(later, [HERE_ENVIRONMENT_ID], { type: "none" }, OTHER)),
+      ).toEqual({ outcome: "applied" });
+      const [row] = yield* sql<{ witness_environment_id: string | null }>`
+        SELECT witness_environment_id FROM scheduled_task_project_machine_orders`;
+      expect(row?.witness_environment_id).toBeNull();
     }),
   ),
 );
@@ -840,6 +873,7 @@ it.effect("saving with a machine order stamps the project's order and keeps run-
         {
           project: { type: "none" },
           order: [OTHER],
+          witnessEnvironmentId: null,
           revision: { at: "2026-09-09T12:00:00.000Z", environmentId: HERE_ENVIRONMENT_ID },
         },
       ]);
@@ -850,6 +884,218 @@ it.effect("saving with a machine order stamps the project's order and keeps run-
       const second = (yield* service.list()).projectMachineOrders?.[0];
       expect(second?.revision.at).toBe("2026-09-09T12:00:00.001Z");
       expect((yield* taskOf(service))?.shared?.runOn).toBe("one");
+
+      const save = (fields: Record<string, unknown>) =>
+        service
+          .upsert(
+            upsertInput({ shared: { excludedEnvironmentIds: [], ...fields } }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          )
+          .pipe(
+            Effect.flatMap(() => service.list()),
+            Effect.map(({ projectMachineOrders }) => {
+              const stored = projectMachineOrders?.[0];
+              return { order: stored?.order, witness: stored?.witnessEnvironmentId };
+            }),
+          );
+      const both = [OTHER, HERE_ENVIRONMENT_ID];
+      expect(yield* save({ machineOrder: both, witnessEnvironmentId: OTHER })).toEqual({
+        order: both,
+        witness: OTHER,
+      });
+      // Omitted keeps it, also when the order is saved again.
+      expect(yield* save({ machineOrder: [HERE_ENVIRONMENT_ID, OTHER] })).toEqual({
+        order: [HERE_ENVIRONMENT_ID, OTHER],
+        witness: OTHER,
+      });
+      // A repeated machine counts once, so it can't gain a vote.
+      expect(yield* save({ machineOrder: [OTHER, OTHER, HERE_ENVIRONMENT_ID] })).toEqual({
+        order: both,
+        witness: OTHER,
+      });
+      expect(yield* save({ witnessEnvironmentId: null })).toEqual({ order: both, witness: null });
+      expect(yield* save({ witnessEnvironmentId: HERE_ENVIRONMENT_ID })).toEqual({
+        order: both,
+        witness: HERE_ENVIRONMENT_ID,
+      });
+      // An order that leaves the witness out drops it.
+      expect(yield* save({ machineOrder: [OTHER] })).toEqual({ order: [OTHER], witness: null });
+      const refused = yield* Effect.flip(save({ witnessEnvironmentId: HERE_ENVIRONMENT_ID }));
+      expect(refused.reason).toBe("witness_not_in_order");
+      expect(refused.message).toBe("The witness must be a machine in the project's machine order.");
+    }),
+  ),
+);
+
+it.effect("clearing a witness where no order is stored saves no empty order", () =>
+  withService((service) =>
+    Effect.gen(function* () {
+      yield* service.upsert(
+        upsertInput({
+          shared: { excludedEnvironmentIds: [], runOn: "one", witnessEnvironmentId: null },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      expect((yield* service.list()).projectMachineOrders ?? []).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("a witness is refused while a machine in the order may not count it", () =>
+  withService(
+    (service) =>
+      Effect.gen(function* () {
+        const save = (fields: Record<string, unknown>) =>
+          service.upsert(
+            upsertInput({ shared: { excludedEnvironmentIds: [], runOn: "one", ...fields } }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+        const stored = service.list().pipe(
+          Effect.map(({ projectMachineOrders }) => ({
+            order: projectMachineOrders?.[0]?.order,
+            witness: projectMachineOrders?.[0]?.witnessEnvironmentId,
+          })),
+        );
+        const order = [HERE_ENVIRONMENT_ID, OTHER, THIRD];
+        const refused = yield* Effect.flip(
+          save({ machineOrder: order, witnessEnvironmentId: HERE_ENVIRONMENT_ID }),
+        );
+        expect(refused.reason).toBe("witness_unconfirmed");
+        expect(refused.message).toBe(
+          `Every machine in the order must run a version that supports the witness: ${THIRD} could not be confirmed.`,
+        );
+        expect((yield* service.list()).projectMachineOrders).toEqual([]);
+        const pair = [HERE_ENVIRONMENT_ID, OTHER];
+        yield* save({ machineOrder: pair, witnessEnvironmentId: HERE_ENVIRONMENT_ID });
+        // A machine joining under the witness must confirm it too, whether it is resent or kept.
+        for (const witness of [{ witnessEnvironmentId: HERE_ENVIRONMENT_ID }, {}]) {
+          const joined = yield* Effect.flip(save({ machineOrder: order, ...witness }));
+          expect(joined.reason).toBe("witness_unconfirmed");
+        }
+        expect(yield* stored).toEqual({ order: pair, witness: HERE_ENVIRONMENT_ID });
+        // Clearing it, or an order without a witness, needs no machine to confirm anything.
+        yield* save({ machineOrder: order, witnessEnvironmentId: null });
+        expect(yield* stored).toEqual({ order, witness: null });
+      }),
+    [repoProject, plainProject],
+    {
+      peerCheck: Layer.mock(SharedTaskPeerCheck.SharedTaskPeerCheck)({
+        linkStatus: Effect.succeed({ enabled: false, links: [] }),
+        unconfirmedWitnessSupport: ({ peers }) =>
+          Effect.succeed(peers.filter((peer) => peer === THIRD)),
+      }),
+    },
+  ),
+);
+
+it.effect(
+  "a witness is refused for a machine that joined the order while the others confirmed",
+  () =>
+    Effect.gen(function* () {
+      const duringProbe = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+      return yield* withService(
+        (service) =>
+          Effect.gen(function* () {
+            const save = (fields: Record<string, unknown>) =>
+              service.upsert(
+                upsertInput({ shared: { excludedEnvironmentIds: [], runOn: "one", ...fields } }),
+                ScheduledTaskService.CHANGED_IN_APP,
+              );
+            yield* save({ machineOrder: [HERE_ENVIRONMENT_ID, OTHER] });
+            const joined = [HERE_ENVIRONMENT_ID, OTHER, THIRD];
+            yield* Ref.set(
+              duringProbe,
+              service
+                .applyShared(order("2026-09-10T00:00:00.000Z", joined))
+                .pipe(Effect.asVoid, Effect.orDie),
+            );
+            const refused = yield* Effect.flip(save({ witnessEnvironmentId: HERE_ENVIRONMENT_ID }));
+            expect(refused.reason).toBe("witness_unconfirmed");
+            expect(refused.message).toBe(
+              `Every machine in the order must run a version that supports the witness: ${THIRD} could not be confirmed.`,
+            );
+            const [stored] = (yield* service.list()).projectMachineOrders ?? [];
+            expect([stored?.order, stored?.witnessEnvironmentId]).toEqual([joined, null]);
+          }),
+        [repoProject, plainProject],
+        {
+          peerCheck: Layer.mock(SharedTaskPeerCheck.SharedTaskPeerCheck)({
+            linkStatus: Effect.succeed({ enabled: false, links: [] }),
+            unconfirmedWitnessSupport: () =>
+              Ref.get(duringProbe).pipe(Effect.flatten, Effect.as([])),
+          }),
+        },
+      );
+    }),
+);
+
+it.effect("setting only the witness after the share's project key changed keeps its order", () =>
+  withService((service, sql) =>
+    Effect.gen(function* () {
+      const old = { type: "repository", canonicalKey: "github.com/old/repo", title: "Repo" };
+      yield* service.upsert(
+        upsertInput({
+          projectId: repoProject.id,
+          shared: { excludedEnvironmentIds: [], runOn: "one" },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      yield* service.applyShared(
+        order("2026-09-10T00:00:00.000Z", [OTHER, HERE_ENVIRONMENT_ID], old),
+      );
+      // The share was stored under a remote this checkout no longer answers to.
+      yield* sql`UPDATE scheduled_task_shared SET project_json = ${JSON.stringify(old)}`;
+      yield* service.upsert(
+        upsertInput({
+          projectId: repoProject.id,
+          shared: { excludedEnvironmentIds: [], witnessEnvironmentId: OTHER },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const stored = (yield* service.list()).projectMachineOrders?.find(
+        (entry) =>
+          entry.project.type === "repository" &&
+          entry.project.canonicalKey === repoProject.canonicalKey,
+      );
+      expect(stored?.order).toEqual([OTHER, HERE_ENVIRONMENT_ID]);
+      expect(stored?.witnessEnvironmentId).toBe(OTHER);
+    }),
+  ),
+);
+
+it.effect("an order carried to a new project key drops its witness for machines it gains", () =>
+  withService((service, sql) =>
+    Effect.gen(function* () {
+      const old = { type: "repository", canonicalKey: "github.com/old/repo", title: "Repo" };
+      const current = { type: "repository", canonicalKey: repoProject.canonicalKey, title: "Repo" };
+      yield* service.upsert(
+        upsertInput({
+          projectId: repoProject.id,
+          shared: { excludedEnvironmentIds: [], runOn: "one" },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      yield* service.applyShared(order("2026-09-10T00:00:00.000Z", [THIRD], current));
+      yield* service.applyShared(
+        order("2026-09-11T00:00:00.000Z", [OTHER, HERE_ENVIRONMENT_ID], old, OTHER),
+      );
+      yield* sql`UPDATE scheduled_task_shared SET project_json = ${JSON.stringify(old)}`;
+      yield* service.upsert(
+        upsertInput({
+          projectId: repoProject.id,
+          shared: { excludedEnvironmentIds: [], runOn: "one" },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const stored = (yield* service.list()).projectMachineOrders?.find(
+        (entry) =>
+          entry.project.type === "repository" &&
+          entry.project.canonicalKey === repoProject.canonicalKey,
+      );
+      expect([stored?.order, stored?.witnessEnvironmentId]).toEqual([
+        [OTHER, HERE_ENVIRONMENT_ID, THIRD],
+        null,
+      ]);
     }),
   ),
 );
@@ -1593,6 +1839,192 @@ it.effect.each([
     ),
 );
 
+const VPS = "environment-vps";
+const PC = "environment-pc";
+const MAC = "environment-mac";
+const WITNESS_REVISION = "2026-09-09T12:30:00.000Z";
+
+// Two disjoint sets of copies never both make a quorum, with or without a witness.
+it.each([
+  {
+    name: "no witness, one of three",
+    members: [VPS, PC, MAC],
+    witness: null,
+    held: [VPS],
+    holds: false,
+  },
+  {
+    name: "no witness, two of three",
+    members: [VPS, PC, MAC],
+    witness: null,
+    held: [PC, MAC],
+    holds: true,
+  },
+  {
+    name: "no witness, the first of two",
+    members: [PC, MAC],
+    witness: null,
+    held: [PC],
+    holds: true,
+  },
+  {
+    name: "no witness, the second of two",
+    members: [PC, MAC],
+    witness: null,
+    held: [MAC],
+    holds: false,
+  },
+  {
+    name: "the witness alone of three",
+    members: [VPS, PC, MAC],
+    witness: VPS,
+    held: [VPS],
+    holds: true,
+  },
+  {
+    name: "the two without the witness",
+    members: [VPS, PC, MAC],
+    witness: VPS,
+    held: [PC, MAC],
+    holds: false,
+  },
+  {
+    name: "one with the witness",
+    members: [VPS, PC, MAC],
+    witness: VPS,
+    held: [VPS, MAC],
+    holds: true,
+  },
+  {
+    name: "one without the witness",
+    members: [VPS, PC, MAC],
+    witness: VPS,
+    held: [MAC],
+    holds: false,
+  },
+  {
+    name: "a witness last in the order",
+    members: [PC, MAC, VPS],
+    witness: VPS,
+    held: [VPS],
+    holds: true,
+  },
+  {
+    name: "the witness alone of four",
+    members: [VPS, PC, MAC, OTHER],
+    witness: VPS,
+    held: [VPS],
+    holds: false,
+  },
+  {
+    name: "three of four without the witness",
+    members: [VPS, PC, MAC, OTHER],
+    witness: VPS,
+    held: [PC, MAC, OTHER],
+    holds: true,
+  },
+  {
+    name: "a witness that is no member breaks no tie",
+    members: [PC, MAC],
+    witness: VPS,
+    held: [MAC, VPS],
+    holds: false,
+  },
+  {
+    name: "a machine an older order repeats votes once",
+    members: [MAC, PC, PC],
+    witness: null,
+    held: [PC],
+    holds: false,
+  },
+  {
+    name: "no members",
+    members: [],
+    witness: VPS,
+    held: [VPS],
+    holds: false,
+  },
+])("quorum: $name", ({ members, witness, held, holds }) => {
+  const ids = members as never[];
+  const quorum = (set: ReadonlyArray<string>) =>
+    ScheduledTaskService.holdsQuorum(ids, witness as never, new Set(set as never[]));
+  expect(quorum(held)).toBe(holds);
+  if (holds) expect(quorum(members.filter((id) => !held.includes(id)))).toBe(false);
+});
+
+// The VPS is always on; the PC and the Mac lose power together. With the VPS as witness, a
+// machine that reaches it runs the occurrence, and the two at home without it never do.
+it.effect.each([
+  {
+    name: "the witness runs it while both others are off",
+    order: [HERE_ENVIRONMENT_ID, PC, MAC],
+    witness: HERE_ENVIRONMENT_ID,
+    excluded: [],
+    off: [PC, MAC],
+    runs: true,
+  },
+  {
+    name: "a task that leaves the witness out runs on the Mac while the PC is off",
+    order: [VPS, PC, HERE_ENVIRONMENT_ID],
+    witness: VPS,
+    excluded: [VPS],
+    off: [PC],
+    runs: true,
+  },
+  {
+    name: "the two others without the witness run nothing",
+    order: [VPS, HERE_ENVIRONMENT_ID, MAC],
+    witness: VPS,
+    excluded: [],
+    off: [VPS],
+    runs: false,
+  },
+])("with an always-on witness: $name", ({ order: machineOrder, witness, excluded, off, runs }) =>
+  runScenario(machineOrder, unreachable(...off), (scenario) =>
+    Effect.gen(function* () {
+      if (excluded.length > 0) {
+        yield* scenario.service.upsert(
+          upsertInput({
+            shared: { excludedEnvironmentIds: excluded, runOn: "one" },
+            schedule: { type: "interval", everyMs: HOUR_MS },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+      }
+      yield* scenario.service.applyShared(
+        order(WITNESS_REVISION, machineOrder, { type: "none" }, witness),
+      );
+      yield* Ref.set(scenario.peerCopies, new Map(off.map((id) => [id, UNREACHABLE] as const)));
+      const ahead = machineOrder
+        .filter((id) => !excluded.includes(id))
+        .indexOf(HERE_ENVIRONMENT_ID);
+      if (ahead > 0) yield* fireWhenDue(scenario);
+      if (runs) {
+        yield* scenario.tick(Date.parse((yield* nextRunAtOf(scenario.sql))!) + 1_000);
+        yield* Queue.take(scenario.launches);
+        expect(yield* claimsOf(scenario.sql)).toEqual([
+          { occurrence_at: iso(DUE), holder_environment_id: HERE_ENVIRONMENT_ID },
+        ]);
+        // The witness keeps no copy of a task that leaves it out, so only claims reach it.
+        if (witness !== HERE_ENVIRONMENT_ID) {
+          expect((yield* Ref.get(scenario.peerCopies)).get(witness)).toBe(HERE_ENVIRONMENT_ID);
+        }
+        for (const call of yield* Ref.get(scenario.peerCalls)) {
+          for (const id of excluded) expect(call.peers).not.toContain(id);
+        }
+        return;
+      }
+      yield* fireWhenDue(scenario);
+      expect(yield* Queue.size(scenario.launches)).toBe(0);
+      expect(yield* claimsOf(scenario.sql)).toEqual([]);
+      expect((yield* taskOf(scenario.service))?.lastOneMachineDecision).toMatchObject({
+        ranOn: null,
+        unconfirmed: true,
+      });
+    }),
+  ),
+);
+
 // The other side of a split that cuts off the first machine, which runs nothing on its own.
 it.effect(
   "with the first machine down, the next one runs once the third machine's copy makes a majority",
@@ -1893,6 +2325,28 @@ it.effect.each([
         expect(JSON.parse(stored!.order_json)).toEqual([HERE_ENVIRONMENT_ID, ...linked].toSorted());
       }),
     ),
+);
+
+// Machines appended without being asked can't confirm the witness, so it goes; this one counts it.
+it.effect.each([
+  { name: "only this machine joins", linked: [], witness: OTHER },
+  { name: "a linked machine joins too", linked: [THIRD], witness: null },
+])("a machine adding itself to an order keeps its witness when $name", ({ linked, witness }) =>
+  runScenario(null, NO_RUN_THERE, (scenario) =>
+    Effect.gen(function* () {
+      yield* scenario.service.applyShared(
+        order("2026-09-08T00:00:00.000Z", [OTHER], { type: "none" }, OTHER),
+      );
+      yield* Ref.set(scenario.linked, linked);
+      yield* scenario.tick(DUE + 1_000);
+      yield* scenario.settled;
+      const [stored] = (yield* scenario.service.list()).projectMachineOrders ?? [];
+      expect([stored?.order, stored?.witnessEnvironmentId]).toEqual([
+        [OTHER, HERE_ENVIRONMENT_ID, ...linked],
+        witness,
+      ]);
+    }),
+  ),
 );
 
 // Age never frees a claim: a run still being claimed or started looks idle to the machines

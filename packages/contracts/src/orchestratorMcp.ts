@@ -1115,6 +1115,10 @@ const scheduledTaskMachineOrderField = {
         "With oneMachine: the order the project's machines try all its one-machine tasks in, first first. This machine's id and t3_environment_links ids. Replaces it; omit to keep it.",
     },
   ),
+  machineWitness: Schema.optional(Schema.NullOr(EnvironmentId)).annotate({
+    description:
+      "With oneMachine: an always-on machine in the machine order whose claim vote counts twice and breaks ties, so with up to three machines the project's one-machine tasks run while the others are off, also tasks that exclude it. Refused until every machine in the order runs a version with it. Null clears it; omit to keep it.",
+  }),
 };
 
 const scheduledTaskModelFields = {
@@ -1259,6 +1263,9 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   excludedMachines: Schema.optional(Schema.Array(EnvironmentId)),
   machineOrder: Schema.optional(Schema.Array(EnvironmentId)).annotate({
     description: "One-machine task: the project's machines, first to try first. Empty: none set.",
+  }),
+  machineWitness: Schema.optional(EnvironmentId).annotate({
+    description: "One-machine task: the always-on machine whose claim vote counts twice.",
   }),
   definedOn: Schema.optional(EnvironmentId).annotate({
     description: "Shared task: the machine whose save is its current definition.",
