@@ -890,7 +890,7 @@ describe("cachedTestTasks", () => {
           VITE_CACHE_PATH: NodePath.join(directory, "cache"),
           PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
         },
-        // Keep a single subprocess cap below Vitest's testTimeout while giving loaded hosts headroom.
+        // Cap a single hung subprocess while giving loaded hosts headroom.
         timeout: isWindowsHost ? 120_000 : 50_000,
       });
     const packageTest = (cwd: string, ...args: Array<string>) =>

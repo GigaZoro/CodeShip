@@ -2324,8 +2324,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   });
   if (invalidUncached.length > 0) {
     return yield* Effect.fail(
-      `check:changed: uncached test list names ${invalidUncached.join(", ")}, which is not a ` +
-        "regular file Git lists. Update uncachedTests in scripts/check-changed.ts or " +
+      `check:changed: uncached test list names entries that are not regular files Git lists: ${invalidUncached.join(", ")}. ` +
+        "Update uncachedTests in scripts/check-changed.ts or " +
         "hostUncachedTests in scripts/lib/cached-tests.ts when a listed test is renamed or removed.",
     );
   }

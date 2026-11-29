@@ -63,9 +63,19 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
       "../../node_modules/.pnpm",
     );
 
-    const storeEntries = yield* Effect.promise(() =>
-      NodeFSP.readdir(storeDir, { withFileTypes: true }).catch(() => []),
-    );
+    const isAbsentOrNotDir = (error: unknown) => {
+      const code = (error as NodeJS.ErrnoException).code;
+      return code === "ENOENT" || code === "ENOTDIR";
+    };
+
+    const storeEntries = yield* Effect.promise(async () => {
+      try {
+        return await NodeFSP.readdir(storeDir, { withFileTypes: true });
+      } catch (error) {
+        if (isAbsentOrNotDir(error)) return [];
+        throw error;
+      }
+    });
     const storeDirs = storeEntries
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
@@ -80,8 +90,9 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
           let owners: ReadonlyArray<string>;
           try {
             owners = await NodeFSP.readdir(modulesDir);
-          } catch {
-            return [] as Array<readonly [string, string]>;
+          } catch (error) {
+            if (isAbsentOrNotDir(error)) return [] as Array<readonly [string, string]>;
+            throw error;
           }
           const found: Array<readonly [string, string]> = [];
           for (const owner of owners) {
@@ -89,8 +100,9 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
               let scoped: ReadonlyArray<string>;
               try {
                 scoped = await NodeFSP.readdir(path.join(modulesDir, owner));
-              } catch {
-                continue;
+              } catch (error) {
+                if (isAbsentOrNotDir(error)) continue;
+                throw error;
               }
               for (const pkg of scoped) {
                 const name = `${owner}/${pkg}`;
@@ -122,8 +134,7 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
         try {
           raw = await NodeFSP.readFile(manifestPath, "utf8");
         } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code === "ENOENT" || code === "ENOTDIR") continue;
+          if (isAbsentOrNotDir(error)) continue;
           throw error;
         }
         const manifest = decodeManifest(raw);
