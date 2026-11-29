@@ -125,6 +125,11 @@ describe("desktop-stage-manifest", () => {
             NodePath.join(asarSrc, "apps/server/dist/bin.mjs"),
             "console.log(1);\n",
           );
+          NodeFS.mkdirSync(NodePath.join(asarSrc, "node_modules/native"), { recursive: true });
+          NodeFS.writeFileSync(
+            NodePath.join(asarSrc, "node_modules/native/addon.node"),
+            makeMachO("unsigned-addon"),
+          );
 
           const appResources = NodePath.join(unsignedDir, "T3.CodeShip.app/Contents/Resources");
           const appMacOS = NodePath.join(unsignedDir, "T3.CodeShip.app/Contents/MacOS");
@@ -133,7 +138,9 @@ describe("desktop-stage-manifest", () => {
           NodeFS.writeFileSync(NodePath.join(appMacOS, "T3.CodeShip"), makeMachO("unsigned"));
           NodeFS.writeFileSync(NodePath.join(appResources, "readme.txt"), "unchanged");
           yield* Effect.promise(() =>
-            Asar.createPackage(asarSrc, NodePath.join(appResources, "app.asar")),
+            Asar.createPackageWithOptions(asarSrc, NodePath.join(appResources, "app.asar"), {
+              unpack: "*.node",
+            }),
           );
           NodeFS.writeFileSync(
             NodePath.join(unsignedDir, "T3.CodeShip.app/Contents/Info.plist"),
@@ -144,6 +151,17 @@ describe("desktop-stage-manifest", () => {
           const manifestPath = NodePath.join(root, "unsigned-app-manifest.json");
           yield* writeUnsignedAppManifest(manifestPath, manifest);
           const reloaded = yield* readUnsignedAppManifest(manifestPath);
+
+          const brokenStage = NodePath.join(root, "broken-stage");
+          NodeFS.cpSync(unsignedDir, brokenStage, { recursive: true });
+          NodeFS.rmSync(
+            NodePath.join(
+              brokenStage,
+              "T3.CodeShip.app/Contents/Resources/app.asar.unpacked/node_modules/native/addon.node",
+            ),
+          );
+          const brokenCapture = yield* Effect.flip(captureUnsignedAppManifest(brokenStage));
+          assert.include(brokenCapture.message, "addon.node is unpacked but missing");
 
           // Copy unsigned -> signed and apply legitimate signing mutations.
           NodeFS.cpSync(unsignedDir, signedDir, { recursive: true });
@@ -181,11 +199,18 @@ describe("desktop-stage-manifest", () => {
             }),
           );
           yield* Effect.promise(() =>
-            Asar.createPackage(
+            Asar.createPackageWithOptions(
               signedAsarSrc,
               NodePath.join(signedDir, "T3.CodeShip.app/Contents/Resources/app.asar"),
+              { unpack: "*.node" },
             ),
           );
+          // codesign rewrites unpacked native modules in place, after app.asar is packed.
+          const signedAddon = NodePath.join(
+            signedDir,
+            "T3.CodeShip.app/Contents/Resources/app.asar.unpacked/node_modules/native/addon.node",
+          );
+          NodeFS.writeFileSync(signedAddon, makeMachO("signed-addon"));
           // Editing package.json changes the asar header, so electron-builder rewrites its hash in Info.plist.
           const signedInfoPlist = NodePath.join(signedDir, "T3.CodeShip.app/Contents/Info.plist");
           const signedAsar = NodePath.join(
@@ -211,10 +236,11 @@ describe("desktop-stage-manifest", () => {
             },
           });
 
-          // Tampering with JS inside app.asar must fail.
+          // Tampering with JS inside app.asar, packing an unpacked module, or replacing an
+          // unpacked module with a non-executable must fail.
           NodeFS.writeFileSync(
             NodePath.join(signedAsarSrc, "apps/server/dist/bin.mjs"),
-            "console.log(2);\n",
+            "console.log('tampered');\n",
           );
           yield* Effect.promise(() =>
             Asar.createPackage(
@@ -222,6 +248,7 @@ describe("desktop-stage-manifest", () => {
               NodePath.join(signedDir, "T3.CodeShip.app/Contents/Resources/app.asar"),
             ),
           );
+          NodeFS.writeFileSync(signedAddon, "not a binary");
           NodeFS.writeFileSync(
             signedInfoPlist,
             infoPlistFor(signedAsar, { CFBundleIdentifier: "com.evil.app" }),
@@ -243,6 +270,8 @@ describe("desktop-stage-manifest", () => {
           assert.equal(tamperedAsar._tag, "SignedAppDigestMismatchError");
           assert.include(tamperedAsar.message, "apps/server/dist/bin.mjs");
           assert.include(tamperedAsar.message, "Info.plist: changed keys other than");
+          assert.include(tamperedAsar.message, "addon.node: kind changed from unpacked to file");
+          assert.include(tamperedAsar.message, "addon.node: sha256 mismatch");
         } finally {
           NodeFS.rmSync(root, { recursive: true, force: true });
         }

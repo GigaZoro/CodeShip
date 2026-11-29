@@ -1,3 +1,7 @@
+## 2026-11-29 — macOS updates are published again
+
+- The macOS build of 2026.1129.1 still failed its signing check: signing rewrites the native modules the app keeps outside its archive, and the check compared them to their unsigned bytes. Those files are already checked on disk, where a signed program is accepted only if it stays a program, so the archive now records only that they stay unpacked. Mac updates publish again with the next release.
+
 ## 2026-11-29 — Landing-turn changes can land again, and landings record how long they hold the turn
 
 - Maintainers: the landing-turn tests pass on Windows again, so changes to `.github/scripts/landing-turn.cjs` clear the Windows check every landing runs before it pushes to `main`. Test fixtures now copy the lander's scripts together with every file they require, including the Windows process-tree script, and the tests' signal server no longer fails when Windows resets a waiting process's connection as a landing ends its process tree.

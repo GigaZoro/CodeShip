@@ -41,7 +41,13 @@ const AsarLinkEntry = Schema.Struct({
   link: Schema.String,
 });
 
-const AsarEntry = Schema.Union([AsarFileEntry, AsarLinkEntry]);
+// An unpacked entry's bytes live in app.asar.unpacked, which the file walk verifies, and codesign
+// rewrites its Mach-O files there; the asar only has to keep it unpacked.
+const AsarUnpackedEntry = Schema.Struct({
+  kind: Schema.Literal("unpacked"),
+});
+
+const AsarEntry = Schema.Union([AsarFileEntry, AsarLinkEntry, AsarUnpackedEntry]);
 
 export const UnsignedAppManifest = Schema.Struct({
   format: Schema.Literal(1),
@@ -376,6 +382,8 @@ function inspectAsarArchive(asarPath: string): {
 } {
   const entries: Record<string, typeof AsarEntry.Type> = {};
   let packageJson: string | undefined;
+  // @electron/asar caches each archive's header by path; a repack at the same path must be reread.
+  Asar.uncache(asarPath);
   const rawList = Asar.listPackage(asarPath, { isPack: false });
   const sorted = [...rawList].sort();
   for (const rawEntry of sorted) {
@@ -390,6 +398,10 @@ function inspectAsarArchive(asarPath: string): {
     }
     if ("link" in stat && typeof stat.link === "string") {
       entries[normalized] = { kind: "link", link: stat.link };
+      continue;
+    }
+    if ("unpacked" in stat && stat.unpacked === true) {
+      entries[normalized] = { kind: "unpacked" };
       continue;
     }
     const content = Asar.extractFile(asarPath, archivePath);
@@ -516,6 +528,19 @@ export const captureUnsignedAppManifest = Effect.fn(
         }
         if (isMacInfoPlistPath(item.relPath)) {
           macInfoPlist[item.relPath] = await NodeFSP.readFile(item.fullPath, "utf8");
+        }
+      }
+
+      for (const [asarRelPath, entries] of Object.entries(asarFiles)) {
+        for (const [entryPath, entry] of Object.entries(entries)) {
+          if (
+            entry.kind === "unpacked" &&
+            files[`${asarRelPath}.unpacked/${entryPath}`] === undefined
+          ) {
+            throw new Error(
+              `${asarRelPath}!/${entryPath} is unpacked but missing from ${asarRelPath}.unpacked`,
+            );
+          }
         }
       }
 
