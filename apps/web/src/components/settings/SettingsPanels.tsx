@@ -2536,12 +2536,10 @@ export function MaintenanceSettingsPanel() {
             <BackgroundActivitySettingsRow />
             <SettingScope setting="workflows-beta">
               <WorkflowsRow />
-            </SettingScope>
-            <SettingScope setting="workflow-skipped-runs">
               <WorkflowSkippedRunsRow />
             </SettingScope>
             <SettingScope setting="keep-awake-while-agents-work">
-              {({ settings, updateSettings }) => (
+              {({ settings, updateSettings, connectedEnvironments }) => (
                 <SettingsRow
                   serverScoped
                   settingKeys={["keepAwakeWhileAgentsWork"]}
@@ -2550,8 +2548,9 @@ export function MaintenanceSettingsPanel() {
                     "Stop the computer from going to sleep while agents are working, and let it sleep once they finish. Closing a laptop lid still puts it to sleep.",
                   )}
                   resetAction={
+                    connectedEnvironments.length > 0 &&
                     settings.keepAwakeWhileAgentsWork !==
-                    DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork ? (
+                      DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork ? (
                       <SettingResetButton
                         label={t("keep awake while agents work")}
                         onClick={() =>
@@ -2576,7 +2575,7 @@ export function MaintenanceSettingsPanel() {
                 />
               )}
             </SettingScope>
-            <SettingScope setting="agent-feedback">
+            <SettingScope setting="agent-feedback" requires={["agentFeedback"]}>
               <AgentFeedbackRow />
             </SettingScope>
             <AutomatedStartMemoryGuardRow />

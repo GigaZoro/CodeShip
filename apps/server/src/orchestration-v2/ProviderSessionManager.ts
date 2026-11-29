@@ -363,6 +363,14 @@ export interface ProviderSessionManagerV2Shape {
   readonly prepareDetachForUpdate: (
     providerSessionId: string,
   ) => Effect.Effect<SessionDetachPreparation | undefined>;
+  /**
+   * Waits until the session's first `emittedEvents` events are stored. False when a subscriber
+   * could not store them; true at once when the session is gone, since nothing is left to store.
+   */
+  readonly awaitEventsStored: (input: {
+    readonly providerSessionId: ProviderSessionId;
+    readonly emittedEvents: number;
+  }) => Effect.Effect<boolean>;
 }
 
 export interface SessionDetachPreparation {
@@ -3988,6 +3996,28 @@ export const layerWithOptions = (
         );
       });
 
+      // The pump has handled the first `emitted` events, and every subscriber has stored what it got.
+      const awaitEntryEventsStored = Effect.fn("ProviderSessionManager.awaitEntryEventsStored")(
+        function* (entry: LiveSessionEntry, emitted: number) {
+          yield* SubscriptionRef.changes(entry.handledEvents).pipe(
+            Stream.takeUntil((handled) => handled >= emitted),
+            Stream.runDrain,
+          );
+          const barriers = yield* Effect.forEach(
+            (yield* Ref.get(entry.eventSubscribers)).values(),
+            (queue) =>
+              Effect.gen(function* () {
+                const passed = yield* Deferred.make<boolean>();
+                const queued = yield* Queue.offer(queue, { type: "barrier", passed });
+                if (!queued) yield* Deferred.succeed(passed, true);
+                return passed;
+              }),
+          );
+          const passed = yield* Effect.forEach(barriers, Deferred.await);
+          return !passed.includes(false);
+        },
+      );
+
       const prepareDetachForUpdate: ProviderSessionManagerV2Shape["prepareDetachForUpdate"] =
         Effect.fn("ProviderSessionManager.prepareDetachForUpdate")(function* (providerSessionId) {
           const entry = (yield* Ref.get(sessions)).get(
@@ -3997,22 +4027,7 @@ export const layerWithOptions = (
           if (entry === undefined || drainForDetach === undefined) return undefined;
           const drain = Effect.gen(function* () {
             const emitted = yield* drainForDetach;
-            yield* SubscriptionRef.changes(entry.handledEvents).pipe(
-              Stream.takeUntil((handled) => handled >= emitted),
-              Stream.runDrain,
-            );
-            const barriers = yield* Effect.forEach(
-              (yield* Ref.get(entry.eventSubscribers)).values(),
-              (queue) =>
-                Effect.gen(function* () {
-                  const passed = yield* Deferred.make<boolean>();
-                  const queued = yield* Queue.offer(queue, { type: "barrier", passed });
-                  if (!queued) yield* Deferred.succeed(passed, true);
-                  return passed;
-                }),
-            );
-            const passed = yield* Effect.forEach(barriers, Deferred.await);
-            if (passed.includes(false)) {
+            if (!(yield* awaitEntryEventsStored(entry, emitted))) {
               return yield* new ProviderSessionDetachDrainError({
                 providerSessionId: entry.runtime.providerSessionId,
               });
@@ -4020,6 +4035,14 @@ export const layerWithOptions = (
           });
           return { threadIds: [...entry.attachedThreadIds], drain };
         });
+
+      const awaitEventsStored: ProviderSessionManagerV2Shape["awaitEventsStored"] = Effect.fn(
+        "ProviderSessionManager.awaitEventsStored",
+      )(function* (input) {
+        const entry = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
+        if (entry === undefined) return true;
+        return yield* awaitEntryEventsStored(entry, input.emittedEvents);
+      });
 
       // Shutdown must fit the launcher's 5 s deadline with up to 15 sessions.
       const sessionScopes = yield* Scope.make("parallel");
@@ -4069,6 +4092,7 @@ export const layerWithOptions = (
       return ProviderSessionManagerV2.of({
         shutdown,
         prepareDetachForUpdate,
+        awaitEventsStored,
         reserveIdleCredentialBinding,
         open: (input) =>
           sessionOpen

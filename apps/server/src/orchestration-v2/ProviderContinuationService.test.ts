@@ -28,6 +28,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
 const threadId = ThreadId.make("thread-provider-continuation");
@@ -95,6 +96,10 @@ const makeGuard = Effect.fnUntraced(function* (completed?: Deferred.Deferred<voi
   };
 });
 
+const layerSessions = Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+  awaitEventsStored: () => Effect.succeed(true),
+});
+
 function layerTest(input: {
   readonly dispatched: Queue.Queue<unknown>;
   readonly getThreadRecords: () => Effect.Effect<OrchestrationV2ThreadProjection>;
@@ -110,13 +115,103 @@ function layerTest(input: {
   });
   const layerWorker = ProviderContinuationService.layer.pipe(
     Layer.provide(
-      Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+      Layer.mergeAll(
+        IdAllocator.layer,
+        ProviderContinuationRequests.layer,
+        layerThreads,
+        layerSessions,
+      ),
     ),
   );
   return Layer.merge(ProviderContinuationRequests.layer, layerWorker);
 }
 
+const layerSlowStore = (
+  dispatched: Queue.Queue<unknown>,
+  awaitEventsStored: ProviderSessionManager.ProviderSessionManagerV2Shape["awaitEventsStored"],
+) => {
+  const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+    getThreadRecords: () => Effect.succeed(projection),
+    dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+  });
+  const layerWorker = ProviderContinuationService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        IdAllocator.layer,
+        ProviderContinuationRequests.layer,
+        layerThreads,
+        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ awaitEventsStored }),
+      ),
+    ),
+  );
+  return Layer.merge(ProviderContinuationRequests.layer, layerWorker);
+};
+const emittingSessionId = ProviderSessionId.make("provider-session-continuation-emitting");
+
 describe("ProviderContinuationService", () => {
+  it.effect("dispatches a wake only after the events emitted before it are stored", () =>
+    Effect.gen(function* () {
+      const dispatched = yield* Queue.unbounded<unknown>();
+      const asked = yield* Deferred.make<{
+        readonly providerSessionId: ProviderSessionId;
+        readonly emittedEvents: number;
+      }>();
+      const stored = yield* Deferred.make<boolean>();
+      yield* Effect.gen(function* () {
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        yield* requests.offer({
+          ...request(),
+          emittedEvents: { providerSessionId: emittingSessionId, count: 7 },
+        });
+        assert.deepEqual(yield* Deferred.await(asked), {
+          providerSessionId: emittingSessionId,
+          emittedEvents: 7,
+        });
+        yield* Effect.yieldNow;
+        assert.equal(yield* Queue.size(dispatched), 0, "the wake waits for slow event storage");
+
+        yield* Deferred.succeed(stored, true);
+        const command = (yield* Queue.take(dispatched)) as { readonly type: string };
+        assert.equal(command.type, "message.dispatch");
+      }).pipe(
+        Effect.provide(
+          layerSlowStore(dispatched, (input) =>
+            Deferred.succeed(asked, input).pipe(Effect.andThen(Deferred.await(stored))),
+          ),
+        ),
+        Effect.scoped,
+      );
+    }),
+  );
+
+  it.effect("dispatches a wake anyway once storing its earlier events times out", () =>
+    Effect.gen(function* () {
+      const dispatched = yield* Queue.unbounded<unknown>();
+      const asked = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        yield* requests.offer({
+          ...request(),
+          emittedEvents: { providerSessionId: emittingSessionId, count: 3 },
+        });
+        yield* Deferred.await(asked);
+        yield* Effect.yieldNow;
+        assert.equal(yield* Queue.size(dispatched), 0);
+
+        yield* TestClock.adjust(ProviderContinuationService.EMITTED_EVENTS_STORE_TIMEOUT);
+        const command = (yield* Queue.take(dispatched)) as { readonly type: string };
+        assert.equal(command.type, "message.dispatch");
+      }).pipe(
+        Effect.provide(
+          layerSlowStore(dispatched, () =>
+            Deferred.succeed(asked, undefined).pipe(Effect.andThen(Effect.never)),
+          ),
+        ),
+        Effect.scoped,
+      );
+    }),
+  );
+
   it.effect("recovers an unaccepted persisted steer using the same delivery identity", () =>
     Effect.gen(function* () {
       const dispatched = yield* Queue.unbounded<unknown>();
@@ -289,7 +384,12 @@ describe("ProviderContinuationService", () => {
         });
         const layerWorker = ProviderContinuationService.layer.pipe(
           Layer.provide(
-            Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+            Layer.mergeAll(
+              IdAllocator.layer,
+              ProviderContinuationRequests.layer,
+              layerThreads,
+              layerSessions,
+            ),
           ),
         );
 
@@ -353,7 +453,12 @@ describe("ProviderContinuationService", () => {
         });
         const layerWorker = ProviderContinuationService.layer.pipe(
           Layer.provide(
-            Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+            Layer.mergeAll(
+              IdAllocator.layer,
+              ProviderContinuationRequests.layer,
+              layerThreads,
+              layerSessions,
+            ),
           ),
         );
 
@@ -412,7 +517,12 @@ describe("ProviderContinuationService", () => {
       });
       const layerWorker = ProviderContinuationService.layer.pipe(
         Layer.provide(
-          Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+          Layer.mergeAll(
+            IdAllocator.layer,
+            ProviderContinuationRequests.layer,
+            layerThreads,
+            layerSessions,
+          ),
         ),
       );
       yield* Effect.gen(function* () {
@@ -456,7 +566,12 @@ describe("ProviderContinuationService", () => {
         });
         const layerWorker = ProviderContinuationService.layer.pipe(
           Layer.provide(
-            Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+            Layer.mergeAll(
+              IdAllocator.layer,
+              ProviderContinuationRequests.layer,
+              layerThreads,
+              layerSessions,
+            ),
           ),
         );
 
@@ -503,7 +618,12 @@ describe("ProviderContinuationService", () => {
         });
         const layerWorker = ProviderContinuationService.layer.pipe(
           Layer.provide(
-            Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+            Layer.mergeAll(
+              IdAllocator.layer,
+              ProviderContinuationRequests.layer,
+              layerThreads,
+              layerSessions,
+            ),
           ),
         );
 

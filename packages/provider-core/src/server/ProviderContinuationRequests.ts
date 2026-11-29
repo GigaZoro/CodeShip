@@ -21,6 +21,14 @@ export interface ProviderContinuationRequest {
   /** The session whose CLI started a buffered wake; a refused wake ends only that session. */
   readonly providerSessionId?: ProviderSessionId;
   readonly driver: ProviderDriverKind;
+  /**
+   * How many events the session had emitted when it asked. The dispatch first waits until they
+   * are stored, so the run it starts follows what led to it, such as a subagent's end.
+   */
+  readonly emittedEvents?: {
+    readonly providerSessionId: ProviderSessionId;
+    readonly count: number;
+  };
   readonly detail: string | null;
   readonly notification?: OrchestrationV2Notification;
   readonly delegatedCompletion?: {

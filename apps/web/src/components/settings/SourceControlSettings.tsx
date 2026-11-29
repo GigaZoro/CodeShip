@@ -600,17 +600,29 @@ function SourceControlDiscoverySections() {
           onScan={handleScan}
         />
       )}
-      <SettingScope setting="issue-trackers">
-        {({ environment: trackerEnvironment }) =>
-          trackerEnvironment?.connection.phase === "connected" ? (
-            <IssueTrackerSettings
-              key={trackerEnvironment.environmentId}
-              environmentId={trackerEnvironment.environmentId}
-            />
-          ) : null
-        }
-      </SettingScope>
     </>
+  );
+}
+
+/** Its own scope, beside source control's, so a disconnected machine still leaves the pill to switch. */
+function ScopedIssueTrackerSettings() {
+  return (
+    <SettingScope setting="issue-trackers">
+      {({ environment }) =>
+        environment?.connection.phase === "connected" ? (
+          <IssueTrackerSettings
+            key={environment.environmentId}
+            environmentId={environment.environmentId}
+          />
+        ) : (
+          <SettingsSection id={searchableSetting("issue-trackers").id} title={t("Issue trackers")}>
+            <p className="px-4 py-3 text-sm text-muted-foreground">
+              {t("Connect this machine to manage its issue trackers.")}
+            </p>
+          </SettingsSection>
+        )
+      }
+    </SettingScope>
   );
 }
 
@@ -621,6 +633,7 @@ export function SourceControlSettingsPanel() {
       <SettingScope setting="source-control">
         <SourceControlDiscoverySections />
       </SettingScope>
+      <ScopedIssueTrackerSettings />
       <SourceControlWritingSettingsSection />
       <SettingsSection id="source-control-sync" title={t("Fetching & links")}>
         <SettingsRow

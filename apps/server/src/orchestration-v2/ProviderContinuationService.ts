@@ -13,6 +13,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import type * as Orchestrator from "./Orchestrator.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
   isUndeliveredMailboxSteer,
@@ -20,6 +21,8 @@ import {
 } from "./NotificationMailbox.ts";
 
 const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
+// A stuck ingestor delays a wake by this much at most, and never blocks it.
+export const EMITTED_EVENTS_STORE_TIMEOUT = "5 seconds";
 
 function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
   const taskList = taskIds.join(", ");
@@ -66,6 +69,7 @@ export const layer = Layer.effectDiscard(
     const ids = yield* IdAllocator.IdAllocatorV2;
     const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const threads = yield* ThreadManagementService.ThreadManagementService;
+    const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const retryAttempts = yield* Ref.make(new Map<string, number>());
     const continuations = yield* KeyedLock.makeRunner<ThreadId>();
 
@@ -133,8 +137,30 @@ export const layer = Layer.effectDiscard(
       },
     );
 
+    // Only this worker's fiber waits here, never the event pump or a subscriber that stores events.
+    const awaitEmittedEventsStored = Effect.fn(
+      "ProviderContinuationService.awaitEmittedEventsStored",
+    )(function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
+      const emitted = request.emittedEvents;
+      if (emitted === undefined) return;
+      const stored = yield* sessions
+        .awaitEventsStored({
+          providerSessionId: emitted.providerSessionId,
+          emittedEvents: emitted.count,
+        })
+        .pipe(Effect.timeoutOption(EMITTED_EVENTS_STORE_TIMEOUT));
+      if (Option.isSome(stored) && stored.value) return;
+      yield* Effect.logWarning("orchestration-v2.provider-continuation.emitted-events-unstored", {
+        threadId: request.threadId,
+        providerThreadId: request.providerThreadId,
+        providerSessionId: emitted.providerSessionId,
+        timedOut: Option.isNone(stored),
+      });
+    });
+
     const dispatchContinuation = Effect.fn("ProviderContinuationService.dispatchContinuation")(
       function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
+        yield* awaitEmittedEventsStored(request);
         const projection = yield* threads.getThreadRecords(
           request.threadId,
           ["messages", "runs", "providerTurns"],

@@ -140,6 +140,7 @@ function layerExecutorFor(input: {
         subscribePromptSuggestion: () => Stream.empty,
         releaseIfSilent: () => Effect.die("unused releaseIfSilent"),
         prepareDetachForUpdate: () => Effect.die("unused prepareDetachForUpdate"),
+        awaitEventsStored: () => Effect.die("unused awaitEventsStored"),
       }),
     ),
     Layer.succeed(

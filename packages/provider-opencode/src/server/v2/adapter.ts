@@ -929,8 +929,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         if (sessionId == null) return effect;
         return sessionGates.withLock(sessionId, effect);
       };
+    // A wake names this count, so its run starts only after the events that led to it are stored.
+    let emittedEvents = 0;
     const emit = (event: ProviderAdapter.ProviderAdapterV2Event) =>
-      Queue.offer(events, event).pipe(Effect.asVoid);
+      Queue.offer(events, event).pipe(
+        Effect.map((offered) => {
+          if (offered) emittedEvents += 1;
+        }),
+      );
     const ownerOf = (sessionId: string) => childOwners.get(sessionId) ?? threads.get(sessionId);
     const markUnsettled = (state: ThreadState) => {
       state.unsettled = true;
@@ -2396,6 +2402,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         threadId: route,
         providerThreadId: state.providerThread.id,
         driver,
+        emittedEvents: { providerSessionId: input.providerSessionId, count: emittedEvents },
         detail: wake.detail,
         messageId: wake.messageId,
         ...(notification === null ? {} : { notification }),
