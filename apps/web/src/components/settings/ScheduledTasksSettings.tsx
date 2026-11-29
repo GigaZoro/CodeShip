@@ -2161,7 +2161,7 @@ function ScheduledTaskRow({
                   </MenuSubTrigger>
                   <MenuSubPopup>
                     <ScheduledTaskPlacementRadioGroup
-                      task={task}
+                      tasks={[task]}
                       onChange={(placement) => void setPlacement(environmentId, [task], placement)}
                     />
                   </MenuSubPopup>
@@ -2399,7 +2399,7 @@ function SharedScheduledTaskRow({
                   </MenuSubTrigger>
                   <MenuSubPopup>
                     <ScheduledTaskPlacementRadioGroup
-                      task={placeable[0]!.task}
+                      tasks={placeable.map((copy) => copy.task)}
                       onChange={(placement) =>
                         void Promise.all(
                           placeable.map((copy) =>

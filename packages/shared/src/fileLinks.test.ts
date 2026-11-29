@@ -111,9 +111,12 @@ describe("parseFileUrlHref", () => {
     expect(parseFileUrlHref("file:///c%3A/Users/x/shot.png")?.path).toBe("/c%3A/Users/x/shot.png");
   });
 
-  it.each(["https://example.com/a.ts", "file://%", "/Users/julius/a.ts"])("rejects %s", (href) => {
-    expect(parseFileUrlHref(href)).toBeNull();
-  });
+  it.each(["https://example.com/a.ts", "file://%", "/Users/julius/a.ts", "d:alert(1)", "C:/a.ts"])(
+    "rejects %s",
+    (href) => {
+      expect(parseFileUrlHref(href)).toBeNull();
+    },
+  );
 
   it("rejects one-letter schemes that Chromium on Windows reads as drive letters", () => {
     const NativeURL = URL;

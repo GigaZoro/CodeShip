@@ -127,6 +127,18 @@ push without new notes before building installers. The GitHub
 release uses the same notes, adding all entries since the previous published release
 when several pushes were combined. Rebuilding the same source uses its latest entry.
 
+## Landing metrics
+
+`node scripts/landing-metrics.ts` reads this clone's landing records (`t3-landing/landings.jsonl` and the rotated `landings.1.jsonl` in `git rev-parse --git-common-dir`, described in [Landing on main](./development.md#landing-on-main)) and prints one row per UTC day. It only reads. `--days <n>` keeps the newest days, and `--file <path>` reads another machine's copied file.
+
+`--json` prints the same report for a daily task to post; it carries no branch, commit, path or machine name. Tasks that tune the landing cap or batch landings read this shape, so a field changes meaning or goes away only with a new `schema` number:
+
+- `schema` (1), `skippedLines` (lines that were not a schema-1 record), and `days`, oldest first.
+- Each day: `date` (UTC, `YYYY-MM-DD`), `attempts` (every `land` run), `landings` (`status: "landed"`), `attemptMinutes` (their summed duration).
+- `failedChecks`: `attempts` and `minutes` of runs that ended in `check-failed` or `windows-check-failed`, and `share`, their time over all attempts' time from unrounded durations, 0 to 1 (null when no run took time).
+- `speculative`: `ran` (runs that started a speculative pre-check), `reused`, and `rate` (null when none ran).
+- `phases`: for `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck` and `leaseHold`, the `count` of runs that had the phase and its nearest-rank `p50Ms` and `p90Ms` (null when none had it). `leaseHold`, the time a lander holds main's turn, has count 0 until the landing record times it (AB#8435).
+
 ## Every push to `main` releases
 
 Every push to `main` on the fork publishes a signed desktop release (`.github/workflows/release-fork.yml`) so installed apps offer it through the update button. Add no path filters, approval steps or other conditions that let a push skip it; a manual `workflow_dispatch` run is only an extra way to set a version.

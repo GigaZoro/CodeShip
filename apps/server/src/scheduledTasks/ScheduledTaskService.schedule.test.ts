@@ -960,6 +960,22 @@ it.effect.each([
           accountsWithRoom: () => Effect.succeed([]),
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
+          usableAllowances: () =>
+            Effect.succeed({
+              nowMs: 0,
+              accounts: [],
+              usableAccounts: [],
+              distinctEntitlements: [],
+              byDriver: new Map(),
+              overall: {
+                usableNow: false,
+                usableAccountIds: [],
+                earliestReported: null,
+                earliestEstimated: null,
+                unknownRecoveryAccountIds: [],
+                earliestKnown: null,
+              },
+            }),
           threadLimitStand: () => Effect.succeed(null),
           route: (input) => Effect.succeed({ selection: input.selection, move: null }),
           failoverLaunch: (input) =>
@@ -1487,9 +1503,18 @@ it.effect.each([
           "scheduled",
           iso(at),
         );
+      // An occurrence whose origin is lost still serves a demand: the one its launch key names.
+      const [lost] = yield* sql<{ run_id: string }>`
+        SELECT run_id FROM scheduled_task_runs WHERE task_id = ${task.id} AND outcome <> 'skipped'
+        ORDER BY started_at LIMIT 1`;
       expect(demands).toEqual([
         legacy
-          ? null
+          ? originalDemandId(
+              "scheduled-task",
+              HERE_ENVIRONMENT_ID,
+              task.id,
+              lost!.run_id.replace(/:catch_up$/, ":scheduled"),
+            )
           : demand(
               probe === "reschedule" ? retry : probe === "superseded" ? "2026-11-10T07:00Z" : first,
             ),
@@ -1691,6 +1716,91 @@ it.effect.each([
         yield* resumed.pipe(Effect.provide(layer));
       }
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("gives every interval, one-time, run-now and bound occurrence a demand of its own", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+    const sent: Array<{
+      readonly title: string;
+      readonly messageId: string;
+      readonly demandId: string | null | undefined;
+    }> = [];
+    const layer = runHistoryLayer(
+      (input) =>
+        Effect.sync(() => {
+          sent.push({
+            title: input.title,
+            messageId: input.initialMessage?.messageId ?? "",
+            demandId: input.initialMessage?.demandId,
+          });
+          return { threadId: ThreadId.make("thread-demand"), resumed: false } as never;
+        }),
+      undefined,
+      undefined,
+      undefined,
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        sendToThread: (input) =>
+          Effect.sync(() => {
+            sent.push({ title: "Bound", messageId: input.messageId, demandId: input.demandId });
+            return {} as never;
+          }),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const upsert = (title: string, overrides: Record<string, unknown>) =>
+        Effect.flatMap(historyTask(title, overrides), (input) =>
+          service.upsert(input, ScheduledTaskService.CHANGED_IN_APP),
+        ).pipe(Effect.map(({ task }) => task));
+      const interval = yield* upsert("Interval", {
+        schedule: { type: "interval", everyMs: 60_000 },
+      });
+      const once = yield* upsert("Once", {
+        schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+      });
+      const bound = yield* upsert("Bound", {
+        schedule: { type: "interval", everyMs: 60_000 },
+        threadId: "bound",
+      });
+      const ran = yield* service.subscribeList().pipe(
+        Stream.filter(({ tasks }) =>
+          [interval, once, bound].every(
+            (task) => tasks.find((entry) => entry.id === task.id)?.lastRunStatus === "succeeded",
+          ),
+        ),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("65 seconds");
+      yield* Fiber.join(ran);
+      yield* service.runNow({ id: interval.id });
+
+      const ids = new Map([
+        ["Interval", interval.id],
+        ["Once", once.id],
+        ["Bound", bound.id],
+      ]);
+      expect(sent.map((entry) => entry.title).toSorted()).toEqual([
+        "Bound",
+        "Interval",
+        "Interval",
+        "Once",
+      ]);
+      // A replayed command names the same message, so it serves the same demand.
+      for (const entry of sent) {
+        expect(entry.demandId).toBe(
+          originalDemandId(
+            "scheduled-task",
+            HERE_ENVIRONMENT_ID,
+            ids.get(entry.title)!,
+            entry.messageId.replace(/^scheduled-task-message:/, ""),
+          ),
+        );
+      }
+      expect(new Set(sent.map((entry) => entry.demandId)).size).toBe(sent.length);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect(

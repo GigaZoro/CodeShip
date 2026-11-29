@@ -9,6 +9,8 @@ const POSITION_SUFFIX_CAPTURE_PATTERN = /:(\d+)(?::(\d+)|-(\d+))?$/;
 
 const POSITION_HASH_PATTERN = /^#L(\d+)(?:C(\d+)|-L?(\d+))?$/i;
 
+const FILE_SCHEME_PATTERN = /^file:/i;
+
 /**
  * Keeps paths percent-encoded to avoid double decoding. `localhost` and `localHostname` (the
  * machine the path lives on) are local authorities; any other becomes a UNC share.
@@ -18,9 +20,8 @@ export function parseFileUrlHref(
   localHostname?: string,
 ): { readonly path: string; readonly hash: string } | null {
   // Chromium on Windows parses any one-letter scheme as a drive letter
-  // (`new URL("d:x")` is `file:///D:/x`), so the protocol check alone would turn
-  // such links into file links only on Windows.
-  if (!href.trim().toLowerCase().startsWith("file:")) return null;
+  // (`new URL("d:x")` is `file:///D:/x`), so only an authored `file:` counts.
+  if (!FILE_SCHEME_PATTERN.test(href.trim())) return null;
   try {
     const parsed = new URL(href);
     if (parsed.protocol.toLowerCase() !== "file:") return null;

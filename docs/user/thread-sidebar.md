@@ -82,8 +82,10 @@ sidebar's project and machine scope. The list goes away once you start typing.
 
 On web and desktop, notices that need nothing from you, such as a slow request, a machine that
 answered again or a clone in progress, go to **Background notices** at the top of the sidebar
-instead of popping up. A dot on its button marks notices you have not opened yet. A clone that
-stalls, finishes or fails still shows as a pop-up, and so does anything you can act on or undo.
+instead of popping up. A dot on its button marks notices you have not opened yet, and those
+notices read **New** in the list. Ongoing notices stay at the top; **Clear resolved** hides the
+rest. A clone that stalls, finishes or fails still shows as a pop-up, and so does anything you can
+act on or undo.
 
 The same message from the same place within a minute updates the open pop-up with a count
 instead of stacking another one. **Settings > Diagnostics > Recent notices** lists which parts of

@@ -2,6 +2,7 @@ import {
   isThreadStalled,
   resolveProjectThreadState,
   resolveThreadStatus,
+  threadWaitingOnCount,
   THREAD_LIST_STATUS_LABELS,
   type ProjectThreadState,
 } from "@t3tools/client-runtime/state/thread-status";
@@ -884,7 +885,11 @@ function ProjectCardView(props: { card: ProjectCard; handlers: ProjectCardHandle
   const preview = capSidebarFolderThreads(
     card.threads,
     PROJECT_CARD_PREVIEW_COUNT,
-    (thread) => handlers.stateOf(thread) !== "quiet",
+    // An unread finished run folds like a quiet one; every scheduled run ends unread.
+    (thread) => {
+      const state = handlers.stateOf(thread);
+      return state === "attention" || state === "working";
+    },
   );
   const rows = showingAll ? card.threads : preview.visible;
   const archived = card.group.archived;
@@ -971,6 +976,7 @@ function ProjectThreadRow(props: {
     goalActive: thread.goal?.status === "active",
     isWoke: props.woke,
     isUnread: props.state === "done",
+    waitingOn: threadWaitingOnCount(thread),
     stalled: stall !== null,
   });
   return (

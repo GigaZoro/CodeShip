@@ -2,6 +2,7 @@ import type { ToastManager } from "@base-ui/react/toast";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  activityLogEntries,
   NOTICE_COALESCE_WINDOW_MS,
   NOTICE_LOG_CAPACITY,
   createNoticeLog,
@@ -266,6 +267,34 @@ describe("withNoticeLog", () => {
       NOTICE_LOG_CAPACITY,
       "open",
     ]);
+  });
+});
+
+describe("activityLogEntries", () => {
+  it("lists ongoing entries first, newest first, and hides what Clear resolved cleared", () => {
+    const { log, manager, advance, clock } = setup();
+    const quiet = (title: string, id?: string) =>
+      manager.add({ ...(id ? { id } : {}), title, data: { source: "slow-rpc", quiet: true } });
+    const titles = () => activityLogEntries(log.getSnapshot()).map((record) => record.title);
+
+    quiet("Cloning", "clone");
+    advance(1_000);
+    manager.close(quiet("Recovered"));
+    advance(1_000);
+    quiet("Slow");
+    manager.add({ title: "Toast", data: { source: "guide-run" } });
+    expect(titles()).toEqual(["Slow", "Cloning", "Recovered"]);
+
+    log.clearEnded();
+    // Ends in the same wall-clock millisecond as the clear, and after the wall clock stepped back.
+    clock.wall -= 5_000;
+    clock.mono += 3_000;
+    manager.close("clone");
+    expect(titles()).toEqual(["Slow", "Cloning"]);
+    // Measured on the monotonic clock, so the wall-clock step does not shorten it.
+    expect(log.get("clone")?.durationMs).toBe(5_000);
+    // Diagnostics still sees what the popover hides.
+    expect(summarizeNoticeEmitters(log.getSnapshot())[0]?.logged).toBe(3);
   });
 });
 

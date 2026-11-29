@@ -139,6 +139,10 @@ const CAPTURE_PAGE_RETRY_ATTEMPTS = 3;
 const CAPTURE_PAGE_RETRY_DELAY_MS = 120;
 const CAPTURE_PAGE_ATTEMPT_TIMEOUT_MS = 1_000;
 const BUSY_PAGE_PROBE_MS = 1_000;
+// Chromium can drop a guest's debugger as soon as it attaches, such as while the guest closes;
+// Electron reports every drop as "target closed", so only a count tells that apart from a blip.
+const DEBUGGER_REATTACH_LIMIT = 3;
+const DEBUGGER_REATTACH_WINDOW_MS = 10_000;
 const PICTURE_IN_PICTURE_INITIAL_WIDTH = 480;
 const PICTURE_IN_PICTURE_INITIAL_HEIGHT = 320;
 const PICTURE_IN_PICTURE_MIN_WIDTH = 240;
@@ -592,6 +596,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     new Set(),
   );
   const pickSessionsRef = yield* Ref.make<ReadonlyMap<string, PickSession>>(new Map());
+  /** Recent reattaches after Chromium dropped a guest's debugger, by webContents id. */
+  const debuggerReattaches = new Map<number, ReadonlyArray<number>>();
   const controlSessionsRef = yield* SynchronizedRef.make<
     ReadonlyMap<number, BrowserControlSession>
   >(new Map());
@@ -1013,6 +1019,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       }),
     ]);
     if (control) yield* releaseControlSession(control, closedServerTab);
+    // A session already dropped may have been announced after its release; a closed tab still ends.
+    else if (closedServerTab) browserHost.detach(closedServerTab);
   });
 
   // Closes a session already removed from `controlSessionsRef`. The server can
@@ -2117,6 +2125,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     });
     wc.once("destroyed", () => {
       guestLoadFailures.delete(webContentsId);
+      debuggerReattaches.delete(webContentsId);
       runFork(
         Effect.gen(function* () {
           yield* hideDestroyedGuest(webContentsId);
@@ -2582,27 +2591,38 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       if (beforeAttach?.webContentsId !== wc.id) return;
       const control = yield* ensureControlSession(wc);
       if (beforeAttach.serverTab) yield* listenToBrowserHost;
-      const afterAttach = (yield* SynchronizedRef.get(tabsRef)).get(tabId);
+      // Announced inside the tabs lock, so a tab closing meanwhile cannot stay attached in the host,
+      // and only while this session is still current: a dropped one was already released.
+      const { live, current: afterAttach } = yield* SynchronizedRef.modifyEffect(tabsRef, (tabs) =>
+        SynchronizedRef.get(controlSessionsRef).pipe(
+          Effect.map((sessions) => {
+            const current = tabs.get(tabId);
+            const live = sessions.get(wc.id) === control;
+            if (live && current?.webContentsId === wc.id && current.serverTab) {
+              browserHost.attach(current.serverTab, {
+                webContents: wc,
+                debugger: control.debugger,
+                cookiesCleared: () => runPromise(browserSession.cookiesCleared(wc.session)),
+                annotating: () => Ref.getUnsafe(pickSessionsRef).has(tabId),
+              });
+              // CDP cannot recover a failure that happened before it attached.
+              const { navStatus } = current;
+              if (navStatus.kind === "LoadFailed") {
+                browserHost.loadFailed(current.serverTab, {
+                  url: navStatus.url,
+                  code: navStatus.code,
+                  description: navStatus.description,
+                });
+              }
+            }
+            return [{ live, current }, tabs] as const;
+          }),
+        ),
+      );
+      if (!live) return;
       if (afterAttach?.webContentsId !== wc.id) {
         yield* detachControlSession(wc.id);
         return;
-      }
-      if (afterAttach.serverTab) {
-        browserHost.attach(afterAttach.serverTab, {
-          webContents: wc,
-          debugger: control.debugger,
-          cookiesCleared: () => runPromise(browserSession.cookiesCleared(wc.session)),
-          annotating: () => Ref.getUnsafe(pickSessionsRef).has(tabId),
-        });
-        // CDP cannot recover a failure that happened before it attached.
-        const { navStatus } = afterAttach;
-        if (navStatus.kind === "LoadFailed") {
-          browserHost.loadFailed(afterAttach.serverTab, {
-            url: navStatus.url,
-            code: navStatus.code,
-            description: navStatus.description,
-          });
-        }
       }
       if (afterAttach.colorScheme !== "system") {
         yield* attemptPromise({ operation: "applyColorScheme", tabId, webContentsId: wc.id }, () =>
@@ -2639,6 +2659,22 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       if (wc.isDestroyed()) return;
       const tabId = yield* tabIdForWebContents(wc.id);
       if (tabId === null) return;
+      const now = yield* Clock.currentTimeMillis;
+      const recent = (debuggerReattaches.get(wc.id) ?? []).filter(
+        (at) => now - at < DEBUGGER_REATTACH_WINDOW_MS,
+      );
+      if (recent.length >= DEBUGGER_REATTACH_LIMIT) {
+        debuggerReattaches.set(wc.id, recent);
+        yield* Effect.logWarning(
+          "Preview guest debugger keeps detaching; stopped reattaching it.",
+          {
+            webContentsId: wc.id,
+            tabId,
+          },
+        );
+        return;
+      }
+      debuggerReattaches.set(wc.id, [...recent, now]);
       yield* restoreControlSession(tabId, wc);
     },
     (recover) => Effect.ignore(recover),

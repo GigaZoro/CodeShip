@@ -127,6 +127,8 @@ function sharedCopyOf(task: ScheduledTask): ScheduledTaskSharedCopy | null {
       ? {}
       : { group: task.group, pausedWithGroup: task.pausedWithGroup === true }),
     ...(task.changedBy === undefined ? {} : { changedBy: task.changedBy }),
+    // A machine that creates its copy shows it where the sender does, not at its own default.
+    ...(task.placement === undefined ? {} : { placement: task.placement }),
   };
 }
 

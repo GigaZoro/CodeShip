@@ -25,6 +25,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { UpdateDrain } from "../cloud/updateDrain.ts";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -462,6 +463,27 @@ it.effect(
         );
         const cleared = yield* taskOf(service);
         expect([cleared?.runCondition, cleared?.description]).toEqual([null, null]);
+      }),
+    ),
+);
+
+it.effect(
+  "a new copy shows where the sender shows it, and a later copy keeps this machine's place",
+  () =>
+    withService((service) =>
+      Effect.gen(function* () {
+        yield* service.applyShared(copy("2026-09-10T00:00:00.000Z", { placement: "none" }));
+        expect((yield* taskOf(service))?.placement).toBe("none");
+        yield* service.setPlacement({
+          ids: ["scheduled-task:shared" as ScheduledTaskId],
+          placement: "pinned",
+        });
+        yield* service.applyShared(copy("2026-09-11T00:00:00.000Z", { placement: "chat" }));
+        expect((yield* taskOf(service))?.placement).toBe("pinned");
+        const relayed = yield* service.sharedCopies("environment-recipient" as never, {
+          recordPuller: false,
+        });
+        expect(relayed.tasks[0]?.placement).toBe("pinned");
       }),
     ),
 );
@@ -1229,10 +1251,16 @@ it.effect(
     runScenario([HERE_ENVIRONMENT_ID, OTHER], NO_RUN_THERE, (scenario) =>
       Effect.gen(function* () {
         yield* scenario.tick(DUE + 1_000);
-        yield* Queue.take(scenario.launches);
+        const launched = (yield* Queue.take(
+          scenario.launches,
+        )) as ThreadLaunchService.ThreadLaunchInput;
         expect(yield* Ref.get(scenario.peerCalls)).toEqual([
           { peers: [OTHER], occurrence: iso(DUE), since: iso(DUE - 30 * MINUTE_MS) },
         ]);
+        // Whichever machine runs it, the occurrence serves the one demand its claim names.
+        expect(launched.initialMessage?.demandId).toBe(
+          originalDemandId("scheduled-task", "scheduled-task:shared", "one", iso(DUE)),
+        );
         expect((yield* Ref.get(scenario.peerCopies)).get(OTHER)).toBe(HERE_ENVIRONMENT_ID);
       }),
     ),
@@ -1256,8 +1284,13 @@ it.effect(
       (scenario) =>
         Effect.gen(function* () {
           yield* scenario.tick(DUE + 1_000);
-          yield* Queue.take(scenario.launches);
+          const launched = (yield* Queue.take(
+            scenario.launches,
+          )) as ThreadLaunchService.ThreadLaunchInput;
           const slot = localSlot(dueLocal);
+          expect(launched.initialMessage?.demandId).toBe(
+            originalDemandId("scheduled-task", "scheduled-task:shared", "one", slot),
+          );
           expect(yield* Ref.get(scenario.peerClaims)).toEqual([slot]);
           expect((yield* Ref.get(scenario.peerCalls)).map((call) => call.occurrence)).toEqual([
             slot,

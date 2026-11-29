@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { resolveThreadRowStatus } from "./threadRowStatus";
 
-const base = { goalActive: false, isWoke: false, isUnread: false } as const;
+const base = { goalActive: false, isWoke: false, isUnread: false, waitingOn: 0 } as const;
 
 describe("resolveThreadRowStatus on an unreachable machine", () => {
   it.each([
@@ -47,4 +47,14 @@ it("shows worktree setup as Setting up, even on an active goal", () => {
   expect(
     resolveThreadRowStatus({ ...base, status: "working", settingUp: true, goalActive: true }),
   ).toMatchObject({ label: "Setting up", icon: "working" });
+});
+
+describe("resolveThreadRowStatus while waiting", () => {
+  it("names how much work the run waits on", () => {
+    expect(
+      [0, 2].map(
+        (waitingOn) => resolveThreadRowStatus({ ...base, status: "waiting", waitingOn })?.label,
+      ),
+    ).toEqual(["Waiting", "Waiting on 2"]);
+  });
 });

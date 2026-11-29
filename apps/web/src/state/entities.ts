@@ -173,6 +173,13 @@ export function useQuietThreadShell(ref: ScopedThreadRef | null): EnvironmentThr
   );
 }
 
+/** Several quiet shells in one subscription, in the order of `refs`; null where a ref is null. */
+export function useQuietThreadShellList(
+  refs: ReadonlyArray<ScopedThreadRef | null>,
+): ReadonlyArray<EnvironmentThreadShell | null> {
+  return useAtomValue(environmentThreadShells.quietThreadShellListAtom(refs));
+}
+
 /** Every thread shell, held through streaming ticks; see quietThreadShellAtom. */
 export function useQuietThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
   return useAtomValue(environmentThreadShells.quietThreadShellsAtom);

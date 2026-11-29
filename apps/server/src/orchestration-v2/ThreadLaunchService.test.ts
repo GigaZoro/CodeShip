@@ -596,7 +596,7 @@ it.effect.each(
     yield* cursor();
     const last = yield* poll(when + (mode === "unknown catch-up rewrite" ? 15 * 60_000 : 8000));
     const history =
-      yield* sql`SELECT trigger,scheduled_for,outcome,thread_id FROM scheduled_task_runs WHERE task_id = ${id} ORDER BY rowid`;
+      yield* sql`SELECT run_id,trigger,scheduled_for,outcome,thread_id FROM scheduled_task_runs WHERE task_id = ${id} ORDER BY rowid`;
     const receipts =
       yield* sql`SELECT command_id FROM orchestration_command_receipts WHERE command_id LIKE 'scheduled-task:%' AND command_type IN ('thread.create', 'message.dispatch') AND status = 'accepted'`;
     const shells = yield* threads.listProjectThreads({ projectId, includeSubagents: false });
@@ -611,10 +611,21 @@ it.effect.each(
     assert.lengthOf(history, 1);
     assert.equal(history[0]?.outcome, historyLost ? "failed" : "succeeded");
     assert.equal(history[0]?.thread_id, historyLost ? null : shells[0]!.id);
+    // A replay keeps the demand an older version delivered with. An occurrence the hold cannot
+    // name, sent now, still serves a demand: the one its run record names.
     if (unknown)
       assert.deepEqual(
         projections.flatMap((p) => p.runs.map((r) => r.demandId)),
-        [null],
+        [
+          old
+            ? null
+            : originalDemandId(
+                "scheduled-task",
+                HERE_ENVIRONMENT_ID,
+                id,
+                String(history[0]?.run_id).replace(/:catch_up$/, ":scheduled"),
+              ),
+        ],
       );
   }).pipe(Effect.provide(harness.layer));
 });

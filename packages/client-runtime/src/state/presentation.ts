@@ -9,6 +9,7 @@ import {
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
+import { machineAccents, type MachineAccent } from "../connection/machineAccent.ts";
 import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../connection/model.ts";
 import {
   connectionCatalogDisplayUrl,
@@ -201,9 +202,28 @@ export function createEnvironmentPresentationAtoms<E>(input: {
     return previous !== null && mapsEqual(previous, next) ? previous : next;
   }).pipe(Atom.withLabel("environment-presentations-with-providers"));
 
+  // Accents depend only on ids and labels, so connection changes keep the same map.
+  const machineAccentsAtom = Atom.make((get) => {
+    const machines = [...get(presentationsAtom)].map(([environmentId, presentation]) => ({
+      environmentId,
+      label: presentation.entry.target.label,
+    }));
+    const next = machineAccents(machines);
+    const previous = Option.getOrNull(get.self<ReadonlyMap<EnvironmentId, MachineAccent>>());
+    const same =
+      previous !== null &&
+      previous.size === next.size &&
+      [...next].every(([id, accent]) => {
+        const prior = previous.get(id);
+        return prior?.color === accent.color && prior.initial === accent.initial;
+      });
+    return same ? previous : next;
+  }).pipe(Atom.withLabel("environment-machine-accents"));
+
   return {
     presentationAtom,
     presentationsAtom,
+    machineAccentsAtom,
     serverConfigsAtom,
     providersByEnvironmentAtom,
     presentationsWithProvidersAtom,

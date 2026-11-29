@@ -11,6 +11,7 @@ import { useThreadStall } from "~/hooks/useThreadStall";
 
 import { pullRequestDetailToVcsStatus } from "@t3tools/client-runtime/state/pull-requests";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { threadWaitingLabel } from "@t3tools/client-runtime/state/thread-status";
 import {
   resolveEnvironmentMachineKind,
   type EnvironmentId,
@@ -717,18 +718,19 @@ function ThreadStatusLabel({
   status: ThreadStatusPill;
   compact?: boolean;
 }) {
-  const label = t(status.label);
+  const text =
+    status.waitingOn === undefined ? t(status.label) : threadWaitingLabel(status.waitingOn);
   if (compact) {
     return (
       <SharedTooltipTrigger
         render={
           <span
             role="img"
-            aria-label={label}
+            aria-label={text}
             className={`inline-flex size-3.5 shrink-0 items-center justify-center ${status.colorClass}`}
           />
         }
-        label={label}
+        label={text}
       >
         <span
           className={`size-[9px] rounded-full ${status.dotClass} ${
@@ -744,18 +746,20 @@ function ThreadStatusLabel({
       render={
         <span
           role="img"
-          aria-label={label}
+          aria-label={text}
           className={`inline-flex items-center gap-1 text-3xs ${status.colorClass}`}
         />
       }
-      label={label}
+      label={text}
     >
       <span
         className={`h-1.5 w-1.5 rounded-full ${status.dotClass} ${
           status.pulse ? STATUS_PULSE_CLASS : ""
         }`}
       />
-      <span className="hidden md:inline">{label}</span>
+      <span className="hidden md:inline">{text}</span>
+      {/* Narrow rows hide the label, so the count stays beside the dot. */}
+      {status.waitingOn ? <span className="tabular-nums md:hidden">{status.waitingOn}</span> : null}
     </SharedTooltipTrigger>
   );
 }

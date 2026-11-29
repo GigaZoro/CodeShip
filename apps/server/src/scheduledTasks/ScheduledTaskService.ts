@@ -539,6 +539,7 @@ interface ScheduledTaskRow {
   /** From scheduled_task_sidebar; absent where a query does not join it. */
   readonly pinned_at?: string | null;
   readonly pin_order_key?: string | null;
+  readonly pin_ordered_at?: string | null;
   readonly placement?: ScheduledTaskPlacement;
   readonly last_run_thread_id?: string | null;
   readonly follows_default_model?: number;
@@ -611,6 +612,8 @@ interface ScheduledFire {
   readonly catchUp: boolean;
   /** What the task's run condition answered for this occurrence. */
   readonly check?: ScheduledTaskRunCheck;
+  /** How the machines sharing a one-machine task name this occurrence (`occurrenceSlot`). */
+  readonly oneMachineSlot?: string;
 }
 
 interface RunCheckInProgress {
@@ -1019,6 +1022,7 @@ const decodeRow = Effect.fnUntraced(
       ...(row.placement === undefined ? {} : { placement: row.placement }),
       ...(row.pinned_at === undefined ? {} : { pinnedAt: row.pinned_at }),
       ...(row.pin_order_key === undefined ? {} : { pinOrderKey: row.pin_order_key }),
+      ...(row.pin_ordered_at === undefined ? {} : { pinOrderedAt: row.pin_ordered_at }),
       ...(row.last_run_thread_id === undefined ? {} : { lastRunThreadId: row.last_run_thread_id }),
       ...(row.follows_default_model === undefined
         ? {}
@@ -1272,6 +1276,9 @@ export const layer = Layer.effect(
     }
     if (!sidebarColumns.some((column) => column.name === "placement")) {
       yield* sql`ALTER TABLE scheduled_task_sidebar ADD COLUMN placement TEXT`;
+    }
+    if (!sidebarColumns.some((column) => column.name === "pin_ordered_at")) {
+      yield* sql`ALTER TABLE scheduled_task_sidebar ADD COLUMN pin_ordered_at TEXT`;
     }
     yield* sql`
       UPDATE scheduled_task_sidebar SET placement = 'pinned'
@@ -1662,6 +1669,8 @@ export const layer = Layer.effect(
           WHERE s.task_id = scheduled_tasks.task_id) AS pinned_at,
         (SELECT pin_order_key FROM scheduled_task_sidebar s
           WHERE s.task_id = scheduled_tasks.task_id) AS pin_order_key,
+        (SELECT pin_ordered_at FROM scheduled_task_sidebar s
+          WHERE s.task_id = scheduled_tasks.task_id) AS pin_ordered_at,
         (SELECT last_run_thread_id FROM scheduled_task_sidebar s
           WHERE s.task_id = scheduled_tasks.task_id) AS last_run_thread_id,
         EXISTS (SELECT 1 FROM scheduled_task_default_model d
@@ -1778,6 +1787,8 @@ export const layer = Layer.effect(
           WHERE s.task_id = scheduled_tasks.task_id) AS pinned_at,
         (SELECT pin_order_key FROM scheduled_task_sidebar s
           WHERE s.task_id = scheduled_tasks.task_id) AS pin_order_key,
+        (SELECT pin_ordered_at FROM scheduled_task_sidebar s
+          WHERE s.task_id = scheduled_tasks.task_id) AS pin_ordered_at,
         (SELECT last_run_thread_id FROM scheduled_task_sidebar s
           WHERE s.task_id = scheduled_tasks.task_id) AS last_run_thread_id,
         EXISTS (SELECT 1 FROM scheduled_task_default_model d
@@ -3047,7 +3058,6 @@ export const layer = Layer.effect(
                           }),
                     ),
                   );
-        const demand: { readonly demandId?: string | null } = begun.demand;
         // Set only once the mark committed, so a rolled-back attempt's error path cannot finish a
         // delivered run it never took over.
         runRecordId = begun.runId;
@@ -3078,6 +3088,16 @@ export const layer = Layer.effect(
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = promptMessageId(fireKey);
+        // Every occurrence serves a demand: a retry or replay of it keeps the same one, and the
+        // machines sharing a one-machine task name it by its slot, so a takeover keeps it too.
+        const identity: { readonly demandId?: string | null } = begun.demand;
+        const demand = {
+          demandId:
+            identity.demandId ??
+            (fire?.oneMachineSlot === undefined
+              ? originalDemandId("scheduled-task", hereEnvironmentId, active.id, fireKey)
+              : originalDemandId("scheduled-task", active.id, "one", fire.oneMachineSlot)),
+        };
         const read = prefetched ?? (yield* readPrompt);
         // A scheduled read can wait minutes for the network, so check memory again afterwards.
         const shortAfterRead =
@@ -4856,7 +4876,7 @@ export const layer = Layer.effect(
           replaces: EnvironmentId | null,
           liveRunsElsewhere: SharedTaskPeerCheck.PeerCheckResult["liveRunsElsewhere"],
         ) {
-          const fire = { scheduledFor: occurrence, catchUp: catchingUp };
+          const fire = { scheduledFor: occurrence, catchUp: catchingUp, oneMachineSlot: slot };
           // The limit counts the task's runs that still work on every machine.
           // With its sharing, so the skip lands on the slot every copy runs.
           if (yield* skippedAtLiveRunLimit(shared, fire, liveRunsElsewhere)) return;
@@ -5484,6 +5504,7 @@ export const layer = Layer.effect(
                   group: task.group ?? null,
                   pausedWithGroup: task.pausedWithGroup === true,
                   changedBy: task.changedBy ?? null,
+                  ...(task.placement === undefined ? {} : { placement: task.placement }),
                 },
               ],
         );
@@ -5665,7 +5686,8 @@ export const layer = Layer.effect(
         ON CONFLICT (task_id) DO UPDATE SET
           placement = excluded.placement,
           pinned_at = excluded.pinned_at,
-          pin_order_key = NULL
+          pin_order_key = NULL,
+          pin_ordered_at = NULL
         RETURNING task_id
       `;
 
@@ -6339,13 +6361,14 @@ export const layer = Layer.effect(
         runCount: existingTask?.runCount ?? 0,
       };
       const placement =
-        existingTask === null
-          ? (yield* serverSettings.getSettings.pipe(
+        existingTask !== null
+          ? undefined
+          : (task.placement ??
+            (yield* serverSettings.getSettings.pipe(
               Effect.mapError((cause) =>
                 taskError("Could not read schedule task settings.", { taskId: id, cause }),
               ),
-            )).scheduledTaskDefaultPlacement
-          : undefined;
+            )).scheduledTaskDefaultPlacement);
       const applied = yield* commit(
         Effect.gen(function* () {
           const created = existingTask === null && !(yield* hasTask(id));
@@ -6583,13 +6606,15 @@ export const layer = Layer.effect(
     const reorderPinned: ScheduledTaskService["Service"]["reorderPinned"] = Effect.fn(
       "ScheduledTaskService.reorderPinned",
     )(function* (input) {
+      const orderedAt = iso(yield* localNow);
       const changed = yield* sql
         .withTransaction(
           Effect.forEach(
             input.assignments,
             ({ id, orderKey }) =>
               sql<{ task_id: ScheduledTaskId }>`
-              UPDATE scheduled_task_sidebar SET pin_order_key = ${orderKey}
+              UPDATE scheduled_task_sidebar
+              SET pin_order_key = ${orderKey}, pin_ordered_at = ${orderedAt}
               WHERE task_id = ${id} AND pinned_at IS NOT NULL
                 AND EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${id})
               RETURNING task_id

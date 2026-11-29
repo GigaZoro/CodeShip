@@ -55,6 +55,7 @@ import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import type * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import { originalDemandId } from "../../orchestration-v2/demandId.ts";
 import * as ThreadSearch from "../../orchestration-v2/ThreadSearch.ts";
 import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
@@ -78,6 +79,7 @@ import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as PeerLinkBack from "../../peer/PeerLinkBack.ts";
 import * as PeerLinkRequests from "../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as RepoConcurrencyAdmission from "../../peer/RepoConcurrencyAdmission.ts";
 import * as SharedSettings from "../../sharedSettings/SharedSettings.ts";
 import { MCP_TOOLKITS } from "../toolkits.testkit.ts";
 
@@ -1025,6 +1027,7 @@ it.effect("sending attachments copies one from the caller's thread into the targ
     sizeBytes: 3,
   });
   const sent: Array<ReadonlyArray<ChatAttachment>> = [];
+  const slotChecks: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
   return Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const { attachmentsDir } = yield* ServerConfig.ServerConfig;
@@ -1046,6 +1049,8 @@ it.effect("sending attachments copies one from the caller's thread into the targ
       );
 
     expect(result.isError).toBe(false);
+    // The target is idle, so an agent's send takes a repository slot like a launch.
+    expect(slotChecks.map((check) => check.wakeThreadId)).toEqual([target]);
     const [copy, reused] = sent[0] ?? [];
     expect(copy?.id).toMatch(/^thread-target-/);
     expect(copy?.name).toBe("screenshot.png");
@@ -1061,6 +1066,21 @@ it.effect("sending attachments copies one from the caller's thread into the targ
       McpHttpServer.layerAttachmentToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
+        Layer.provide(
+          RepoConcurrencyAdmission.layerTest((input) =>
+            Effect.sync(() => {
+              slotChecks.push(input);
+              return {
+                allowed: true,
+                activeCount: 0,
+                requestedCount: 1,
+                limit: 4,
+                repoKey: null,
+                breakdown: [],
+              };
+            }),
+          ),
+        ),
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
@@ -1100,6 +1120,70 @@ const clientScope = (
   client: { sessionId: "session-1", label: "Claude Code", access },
   issuedAt: 0,
   capabilities: new Set(["orchestration", "worktree", "pull-requests", "issues"]),
+});
+
+it.effect("attachments a client outside any thread sends serve a demand", () => {
+  const target = ThreadId.make("thread-target");
+  const owned = ChatImageAttachment.make({
+    type: "image",
+    id: "thread-target-00000000-0000-4000-8000-000000000003",
+    name: "owned.png",
+    mimeType: "image/png",
+    sizeBytes: 5,
+  });
+  const forwardedDemand = originalDemandId("message", "thread:laptop", "message:laptop");
+  const sent: Array<ThreadManagement.ThreadManagementSendInput> = [];
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const send = (invocation: McpInvocationContext.McpInvocationScope) =>
+      server
+        .callTool({
+          name: "t3_thread_send_attachments",
+          arguments: { threadId: target, attachments: [{ id: owned.id }] },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const own = clientScope("full-access");
+    expect((yield* send(own)).isError).toBe(false);
+    expect(
+      (yield* send({ ...own, client: { ...own.client!, linked: true, demandId: forwardedDemand } }))
+        .isError,
+    ).toBe(false);
+    expect(sent.map((input) => input.demandId)).toEqual([
+      originalDemandId("thread-send-attachments", target, sent[0]!.messageId),
+      forwardedDemand,
+    ]);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerAttachmentToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+            getProjectThreadRecords: () =>
+              Effect.succeed({
+                thread: { ...McpToolAccessTestkit.liveThreadShell(target), archivedAt: null },
+                messages: [{ attachments: [owned] }],
+              } as never),
+            sendToThread: (input) =>
+              Effect.sync(() => {
+                sent.push(input);
+                return {
+                  message: { attachments: input.attachments },
+                  run: { id: RunId.make("run:sent"), status: "queued" },
+                } as never;
+              }),
+          }),
+        ),
+        Layer.provideMerge(DocumentText.layer),
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-demand-" })),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  );
 });
 
 it.effect("a client caller targets any thread within its ceiling and cannot act as a thread", () =>

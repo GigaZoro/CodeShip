@@ -2,7 +2,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { RightPanelSheet } from "~/components/RightPanelSheet";
-import { act, render } from "../../../test/render";
+import { act, render, stubGlobal } from "../../../test/render";
 import "~/index.css";
 
 // Vite serves the worker module through its transform with an inline source map (6.8 MB for
@@ -46,6 +46,7 @@ vi.mock(import("./pdfDocument"), async (importOriginal) => {
 });
 
 import PdfViewer from "./PdfViewer";
+import { openPdf, resetPdfWorker } from "./pdfDocument";
 
 // Page 1 is a short banner whose title is drawn in two runs with a font change, so pdf.js
 // splits it into two text spans. Page 2 is a letter page rotated a quarter turn.
@@ -379,5 +380,66 @@ it("Escape in Find in PDF clears it without closing the panel sheet", async () =
     await vi.waitFor(() => expect(onCloseSheet).toHaveBeenCalledOnce());
   } finally {
     URL.revokeObjectURL(url);
+  }
+});
+
+it("reuses one PDF worker across consecutive opens, isolates task-scoped resets, and releases refs on failure", async () => {
+  resetPdfWorker();
+  const OriginalWorker = globalThis.Worker;
+  let created = 0;
+  let terminated = 0;
+  class CountingWorker extends OriginalWorker {
+    constructor(scriptURL: string | URL, options?: WorkerOptions) {
+      super(scriptURL, options);
+      created += 1;
+    }
+    override terminate() {
+      terminated += 1;
+      super.terminate();
+    }
+  }
+  using _worker = stubGlobal("Worker", CountingWorker);
+  const bytes = await testPdf().arrayBuffer();
+  try {
+    const first = openPdf(bytes.slice(0));
+    const doc1 = await first.promise;
+    expect(doc1.numPages).toBe(2);
+    await first.destroy();
+    const second = openPdf(bytes.slice(0));
+    const doc2 = await second.promise;
+    expect(doc2.numPages).toBe(2);
+    expect(created).toBe(1);
+    expect(terminated).toBe(0);
+
+    // A task-scoped reset retires worker #1 for new opens without terminating it while another viewer is active.
+    const concurrent = openPdf(bytes.slice(0));
+    await concurrent.promise;
+    resetPdfWorker(concurrent);
+    expect(terminated).toBe(0);
+    expect((await doc2.getPage(1)).pageNumber).toBe(1);
+
+    // New opens get worker #2, and a stale reset for worker #1 does not touch worker #2.
+    const third = openPdf(bytes.slice(0));
+    const doc3 = await third.promise;
+    expect(created).toBe(2);
+    resetPdfWorker(concurrent);
+    expect(terminated).toBe(0);
+
+    // Once the last active viewer on retired worker #1 closes, worker #1 terminates immediately.
+    await second.destroy();
+    expect(terminated).toBe(1);
+    await concurrent.destroy();
+    expect((await doc3.getPage(1)).pageNumber).toBe(1);
+
+    // A rejected openPdf cleans up its worker ref without an explicit caller destroy.
+    const invalid = openPdf(new Uint8Array([1, 2, 3]).buffer);
+    await expect(invalid.promise).rejects.toThrow();
+    resetPdfWorker(third);
+    await vi.waitFor(() => {
+      expect(terminated).toBe(2);
+    });
+    await third.destroy();
+  } finally {
+    resetPdfWorker();
   }
 });

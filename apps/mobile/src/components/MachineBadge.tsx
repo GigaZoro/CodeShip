@@ -1,16 +1,20 @@
+import { useAtomValue } from "@effect/atom-react";
 import { machineAccent } from "@t3tools/client-runtime/connection";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { View } from "react-native";
 
+import { environmentPresentations } from "../state/presentation";
 import { AppText as Text } from "./ui/AppText";
 
-/** A machine's initial on its own colour, so machines with the same name and icon look apart. */
+/** A machine's initial on its own colour, apart from every other machine this client knows. */
 export function MachineBadge(props: {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly size: number;
 }) {
-  const accent = machineAccent(props.environmentId, props.label);
+  const accent =
+    useAtomValue(environmentPresentations.machineAccentsAtom).get(props.environmentId) ??
+    machineAccent(props.environmentId, props.label);
   return (
     <View
       accessibilityElementsHidden
@@ -21,7 +25,9 @@ export function MachineBadge(props: {
         borderRadius: Math.round(props.size / 4),
         height: props.size,
         justifyContent: "center",
-        width: props.size,
+        // Two letters widen the badge into a pill instead of squeezing them.
+        minWidth: props.size,
+        paddingHorizontal: accent.initial.length > 1 ? Math.round(props.size / 8) : 0,
       }}
     >
       <Text

@@ -93,13 +93,14 @@ export function ThreadUndoNotice(props: {
     >
       <Toast
         message={
-          notice.action === "Settled"
+          notice.title ??
+          (notice.action === "Settled"
             ? notice.count !== undefined
               ? tn(notice.count, "Settled {count} thread", "Settled {count} threads")
               : t("Settled thread")
             : notice.action === "Snoozed"
               ? t("Snoozed thread")
-              : t("Unpinned thread")
+              : t("Unpinned thread"))
         }
         action={{
           label: t("Undo"),

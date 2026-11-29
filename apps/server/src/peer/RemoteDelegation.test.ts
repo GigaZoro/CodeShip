@@ -58,6 +58,7 @@ import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -1094,6 +1095,7 @@ const makeLaptop = (
 const laptopScratchProject = ProjectId.make("project:laptop-scratch");
 const parentThreadId = ThreadId.make("thread:laptop-parent");
 const parentRunId = RunId.make("run:laptop-parent");
+const parentDemand = originalDemandId("message", parentThreadId, "message:seed-user:laptop-parent");
 const parentRootNode = NodeId.make("node:laptop-parent:root");
 const parentScope: McpInvocationContext.McpThreadInvocationScope = {
   environmentId: laptop.environmentId,
@@ -1186,35 +1188,56 @@ const seedParent = (
             completedAt: null,
           },
         },
-        {
-          id: EventId.make("event:seed-run:laptop-parent"),
-          type: "run.updated",
-          threadId: parentThreadId,
-          runId: parentRunId,
-          nodeId: parentRootNode,
-          providerInstanceId: instanceId,
-          occurredAt: now,
-          payload: {
-            id: parentRunId,
-            threadId: parentThreadId,
-            ordinal: 1,
-            providerInstanceId: instanceId,
-            modelSelection: parentModelSelection,
-            providerThreadId,
-            userMessageId: MessageId.make("message:seed-user:laptop-parent"),
-            rootNodeId: parentRootNode,
-            activeAttemptId: null,
-            status: "running",
-            requestedAt: now,
-            startedAt: now,
-            completedAt: null,
-            checkpointId: null,
-            contextHandoffId: null,
-          },
-        },
+        parentRunEvent(now, parentModelSelection),
       ],
     });
   });
+
+/** The parent's run as `run.updated`: the one its agent delegates from, or a later one. */
+const parentRunEvent = (
+  now: DateTime.Utc,
+  parentSelection: ModelSelection,
+  run: {
+    readonly id: RunId;
+    readonly ordinal: number;
+    readonly userMessageId: MessageId;
+    readonly demandId: string;
+    readonly status: "running" | "completed";
+  } = {
+    id: parentRunId,
+    ordinal: 1,
+    userMessageId: MessageId.make("message:seed-user:laptop-parent"),
+    demandId: parentDemand,
+    status: "running",
+  },
+) =>
+  ({
+    id: EventId.make(`event:${run.id}:${run.status}`),
+    type: "run.updated",
+    threadId: parentThreadId,
+    runId: run.id,
+    nodeId: parentRootNode,
+    providerInstanceId: instanceId,
+    occurredAt: now,
+    payload: {
+      demandId: run.demandId,
+      id: run.id,
+      threadId: parentThreadId,
+      ordinal: run.ordinal,
+      providerInstanceId: instanceId,
+      modelSelection: parentSelection,
+      providerThreadId: ProviderThreadId.make("provider-thread:laptop-parent"),
+      userMessageId: run.userMessageId,
+      rootNodeId: parentRootNode,
+      activeAttemptId: null,
+      status: run.status,
+      requestedAt: now,
+      startedAt: now,
+      completedAt: run.status === "completed" ? now : null,
+      checkpointId: null,
+      contextHandoffId: null,
+    },
+  }) as const;
 
 const delegateToBox = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>) =>
   laptopEnv
@@ -1335,6 +1358,8 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
         threadId: parentThreadId,
         title: "Laptop parent",
       });
+      // ...and serving the demand the parent's run serves here.
+      expect((yield* Ref.get(thread.launched))?.initialMessage?.demandId).toBe(parentDemand);
       // A retry with the same key launches nothing new and records nothing new.
       const retried = yield* delegateToBox(a);
       expect(retried.taskId).toBe(delegated.taskId);
@@ -2303,6 +2328,76 @@ it.effect("a launch whose answer is lost on the way is sent again and followed t
       Effect.provideService(FetchHttpClient.Fetch, fetch),
     );
   }),
+);
+
+it.effect(
+  "a launch sent again after its parent moved on still serves the demand it was delegated for",
+  () =>
+    Effect.gen(function* () {
+      const nativeFetch = yield* FetchHttpClient.Fetch;
+      const demands: Array<string | null> = [];
+      // The first two launches are lost before they reach the box, so nothing is there yet.
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+        const rpc: { params?: { name?: string } } = body?.startsWith("{") ? JSON.parse(body) : {};
+        if (rpc.params?.name === "t3_thread_launch") {
+          demands.push(new Headers(init?.headers).get(McpInvocationContext.DEMAND_HEADER));
+          if (demands.length <= 2) throw new TypeError("fetch failed");
+        }
+        return nativeFetch(input, init);
+      };
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const b = yield* serveBox(thread);
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const retries = yield* steppedRetries;
+          const a = yield* makeLaptop(database, offers).pipe(
+            Effect.provideService(RemoteDelegation.FollowRetrySchedule, retries.schedule),
+          );
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          const delegated = yield* delegateToBox(a);
+          yield* Queue.take(retries.failed);
+          // Meanwhile the parent's run ends, and the user's next message starts one for another demand.
+          const now = yield* DateTime.now;
+          const laterRunId = RunId.make("run:laptop-parent-later");
+          const laterMessageId = MessageId.make("message:later-user:laptop-parent");
+          yield* a.sink.write({
+            commandId: CommandId.make("command:seed:laptop-parent-later"),
+            events: [
+              parentRunEvent(now, modelSelection, {
+                id: parentRunId,
+                ordinal: 1,
+                userMessageId: MessageId.make("message:seed-user:laptop-parent"),
+                demandId: parentDemand,
+                status: "completed",
+              }),
+              parentRunEvent(now, modelSelection, {
+                id: laterRunId,
+                ordinal: 2,
+                userMessageId: laterMessageId,
+                demandId: originalDemandId("message", parentThreadId, laterMessageId),
+                status: "running",
+              }),
+            ],
+          });
+          yield* Queue.offer(retries.retry, undefined);
+          yield* Ref.set(thread.reply, "Done on the box.");
+          yield* Ref.set(thread.status, "completed");
+          yield* Deferred.succeed(thread.finished, undefined);
+          expect(yield* taskResult(a, delegated.taskId)).toMatchObject({ status: "completed" });
+          expect(demands).toEqual([parentDemand, parentDemand, parentDemand]);
+          expect((yield* Ref.get(thread.launched))?.initialMessage?.demandId).toBe(parentDemand);
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+    }),
 );
 
 it.effect("a launch resent while the box cannot be reached is sent again, not stopped there", () =>

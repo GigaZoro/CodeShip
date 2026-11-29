@@ -18,7 +18,7 @@ import { observeResize } from "~/lib/observeResize";
 import { FileSurfaceAction, FileSurfaceFailure, FileSurfaceLoading } from "./fileSurfaceChrome";
 import { readBoundedDocument } from "./readBoundedDocument";
 import { previewErrorText } from "./previewFailureMessages";
-import { openPdf } from "./pdfDocument";
+import { openPdf, resetPdfWorker } from "./pdfDocument";
 import {
   currentPdfPage,
   pdfFindIncludes,
@@ -281,7 +281,12 @@ export default function PdfViewer(props: {
     const timeout = setTimeout(() => {
       setError(t("This PDF took too long to load. Try again."));
       controller.abort();
-      void task?.destroy();
+      if (task) {
+        const timedOutTask = task;
+        task = undefined;
+        resetPdfWorker(timedOutTask);
+        void timedOutTask.destroy().catch(() => {});
+      }
     }, 30_000);
     void readBoundedDocument(
       props.src,
@@ -315,6 +320,9 @@ export default function PdfViewer(props: {
         setPdf(document);
       })
       .catch((cause: unknown) => {
+        const failedTask = task;
+        task = undefined;
+        void failedTask?.destroy().catch(() => {});
         if (!disposed && !controller.signal.aborted)
           setError(previewErrorText(cause, t("Unable to open PDF.")));
       })
@@ -323,7 +331,7 @@ export default function PdfViewer(props: {
       disposed = true;
       controller.abort();
       clearTimeout(timeout);
-      void task?.destroy();
+      void task?.destroy().catch(() => {});
     };
   }, [props.src, revision, initialPage, savedPosition]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Measure the PDF viewport before paint and observe resizes for fit-width sizing and visible-page selection.

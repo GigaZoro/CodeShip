@@ -2,6 +2,7 @@ import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { DemandId } from "@t3tools/contracts/orchestrationV2";
 import {
   McpCapabilityUnavailableError,
   PreviewAutomationUnavailableError,
@@ -23,6 +24,8 @@ import {
   THREAD_LINK_PROTOCOL,
   type ThreadLink,
 } from "@t3tools/shared/threadLinks";
+
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 
 const ALL_MCP_CAPABILITIES = [
   "preview",
@@ -75,6 +78,8 @@ export interface McpClientCaller {
   readonly senderThread?: OrchestrationV2LinkedSender | undefined;
   /** An outside client's thread links go through this hosted app, as Copy thread's do. */
   readonly hostedAppUrl?: string | undefined;
+  /** The demand a peer link's calling agent serves (`T3-Demand`); what it starts here serves it too. */
+  readonly demandId?: string | undefined;
 }
 
 /**
@@ -97,6 +102,29 @@ export const LINK_EXPIRES_AT_HEADER = "t3-link-expires-at";
  * it. Read only from a linked client.
  */
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
+
+/**
+ * `T3-Demand: <demandId>` names the demand the agent calling through a peer link serves. Only a
+ * link's is taken, and a malformed one is dropped: attribution never refuses the work.
+ */
+export const DEMAND_HEADER = "t3-demand";
+
+const isDemandId = Schema.is(DemandId);
+
+export const withForwardedDemand = (
+  scope: McpInvocationScope,
+  header: string | undefined,
+): McpInvocationScope =>
+  scope.client?.linked === true && header !== undefined && isDemandId(header)
+    ? { ...scope, client: { ...scope.client, demandId: header } }
+    : scope;
+
+/**
+ * What work started with no calling thread to lend its run's demand (`withSenderDemand`) serves:
+ * the demand a link forwarded, or one of its own named by `key`.
+ */
+export const demandWithoutCaller = (scope: McpInvocationScope, ...key: string[]): string =>
+  scope.client?.demandId ?? originalDemandId(...key);
 
 export interface ClientModes {
   readonly runtimeMode: RuntimeMode;

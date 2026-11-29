@@ -7,6 +7,7 @@ import * as AssetSigner from "../../../assets/AssetSigner.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as Upload from "../../../assets/AttachmentUpload.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
+import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { isThreadManagementError, threadManagementFailure } from "../../OrchestratorMcpService.ts";
 import { dispatchFailure, newCommandId, readThread, unavailable } from "../../threadAccess.ts";
@@ -24,6 +25,9 @@ export const layer = McpToolAccess.toLayer(
   AttachmentToolkit,
   Effect.gen(function* () {
     const assetSigner = yield* AssetSigner.AssetSigner;
+    const admission = yield* Effect.serviceOption(
+      RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+    );
     const uploadOwners = new Map<string, { readonly owner: string; readonly issuedAt: number }>();
     return {
       // A pending upload belongs to its caller until a send claims it, so
@@ -66,7 +70,7 @@ export const layer = McpToolAccess.toLayer(
         (input) => [input.threadId],
         (input) =>
           Effect.gen(function* () {
-            const context = yield* readThread(input.threadId, ["messages"]);
+            const context = yield* readThread(input.threadId, ["messages", "runs"]);
             const { caller, projection } = context;
             if (projection.thread.archivedAt !== null)
               return yield* new OrchestratorMcpFailure({
@@ -75,7 +79,7 @@ export const layer = McpToolAccess.toLayer(
               });
             const commandId = yield* newCommandId();
             const messageId = MessageId.make(commandId);
-            const result = yield* withResolvedAttachments(
+            const send = withResolvedAttachments(
               {
                 requested: input.attachments,
                 owned: projection.messages.flatMap((message) => message.attachments),
@@ -87,7 +91,16 @@ export const layer = McpToolAccess.toLayer(
                   threadId: projection.thread.id,
                   commandId,
                   messageId,
-                  ...(caller === undefined ? {} : { senderThreadId: caller.id }),
+                  ...(caller === undefined
+                    ? {
+                        demandId: McpInvocationContext.demandWithoutCaller(
+                          context.scope,
+                          "thread-send-attachments",
+                          projection.thread.id,
+                          messageId,
+                        ),
+                      }
+                    : { senderThreadId: caller.id }),
                   text: input.message ?? "",
                   attachments,
                   mode: "auto",
@@ -106,6 +119,19 @@ export const layer = McpToolAccess.toLayer(
                   ),
                 ),
             );
+            const result = RepoConcurrencyAdmission.wakesIdleImplementationThread({
+              target: projection,
+              senderThreadId: caller?.id,
+              linkedCaller: context.scope.client?.linked === true,
+              mode: "auto",
+            })
+              ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+                  admission,
+                  projectId: projection.thread.projectId,
+                  wakeThreadId: projection.thread.id,
+                  use: () => send,
+                })
+              : yield* send;
             return {
               threadId: projection.thread.id,
               messageId,

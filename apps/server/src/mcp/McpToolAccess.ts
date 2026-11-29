@@ -457,6 +457,12 @@ export class HandlersLayer<Tools extends Record<string, Tool.Any>, EX = never, R
 const checkedHandlers = <Handlers>(declarations: Declarations<Handlers>): Handlers =>
   Struct.map(declarations, checkedHandler);
 
+/** True while a handler runs for a call that named this environment as its `environmentId`. */
+export const NamedThisEnvironment = Context.Reference<boolean>(
+  "t3/mcp/McpToolAccess/NamedThisEnvironment",
+  { defaultValue: () => false },
+);
+
 /**
  * A tool runs in a linked environment when its parameters take this target
  * as `environmentId`. Other tools may name an environment for their own
@@ -576,7 +582,10 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const target = PeerForwarding.remoteTarget(scope, environmentId);
-        if (target === undefined) return yield* here(params);
+        if (target === undefined)
+          return yield* here(params).pipe(
+            Effect.provideService(NamedThisEnvironment, environmentId !== undefined),
+          );
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;

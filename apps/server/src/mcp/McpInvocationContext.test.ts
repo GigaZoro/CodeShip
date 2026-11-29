@@ -7,6 +7,7 @@ import {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
 it.effect("reports other missing capabilities with the neutral error", () => {
@@ -103,6 +104,26 @@ it("acts at an administrator's ceiling for a client approved above it", () => {
       "auto",
     ).runtimeModeCeiling,
   ).toBe("auto");
+});
+
+it("takes the demand a peer link forwards, and only a well-formed one from a link", () => {
+  const demand = originalDemandId("message", "thread:laptop", "message:laptop");
+  const scope = (linked: boolean): McpInvocationContext.McpInvocationScope => ({
+    environmentId: EnvironmentId.make("environment-1"),
+    requestNamespace: "client:session-1",
+    thread: undefined,
+    client: { sessionId: "session-1", label: "Mac", access: "full-access", linked },
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  });
+  const forwarded = (invocation: McpInvocationContext.McpInvocationScope, header?: string) =>
+    McpInvocationContext.withForwardedDemand(invocation, header).client?.demandId;
+
+  expect(forwarded(scope(true), demand)).toBe(demand);
+  expect(forwarded(scope(true))).toBeUndefined();
+  expect(forwarded(scope(true), "demand:not-a-hash")).toBeUndefined();
+  // An outside client that is not a link starts demands of its own.
+  expect(forwarded(scope(false), demand)).toBeUndefined();
 });
 
 it.effect.each([

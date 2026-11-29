@@ -14,6 +14,11 @@ import { t } from "@t3tools/shared/i18n";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
+import {
+  pinnedTaskGroupPrimary,
+  scheduledTaskLogicalKey,
+  type PinnedTaskGroup,
+} from "./scheduledTaskPins.ts";
 import type { ScheduledTaskCopy, SharedScheduledTaskGroup } from "./scheduledTaskSharing.ts";
 
 export function scheduledTaskAccessNotice(
@@ -112,6 +117,14 @@ export function scheduledTaskGroupCopy(group: SharedScheduledTaskGroup): Schedul
     }
   }
   return best ?? group.primary;
+}
+
+/** A pinned row's folder and pause target, read like Settings reads a shared task's. */
+export function pinnedTaskGroupFolderCopy(group: PinnedTaskGroup): ScheduledTaskCopy {
+  return scheduledTaskGroupCopy({
+    primary: pinnedTaskGroupPrimary(group.copies),
+    copies: group.copies,
+  });
 }
 
 export function scheduledTaskListItemGroupCopy(item: ScheduledTaskListItem): ScheduledTaskCopy {
@@ -230,7 +243,9 @@ export function summarizeScheduledTaskGroup(
     health.usageLimited += stats.usageLimited;
   }
   return {
-    count: new Set(copies.map(({ task }) => task.id)).size,
+    count: new Set(
+      copies.map(({ environmentId, task }) => scheduledTaskLogicalKey(environmentId, task)),
+    ).size,
     nextRunAt,
     health,
   };

@@ -1,8 +1,10 @@
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import { repositoryKeysOf } from "@t3tools/contracts/environment";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -14,6 +16,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import { isActiveRun } from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
@@ -24,6 +27,19 @@ import * as PeerMcpClient from "./PeerMcpClient.ts";
 const DEFAULT_MAX_ACTIVE_IMPLEMENTATION_THREADS_PER_REPO = 4;
 export const REPO_IMPLEMENTATION_CAP_ENV = "T3CODE_REPO_IMPLEMENTATION_CAP";
 const DEFAULT_REPO_CONCURRENCY_PEER_PROBE_TIMEOUT = Duration.millis(1500);
+// A reachable peer whose probe times out keeps its last answer this long, so one slow answer
+// cannot admit launches past the cap; a peer that never answered or refused counts as 0.
+const PEER_COUNT_REUSE_WINDOW = Duration.minutes(10);
+const TRANSIENT_PEER_FAILURE_CODES: ReadonlySet<OrchestratorMcpFailure["code"]> = new Set([
+  "no_answer",
+  "unreachable",
+]);
+
+type PeerProbeOutcome =
+  | { readonly _tag: "answered"; readonly countsByRepo: Readonly<Record<string, number>> }
+  | { readonly _tag: "missed"; readonly transient: boolean };
+const TRANSIENT_MISS: PeerProbeOutcome = { _tag: "missed", transient: true };
+const DEFINITE_MISS: PeerProbeOutcome = { _tag: "missed", transient: false };
 
 export type NonImplementationDelegatedRole = "review" | "research" | "design";
 const NON_IMPLEMENTATION_ROLES: ReadonlySet<string> = new Set<NonImplementationDelegatedRole>([
@@ -67,6 +83,8 @@ export interface RepoConcurrencyCheckInput {
   readonly projectId: ProjectId;
   /** Number of new implementation threads being admitted in this request (defaults to 1). */
   readonly requestedCount?: number;
+  /** An idle local thread this request wakes: it is the requested slot, so it is not also counted. */
+  readonly wakeThreadId?: ThreadId;
 }
 
 export interface RepoConcurrencyAdmissionOptions {
@@ -116,6 +134,7 @@ export function maxRepoCountForKeys(
 
 export function formatRepoConcurrencyFailure(
   decision: RepoConcurrencyDecision,
+  request: "launch" | "wake" = "launch",
 ): OrchestratorMcpFailure {
   const details = decision.breakdown
     .filter((entry) => entry.count > 0)
@@ -125,11 +144,13 @@ export function formatRepoConcurrencyFailure(
   const where = details.length > 0 ? ` (${details})` : "";
   const requesting =
     decision.requestedCount > 1 ? ` while requesting ${decision.requestedCount} more` : "";
+  const next =
+    request === "wake"
+      ? "Wait for an active implementation or landing thread to finish before waking this idle implementation thread."
+      : 'Wait for an active implementation or landing thread to finish before starting another, or pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.';
   return new OrchestratorMcpFailure({
     code: "repo_capacity_full",
-    message:
-      `Repository concurrency limit reached for ${repoLabel}: ${decision.activeCount}/${decision.limit} active or landing implementation threads${where}${requesting}. ` +
-      `Wait for an active implementation or landing thread to finish before starting another, or pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.`,
+    message: `Repository concurrency limit reached for ${repoLabel}: ${decision.activeCount}/${decision.limit} active or landing implementation threads${where}${requesting}. ${next}`,
   });
 }
 
@@ -163,10 +184,35 @@ export class RepoConcurrencyAdmission extends Context.Service<
   }
 >()("t3/peer/RepoConcurrencyAdmission") {}
 
+/**
+ * Whether an agent's or a linked environment's send starts new work in an idle implementation
+ * thread, so it takes a repository slot like a launch. People send from the app, not over MCP.
+ */
+export function wakesIdleImplementationThread(input: {
+  readonly target: Pick<OrchestrationV2ThreadProjection, "thread"> &
+    Partial<Pick<OrchestrationV2ThreadProjection, "runs">>;
+  readonly senderThreadId: ThreadId | undefined;
+  readonly linkedCaller: boolean;
+  readonly mode: "auto" | "queue" | "steer" | "restart";
+}): boolean {
+  const { thread } = input.target;
+  return (
+    (input.senderThreadId !== undefined || input.linkedCaller) &&
+    thread.id !== input.senderThreadId &&
+    thread.archivedAt === null &&
+    // Steer and restart need a running turn and fail on an idle thread.
+    input.mode !== "steer" &&
+    input.mode !== "restart" &&
+    input.target.runs?.some(isActiveRun) !== true &&
+    !MachinePlacement.isNonImplementationThread(thread)
+  );
+}
+
 export const withRepoConcurrencySlot = <A, E, R>(input: {
   readonly admission: Option.Option<RepoConcurrencyAdmission["Service"]>;
   readonly projectId: ProjectId;
   readonly requestedCount?: number;
+  readonly wakeThreadId?: ThreadId;
   readonly use: () => Effect.Effect<A, E, R>;
 }): Effect.Effect<A, E | OrchestratorMcpFailure, R> => {
   if (Option.isNone(input.admission)) return input.use();
@@ -175,6 +221,7 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
       {
         projectId: input.projectId,
         ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
+        ...(input.wakeThreadId === undefined ? {} : { wakeThreadId: input.wakeThreadId }),
       },
       () => input.use(),
     )
@@ -182,7 +229,12 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
       Effect.flatMap((result) =>
         result.admitted
           ? Effect.succeed(result.value)
-          : Effect.fail(formatRepoConcurrencyFailure(result.decision)),
+          : Effect.fail(
+              formatRepoConcurrencyFailure(
+                result.decision,
+                input.wakeThreadId === undefined ? "launch" : "wake",
+              ),
+            ),
       ),
     );
 };
@@ -219,6 +271,28 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   // probing this host during a delegated launch never double-counts the parent's own reservation.
   const repoLocks = new Map<string, { readonly semaphore: Semaphore.Semaphore; users: number }>();
   const inFlightByRepoKey = new Map<string, number>();
+  // A cleared peer keeps its entry, with no counts, so an older answer that arrives late
+  // cannot bring the count back.
+  const lastPeerObservations = new Map<
+    EnvironmentId,
+    {
+      readonly countsByRepo: Readonly<Record<string, number>> | undefined;
+      readonly observedAtNanos: bigint;
+    }
+  >();
+  const peerCountReuseWindowNanos = Duration.toNanosUnsafe(PEER_COUNT_REUSE_WINDOW);
+
+  // Concurrent checks observe the same peer; only the newest observation may replace the stored one.
+  const recordPeerObservation = (
+    environmentId: EnvironmentId,
+    observedAtNanos: bigint,
+    countsByRepo: Readonly<Record<string, number>> | undefined,
+  ) => {
+    const last = lastPeerObservations.get(environmentId);
+    if (last === undefined || observedAtNanos >= last.observedAtNanos) {
+      lastPeerObservations.set(environmentId, { countsByRepo, observedAtNanos });
+    }
+  };
 
   const maxInFlightForKeys = (targetKeys: ReadonlyArray<string>): number => {
     let max = 0;
@@ -284,9 +358,69 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       ),
     );
 
+  const probePeer = (
+    client: PeerMcpClient.PeerMcpClient["Service"],
+    environmentId: EnvironmentId,
+  ): Effect.Effect<PeerProbeOutcome> =>
+    client
+      .callIfAvailable({
+        environmentId,
+        tool: "orchestrator_capabilities",
+        arguments: {},
+        limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+        success: Schema.Unknown,
+      })
+      .pipe(
+        Effect.map((response): PeerProbeOutcome => {
+          const countsByRepo = Option.isNone(response)
+            ? undefined
+            : Option.getOrUndefined(decodePeerCapacity(response.value))?.capacity
+                ?.activeImplementationThreadsByRepo;
+          return countsByRepo === undefined ? DEFINITE_MISS : { _tag: "answered", countsByRepo };
+        }),
+        Effect.timeoutOption(probeTimeout),
+        Effect.map(Option.getOrElse(() => TRANSIENT_MISS)),
+        Effect.catch((failure) =>
+          Effect.succeed(
+            TRANSIENT_PEER_FAILURE_CODES.has(failure.code) ? TRANSIENT_MISS : DEFINITE_MISS,
+          ),
+        ),
+        Effect.catchDefect(() => Effect.succeed(DEFINITE_MISS)),
+      );
+
+  const countPeer = Effect.fn("RepoConcurrencyAdmission.countPeer")(function* (
+    client: PeerMcpClient.PeerMcpClient["Service"],
+    link: { readonly environmentId: EnvironmentId; readonly label: string },
+    targetKeys: ReadonlyArray<string>,
+  ) {
+    const probeStartedAtNanos = yield* Clock.monotonicTimeNanos;
+    const outcome = yield* probePeer(client, link.environmentId);
+    if (outcome._tag === "answered") {
+      recordPeerObservation(link.environmentId, probeStartedAtNanos, outcome.countsByRepo);
+      return {
+        environmentId: link.environmentId,
+        label: link.label,
+        count: maxRepoCountForKeys(outcome.countsByRepo, targetKeys),
+      } satisfies RepoConcurrencyMachineCount;
+    }
+    if (!outcome.transient)
+      recordPeerObservation(link.environmentId, probeStartedAtNanos, undefined);
+    const lastCounts = outcome.transient ? lastPeerObservations.get(link.environmentId) : undefined;
+    const nowNanos = yield* Clock.monotonicTimeNanos;
+    const reusable =
+      lastCounts?.countsByRepo !== undefined &&
+      nowNanos - lastCounts.observedAtNanos <= peerCountReuseWindowNanos;
+    return {
+      environmentId: link.environmentId,
+      label: reusable ? `${link.label} (last answer)` : link.label,
+      count: reusable ? maxRepoCountForKeys(lastCounts.countsByRepo, targetKeys) : 0,
+    } satisfies RepoConcurrencyMachineCount;
+  });
+
   const evaluateForKeys = Effect.fn("RepoConcurrencyAdmission.evaluateForKeys")(function* (
     targetKeys: ReadonlyArray<string>,
     requestedCount: number,
+    wakeThreadId: ThreadId | undefined,
   ) {
     const inFlight = maxInFlightForKeys(targetKeys);
     const readLocalCount = MachinePlacement.readLocalCapacity({
@@ -294,6 +428,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       memoryAdmission,
       projections,
       projects,
+      excludeThreadId: wakeThreadId,
     }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
       Effect.map((capacity): RepoConcurrencyMachineCount => ({
@@ -319,44 +454,25 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       if (!enabled) {
         return [] as ReadonlyArray<RepoConcurrencyMachineCount>;
       }
+      const listStartedAtNanos = yield* Clock.monotonicTimeNanos;
       const listed = yield* fallbackOnNonInterrupt(peerLinks.value.list, () => []);
       const reachablePeers = listed.filter(
         (link) =>
           link.status === "reachable" &&
           (Option.isNone(hereEnvironmentId) || link.environmentId !== hereEnvironmentId.value),
       );
+      // A peer that dropped off may come back restarted, so its old answer must not outlive that.
+      for (const link of listed) {
+        if (link.status !== "reachable") {
+          recordPeerObservation(link.environmentId, listStartedAtNanos, undefined);
+        }
+      }
       if (reachablePeers.length === 0) {
         return [] as ReadonlyArray<RepoConcurrencyMachineCount>;
       }
       return yield* Effect.forEach(
         reachablePeers,
-        (link) =>
-          fallbackOnNonInterrupt(
-            peerMcpClient.value
-              .callIfAvailable({
-                environmentId: link.environmentId,
-                tool: "orchestrator_capabilities",
-                arguments: {},
-                limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
-                success: Schema.Unknown,
-              })
-              .pipe(Effect.timeoutOption(probeTimeout), Effect.map(Option.flatten)),
-            () => Option.none(),
-          ).pipe(
-            Effect.map((response): RepoConcurrencyMachineCount => {
-              if (Option.isNone(response)) {
-                return { environmentId: link.environmentId, label: link.label, count: 0 };
-              }
-              const decoded = decodePeerCapacity(response.value);
-              const count = Option.isSome(decoded)
-                ? maxRepoCountForKeys(
-                    decoded.value.capacity?.activeImplementationThreadsByRepo,
-                    targetKeys,
-                  )
-                : 0;
-              return { environmentId: link.environmentId, label: link.label, count };
-            }),
-          ),
+        (link) => countPeer(peerMcpClient.value, link, targetKeys),
         { concurrency: "unbounded" },
       );
     });
@@ -391,7 +507,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         breakdown: [],
       } satisfies RepoConcurrencyDecision;
     }
-    return yield* evaluateForKeys(targetKeys, requestedCount);
+    return yield* evaluateForKeys(targetKeys, requestedCount, input.wakeThreadId);
   });
 
   const withReservation: RepoConcurrencyAdmission["Service"]["withReservation"] = Effect.fn(
@@ -423,7 +539,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             targetKeys,
             Effect.uninterruptibleMask((restoreInLock) =>
               Effect.gen(function* () {
-                const evaluated = yield* restoreInLock(evaluateForKeys(targetKeys, requestedCount));
+                const evaluated = yield* restoreInLock(
+                  evaluateForKeys(targetKeys, requestedCount, input.wakeThreadId),
+                );
                 if (evaluated.allowed) {
                   reserveKeys(targetKeys, requestedCount);
                   reserved = true;

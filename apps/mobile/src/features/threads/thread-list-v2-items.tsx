@@ -5,6 +5,8 @@ import { useThreadStall } from "./useThreadStall";
 import {
   pickRowMarker,
   resolveThreadStatus,
+  threadWaitingLabel,
+  threadWaitingOnCount,
   THREAD_STATUS_DISPLAY,
   type RowMarkerKind,
   type ThreadStatus,
@@ -1220,12 +1222,16 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   );
   const timeLabel = pendingSync ? t("Waiting to sync") : props.timeLabel;
   const snoozeWakeLabelText = props.snoozeWakeLabelText;
+  const waitingOnCount =
+    statusLabel === STATUS_LABEL_BY_STATUS.waiting ? threadWaitingOnCount(thread) : 0;
   // Working and waiting rows show only an icon and a duration, so name them for speech.
   const statusText = statusLabel
-    ? t(
-        statusLabel.label ??
-          THREAD_STATUS_DISPLAY[status === "waiting" ? "waiting" : "working"].label,
-      )
+    ? statusLabel === STATUS_LABEL_BY_STATUS.waiting
+      ? threadWaitingLabel(waitingOnCount)
+      : t(
+          statusLabel.label ??
+            THREAD_STATUS_DISPLAY[status === "waiting" ? "waiting" : "working"].label,
+        )
     : null;
   const durationStartedAt =
     statusLabel === undefined || showsWoke || lastKnownMachineLabel !== null
@@ -1979,7 +1985,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           )}
           numberOfLines={1}
         >
-          {t(statusLabel.label)}
+          {statusText}
         </Text>
       </View>
     ) : null;
@@ -2143,7 +2149,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
                 )}
                 numberOfLines={1}
               >
-                {statusLabel.label === null ? null : t(statusLabel.label)}
+                {statusLabel === STATUS_LABEL_BY_STATUS.waiting && waitingOnCount > 0
+                  ? threadWaitingLabel(waitingOnCount)
+                  : statusLabel.label === null
+                    ? null
+                    : t(statusLabel.label)}
                 {durationStartedAt !== null ? (
                   <ThreadListV2Duration
                     environmentId={thread.environmentId}

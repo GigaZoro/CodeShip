@@ -24,6 +24,7 @@ export * from "./providerRuntime.ts";
 export * from "./providerUsageLimits.ts";
 export * from "./usageLimitSourceId.ts";
 export * from "./providerPolicy.ts";
+export * from "./providerWorkflow.ts";
 export * from "./delegatedTaskRole.ts";
 export * from "./modelSelection.ts";
 export * from "./chatAttachment.ts";

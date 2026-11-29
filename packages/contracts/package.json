@@ -402,6 +402,10 @@
     "./wsMethods": {
       "types": "./src/wsMethods.ts",
       "import": "./src/wsMethods.ts"
+    },
+    "./providerWorkflow": {
+      "types": "./src/providerWorkflow.ts",
+      "import": "./src/providerWorkflow.ts"
     }
   },
   "scripts": {

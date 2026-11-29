@@ -973,11 +973,12 @@ export const OrchestrationV2RunOutput = Schema.Struct({
 });
 export type OrchestrationV2RunOutput = typeof OrchestrationV2RunOutput.Type;
 
+/** The original demand a piece of work serves, shared by everything done for it. */
+export const DemandId = Schema.String.check(Schema.isPattern(/^demand:[0-9a-f]{64}$/));
+
 export const OrchestrationV2Run = Schema.Struct({
   /** The original demand for this work. Historical runs can omit it. */
-  demandId: Schema.optional(
-    Schema.NullOr(Schema.String.check(Schema.isPattern(/^demand:[0-9a-f]{64}$/))),
-  ),
+  demandId: Schema.optional(Schema.NullOr(DemandId)),
   id: RunId,
   threadId: ThreadId,
   ordinal: PositiveInt,
@@ -3995,7 +3996,13 @@ export const OrchestrationV2Command = Schema.Union([
     expectedWorktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     expectedBranch: Schema.optional(Schema.NullOr(GitRefName)),
     /** A message queued in the same commit, so a workspace change cannot settle the thread first. */
-    continuation: Schema.optional(Schema.Struct({ messageId: MessageId, text: Schema.String })),
+    continuation: Schema.optional(
+      Schema.Struct({
+        messageId: MessageId,
+        text: Schema.String,
+        demandSourceRunId: Schema.optional(RunId),
+      }),
+    ),
     /** Reject unless no message or run has landed on this thread. */
     expectedEmpty: Schema.optional(Schema.Boolean),
     limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecoveryUpdate)),

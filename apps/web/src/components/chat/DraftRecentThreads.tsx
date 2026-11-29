@@ -1,6 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import { threadLastSendAt } from "@t3tools/client-runtime/state/thread-inbox";
-import { resolveThreadStatus } from "@t3tools/client-runtime/state/thread-status";
+import {
+  resolveThreadStatus,
+  threadWaitingOnCount,
+} from "@t3tools/client-runtime/state/thread-status";
 import { t, tn } from "~/i18n";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
@@ -52,6 +55,7 @@ function RecentThreadRow(props: {
     goalActive: thread.goal?.status === "active",
     isWoke: false,
     isUnread: hasUnseenCompletion({ ...thread, lastVisitedAt }),
+    waitingOn: threadWaitingOnCount(thread),
     stalled: stall !== null,
   });
   return (

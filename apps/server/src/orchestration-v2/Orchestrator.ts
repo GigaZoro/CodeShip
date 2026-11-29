@@ -1083,6 +1083,9 @@ function metadataUpdateContinuation(
         text: command.continuation.text,
         attachments: [],
         dispatchMode: { type: "queue_after_active" },
+        ...(command.continuation.demandSourceRunId === undefined
+          ? {}
+          : { demandSourceRunId: command.continuation.demandSourceRunId }),
         createdBy: "agent",
         creationSource: "mcp",
       };

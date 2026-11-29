@@ -75,6 +75,8 @@ interface PeerCallInput<S extends Schema.Decoder<unknown>> extends PeerRequestOp
   readonly tool: string;
   readonly arguments: Record<string, unknown>;
   readonly limits: PeerCallLimits;
+  /** The demand the calling agent's run serves, so the work it starts there is charged to it. */
+  readonly demandId?: string;
   readonly success: S;
   readonly sender?: OrchestrationV2LinkedSender;
   /**
@@ -171,7 +173,7 @@ interface Peer {
   readonly url: string;
   readonly token: string;
   readonly serverVersion: string;
-  readonly limitHeader: Record<string, string>;
+  readonly callHeaders: Record<string, string>;
 }
 
 /**
@@ -293,7 +295,7 @@ const make = Effect.gen(function* () {
   const openSession = Effect.fn("PeerMcpClient.openSession")(
     function* (
       { link, url, token }: Pick<Peer, "link" | "url" | "token">,
-      limitHeader: Record<string, string>,
+      callHeaders: Record<string, string>,
     ) {
       const initialized = yield* post(
         url,
@@ -308,7 +310,7 @@ const make = Effect.gen(function* () {
             clientInfo: { name: "t3code-peer", version: "1" },
           },
         },
-        limitHeader,
+        callHeaders,
       );
       const sessionId = initialized.headers["mcp-session-id"];
       if (initialized.status === 403) return yield* linkedEnvironmentsOffThere;
@@ -326,7 +328,7 @@ const make = Effect.gen(function* () {
         url,
         token,
         { jsonrpc: "2.0", method: "notifications/initialized" },
-        { ...limitHeader, "mcp-session-id": sessionId, "mcp-protocol-version": PROTOCOL_VERSION },
+        { ...callHeaders, "mcp-session-id": sessionId, "mcp-protocol-version": PROTOCOL_VERSION },
       );
       return sessionId;
     },
@@ -348,7 +350,7 @@ const make = Effect.gen(function* () {
     );
 
   const startSession = Effect.fnUntraced(function* (peer: Peer) {
-    const sessionId = yield* openSession(peer, peer.limitHeader);
+    const sessionId = yield* openSession(peer, peer.callHeaders);
     // The initialized session outlives a request, including a long wait or cancellation.
     yield* Ref.update(sessions, (current) => new Map(current).set(peer.key, sessionId));
     return sessionId;
@@ -380,7 +382,7 @@ const make = Effect.gen(function* () {
         peer.token,
         body,
         {
-          ...peer.limitHeader,
+          ...peer.callHeaders,
           "mcp-session-id": sessionId,
           "mcp-protocol-version": PROTOCOL_VERSION,
         },
@@ -511,7 +513,7 @@ const make = Effect.gen(function* () {
       url: resolved.url,
       token: resolved.token,
       serverVersion: resolved.serverVersion,
-      limitHeader: {
+      callHeaders: {
         [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
         ...(input.sender === undefined
           ? {}
@@ -524,6 +526,9 @@ const make = Effect.gen(function* () {
                 .map((part) => encodeURIComponent(part.toWellFormed()))
                 .join("/"),
             }),
+        ...(input.demandId === undefined
+          ? {}
+          : { [McpInvocationContext.DEMAND_HEADER]: input.demandId }),
       },
     };
     const { response } = yield* send(

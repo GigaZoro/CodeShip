@@ -19,6 +19,7 @@ import { cn } from "~/lib/utils";
 import {
   THREAD_STATUS_DISPLAY,
   THREAD_STATUS_TONE_SALIENCE,
+  threadWaitingLabel,
   type ThreadStatus,
   type ThreadStatusDisplayKey,
   type ThreadStatusSalience,
@@ -93,6 +94,8 @@ export function resolveThreadRowStatus(input: {
   readonly goalActive: boolean;
   readonly isWoke: boolean;
   readonly isUnread: boolean;
+  /** `threadWaitingOnCount`: the child threads and tasks a waiting thread's run waits on. */
+  readonly waitingOn: number;
   /** A working thread quiet past its stall limit (`useThreadStall`). */
   readonly stalled?: boolean | undefined;
   /** The thread's machine; while it is unreachable, a live status shows as last known. */
@@ -141,6 +144,7 @@ function resolveLiveThreadRowStatus(input: {
   readonly goalActive: boolean;
   readonly isWoke: boolean;
   readonly isUnread: boolean;
+  readonly waitingOn: number;
   readonly stalled?: boolean | undefined;
 }): ThreadRowStatus | null {
   switch (input.status) {
@@ -151,7 +155,7 @@ function resolveLiveThreadRowStatus(input: {
         "working",
       );
     case "waiting":
-      return rowStatus("waiting", "waiting");
+      return { ...rowStatus("waiting", "waiting"), label: threadWaitingLabel(input.waitingOn) };
     case "approval":
       return rowStatus("approval", "approval");
     case "input":

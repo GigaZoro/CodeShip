@@ -939,6 +939,15 @@ export interface ProjectionStoreV2Shape {
     ProjectionStoreV2Error
   >;
   /**
+   * Unsettled worktree threads between turns that something will start again without a new
+   * message: an open delegated task or command, a queued run, background work on its current
+   * provider thread, or a watched pull request.
+   */
+  readonly getWorktreeThreadsAwaitingWake: () => Effect.Effect<
+    ReadonlyArray<{ readonly threadId: ThreadId; readonly projectId: ProjectId }>,
+    ProjectionStoreV2Error
+  >;
+  /**
    * Delegated tasks in a linked environment with work left for this one: no
    * result yet, or cancelled or stopped here without that stop reaching there,
    * including a Stop after the task had its result.
@@ -10837,6 +10846,59 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    const getWorktreeThreadsAwaitingWake: ProjectionStoreV2Shape["getWorktreeThreadsAwaitingWake"] =
+      () =>
+        sql<{ readonly thread_id: string; readonly project_id: string }>`
+          SELECT t.thread_id, t.project_id
+          FROM orchestration_v2_projection_threads t
+          WHERE t.deleted_at IS NULL
+            AND json_extract(t.payload_json, '$.archivedAt') IS NULL
+            AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
+            AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
+            AND json_extract(t.payload_json, '$.settledAt') IS NULL
+            AND (
+              EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_subagents task
+                WHERE task.thread_id = t.thread_id
+                  AND task.origin = 'app_owned'
+                  AND task.status IN ('pending', 'running', 'waiting')
+                  AND json_type(task.payload_json, '$.result') = 'null'
+              )
+              OR EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs r
+                WHERE r.thread_id = t.thread_id
+                  AND r.status = 'queued'
+                  AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+              )
+              OR EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_provider_threads provider_thread
+                WHERE provider_thread.thread_id = t.thread_id
+                  AND (
+                    json_extract(t.payload_json, '$.activeProviderThreadId') IS NULL
+                    OR provider_thread.provider_thread_id =
+                      json_extract(t.payload_json, '$.activeProviderThreadId')
+                  )
+                  AND CASE WHEN json_valid(provider_thread.payload_json)
+                    THEN json_array_length(provider_thread.payload_json, '$.pendingBackgroundTasks') > 0
+                    ELSE 0 END
+              )
+              OR EXISTS (
+                SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') link
+                WHERE json_type(link.value, '$.watch') = 'object'
+                  AND json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
+                  AND json_extract(link.value, '$.snapshot.state') IS NOT 'merged'
+              )
+            )
+        `.pipe(
+          Effect.map((rows) =>
+            rows.map((row) => ({
+              threadId: ThreadId.make(row.thread_id),
+              projectId: ProjectId.make(row.project_id),
+            })),
+          ),
+          Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+        );
+
     const shellThreadStateFromRow =
       /* Runs once per shell row; the enclosing snapshot or thread read owns the span. */
       Effect.fnUntraced(function* (input: {
@@ -11757,6 +11819,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
       getActiveTurnWorkspaces: readOnReader(getActiveTurnWorkspaces),
+      getWorktreeThreadsAwaitingWake: readOnReader(getWorktreeThreadsAwaitingWake),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getOpenCommandTasks: getOpenCommandTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),

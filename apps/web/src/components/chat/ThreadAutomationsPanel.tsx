@@ -110,7 +110,7 @@ function ShowInControl(props: {
         <TooltipPopup>{t("Show in: {label}", { label })}</TooltipPopup>
       </Tooltip>
       <MenuPopup align="end">
-        <ScheduledTaskPlacementRadioGroup task={props.task} onChange={props.onChange} />
+        <ScheduledTaskPlacementRadioGroup tasks={[props.task]} onChange={props.onChange} />
       </MenuPopup>
     </Menu>
   );

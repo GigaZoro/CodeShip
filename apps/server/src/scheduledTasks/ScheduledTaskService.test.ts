@@ -1178,6 +1178,7 @@ it.effect("a placement and the last run's thread survive edits and leave with th
       assert.equal(edited?.placement, "pinned");
       assert.equal(edited?.pinnedAt, pinned?.pinnedAt);
       assert.equal(edited?.pinOrderKey, "m");
+      assert.isNotNull(edited?.pinOrderedAt ?? null);
       assert.equal(edited?.lastRunThreadId, runThreadId);
       assert.strictEqual(edited?.lastRunScheduledFor, null);
 
@@ -1198,6 +1199,7 @@ it.effect("a placement and the last run's thread survive edits and leave with th
       yield* service.setPlacement({ ids: [task.id], placement: "chat" });
       assert.isNull((yield* listed())?.pinnedAt ?? null);
       assert.isNull((yield* listed())?.pinOrderKey ?? null);
+      assert.isNull((yield* listed())?.pinOrderedAt ?? null);
       const afterUnpin = yield* service.reorderPinned({
         assignments: [{ id: task.id, orderKey: "p" }],
       });
@@ -2365,7 +2367,12 @@ it.effect.each([
             ...input,
             commandId: null,
             threadId: null,
-            initialMessage: { ...input.initialMessage, messageId: null, scheduledTaskId: null },
+            initialMessage: {
+              ...input.initialMessage,
+              messageId: null,
+              scheduledTaskId: null,
+              demandId: null,
+            },
           });
           const byTask = (id: string) =>
             launched.find((input) => input.initialMessage?.scheduledTaskId === id)!;

@@ -1,3 +1,71 @@
+## 2026-11-29 — Per-day landing metrics report
+
+- Maintainers: `node scripts/landing-metrics.ts` summarizes this clone's `t3-landing/landings.jsonl` per UTC day (attempts, landings, failed-check minutes and share, speculative reuse, and p50/p90 of `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck` and `leaseHold`), with a name-free `--json` mode for fleet reports.
+
+## 2026-11-29 — Top-level worktree chats start on the least-loaded linked machine
+
+- `t3_thread_launch` with a `worktree` workspace strategy and no `environmentId` now starts the thread on the least-loaded reachable full-access linked machine that holds the project and offers its model (free check slots, not short on memory), as `delegate_task` already places worktree implementation delegates. The result names that machine in `environmentId`, a retry with the same `clientRequestId` goes back to it, and an explicit `environmentId`, a shared checkout, a local-only start (`startFromOrigin: false`), an unpushed `baseRef`, attachments, Auto accounts and work a link started stay as before. `create_threads` always shares the caller's checkout, so it keeps running here.
+
+## 2026-11-29 — Repository cap no longer leaks past its limit
+
+- Implementation threads in a worktree that sit idle between turns but are about to start again on their own (an open delegated task or command, a queued turn, background work, or a watched pull request) now count toward the limit.
+- When an agent or a linked machine sends a message or attachments that wake an idle implementation thread, the send now checks for a free slot like a new launch and returns `repo_capacity_full` when the repository is full. Your own messages from the app are never held back.
+
+## 2026-11-29 — Busy sidebar folders fold again
+
+- An open sidebar folder lists its first 5 chats and folds the rest behind "Show more". Unread finished chats no longer stay listed past those 5, so a folder that collects scheduled runs, which all finish unread, no longer lists every chat. Chats that need you, are working or were woken from snooze still stay listed. Project cards on the Projects page fold the same way.
+
+## 2026-11-29 — Structured multi-stage provider workflow requirements for brainstorms and reviews
+
+- Added a provider-agnostic workflow contract (`ProviderWorkflowRequirements`) and evaluator for representing required rounds, named vs compatible participant targets, inline vs separate synthesis runs, and permitted fallbacks (dropping a seat, using a fallback target, or falling back to same-provider review), wired into `AccountRouting.usageBlock` without hard-coding provider pairs or seat counts.
+
+## 2026-11-29 — Quiet parents say how much work they wait on
+
+- A chat that is quiet but still waits on child chats or background tasks now reads "Waiting on N" in the sidebar and the mobile thread list. Narrow sidebar rows keep the count beside the dot.
+- The Working filter and the Projects page now count a parent waiting on its children as working, as the Working shelf already did.
+- A failed chat that still has child work running shows "Waiting on N" once you have seen the failure, instead of no status at all.
+
+## 2026-11-29 — Desktop no longer runs out of memory after an agent closes a preview tab
+
+- Fixed the desktop app crashing a minute or so after an agent closed a browser preview tab it was showing. When the page dropped its debugger connection while closing, the desktop reconnected it again and again, flooding the server with attach messages until the app ran out of memory. It now stops reconnecting a page that drops the connection more than three times in ten seconds, and a tab closed while reconnecting no longer stays connected.
+
+## 2026-11-29 — Usable allowance and earliest credible provider recovery for Auto
+
+- Auto routing now evaluates single-account usable allowance across every applicable plan window, runtime hold, and funding gate while deduplicating duplicate entitlement sightings across local, remote, and hub observations, and separates reported versus estimated earliest credible recovery times without relying on synthetic or non-restoring resets.
+
+## 2026-11-29 — Links like `d:alert(1)` stay plain text on Windows
+
+- On Windows, a chat link whose target starts with a single letter and a colon, such as `d:alert(1)`, is no longer turned into a file link to that drive. Only real file paths and `file:` links become file chips.
+
+## 2026-11-29 — One row per scheduled task shared across machines
+
+- The sidebar and the mobile thread list now show a scheduled task that runs on several machines as one row instead of one per machine. The row shows each machine's badge and an honest status: which machines are running or failing, "Blocked" when a policy stops a run, and "Check failing" when the task's check fails. Expand it on the web (chevron or Right Arrow) to see each machine's copy.
+- The row's menu runs the task on one machine or all of them, pauses or resumes it on every machine, opens run history per machine, and unpins it everywhere with Undo.
+- Scheduled folders in the sidebar remember whether they are collapsed, show how many tasks they hold and "Paused" when every task in them is paused, and offer Pause group and Resume group.
+- A task shared to a new machine shows up where it shows on the machine that shared it, a machine that already has it keeps its own choice, and Settings says "Machines differ" instead of picking one machine's choice when copies disagree. Pinned tasks shared across machines now keep the order of the most recently moved copy.
+
+## 2026-11-29 — Narrow `check:changed` runtime test fan-out for provably erased TypeScript edits
+
+- Maintainers: `vp run check:changed` now proves when a modified TypeScript file changes only erased types (comparing `typescript-legacy` ASTs and emitted JavaScript CSTs while failing open on decorators, `const enum`, runtime namespaces, pragma comments, parse/transpile diagnostics, or any uncertainty) and skips runtime importer fan-out for those files while keeping affected typechecks, static checks, colocated tests, source-reading tests, type-assertion tests, dependency coverage, and the verified-tree push-gate receipt.
+
+## 2026-11-29 — Clearer Background notices
+
+- **Background notices** now keep ongoing notices at the top, mark the ones you had not seen as **New**, show an icon for each kind, and say how long a resolved one lasted.
+- **Clear resolved** in **Background notices** hides finished notices; **Settings > Diagnostics > Recent notices** still counts them.
+
+## 2026-11-29 — The per-repository chat limit holds when a linked machine answers slowly
+
+- The limit of 4 implementation chats per repository across linked machines no longer lets extra chats start when a linked machine is slow to report its count. A reachable machine that misses one check keeps the count it last reported for up to 10 minutes instead of counting as 0.
+
+## 2026-11-29 — Usage-limit alerts name the machine
+
+- With more than one machine connected, usage-limit and provider-outage alerts in the sidebar, composer, toasts and notifications now name the machine whose accounts ran out, such as "Claude on Work PC usage limit · 7 threads stopped", since each machine switches only between its own accounts.
+
+## 2026-11-29 — PDF previews reuse a shared worker and workspace PDF tests stay fast under load
+
+- PDF previews now reuse a single `pdf.js` worker across document opens and auto-reloads (with automatic idle teardown and reset on load timeout), eliminating repeated worker cold starts when switching or editing PDFs.
+- Maintainers: `AttachmentFilePreview.browser.test.tsx` now serves the raw `pdf.js` worker blob without Vite's inline source-map transform and splits the remaining multi-reload workspace PDF scenarios into focused cases so every PDF browser test stays well under the 30 s limit under load.
+
 ## 2026-11-29 — Pre-push Windows check:changed gate in landing-turn
 
 - Maintainers: `landing-turn.cjs land` now pushes the rebased tree to a temporary `refs/heads/landing-win-check/*` ref, dispatches `.github/workflows/windows-check-fork.yml` (`workflow_dispatch` with `ref` and `base` inputs) alongside the local `check:changed`, waits for Windows to pass before pushing to `main`, refuses the push on failure, and deletes the temporary ref. The post-push `main` trigger stays as a backstop for pushes outside the turn.
@@ -21,6 +89,12 @@
 
 - Maintainers: raised `scripts/lib/staged-test-cache.ts`'s shared test-cache partition limit from 256 MiB to 1 GiB so a single full-repo `check:changed` run (~320–380 MiB) no longer overflows on creation, compacted active `task_fingerprints`-referenced and newest `cache_entries` rows (up to half the limit) into the next generation on rollover instead of wiping to an empty database, and skipped rewriting identical rows during unseeded concurrent publishes.
 - Maintainers: excluded transient Vite+ shim and runner variables (`VP_RUN`, `VP_PATH_INJECTED_TOOLS`, `VP_CLI_BIN`, `VP_RAW_SUBCOMMAND`, `VP_USER_AGENT`, `VP_PACKAGE_NAME`, `VP_RUN_IPC_NAME`, `VP_RUN_NODE_CLIENT_PATH`, `VP_RUN_CONCURRENCY_LIMIT`, `VP_TOOL_RECURSION`, `VP_SHIM_TOOL`, `VP_EMIT_MILESTONES`, and `VP_RESOLVING_CONFIG_METADATA`) from `scripts/lib/cached-tests.ts`'s `VP_*` cache fingerprint so switching between `vp run` and direct `node` invocations no longer busts cached test groups.
+
+## 2026-11-28 — Usage from scheduled runs, agent launches and linked machines is charged to the work that caused it
+
+- Every scheduled run (fixed time, interval, one-time, webhook and **Run now**, in a new or a bound thread) now serves a demand of its own, so its model and token use count toward one piece of work. A retry of the same occurrence keeps that demand, and for a task shared to run on one machine, every machine names the same occurrence the same way.
+- Threads that `t3_thread_launch` starts and messages `t3_thread_send` or `t3_thread_send_attachments` delivers from outside any thread now start a demand of their own. A call from another linked environment's agent carries that agent's demand, so a task it delegates, and the branch name generated for it, are charged to the work that asked for them, even when the launch is sent again after the parent moved on. A machine still on an older version starts its own demand there instead.
+- A compaction that runs before a thread's prompt cache expires counts toward the work of the run it compacts, and the message `t3_worktree_handoff` queues to continue in the new worktree counts toward the run that handed off.
 
 ## 2026-11-28 — Open delegated tasks and commands stay visible after compaction
 

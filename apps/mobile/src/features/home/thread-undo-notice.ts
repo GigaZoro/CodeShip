@@ -6,6 +6,8 @@ export type ThreadUndoClaim = ReturnType<typeof ThreadUndo.begin>;
 
 type UndoNotice = {
   readonly action: "Settled" | "Snoozed" | "Unpinned";
+  /** Replaces the action's own wording, for a notice about something other than a thread. */
+  readonly title?: string;
   /** More than one thread: "Settle all" lists one notice for the batch. */
   readonly count?: number;
   readonly durationMs?: number;

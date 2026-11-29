@@ -9,6 +9,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
+import type { ProviderWorkflowRequirements } from "@t3tools/contracts/providerWorkflow";
 import type {
   ProviderCreditGrant,
   ProviderCreditUse,
@@ -32,6 +33,11 @@ import {
   resolveSelectableModel,
   withModelSelectionOptions,
 } from "@t3tools/shared/model";
+import {
+  evaluateWorkflowAgainstRoster,
+  remainingWorkflowObligations,
+  workflowFromScheduledDelegates,
+} from "@t3tools/shared/providerWorkflow";
 import {
   activeAutoModeProvider,
   autoModeModelFor,
@@ -74,6 +80,11 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ApiCreditRecovery from "../provider/ApiCreditRecovery.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  evaluateUsableAllowances,
+  type EvaluateUsableAllowancesInput,
+  type UsableAllowancesResult,
+} from "./AutoQuotaAllowance.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
@@ -2034,16 +2045,54 @@ export function usageBlock(
     readonly selection: ModelSelection | null;
     readonly projectId: ProjectId;
     readonly delegates: ReadonlyArray<ProviderDriverKind>;
+    readonly workflow?: ProviderWorkflowRequirements | undefined;
     readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
     readonly routingConstraints?: AutoRoutingConstraints | undefined;
     readonly background?: boolean | undefined;
     readonly scheduled?: boolean | undefined;
   },
 ): UsageBlock | null {
+  const effectiveWorkflow =
+    input.workflow ?? workflowFromScheduledDelegates({ delegates: input.delegates });
+  const obligations = remainingWorkflowObligations(effectiveWorkflow);
+  const delegateDrivers = new Set<ProviderDriverKind>([
+    ...input.delegates,
+    ...obligations.strictNamedDrivers,
+  ]);
   const waits = [
     input.selection === null ? null : launchWait({ ...input, selection: input.selection }),
-    ...[...new Set(input.delegates)].map((driver) => delegateWait(input, driver)),
+    ...[...delegateDrivers].map((driver) => delegateWait(input, driver)),
   ].filter((wait) => wait !== null);
+
+  if (input.workflow !== undefined) {
+    const candidateDrivers = [
+      ...new Set([
+        ...input.providers.map((provider) => provider.driver),
+        ...obligations.referencedNamedDrivers,
+      ]),
+    ];
+    const driverWaits = new Map<ProviderDriverKind, NonNullable<ReturnType<typeof delegateWait>>>();
+    const roster = candidateDrivers.map((driver) => {
+      const wait = delegateWait(input, driver);
+      if (wait !== null) {
+        driverWaits.set(driver, wait);
+      }
+      return {
+        driver,
+        available: wait === null && input.providers.some((provider) => provider.driver === driver),
+      };
+    });
+    const evaluation = evaluateWorkflowAgainstRoster(input.workflow, roster);
+    if (!evaluation.feasible && driverWaits.size > 0) {
+      const relevantWaits = obligations.referencedNamedDrivers
+        .map((driver) => driverWaits.get(driver))
+        .filter((wait): wait is NonNullable<typeof wait> => wait !== undefined);
+      const pool = relevantWaits.length > 0 ? relevantWaits : [...driverWaits.values()];
+      const earliest = pool.reduce((best, wait) => (wait.end < best.end ? wait : best));
+      waits.push(earliest);
+    }
+  }
+
   if (waits.length === 0) return null;
   const last = waits.reduce((latest, wait) => (wait.end > latest.end ? wait : latest));
   return {
@@ -2255,6 +2304,7 @@ export class AccountRouting extends Context.Service<
       readonly selection: ModelSelection | null;
       readonly projectId: ProjectId;
       readonly delegates: ReadonlyArray<ProviderDriverKind>;
+      readonly workflow?: ProviderWorkflowRequirements | undefined;
       readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
       readonly routingConstraints?: AutoRoutingConstraints | undefined;
     }) => Effect.Effect<UsageBlock | null>;
@@ -2264,6 +2314,21 @@ export class AccountRouting extends Context.Service<
      * leaves the hold to its reset.
      */
     readonly releaseAllowedHolds: Effect.Effect<boolean>;
+    /**
+     * Single-account usable allowance and earliest credible recovery across executable accounts,
+     * deduplicating duplicate local/remote/hub sightings per distinct entitlement.
+     */
+    readonly usableAllowances: (
+      input: {
+        readonly projectId: ProjectId;
+        readonly modelForProvider: EvaluateUsableAllowancesInput["modelForProvider"];
+        readonly observations?: EvaluateUsableAllowancesInput["observations"];
+        readonly workspaceFunding?: EvaluateUsableAllowancesInput["workspaceFunding"];
+        readonly background?: boolean | undefined;
+        readonly scheduled?: boolean | undefined;
+        readonly funding?: "verified" | "any";
+      } & CreditRequest,
+    ) => Effect.Effect<UsableAllowancesResult>;
   }
 >()("t3/orchestration-v2/AccountRouting") {}
 
@@ -2504,6 +2569,7 @@ export const layer = Layer.effect(
       readonly selection: ModelSelection | null;
       readonly projectId: ProjectId;
       readonly delegates: ReadonlyArray<ProviderDriverKind>;
+      readonly workflow?: ProviderWorkflowRequirements | undefined;
       readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
       readonly routingConstraints?: AutoRoutingConstraints | undefined;
       readonly background?: boolean | undefined;
@@ -3136,6 +3202,56 @@ export const layer = Layer.effect(
               Effect.logWarning("orchestration-v2.account-routing.failed", { cause }).pipe(
                 Effect.as({ selection: input.selection, move: null }),
               ),
+            ),
+          ),
+      ),
+      usableAllowances: Effect.fn("AccountRouting.usableAllowances")(
+        function* (input) {
+          const now = yield* DateTime.now;
+          const providers = yield* providerRegistry.getProviders;
+          const settings = yield* serverSettings.getSettings;
+          return evaluateUsableAllowances({
+            providers,
+            settings,
+            projectId: input.projectId,
+            modelForProvider: input.modelForProvider,
+            recordedLimits: yield* readLimits(now, providers),
+            nowMs: DateTime.toEpochMillis(now),
+            creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
+            ...(input.observations === undefined ? {} : { observations: input.observations }),
+            ...(input.workspaceFunding === undefined
+              ? {}
+              : { workspaceFunding: input.workspaceFunding }),
+            ...(input.background === undefined ? {} : { background: input.background }),
+            ...(input.scheduled === undefined ? {} : { scheduled: input.scheduled }),
+            ...(input.funding === undefined ? {} : { funding: input.funding }),
+          });
+        },
+        (effect) =>
+          effect.pipe(
+            Effect.catchCause((cause) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning(
+                  "orchestration-v2.account-routing.usable-allowances-failed",
+                  { cause },
+                );
+                const now = yield* DateTime.now;
+                return {
+                  nowMs: DateTime.toEpochMillis(now),
+                  accounts: [],
+                  usableAccounts: [],
+                  distinctEntitlements: [],
+                  byDriver: new Map(),
+                  overall: {
+                    usableNow: false,
+                    usableAccountIds: [],
+                    earliestReported: null,
+                    earliestEstimated: null,
+                    unknownRecoveryAccountIds: [],
+                    earliestKnown: null,
+                  },
+                } satisfies UsableAllowancesResult;
+              }),
             ),
           ),
       ),

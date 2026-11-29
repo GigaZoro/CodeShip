@@ -72,6 +72,16 @@ vi.mock(import("./office/WordDocument"), async () => {
   };
 });
 
+// Vite serves the worker module through its transform with an inline source map (6.8 MB for
+// a 1.3 MB file), which dominated PDF tests under CPU contention. A blob of the raw file is the
+// same code without the dev-server cost.
+vi.mock(import("pdfjs-dist/build/pdf.worker.min.mjs?url"), async () => {
+  const { default: source } = await import("pdfjs-dist/build/pdf.worker.min.mjs?raw");
+  return {
+    default: URL.createObjectURL(new Blob([source], { type: "text/javascript" })),
+  };
+});
+
 import { __setClientSettingsForTests, getClientSettings } from "~/hooks/useSettings";
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
 import LargeTextViewer from "./LargeTextViewer";
@@ -1938,7 +1948,7 @@ it("keeps a workspace PDF's page, offset and zoom when a new revision reloads it
     assetUrlState.mockReturnValue({
       _tag: "Success",
       url: `${src}#preview`,
-      expiresAt: Date.now() + 3_600_000,
+      expiresAt: 0,
     });
     return (
       <div className="flex h-[600px] w-[320px]">

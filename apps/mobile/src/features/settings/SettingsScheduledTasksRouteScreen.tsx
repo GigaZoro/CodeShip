@@ -27,6 +27,7 @@ import {
   pinnedTaskRunThreadId,
   resolveScheduledTaskPlacement,
   scheduledTaskPlacementOptions,
+  sharedScheduledTaskPlacement,
 } from "@t3tools/client-runtime/scheduled-task-pins";
 import {
   liveRunLimitHelpText,
@@ -2780,6 +2781,7 @@ function SharedTaskRow({
   const runnable = group.copies;
   const openable = group.copies.filter((copy) => lastRunThreadId(copy.task) !== null);
   const placeable = group.copies.filter((copy) => copy.task.placement !== undefined);
+  const sharedPlacement = sharedScheduledTaskPlacement(placeable.map((copy) => copy.task));
   const holders = [
     ...new Set([
       ...group.copies.map((copy) => copy.environmentId),
@@ -2921,14 +2923,15 @@ function SharedTaskRow({
                 {
                   id: "show-in",
                   title: t("Show in"),
-                  attributes: { disabled: !canOperate },
+                  ...(sharedPlacement === null ? { subtitle: t("Machines differ") } : {}),
+                  // Placement is per machine, so any copy this device can change keeps it open.
+                  attributes: {
+                    disabled: !placeable.some((copy) => operate(copy.environmentId)),
+                  },
                   subactions: scheduledTaskPlacementOptions().map((option) => ({
                     id: `placement:${option.value}`,
                     title: option.label,
-                    state:
-                      option.value === resolveScheduledTaskPlacement(placeable[0]!.task)
-                        ? ("on" as const)
-                        : ("off" as const),
+                    state: option.value === sharedPlacement ? ("on" as const) : ("off" as const),
                   })),
                 },
               ]),

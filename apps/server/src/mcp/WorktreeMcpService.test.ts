@@ -1,9 +1,18 @@
 import { describe, expect, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { CommandId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import { GitManagerError } from "@t3tools/contracts/git";
-import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WorktreeMcpHandoffInput } from "@t3tools/contracts/worktreeMcp";
@@ -37,6 +46,7 @@ import * as WorktreeMcpService from "./WorktreeMcpService.ts";
 const environmentId = EnvironmentId.make("environment-worktree-test");
 const threadId = ThreadId.make("thread-worktree-test");
 const projectId = ProjectId.make("project-worktree-test");
+const callingRunId = RunId.make("run-worktree-test");
 const workspaceRoot = "/repo/project";
 
 const makeScope = (
@@ -177,6 +187,12 @@ const makeHarness = (options: HarnessOptions = {}) => {
       ? Effect.succeed(makeProjection(thread))
       : Effect.fail(new OrchestratorProjectionError({ threadId: id }));
   });
+  // Binding the worktree detaches the calling run, so only the shell read before it names that run.
+  const getThreadShell = vi.fn((_: ThreadId) =>
+    Effect.succeed({
+      activeRunId: dispatch.mock.calls.length === 0 ? callingRunId : null,
+    } as OrchestrationV2ThreadShell),
+  );
   const getById = vi.fn((id: ProjectId) =>
     options.projectReadFails
       ? (Effect.fail("simulated project read failure") as never)
@@ -280,6 +296,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           dispatch,
           getThreadRecords,
+          getThreadShell,
         } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
         Layer.mock(ProjectService.ProjectService)({
           getById,
@@ -396,7 +413,10 @@ describe("t3_worktree_handoff", () => {
         expect.objectContaining({
           type: "thread.metadata.update",
           worktreePath: "/worktrees/project/feature/continue",
-          continuation: expect.objectContaining({ text: "Keep going." }),
+          continuation: expect.objectContaining({
+            text: "Keep going.",
+            demandSourceRunId: callingRunId,
+          }),
         }),
       );
     });

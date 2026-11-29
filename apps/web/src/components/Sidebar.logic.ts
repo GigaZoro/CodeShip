@@ -1,7 +1,9 @@
 import { t, msg, type Message } from "~/i18n";
 import {
   hasUnseenCompletion,
+  isFailedThreadHoldingWork,
   isThreadWaitingOnWork,
+  threadWaitingOnCount,
   resolveThreadStatus,
   THREAD_STATUS_DISPLAY,
   THREAD_STATUS_TONE_SALIENCE,
@@ -782,6 +784,8 @@ export interface ThreadStatusPill {
   colorClass: string;
   dotClass: string;
   pulse: boolean;
+  /** For the waiting pill: the child threads and tasks the run waits on. */
+  waitingOn?: number;
 }
 
 type ThreadStatusInput = Pick<
@@ -1146,6 +1150,16 @@ export function resolveSidebarFolderDot(
   if (hasUnread) return "unread";
   if (statuses.has("working")) return "working";
   return null;
+}
+
+/**
+ * Whether a thread past an open folder's preview stays listed. Only work that needs the user or is
+ * running does: an unread completion folds, since every scheduled run ends unread and would
+ * otherwise keep a busy folder from ever folding.
+ */
+export function keepsSidebarFolderPreviewPlace(thread: ThreadRowStatusInput): boolean {
+  const status = resolveThreadStatus(thread);
+  return status !== "ready" && status !== "waiting";
 }
 
 /** How many threads an open folder lists before the rest fold behind "Show more". */
@@ -1705,15 +1719,15 @@ export function resolveThreadStatusPill(input: {
   ) {
     return input.stalled === true ? statusPill("stalled") : statusPill("starting", true);
   }
-  if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
-    return statusPill("waiting");
+  if (isThreadWaitingOnWork(thread)) {
+    return { ...statusPill("waiting"), waitingOn: threadWaitingOnCount(thread) };
   }
   // A failed run goes to the inbox even while background work holds the thread.
   if (hasUnseenRunFailure(thread)) {
     return statusPill(thread.runtime?.lastErrorClass === "usage_limit" ? "limited" : "failed");
   }
-  if (isThreadWaitingOnWork(thread)) {
-    return statusPill("waiting");
+  if (isFailedThreadHoldingWork(thread)) {
+    return { ...statusPill("waiting"), waitingOn: threadWaitingOnCount(thread) };
   }
   const hasPlanReadyPrompt =
     !thread.hasPendingUserInput &&

@@ -170,6 +170,8 @@ function existingThreadIdsForCommand(
 
 export interface ThreadManagementSendInput {
   readonly demandId?: string | null;
+  /** Serves this run's demand, resolved when the message is accepted (see the Orchestrator). */
+  readonly demandSourceRunId?: RunId;
   readonly projectId: ProjectId;
   readonly commandId: CommandId;
   readonly threadId: ThreadId;
@@ -1526,6 +1528,9 @@ const make = Effect.gen(function* () {
         messageId: input.messageId,
         ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
         ...(input.demandId === undefined ? {} : { demandId: input.demandId }),
+        ...(input.demandSourceRunId === undefined
+          ? {}
+          : { demandSourceRunId: input.demandSourceRunId }),
         ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
         ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
         text: input.text,

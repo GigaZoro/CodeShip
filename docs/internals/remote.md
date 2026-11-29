@@ -44,6 +44,12 @@ Unlinking on the linking side only forgets the token.
   `T3-Mode-Limit`, which the receiving `/mcp` only ever narrows the client's
   approved access with. A plan-mode agent therefore cannot start full-access
   work through a full-access link.
+- **A forwarded call also carries the calling agent's demand** in `T3-Demand`,
+  so a thread it launches or messages there, and the usage that work incurs,
+  count toward the work that asked for it. The receiving `/mcp` takes the
+  header only from a link client and only as a well-formed demand id; without
+  one (an older peer, or a call made outside any thread) the receiving side
+  starts a demand of its own.
 - **A call refuses arguments the peer's version does not take**, because the
   receiving `/mcp` decodes parameters with unknown keys ignored and would run
   the call without them. [`PeerMcpClient`](../../apps/server/src/peer/PeerMcpClient.ts)
