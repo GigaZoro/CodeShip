@@ -1,3 +1,8 @@
+## 2026-11-29 — Two server test groups no longer fail on a busy machine
+
+- Maintainers: the command-runner "Linux process identity" stop tests now wait for the stopped command's child to exit before checking what it wrote, since delivery of a stop can be recorded first.
+- Maintainers: the steering tests share one `drainPastStop` wait for a stop the provider reports late, and the two that check nothing starts after Stop now wait for the stopped run to end. No product behavior changed.
+
 ## 2026-11-29 — Desktop updates are published again
 
 - Desktop releases stopped publishing on 2026-11-28 at 23:17 UTC, so no update reached installed apps after that. The release's new signing check rejected files the Windows and Linux installers add themselves (`elevate.exe`, the AppArmor profile and the package-type marker), and would next have rejected the macOS app, whose `Info.plist` records a hash of the edited app archive. It now accepts exactly those changes, checking each one, so updates flow again on every platform; any other change after staging still fails the release.
