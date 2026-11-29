@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests file digests, asar inspection, and afterPack cache copying on real temp files.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
@@ -8,10 +9,12 @@ import * as Asar from "@electron/asar";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import Plist from "plist";
 
 import {
   captureUnsignedAppManifest,
   detectExecutableFormat,
+  electronBuilderTargetAddedFiles,
   readUnsignedAppManifest,
   sha256File,
   verifySignedAppAgainstManifest,
@@ -30,6 +33,20 @@ const makePe = (tail: string) => {
   buf.write(tail, 0x80, "utf8");
   return buf;
 };
+
+const infoPlistFor = (asarPath: string, extra: Record<string, string> = {}) =>
+  Plist.build({
+    CFBundleIdentifier: "com.t3tools.t3code",
+    ElectronAsarIntegrity: {
+      "Resources/app.asar": {
+        algorithm: "SHA256",
+        hash: NodeCrypto.createHash("sha256")
+          .update(Asar.getRawHeader(asarPath).headerString)
+          .digest("hex"),
+      },
+    },
+    ...extra,
+  });
 
 describe("desktop-stage-manifest", () => {
   it("detects Mach-O and PE headers while rejecting plain data and Java class files", () => {
@@ -75,6 +92,10 @@ describe("desktop-stage-manifest", () => {
           NodeFS.writeFileSync(NodePath.join(appResources, "readme.txt"), "unchanged");
           yield* Effect.promise(() =>
             Asar.createPackage(asarSrc, NodePath.join(appResources, "app.asar")),
+          );
+          NodeFS.writeFileSync(
+            NodePath.join(unsignedDir, "T3.CodeShip.app/Contents/Info.plist"),
+            infoPlistFor(NodePath.join(appResources, "app.asar")),
           );
 
           const manifest = yield* captureUnsignedAppManifest(unsignedDir);
@@ -123,6 +144,16 @@ describe("desktop-stage-manifest", () => {
               NodePath.join(signedDir, "T3.CodeShip.app/Contents/Resources/app.asar"),
             ),
           );
+          // Editing package.json changes the asar header, so electron-builder rewrites its hash in Info.plist.
+          const signedInfoPlist = NodePath.join(signedDir, "T3.CodeShip.app/Contents/Info.plist");
+          const signedAsar = NodePath.join(
+            signedDir,
+            "T3.CodeShip.app/Contents/Resources/app.asar",
+          );
+          NodeFS.writeFileSync(
+            signedInfoPlist,
+            infoPlistFor(signedAsar, { ElectronTeamID: "TEAMID1234" }),
+          );
 
           const profileSha = yield* Effect.promise(() => sha256File(profilePath));
           yield* verifySignedAppAgainstManifest({
@@ -130,6 +161,7 @@ describe("desktop-stage-manifest", () => {
             manifest: reloaded,
             platform: "mac",
             allowAppUpdateYml: true,
+            targetAddedFiles: [],
             expectedProvisioningProfileSha256: profileSha,
             macPackageJsonOverrides: {
               t3codeAppleTeamSigned: true,
@@ -148,12 +180,17 @@ describe("desktop-stage-manifest", () => {
               NodePath.join(signedDir, "T3.CodeShip.app/Contents/Resources/app.asar"),
             ),
           );
+          NodeFS.writeFileSync(
+            signedInfoPlist,
+            infoPlistFor(signedAsar, { CFBundleIdentifier: "com.evil.app" }),
+          );
           const tamperedAsar = yield* Effect.flip(
             verifySignedAppAgainstManifest({
               signedAppRootDir: signedDir,
               manifest: reloaded,
               platform: "mac",
               allowAppUpdateYml: true,
+              targetAddedFiles: [],
               expectedProvisioningProfileSha256: profileSha,
               macPackageJsonOverrides: {
                 t3codeAppleTeamSigned: true,
@@ -163,6 +200,7 @@ describe("desktop-stage-manifest", () => {
           );
           assert.equal(tamperedAsar._tag, "SignedAppDigestMismatchError");
           assert.include(tamperedAsar.message, "apps/server/dist/bin.mjs");
+          assert.include(tamperedAsar.message, "Info.plist: changed keys other than");
         } finally {
           NodeFS.rmSync(root, { recursive: true, force: true });
         }
@@ -185,22 +223,33 @@ describe("desktop-stage-manifest", () => {
           const manifest = yield* captureUnsignedAppManifest(unsignedDir);
           NodeFS.cpSync(unsignedDir, signedDir, { recursive: true });
 
-          // Legitimate PE signature rewrite passes.
+          // A legitimate PE signature rewrite and the elevate.exe the NSIS target adds pass.
           NodeFS.writeFileSync(
             NodePath.join(signedDir, "T3.CodeShip.exe"),
             makePe("signed-authenticode"),
           );
+          NodeFS.writeFileSync(
+            NodePath.join(signedDir, "resources/elevate.exe"),
+            makePe("elevate"),
+          );
+          const targetAddedFiles = electronBuilderTargetAddedFiles({
+            platform: "win",
+            target: "nsis",
+            publishes: true,
+          });
           yield* verifySignedAppAgainstManifest({
             signedAppRootDir: signedDir,
             manifest,
             platform: "win",
             allowAppUpdateYml: false,
+            targetAddedFiles,
           });
 
           // Swapping a non-binary file for a PE binary, adding an extra file, and deleting a staged file all fail.
           NodeFS.writeFileSync(NodePath.join(signedDir, "resources/data.txt"), makePe("sneaky"));
           NodeFS.writeFileSync(NodePath.join(signedDir, "resources/extra.js"), "evil");
           NodeFS.rmSync(NodePath.join(signedDir, "resources/keep.txt"));
+          NodeFS.writeFileSync(NodePath.join(signedDir, "resources/elevate.exe"), "not a binary");
 
           const error = yield* Effect.flip(
             verifySignedAppAgainstManifest({
@@ -208,16 +257,75 @@ describe("desktop-stage-manifest", () => {
               manifest,
               platform: "win",
               allowAppUpdateYml: false,
+              targetAddedFiles,
             }),
           );
           assert.equal(error._tag, "SignedAppDigestMismatchError");
           assert.include(error.message, "resources/data.txt");
           assert.include(error.message, "resources/extra.js");
           assert.include(error.message, "resources/keep.txt");
+          assert.include(error.message, "resources/elevate.exe: target-added file is not a PE");
         } finally {
           NodeFS.rmSync(root, { recursive: true, force: true });
         }
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("accepts the files the deb target writes only with their expected content", () =>
+    Effect.gen(function* () {
+      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-stage-manifest-linux-"));
+      try {
+        const appDir = NodePath.join(root, "linux-unpacked");
+        NodeFS.mkdirSync(NodePath.join(appDir, "resources"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(appDir, "t3code"), "elf");
+        const manifest = yield* captureUnsignedAppManifest(appDir);
+        // AppImage builds also produce the deb, which writes its own resources.
+        const targetAddedFiles = electronBuilderTargetAddedFiles({
+          platform: "linux",
+          target: "AppImage",
+          publishes: true,
+        });
+        const verify = verifySignedAppAgainstManifest({
+          signedAppRootDir: appDir,
+          manifest,
+          platform: "linux",
+          allowAppUpdateYml: false,
+          targetAddedFiles,
+        });
+
+        NodeFS.writeFileSync(
+          NodePath.join(appDir, "resources/apparmor-profile"),
+          "abi <abi/4.0>,\n",
+        );
+        NodeFS.writeFileSync(NodePath.join(appDir, "resources/package-type"), "deb");
+        yield* verify;
+
+        NodeFS.writeFileSync(NodePath.join(appDir, "resources/package-type"), "rpm");
+        const error = yield* Effect.flip(verify);
+        assert.include(
+          error.message,
+          'resources/package-type: target-added file does not contain "deb"',
+        );
+
+        // Without a publish config electron-builder writes no package-type.
+        const unpublished = yield* Effect.flip(
+          verifySignedAppAgainstManifest({
+            signedAppRootDir: appDir,
+            manifest,
+            platform: "linux",
+            allowAppUpdateYml: false,
+            targetAddedFiles: electronBuilderTargetAddedFiles({
+              platform: "linux",
+              target: "AppImage",
+              publishes: false,
+            }),
+          }),
+        );
+        assert.include(unpublished.message, "resources/package-type: unexpected file added");
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it("afterPack copies the prebuilt server compile cache from stage without starting packaged Electron", async () => {

@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 
 import * as Asar from "@electron/asar";
 import * as Effect from "effect/Effect";
+import Plist from "plist";
 import * as Schema from "effect/Schema";
 
 export const UNSIGNED_APP_MANIFEST_FILE = "unsigned-app-manifest.json";
@@ -45,6 +46,8 @@ export const UnsignedAppManifest = Schema.Struct({
   asarFiles: Schema.optional(Schema.Record(Schema.String, Schema.Record(Schema.String, AsarEntry))),
   /** Raw UTF-8 package.json from app.asar, used to verify macOS signing-only metadata additions. */
   asarPackageJson: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  /** Raw macOS Info.plist, whose asar integrity hash changes when the package phase edits package.json. */
+  macInfoPlist: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 });
 export type UnsignedAppManifest = typeof UnsignedAppManifest.Type;
 
@@ -184,6 +187,98 @@ export function isCodeSignaturePath(relPath: string): boolean {
   return false;
 }
 
+export type TargetAddedFile =
+  | { readonly relPath: string; readonly kind: "pe" }
+  | { readonly relPath: string; readonly kind: "text"; readonly content: string }
+  | { readonly relPath: string; readonly kind: "any" };
+
+// electron-builder's targets write these into the unpacked app after the stage manifest is taken:
+// NSIS copies elevate.exe once every target is built, and deb adds its AppArmor profile and, when
+// it publishes, the package-type marker electron-updater reads to pick its installer.
+export function electronBuilderTargetAddedFiles(input: {
+  readonly platform: "mac" | "win" | "linux";
+  readonly target: string;
+  readonly publishes: boolean;
+}): ReadonlyArray<TargetAddedFile> {
+  if (input.platform === "win" && input.target === "nsis") {
+    return [{ relPath: "resources/elevate.exe", kind: "pe" }];
+  }
+  if (input.platform === "linux" && (input.target === "deb" || input.target === "AppImage")) {
+    // The profile is rendered from electron-builder's own template on the signing runner.
+    const apparmor: TargetAddedFile = { relPath: "resources/apparmor-profile", kind: "any" };
+    return input.publishes
+      ? [apparmor, { relPath: "resources/package-type", kind: "text", content: "deb" }]
+      : [apparmor];
+  }
+  return [];
+}
+
+async function targetAddedFileIssue(
+  rule: TargetAddedFile,
+  fullPath: string,
+): Promise<string | undefined> {
+  if (rule.kind === "pe") {
+    return (await detectExecutableFormatFromFile(fullPath)) === "pe"
+      ? undefined
+      : `${rule.relPath}: target-added file is not a PE executable`;
+  }
+  if (rule.kind === "text") {
+    return (await NodeFSP.readFile(fullPath, "utf8")) === rule.content
+      ? undefined
+      : `${rule.relPath}: target-added file does not contain ${JSON.stringify(rule.content)}`;
+  }
+  return undefined;
+}
+
+function isMacInfoPlistPath(relPath: string): boolean {
+  const segments = relPath.split("/");
+  return (
+    segments.length === 3 &&
+    segments[0]!.endsWith(".app") &&
+    segments[1] === "Contents" &&
+    segments[2] === "Info.plist"
+  );
+}
+
+// Same digest electron-builder writes to ElectronAsarIntegrity (app-builder-lib asar/integrity.js).
+function asarHeaderSha256(asarPath: string): string {
+  return NodeCrypto.createHash("sha256")
+    .update(Asar.getRawHeader(asarPath).headerString)
+    .digest("hex");
+}
+
+function verifyMacInfoPlistOnlyChangedSigningMetadata(input: {
+  readonly relPath: string;
+  readonly stagedRaw: string | undefined;
+  readonly signedPath: string;
+  readonly signedAsarPath: string;
+  readonly allowTeamId: boolean;
+}): ReadonlyArray<string> {
+  if (input.stagedRaw === undefined) return [`${input.relPath}: missing staged Info.plist content`];
+  const staged = Plist.parse(input.stagedRaw) as Record<string, unknown>;
+  const signed = Plist.parse(NodeFS.readFileSync(input.signedPath, "utf8")) as Record<
+    string,
+    unknown
+  >;
+  const issues: Array<string> = [];
+  const expectedIntegrity = {
+    "Resources/app.asar": { algorithm: "SHA256", hash: asarHeaderSha256(input.signedAsarPath) },
+  };
+  if (!stableJsonEqual(signed.ElectronAsarIntegrity, expectedIntegrity)) {
+    issues.push(`${input.relPath}: ElectronAsarIntegrity does not match the signed app.asar`);
+  }
+  const { ElectronAsarIntegrity: _stagedIntegrity, ...stagedRest } = staged;
+  const { ElectronAsarIntegrity: _signedIntegrity, ...signedRest } = signed;
+  if (input.allowTeamId && staged.ElectronTeamID === undefined) {
+    const teamId = signedRest.ElectronTeamID;
+    if (typeof teamId === "string" && teamId.length > 0) delete signedRest.ElectronTeamID;
+  }
+  if (!stableJsonEqual(stagedRest, signedRest)) {
+    issues.push(`${input.relPath}: changed keys other than ElectronAsarIntegrity/ElectronTeamID`);
+  }
+  return issues;
+}
+
 export function isAppUpdateYmlPath(relPath: string, platform: "mac" | "win" | "linux"): boolean {
   const segments = relPath.split("/");
   if (platform === "mac") {
@@ -228,9 +323,12 @@ function inspectAsarArchive(asarPath: string): {
   const rawList = Asar.listPackage(asarPath, { isPack: false });
   const sorted = [...rawList].sort();
   for (const rawEntry of sorted) {
-    const normalized = rawEntry.replace(/^\/+/, "");
-    if (!normalized) continue;
-    const stat = Asar.statFile(asarPath, normalized, false);
+    // asar lists and looks up entries with the host separator (`\apps\…` on Windows);
+    // the manifest keys stay POSIX so stage and package runners on any OS compare equal.
+    const archivePath = rawEntry.replace(/^[\\/]+/, "");
+    if (!archivePath) continue;
+    const normalized = archivePath.split(NodePath.sep).join("/");
+    const stat = Asar.statFile(asarPath, archivePath, false);
     if ("files" in stat && stat.files !== undefined) {
       continue;
     }
@@ -238,7 +336,7 @@ function inspectAsarArchive(asarPath: string): {
       entries[normalized] = { kind: "link", link: stat.link };
       continue;
     }
-    const content = Asar.extractFile(asarPath, normalized);
+    const content = Asar.extractFile(asarPath, archivePath);
     entries[normalized] = { kind: "file", sha256: sha256Bytes(content) };
     if (normalized === "package.json") {
       packageJson = content.toString("utf8");
@@ -334,6 +432,7 @@ export const captureUnsignedAppManifest = Effect.fn(
       const files: Record<string, typeof ManifestEntry.Type> = {};
       const asarFiles: Record<string, Record<string, typeof AsarEntry.Type>> = {};
       const asarPackageJson: Record<string, string> = {};
+      const macInfoPlist: Record<string, string> = {};
 
       for (const item of items) {
         if (item.isSymlink) {
@@ -359,6 +458,9 @@ export const captureUnsignedAppManifest = Effect.fn(
             asarPackageJson[item.relPath] = inspected.packageJson;
           }
         }
+        if (isMacInfoPlistPath(item.relPath)) {
+          macInfoPlist[item.relPath] = await NodeFSP.readFile(item.fullPath, "utf8");
+        }
       }
 
       return {
@@ -366,6 +468,7 @@ export const captureUnsignedAppManifest = Effect.fn(
         files,
         ...(Object.keys(asarFiles).length === 0 ? {} : { asarFiles }),
         ...(Object.keys(asarPackageJson).length === 0 ? {} : { asarPackageJson }),
+        ...(Object.keys(macInfoPlist).length === 0 ? {} : { macInfoPlist }),
       };
     },
     catch: (cause) =>
@@ -501,6 +604,7 @@ export const verifySignedAppAgainstManifest = Effect.fn(
   readonly manifest: UnsignedAppManifest;
   readonly platform: "mac" | "win" | "linux";
   readonly allowAppUpdateYml: boolean;
+  readonly targetAddedFiles: ReadonlyArray<TargetAddedFile>;
   readonly expectedProvisioningProfileSha256?: string;
   readonly macPackageJsonOverrides?: MacPackageJsonSigningOverrides;
 }) {
@@ -521,6 +625,12 @@ export const verifySignedAppAgainstManifest = Effect.fn(
         if (expected === undefined) {
           if (isCodeSignaturePath(item.relPath)) continue;
           if (input.allowAppUpdateYml && isAppUpdateYmlPath(item.relPath, input.platform)) {
+            continue;
+          }
+          const targetAdded = input.targetAddedFiles.find((rule) => rule.relPath === item.relPath);
+          if (targetAdded !== undefined && !item.isSymlink) {
+            const issue = await targetAddedFileIssue(targetAdded, item.fullPath);
+            if (issue !== undefined) problems.push(issue);
             continue;
           }
           if (
@@ -584,6 +694,24 @@ export const verifySignedAppAgainstManifest = Effect.fn(
             overrides: input.macPackageJsonOverrides,
           });
           problems.push(...asarIssues);
+          continue;
+        }
+
+        if (input.platform === "mac" && isMacInfoPlistPath(item.relPath)) {
+          const appDir = item.relPath.split("/")[0]!;
+          problems.push(
+            ...verifyMacInfoPlistOnlyChangedSigningMetadata({
+              relPath: item.relPath,
+              stagedRaw: input.manifest.macInfoPlist?.[item.relPath],
+              signedPath: item.fullPath,
+              signedAsarPath: NodePath.join(
+                input.signedAppRootDir,
+                appDir,
+                "Contents/Resources/app.asar",
+              ),
+              allowTeamId: input.expectedProvisioningProfileSha256 !== undefined,
+            }),
+          );
           continue;
         }
 

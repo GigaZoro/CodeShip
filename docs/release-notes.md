@@ -1,3 +1,7 @@
+## 2026-11-29 — Desktop updates are published again
+
+- Desktop releases stopped publishing on 2026-11-28 at 23:17 UTC, so no update reached installed apps after that. The release's new signing check rejected files the Windows and Linux installers add themselves (`elevate.exe`, the AppArmor profile and the package-type marker), and would next have rejected the macOS app, whose `Info.plist` records a hash of the edited app archive. It now accepts exactly those changes, checking each one, so updates flow again on every platform; any other change after staging still fails the release.
+
 ## 2026-11-29 — Windows test checks use the test cache again, and the Windows-only test failures are fixed
 
 - For people who work on T3.CodeShip: on Windows, `vp run check:changed` and `vp run test:cached` cache test groups again, so a rerun replays passed groups instead of running every one. They ran uncached since Vite+ 1.4's file tracker crashed Git for Windows' `sh`; Vite+ 1.8.0 fixed that.
