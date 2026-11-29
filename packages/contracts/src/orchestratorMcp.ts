@@ -1541,12 +1541,16 @@ const RequestSecretFields = Schema.Array(
   );
 
 export const OrchestratorMcpRequestSecretInput = Schema.Struct({
-  label: TrimmedNonEmptyString.annotate({
-    description: "Card title, such as 'GitHub webhook secret'.",
-  }),
-  reason: TrimmedNonEmptyString.annotate({
-    description: "What it is for and where to get it. A link goes in `url`.",
-  }),
+  label: TrimmedNonEmptyString.pipe(
+    Schema.annotateEncoded({
+      description: "Card title, such as 'GitHub webhook secret'.",
+    }),
+  ),
+  reason: TrimmedNonEmptyString.pipe(
+    Schema.annotateEncoded({
+      description: "What it is for and where to get it. A link goes in `url`.",
+    }),
+  ),
   url: Schema.optional(
     TrimmedNonEmptyString.check(
       Schema.makeFilter((value) => secretRequestPageUrl(value) !== null, {
