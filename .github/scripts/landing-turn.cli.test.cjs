@@ -414,7 +414,15 @@ test("a landing that rebases before its wait and its relaunch record one line be
       [record.status, record.startedAt, record.base, record.head],
       ["landed", "2026-01-01T00:00:00.000Z", rebased.base, rebased.head],
     );
-    assert.deepEqual(Object.keys(record.phases), ["rebase", "preWaitCheck", "waitForTurn", "push"]);
+    assert.deepEqual(Object.keys(record.phases), [
+      "rebase",
+      "preWaitCheck",
+      "waitForTurn",
+      "push",
+      "leaseHold",
+    ]);
+    // The turn is held from its take until the work under it ends, the push included.
+    assert.ok(record.phases.leaseHold >= record.phases.push, JSON.stringify(record.phases));
     // The first process's rebase and its three seconds, with what the relaunch took added.
     assert.equal(record.phases.rebase, 1000);
     assert.ok(record.durationMs >= 3000, `${record.durationMs}`);

@@ -210,6 +210,18 @@ push without new notes before building installers. The GitHub
 release uses the same notes, adding all entries since the previous published release
 when several pushes were combined. Rebuilding the same source uses its latest entry.
 
+## Landing metrics
+
+`node scripts/landing-metrics.ts` reads this clone's landing records (`t3-landing/landings.jsonl` and the rotated `landings.1.jsonl` in `git rev-parse --git-common-dir`, described in [Landing on main](./development.md#landing-on-main)) and prints one row per UTC day. It only reads. `--days <n>` keeps the newest days, and `--file <path>` reads another machine's copied file.
+
+`--json` prints the same report for a daily task to post; it carries no branch, commit, path or machine name. Tasks that tune the landing cap or batch landings read this shape, so a field changes meaning or goes away only with a new `schema` number:
+
+- `schema` (1), `skippedLines` (lines that were not a schema-1 record), and `days`, oldest first.
+- Each day: `date` (UTC, `YYYY-MM-DD`), `attempts` (every `land` run), `landings` (`status: "landed"`), `attemptMinutes` (their summed duration).
+- `failedChecks`: `attempts` and `minutes` of runs that ended in `check-failed` or `windows-check-failed`, and `share`, those minutes over `attemptMinutes` (null when no run took time).
+- `speculative`: `ran` (runs that started a speculative pre-check), `reused`, and `rate` (null when none ran).
+- `phases`: for `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck` and `leaseHold`, the `count` of runs that had the phase and its nearest-rank `p50Ms` and `p90Ms` (null when none had it).
+
 ## Pull request macOS previews
 
 Labeling a PR `preview:mac` publishes a signed, notarized Apple Silicon DMG with T3 Connect enabled

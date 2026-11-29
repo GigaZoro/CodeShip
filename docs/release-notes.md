@@ -1,3 +1,7 @@
+## 2026-11-29 — Per-day landing metrics report
+
+- Maintainers: `node scripts/landing-metrics.ts` summarizes this clone's `t3-landing/landings.jsonl` per UTC day (attempts, landings, failed-check minutes and share, speculative reuse, and p50/p90 of `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck` and `leaseHold`), with a name-free `--json` mode for fleet reports. Landing records now carry a `leaseHold` phase timing how long a lander holds main's turn.
+
 ## 2026-11-29 — Links like `d:alert(1)` stay plain text on Windows
 
 - On Windows, a chat link whose target starts with a single letter and a colon, such as `d:alert(1)`, is no longer turned into a file link to that drive. Only real file paths and `file:` links become file chips.
