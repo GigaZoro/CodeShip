@@ -1573,6 +1573,24 @@ function checkoutsFolder(common) {
   return path.join(cache, CHECKOUTS_FOLDER, clone);
 }
 
+// A landing writes a checkout, its node_modules and git objects; running out halfway lost a landing's status (AB#6941).
+const MIN_FREE_BYTES = 10 * 1024 ** 3;
+
+/** The first of `folders` whose volume has less than the floor free, with what it has, or null. */
+function lowDiskSpace(folders, { statfs = fs.statfsSync, minFree = MIN_FREE_BYTES } = {}) {
+  for (const folder of folders) {
+    let existing = path.resolve(folder);
+    while (!fs.existsSync(existing) && path.dirname(existing) !== existing)
+      existing = path.dirname(existing);
+    const { bavail, bsize } = statfs(existing);
+    const freeBytes = Number(bavail) * Number(bsize);
+    if (freeBytes < minFree) return { folder: existing, freeBytes, minFree };
+  }
+  return null;
+}
+
+const gib = (bytes) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+
 /** Whether `worktree` is a checkout a landing checks a commit in, not one holding work. */
 function landingCheckout(worktree) {
   const cloneDir = path.dirname(worktree);
@@ -4154,6 +4172,7 @@ const REMOTE_TERMINAL_STATUSES = new Set([
   "marked-files",
   "rebase-in-progress",
   "windows-check-failed",
+  "low-disk",
 ]);
 
 function isValidRemoteLandingResult(parsed) {
@@ -4890,6 +4909,7 @@ async function main(
     runRemote,
     probeTimeoutMs,
     stdin,
+    statfs,
   } = {},
 ) {
   const [command, ...rest] = argv;
@@ -4929,6 +4949,21 @@ async function main(
       if (remoteResult.status !== "remote-unavailable") {
         console.log(JSON.stringify(remoteResult));
         return remoteResult.status === "landed" && remoteResult.releaseConfirmed !== false ? 0 : 1;
+      }
+    }
+    if (command === "land") {
+      // Git writes objects, FETCH_HEAD and rebase state in the clone's Git folder, and checks install in the warm
+      // checkouts; the worktree takes little, and a remote landing's lives in a temporary folder that may be small.
+      const common = fs.realpathSync.native(commonGitDir(cwd));
+      const low = lowDiskSpace([common, checkoutsFolder(common)], statfs ? { statfs } : {});
+      if (low) {
+        console.error(
+          `landing: only ${gib(low.freeBytes)} free on the volume of ${low.folder}, below the ${gib(low.minFree)} a landing needs; free space first (remove finished worktrees with /cleanup) and land again`,
+        );
+        console.log(
+          JSON.stringify({ status: "low-disk", folder: low.folder, freeBytes: low.freeBytes }),
+        );
+        return 1;
       }
     }
     // Taken out of the environment, so no child process inherits it.

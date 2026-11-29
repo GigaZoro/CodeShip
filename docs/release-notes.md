@@ -1,3 +1,7 @@
+## 2026-11-29 — Landings refuse to start on a nearly full disk
+
+- Maintainers: `landing-turn.cjs land` now stops at once, naming the volume and its free space, when the clone's Git folder or its warm checkouts have less than 10 GiB free. Before, a landing on a full disk failed halfway through a git write and lost its status.
+
 ## 2026-11-29 — Agents and clients can see which chat launched a chat
 
 - `t3_thread_list` and `t3_thread_read` now show `launchedFrom` for a chat another chat's agent started, so an agent can follow a launched chat back to the chat that started it.

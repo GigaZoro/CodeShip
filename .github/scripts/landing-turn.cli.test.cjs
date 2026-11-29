@@ -151,6 +151,53 @@ test("a command given an argument it does not take is refused before it takes th
   }
 });
 
+test("a landing below the free-space floor ends at once, naming the volume and its free space", async (t) => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    commit(dir, "change.txt");
+    const main_ = git(origin, "rev-parse", "main");
+    const errors = [];
+    const logs = [];
+    t.mock.method(console, "error", (line) => errors.push(line));
+    t.mock.method(console, "log", (line) => logs.push(line));
+    // The clone has room; the cache folder the warm checkouts go in, not yet made, is on a nearly full volume.
+    const cache = path.join(root, "cache");
+    fs.mkdirSync(cache);
+    const statfs = (folder) => ({ bavail: (folder === cache ? 5.7 : 50) * 1024 ** 2, bsize: 1024 });
+    const cacheBefore = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = cache;
+    let code;
+    try {
+      code = await main(["land", "--local"], {
+        cwd: dir,
+        statfs,
+        check: () => assert.fail("a landing without the space to finish must not start its check"),
+      });
+    } finally {
+      if (cacheBefore === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = cacheBefore;
+    }
+
+    assert.equal(code, 1);
+    assert.ok(
+      errors.includes(
+        `landing: only 5.7 GiB free on the volume of ${cache}, below the 10.0 GiB a landing needs; free space first (remove finished worktrees with /cleanup) and land again`,
+      ),
+      errors.join("\n"),
+    );
+    assert.deepEqual(JSON.parse(logs.at(-1)), {
+      status: "low-disk",
+      folder: cache,
+      freeBytes: 5.7 * 1024 ** 3,
+    });
+    assert.equal(git(origin, "rev-parse", "main"), main_);
+    assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("`push` reports the commit it names as landed only once main holds it", async (t) => {
   const { root, origin, git, clone, commit } = setup();
   try {
