@@ -5715,11 +5715,22 @@ effectIt.effect.each([
 );
 
 effectIt.effect.each([
-  { nativeAlternate: "resumes it", refuses: false },
-  { nativeAlternate: "may not replay it", refuses: true },
+  { first: "cannot resume", firstRefuses: false, nativeAlternate: "resumes it", refuses: false },
+  {
+    first: "cannot resume",
+    firstRefuses: false,
+    nativeAlternate: "may not replay it",
+    refuses: true,
+  },
+  {
+    first: "may not replay the history",
+    firstRefuses: true,
+    nativeAlternate: "resumes it",
+    refuses: false,
+  },
 ])(
-  "detaches a non-resumable alternate whose handoff exceeds budget and tries a natively-resumable one that $nativeAlternate",
-  ({ refuses }) =>
+  "detaches an alternate that $first and cannot fit the handoff, then tries a natively-resumable one that $nativeAlternate",
+  ({ firstRefuses, refuses }) =>
     Effect.gen(function* () {
       const accountA = ProviderInstanceId.make("codex-account-a");
       const accountB = ProviderInstanceId.make("codex-account-b");
@@ -5733,16 +5744,18 @@ effectIt.effect.each([
         ],
         adapterMetadataByInstance: new Map([
           [accountA, { continuationKey: "shared-codex-home" }],
-          [accountB, { continuationKey: "isolated-codex-home" }],
+          [
+            accountB,
+            { continuationKey: firstRefuses ? "shared-codex-home" : "isolated-codex-home" },
+          ],
           [accountC, { continuationKey: "shared-codex-home" }],
         ]),
-        ...(refuses
-          ? {
-              resumeNonLimitErrors: new Map([
-                [accountC, new Error("resume refused", { cause: foreignHistoryCause() })],
-              ]),
-            }
-          : {}),
+        resumeNonLimitErrors: new Map(
+          [...(firstRefuses ? [accountB] : []), ...(refuses ? [accountC] : [])].map(
+            (instanceId) =>
+              [instanceId, new Error("resume refused", { cause: foreignHistoryCause() })] as const,
+          ),
+        ),
         // Make B's context window too small to fit the recovery handoff.
         modelContextWindowByInstance: new Map([[accountB, 10]]),
         prepareProviderHandoff: (handoff) =>
@@ -5771,8 +5784,16 @@ effectIt.effect.each([
       );
       expect(harness.resumedInstances).toEqual([
         { instanceId: accountA, nativeThreadId: "native-account-a" },
+        ...(firstRefuses ? [{ instanceId: accountB, nativeThreadId: "native-account-a" }] : []),
         { instanceId: accountC, nativeThreadId: "native-account-a" },
       ]);
+      // Nothing of the abandoned switch is saved.
+      expect(
+        harness.events.filter(
+          (event) =>
+            event.type === "context-handoff.updated" && event.providerInstanceId === accountB,
+        ),
+      ).toEqual([]);
       // C was chosen to keep the history, so a refusal must not start it on an empty session.
       expect(harness.startedTurns).toEqual(
         refuses ? [] : [{ instanceId: accountC, text: "Fix the parser bug" }],

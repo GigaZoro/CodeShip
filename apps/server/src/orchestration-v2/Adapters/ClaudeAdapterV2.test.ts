@@ -74,6 +74,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Predicate from "effect/Predicate";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
@@ -2032,12 +2033,33 @@ describe("ClaudeAdapterV2 saved thinking", () => {
     readonly record?: string;
     readonly settings?: ClaudeSettings;
     readonly environment?: NodeJS.ProcessEnv;
+    /** A project folder beside the session's that this user may not read. */
+    readonly deniedProject?: string;
   }) {
-    const fileSystem = yield* FileSystem.FileSystem;
+    const hostFileSystem = yield* FileSystem.FileSystem;
+    const fileSystem: FileSystem.FileSystem = {
+      ...hostFileSystem,
+      exists: (target) =>
+        input.deniedProject !== undefined && target.includes(input.deniedProject)
+          ? Effect.fail(
+              PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "FileSystem",
+                method: "exists",
+                pathOrDescriptor: target,
+              }),
+            )
+          : hostFileSystem.exists(target),
+    };
     const path = yield* Path.Path;
     const configDir = yield* fileSystem.makeTempDirectoryScoped({
       prefix: "t3-claude-thinking-",
     });
+    if (input.deniedProject !== undefined) {
+      yield* fileSystem.makeDirectory(path.join(configDir, "projects", input.deniedProject), {
+        recursive: true,
+      });
+    }
     const projectDir = path.join(configDir, "projects", "-workspace");
     yield* fileSystem.makeDirectory(projectDir, { recursive: true });
     yield* writeAccount(configDir, "ORG-B");
@@ -2108,6 +2130,12 @@ describe("ClaudeAdapterV2 saved thinking", () => {
       expected: own,
     },
     {
+      name: "its own organization, beside a project folder it may not read",
+      transcript: [marker("org-b"), reply("thinking")],
+      deniedProject: "-denied",
+      expected: own,
+    },
+    {
       name: "its recorded token account",
       transcript: [reply("thinking")],
       record: own,
@@ -2153,7 +2181,29 @@ describe("ClaudeAdapterV2 saved thinking", () => {
     {
       name: "a subscription, now on pay per use",
       transcript: [marker("org-b"), reply("thinking")],
+      record: own,
       settings: PAY_PER_USE_CLAUDE_SETTINGS,
+    },
+    {
+      name: "a subscription, now on a token that names no organization",
+      transcript: [marker("org-b"), reply("thinking")],
+      record: own,
+      environment: tokenAuth,
+    },
+    {
+      name: "a sign-in without an organization, now on a subscription",
+      transcript: [reply("thinking")],
+      record: own,
+    },
+    {
+      name: "a producer older than the first organization marker",
+      transcript: [reply("thinking"), marker("org-b"), reply("text")],
+      record: own,
+    },
+    {
+      name: "a producer after a blank organization marker",
+      transcript: [marker("org-b"), reply("text"), marker(""), reply("thinking")],
+      record: own,
     },
     {
       name: "another token account",

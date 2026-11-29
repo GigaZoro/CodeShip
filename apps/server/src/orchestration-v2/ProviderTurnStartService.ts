@@ -2301,6 +2301,7 @@ export const layer: Layer.Layer<
         });
         let effectiveHandoffs = handoffs;
         let resumeFellBack = false;
+        let refusedByAlternate = false;
         // Restricted reviews and read-only guest turns never expand host skills into the prompt.
         const expandedText = yield* Effect.result(
           message.createdBy === "user" &&
@@ -2972,6 +2973,12 @@ export const layer: Layer.Layer<
             }),
           );
           if (replacement._tag !== "loaded") return replacement;
+          // An account switch saves its handoff with the run, once the check below proved it fits.
+          if (refusedHistory && failoverState.initialUsageLimitFailure !== undefined) {
+            refusedByAlternate = true;
+            resumeFellBack = true;
+            return replacement;
+          }
           const { handoff, transferId, createdAt } = yield* recoveryHandoff;
           effectiveHandoffs = withRecoveryHandoff(handoff);
           resumeFellBack = true;
@@ -3026,15 +3033,16 @@ export const layer: Layer.Layer<
         let failoverHandoff: Effect.Success<typeof recoveryHandoff> | undefined;
         let handoffContext = resumedHandoffContext ?? handoffContextForThread(loadedProviderThread);
         if (
-          activeRun.providerInstanceId !== run.providerInstanceId &&
-          !activeCanResumeNatively &&
-          !resumeFellBack &&
-          portableForkFallback === undefined &&
-          providerThread.nativeThreadRef !== null &&
-          projection.runs.some(
-            (source) =>
-              source.ordinal < run.ordinal && source.providerThreadId === providerThread.id,
-          )
+          refusedByAlternate ||
+          (activeRun.providerInstanceId !== run.providerInstanceId &&
+            !activeCanResumeNatively &&
+            !resumeFellBack &&
+            portableForkFallback === undefined &&
+            providerThread.nativeThreadRef !== null &&
+            projection.runs.some(
+              (source) =>
+                source.ordinal < run.ordinal && source.providerThreadId === providerThread.id,
+            ))
         ) {
           const preparedFailoverHandoff = yield* Effect.result(recoveryHandoff);
           let handoffFits = false;

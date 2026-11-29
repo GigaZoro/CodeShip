@@ -2697,10 +2697,17 @@ const findClaudeTranscripts = Effect.fn("ClaudeAdapterV2.findClaudeTranscripts")
   const transcripts: string[] = [];
   for (const project of yield* fileSystem.readDirectory(projectsDir)) {
     const transcriptPath = path.join(projectsDir, project, `${input.sessionId}.jsonl`);
-    // Stray files beside the project dirs fail with ENOTDIR; other failures leave it unknown.
-    const exists = yield* fileSystem
-      .exists(transcriptPath)
-      .pipe(Effect.catchReason("PlatformError", "BadResource", () => Effect.succeed(false)));
+    // Stray files beside the project dirs fail with ENOTDIR. A folder this user may not read holds
+    // nothing the CLI could replay. Other failures leave the answer unknown.
+    const exists = yield* fileSystem.exists(transcriptPath).pipe(
+      Effect.catchReason("PlatformError", "BadResource", () => Effect.succeed(false)),
+      Effect.catchReason("PlatformError", "PermissionDenied", (_reason, cause) =>
+        Effect.logWarning("orchestration-v2.claude-transcript-folder-unreadable", {
+          sessionId: input.sessionId,
+          cause,
+        }).pipe(Effect.as(false)),
+      ),
+    );
     if (exists) {
       transcripts.push(transcriptPath);
     }

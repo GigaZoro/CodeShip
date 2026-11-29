@@ -36,7 +36,7 @@ export const isClaudeThinkingContent = (content: unknown): boolean =>
 
 /**
  * The organization the Claude CLI binds new thinking to, from where the CLI reads it. Undefined
- * for API keys, and for token sign-ins that do not name one.
+ * for API keys, and for token sign-ins that do not name one; the CLI marks neither's thinking.
  */
 export const readClaudeThinkingOrganization = Effect.fn("claudeThinkingAccount.readOrganization")(
   function* (input: {
@@ -60,7 +60,7 @@ export const readClaudeThinkingOrganization = Effect.fn("claudeThinkingAccount.r
 export interface ClaudeSavedThinking {
   /** Organizations the transcripts name as the producers of thinking. */
   readonly organizations: ReadonlySet<string>;
-  /** A transcript holds thinking but names no organization at all. */
+  /** Some thinking has no organization named before it. */
   readonly unmarked: boolean;
 }
 
@@ -77,39 +77,29 @@ export const readClaudeSavedThinking = Effect.fn("claudeThinkingAccount.readSave
     const organizations = new Set<string>();
     let unmarked = false;
     for (const transcriptPath of transcriptPaths) {
-      const file = yield* fileSystem.stream(transcriptPath).pipe(
+      yield* fileSystem.stream(transcriptPath).pipe(
         Stream.decodeText,
         Stream.splitLines,
         // Most lines are neither; skip parsing them, since transcripts reach many megabytes.
         Stream.filter((line) => line.includes("credential_org") || line.includes('thinking"')),
         Stream.runFold(
-          () => ({
-            organization: undefined as string | undefined,
-            thinkingBeforeMarker: false,
-          }),
-          (state, line) => {
+          () => undefined as string | undefined,
+          (organization, line) => {
             // Once this producer's thinking is counted, only a new marker can add anything.
-            const counted =
-              state.organization === undefined
-                ? state.thinkingBeforeMarker
-                : organizations.has(state.organization);
-            if (counted && !line.includes("credential_org")) return state;
+            const counted = organization === undefined ? unmarked : organizations.has(organization);
+            if (counted && !line.includes("credential_org")) return organization;
             const entry = Option.getOrUndefined(decodeTranscriptEntry(line));
             if (entry?.type === "attachment" && entry.attachment?.type === "credential_org") {
-              state.organization =
-                organizationId(entry.attachment.organizationUuid) ?? state.organization;
-            } else if (
-              entry?.type === "assistant" &&
-              isClaudeThinkingContent(entry.message?.content)
-            ) {
-              if (state.organization === undefined) state.thinkingBeforeMarker = true;
-              else organizations.add(state.organization);
+              return organizationId(entry.attachment.organizationUuid);
             }
-            return state;
+            if (entry?.type === "assistant" && isClaudeThinkingContent(entry.message?.content)) {
+              if (organization === undefined) unmarked = true;
+              else organizations.add(organization);
+            }
+            return organization;
           },
         ),
       );
-      unmarked ||= file.organization === undefined && file.thinkingBeforeMarker;
     }
     return { organizations, unmarked } satisfies ClaudeSavedThinking;
   },
@@ -124,10 +114,11 @@ export const isForeignClaudeThinking = (input: {
   readonly recordedInstanceId: ProviderInstanceId | undefined;
 }): boolean => {
   const { saved, organization, instanceId, recordedInstanceId } = input;
-  if (saved.organizations.size > 0) {
-    if (organization === undefined) {
-      if (recordedInstanceId !== instanceId) return true;
-    } else if ([...saved.organizations].some((producer) => producer !== organization)) return true;
-  }
-  return saved.unmarked && recordedInstanceId !== undefined && recordedInstanceId !== instanceId;
+  if ([...saved.organizations].some((producer) => producer !== organization)) return true;
+  // Unmarked thinking came from a sign-in that names no organization, so only that one replays it.
+  return (
+    saved.unmarked &&
+    (organization !== undefined ||
+      (recordedInstanceId !== undefined && recordedInstanceId !== instanceId))
+  );
 };
