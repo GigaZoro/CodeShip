@@ -302,6 +302,23 @@ const addRolledBackRecoveryCandidate = Effect.fn("addRolledBackRecoveryCandidate
   return threadId;
 });
 
+it("an automatic settle holds only while every parent result it names still matches", () => {
+  const at = DateTime.makeUnsafe("2026-10-03T10:00:00Z");
+  const later = DateTime.makeUnsafe("2026-10-03T10:05:00Z");
+  const candidate = { parentResultKey: "task:a", parentResultAt: at, parentDone: false };
+  const holds = ProjectionStore.autoSettleParentHolds;
+
+  assert.isTrue(holds(candidate, { parentResultKey: "task:a", parentResultAt: at }));
+  assert.isFalse(holds(candidate, { parentResultKey: "task:a", parentResultAt: later }));
+  assert.isFalse(holds(candidate, { parentResultKey: "task:b", parentResultAt: at }));
+  assert.isTrue(holds(candidate, { parentResultKey: "task:a" }));
+  assert.isTrue(holds(candidate, { parentResultAt: at }));
+  assert.isFalse(holds({ ...candidate, parentResultAt: null }, { parentResultAt: at }));
+  assert.isFalse(holds(candidate, {}));
+  assert.isTrue(holds({ ...candidate, parentDone: true }, {}));
+  assert.isFalse(holds(undefined, { parentResultKey: "task:a" }));
+});
+
 it.effect("routes full projection reads to readers and retains uncommitted writer state", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;

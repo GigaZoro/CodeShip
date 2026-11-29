@@ -353,8 +353,8 @@ export interface AutoSettleParentExpectation {
 
 /**
  * Whether a subagent's automatic settle still matches its parent's task. A settle on a delivered
- * result names that result (its key, or else its time); one without a result settles with a parent
- * that is still done, so a reopened parent keeps the child.
+ * result names that result by its key, its time or both, and each one named must still match; one
+ * without a result settles with a parent that is still done, so a reopened parent keeps the child.
  */
 export const autoSettleParentHolds = (
   candidate:
@@ -363,17 +363,15 @@ export const autoSettleParentHolds = (
   expected: AutoSettleParentExpectation,
 ): boolean => {
   if (candidate === undefined) return false;
-  if (expected.parentResultKey !== undefined) {
-    return candidate.parentResultKey === expected.parentResultKey;
-  }
-  if (expected.parentResultAt !== undefined) {
-    return (
-      candidate.parentResultAt !== null &&
-      DateTime.toEpochMillis(candidate.parentResultAt) ===
-        DateTime.toEpochMillis(expected.parentResultAt)
-    );
-  }
-  return candidate.parentDone;
+  const { parentResultKey, parentResultAt } = expected;
+  if (parentResultKey === undefined && parentResultAt === undefined) return candidate.parentDone;
+  return (
+    (parentResultKey === undefined || candidate.parentResultKey === parentResultKey) &&
+    (parentResultAt === undefined ||
+      (candidate.parentResultAt !== null &&
+        DateTime.toEpochMillis(candidate.parentResultAt) ===
+          DateTime.toEpochMillis(parentResultAt)))
+  );
 };
 
 const ProjectionCheckpointContext = Schema.Struct({

@@ -19,6 +19,8 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { layerHeldProcessGroups } from "@t3tools/shared/processGroup";
+import { hostHoldsProcessGroups } from "@t3tools/shared/testing/freedProcessGroups";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 
 import * as ProcessLauncher from "./process/ProcessLauncher.ts";
@@ -318,12 +320,8 @@ describe("runProcess", () => {
   );
 });
 
-// ProcessRunner.layer runs commands through WorkerProcessSpawner, so the launcher tests build the
-// runner on the spawner in context, as the server's other spawn sites receive it.
-const layerRunner = Layer.effect(ProcessRunner.ProcessRunner, ProcessRunner.make());
-
 // The server's spawner stack, as server.ts builds it.
-const layerLaunched = layerRunner.pipe(Layer.provide(ProcessLauncher.layerServer));
+const layerLaunched = ProcessRunner.layer.pipe(Layer.provide(ProcessLauncher.layerServer));
 
 // A command's $PPID, required to be the helper: signalling a fallback's parent would hit the test runner.
 const expectHelperPid = (stdout: string) => {
@@ -344,6 +342,37 @@ describe("ProcessRunner.layer", () => {
 
         expectHelperPid(result.stdout);
       }).pipe(Effect.provide(layerLaunched.pipe(Layer.provide(NodeServices.layer)))),
+  );
+
+  // A held group adds two pipes, fd3 and fd4, which the helper hands over like the standard ones.
+  it.live.skipIf(
+    HostProcess.Platform.defaultValue() !== "linux" || !hostHoldsProcessGroups(process.env),
+  )("holds a command's group over the helper process", () =>
+    Effect.gen(function* () {
+      const launcher = yield* ProcessLauncher.ProcessLauncher;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      for (let run = 0; run < 5; run++) {
+        const [stdout, exitCode] = yield* Effect.scoped(
+          Effect.flatMap(
+            spawner.spawn(ChildProcess.make("sh", ["-c", "echo $PPID; exit 3"])),
+            (handle) =>
+              Effect.all(
+                [handle.stdout.pipe(Stream.decodeText(), Stream.mkString), handle.exitCode],
+                { concurrency: "unbounded" },
+              ),
+          ),
+        );
+        expect(exitCode).toBe(3);
+        expect(expectHelperPid(stdout)).toBe(yield* launcher.currentPid);
+      }
+    }).pipe(
+      Effect.provide(
+        layerHeldProcessGroups.pipe(
+          Layer.provideMerge(ProcessLauncher.layerServer),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
   );
 
   // The helper's stdin and stdout are /dev/null, so inherited stdio must come from the server.
@@ -632,7 +661,7 @@ describe("ProcessRunner.layer", () => {
         expect(yield* launcher.currentPid).toBe(replacement);
       }).pipe(
         Effect.provide(
-          layerRunner.pipe(
+          ProcessRunner.layer.pipe(
             Layer.provideMerge(Layer.effectContext(ProcessLauncher.make("1 second"))),
             Layer.provide(NodeServices.layer),
           ),
@@ -672,7 +701,9 @@ describe("ProcessRunner.layer", () => {
         );
         const runner = Context.get(
           yield* Layer.build(
-            layerRunner.pipe(Layer.provide(Layer.effectContext(ProcessLauncher.make("1 second")))),
+            ProcessRunner.layer.pipe(
+              Layer.provide(Layer.effectContext(ProcessLauncher.make("1 second"))),
+            ),
           ),
           ProcessRunner.ProcessRunner,
         );

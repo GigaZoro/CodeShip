@@ -404,5 +404,5 @@ export const make = Effect.fn("ProcessRunner.make")(function* () {
 });
 
 export const layer = Layer.effect(ProcessRunner, make()).pipe(
-  Layer.provide(WorkerProcessSpawner.layer),
+  Layer.provide(WorkerProcessSpawner.layerCommands),
 );

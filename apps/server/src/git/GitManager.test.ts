@@ -729,7 +729,7 @@ function makeManager(input?: {
         }),
       ).pipe(Layer.provide(WorkerProcessSpawner.layer))
     : WorkerProcessSpawner.layer;
-  // `GitVcsDriver.layer` brings its own worker spawner; build from `make` so git starts through
+  // On Windows `GitVcsDriver.layer` brings its own worker spawner; build from `make` so git starts through
   // the spawner above, which records and gates its commands.
   const gitVcsDriver = Layer.effect(
     GitVcsDriver.GitVcsDriver,

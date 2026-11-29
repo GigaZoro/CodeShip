@@ -731,6 +731,7 @@ const make = Effect.gen(function* () {
     let createdBranch: string | null = null;
     let createdTaskFolder: string | null = null;
     let setupTerminalId: string | null = null;
+    let asyncSetup: Fiber.Fiber<void> | null = null;
     let workspaceRecorded = false;
     let workspaceReleased = false;
     // Stop background renames before forgetting worktrees; completed renames record them again.
@@ -1286,19 +1287,22 @@ const make = Effect.gen(function* () {
         if (setup.completion) {
           if (setup.async) {
             // Record the result when the script ends, not after the agent starts.
-            const asyncSetup = yield* setup.completion.pipe(
+            const recording = yield* setup.completion.pipe(
               Effect.asVoid,
               Effect.catchCause((cause) =>
-                setupTracker.stageStatus(
-                  threadId,
-                  "setup-script",
-                  "failed",
-                  failureDetail(Cause.squash(cause)),
-                ),
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.void
+                  : setupTracker.stageStatus(
+                      threadId,
+                      "setup-script",
+                      "failed",
+                      failureDetail(Cause.squash(cause)),
+                    ),
               ),
               Effect.forkChild,
             );
-            awaitAsyncSetup = Fiber.join(asyncSetup);
+            asyncSetup = recording;
+            awaitAsyncSetup = Fiber.join(recording);
           } else {
             const { exitCode } = yield* setup.completion;
             if (exitCode !== 0)
@@ -1335,6 +1339,9 @@ const make = Effect.gen(function* () {
       Effect.onError((cause) =>
         Effect.gen(function* () {
           const cancelled = Cause.hasInterruptsOnly(cause);
+          // The launch's outcome is the setup's too: closing the setup terminal below ends the
+          // script without an exit code, which its observer would otherwise record as failed.
+          if (asyncSetup !== null) yield* Fiber.interrupt(asyncSetup);
           // Not yet handed to a rename, so nothing will use the name.
           if (branchRename === null) yield* stopBranchName;
           yield* setupTracker.finish(

@@ -1283,3 +1283,32 @@ export const layer: Layer.Layer<
   never,
   FileSystem.FileSystem
 > = Layer.effect(ChildProcessSpawner.ChildProcessSpawner, make);
+
+const contextSpawner: Layer.Layer<
+  ChildProcessSpawner.ChildProcessSpawner,
+  never,
+  ChildProcessSpawner.ChildProcessSpawner
+> = Layer.effect(ChildProcessSpawner.ChildProcessSpawner, ChildProcessSpawner.ChildProcessSpawner);
+
+/**
+ * The spawner for git and ProcessRunner commands. On Windows they start on this worker, so a slow
+ * CreateProcessW stalls only the worker, and each command's tree belongs to a job. Elsewhere they
+ * use the spawner in context: on the server that is the Linux process launcher, so a command never
+ * forks the server, whose page tables a worker's fork would still copy.
+ */
+export const layerCommands: Layer.Layer<
+  ChildProcessSpawner.ChildProcessSpawner,
+  never,
+  FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
+> = Layer.unwrap(
+  Effect.map(
+    HostProcess.Platform,
+    (
+      platform,
+    ): Layer.Layer<
+      ChildProcessSpawner.ChildProcessSpawner,
+      never,
+      FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
+    > => (platform === "win32" ? layer : contextSpawner),
+  ),
+);

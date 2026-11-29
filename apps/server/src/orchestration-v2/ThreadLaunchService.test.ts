@@ -5101,6 +5101,66 @@ it.effect.each([0, 1])("releases an async setup before its completion with exit 
   }),
 );
 
+it.effect("reports a cancelled launch's async setup as skipped, not failed", () =>
+  Effect.gen(function* () {
+    const branchNameStarted = yield* Deferred.make<void>();
+    const completion = yield* Deferred.make<{ exitCode: number | null; durationMs: number }>();
+    const harness = makeHarness({
+      generateBranchName: () =>
+        Deferred.succeed(branchNameStarted, undefined).pipe(Effect.andThen(Effect.never)),
+      // Closing a running script's terminal ends its completion without an exit code.
+      closeTerminal: () =>
+        Deferred.succeed(completion, { exitCode: null, durationMs: 1 }).pipe(
+          Effect.andThen(Effect.yieldNow),
+        ),
+      runSetup: () =>
+        Effect.succeed({
+          status: "started" as const,
+          async: true,
+          scriptId: "setup",
+          scriptName: "Setup",
+          scriptCommand: "vp install",
+          terminalId: "setup",
+          cwd: "/repo-worktrees/feature",
+          completion: Deferred.await(completion),
+        }),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      const launched = yield* launches.launch(
+        launchInput({
+          command: "launch:cancel-async-setup",
+          thread: "thread:cancel-async-setup",
+          message: "Start",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      yield* Deferred.await(branchNameStarted);
+      // The async setup runs while the launch waits for its branch name.
+      yield* tracker.stream(launched.threadId).pipe(
+        Stream.filter(
+          (snapshot) =>
+            snapshot?.stages.some(
+              (stage) => stage.id === "setup-script" && stage.status === "running",
+            ) === true,
+        ),
+        Stream.runHead,
+      );
+      assert.isTrue(yield* tracker.cancel(launched.threadId));
+      assert.equal(harness.closeTerminal.mock.calls.length, 1);
+      // Lets a setup observer that outlived the launch record what it saw.
+      for (let turn = 0; turn < 20; turn++) yield* Effect.yieldNow;
+      const settled = yield* tracker.get(launched.threadId);
+      assert.equal(settled?.phase, "cancelled");
+      assert.deepInclude(
+        settled?.stages.find((stage) => stage.id === "setup-script"),
+        { status: "skipped", detail: null },
+      );
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
 it.effect("shows an async setup as done while the agent still waits for its branch name", () =>
   Effect.gen(function* () {
     const branchNameStarted = yield* Deferred.make<void>();

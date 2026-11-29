@@ -171,6 +171,7 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
 
   const executablePath = yield* HostProcess.ExecutablePath;
   const args = yield* launcherArguments();
+  const runFork = Effect.runForkWith(yield* Effect.context<never>());
   let current: Launcher | undefined;
   // A launcher that never starts will not start next time either; stop forking for it.
   let unavailable = false;
@@ -224,11 +225,22 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
         if (child.settled) socket?.destroy();
         else if (socket) {
           child.stdio[event.fd] = socket;
-          if (event.fd === 0) {
-            // Unlike Node's own stdin pipe this socket also reads, and an unread write resets it.
-            socket.on("error", () => {});
-            child.stdin = socket;
-          } else if (event.fd === 1) child.stdout = socket;
+          // Each pipe is a socket that also reads, so a child that exits or closes its end resets
+          // it, on any fd: held groups pass fd3 and fd4. The native spawner surfaces errors through
+          // listeners of its own, but only once it has the pipes and only while it writes or reads;
+          // this keeps an error outside that window from crashing the server.
+          const fd = event.fd;
+          socket.on("error", (error: NodeJS.ErrnoException) =>
+            runFork(
+              Effect.logDebug("process-launcher.pipe-error", {
+                fd,
+                code: error.code ?? null,
+                message: error.message,
+              }),
+            ),
+          );
+          if (event.fd === 0) child.stdin = socket;
+          else if (event.fd === 1) child.stdout = socket;
           else if (event.fd === 2) child.stderr = socket;
         }
         break;

@@ -689,7 +689,17 @@ it.live("starts a command off the event loop while process creation is slow", ()
 
     assert.equal(result.exitCode, 0);
     assert.equal(mainThreadSpawns.calls, 0);
-  }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  }).pipe(
+    Effect.scoped,
+    // GitVcsDriver.layer starts git on this worker only on Windows; the worker is tested everywhere.
+    Effect.provide(
+      Layer.effect(GitVcsDriver.GitVcsDriver, GitVcsDriver.make).pipe(
+        Layer.provide(WorkerProcessSpawner.layer),
+        Layer.provideMerge(layerServerConfig),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
 );
 
 describe("Windows long path configuration", () => {

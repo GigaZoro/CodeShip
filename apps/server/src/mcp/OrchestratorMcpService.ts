@@ -2875,18 +2875,24 @@ const make = Effect.gen(function* () {
     const source: TaskResultRead = delivery === "task-status" ? "task-status" : "implicit";
     const observeIfTerminal = Effect.fn("OrchestratorMcpService.observeIfTerminal")(function* (
       currentTask: OrchestrationV2Subagent,
-      status: OrchestratorMcpDelegateTaskResult["status"],
+      returned: Pick<OrchestratorMcpDelegateTaskResult, "status" | "summary">,
     ) {
-      if (delivery === undefined || !isTerminalTaskStatus(status)) return;
+      if (delivery === undefined || !isTerminalTaskStatus(returned.status)) return;
       // The task row read before its child settled has no result to fingerprint yet, so the
-      // row is read again; one still without a result is observed by a later read.
+      // row is read again; one still without a result is observed by a later read. Only the
+      // result this read returns is acknowledged: a newer one that settled in between would
+      // otherwise count as delivered although the caller never saw it.
       const observedTask =
         terminalTaskResultFingerprint(currentTask) !== null
           ? currentTask
           : (yield* loadTasks(scope.thread.threadId, [currentTask.id])).find(
               (candidate) => candidate.id === currentTask.id,
             );
-      if (observedTask === undefined || terminalTaskResultFingerprint(observedTask) === null)
+      if (
+        observedTask === undefined ||
+        terminalTaskResultFingerprint(observedTask) === null ||
+        observedTask.result !== returned.summary
+      )
         return;
       if (observedTask.completionDelivery?.state === "disposed" && source === "implicit") return;
       const parentProjection = yield* loadCallerRecords(scope.thread.threadId, ["runs"]);
@@ -2909,7 +2915,7 @@ const make = Effect.gen(function* () {
     }
     if (task.childThreadId === null) {
       const result = yield* readRecordedTask(scope, task, waitTimedOut);
-      yield* observeIfTerminal(task, result.status);
+      yield* observeIfTerminal(task, result);
       return result;
     }
     const childControls = yield* threadManagement
@@ -3096,7 +3102,7 @@ const make = Effect.gen(function* () {
       endsTaskWait(result) || task.completionDelivery?.state === "disposed"
         ? result
         : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
-    yield* observeIfTerminal(task, status);
+    yield* observeIfTerminal(task, response);
     return response;
   });
 

@@ -464,6 +464,129 @@ describe("OrchestratorMcpService", () => {
     }),
   );
 
+  it.effect("acknowledges only the terminal result a read returned", () =>
+    Effect.gen(function* () {
+      const parentThreadId = ThreadId.make("thread:mcp-ack-race-parent");
+      const childThreadId = ThreadId.make("thread:mcp-ack-race-child");
+      const childRunId = RunId.make("run:mcp-ack-race-child");
+      const taskId = NodeId.make("node:mcp-ack-race-task");
+      const observedFingerprints = yield* Ref.make<ReadonlyArray<string>>([]);
+      const task = {
+        id: taskId,
+        threadId: parentThreadId,
+        origin: "app_owned",
+        childThreadId,
+        title: "Merge",
+        driver: "codex",
+        model: "gpt-5.6-terra",
+        completionDelivery: { state: "pending" },
+      };
+      // The first read selects the task before its row records a result; by the reread a newer
+      // result than the one in the child's messages has settled.
+      let parentReads = 0;
+      const layerDependencies = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadRecords: (threadId) =>
+            Effect.sync(() => {
+              if (threadId !== parentThreadId) {
+                return {
+                  thread: { id: childThreadId, title: "Child" },
+                  runs: [
+                    {
+                      id: childRunId,
+                      ordinal: 1,
+                      status: "completed",
+                      startedAt: DateTime.makeUnsafe("2026-10-03T10:00:00Z"),
+                      completedAt: DateTime.makeUnsafe("2026-10-03T10:10:00Z"),
+                    },
+                  ],
+                  contextTransfers: [],
+                  messages: [
+                    {
+                      id: MessageId.make("message:mcp-ack-race-result"),
+                      runId: childRunId,
+                      role: "assistant",
+                      text: "returned result",
+                      createdAt: DateTime.makeUnsafe("2026-10-03T10:10:00Z"),
+                      updatedAt: DateTime.makeUnsafe("2026-10-03T10:10:00Z"),
+                    },
+                  ],
+                  turnItems: [],
+                  subagents: [],
+                  providerThreads: [],
+                  providerTurns: [],
+                  runtimeRequests: [],
+                } as unknown as OrchestrationV2ThreadProjection;
+              }
+              parentReads++;
+              return {
+                thread: { id: parentThreadId },
+                runs: [
+                  {
+                    id: RunId.make("run:mcp-ack-race-parent"),
+                    status: "running",
+                    ordinal: 1,
+                    threadId: parentThreadId,
+                    providerInstanceId: ProviderInstanceId.make("codex"),
+                    activeAttemptId: null,
+                  },
+                ],
+                contextTransfers: [],
+                subagents: [
+                  parentReads === 1
+                    ? { ...task, result: null, status: "running" }
+                    : { ...task, result: "newer result", status: "completed" },
+                ],
+              } as unknown as OrchestrationV2ThreadProjection;
+            }),
+          delegatedTaskResultPending: () => Effect.succeed(false),
+          dispatch: (command) =>
+            Ref.update(observedFingerprints, (fingerprints) =>
+              command.type === "delegated_task.completion-delivery.observe"
+                ? [...fingerprints, command.resultFingerprint]
+                : fingerprints,
+            ).pipe(Effect.as({} as never)),
+        }),
+        ServerSettings.layerTest(),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([]),
+        }),
+        Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(CommandRunner.CommandRunner)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      const scope: McpInvocationScope = {
+        environmentId: EnvironmentId.make("environment:mcp-ack-race"),
+        requestNamespace: "provider-session:mcp-ack-race",
+        thread: {
+          threadId: parentThreadId,
+          providerSessionId: "provider-session:mcp-ack-race",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const stale = yield* service.taskStatus(scope, taskId);
+        assert.equal(stale.status, "completed");
+        assert.equal(stale.summary, "returned result");
+        assert.deepEqual(yield* Ref.get(observedFingerprints), []);
+
+        const current = yield* service.taskStatus(scope, taskId);
+        assert.equal(current.summary, "newer result");
+        assert.deepEqual(yield* Ref.get(observedFingerprints), [resultFingerprint("newer result")]);
+      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+    }),
+  );
+
   it.effect("reports a restart-cut child as working until its continuation settles", () =>
     Effect.gen(function* () {
       const parentThreadId = ThreadId.make("thread:mcp-restart-parent");

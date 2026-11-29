@@ -2981,9 +2981,9 @@ export const make = Effect.gen(function* () {
 });
 
 export const layerVcs = Layer.effect(VcsDriver.VcsDriver, makeVcsDriver).pipe(
-  Layer.provide(WorkerProcessSpawner.layer),
+  Layer.provide(WorkerProcessSpawner.layerCommands),
 );
 export const layer = Layer.effect(GitVcsDriver, make).pipe(
   Layer.provide(CheckoutCloner.layer),
-  Layer.provide(WorkerProcessSpawner.layer),
+  Layer.provide(WorkerProcessSpawner.layerCommands),
 );
