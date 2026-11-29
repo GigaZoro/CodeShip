@@ -1204,6 +1204,82 @@ describe("PreviewManager", () => {
     ),
   );
 
+  const withServerTabGuest = <A, E>(
+    use: (context: {
+      readonly guest: ReturnType<typeof makeAttachingGuest>;
+      readonly manager: PreviewManager.PreviewManager["Service"];
+      readonly lines: Queue.Queue<string | undefined>;
+    }) => Effect.Effect<A, E, Scope.Scope>,
+    configure?: (guest: ReturnType<typeof makeAttachingGuest>) => void,
+  ) =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const lines = yield* Queue.unbounded<string | undefined>();
+      yield* host.events.pipe(
+        Stream.runForEach((line) =>
+          Queue.offer(lines, /"type":"(\w+)"/.exec(new TextDecoder().decode(line))?.[1]),
+        ),
+        Effect.forkScoped,
+      );
+      const guest = makeAttachingGuest(48);
+      configure?.(guest);
+      fromId.mockReturnValue(guest.wc);
+      const manager = yield* PreviewManager.PreviewManager;
+      yield* manager.createTab("tab_dropping", {
+        serverTab: { threadId: "thread-1", tabId: "server-tab-1" },
+      });
+      yield* manager.registerWebview("tab_dropping", 48);
+      expect(yield* Queue.take(lines)).toBe("attached");
+      return yield* use({ guest, manager, lines });
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped);
+
+  effectIt.effect("stops reattaching a guest whose debugger Chromium keeps dropping", () =>
+    withServerTabGuest(({ guest, manager, lines }) =>
+      Effect.gen(function* () {
+        // A guest being torn down: every new session answers, then is dropped at once.
+        guest.attach.mockImplementation(() => {
+          if (guest.attach.mock.calls.length < 200) guest.chromiumDetach();
+        });
+
+        guest.chromiumDetach();
+        expect(yield* Queue.takeN(lines, 7)).toEqual([
+          "detached",
+          "attached",
+          "detached",
+          "attached",
+          "detached",
+          "attached",
+          "detached",
+        ]);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        expect(guest.attach).toHaveBeenCalledTimes(4);
+        expect(yield* Queue.size(lines)).toBe(0);
+
+        // Once the window passes, a later drop recovers again.
+        guest.attach.mockImplementation(() => {});
+        yield* TestClock.adjust(10_000);
+        yield* manager.setColorScheme("tab_dropping", "dark");
+        guest.chromiumDetach();
+        expect(yield* Queue.take(lines)).toBe("attached");
+        expect(guest.attach).toHaveBeenCalledTimes(6);
+      }),
+    ),
+  );
+
+  effectIt.effect("reattaches a guest whose debugger dropped before it answered anything", () =>
+    withServerTabGuest(
+      ({ guest, lines }) =>
+        Effect.gen(function* () {
+          guest.chromiumDetach();
+          expect(yield* Queue.takeN(lines, 2)).toEqual(["detached", "attached"]);
+          expect(guest.attach).toHaveBeenCalledTimes(2);
+        }),
+      // A slow-loading guest: nothing it is sent is answered yet.
+      (guest) => guest.sendCommand.mockImplementation(() => new Promise<never>(() => {})),
+    ),
+  );
+
   effectIt.effect("a guest slow to answer its first command holds up no other guest", () =>
     withManager((manager) =>
       Effect.gen(function* () {

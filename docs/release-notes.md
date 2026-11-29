@@ -1,3 +1,7 @@
+## 2026-11-29 — Desktop no longer runs out of memory after an agent closes a preview tab
+
+- Fixed the desktop app crashing a minute or so after an agent closed a browser preview tab it was showing. When the page dropped its debugger connection while closing, the desktop reconnected it again and again, flooding the server with attach messages until the app ran out of memory. It now stops reconnecting a page that drops the connection more than three times in ten seconds, and a tab closed while reconnecting no longer stays connected.
+
 ## 2026-11-29 — Usable allowance and earliest credible provider recovery for Auto
 
 - Auto routing now evaluates single-account usable allowance across every applicable plan window, runtime hold, and funding gate while deduplicating duplicate entitlement sightings across local, remote, and hub observations, and separates reported versus estimated earliest credible recovery times without relying on synthetic or non-restoring resets.
