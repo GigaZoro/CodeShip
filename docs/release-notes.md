@@ -1,3 +1,7 @@
+## 2026-11-29 — Process-scope tests pass on a Windows test host
+
+- Maintainers: the agent-scope tests that simulate a Linux or macOS server expected the agent launcher at a Windows-style path, but the simulated host resolves `PATH` with that OS's separators. They now expect the POSIX path, so a landing that selects them clears its Windows check.
+
 ## 2026-11-29 — Git fixture tests in every package ignore the machine's line-ending settings
 
 - Maintainers: the stable Git config for test fixtures (no line-ending conversion, long paths, no signing, `main` as the first branch) was set only for the server's tests, so on Windows runners, which convert line endings globally, the Forgejo checkout test read files back with CRLF and the GitHub template test failed to add its long fixture paths. The shared test setup now sets it for every package.
