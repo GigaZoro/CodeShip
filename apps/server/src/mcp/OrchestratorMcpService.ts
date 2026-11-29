@@ -1427,6 +1427,7 @@ function listItemFromShell(
     model: shell.modelSelection.model,
     updatedAt: DateTime.formatIso(shell.updatedAt),
     parentThreadId: shell.lineage.parentThreadId,
+    ...(shell.launchedFrom ? { launchedFrom: shell.launchedFrom } : {}),
     ...(shell.folder ? { folder: shell.folder } : {}),
     ...(shell.queueHeld === true ? { queueHeld: true } : {}),
     ...(shape.full || shape.withProject ? { projectId: shell.projectId } : {}),
@@ -1487,6 +1488,7 @@ function threadDetail(
     worktreePath: projection.thread.worktreePath,
     parentThreadId: projection.thread.lineage.parentThreadId,
     relationshipToParent: projection.thread.lineage.relationshipToParent,
+    ...(projection.thread.launchedFrom ? { launchedFrom: projection.thread.launchedFrom } : {}),
     runCount: projection.runs.length,
     itemCount,
     pendingRequestCount: projection.runtimeRequests.filter(

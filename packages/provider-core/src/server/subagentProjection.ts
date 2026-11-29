@@ -69,6 +69,8 @@ export function makeSubagentChildThread(input: {
     linkedPullRequest: null,
     pullRequests: [],
     historyOrigin: undefined,
+    // The launch started the parent, not its subagents.
+    launchedFrom: undefined,
     starredMessageIds: undefined,
     providerInstanceId: input.providerInstanceId,
     modelSelection: input.modelSelection,

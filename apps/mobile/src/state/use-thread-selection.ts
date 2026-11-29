@@ -84,6 +84,7 @@ function threadDetailToShell(
     forkedFrom: thread.forkedFrom,
     createdBy: thread.createdBy,
     creationSource: thread.creationSource,
+    ...(thread.launchedFrom === undefined ? {} : { launchedFrom: thread.launchedFrom }),
     latestRunId: latestRun?.runId ?? null,
     activeRunId: runtime?.activeRunId ?? null,
     status: runtime?.status ?? "idle",

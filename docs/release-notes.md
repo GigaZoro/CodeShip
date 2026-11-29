@@ -1,3 +1,9 @@
+## 2026-11-29 — Agents and clients can see which chat launched a chat
+
+- `t3_thread_list` and `t3_thread_read` now show `launchedFrom` for a chat another chat's agent started, so an agent can follow a launched chat back to the chat that started it.
+- A subagent working inside a launched chat no longer counts as that chat's own launched chat, so it no longer holds the launching chat from settling on its own. Subagents that already copied the link lose it on upgrade.
+- The web and mobile apps now receive the link, ready for the chat list to show it.
+
 ## 2026-11-29 — Passive launch intent and a server-derived user exemption for the repository cap
 
 - `t3_thread_launch` and `create_threads` take an `intent` (`implementation`, `research`, `review`, `plan`, `design` or `brainstorm`). A passive intent stamps its tag on the new thread, holds no repository slot, and so is not refused at the cap; `t3_command_run` refuses the landing turn and `check:changed` from such a thread with `passive_intent_cannot_land`. `t3_thread_configure` reads and switches a thread's `intent`; switching to `implementation` takes a slot, and a review assignment's thread stays a review.

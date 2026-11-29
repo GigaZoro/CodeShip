@@ -66,6 +66,7 @@ import {
   DelegatedReviewNewPartReason,
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
+  OrchestrationV2LaunchedFrom,
   OrchestrationV2RunStatus,
   OrchestrationV2TaskCommand,
   OrchestrationV2TurnItemStatus,
@@ -589,6 +590,8 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   model: Schema.String,
   updatedAt: IsoDateTime,
   parentThreadId: Schema.NullOr(ThreadId),
+  /** The chat whose agent launched this one, only when one did. */
+  launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   /** The sidebar folder, only when the thread is in one. */
   folder: Schema.optional(Schema.String),
   /** With `allProjects` or `fields: "full"`. */
@@ -664,6 +667,8 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   worktreePath: Schema.NullOr(Schema.String),
   parentThreadId: Schema.NullOr(ThreadId),
   relationshipToParent: Schema.NullOr(Schema.Literals(["fork", "subagent"])),
+  /** The chat whose agent launched this one, only when one did. */
+  launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   runCount: NonNegativeInt,
   itemCount: NonNegativeInt,
   pendingRequestCount: NonNegativeInt,

@@ -7795,8 +7795,9 @@ describe("OrchestratorMcpService thread list", () => {
     status: "completed" as const,
     snoozedUntil: snoozed ? DateTime.makeUnsafe("2099-01-01T00:00:00Z") : null,
   });
+  const launcher = { threadId: ThreadId.make("thread:a-launcher") };
   const shells = [
-    shell("thread:a-snoozed", "project:a", true),
+    { ...shell("thread:a-snoozed", "project:a", true), launchedFrom: launcher },
     shell("thread:a-awake", "project:a", false),
     shell("thread:b-snoozed", "project:b", true),
   ];
@@ -7837,6 +7838,7 @@ describe("OrchestratorMcpService thread list", () => {
         fields: "full",
       });
       assert.deepStrictEqual(Object.keys(compact.threads[0] ?? {}).toSorted(), [
+        "launchedFrom",
         "link",
         "model",
         "parentThreadId",
@@ -7846,6 +7848,7 @@ describe("OrchestratorMcpService thread list", () => {
         "updatedAt",
       ]);
       assert.equal(full.threads[0]?.settled, false);
+      assert.deepEqual(compact.threads[0]?.launchedFrom, launcher);
     }).pipe(Effect.provide(service)),
   );
 

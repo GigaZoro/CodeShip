@@ -134,6 +134,7 @@ import Migration0124 from "./Migrations/124_ProviderThreadPinnedSystemInstructio
 import Migration0125 from "./Migrations/125_DetachedSessionHosts.ts";
 import Migration0126 from "./Migrations/126_ApiCreditBalances.ts";
 import Migration0127 from "./Migrations/127_LaunchedThreadIndex.ts";
+import Migration0128 from "./Migrations/128_SubagentsDropLaunchedFrom.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -264,6 +265,7 @@ const migrationEntries = [
   [125, "DetachedSessionHosts", Migration0125],
   [126, "ApiCreditBalances", Migration0126],
   [127, "LaunchedThreadIndex", Migration0127],
+  [128, "SubagentsDropLaunchedFrom", Migration0128],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
