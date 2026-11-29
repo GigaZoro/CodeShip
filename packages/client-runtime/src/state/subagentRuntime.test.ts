@@ -384,9 +384,13 @@ describe("pendingTaskSubagent", () => {
     expect([
       pendingTaskSubagent({ taskId: "x", kind: "subagent", childThreadId: child }, subagents),
       pendingTaskSubagent({ taskId: "native-task", kind: "subagent" }, subagents),
+      pendingTaskSubagent(
+        { taskId: "native-task", kind: "subagent", childThreadId: child },
+        subagents,
+      ),
       pendingTaskSubagent({ taskId: "native-task", kind: "command" }, subagents),
       pendingTaskSubagent({ taskId: "other", kind: "subagent" }, subagents),
-    ]).toEqual([appOwned, native, undefined, undefined]);
+    ]).toEqual([appOwned, native, native, undefined, undefined]);
   });
 
   it("picks the live follow-up on a child thread over the finished task before it", () => {

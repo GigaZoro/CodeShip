@@ -228,7 +228,7 @@ export function backgroundWorkNowItem(input: {
         ),
       activity: subagent?.progress?.replace(/\s+/gu, " ").trim() || null,
       startedAtMs: item?.startedAt ? DateTime.toEpochMillis(item.startedAt) : task.startedAtMs,
-      childThreadId,
+      childThreadId: childThreadId ?? record?.childThreadId ?? undefined,
       // Commands and monitors have no Stop of their own; the line's Stop ends them.
       stopTarget: record === undefined ? null : resolveSubagentStopTarget(record),
     };
