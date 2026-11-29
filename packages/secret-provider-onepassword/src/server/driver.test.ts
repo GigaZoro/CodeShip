@@ -215,7 +215,7 @@ describe("1Password driver", () => {
             cwd: "/",
             env: {},
             extendEnv: false,
-            forceKillAfter: "1 second",
+            forceKillAfter: "1 second" as const,
             shell: false,
           },
         })),
