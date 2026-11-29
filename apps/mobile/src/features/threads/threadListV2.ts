@@ -53,7 +53,7 @@ import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environ
 import {
   threadTreeChildFamilyPlan,
   type ThreadTreeOmittedChild,
-} from "@t3tools/client-runtime/state/thread-tree";
+} from "@t3tools/client-runtime/state/thread-relationships";
 import {
   isListedThreadLineage,
   type EnvironmentId,

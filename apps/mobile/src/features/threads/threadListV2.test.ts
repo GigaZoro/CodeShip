@@ -33,7 +33,7 @@ import { makeRawThreadShell, makeThreadShellFixture } from "../../test-fixtures"
 import { buildHomeChatFolders } from "../home/homeThreadList";
 import { threadJumpTarget } from "../keyboard/threadKeyboardShortcuts";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { groupThreadTreeChildren } from "@t3tools/client-runtime/state/thread-tree";
+import { groupThreadTreeChildren } from "@t3tools/client-runtime/state/thread-relationships";
 import {
   buildThreadListV2Items,
   buildThreadListV2ListItems,

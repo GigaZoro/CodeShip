@@ -205,3 +205,12 @@ export function orderWebThreadLineageRows(input: {
     return left.threadId < right.threadId ? -1 : left.threadId > right.threadId ? 1 : 0;
   });
 }
+
+export {
+  createOmittedSidebarChildrenAtom,
+  groupThreadTreeChildren,
+  resolveThreadTreeRoutePath,
+  threadTreeChildFamilyPlan,
+  type ThreadTreeOmittedChild,
+  type ThreadTreeThread,
+} from "./threadTree.ts";

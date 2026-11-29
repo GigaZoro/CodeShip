@@ -74,7 +74,7 @@ import {
   ThreadListV2NeedsYouHeader,
   ThreadListV2WorkingShelfHeader,
 } from "../threads/thread-list-v2-items";
-import type { ThreadTreeOmittedChild } from "@t3tools/client-runtime/state/thread-tree";
+import type { ThreadTreeOmittedChild } from "@t3tools/client-runtime/state/thread-relationships";
 import { useThreadRowProviderInstanceResolver } from "../threads/thread-provider-instance";
 import { useOpenThreadPullRequests } from "../threads/use-open-thread-pull-requests";
 import type { ThreadPrPresentation } from "../../state/thread-pr-presentation";

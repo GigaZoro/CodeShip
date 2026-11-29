@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { createOmittedSidebarChildrenAtom } from "@t3tools/client-runtime/state/thread-tree";
+import { createOmittedSidebarChildrenAtom } from "@t3tools/client-runtime/state/thread-relationships";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useEffect } from "react";
 

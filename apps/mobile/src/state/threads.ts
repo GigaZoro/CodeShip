@@ -12,7 +12,7 @@ import {
   createThreadEnvironmentAtoms,
   createThreadFamilyAtoms,
 } from "@t3tools/client-runtime/state/threads";
-import { createOmittedSidebarChildrenAtom } from "@t3tools/client-runtime/state/thread-tree";
+import { createOmittedSidebarChildrenAtom } from "@t3tools/client-runtime/state/thread-relationships";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 

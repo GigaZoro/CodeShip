@@ -8,7 +8,7 @@ import {
   groupThreadTreeChildren,
   resolveThreadTreeRoutePath,
   type ThreadTreeOmittedChild,
-} from "@t3tools/client-runtime/state/thread-tree";
+} from "@t3tools/client-runtime/state/thread-relationships";
 import {
   olderSettledViewRequestSetters,
   type OlderSettledScope,

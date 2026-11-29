@@ -427,10 +427,6 @@
       "types": "./src/state/threads.ts",
       "default": "./src/state/threads.ts"
     },
-    "./state/thread-tree": {
-      "types": "./src/state/threadTree.ts",
-      "default": "./src/state/threadTree.ts"
-    },
     "./state/subagent-display": {
       "types": "./src/state/subagentDisplay.ts",
       "default": "./src/state/subagentDisplay.ts"
