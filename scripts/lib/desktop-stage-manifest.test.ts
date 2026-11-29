@@ -14,8 +14,9 @@ import Plist from "plist";
 import {
   captureUnsignedAppManifest,
   detectExecutableFormat,
-  electronBuilderTargetAddedFiles,
+  ELECTRON_BUILDER_TARGET_ADDED_FILES,
   readUnsignedAppManifest,
+  resolveElectronBuilderTargetAddedFiles,
   sha256File,
   verifySignedAppAgainstManifest,
   writeUnsignedAppManifest,
@@ -32,6 +33,47 @@ const makePe = (tail: string) => {
   buf.write("PE\0\0", 0x40, "binary");
   buf.write(tail, 0x80, "utf8");
   return buf;
+};
+
+const PE_OPTIONAL_HEADER = 0x58;
+// Optional header size and data directory offset for PE32 (elevate.exe is one) and PE32+.
+const PE_LAYOUT = {
+  pe32: { magic: 0x10b, optionalHeaderSize: 224, dataDirectories: 96 },
+  "pe32+": { magic: 0x20b, optionalHeaderSize: 240, dataDirectories: 112 },
+} as const;
+
+// A PE image: header, optional header with 16 data directories, then `code`.
+const makeSignablePe = (code: string, format: keyof typeof PE_LAYOUT = "pe32+") => {
+  const layout = PE_LAYOUT[format];
+  const buf = Buffer.alloc(PE_OPTIONAL_HEADER + layout.optionalHeaderSize + code.length);
+  buf.write("MZ", 0, "binary");
+  buf.writeUInt32LE(0x40, 0x3c);
+  buf.write("PE\0\0", 0x40, "binary");
+  buf.writeUInt16LE(layout.optionalHeaderSize, 0x54);
+  buf.writeUInt16LE(layout.magic, PE_OPTIONAL_HEADER);
+  buf.writeUInt32LE(16, PE_OPTIONAL_HEADER + layout.dataDirectories - 4);
+  buf.write(code, PE_OPTIONAL_HEADER + layout.optionalHeaderSize, "utf8");
+  return buf;
+};
+
+// What Authenticode signing changes: CheckSum, the security directory, and an 8-aligned
+// WIN_CERTIFICATE (revision 2.0, PKCS#7) table at the end.
+const signPe = (pe: Buffer, certificate: string) => {
+  const magic = pe.readUInt16LE(PE_OPTIONAL_HEADER);
+  const layout = magic === PE_LAYOUT.pe32.magic ? PE_LAYOUT.pe32 : PE_LAYOUT["pe32+"];
+  const securityDirectory = PE_OPTIONAL_HEADER + layout.dataDirectories + 4 * 8;
+  const padded = Buffer.concat([pe, Buffer.alloc((8 - (pe.length % 8)) % 8)]);
+  const header = Buffer.alloc(8);
+  header.writeUInt32LE(8 + certificate.length, 0);
+  header.writeUInt16LE(0x0200, 4);
+  header.writeUInt16LE(0x0002, 6);
+  const entry = Buffer.concat([header, Buffer.from(certificate)]);
+  const table = Buffer.concat([entry, Buffer.alloc((8 - (entry.length % 8)) % 8)]);
+  const signed = Buffer.concat([padded, table]);
+  signed.writeUInt32LE(0x1234_5678, PE_OPTIONAL_HEADER + 64);
+  signed.writeUInt32LE(padded.length, securityDirectory);
+  signed.writeUInt32LE(table.length, securityDirectory + 4);
+  return signed;
 };
 
 const infoPlistFor = (asarPath: string, extra: Record<string, string> = {}) =>
@@ -223,33 +265,23 @@ describe("desktop-stage-manifest", () => {
           const manifest = yield* captureUnsignedAppManifest(unsignedDir);
           NodeFS.cpSync(unsignedDir, signedDir, { recursive: true });
 
-          // A legitimate PE signature rewrite and the elevate.exe the NSIS target adds pass.
+          // A legitimate PE signature rewrite passes.
           NodeFS.writeFileSync(
             NodePath.join(signedDir, "T3.CodeShip.exe"),
             makePe("signed-authenticode"),
           );
-          NodeFS.writeFileSync(
-            NodePath.join(signedDir, "resources/elevate.exe"),
-            makePe("elevate"),
-          );
-          const targetAddedFiles = electronBuilderTargetAddedFiles({
-            platform: "win",
-            target: "nsis",
-            publishes: true,
-          });
           yield* verifySignedAppAgainstManifest({
             signedAppRootDir: signedDir,
             manifest,
             platform: "win",
             allowAppUpdateYml: false,
-            targetAddedFiles,
+            targetAddedFiles: [],
           });
 
           // Swapping a non-binary file for a PE binary, adding an extra file, and deleting a staged file all fail.
           NodeFS.writeFileSync(NodePath.join(signedDir, "resources/data.txt"), makePe("sneaky"));
           NodeFS.writeFileSync(NodePath.join(signedDir, "resources/extra.js"), "evil");
           NodeFS.rmSync(NodePath.join(signedDir, "resources/keep.txt"));
-          NodeFS.writeFileSync(NodePath.join(signedDir, "resources/elevate.exe"), "not a binary");
 
           const error = yield* Effect.flip(
             verifySignedAppAgainstManifest({
@@ -257,75 +289,305 @@ describe("desktop-stage-manifest", () => {
               manifest,
               platform: "win",
               allowAppUpdateYml: false,
-              targetAddedFiles,
+              targetAddedFiles: [],
             }),
           );
           assert.equal(error._tag, "SignedAppDigestMismatchError");
           assert.include(error.message, "resources/data.txt");
           assert.include(error.message, "resources/extra.js");
           assert.include(error.message, "resources/keep.txt");
-          assert.include(error.message, "resources/elevate.exe: target-added file is not a PE");
         } finally {
           NodeFS.rmSync(root, { recursive: true, force: true });
         }
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("accepts the files the deb target writes only with their expected content", () =>
-    Effect.gen(function* () {
-      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-stage-manifest-linux-"));
-      try {
-        const appDir = NodePath.join(root, "linux-unpacked");
-        NodeFS.mkdirSync(NodePath.join(appDir, "resources"), { recursive: true });
-        NodeFS.writeFileSync(NodePath.join(appDir, "t3code"), "elf");
-        const manifest = yield* captureUnsignedAppManifest(appDir);
-        // AppImage builds also produce the deb, which writes its own resources.
-        const targetAddedFiles = electronBuilderTargetAddedFiles({
-          platform: "linux",
-          target: "AppImage",
-          publishes: true,
-        });
-        const verify = verifySignedAppAgainstManifest({
-          signedAppRootDir: appDir,
-          manifest,
-          platform: "linux",
-          allowAppUpdateYml: false,
-          targetAddedFiles,
-        });
+  it.effect(
+    "accepts only each platform's electron-builder target-added files, with the content electron-builder writes",
+    () =>
+      Effect.gen(function* () {
+        const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-stage-target-added-"));
+        try {
+          const elevateSource = NodePath.join(root, "nsis/elevate.exe");
+          NodeFS.mkdirSync(NodePath.dirname(elevateSource), { recursive: true });
+          NodeFS.writeFileSync(elevateSource, makeSignablePe("elevate helper", "pe32"));
+          const elevatePlus = NodePath.join(root, "nsis/elevate64.exe");
+          NodeFS.writeFileSync(elevatePlus, makeSignablePe("elevate helper"));
+          const packageType = {
+            relPath: "resources/package-type",
+            kind: "exact",
+            content: Buffer.from("deb"),
+          } as const;
+          const linuxResources = [
+            packageType,
+            {
+              relPath: "resources/apparmor-profile",
+              kind: "exact",
+              content: Buffer.from("profile t3code"),
+            },
+          ] as const;
+          const winResources = [
+            {
+              relPath: "resources/elevate.exe",
+              kind: "signed-copy-of-pe",
+              sourcePath: elevateSource,
+            },
+          ] as const;
+          const winPlusResources = [
+            {
+              relPath: "resources/elevate.exe",
+              kind: "signed-copy-of-pe",
+              sourcePath: elevatePlus,
+            },
+          ] as const;
+          const symlinkTarget = NodePath.join(root, "deb.txt");
+          NodeFS.writeFileSync(symlinkTarget, "deb");
 
-        NodeFS.writeFileSync(
-          NodePath.join(appDir, "resources/apparmor-profile"),
-          "abi <abi/4.0>,\n",
-        );
-        NodeFS.writeFileSync(NodePath.join(appDir, "resources/package-type"), "deb");
-        yield* verify;
+          const verify = Effect.fn(function* (input: {
+            readonly platform: "win" | "linux";
+            readonly added: Record<string, Buffer | string | { readonly symlinkTo: string }>;
+            readonly targetAddedFiles: Parameters<
+              typeof verifySignedAppAgainstManifest
+            >[0]["targetAddedFiles"];
+          }) {
+            const appDir = NodeFS.mkdtempSync(NodePath.join(root, `${input.platform}-unpacked-`));
+            NodeFS.mkdirSync(NodePath.join(appDir, "resources"));
+            NodeFS.writeFileSync(NodePath.join(appDir, "resources/keep.txt"), "keep");
+            const manifest = yield* captureUnsignedAppManifest(appDir);
+            for (const [relPath, content] of Object.entries(input.added)) {
+              const filePath = NodePath.join(appDir, relPath);
+              if (typeof content === "object" && "symlinkTo" in content) {
+                NodeFS.symlinkSync(content.symlinkTo, filePath);
+              } else {
+                NodeFS.writeFileSync(filePath, content);
+              }
+            }
+            return yield* verifySignedAppAgainstManifest({
+              signedAppRootDir: appDir,
+              manifest,
+              platform: input.platform,
+              allowAppUpdateYml: false,
+              targetAddedFiles: input.targetAddedFiles,
+            }).pipe(
+              Effect.as<ReadonlyArray<string>>([]),
+              Effect.catchTags({
+                SignedAppDigestMismatchError: (error) => Effect.succeed(error.issues),
+              }),
+            );
+          });
 
-        NodeFS.writeFileSync(NodePath.join(appDir, "resources/package-type"), "rpm");
-        const error = yield* Effect.flip(verify);
-        assert.include(
-          error.message,
-          'resources/package-type: target-added file does not contain "deb"',
-        );
+          const linuxFiles = {
+            "resources/package-type": "deb",
+            "resources/apparmor-profile": "profile t3code",
+          };
+          const pass = [
+            { platform: "linux", added: linuxFiles, targetAddedFiles: linuxResources },
+            {
+              platform: "win",
+              added: {
+                "resources/elevate.exe": signPe(makeSignablePe("elevate helper", "pe32"), "cert"),
+              },
+              targetAddedFiles: winResources,
+            },
+            {
+              platform: "win",
+              added: { "resources/elevate.exe": signPe(makeSignablePe("elevate helper"), "cert") },
+              targetAddedFiles: winPlusResources,
+            },
+            // Unsigned builds copy the helper unchanged.
+            {
+              platform: "win",
+              added: { "resources/elevate.exe": makeSignablePe("elevate helper", "pe32") },
+              targetAddedFiles: winResources,
+            },
+          ] as const;
+          for (const input of pass) {
+            assert.deepEqual(yield* verify(input), [], input.platform);
+          }
 
-        // Without a publish config electron-builder writes no package-type.
-        const unpublished = yield* Effect.flip(
-          verifySignedAppAgainstManifest({
-            signedAppRootDir: appDir,
-            manifest,
-            platform: "linux",
-            allowAppUpdateYml: false,
-            targetAddedFiles: electronBuilderTargetAddedFiles({
+          const fail = [
+            {
               platform: "linux",
-              target: "AppImage",
-              publishes: false,
-            }),
-          }),
-        );
-        assert.include(unpublished.message, "resources/package-type: unexpected file added");
-      } finally {
-        NodeFS.rmSync(root, { recursive: true, force: true });
+              added: { ...linuxFiles, "resources/package-type": "rpm" },
+              targetAddedFiles: linuxResources,
+              issue: "resources/package-type: content differs from what electron-builder generates",
+            },
+            {
+              platform: "linux",
+              added: {
+                ...linuxFiles,
+                "resources/apparmor-profile": "profile t3code flags=(unconfined)",
+              },
+              targetAddedFiles: linuxResources,
+              issue:
+                "resources/apparmor-profile: content differs from what electron-builder generates",
+            },
+            {
+              platform: "win",
+              added: {
+                "resources/elevate.exe": signPe(makeSignablePe("evil helper!!", "pe32"), "cert"),
+              },
+              targetAddedFiles: winResources,
+              issue: `resources/elevate.exe: not a signed copy of electron-builder's ${elevateSource}`,
+            },
+            {
+              platform: "win",
+              added: { "resources/elevate.exe": signPe(makeSignablePe("evil helper!!"), "cert") },
+              targetAddedFiles: winPlusResources,
+              issue: `resources/elevate.exe: not a signed copy of electron-builder's ${elevatePlus}`,
+            },
+            // Bytes in the certificate table slot that are not a PKCS#7 WIN_CERTIFICATE.
+            {
+              platform: "win",
+              added: {
+                "resources/elevate.exe": (() => {
+                  const signed = signPe(makeSignablePe("elevate helper", "pe32"), "payload");
+                  signed.writeUInt16LE(0, signed.readUInt32LE(PE_OPTIONAL_HEADER + 96 + 32) + 4);
+                  return signed;
+                })(),
+              },
+              targetAddedFiles: winResources,
+              issue: `resources/elevate.exe: not a signed copy of electron-builder's ${elevateSource}`,
+            },
+            // A WIN_CERTIFICATE whose length does not even cover its own 8-byte header.
+            {
+              platform: "win",
+              added: {
+                "resources/elevate.exe": (() => {
+                  const signed = signPe(makeSignablePe("elevate helper", "pe32"), "payload");
+                  signed.writeUInt32LE(0, signed.readUInt32LE(PE_OPTIONAL_HEADER + 96 + 32));
+                  return signed;
+                })(),
+              },
+              targetAddedFiles: winResources,
+              issue: `resources/elevate.exe: not a signed copy of electron-builder's ${elevateSource}`,
+            },
+            {
+              platform: "linux",
+              added: { ...linuxFiles, "resources/package-type": { symlinkTo: symlinkTarget } },
+              targetAddedFiles: linuxResources,
+              issue: "resources/package-type: unexpected file added after staging",
+            },
+            {
+              platform: "win",
+              added: { "resources/elevate.exe": "not a PE" },
+              targetAddedFiles: winResources,
+              issue: `resources/elevate.exe: not a signed copy of electron-builder's ${elevateSource}`,
+            },
+            // The same path on the other platform is not a target-added file, even when expected.
+            {
+              platform: "linux",
+              added: { "resources/elevate.exe": makeSignablePe("elevate helper", "pe32") },
+              targetAddedFiles: winResources,
+              issue: "resources/elevate.exe: electron-builder adds no such file on linux",
+            },
+            {
+              platform: "win",
+              added: { "resources/package-type": "deb" },
+              targetAddedFiles: [packageType],
+              issue: "resources/package-type: unexpected file added after staging",
+            },
+            // Without an expectation, a target-added path is as unexpected as any other added file.
+            {
+              platform: "linux",
+              added: linuxFiles,
+              targetAddedFiles: [],
+              issue: "resources/package-type: unexpected file added after staging",
+            },
+            {
+              platform: "linux",
+              added: { ...linuxFiles, "resources/extra.js": "evil" },
+              targetAddedFiles: linuxResources,
+              issue: "resources/extra.js: unexpected file added after staging",
+            },
+          ] as const;
+          for (const { issue, ...input } of fail) {
+            assert.include(yield* verify(input), issue);
+          }
+        } finally {
+          NodeFS.rmSync(root, { recursive: true, force: true });
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  // Runs whenever app-builder-lib changes, so a target that writes a new resource into the unpacked
+  // app fails here instead of in the release's signing job. It reads the source, so it only sees
+  // literal names joined onto a resources directory; AB#8482 tracks a check on a real layout.
+  it("covers every resource the installed app-builder-lib targets write into the unpacked app", () => {
+    const appBuilderRoot = NodePath.dirname(
+      NodeModule.createRequire(import.meta.url).resolve("app-builder-lib/package.json"),
+    );
+    const written = new Set<string>();
+    const resourceWrite =
+      /path\.(?:join|resolve)\(\s*(?:(?<![\w$])resources?Dir|[\w.]*getResourcesDir\([^)]*\)|appOutDir,\s*"resources")\s*,\s*"([^"]+)"/g;
+    for (const folder of ["out/targets", "out/publish"]) {
+      for (const file of NodeFS.readdirSync(NodePath.join(appBuilderRoot, folder), {
+        recursive: true,
+        encoding: "utf8",
+      })) {
+        if (!file.endsWith(".js")) continue;
+        const source = NodeFS.readFileSync(NodePath.join(appBuilderRoot, folder, file), "utf8");
+        for (const [, name] of source.matchAll(resourceWrite)) written.add(`resources/${name}`);
       }
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }
+    const covered = new Set<string>([
+      "resources/app-update.yml",
+      ...Object.values(ELECTRON_BUILDER_TARGET_ADDED_FILES).flat(),
+    ]);
+    assert.deepEqual([...written].sort(), [...covered].sort());
+  });
+
+  it("uses the app-builder-lib that apps/desktop's electron-builder packages with", () => {
+    const own = NodeModule.createRequire(import.meta.url)("app-builder-lib/package.json") as {
+      readonly version: string;
+    };
+    const desktopRequire = NodeModule.createRequire(
+      NodeModule.createRequire(
+        NodePath.join(import.meta.dirname, "../../apps/desktop/package.json"),
+      ).resolve("electron-builder/package.json"),
+    );
+    const packaging = desktopRequire("app-builder-lib/package.json") as {
+      readonly version: string;
+    };
+    assert.equal(own.version, packaging.version);
+  });
+
+  it.effect("renders the Linux target-added files from the installed app-builder-lib", () =>
+    Effect.gen(function* () {
+      const files = yield* resolveElectronBuilderTargetAddedFiles({
+        platform: "linux",
+        buildConfig: {
+          productName: "T3.CodeShip",
+          publish: [{ provider: "github", owner: "o", repo: "r" }],
+          linux: { target: ["AppImage", "deb"], executableName: "t3code", category: "Development" },
+        },
+      });
+      assert.deepEqual(files.map((file) => file.relPath).sort(), [
+        "resources/apparmor-profile",
+        "resources/package-type",
+      ]);
+      const text = (relPath: string) => {
+        const file = files.find((candidate) => candidate.relPath === relPath);
+        return file?.kind === "exact" ? Buffer.from(file.content).toString("utf8") : "";
+      };
+      assert.equal(text("resources/package-type"), "deb");
+      assert.include(
+        text("resources/apparmor-profile"),
+        'profile "t3code" "/opt/T3.CodeShip/t3code"',
+      );
+      assert.notMatch(text("resources/apparmor-profile"), /\$\{|<%=/);
+
+      // No publish feed: no package-type. AppImage alone: no AppArmor profile either.
+      const unpublished = yield* resolveElectronBuilderTargetAddedFiles({
+        platform: "linux",
+        buildConfig: {
+          productName: "T3.CodeShip",
+          publish: null,
+          linux: { target: ["AppImage"], executableName: "t3code" },
+        },
+      });
+      assert.deepEqual(unpublished, []);
+    }),
   );
 
   it("afterPack copies the prebuilt server compile cache from stage without starting packaged Electron", async () => {

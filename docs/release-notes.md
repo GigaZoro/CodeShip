@@ -1,3 +1,7 @@
+## 2026-11-29 — The desktop release checks installer-added files byte for byte
+
+- The release's post-signing check now compares the files the Windows and Linux installers add after staging with what electron-builder itself writes. The Windows elevation helper must be electron-builder's own `elevate.exe` apart from its signature (before, any Windows program passed), the AppArmor profile must match electron-builder's rendered template (before, any content passed), and each file is accepted only on its own platform. The release also uploads its dependency verification record again, so the signing jobs no longer warn that it is missing.
+
 ## 2026-11-29 — Antigravity test databases fit Windows paths
 
 - Maintainers: two tests put Antigravity's database below a long temp folder name, past the 260 characters Windows allows, so a landing that selected one failed its Windows check. Their temp folder names are shorter, and the Antigravity test helper now fails on every OS when its database path would not fit.

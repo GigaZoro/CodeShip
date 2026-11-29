@@ -58,10 +58,10 @@ import {
   SERVER_COMPILE_CACHE_DIR,
   UNSIGNED_APP_MANIFEST_FILE,
   captureUnsignedAppManifest,
-  electronBuilderTargetAddedFiles,
   findUnpackedAppDir,
   readUnsignedAppManifest,
   sha256File,
+  resolveElectronBuilderTargetAddedFiles,
   verifySignedAppAgainstManifest,
   writeUnsignedAppManifest,
 } from "./lib/desktop-stage-manifest.ts";
@@ -4861,10 +4861,9 @@ const packageDesktopApp = Effect.fn("packageDesktopApp")(function* (
         (options.platform === "mac" || options.platform === "win") &&
         buildConfig.publish !== null &&
         options.target !== "dir",
-      targetAddedFiles: electronBuilderTargetAddedFiles({
+      targetAddedFiles: yield* resolveElectronBuilderTargetAddedFiles({
         platform: options.platform,
-        target: options.target,
-        publishes: buildConfig.publish !== null,
+        buildConfig,
       }),
       ...(expectedProvisioningProfileSha256 === undefined
         ? {}

@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import * as Asar from "@electron/asar";
@@ -11,6 +12,8 @@ import * as Schema from "effect/Schema";
 
 export const UNSIGNED_APP_MANIFEST_FILE = "unsigned-app-manifest.json";
 export const SERVER_COMPILE_CACHE_DIR = "server-compile-cache";
+
+type DesktopPlatform = "mac" | "win" | "linux";
 
 const ExecutableFormat = Schema.Literals(["macho", "pe"]);
 export type ExecutableFormat = typeof ExecutableFormat.Type;
@@ -187,47 +190,100 @@ export function isCodeSignaturePath(relPath: string): boolean {
   return false;
 }
 
-export type TargetAddedFile =
-  | { readonly relPath: string; readonly kind: "pe" }
-  | { readonly relPath: string; readonly kind: "text"; readonly content: string }
-  | { readonly relPath: string; readonly kind: "any" };
+/**
+ * Files electron-builder's installer targets write into the unpacked app after the stage's `dir`
+ * pack, so the stage manifest cannot hold them. app-update.yml is handled separately.
+ * Windows: NSIS copies the elevate helper. Linux: the deb/rpm/pacman target writes package-type
+ * for the updater and an AppArmor profile.
+ */
+export const ELECTRON_BUILDER_TARGET_ADDED_FILES = {
+  mac: [],
+  win: ["resources/elevate.exe"],
+  linux: ["resources/package-type", "resources/apparmor-profile"],
+} as const satisfies Record<DesktopPlatform, ReadonlyArray<string>>;
 
-// electron-builder's targets write these into the unpacked app after the stage manifest is taken:
-// NSIS copies elevate.exe once every target is built, and deb adds its AppArmor profile and, when
-// it publishes, the package-type marker electron-updater reads to pick its installer.
-export function electronBuilderTargetAddedFiles(input: {
-  readonly platform: "mac" | "win" | "linux";
-  readonly target: string;
-  readonly publishes: boolean;
-}): ReadonlyArray<TargetAddedFile> {
-  if (input.platform === "win" && input.target === "nsis") {
-    return [{ relPath: "resources/elevate.exe", kind: "pe" }];
+/**
+ * What a target-added file must contain: these exact bytes, or the source PE with at most an
+ * Authenticode signature added (electron-builder signs elevate.exe with the app's signing hook).
+ */
+export type TargetAddedFile =
+  | { readonly relPath: string; readonly kind: "exact"; readonly content: Uint8Array }
+  | { readonly relPath: string; readonly kind: "signed-copy-of-pe"; readonly sourcePath: string };
+
+/**
+ * The PE bytes an Authenticode signature covers: the image before the certificate table, with the
+ * CheckSum and security directory entry zeroed. Undefined when the file is not a PE whose
+ * certificate table (if any) is a PKCS#7 WIN_CERTIFICATE at the end of the file, where signing puts it.
+ */
+function authenticodeImage(bytes: Buffer): Buffer | undefined {
+  if (bytes.length < 0x40 || bytes.readUInt16LE(0) !== 0x5a4d) return undefined;
+  const peOffset = bytes.readUInt32LE(0x3c);
+  if (peOffset + 24 > bytes.length || bytes.readUInt32BE(peOffset) !== 0x50450000) return undefined;
+  const optionalHeader = peOffset + 24;
+  const optionalHeaderEnd = optionalHeader + bytes.readUInt16LE(peOffset + 20);
+  if (optionalHeaderEnd > bytes.length || optionalHeader + 2 > optionalHeaderEnd) return undefined;
+  const magic = bytes.readUInt16LE(optionalHeader);
+  const dataDirectories =
+    magic === 0x10b ? optionalHeader + 96 : magic === 0x20b ? optionalHeader + 112 : undefined;
+  if (dataDirectories === undefined) return undefined;
+  const securityDirectory = dataDirectories + 4 * 8;
+  if (securityDirectory + 8 > optionalHeaderEnd || bytes.readUInt32LE(dataDirectories - 4) < 5) {
+    return undefined;
   }
-  if (input.platform === "linux" && (input.target === "deb" || input.target === "AppImage")) {
-    // The profile is rendered from electron-builder's own template on the signing runner.
-    const apparmor: TargetAddedFile = { relPath: "resources/apparmor-profile", kind: "any" };
-    return input.publishes
-      ? [apparmor, { relPath: "resources/package-type", kind: "text", content: "deb" }]
-      : [apparmor];
+  const certificateOffset = bytes.readUInt32LE(securityDirectory);
+  const certificateSize = bytes.readUInt32LE(securityDirectory + 4);
+  let imageEnd = bytes.length;
+  if (certificateSize !== 0) {
+    const certificateEnd = certificateOffset + certificateSize;
+    if (
+      certificateOffset < optionalHeaderEnd ||
+      certificateOffset % 8 !== 0 ||
+      certificateSize < 8 ||
+      certificateEnd > bytes.length ||
+      bytes.readUInt32LE(certificateOffset) < 8 ||
+      bytes.readUInt32LE(certificateOffset) > certificateSize ||
+      bytes.readUInt16LE(certificateOffset + 4) !== 0x0200 ||
+      bytes.readUInt16LE(certificateOffset + 6) !== 0x0002 ||
+      bytes.length - certificateEnd >= 8 ||
+      bytes.subarray(certificateEnd).some((byte) => byte !== 0)
+    ) {
+      return undefined;
+    }
+    imageEnd = certificateOffset;
   }
-  return [];
+  const image = Buffer.from(bytes.subarray(0, imageEnd));
+  image.fill(0, optionalHeader + 64, optionalHeader + 68);
+  image.fill(0, securityDirectory, securityDirectory + 8);
+  return image;
+}
+
+/** Signing may pad the image with up to 7 zero bytes so the certificate table starts 8-aligned. */
+function isSignedCopyOfPe(signed: Buffer, source: Buffer): boolean {
+  const signedImage = authenticodeImage(signed);
+  const sourceImage = authenticodeImage(source);
+  if (signedImage === undefined || sourceImage === undefined) return false;
+  const padding = signedImage.length - sourceImage.length;
+  return (
+    padding >= 0 &&
+    padding < 8 &&
+    signedImage.subarray(0, sourceImage.length).equals(sourceImage) &&
+    signedImage.subarray(sourceImage.length).every((byte) => byte === 0)
+  );
 }
 
 async function targetAddedFileIssue(
   rule: TargetAddedFile,
   fullPath: string,
 ): Promise<string | undefined> {
-  if (rule.kind === "pe") {
-    return (await detectExecutableFormatFromFile(fullPath)) === "pe"
+  const actual = await NodeFSP.readFile(fullPath);
+  if (rule.kind === "exact") {
+    return actual.equals(rule.content)
       ? undefined
-      : `${rule.relPath}: target-added file is not a PE executable`;
+      : `${rule.relPath}: content differs from what electron-builder generates`;
   }
-  if (rule.kind === "text") {
-    return (await NodeFSP.readFile(fullPath, "utf8")) === rule.content
-      ? undefined
-      : `${rule.relPath}: target-added file does not contain ${JSON.stringify(rule.content)}`;
-  }
-  return undefined;
+  return isSignedCopyOfPe(actual, await NodeFSP.readFile(rule.sourcePath))
+    ? undefined
+    : `${rule.relPath}: not a signed copy of electron-builder's ${rule.sourcePath}`;
 }
 
 function isMacInfoPlistPath(relPath: string): boolean {
@@ -279,7 +335,7 @@ function verifyMacInfoPlistOnlyChangedSigningMetadata(input: {
   return issues;
 }
 
-export function isAppUpdateYmlPath(relPath: string, platform: "mac" | "win" | "linux"): boolean {
+export function isAppUpdateYmlPath(relPath: string, platform: DesktopPlatform): boolean {
   const segments = relPath.split("/");
   if (platform === "mac") {
     return (
@@ -353,7 +409,7 @@ export interface UnpackedAppLocation {
 
 export const findUnpackedAppDir = Effect.fn("desktopStageManifest.findUnpackedAppDir")(function* (
   stageDistDir: string,
-  platform: "mac" | "win" | "linux",
+  platform: DesktopPlatform,
 ) {
   return yield* Effect.tryPromise({
     try: async (): Promise<UnpackedAppLocation> => {
@@ -602,7 +658,7 @@ export const verifySignedAppAgainstManifest = Effect.fn(
 )(function* (input: {
   readonly signedAppRootDir: string;
   readonly manifest: UnsignedAppManifest;
-  readonly platform: "mac" | "win" | "linux";
+  readonly platform: DesktopPlatform;
   readonly allowAppUpdateYml: boolean;
   readonly targetAddedFiles: ReadonlyArray<TargetAddedFile>;
   readonly expectedProvisioningProfileSha256?: string;
@@ -618,6 +674,16 @@ export const verifySignedAppAgainstManifest = Effect.fn(
       await walkTree(input.signedAppRootDir, input.signedAppRootDir, items);
       const signedMap = new Map(items.map((item) => [item.relPath, item]));
       const problems: Array<string> = [];
+      const allowedTargetAddedPaths: ReadonlyArray<string> =
+        ELECTRON_BUILDER_TARGET_ADDED_FILES[input.platform];
+      const targetAddedFiles = new Map<string, TargetAddedFile>();
+      for (const rule of input.targetAddedFiles) {
+        if (allowedTargetAddedPaths.includes(rule.relPath)) {
+          targetAddedFiles.set(rule.relPath, rule);
+        } else {
+          problems.push(`${rule.relPath}: electron-builder adds no such file on ${input.platform}`);
+        }
+      }
 
       // 1. Check every file present in the signed app.
       for (const item of items.sort((a, b) => a.relPath.localeCompare(b.relPath))) {
@@ -627,7 +693,7 @@ export const verifySignedAppAgainstManifest = Effect.fn(
           if (input.allowAppUpdateYml && isAppUpdateYmlPath(item.relPath, input.platform)) {
             continue;
           }
-          const targetAdded = input.targetAddedFiles.find((rule) => rule.relPath === item.relPath);
+          const targetAdded = targetAddedFiles.get(item.relPath);
           if (targetAdded !== undefined && !item.isSymlink) {
             const issue = await targetAddedFileIssue(targetAdded, item.fullPath);
             if (issue !== undefined) problems.push(issue);
@@ -741,4 +807,130 @@ export const verifySignedAppAgainstManifest = Effect.fn(
       issues,
     });
   }
+});
+
+const TargetAddedFilesBuildConfig = Schema.Struct({
+  productName: Schema.String,
+  publish: Schema.NullOr(Schema.Unknown),
+  toolsets: Schema.optional(Schema.Struct({ nsis: Schema.optional(Schema.String) })),
+  nsis: Schema.optional(
+    Schema.Struct({
+      packElevateHelper: Schema.optional(Schema.Boolean),
+      perMachine: Schema.optional(Schema.Boolean),
+      customNsisBinary: Schema.optional(Schema.Unknown),
+    }),
+  ),
+  win: Schema.optional(Schema.Struct({ target: Schema.Array(Schema.String) })),
+  // Kept whole: FpmTarget offers every linux option to its templates.
+  linux: Schema.optional(
+    Schema.StructWithRest(
+      Schema.Struct({ target: Schema.Array(Schema.String), executableName: Schema.String }),
+      [Schema.Record(Schema.String, Schema.Unknown)],
+    ),
+  ),
+});
+const decodeTargetAddedFilesBuildConfig = Schema.decodeUnknownEffect(TargetAddedFilesBuildConfig);
+
+// app-builder-lib's FpmTarget.supportsAutoUpdate: these targets write resources/package-type.
+const AUTO_UPDATE_FPM_TARGETS = new Set(["deb", "rpm", "pacman"]);
+const FPM_TARGETS = new Set([...AUTO_UPDATE_FPM_TARGETS, "apk", "freebsd", "p5p", "sh"]);
+
+/** app-builder-lib's FpmTarget writeConfigFile substitution, which throws on an unknown macro. */
+function renderFpmTemplate(template: string, options: Record<string, unknown>): string {
+  const replace = (name: string) => {
+    if (!(name in options)) throw new Error(`Macro ${name} is not defined`);
+    return String(options[name]);
+  };
+  return template
+    .replace(/\${([a-zA-Z]+)}/g, (_match, name: string) => replace(name))
+    .replace(/<%=([a-zA-Z]+)%>/g, (_match, name: string) => replace(name.trim()));
+}
+
+/**
+ * The resources the package phase's electron-builder targets will add, derived from the installed
+ * app-builder-lib (the same functions and templates electron-builder runs) and the build config.
+ */
+export const resolveElectronBuilderTargetAddedFiles = Effect.fn(
+  "desktopStageManifest.resolveElectronBuilderTargetAddedFiles",
+)(function* (input: { readonly platform: DesktopPlatform; readonly buildConfig: unknown }) {
+  const config = yield* decodeTargetAddedFilesBuildConfig(input.buildConfig).pipe(
+    Effect.mapError(
+      (cause) =>
+        new UnsignedAppManifestError({
+          detail: `Unreadable electron-builder config for target-added files: ${String(cause)}`,
+        }),
+    ),
+  );
+  return yield* Effect.tryPromise({
+    try: async (): Promise<ReadonlyArray<TargetAddedFile>> => {
+      const files: Array<TargetAddedFile> = [];
+      const appBuilderPackageJson = NodeModule.createRequire(import.meta.url).resolve(
+        "app-builder-lib/package.json",
+      );
+      // Mirrors CopyElevateHelper.resolve in app-builder-lib's nsisUtil.js.
+      if (
+        input.platform === "win" &&
+        config.win?.target.some((target) => target === "nsis" || target === "nsis-web") &&
+        (config.nsis?.packElevateHelper !== false || config.nsis?.perMachine === true)
+      ) {
+        const { getNsisElevatePath } = await import("app-builder-lib/out/toolsets/windows.js");
+        files.push({
+          relPath: "resources/elevate.exe",
+          kind: "signed-copy-of-pe",
+          sourcePath: await getNsisElevatePath(
+            config.toolsets?.nsis as Parameters<typeof getNsisElevatePath>[0],
+            config.nsis?.customNsisBinary as Parameters<typeof getNsisElevatePath>[1],
+          ),
+        });
+      }
+      const linux = input.platform === "linux" ? config.linux : undefined;
+      const fpmTargets = linux?.target.filter((target) => FPM_TARGETS.has(target)) ?? [];
+      if (linux !== undefined && fpmTargets.length > 0) {
+        const autoUpdateTargets = fpmTargets.filter((target) =>
+          AUTO_UPDATE_FPM_TARGETS.has(target),
+        );
+        if (autoUpdateTargets.length > 1) {
+          throw new Error(
+            `Linux targets ${autoUpdateTargets.join(", ")} each write resources/package-type; the signed app cannot be checked for which one wins.`,
+          );
+        }
+        if (config.publish !== null && autoUpdateTargets[0] !== undefined) {
+          files.push({
+            relPath: "resources/package-type",
+            kind: "exact",
+            content: Buffer.from(autoUpdateTargets[0], "utf8"),
+          });
+        }
+        const { sanitizeFileName } = NodeModule.createRequire(appBuilderPackageJson)(
+          "builder-util/out/filename",
+        ) as { readonly sanitizeFileName: (name: string) => string };
+        const template = await NodeFSP.readFile(
+          NodePath.join(
+            NodePath.dirname(appBuilderPackageJson),
+            "templates/linux/apparmor-profile.tpl",
+          ),
+          "utf8",
+        );
+        const executable = sanitizeFileName(linux.executableName);
+        files.push({
+          relPath: "resources/apparmor-profile",
+          kind: "exact",
+          content: Buffer.from(
+            renderFpmTemplate(template, {
+              executable,
+              sanitizedProductName: sanitizeFileName(config.productName),
+              productFilename: executable,
+              ...linux,
+            }),
+            "utf8",
+          ),
+        });
+      }
+      return files;
+    },
+    catch: (cause) =>
+      new UnsignedAppManifestError({
+        detail: `Failed to resolve electron-builder target-added files: ${cause instanceof Error ? cause.message : String(cause)}`,
+      }),
+  });
 });

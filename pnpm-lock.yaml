@@ -2439,6 +2439,9 @@ importers:
       agent-device:
         specifier: 0.21.32
         version: 0.21.32
+      app-builder-lib:
+        specifier: 26.16.1
+        version: 26.16.1(patch_hash=0fbe9ae51783f5768ebe197d12d1fdb7d477a08c92e5db2f6356bcce62613c53)(dmg-builder@26.16.1)(electron-builder-squirrel-windows@26.16.1)(supports-color@8.1.1)
       effect:
         specifier: 4.0.5
         version: 4.0.5
