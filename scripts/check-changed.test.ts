@@ -5437,9 +5437,10 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
     expect(JSON.parse(NodeFS.readFileSync(secondMetrics, "utf8"))).toEqual({
       schema: 1,
       slotWaitMs: 0,
+      failedSteps: [],
     });
 
-    // Failing runs still emit metrics.
+    // Failing runs still emit metrics, naming the steps that failed for the landing turn's back-off.
     project.write(project.source, "export const value = 3;\n");
     const failedMetrics = NodePath.join(metricsRoot, "failed.json");
     const failed = project.run("lint", "", project.source, [], {
@@ -5449,6 +5450,7 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
     expect(JSON.parse(NodeFS.readFileSync(failedMetrics, "utf8"))).toEqual({
       schema: 1,
       slotWaitMs: 0,
+      failedSteps: [{ name: "lint", outcome: "FAIL" }],
     });
 
     // When rename fails (destination is an existing directory), warn without failing and remove the *.tmp file.

@@ -11,7 +11,7 @@ const path = require("node:path");
 const { StringDecoder } = require("node:string_decoder");
 const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
 const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
-const { startLandingRecord } = require("./landing-record.cjs");
+const { failedChecksOf, startLandingRecord } = require("./landing-record.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
 const { STOP_TREE_MS, endGroup, probeGroup, spawnChild, spawnTree } = require("./process-tree.cjs");
 const { MERGE_DRIVER_CONFIG, notesMergeProblem } = require("./release-notes.cjs");
@@ -80,6 +80,13 @@ const MAX_WAIT_MS = TURN_MAX_MS + LEASE_TTL_MS + QUEUE_STALE_MS + LEASE_CALL_MS;
 // One fetch or push of main. Renewals go on through it, so a call that hangs would otherwise hold main until the
 // turn's end.
 const MAIN_CALL_MS = 10 * 60 * 1000;
+// A check slot is the scarcest thing landers share, and a third run of code that failed check:changed twice almost
+// always fails again: the lander fixes it first.
+const CHECK_FAILURES_MAX = 2;
+// What a check:changed metrics file may name, so a mangled one cannot fill the landing record.
+const FAILED_STEPS_MAX = 20;
+const STEP_NAME_MAX = 200;
+const FAILED_OUTCOMES = new Set(["FAIL", "TIMEOUT"]);
 const BOUNDED_GIT = path.join(__dirname, "bounded-git.cjs");
 // How long past a call's limit the landing waits for bounded-git.cjs to end the call: its stop's limit, and the start
 // of its processes. A bounded-git.cjs it ends after that still has the call's processes ended.
@@ -3298,6 +3305,36 @@ async function runManagedWindowsCheck({
   }
 }
 
+/** The steps a check:changed metrics file names as failed or timed out, as `{ name, outcome }`. */
+function parseFailedSteps(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      (step) =>
+        typeof step?.name === "string" &&
+        step.name.length > 0 &&
+        step.name.length <= STEP_NAME_MAX &&
+        FAILED_OUTCOMES.has(step.outcome),
+    )
+    .slice(0, FAILED_STEPS_MAX)
+    .map(({ name, outcome }) => ({ name, outcome }));
+}
+
+/** Why `land` does not check `head` again: the failed runs, each with its steps, and the way on. */
+function formatCheckBackoff(head, failures) {
+  const lines = [
+    `landing turn: check:changed failed ${failures.length} times on the code of ${head.slice(0, 12)}, so this landing does not run it again:`,
+  ];
+  for (const { startedAt, stage, failedSteps } of failures) {
+    const steps = failedSteps.map(({ name, outcome }) => `${outcome} ${name}`).join(", ");
+    lines.push(`- ${startedAt} (${stage}): ${steps}`);
+  }
+  lines.push(
+    "Reproduce with `vp test run <files>` or `vp run check:changed`, fix the cause and commit: a change to the code, or a move of main, resets this.",
+  );
+  return lines.join("\n");
+}
+
 async function runLanding(
   {
     cwd,
@@ -3326,7 +3363,13 @@ async function runLanding(
   // Read first, so the checks below, these on the working tree included, are for this commit.
   let tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
   const { stdout: topic } = git(cwd, ["branch", "--show-current"], { allowFailure: true });
-  record.note({ branch: topic || null, head: tip });
+  let tipTree;
+  const noteHead = () => {
+    tipTree = git(cwd, ["rev-parse", `${tip}^{tree}`]).stdout;
+    record.note({ head: tip, tree: tipTree });
+  };
+  record.note({ branch: topic || null });
+  noteHead();
   if (rebased && tip !== rebased.head) return { status: "head-moved" };
   const preflightIssue = checkLocalWorktree(cwd);
   if (preflightIssue) return preflightIssue;
@@ -3353,6 +3396,16 @@ async function runLanding(
       worktreeLock.updateHead(rebasedHead);
       return { status: "rebased", base: checked, head: rebasedHead };
     }
+    const failures = failedChecksOf(commonGitDir(cwd), tipTree, checked);
+    if (failures.length >= CHECK_FAILURES_MAX) {
+      const named = failures.map(({ startedAt, stage, failedSteps }) => ({
+        startedAt,
+        stage,
+        failedSteps: parseFailedSteps(failedSteps),
+      }));
+      report(formatCheckBackoff(tip, named));
+      return { status: "check-backoff", head: tip, failures: named };
+    }
     // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
     let endSlotWait = null;
     let preSlot;
@@ -3373,6 +3426,7 @@ async function runLanding(
     }
     let preTurnWindowsChecked = null;
     const recordSlotWait = (ms) => record.add("checkSlotWait", ms);
+    const recordFailedSteps = (failedSteps) => record.note({ failedSteps });
     try {
       if (preSlot.waited) {
         if (git(cwd, ["rev-parse", "HEAD"]).stdout !== tip) return { status: "head-moved" };
@@ -3391,7 +3445,7 @@ async function runLanding(
             await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
             tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
             worktreeLock.updateHead(tip);
-            record.note({ head: tip });
+            noteHead();
             const problemAfterRebase = notesMergeProblem(cwd);
             if (problemAfterRebase) throw new Error(problemAfterRebase);
             const scriptsChanged = git(cwd, [
@@ -3441,6 +3495,7 @@ async function runLanding(
               check(null, checked, undefined, directory, undefined, {
                 ...checkoutContext,
                 recordSlotWait,
+                recordFailedSteps,
               }),
             ),
           );
@@ -3489,6 +3544,7 @@ async function runLanding(
           check(turn, base, budgetSeconds, directory, signal, {
             ...checkoutContext,
             recordSlotWait,
+            recordFailedSteps,
           }),
       );
     let specTask = null;
@@ -3712,7 +3768,7 @@ async function runLanding(
               await record.time("rebase", () => rebaseOnto(cwd, base, { remote, report }));
               tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
               worktreeLock.updateHead(tip);
-              record.note({ head: tip });
+              noteHead();
             }
             if (signal.aborted) {
               await stopSpeculative("turn lost");
@@ -3728,7 +3784,6 @@ async function runLanding(
               let candidatePublished = false;
               if (rebasedUnderTurn && specTask && specTask.candidate === base) {
                 const activeSpec = specTask;
-                const tipTree = git(cwd, ["rev-parse", "HEAD^{tree}"]).stdout;
                 if (activeSpec.passed && activeSpec.settled && activeSpec.specTree === tipTree) {
                   specTask = null;
                   await activeSpec.promise;
@@ -4059,7 +4114,10 @@ async function runCheck(
     checkCommand = `vp run check:changed ${base}`,
     stdio = "inherit",
     onSpawn = () => {},
-    onCheckMetrics,
+    // What check:changed's metrics file reports goes to the landing record: the time it waited for a test slot, and
+    // the steps that failed or timed out.
+    recordSlotWait,
+    recordFailedSteps,
     reused = false,
     rebuild,
     trackChild,
@@ -4090,7 +4148,8 @@ async function runCheck(
     try {
       return (await runStep(step, { ...env, [CHECK_METRICS_FILE_ENV]: metricsFile })).ok;
     } finally {
-      let metrics = null;
+      let slotWaitMs = 0;
+      let failedSteps = [];
       try {
         const parsed = JSON.parse(fs.readFileSync(metricsFile, "utf8"));
         if (
@@ -4098,8 +4157,9 @@ async function runCheck(
           Number.isFinite(parsed.slotWaitMs) &&
           parsed.slotWaitMs > 0
         ) {
-          metrics = { slotWaitMs: parsed.slotWaitMs };
+          slotWaitMs = parsed.slotWaitMs;
         }
+        failedSteps = parseFailedSteps(parsed?.failedSteps);
       } catch {
         // Best-effort: ENOENT, unreadable, or malformed JSON never changes check outcome.
       }
@@ -4108,17 +4168,17 @@ async function runCheck(
       } catch {
         // Best-effort temp directory cleanup (sweeps both metrics.json and any leftover *.tmp).
       }
-      if (metrics !== null) {
-        try {
-          onCheckMetrics?.(metrics);
-        } catch {
-          // Best-effort: metrics callback errors must never mask the check result.
-        }
+      try {
+        if (slotWaitMs > 0) recordSlotWait?.(slotWaitMs);
+        if (failedSteps.length > 0) recordFailedSteps?.(failedSteps);
+      } catch {
+        // Best-effort: metrics callback errors must never mask the check result.
       }
     }
   };
+  const measured = recordSlotWait !== undefined || recordFailedSteps !== undefined;
   if (command !== undefined) {
-    return onCheckMetrics ? await runMeasuredCheck(command) : (await runStep(command)).ok;
+    return measured ? await runMeasuredCheck(command) : (await runStep(command)).ok;
   }
   let installed = await runStep(installCommand);
   if (
@@ -4137,7 +4197,7 @@ async function runCheck(
     installed = await runStep(installCommand);
   }
   if (!installed.ok || signal?.aborted || isStopping?.()) return false;
-  return onCheckMetrics ? await runMeasuredCheck(checkCommand) : (await runStep(checkCommand)).ok;
+  return measured ? await runMeasuredCheck(checkCommand) : (await runStep(checkCommand)).ok;
 }
 
 /**
@@ -4547,6 +4607,7 @@ const REMOTE_TERMINAL_STATUSES = new Set([
   "rebase-in-progress",
   "windows-check-failed",
   "low-disk",
+  "check-backoff",
 ]);
 
 function isValidRemoteLandingResult(parsed) {
@@ -5375,7 +5436,6 @@ async function main(
             runCheck(directory, turn, base, budgetSeconds, signal, {
               ...checkoutContext,
               env,
-              onCheckMetrics: ({ slotWaitMs }) => checkoutContext?.recordSlotWait?.(slotWaitMs),
             })),
       });
       if (result.status === "rebased") {

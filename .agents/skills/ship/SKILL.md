@@ -27,7 +27,8 @@ On a resumed handoff with a confirmed landing SHA, start at step 6. Use the reco
 ## 3. Pre-check
 
 - For code changes, run the harness's pre-commit step (such as `/simplify`) first when it has one. Skip it when only docs or tests changed.
-- Fix what it finds before you commit. The check that counts runs in step 5.
+- Before you land, run `vp test run <files>` on the test files you touched and those beside the source files you changed, and `vp run typecheck` in each package you touched (`node --test <file>` for `.github/scripts/*.test.cjs`). `land` is not the first test run: its `check:changed` takes a check slot every other lander waits for.
+- Fix what they find before you commit. The check that counts runs in step 5.
 
 ## 4. Commit
 
@@ -43,6 +44,7 @@ Main grants its landing turn in arrival order, so a pass of `vp run check:change
 A branch behind main is rebased onto it first, and the landing then starts again from the rebased tree, so it waits with the rebased copy of the script, which holds main's changes to it. It runs `vp run check:changed` against main before the wait, in a private checkout of the commit so nothing in your worktree can reach it, like any other run, then takes the turn (a lease on `refs/heads/landing-lease/main` on origin, which it renews while it holds it), pushes `HEAD` to `main` as a fast-forward and gives the turn back in the same atomic push. When main moved during the wait, it rebases and runs the checks again under the turn first, where they get the next free check slot ahead of other runs. A pass records the tree it checked, uncommitted and untracked files included, so `land` refuses to start in a worktree with anything uncommitted or untracked. Main refuses a push from anyone who does not hold the turn, or for a tree no `check:changed` pass covers (`.vite-hooks/pre-push`), so never push to main any other way, never pass `--no-verify`, and never use `--force` or `--force-with-lease`.
 
 - A check that fails ends the landing with exit status 1, before it waits or with the turn released: fix the cause, commit, and land again.
+- `check-backoff`: `check:changed` already failed steps twice on this code, so `land` refuses to check it a third time and names each failed run and its steps. Reproduce the named steps with targeted runs, fix them and commit; changed code resets the count, a reworded commit or a rebase onto the same main does not.
 - A rebase that conflicts stops the landing, before it waits or with the turn released: resolve it, then land again.
 - `head-moved`: the checkout moved to another commit while the landing ran, so it pushed nothing: land again from the commit you mean to land. A landing owns its checkout until it ends, so nothing else switches, commits or edits there meanwhile.
 - `lost-turn`: the landing could not renew its lease in time, as when the machine slept, and another lander took it, so it pushed nothing: land again.

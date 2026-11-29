@@ -61,6 +61,10 @@
 - On mobile, long-press a waiting chat in the chat list and choose Show running work to open its background work.
 - The waiting line at the end of a chat lists each subagent and task on its own row, with its own Open and, for subagents, its own Stop; Stop all still stops everything. The mobile background work sheet gets the same per-subagent Stop.
 
+## 2026-11-29 — Landings stop re-checking a commit that failed twice
+
+- Maintainers: `check:changed` now names the steps that failed or timed out in its metrics file, and `landing-turn.cjs land` records them as `failedSteps` in `t3-landing/landings.jsonl`. Once `check:changed` has failed steps twice on the same code (the same tree, so a rebase onto the same main or a reworded commit does not reset it), `land` refuses a third run on it (`check-backoff`), lists the failed runs with their steps, and asks for a fix; a change to the code or a move of main resets the count. The ship skill now runs targeted `vp test run` and package typechecks before `land`, so the landing is no longer the first test run.
+
 ## 2026-11-29 — Your messages start during the automatic update's wait
 
 - Fixed chats that looked stuck for hours overnight. While an automatic update waited up to three hours for running chats to finish, it also held every new message, so a message you sent sat queued until the restart. Now only automatic starts wait: scheduled runs, agents' wakes and messages, and automatic retries. Your own messages and Retry start right away. A manual update and the last minutes before the restart still hold everything, on every backend of the desktop app.

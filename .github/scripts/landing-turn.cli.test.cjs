@@ -444,6 +444,7 @@ test("a landing records one line with its status, commits and the time each phas
         status: "landed",
         stage: "under-turn",
         releaseConfirmed: true,
+        tree: git(dir, "rev-parse", "HEAD^{tree}"),
         durationMs: 6000,
         phases: { preWaitCheck: 1000, waitForTurn: 5000, push: 0, leaseHold: 0 },
       },
@@ -489,6 +490,81 @@ test("a landing records a check that failed under the turn apart from one that f
       leaseHold: 3000,
     });
     assert.equal(records[1].head, git(dir, "rev-parse", "HEAD"));
+    assert.equal(records[1].tree, git(dir, "rev-parse", "HEAD^{tree}"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a landing refuses a third check:changed of code that failed it twice, naming the failures, until the code or main changes", async () => {
+  const { root, git, origin, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    commit(dir, "change.txt");
+    const helper = path.join(root, "fail-check.cjs");
+    fs.writeFileSync(
+      helper,
+      [
+        'const fs = require("node:fs");',
+        `const metricsPath = process.env[${JSON.stringify(CHECK_METRICS_FILE_ENV)}];`,
+        'const failedSteps = JSON.parse(Buffer.from(process.argv[2], "base64").toString("utf8"));',
+        "if (metricsPath && failedSteps) fs.writeFileSync(metricsPath, JSON.stringify({ schema: 1, slotWaitMs: 0, failedSteps }));",
+        "process.exit(failedSteps === true ? 0 : 1);",
+      ].join("\n"),
+    );
+    // As main() runs check:changed: the landing's own context reaches runCheck, which reports what failed.
+    const checkReporting =
+      (failedSteps) => (turn, base, budgetSeconds, directory, signal, checkoutContext) =>
+        runCheck(directory, turn, base, budgetSeconds, signal, {
+          ...checkoutContext,
+          installCommand: `"${process.execPath}" -e "process.exit(0)"`,
+          checkCommand: `"${process.execPath}" "${helper}" ${Buffer.from(JSON.stringify(failedSteps)).toString("base64")}`,
+          stdio: "pipe",
+        });
+    const reports = [];
+    const landWith = (check) =>
+      land({ cwd: dir, remote: origin, check, report: (text) => reports.push(text) });
+    const lint = [{ name: "lint", outcome: "FAIL" }];
+    const tests = [
+      { name: "test (2 files)", outcome: "FAIL" },
+      { name: "typecheck @t3tools/web", outcome: "TIMEOUT" },
+    ];
+
+    // A run that only timed out, or failed outside check:changed's steps, says nothing about the code.
+    for (const steps of [[{ name: "lint", outcome: "TIMEOUT" }], null, lint, tests]) {
+      assert.equal((await landWith(checkReporting(steps))).status, "check-failed");
+    }
+    // A new commit of the same code, as a rebase onto the same main or a reworded message makes, is no reason to check.
+    git(dir, "commit", "-q", "--amend", "-m", "reworded");
+    const refused = await landWith(() => assert.fail("checked a third time"));
+
+    const head = git(dir, "rev-parse", "HEAD");
+    assert.deepEqual(
+      [refused.status, refused.head, refused.failures.map((failure) => failure.failedSteps)],
+      ["check-backoff", head, [lint, tests]],
+    );
+    assert.match(
+      reports.at(-1),
+      /failed 2 times[\s\S]*: FAIL lint\n[\s\S]*: FAIL test \(2 files\), TIMEOUT typecheck @t3tools\/web\n/,
+    );
+    const tree = git(dir, "rev-parse", "HEAD^{tree}");
+    assert.deepEqual(
+      recordsOf(dir).map((record) => [record.status, record.tree === tree, record.failedSteps]),
+      [
+        ["check-failed", true, [{ name: "lint", outcome: "TIMEOUT" }]],
+        ["check-failed", true, undefined],
+        ["check-failed", true, lint],
+        ["check-failed", true, tests],
+        ["check-backoff", true, undefined],
+      ],
+    );
+    // Changed code is checked again; so is the same code against a main that moved, here to the commit below it.
+    commit(dir, "fix.txt");
+    for (let run = 0; run < 2; run += 1) {
+      assert.equal((await landWith(checkReporting(lint))).status, "check-failed");
+    }
+    git(dir, "push", "-q", "origin", "HEAD~1:main");
+    assert.equal((await landWith(checkReporting(true))).status, "landed");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -740,7 +816,6 @@ test("land() accumulates inner check:changed slotWaitMs across preWaitCheck and 
           installCommand: noopInstall,
           checkCommand: `"${process.execPath}" "${helper}" ${waitMs}`,
           stdio: "pipe",
-          onCheckMetrics: ({ slotWaitMs }) => checkoutContext?.recordSlotWait?.(slotWaitMs),
         });
       },
     });

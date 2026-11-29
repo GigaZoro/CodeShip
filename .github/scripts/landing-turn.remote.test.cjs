@@ -763,6 +763,8 @@ test("AB#7668: T3_LANDING_REMOTE_HOST/DIR env defaults, --local override, and in
     );
     assert.equal(parseLandingResultLine('{"status":"landed","commit":"abc"}'), null);
     assert.equal(parseLandingResultLine('{"status":"landed"}'), null);
+    // A remote host that backs off a twice-failed commit ends the landing: checking locally would be the third run.
+    assert.equal(parseLandingResultLine('{"status":"check-backoff"}')?.status, "check-backoff");
     assert.equal(parseLandingResultLine('{"status":"remote-unavailable"}'), null);
     assert.equal(parseLandingResultLine('{"status":"bogus-status"}'), null);
     assert.equal(parseLandingResultLine("not json"), null);

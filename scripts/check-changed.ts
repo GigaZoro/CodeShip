@@ -782,9 +782,27 @@ const CacheEntry = Schema.fromJsonString(
 );
 const decodeCacheEntry = Schema.decodeEffect(CacheEntry);
 const encodeCacheEntry = Schema.encodeEffect(CacheEntry);
+const FailedStep = Schema.Struct({
+  name: Schema.String,
+  outcome: Schema.Literals(["FAIL", "TIMEOUT"]),
+});
+type FailedStep = typeof FailedStep.Type;
 const encodeCheckMetrics = Schema.encodeEffect(
-  Schema.fromJsonString(Schema.Struct({ schema: Schema.Number, slotWaitMs: Schema.Number })),
+  Schema.fromJsonString(
+    Schema.Struct({
+      schema: Schema.Number,
+      slotWaitMs: Schema.Number,
+      failedSteps: Schema.Array(FailedStep),
+    }),
+  ),
 );
+// The landing turn backs off a commit whose steps failed, so it learns which ones did.
+const failedStepsOf = (
+  results: ReadonlyArray<{ readonly name: string; readonly outcome: Outcome }>,
+): Array<FailedStep> =>
+  results.flatMap(({ name, outcome }) =>
+    outcome === "FAIL" || outcome === "TIMEOUT" ? [{ name, outcome }] : [],
+  );
 const TestRequest = Schema.Struct({
   files: Schema.Array(Schema.String),
   groupSize: Schema.Number,
@@ -2144,6 +2162,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   metrics: {
     readonly onSlotWaitMs: (ms: number) => void;
     readonly slotWaitMs: () => number;
+    readonly onFailedSteps: (steps: ReadonlyArray<FailedStep>) => void;
   },
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -2217,6 +2236,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         onSlotWaitMs: metrics.onSlotWaitMs,
       },
     );
+    metrics.onFailedSteps(failedStepsOf(results));
     const waitedMs = metrics.slotWaitMs();
     yield* Console.log(
       [
@@ -2915,6 +2935,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     landing,
     onSlotWaitMs: metrics.onSlotWaitMs,
   });
+  metrics.onFailedSteps(failedStepsOf(results));
 
   const summary = ["check:changed summary"];
   for (const result of results) {
@@ -3018,6 +3039,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     (value) => value.trim().length > 0,
   );
   let totalSlotWaitMs = 0;
+  let failedSteps: ReadonlyArray<FailedStep> = [];
   const recordSlotWaitMs = (ms: number) => {
     if (Number.isFinite(ms) && ms > 0) totalSlotWaitMs += ms;
   };
@@ -3030,6 +3052,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
         const payload = yield* encodeCheckMetrics({
           schema: CHECK_METRICS_SCHEMA,
           slotWaitMs: Math.round(totalSlotWaitMs),
+          failedSteps,
         });
         yield* fs.writeFileString(temp, payload);
         yield* fs.rename(temp, file);
@@ -3044,6 +3067,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   return yield* checkChangedRun(input, {
     onSlotWaitMs: recordSlotWaitMs,
     slotWaitMs: () => totalSlotWaitMs,
+    onFailedSteps: (steps) => {
+      failedSteps = steps;
+    },
   }).pipe(Effect.ensuring(writeMetrics));
 });
 
