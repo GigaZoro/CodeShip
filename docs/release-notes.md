@@ -1,3 +1,7 @@
+## 2026-11-29 — Antigravity turns that already answered no longer fail as stalled
+
+- Antigravity sometimes keeps a request open after it has written its final answer and ignores cancel. After 10 minutes the turn failed with "model request stalled with no stream progress" even though the answer was shown. When Antigravity's own session log shows a finished reply with no tool call left, the turn now completes, the stuck Antigravity process is stopped at once, and the next turn starts a fresh one. A stall without a finished reply, or one where Antigravity still runs a background command or subagent, still cancels and retries as before.
+
 ## 2026-11-29 — Windows desktop releases build their verification scripts again
 
 - The Windows release job failed to bundle its post-build verification script after the installer-file check started loading electron-builder's helpers, because the bundler followed that import into a package it cannot resolve. The check now loads those helpers only when it runs, and a test bundles every verification script the release builds, so this fails before main instead of in the release.

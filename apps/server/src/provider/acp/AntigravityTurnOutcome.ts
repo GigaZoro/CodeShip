@@ -12,6 +12,13 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import {
+  INVOKE_SUBAGENT_STEP_TYPE,
+  MAX_STEP_BYTES,
+  PLANNER_TOOL_CALLS,
+  protoFields,
+  STEP_PLANNER_RESPONSE,
+} from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
@@ -138,20 +145,20 @@ function turnFailure(
 
 const conversationSegments = ["antigravity-acp", "conversations"];
 
-/**
- * Antigravity reports an upstream API failure as a chat message and `end_turn`. Its
- * session log ends that turn with an error step, so the check reads only steps the
- * current prompt added, read-only, from this session's own unlinked database. Without
- * that evidence a typed `refusal` still fails the turn.
- */
-export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.watch")(function* (
+interface SessionLog {
+  readonly root: string;
+  readonly segments: ReadonlyArray<string>;
+  readonly identity: { readonly dev: number; readonly ino: number } | undefined;
+  /** The last step before the prompt; the prompt's own steps come after it. */
+  readonly startIndex: number;
+}
+
+/** Opens this session's own log read-only and marks where the next prompt's steps begin. */
+const openSessionLog = Effect.fn("AntigravityTurnOutcome.openSessionLog")(function* (
   profileDirectory: string,
   sessionId: string,
-  model: string,
 ) {
-  const typedOnly = (result: EffectAcpSchema.PromptResponse) =>
-    DateTime.now.pipe(Effect.map((now) => turnFailure(result.stopReason, undefined, now, model)));
-  if (!NATIVE_SESSION_ID.test(sessionId)) return typedOnly;
+  if (!NATIVE_SESSION_ID.test(sessionId)) return undefined;
   const segments = [...conversationSegments, `${sessionId}.db`];
   const before = yield* Effect.tryPromise(async () => {
     const root = await antigravityProfileRoot(profileDirectory);
@@ -172,7 +179,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   }).pipe(Effect.orElseSucceed(() => undefined));
   if (before === undefined) {
     yield* Effect.logWarning("The Antigravity session log is not this session's own file.");
-    return typedOnly;
+    return undefined;
   }
   const startIndex =
     before.startIndex ??
@@ -182,27 +189,122 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     ));
   if (startIndex === undefined) {
     yield* Effect.logWarning("Could not read the Antigravity session log before the prompt.");
-    return typedOnly;
+    return undefined;
   }
+  const log: SessionLog = { root: before.root, segments, identity: before.identity, startIndex };
+  return log;
+});
+
+/** Reads the prompt's steps from the same file as before it, or one it created, still unlinked. */
+const readPromptSteps = Effect.fn("AntigravityTurnOutcome.readPromptSteps")(function* <A>(
+  log: SessionLog,
+  read: (startIndex: number) => (database: NodeSqlite.DatabaseSync) => A,
+) {
+  const after = yield* Effect.tryPromise(() =>
+    antigravityManagedPath(log.root, log.segments, "file"),
+  ).pipe(Effect.orElseSucceed(() => undefined));
+  const sameFile =
+    after !== undefined &&
+    (log.identity === undefined ||
+      (after.info.dev === log.identity.dev && after.info.ino === log.identity.ino));
+  if (!sameFile) return undefined;
+  return yield* readSteps(after.path, read(log.startIndex)).pipe(
+    Effect.tapError(() =>
+      Effect.logWarning("Could not read the Antigravity session log after the prompt."),
+    ),
+    Effect.orElseSucceed(() => undefined),
+  );
+});
+
+/**
+ * Antigravity reports an upstream API failure as a chat message and `end_turn`. Its
+ * session log ends that turn with an error step, so the check reads only steps the
+ * current prompt added, read-only, from this session's own unlinked database. Without
+ * that evidence a typed `refusal` still fails the turn.
+ */
+export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.watch")(function* (
+  profileDirectory: string,
+  sessionId: string,
+  model: string,
+) {
+  const log = yield* openSessionLog(profileDirectory, sessionId);
   return Effect.fn("AntigravityTurnOutcome.check")(function* (
     result: EffectAcpSchema.PromptResponse,
   ) {
-    // The same file as before the prompt, or one this prompt created, still unlinked.
-    const after = yield* Effect.tryPromise(() =>
-      antigravityManagedPath(before.root, segments, "file"),
-    ).pipe(Effect.orElseSucceed(() => undefined));
-    const sameFile =
-      after !== undefined &&
-      (before.identity === undefined ||
-        (after.info.dev === before.identity.dev && after.info.ino === before.identity.ino));
-    const step = sameFile
-      ? yield* readSteps(after.path, lastStepAfter(startIndex)).pipe(
-          Effect.tapError(() =>
-            Effect.logWarning("Could not read the Antigravity session log after the prompt."),
-          ),
-          Effect.orElseSucceed(() => undefined),
-        )
-      : undefined;
+    const step = log === undefined ? undefined : yield* readPromptSteps(log, lastStepAfter);
     return turnFailure(result.stopReason, step, yield* DateTime.now, model);
   });
 });
+
+// CORTEX_STEP_TYPE_PLANNER_RESPONSE and CORTEX_STEP_STATUS_DONE in the native trajectory.
+const PLANNER_RESPONSE_STEP_TYPE = 15;
+const STEP_STATUS_DONE = 3;
+// PlannerResponse.response and .modified_response: the model's reply text.
+const PLANNER_RESPONSE_TEXT_FIELDS = [1, 8];
+
+const replyDecoder = new TextDecoder("utf-8", { fatal: true });
+
+/** A finished model reply that asks for no further tool calls. */
+const isFinishedAnswer = (payload: Uint8Array) => {
+  try {
+    const planner = protoFields(payload).find(([field]) => field === STEP_PLANNER_RESPONSE)?.[1];
+    if (planner === undefined) return false;
+    const fields = protoFields(planner);
+    return (
+      !fields.some(([field]) => field === PLANNER_TOOL_CALLS) &&
+      fields.some(
+        ([field, value]) =>
+          PLANNER_RESPONSE_TEXT_FIELDS.includes(field) &&
+          replyDecoder.decode(value).trim().length > 0,
+      )
+    );
+  } catch {
+    // An undecodable step is no proof; the caller keeps treating the prompt as stalled.
+    return false;
+  }
+};
+
+// CORTEX_STEP_STATUS_ERROR: a failed step, which leaves no work running.
+const STEP_STATUS_ERROR = 7;
+
+const endsOnFinishedAnswer = (startIndex: number) => (database: NodeSqlite.DatabaseSync) => {
+  // A reply that says it is waiting looks finished too. Background commands stay unfinished
+  // in the log and subagents report back into the open prompt, so either keeps it running.
+  const backgroundWork = database
+    .prepare(
+      `SELECT 1 FROM steps
+       WHERE status NOT IN (?, ?) OR (idx > ? AND step_type = ?)
+       LIMIT 1`,
+    )
+    .get(STEP_STATUS_DONE, STEP_STATUS_ERROR, startIndex, INVOKE_SUBAGENT_STEP_TYPE);
+  if (backgroundWork !== undefined) return false;
+  const row = database
+    .prepare(
+      `SELECT step_type AS type, status, step_format AS format,
+              CASE WHEN length(step_payload) <= ? THEN step_payload END AS payload
+       FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1`,
+    )
+    .get(MAX_STEP_BYTES, startIndex);
+  return (
+    row?.type === PLANNER_RESPONSE_STEP_TYPE &&
+    row.status === STEP_STATUS_DONE &&
+    row.format === 0 &&
+    row.payload instanceof Uint8Array &&
+    isFinishedAnswer(row.payload)
+  );
+};
+
+/**
+ * Antigravity can hold `session/prompt` open after its final reply. Returns a check of
+ * whether the steps a prompt added end on a finished reply with no tool calls left, the
+ * agent's own record that the turn is over. Without a readable log it never reports one.
+ */
+export const watchAntigravityPromptAnswer = Effect.fn("AntigravityTurnOutcome.watchAnswer")(
+  function* (profileDirectory: string, sessionId: string) {
+    const log = yield* openSessionLog(profileDirectory, sessionId);
+    if (log === undefined) return Effect.succeed(false);
+    return readPromptSteps(log, endsOnFinishedAnswer).pipe(
+      Effect.map((answered) => answered === true),
+    );
+  },
+);
