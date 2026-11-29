@@ -7211,7 +7211,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ["running", "running", isError ? "failed" : "completed"],
       );
       assert.isNull(items[0]?.title);
+      assert.isUndefined(items[0]?.providerStepId);
       for (const item of items.slice(1)) {
+        assert.equal(item.providerStepId, "weather-message");
         assert.equal(item.title, title ?? "get weather");
         assert.deepEqual(item.toolIcon, {
           _tag: "themed-logo",
@@ -7226,6 +7228,115 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.deepEqual(item.input, { city: "Berlin" });
       }
       assert.equal(new Set(items.map((item) => item.id)).size, 1);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
+  // regression: parallel tool calls from one assistant message must read as one model step
+  it.effect("tags each tool call with the assistant message that issued it", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("tool-step"),
+          text: "Launch two chats",
+          attachments: [],
+        }),
+      );
+      for (const [messageId, toolName, ids] of [
+        ["step-one", "mcp__t3-code__t3_thread_launch", ["launch-a", "launch-b"]],
+        ["step-two", "mcp__t3-code__t3_thread_launch", ["launch-c"]],
+        // Agent launches refused before task_started start only from their results.
+        ["step-three", "Agent", ["agent-a", "agent-b"]],
+      ] as const) {
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "assistant",
+            uuid: `${messageId}-assistant`,
+            session_id: WAKE_NATIVE_SESSION,
+            parent_tool_use_id: null,
+            message: {
+              id: messageId,
+              type: "message",
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              content: ids.map((id) => ({ type: "tool_use", id, name: toolName, input: {} })),
+            },
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "user",
+            uuid: `${messageId}-result`,
+            session_id: WAKE_NATIVE_SESSION,
+            parent_tool_use_id: null,
+            message: {
+              role: "user",
+              content: ids.map((id) => ({
+                type: "tool_result",
+                tool_use_id: id,
+                content: "repo_capacity_full",
+                is_error: true,
+              })),
+            },
+          }),
+        );
+      }
+      // A started Agent launch projects as a subagent item, which must carry its step too.
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "assistant",
+          uuid: "step-four-assistant",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            id: "step-four",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [{ type: "tool_use", id: "agent-c", name: "Agent", input: {} }],
+          },
+        }),
+      );
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_started",
+          task_id: "task-agent-c",
+          tool_use_id: "agent-c",
+          description: "Work on tasks",
+          task_type: "local_agent",
+          uuid: "00000000-0000-4000-8000-000000000441",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      yield* Queue.offer(
+        harness.sdkMessages,
+        makeResultFrame({ uuid: "tool-step-terminal", result: "Done" }),
+      );
+      yield* Queue.take(harness.terminalReceipts);
+      const subagentSteps = harness.events.flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "subagent"
+          ? [event.turnItem.providerStepId]
+          : [],
+      );
+      assert.isNotEmpty(subagentSteps);
+      assert.isTrue(subagentSteps.every((stepId) => stepId === "step-four"));
+      const failed = harness.events.flatMap((event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.type !== "subagent" &&
+        event.turnItem.status === "failed"
+          ? [event.turnItem.providerStepId]
+          : [],
+      );
+      assert.deepEqual(failed, ["step-one", "step-one", "step-two", "step-three", "step-three"]);
     }).pipe(
       Effect.scoped,
       Effect.provide(

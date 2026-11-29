@@ -1,3 +1,8 @@
+## 2026-11-30 — Parallel tool calls that fail alike no longer trip the thrash breaker
+
+- The run loop's thrash circuit breaker ends a run after 3 identical tool errors in a row. It counted each call of one parallel batch as a retry, so an agent that sent 3 or 4 calls at once and had all of them refused the same way (for example `t3_thread_launch` at a full repository cap) was aborted although it never retried. Calls the model sends in one step now count as one attempt; the same failure across 3 separate steps still ends the run.
+- Claude tool and subagent turn items carry `providerStepId`, the assistant message that issued them.
+
 ## 2026-11-30 — Windows landing checks stop failing on a mismatched process id
 
 - Maintainers: a landing-turn test that stalls origin's receive-pack now records the stalled shell's Windows process id instead of Git Bash's MSYS id, so its "transport still runs" check no longer fails a Windows check whenever an unrelated process happens to have that number.

@@ -1837,6 +1837,8 @@ const OrchestrationV2TurnItemBaseFields = {
   toolSurface: Schema.optional(ToolActivitySurface),
   toolIcon: Schema.optional(ToolActivityIcon),
   toolSource: Schema.optional(ToolActivitySource),
+  /** Provider model step that emitted this tool call; calls issued in parallel share it. */
+  providerStepId: Schema.optional(TrimmedNonEmptyString),
   id: TurnItemId,
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),

@@ -43,6 +43,8 @@ export interface RunLoopGuardState {
   readonly seenToolCallIds: Set<TurnItemId>;
   readonly settledToolCallIds: Set<TurnItemId>;
   lastErrorSignature: string | null;
+  /** Model step of the error that last advanced the streak; its parallel siblings are not retries. */
+  lastCountedErrorStepId: string | null;
   consecutiveErrorCount: number;
   abortedDecision: RunLoopAbortDecision | null;
 }
@@ -133,9 +135,16 @@ export function makeRunLoopGuardState(input: {
     seenToolCallIds: new Set(),
     settledToolCallIds: new Set(),
     lastErrorSignature: null,
+    lastCountedErrorStepId: null,
     consecutiveErrorCount: 0,
     abortedDecision: null,
   };
+}
+
+function resetErrorStreak(state: RunLoopGuardState): void {
+  state.lastErrorSignature = null;
+  state.lastCountedErrorStepId = null;
+  state.consecutiveErrorCount = 0;
 }
 
 function nonEmptyTrimmed(value: string | null | undefined): string | undefined {
@@ -342,8 +351,7 @@ export function stepRunLoopGuard(
       !state.completedRootTurnIds.has(event.providerTurn.id)
     ) {
       state.completedRootTurnIds.add(event.providerTurn.id);
-      state.lastErrorSignature = null;
-      state.consecutiveErrorCount = 0;
+      resetErrorStreak(state);
     }
     return null;
   }
@@ -384,11 +392,21 @@ export function stepRunLoopGuard(
   const errorSignature = extractToolItemErrorSignature(item);
   if (errorSignature !== undefined) {
     if (state.lastErrorSignature === errorSignature) {
+      // Calls written in one model step ran before the model saw any of their results, so a
+      // sibling's identical failure is the same attempt, not a retry. Timestamps cannot tell
+      // this: Claude starts tool calls while the message streams, and adapters mix clocks.
+      if (
+        item.providerStepId !== undefined &&
+        item.providerStepId === state.lastCountedErrorStepId
+      ) {
+        return null;
+      }
       state.consecutiveErrorCount += 1;
     } else {
       state.lastErrorSignature = errorSignature;
       state.consecutiveErrorCount = 1;
     }
+    state.lastCountedErrorStepId = item.providerStepId ?? null;
     if (
       state.settings.thrashBreakerEnabled &&
       state.consecutiveErrorCount >= state.settings.identicalErrorThreshold
@@ -405,7 +423,6 @@ export function stepRunLoopGuard(
     return null;
   }
 
-  state.lastErrorSignature = null;
-  state.consecutiveErrorCount = 0;
+  resetErrorStreak(state);
   return null;
 }
