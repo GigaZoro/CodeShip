@@ -1,3 +1,7 @@
+## 2026-11-29 — Windows checks no longer time out on worktree and session-host tests
+
+- Maintainers: `check:changed` runs each cached test group with only the environment variables it lists, and that list left out Windows' `PSModulePath`. Without it, Windows PowerShell takes about 20 seconds instead of a quarter of one to load a module (`Add-Type`, the CIM cmdlets), so the storage-cleanup, session-host recovery and parallel-worktree tests timed out inspecting worktrees and ending process trees whenever a landing selected them. Cached test groups, in `check:changed` and `test:cached`, now get `PSModulePath`.
+
 ## 2026-11-29 — Every test runs on Windows after each push to main
 
 - Maintainers: the Windows check after a push runs only the tests that push's changes select, so a test left red on Windows stayed hidden until a later landing selected it and its Windows check refused that landing. A new workflow, `windows-suite-fork.yml`, now runs the whole `apps/server` suite in eight shards, the web tests, every other package's tests and the root integration tests on Windows after each push to `main`, so the push that turns a test red shows it.
