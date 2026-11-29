@@ -306,6 +306,9 @@ function setupGatedRepo({ extraHooks = [] } = {}) {
   ]) {
     fs.copyFileSync(path.join(__dirname, file), path.join(scriptsTarget, file));
   }
+  // process-tree.cjs loads it on Windows only.
+  const windowsTree = "packages/shared/src/windowsProcessTreeScript.ts";
+  fs.cpSync(path.resolve(__dirname, "../..", windowsTree), path.join(seed, windowsTree));
   const viteHooksTarget = path.join(seed, ".vite-hooks");
   fs.mkdirSync(viteHooksTarget, { recursive: true });
   for (const hook of ["pre-push", ...extraHooks]) {
