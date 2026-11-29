@@ -27,6 +27,8 @@ export interface ProviderContinuationRequest {
    */
   readonly emittedEvents?: {
     readonly providerSessionId: ProviderSessionId;
+    /** The emitting runtime's `emitterId`; the count means nothing to another runtime. */
+    readonly emitterId: string;
     readonly count: number;
   };
   readonly detail: string | null;

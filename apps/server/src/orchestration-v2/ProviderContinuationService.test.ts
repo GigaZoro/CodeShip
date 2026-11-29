@@ -154,6 +154,7 @@ describe("ProviderContinuationService", () => {
       const dispatched = yield* Queue.unbounded<unknown>();
       const asked = yield* Deferred.make<{
         readonly providerSessionId: ProviderSessionId;
+        readonly emitterId: string;
         readonly emittedEvents: number;
       }>();
       const stored = yield* Deferred.make<boolean>();
@@ -161,10 +162,11 @@ describe("ProviderContinuationService", () => {
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
         yield* requests.offer({
           ...request(),
-          emittedEvents: { providerSessionId: emittingSessionId, count: 7 },
+          emittedEvents: { providerSessionId: emittingSessionId, emitterId: "emitter:1", count: 7 },
         });
         assert.deepEqual(yield* Deferred.await(asked), {
           providerSessionId: emittingSessionId,
+          emitterId: "emitter:1",
           emittedEvents: 7,
         });
         yield* Effect.yieldNow;
@@ -192,7 +194,7 @@ describe("ProviderContinuationService", () => {
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
         yield* requests.offer({
           ...request(),
-          emittedEvents: { providerSessionId: emittingSessionId, count: 3 },
+          emittedEvents: { providerSessionId: emittingSessionId, emitterId: "emitter:1", count: 3 },
         });
         yield* Deferred.await(asked);
         yield* Effect.yieldNow;

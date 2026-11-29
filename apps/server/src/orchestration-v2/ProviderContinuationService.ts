@@ -146,6 +146,7 @@ export const layer = Layer.effectDiscard(
       const stored = yield* sessions
         .awaitEventsStored({
           providerSessionId: emitted.providerSessionId,
+          emitterId: emitted.emitterId,
           emittedEvents: emitted.count,
         })
         .pipe(Effect.timeoutOption(EMITTED_EVENTS_STORE_TIMEOUT));

@@ -90,6 +90,7 @@ import {
   type BackgroundWorkReport,
 } from "@t3tools/provider-core/server/notification";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { countAcceptedEvents } from "@t3tools/provider-core/server/countedEvents";
 import {
   makeProviderFailure,
   makeProviderRetryTurnItem,
@@ -850,6 +851,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
   const crypto = yield* Digest.Digest;
   const driver = OPENCODE_PROVIDER;
   let nativeGoalSupport: boolean | undefined;
+  // Sessions of an instance share one deterministic id, so each runtime is numbered apart.
+  let openedRuntimes = 0;
   const mcpServerNameFor = (threadId: string) =>
     t3McpServerName(threadId).pipe(Effect.provideService(Digest.Digest, crypto));
 
@@ -929,14 +932,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         if (sessionId == null) return effect;
         return sessionGates.withLock(sessionId, effect);
       };
+    openedRuntimes += 1;
+    const emitterId = `${input.providerSessionId}:${openedRuntimes}`;
     // A wake names this count, so its run starts only after the events that led to it are stored.
-    let emittedEvents = 0;
-    const emit = (event: ProviderAdapter.ProviderAdapterV2Event) =>
-      Queue.offer(events, event).pipe(
-        Effect.map((offered) => {
-          if (offered) emittedEvents += 1;
-        }),
-      );
+    const { emit, accepted: emittedEvents } = countAcceptedEvents(events);
     const ownerOf = (sessionId: string) => childOwners.get(sessionId) ?? threads.get(sessionId);
     const markUnsettled = (state: ThreadState) => {
       state.unsettled = true;
@@ -2402,7 +2401,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         threadId: route,
         providerThreadId: state.providerThread.id,
         driver,
-        emittedEvents: { providerSessionId: input.providerSessionId, count: emittedEvents },
+        emittedEvents: {
+          providerSessionId: input.providerSessionId,
+          emitterId,
+          count: yield* emittedEvents,
+        },
         detail: wake.detail,
         messageId: wake.messageId,
         ...(notification === null ? {} : { notification }),
@@ -4886,6 +4889,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       instanceId,
       driver,
       providerSessionId: input.providerSessionId,
+      emitterId,
       get providerSession() {
         return session;
       },

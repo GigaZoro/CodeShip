@@ -166,6 +166,7 @@ import {
   type ProviderAdapterDriverCreateInput,
 } from "@t3tools/provider-core/server/adapterDriver";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { countAcceptedEvents } from "@t3tools/provider-core/server/countedEvents";
 import { backgroundWorkNotification } from "@t3tools/provider-core/server/notification";
 import {
   MODEL_NOT_SUPPORTED_FAILURE_CODE,
@@ -3110,15 +3111,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             isDescendantCodexTurn(candidate, ancestor),
           );
 
-        let emittedEvents = 0;
-        const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterV2Event) =>
-          Queue.offer(events, event).pipe(
-            Effect.andThen(
-              Effect.sync(() => {
-                emittedEvents += 1;
-              }),
-            ),
-          );
+        // A detach drain waits until this many events are stored.
+        const { emit: emitProviderEvent, accepted: emittedEvents } = countAcceptedEvents(events);
 
         // Every Codex thread shares this session, so a phase names the one thread it describes.
         // Once a turn opens Codex may answer without its servers, so only a thread still
@@ -5897,7 +5891,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           yield* agentMessageDeltas.flush;
           yield* reasoningDeltas.flush;
           yield* planDeltas.flush;
-          return emittedEvents;
+          return yield* emittedEvents;
         });
 
         yield* client.handleServerNotification("item/agentMessage/delta", (payload) =>

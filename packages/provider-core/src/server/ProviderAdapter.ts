@@ -739,15 +739,35 @@ export interface ProviderAdapterV2ForkThreadInput {
   readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
 }
 
+/** Where a store barrier sits among a subscription's events. */
+export interface ProviderAdapterV2EventBarrier {
+  readonly type: "event_barrier";
+  /** True once every event before the barrier is stored; false when one could not be. */
+  readonly pass: (stored: boolean) => Effect.Effect<void>;
+}
+
 export interface ProviderAdapterV2EventSubscription {
+  /**
+   * A barrier passes once this reader asks for the event after it, which holds only for a reader
+   * that stores each event before it reads the next.
+   */
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
   readonly close: Effect.Effect<void>;
   /**
-   * Sets what runs when a detach barrier reaches this reader, after every earlier event and
-   * before the barrier passes, so text the reader held back is stored before the replay point.
+   * The same events with each barrier in its place, for a reader that reads ahead of what it has
+   * stored, such as one that batches commits. Read this or `events`, never both.
    */
-  /** The flush yields false when held output could not be stored; the process is then not kept. */
-  readonly setBarrierFlush?: (flush: Effect.Effect<boolean>) => Effect.Effect<void>;
+  readonly withBarriers?: {
+    readonly events: Stream.Stream<
+      ProviderAdapterV2Event | ProviderAdapterV2EventBarrier,
+      ProviderAdapterV2Error
+    >;
+    /**
+     * Passes the barriers the reader took but never reached, so none waits on a reader that left.
+     * The reader runs it once it stops: true when it stopped cleanly, false when it failed.
+     */
+    readonly release: (stored: boolean) => Effect.Effect<void>;
+  };
 }
 
 export interface ProviderAdapterV2HistoricalContext {
@@ -819,6 +839,11 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly driver: ProviderDriverKind;
   readonly providerSessionId: ProviderSessionId;
   readonly providerSession: OrchestrationV2ProviderSession;
+  /**
+   * Names this runtime in the event counts its continuation requests carry: a replacement can
+   * open under the same session id and counts its events from zero.
+   */
+  readonly emitterId?: string;
   /** False keeps conversations alive when the provider cannot restore them after a restart. */
   readonly canResumeAfterRestart?: boolean;
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;

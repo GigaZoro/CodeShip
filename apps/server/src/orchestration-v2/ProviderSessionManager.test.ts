@@ -582,11 +582,13 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           yield* countClose;
           if (options.hangSessionScopeClose === true) yield* hangClose;
         }
+        const emitterId = `${input.providerSessionId}:${(yield* Ref.get(state)).openCount}`;
 
         return {
           instanceId: ProviderInstanceId.make("codex"),
           driver,
           providerSessionId: input.providerSessionId,
+          emitterId,
           ...(options.normalizeThreadLoadModelSelection === undefined
             ? {}
             : { normalizeThreadLoadModelSelection: options.normalizeThreadLoadModelSelection }),
@@ -7333,14 +7335,18 @@ it.effect("ProviderSessionManagerV2 lets a run store held-back text before a dra
       const subscription = yield* runtime.subscribeEvents!;
       const flushStarted = yield* Deferred.make<void>();
       const mayFinishFlush = yield* Deferred.make<void>();
-      assert.isDefined(subscription.setBarrierFlush);
-      yield* subscription.setBarrierFlush!(
-        Deferred.succeed(flushStarted, undefined).pipe(
-          Effect.andThen(Deferred.await(mayFinishFlush)),
-          Effect.as(true),
+      assert.isDefined(subscription.withBarriers);
+      yield* subscription.withBarriers!.events.pipe(
+        Stream.runForEach((event) =>
+          event.type === "event_barrier"
+            ? Deferred.succeed(flushStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(mayFinishFlush)),
+                Effect.andThen(event.pass(true)),
+              )
+            : Effect.void,
         ),
+        Effect.forkScoped,
       );
-      yield* subscription.events.pipe(Stream.runDrain, Effect.forkScoped);
 
       const preparation = yield* manager.prepareDetachForUpdate(providerSessionId);
       const drained = yield* preparation!.drain.pipe(Effect.forkScoped);
@@ -7366,8 +7372,12 @@ it.effect("ProviderSessionManagerV2 fails a drain when a run could not store hel
         "provider-session-manager-drain-flush-failed",
       );
       const subscription = yield* runtime.subscribeEvents!;
-      yield* subscription.setBarrierFlush!(Effect.succeed(false));
-      yield* subscription.events.pipe(Stream.runDrain, Effect.forkScoped);
+      yield* subscription.withBarriers!.events.pipe(
+        Stream.runForEach((event) =>
+          event.type === "event_barrier" ? event.pass(false) : Effect.void,
+        ),
+        Effect.forkScoped,
+      );
 
       const preparation = yield* manager.prepareDetachForUpdate(providerSessionId);
       const error = yield* Effect.flip(preparation!.drain);
@@ -7380,6 +7390,118 @@ it.effect("ProviderSessionManagerV2 fails a drain when a run could not store hel
       ),
     );
   }),
+);
+
+it.effect.each([
+  { stopped: "cleanly", stored: true },
+  { stopped: "with a failure", stored: false },
+] as const)(
+  "ProviderSessionManagerV2 waits on a barrier a run read ahead to until it stops $stopped",
+  ({ stored }) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const { manager, providerSessionId, runtime } = yield* openDrainableSession(
+          `provider-session-manager-drain-read-ahead-${stored}`,
+        );
+        const subscription = yield* runtime.subscribeEvents!;
+        const taken = yield* Deferred.make<void>();
+        // A batching run reads the barrier before it has stored the events ahead of it.
+        yield* subscription.withBarriers!.events.pipe(
+          Stream.runForEach((event) =>
+            event.type === "event_barrier" ? Deferred.succeed(taken, undefined) : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+        const preparation = yield* manager.prepareDetachForUpdate(providerSessionId);
+        const drained = yield* preparation!.drain.pipe(Effect.exit, Effect.forkScoped);
+        yield* Deferred.await(taken);
+        yield* Effect.yieldNow.pipe(Effect.repeat({ times: 50 }));
+        assert.isUndefined(drained.pollUnsafe());
+
+        yield* subscription.withBarriers!.release(stored);
+        assert.strictEqual(Exit.isSuccess(yield* Fiber.join(drained)), stored);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerTest({ state, idleTimeoutMs: 60_000, drainForDetach: Effect.succeed(0) }),
+        ),
+      );
+    }),
+);
+
+it.effect("ProviderSessionManagerV2 stops waiting for emitted events once the session closes", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const { manager, providerSessionId, runtime } = yield* openDrainableSession(
+        "provider-session-manager-await-stored-closed",
+      );
+      // The runtime has emitted none of these, and a closed pump never counts them.
+      const waiting = yield* manager
+        .awaitEventsStored({ providerSessionId, emitterId: runtime.emitterId!, emittedEvents: 5 })
+        .pipe(Effect.forkScoped);
+      yield* Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+      assert.isUndefined(waiting.pollUnsafe());
+
+      yield* manager.close(providerSessionId);
+      yield* Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+      const done = waiting.pollUnsafe();
+      assert.isDefined(done);
+      assert.deepEqual(done, Exit.succeed(true));
+    }).pipe(Effect.scoped, Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+  }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 does not wait for one runtime's events on its replacement",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const { manager, threadId, providerSessionId, runtime } = yield* openDrainableSession(
+          "provider-session-manager-await-stored-replaced",
+        );
+        const replacedEmitterId = runtime.emitterId!;
+        yield* manager.close(providerSessionId);
+        const replacement = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.notStrictEqual(replacement.emitterId, replacedEmitterId);
+
+        // The replacement counts from zero, so the replaced runtime's count would never be reached.
+        const replaced = yield* manager
+          .awaitEventsStored({
+            providerSessionId,
+            emitterId: replacedEmitterId,
+            emittedEvents: 500,
+          })
+          .pipe(Effect.forkScoped);
+        yield* Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+        assert.deepEqual(replaced.pollUnsafe(), Exit.succeed(true));
+
+        // The replacement's own count is still waited on.
+        const own = yield* manager
+          .awaitEventsStored({
+            providerSessionId,
+            emitterId: replacement.emitterId!,
+            emittedEvents: 1,
+          })
+          .pipe(Effect.forkScoped);
+        yield* Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+        assert.isUndefined(own.pollUnsafe());
+        const adapterQueue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
+        yield* Queue.offer(adapterQueue!, {
+          type: "provider_session.updated",
+          driver: CODEX_DRIVER,
+          providerSession: replacement.providerSession,
+        });
+        assert.isTrue(yield* Fiber.join(own));
+      }).pipe(Effect.scoped, Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+    }),
 );
 
 it.effect("ProviderSessionManagerV2 does not wait on a run that stopped reading events", () =>

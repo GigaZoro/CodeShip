@@ -1139,7 +1139,8 @@ it.effect.each(["paragraph", "turn"] as const)(
       const fullText = "First paragraph.\n\nAn unfinished tail";
       const stored = yield* Ref.make<ReadonlyArray<string>>([]);
       const consumed = yield* Deferred.make<void>();
-      const barrierFlush = yield* Deferred.make<Effect.Effect<boolean>>();
+      const mayReachBarrier = yield* Deferred.make<void>();
+      const barrierPassed = yield* Deferred.make<boolean>();
       const now = DateTime.makeUnsafe("2026-11-27T12:00:00.000Z");
       const streamingEvent = {
         type: "turn_item.updated",
@@ -1210,16 +1211,33 @@ it.effect.each(["paragraph", "turn"] as const)(
             driver,
             events: Stream.never,
             subscribeEvents: Effect.succeed({
-              events: Stream.make(streamingEvent).pipe(
-                Stream.concat(
-                  Stream.fromEffect(Deferred.succeed(consumed, undefined)).pipe(Stream.drain),
-                ),
-                Stream.concat(Stream.never),
-              ),
+              events: Stream.never,
               close: Effect.void,
-              setBarrierFlush: (flush: Effect.Effect<boolean>) =>
-                Deferred.succeed(barrierFlush, flush).pipe(Effect.asVoid),
-            }),
+              withBarriers: {
+                events: Stream.make<
+                  ReadonlyArray<
+                    | ProviderAdapter.ProviderAdapterV2Event
+                    | ProviderAdapter.ProviderAdapterV2EventBarrier
+                  >
+                >(streamingEvent).pipe(
+                  Stream.concat(
+                    Stream.fromEffect(Deferred.succeed(consumed, undefined)).pipe(Stream.drain),
+                  ),
+                  Stream.concat(
+                    Stream.fromEffect(Deferred.await(mayReachBarrier)).pipe(Stream.drain),
+                  ),
+                  Stream.concat(
+                    Stream.make({
+                      type: "event_barrier",
+                      pass: (stored: boolean) =>
+                        Deferred.succeed(barrierPassed, stored).pipe(Effect.asVoid),
+                    } satisfies ProviderAdapter.ProviderAdapterV2EventBarrier),
+                  ),
+                  Stream.concat(Stream.never),
+                ),
+                release: () => Effect.void,
+              },
+            } satisfies ProviderAdapter.ProviderAdapterV2EventSubscription),
             startTurn: () => Effect.void,
           } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
           run: { id: runId, threadId, ordinal: 1, providerInstanceId } as OrchestrationV2Run,
@@ -1254,8 +1272,9 @@ it.effect.each(["paragraph", "turn"] as const)(
         });
         yield* Deferred.await(consumed);
         assert.notInclude(yield* Ref.get(stored), fullText);
-        // A detach barrier runs the flush between two pulls, as the session manager does.
-        assert.isTrue(yield* yield* Deferred.await(barrierFlush));
+        // The barrier arrives in order behind the held text, which is stored before it passes.
+        yield* Deferred.succeed(mayReachBarrier, undefined);
+        assert.isTrue(yield* Deferred.await(barrierPassed));
         assert.strictEqual((yield* Ref.get(stored)).at(-1), fullText);
       }).pipe(Effect.scoped, Effect.provide(layerTest));
     }),

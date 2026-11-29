@@ -35,6 +35,10 @@
       "types": "./src/server/collectStreamText.ts",
       "import": "./src/server/collectStreamText.ts"
     },
+    "./server/countedEvents": {
+      "types": "./src/server/countedEvents.ts",
+      "import": "./src/server/countedEvents.ts"
+    },
     "./server/driver": {
       "types": "./src/server/driver.ts",
       "import": "./src/server/driver.ts"

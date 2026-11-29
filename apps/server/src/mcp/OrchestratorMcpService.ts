@@ -2891,7 +2891,8 @@ const make = Effect.gen(function* () {
       // The task row read before its child settled has no result to fingerprint yet, so the
       // row is read again; one still without a result is observed by a later read. Only the
       // result this read returns is acknowledged: a newer one that settled in between would
-      // otherwise count as delivered although the caller never saw it.
+      // otherwise count as delivered although the caller never saw it. A rerun can end with the
+      // same text and another status, so the status must match too.
       const observedTask =
         terminalTaskResultFingerprint(currentTask) !== null
           ? currentTask
@@ -2901,7 +2902,8 @@ const make = Effect.gen(function* () {
       if (
         observedTask === undefined ||
         terminalTaskResultFingerprint(observedTask) === null ||
-        observedTask.result !== returned.summary
+        observedTask.result !== returned.summary ||
+        observedTask.status !== returned.status
       )
         return;
       if (observedTask.completionDelivery?.state === "disposed" && source === "implicit") return;

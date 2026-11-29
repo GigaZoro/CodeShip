@@ -8079,6 +8079,133 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }).pipe(Effect.scoped, Effect.provide(IdAllocator.layer)),
   );
 
+  // A wake's run waits until this many events are stored, so the count must match what a reader takes.
+  it.effect("asks for each wake with the count of events it emitted, replays included", () =>
+    Effect.gen(function* () {
+      const CHILD_B = "ses_f1485c529ffeBBBBBBBBBBBBBB";
+      const toolB = { sessionID: SESSION, assistantMessageID: "msg_assistant", id: "call-b" };
+      const report = (inboxID: string, child: string, text: string) =>
+        event("session.inbox.enqueued", {
+          inboxID,
+          sessionID: SESSION,
+          item: {
+            type: "synthetic",
+            payload: {
+              text: `<subagent sessionID="${child}" state="completed" description="Sleep">\n${text}\n</subagent>`,
+              description: "Sleep",
+              metadata: {
+                source: "subagent",
+                childID: child,
+                agent: "General",
+                state: "completed",
+              },
+            },
+            delivery: "steer",
+          },
+        });
+      const reply = (assistantMessageID: string, text: string) =>
+        event("session.text.ended", { sessionID: SESSION, assistantMessageID, ordinal: 0, text });
+      const gate = makeProviderReplayGate(["second-report"]);
+      let read = 0;
+      const asked: Array<{
+        readonly request: ProviderContinuationRequests.ProviderContinuationRequest;
+        readonly read: number;
+      }> = [];
+      const offered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const;
+      const { runtime, thread } = yield* resumed(
+        [
+          ...backgroundLaunch(CHILD),
+          event("session.tool.input.started", { ...toolB, name: "subagent" }),
+          event("session.tool.called", {
+            ...toolB,
+            name: "subagent",
+            input: { description: "Sleep", prompt: "sleep", background: true },
+            executed: false,
+          }),
+          event("session.created", { ...childCreated(CHILD_B), sessionID: CHILD_B }),
+          event("session.tool.progress", {
+            ...toolB,
+            metadata: { sessionID: CHILD_B, status: "running" },
+          }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          event("session.execution.succeeded", { sessionID: CHILD }),
+          report("msg_report_a", CHILD, "A_OK"),
+          event("session.execution.started", { sessionID: SESSION }),
+          event("session.inbox.delivered", { sessionID: SESSION, inboxID: "msg_report_a" }),
+          reply("msg_reply_a", "REPLY_A"),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          event("session.execution.succeeded", { sessionID: CHILD_B }, "second-report"),
+          report("msg_report_b", CHILD_B, "B_OK"),
+          event("session.execution.started", { sessionID: SESSION }),
+          event("session.inbox.delivered", { sessionID: SESSION, inboxID: "msg_report_b" }),
+          reply("msg_reply_b", "REPLY_B"),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ],
+        { replayGate: gate },
+      ).pipe(
+        Effect.provideService(ProviderContinuationRequests.ProviderContinuationRequests, {
+          // The offer holds the adapter until the reader has taken every event already emitted.
+          offer: (request) =>
+            Effect.yieldNow.pipe(
+              Effect.repeat({ times: 100 }),
+              Effect.andThen(
+                Effect.suspend(() => {
+                  asked.push({ request, read });
+                  return Deferred.succeed(offered[asked.length - 1]!, undefined);
+                }),
+              ),
+              Effect.asVoid,
+            ),
+          take: Effect.never,
+        }),
+      );
+      const replayed = yield* Deferred.make<void>();
+      const statuses: Array<string> = [];
+      const allEnded = yield* Deferred.make<void>();
+      // The only reader, so it takes every event the adapter emitted.
+      yield* runtime.events.pipe(
+        Stream.runForEach((event) =>
+          Effect.suspend(() => {
+            read += 1;
+            if (event.type === "turn.terminal" && statuses.push(event.status) === 3) {
+              return Deferred.succeed(allEnded, undefined);
+            }
+            return event.type === "turn_item.updated" &&
+              event.turnItem.type === "assistant_message" &&
+              event.turnItem.text === "REPLY_A"
+              ? Deferred.succeed(replayed, undefined)
+              : Effect.void;
+          }),
+        ),
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(withLineage(thread));
+      yield* Deferred.await(offered[0]);
+      // The first wake's reply is held until its run replays it.
+      assert.isFalse(yield* Deferred.isDone(replayed));
+      yield* runtime.startTurn(continuationTurn(thread, asked[0]!.request, "wake-a"));
+      yield* Deferred.await(replayed);
+      gate.release("second-report");
+      yield* Deferred.await(offered[1]);
+
+      for (const { request, read: taken } of asked) {
+        assert.deepStrictEqual(request.emittedEvents, {
+          providerSessionId: runtime.providerSessionId,
+          emitterId: runtime.emitterId!,
+          count: taken,
+        });
+      }
+      assert.isAbove(asked[1]!.read, asked[0]!.read);
+      yield* runtime.startTurn({
+        ...continuationTurn(thread, asked[1]!.request, "wake-b"),
+        runOrdinal: 3,
+        providerTurnOrdinal: 3,
+      });
+      yield* Deferred.await(allEnded);
+      assert.deepEqual(statuses, ["completed", "completed", "completed"]);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("sends a continuation this session never held as a prompt", () =>
     Effect.gen(function* () {
       const prompts: Array<unknown> = [];

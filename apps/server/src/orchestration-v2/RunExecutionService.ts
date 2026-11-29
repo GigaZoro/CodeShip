@@ -1366,7 +1366,7 @@ export const layer: Layer.Layer<
           attemptId: input.attempt.id,
           providerThreadId: input.providerThread.id,
         };
-        const eventSubscription =
+        const eventSubscription: ProviderAdapter.ProviderAdapterV2EventSubscription =
           input.session.subscribeEvents === undefined
             ? { events: input.session.events, close: Effect.void }
             : yield* input.session.subscribeEvents;
@@ -2357,42 +2357,44 @@ export const layer: Layer.Layer<
           yield* trackChildLifecycle(event, deliveredEvent !== null);
           yield* scheduleIdleFlush;
         });
-        // Text held back for streaming is stored in full before a detach records its replay point.
-        yield* (
-          eventSubscription.setBarrierFlush?.(
-            Effect.gen(function* () {
-              const now = DateTime.toEpochMillis(yield* DateTime.now);
-              const rootSettled = yield* Ref.get(rootRunFinalized);
-              for (const event of assistantStreaming.flushHeld(now)) {
-                // Settling the root run closed its messages; only children may still stream.
-                if (rootSettled && streamedThreadId(event) === input.run.threadId) continue;
-                // The held text's child may have been handed to another run since it arrived.
-                if (!routeProviderEvent(event, routeIdentity, yield* Ref.get(eventRouting))[0])
-                  continue;
-                yield* ingestDelivered(event, event);
-                yield* trackChildLifecycle(event, true);
-              }
-            }).pipe(
-              Effect.as(true),
-              Effect.catchCause((cause) =>
-                Effect.logError("Held assistant text could not be stored", cause).pipe(
-                  Effect.as(false),
-                ),
+        // The commit batch runs a barrier as a control, after the snapshots before it commit, and
+        // text held back for streaming is stored in full here: a wake or a detach waiting on the
+        // barrier then reads everything the provider sent before it.
+        const passStoreBarrier = (barrier: ProviderAdapter.ProviderAdapterV2EventBarrier) =>
+          Effect.gen(function* () {
+            const now = DateTime.toEpochMillis(yield* DateTime.now);
+            const rootSettled = yield* Ref.get(rootRunFinalized);
+            for (const event of assistantStreaming.flushHeld(now)) {
+              // Settling the root run closed its messages; only children may still stream.
+              if (rootSettled && streamedThreadId(event) === input.run.threadId) continue;
+              // The held text's child may have been handed to another run since it arrived.
+              if (!routeProviderEvent(event, routeIdentity, yield* Ref.get(eventRouting))[0])
+                continue;
+              yield* ingestDelivered(event, event);
+              yield* trackChildLifecycle(event, true);
+            }
+          }).pipe(
+            Effect.as(true),
+            Effect.catchCause((cause) =>
+              Effect.logError("Held assistant text could not be stored", cause).pipe(
+                Effect.as(false),
               ),
             ),
-          ) ?? Effect.void
-        );
+            Effect.flatMap(barrier.pass),
+          );
         const providerEventFiber = yield* eventSink
           .consumeProviderEvents(
-            eventSubscription.events.pipe(
+            (eventSubscription.withBarriers?.events ?? eventSubscription.events).pipe(
               Stream.merge(Stream.fromQueue(idleFlushTicks), { haltStrategy: "left" }),
             ),
             (event) =>
               event.type === "idle_flush"
                 ? flushIdleAssistantText(event.at)
-                : Effect.gen(function* () {
-                    yield* ingestEvent(yield* routeEvent(event));
-                  }),
+                : event.type === "event_barrier"
+                  ? passStoreBarrier(event)
+                  : Effect.gen(function* () {
+                      yield* ingestEvent(yield* routeEvent(event));
+                    }),
             Effect.gen(function* () {
               if (yield* agentTurnsSettled) yield* endPreviewActivity;
               return yield* shouldStopProviderEventIngestion;
@@ -2401,6 +2403,12 @@ export const layer: Layer.Layer<
             { threadId: input.run.threadId, delegated: isDelegatedAppThread(input.appThread) },
           )
           .pipe(
+            // Barriers read ahead of where ingestion stopped: a clean stop left them nothing to
+            // store, while a failed one may not have stored what came before them.
+            Effect.onExit(
+              (exit) =>
+                eventSubscription.withBarriers?.release(Exit.isSuccess(exit)) ?? Effect.void,
+            ),
             Effect.ensuring(closeIdleFlush),
             Effect.mapError((cause) => new RunExecutionIngestError({ runId: input.run.id, cause })),
             Effect.flatMap(() =>
