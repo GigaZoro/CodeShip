@@ -1,3 +1,7 @@
+import {
+  brainstormWorkflowRequirements,
+  independentReviewWorkflowRequirements,
+} from "@t3tools/shared/providerWorkflow";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
@@ -5219,4 +5223,152 @@ describe("Operator Quota Firewall (allowBackground: false)", () => {
         }).pipe(Effect.provide(layerHealthy));
       }),
   );
+});
+
+describe("usageBlock with declarative ProviderWorkflowRequirements (AB#7423)", () => {
+  const projectId = ProjectId.make("project-workflow");
+  const claude = ProviderDriverKind.make("claudeAgent");
+  const codex = ProviderDriverKind.make("codex");
+  const neon = ProviderDriverKind.make("antigravity");
+  const custom = ProviderDriverKind.make("acme-custom");
+  const nowMs = Date.parse("2026-11-03T12:00:00.000Z");
+
+  const makeAccount = (id: string, driver: ProviderDriverKind, model: string): ServerProvider => ({
+    instanceId: ProviderInstanceId.make(id),
+    driver,
+    displayName: id,
+    status: "ready",
+    enabled: true,
+    installed: true,
+    version: null,
+    auth: { status: "authenticated", funding: "included" },
+    checkedAt: "2026-11-03T11:59:00.000Z",
+    models: [
+      {
+        slug: model,
+        name: model,
+        isCustom: false,
+        capabilities: null,
+      },
+    ],
+    slashCommands: [],
+    skills: [],
+  });
+
+  const makeSettings = (providers: ReadonlyArray<ServerProvider>) => ({
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: Object.fromEntries(
+      providers.map((p) => [
+        p.instanceId,
+        {
+          driver: p.driver,
+          displayName: p.displayName,
+          enabled: true,
+        },
+      ]),
+    ),
+  });
+
+  it("allows an adaptive brainstorm to proceed when one seat is limited, but blocks a strict named pair", () => {
+    const claudeAcct = makeAccount("claude_1", claude, "claude-opus-5-5");
+    const codexAcct = makeAccount("codex_1", codex, "gpt-6.2-astra");
+    const neonAcct = makeAccount("neon_1", neon, "gemini-4-neon");
+    const providers = [claudeAcct, codexAcct, neonAcct];
+    const recordedLimits = new Map([
+      [
+        codexAcct.instanceId,
+        [{ refusedAt: "2026-11-03T11:55:00.000Z", resetAt: "2026-11-03T14:00:00.000Z" }],
+      ],
+    ]);
+
+    const adaptiveWorkflow = brainstormWorkflowRequirements({
+      seats: [
+        { driver: neon, allowDropParticipant: true },
+        { driver: claude, allowDropParticipant: true },
+        { driver: codex, allowDropParticipant: true },
+      ],
+      separateSynthesisRun: false,
+    });
+    assert.isNull(
+      AccountRouting.usageBlock({
+        settings: makeSettings(providers),
+        providers,
+        recordedLimits,
+        nowMs,
+        selection: null,
+        projectId,
+        delegates: [],
+        workflow: adaptiveWorkflow,
+      }),
+    );
+
+    const strictPair = brainstormWorkflowRequirements({
+      seats: [
+        { driver: claude, allowDropParticipant: false },
+        { driver: codex, allowDropParticipant: false },
+      ],
+      separateSynthesisRun: false,
+    });
+    const blocked = AccountRouting.usageBlock({
+      settings: makeSettings(providers),
+      providers,
+      recordedLimits,
+      nowMs,
+      selection: null,
+      projectId,
+      delegates: [],
+      workflow: strictPair,
+    });
+    assert.deepEqual(blocked, {
+      driver: codex,
+      until: "2026-11-03T14:00:00.000Z",
+      accounts: [codexAcct.instanceId],
+    });
+  });
+
+  it("blocks an independent review only when no eligible non-author provider remains and respects arbitrary 4th drivers", () => {
+    const claudeAcct = makeAccount("claude_1", claude, "claude-opus-5-5");
+    const customAcct = makeAccount("acme_1", custom, "acme-frontier");
+    const providers = [claudeAcct, customAcct];
+    const review = independentReviewWorkflowRequirements({
+      authorDrivers: [claude],
+      allowSameProviderFallback: false,
+    });
+
+    // Custom 4th driver is healthy -> independent review is NOT blocked
+    assert.isNull(
+      AccountRouting.usageBlock({
+        settings: makeSettings(providers),
+        providers,
+        recordedLimits: new Map(),
+        nowMs,
+        selection: null,
+        projectId,
+        delegates: [],
+        workflow: review,
+      }),
+    );
+
+    // Custom 4th driver limited -> independent review waits for it
+    const blocked = AccountRouting.usageBlock({
+      settings: makeSettings(providers),
+      providers,
+      recordedLimits: new Map([
+        [
+          customAcct.instanceId,
+          [{ refusedAt: "2026-11-03T11:55:00.000Z", resetAt: "2026-11-03T13:30:00.000Z" }],
+        ],
+      ]),
+      nowMs,
+      selection: null,
+      projectId,
+      delegates: [],
+      workflow: review,
+    });
+    assert.deepEqual(blocked, {
+      driver: custom,
+      until: "2026-11-03T13:30:00.000Z",
+      accounts: [customAcct.instanceId],
+    });
+  });
 });

@@ -1,3 +1,7 @@
+## 2026-11-29 — Structured multi-stage provider workflow requirements for brainstorms and reviews
+
+- Added a provider-agnostic workflow contract (`ProviderWorkflowRequirements`) and evaluator for representing required rounds, named vs compatible participant targets, inline vs separate synthesis runs, and permitted fallbacks (dropping a seat, using a fallback target, or falling back to same-provider review), wired into `AccountRouting.usageBlock` without hard-coding provider pairs or seat counts.
+
 ## 2026-11-29 — Quiet parents say how much work they wait on
 
 - A chat that is quiet but still waits on child chats or background tasks now reads "Waiting on N" in the sidebar and the mobile thread list. Narrow sidebar rows keep the count beside the dot.
