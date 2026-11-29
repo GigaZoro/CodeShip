@@ -1,3 +1,8 @@
+## 2026-11-29 — Unattended 1Password reads stay within the daily limit
+
+- CodeShip read each unattended 1Password secret every 5 minutes, which is 288 reads a day per secret. 1Password Individual and Families accounts allow 1,000 service-account reads a day for the whole account, so a handful of secrets could exhaust it and stop every machine at once. CodeShip now reads them at start and checks for changes once an hour, so a rotated value can take up to an hour to arrive.
+- The background service guide shows how to allow every field of one dedicated vault with a single anchored sudo rule, so adding a secret needs no sudoers edit, and how to check the rule still refuses everything else.
+
 ## 2026-11-29 — A Claude thread keeps the account that wrote its saved thinking
 
 - Claude accepts saved thinking only from the account that produced it. CodeShip no longer resumes or forks a Claude conversation with another account's thinking, which failed with "can't use thinking from another organization"; the thread continues in a fresh Claude session that gets a text summary of the conversation instead.
