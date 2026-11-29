@@ -2404,6 +2404,7 @@ export const SidebarChildThreadRow = memo(function SidebarChildThreadRow(props: 
     goalActive: thread.goal?.status === "active",
     isWoke: false,
     isUnread: false,
+    waitingOn: threadWaitingOnCount(thread),
     machine: machineConnection ? machineAvailability(machineConnection.connectionState) : "live",
   });
   const sideChat = thread.lineage.sideChat === true;

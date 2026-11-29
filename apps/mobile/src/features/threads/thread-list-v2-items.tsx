@@ -2636,7 +2636,9 @@ export const ThreadListV2ChildRow = memo(function ThreadListV2ChildRow(props: {
                   )}
                   numberOfLines={1}
                 >
-                  {t(statusLabel.label)}
+                  {statusLabel === STATUS_LABEL_BY_STATUS.waiting
+                    ? threadWaitingLabel(threadWaitingOnCount(thread))
+                    : t(statusLabel.label)}
                 </Text>
               </View>
             ) : props.timeLabel !== "" ? (
