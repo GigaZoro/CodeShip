@@ -2219,6 +2219,106 @@ it.effect("thread.auto-settle rechecks the parent task inside the commit transac
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("thread.auto-settle of an agent-started chat rechecks its clean finish at commit", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const launcherThreadId = ThreadId.make("thread:agent-started-launcher");
+    const launchedThreadId = ThreadId.make("thread:agent-started-launched");
+    const createdAt = yield* DateTime.now;
+
+    const writeThread = (threadId: ThreadId, launchedFrom: ThreadId) =>
+      eventSink.write({
+        events: [
+          {
+            id: EventId.make(`event:agent-started-create:${threadId}`),
+            type: "thread.created",
+            threadId,
+            occurredAt: createdAt,
+            payload: {
+              createdBy: "agent",
+              creationSource: "mcp",
+              id: threadId,
+              projectId: ProjectId.make("project:agent-started"),
+              title: threadId,
+              providerInstanceId: instanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+              forkedFrom: null,
+              launchedFrom: { threadId: launchedFrom },
+              createdAt,
+              updatedAt: createdAt,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          },
+        ],
+      });
+    const writeRun = (threadId: ThreadId, ordinal: number, status: "completed" | "failed") => {
+      const runId = RunId.make(`run:${threadId}:${ordinal}`);
+      return eventSink.write({
+        events: [
+          {
+            id: EventId.make(`event:agent-started-run:${runId}`),
+            type: "run.created",
+            threadId,
+            occurredAt: createdAt,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal,
+              providerInstanceId: instanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`message:${runId}`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status,
+              requestedAt: createdAt,
+              startedAt: createdAt,
+              completedAt: createdAt,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+        ],
+      });
+    };
+    yield* writeThread(launcherThreadId, ThreadId.make("thread:agent-started-origin"));
+    yield* writeRun(launcherThreadId, 1, "completed");
+    yield* writeThread(launchedThreadId, launcherThreadId);
+    const snapshotAt = (yield* projections.getThread(launcherThreadId)).updatedAt;
+    const settle = (name: string) =>
+      orchestrator.dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make(`agent-started-settle:${name}`),
+        threadId: launcherThreadId,
+        snapshotAt,
+        settledAt: createdAt,
+        agentStarted: true,
+      });
+
+    // The chat it launched fails without touching the launcher's own record.
+    yield* writeRun(launchedThreadId, 1, "failed");
+    const held = yield* settle("held").pipe(Effect.flip);
+    assert.instanceOf(held, Orchestrator.OrchestratorDispatchError);
+    assert.isNull((yield* projections.getThread(launcherThreadId)).settledOverride);
+
+    yield* writeRun(launchedThreadId, 2, "completed");
+    yield* settle("clean");
+    assert.equal((yield* projections.getThread(launcherThreadId)).settledOverride, "settled");
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("dispatch records the command outcome and its duration", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

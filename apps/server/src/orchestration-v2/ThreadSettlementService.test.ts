@@ -1,4 +1,6 @@
 import {
+  CommandId,
+  EnvironmentId,
   ProjectId,
   EventId,
   NodeId,
@@ -72,6 +74,8 @@ type SettlementShell = OrchestrationV2ThreadShell &
     | "parentWorktreePath"
     | "parentResultAt"
     | "parentResultKey"
+    | "hasScheduledFollowUp"
+    | "hasUnfinishedLaunchedChat"
   >;
 
 function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
@@ -117,6 +121,8 @@ function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
     parentWorktreePath: null,
     parentResultAt: null,
     parentResultKey: null,
+    hasScheduledFollowUp: false,
+    hasUnfinishedLaunchedChat: false,
     createdAt: at(-30 * DAY_MS),
     updatedAt: at(-10 * DAY_MS),
     archivedAt: null,
@@ -237,43 +243,66 @@ describe("dropExpiredHolds", () => {
 });
 
 describe("resolveAutoSettlementAt", () => {
-  it("settles scheduled threads at completion only when the setting is on and work is clear", () => {
-    const thread = shell({
-      startedByScheduledTask: true,
-      status: "completed",
-      latestRunCompletedAt: at(-1),
-    });
-    const input = {
-      thread,
-      pullRequest: null,
-      nowMs: NOW_MS,
-      autoSettleAfterDays: null,
-      autoSettleOnMerge: false,
-      autoSettleScheduledThreads: true,
-    };
-    expect(ThreadSettlementService.resolveAutoSettlementAt(input)).toEqual(at(-1));
-    expect(
-      ThreadSettlementService.resolveAutoSettlementAt({
-        ...input,
-        autoSettleScheduledThreads: false,
-      }),
-    ).toBeNull();
-    for (const changes of [
-      { startedByScheduledTask: false },
-      { latestUserAuthoredMessageAt: at(-5) },
-      { status: "failed" as const },
-      { hasPendingScheduledWork: true },
-      { pinnedAt: at(-10) },
-      { pullRequests: [persistedLink("open", at(-10))] },
-    ]) {
+  it.each([
+    ["a scheduled task", { startedByScheduledTask: true }],
+    ["another chat", { launchedFrom: { threadId: ThreadId.make("launcher") } }],
+  ])(
+    "settles a chat %s started at completion only when the setting is on and work is clear",
+    (_, starter) => {
+      const thread = shell({
+        ...starter,
+        status: "completed",
+        latestRunCompletedAt: at(-1),
+      });
+      const input = {
+        thread,
+        pullRequest: null,
+        nowMs: NOW_MS,
+        autoSettleAfterDays: null,
+        autoSettleOnMerge: false,
+        autoSettleAgentStartedThreads: true,
+      };
+      expect(ThreadSettlementService.resolveAutoSettlementAt(input)).toEqual(at(-1));
       expect(
         ThreadSettlementService.resolveAutoSettlementAt({
           ...input,
-          thread: { ...thread, ...changes },
+          autoSettleAgentStartedThreads: false,
         }),
       ).toBeNull();
-    }
-  });
+      for (const changes of [
+        { startedByScheduledTask: false, launchedFrom: undefined },
+        { latestUserAuthoredMessageAt: at(-5) },
+        { status: "failed" as const },
+        { hasPendingScheduledWork: true },
+        { rollbackFailure: { requestId: CommandId.make("rollback"), message: "Restore failed" } },
+        { hasScheduledFollowUp: true },
+        { hasUnfinishedLaunchedChat: true },
+        {
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("remote"),
+            threadId: ThreadId.make("remote-parent"),
+            title: "Remote parent",
+          },
+        },
+        {
+          lineage: {
+            rootThreadId: ThreadId.make("parent"),
+            parentThreadId: ThreadId.make("parent"),
+            relationshipToParent: "fork" as const,
+          },
+        },
+        { pinnedAt: at(-10) },
+        { pullRequests: [persistedLink("open", at(-10))] },
+      ]) {
+        expect(
+          ThreadSettlementService.resolveAutoSettlementAt({
+            ...input,
+            thread: { ...thread, ...changes },
+          }),
+        ).toBeNull();
+      }
+    },
+  );
 
   it("keeps threads with a PR from inactivity settlement only when asked", () => {
     const input = {

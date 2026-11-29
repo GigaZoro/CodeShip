@@ -609,9 +609,9 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "auto-settle-scheduled-threads",
-    title: msg("Auto-settle completed scheduled threads"),
+    title: msg("Auto-settle finished threads an agent started"),
     to: "/settings/threads",
-    searchTerms: ["schedule automation completed finished pending sidebar"],
+    searchTerms: ["schedule automation launched agent chat completed finished pending sidebar"],
     requiresThreadAutoSettlement: true,
     scope: "project-defaults",
   },

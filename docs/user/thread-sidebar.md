@@ -160,9 +160,11 @@ Change a task's choice with **Show in** in its menu on the **Scheduled tasks** p
 **Show all in** at the top of the **Scheduled tasks** page moves every task shown there at once.
 The choice is saved on the environment, so every device connected to it shows the same place.
 
-CodeShip automatically settles chats started by a scheduled task after a successful run with no
-pending work. To keep those chats in the active list after completion, turn off **Auto-settle
-completed scheduled threads** under **Settings → Threads → Auto-settle**.
+CodeShip automatically settles chats that a scheduled task or another chat's agent started, once
+the run succeeds and nothing is pending: no queued work, failed restore, upcoming scheduled run in
+that chat, or chat it launched that is still working, waiting on you, or failed. A chat you write
+in becomes yours and stays in the active list. To keep all of these chats after completion, turn
+off **Auto-settle finished threads an agent started** under **Settings → Threads → Auto-settle**.
 
 The **Scheduled tasks** page lists tasks from every environment this app is connected to, and
 each task shows its machine and project. Machines your computer links to (see
@@ -278,7 +280,7 @@ files directly; see [Attach files](./composer.md#attach-files).
 On web and desktop, pinning or unpinning a thread keeps the sidebar at your current
 scroll position instead of following the thread to its new place in the list.
 
-Pinning does not prevent automatic settlement. Settling a thread removes its pin.
+Automatic settlement skips pinned threads. Settling a thread by hand removes its pin.
 
 On web and desktop, drag a thread between sections to change its state. Drag a thread up into
 the pinned section to pin it at the spot you drop it; drag a pinned thread down into the active

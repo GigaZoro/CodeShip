@@ -20,6 +20,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -279,6 +280,10 @@ it.effect(
             thread: {
               ...expected,
               latestUserAuthoredMessageAt: candidate.latestUserAuthoredMessageAt,
+              startedByScheduledTask: candidate.startedByScheduledTask,
+              hasPendingScheduledWork: candidate.hasPendingScheduledWork,
+              hasScheduledFollowUp: candidate.hasScheduledFollowUp,
+              hasUnfinishedLaunchedChat: candidate.hasUnfinishedLaunchedChat,
             },
           }),
         );
@@ -399,7 +404,7 @@ it.effect("sql: only a message a person typed counts as written, and claims a sc
         nowMs: DateTime.toEpochMillis(DateTime.add(now, { hours: 1 })),
         autoSettleAfterDays: null,
         autoSettleOnMerge: false,
-        autoSettleScheduledThreads: true,
+        autoSettleAgentStartedThreads: true,
       }),
     );
     assert.isNull((yield* candidate).latestUserAuthoredMessageAt);
@@ -645,4 +650,43 @@ it.effect(
         ],
       );
     }).pipe(Effect.provide(layerSql)),
+);
+
+it.effect("sql: a scheduled follow-up or an unfinished launched chat holds its chat", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const launcherId = yield* createThread("launcher");
+    yield* createRun(launcherId);
+    const launchedId = yield* createThread("launched", {
+      launchedFrom: { threadId: launcherId },
+    });
+    yield* createRun(launchedId, "failed");
+    const candidate = Effect.map(store.getSettlementCandidates(launcherId), ([found]) => found!);
+    assert.include(yield* candidate, {
+      hasScheduledFollowUp: false,
+      hasUnfinishedLaunchedChat: true,
+    });
+
+    yield* createRun(launchedId, "completed", 2);
+    assert.isFalse((yield* candidate).hasUnfinishedLaunchedChat);
+
+    const addTask = (taskId: string, enabled: number, nextRunAt: string | null) => sql`
+      INSERT INTO scheduled_tasks (
+        task_id, title, prompt, enabled, schedule_json, project_id, thread_id,
+        workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+        created_by, creation_source, created_at, updated_at, next_run_at, last_run_status,
+        run_count
+      ) VALUES (
+        ${taskId}, 'Task', 'Prompt', ${enabled}, '{}', 'project:settlement', ${launcherId},
+        '{}', '{}', 'full-access', 'default', 'user', 'web', ${DateTime.formatIso(old)},
+        ${DateTime.formatIso(old)}, ${nextRunAt}, 'never', 0
+      )
+    `;
+    yield* addTask("disabled", 0, DateTime.formatIso(now));
+    yield* addTask("finished", 1, null);
+    assert.isFalse((yield* candidate).hasScheduledFollowUp);
+    yield* addTask("due", 1, DateTime.formatIso(now));
+    assert.isTrue((yield* candidate).hasScheduledFollowUp);
+  }).pipe(Effect.provide(layerSql)),
 );

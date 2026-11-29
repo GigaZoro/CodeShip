@@ -38,6 +38,10 @@ import * as ProjectStore from "./ProjectStore.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import {
+  agentStartedSettlementBlockers,
+  type AgentStartedSettlementThread,
+} from "./agentStartedSettlement.ts";
 import { withGitSpawnBudget } from "../vcs/GitSpawnBudget.ts";
 
 export interface SettlementPullRequest {
@@ -170,10 +174,14 @@ export function dropExpiredHolds<K>(holds: Map<K, number>, nowMs: number): void 
 }
 
 /** The fields the inactivity and pull request rules read; delegated children add their parent's. */
-type ScheduledSettlementFields = "startedByScheduledTask" | "hasPendingScheduledWork";
+type AgentStartedOnlyFields =
+  | "startedByScheduledTask"
+  | "hasPendingScheduledWork"
+  | "hasScheduledFollowUp"
+  | "hasUnfinishedLaunchedChat";
 type SettlementRuleThread = Omit<
   ProjectionStore.ProjectionSettlementCandidate,
-  "parentWorktreePath" | "parentResultAt" | "parentResultKey" | ScheduledSettlementFields
+  "parentWorktreePath" | "parentResultAt" | "parentResultKey" | AgentStartedOnlyFields
 >;
 
 export function isAutoSettlementCandidate(
@@ -256,13 +264,12 @@ function deliveredChildSettlementAt(
 }
 
 export function resolveAutoSettlementAt(input: {
-  readonly thread: SettlementRuleThread &
-    Partial<Pick<ProjectionStore.ProjectionSettlementCandidate, ScheduledSettlementFields>>;
+  readonly thread: SettlementRuleThread & AgentStartedSettlementThread;
   readonly pullRequest: SettlementPullRequest | null;
   readonly nowMs: number;
   readonly autoSettleAfterDays: number | null;
   readonly autoSettleOnMerge: boolean;
-  readonly autoSettleScheduledThreads?: boolean;
+  readonly autoSettleAgentStartedThreads?: boolean;
   readonly autoSettleLegacyRules?: boolean;
   readonly autoSettleKeepPullRequests?: boolean;
 }): DateTime.Utc | null {
@@ -306,12 +313,8 @@ export function resolveAutoSettlementAt(input: {
     thread.linkedPullRequest != null ||
     thread.branchPullRequest != null;
   if (
-    input.autoSettleScheduledThreads === true &&
-    thread.startedByScheduledTask &&
-    thread.latestUserAuthoredMessageAt === null &&
-    thread.lineage.parentThreadId === null &&
-    thread.status === "completed" &&
-    thread.hasPendingScheduledWork === false &&
+    input.autoSettleAgentStartedThreads === true &&
+    agentStartedSettlementBlockers(thread).length === 0 &&
     !hasOpenLink &&
     !(thread.pullRequests ?? []).some((link) => link.watch !== undefined) &&
     pullRequest?.state !== "open" &&
@@ -582,10 +585,7 @@ export const make = Effect.gen(function* () {
     // Merge events resweep all candidates because unlinked threads settle through branch lookup.
     const candidates = threads.filter((thread) =>
       configured ||
-      (thread.startedByScheduledTask &&
-        thread.latestUserAuthoredMessageAt === null &&
-        thread.status === "completed" &&
-        !thread.hasPendingScheduledWork &&
+      (agentStartedSettlementBlockers(thread).length === 0 &&
         resolveProjectSettings(settings, thread.projectId).settings
           .sidebarAutoSettleScheduledThreads)
         ? isAutoSettlementCandidate(thread, nowMs)
@@ -610,7 +610,7 @@ export const make = Effect.gen(function* () {
             nowMs: decisionNowMs,
             autoSettleAfterDays: currentSettings.sidebarAutoSettleAfterDays,
             autoSettleOnMerge: currentSettings.sidebarAutoSettleOnMerge,
-            autoSettleScheduledThreads: currentSettings.sidebarAutoSettleScheduledThreads,
+            autoSettleAgentStartedThreads: currentSettings.sidebarAutoSettleScheduledThreads,
             autoSettleLegacyRules: configured,
             autoSettleKeepPullRequests: currentSettings.sidebarAutoSettleKeepPullRequests,
           });
@@ -638,6 +638,11 @@ export const make = Effect.gen(function* () {
           ...(deliveredAt === null || thread.parentResultKey === null
             ? {}
             : { parentResultKey: thread.parentResultKey }),
+          ...(deliveredAt === null &&
+          currentSettings.sidebarAutoSettleScheduledThreads &&
+          agentStartedSettlementBlockers(thread).length === 0
+            ? { agentStarted: true as const }
+            : {}),
         });
         return null;
       },
@@ -667,7 +672,7 @@ export const make = Effect.gen(function* () {
             nowMs,
             autoSettleAfterDays: projectSettings.sidebarAutoSettleAfterDays,
             autoSettleOnMerge: projectSettings.sidebarAutoSettleOnMerge,
-            autoSettleScheduledThreads: projectSettings.sidebarAutoSettleScheduledThreads,
+            autoSettleAgentStartedThreads: projectSettings.sidebarAutoSettleScheduledThreads,
             autoSettleLegacyRules: configured,
             autoSettleKeepPullRequests: projectSettings.sidebarAutoSettleKeepPullRequests,
           });
@@ -754,7 +759,7 @@ export const make = Effect.gen(function* () {
             nowMs: DateTime.toEpochMillis(decisionNow),
             autoSettleAfterDays: settings.sidebarAutoSettleAfterDays,
             autoSettleOnMerge: settings.sidebarAutoSettleOnMerge,
-            autoSettleScheduledThreads: settings.sidebarAutoSettleScheduledThreads,
+            autoSettleAgentStartedThreads: settings.sidebarAutoSettleScheduledThreads,
             autoSettleLegacyRules: configured,
             autoSettleKeepPullRequests: settings.sidebarAutoSettleKeepPullRequests,
           }) !== null

@@ -2849,8 +2849,9 @@ const catalog: MessageCatalog = {
   "auto-settle": "автозавершення",
   "Auto-settle": "Автозавершення",
   "Auto-settle behavior": "Поведінка автозавершення",
-  "Auto-settle completed scheduled threads": "Автоматично завершувати виконані чати за розкладом",
   "Auto-settle defaults differ": "Типові значення автозавершення відрізняються",
+  "Auto-settle finished threads an agent started":
+    "Автоматично завершувати виконані чати, запущені агентом",
   "Auto-settle inactive threads": "Автоматично завершувати неактивні чати",
   "Auto-settle merged threads": "Автоматично завершувати злиті чати",
   "auto-settle on merge": "автозавершення після злиття",
@@ -11214,8 +11215,8 @@ const catalog: MessageCatalog = {
   },
   "Settle finished threads": "Завершити готові чати",
   "Settle thread": "Завершити чат",
-  "Settle threads started by a scheduled task when they finish and have no pending work.":
-    "Завершувати чати, запущені за розкладом, після виконання, якщо не залишилося незавершених дій.",
+  "Settle threads a scheduled task or another chat started once they finish cleanly with nothing pending. Writing in one keeps it active.":
+    "Завершувати чати, запущені за розкладом або іншим чатом, коли вони успішно виконані й нічого не очікують. Якщо ви напишете в такому чаті, він залишиться активним.",
   Settled: "Завершені",
   "Settled {count} threads": {
     one: "Завершено {count} чат",

@@ -16480,6 +16480,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     ...(command.parentResultKey === undefined
                       ? {}
                       : { parentResultKey: command.parentResultKey }),
+                    ...(command.agentStarted === undefined
+                      ? {}
+                      : { agentStarted: command.agentStarted }),
                   },
                 }
               : {}),

@@ -412,7 +412,7 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/threads", msg("Open a PR for unmerged work"), [
     "sidebarAutoSettleOpensPullRequests",
   ]),
-  restorable("/settings/threads", msg("Auto-settle completed scheduled threads"), [
+  restorable("/settings/threads", msg("Auto-settle finished threads an agent started"), [
     "sidebarAutoSettleScheduledThreads",
   ]),
   restorable("/settings/threads", msg("Auto-settle merged threads"), ["sidebarAutoSettleOnMerge"]),

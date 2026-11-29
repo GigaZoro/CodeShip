@@ -301,7 +301,10 @@ export type ProjectionSettlementCandidate = Pick<
   | "pendingBackgroundTasks"
   | "pendingGuestMessageCount"
 > &
-  Pick<OrchestrationV2AppThread, "lastSnoozeWakeAt"> & {
+  Pick<
+    OrchestrationV2AppThread,
+    "lastSnoozeWakeAt" | "launchedFrom" | "delegatedFrom" | "rollbackFailure"
+  > & {
     /** The last message a person typed in a client; null when nobody ever wrote in the thread. */
     readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
     readonly startedByScheduledTask: boolean;
@@ -312,6 +315,10 @@ export type ProjectionSettlementCandidate = Pick<
     readonly parentResultAt: DateTime.Utc | null;
     /** Names that result by task and content, since a result can change under the same completedAt. */
     readonly parentResultKey: string | null;
+    /** An enabled scheduled task will post into this thread again. */
+    readonly hasScheduledFollowUp: boolean;
+    /** A chat this thread launched is still working, waiting on a person, or failed. */
+    readonly hasUnfinishedLaunchedChat: boolean;
   };
 
 const ProjectionCheckpointContext = Schema.Struct({
@@ -7944,6 +7951,37 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           `;
             if (rows.length === 0) return [];
             const threadIds = rows.map((row) => ThreadId.make(row.thread_id));
+            const followUpThreadIds = new Set(
+              (yield* sql<{ readonly thread_id: string }>`
+                SELECT DISTINCT thread_id FROM scheduled_tasks
+                WHERE enabled = 1 AND next_run_at IS NOT NULL AND thread_id IS NOT NULL
+              `).map((row) => row.thread_id),
+            );
+            const unfinishedLauncherIds = new Set(
+              (yield* sql<{ readonly launcher_id: string }>`
+                SELECT DISTINCT json_extract(child.payload_json, '$.launchedFrom.threadId') AS launcher_id
+                FROM orchestration_v2_projection_threads child
+                WHERE child.deleted_at IS NULL
+                  AND json_type(child.payload_json, '$.launchedFrom.threadId') = 'text'
+                  AND json_extract(child.payload_json, '$.archivedAt') IS NULL
+                  AND json_extract(child.payload_json, '$.settledOverride') IS NOT 'settled'
+                  AND (
+                    EXISTS (
+                      SELECT 1 FROM orchestration_v2_projection_runs run
+                      WHERE run.thread_id = child.thread_id
+                        AND run.status IN ('preparing', 'queued', 'starting', 'running', 'waiting')
+                    ) OR EXISTS (
+                      SELECT 1 FROM orchestration_v2_projection_runtime_requests request
+                      WHERE request.thread_id = child.thread_id AND request.status = 'pending'
+                    ) OR (
+                      SELECT latest.status FROM orchestration_v2_projection_runs latest
+                      WHERE latest.thread_id = child.thread_id
+                      ORDER BY latest.ordinal DESC, latest.run_id DESC
+                      LIMIT 1
+                    ) IN ('failed', 'interrupted')
+                  )
+              `).map((row) => row.launcher_id),
+            );
             const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
               yield* pendingBackgroundDataByThreadId({
                 providerThreadRows: yield* selectShellProviderThreadRows(threadIds),
@@ -7995,6 +8033,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     row.parent_result_task_id === null || row.parent_result_text === null
                       ? null
                       : `${row.parent_result_task_id}:${row.parent_result_at ?? ""}:${row.parent_result_text.length}:${Hash.string(row.parent_result_text)}`,
+                  hasScheduledFollowUp: followUpThreadIds.has(row.thread_id),
+                  hasUnfinishedLaunchedChat: unfinishedLauncherIds.has(row.thread_id),
                   activityRunStatus: null,
                   activityRunStartedAt: null,
                   pendingRuntimeRequest: null,

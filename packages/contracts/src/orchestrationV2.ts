@@ -3435,6 +3435,8 @@ export const OrchestrationV2Command = Schema.Union([
     settledAt: Schema.optional(Schema.DateTimeUtc),
     /** A delegated child's settle also rejects once its parent's latest task holds another result. */
     parentResultKey: Schema.optional(Schema.String),
+    /** Settles a chat an agent started, so it also rejects once that chat no longer finished cleanly. */
+    agentStarted: Schema.optional(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unsettle"),

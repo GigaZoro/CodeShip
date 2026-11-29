@@ -98,7 +98,10 @@ notification, so the [PR sync reactor](../../apps/server/src/orchestration-v2/Pu
 re-reads a thread's open links when a run that ran a merge or close command ends. Each forge's
 definition names its CLI's commands in `changeRequestCloseCommand`. The guarded
 `thread.auto-settle` command rejects newer activity, explicit settlement overrides, and live or
-blocked work. It records the activity timestamp for stable
+blocked work. A top-level chat a scheduled task or another chat's agent started settles through one
+clean-finish check, [`agentStartedSettlementBlockers`](../../apps/server/src/orchestration-v2/agentStartedSettlement.ts),
+which the sweep and the commit both run: a launched chat failing or a task scheduling another run
+leaves the chat's own `updatedAt` untouched, so the activity guard alone would not see it. It records the activity timestamp for stable
 sorting and detaches idle provider sessions. Clients render the persisted result; they do not
 derive settlement from their own clocks or PR caches.
 

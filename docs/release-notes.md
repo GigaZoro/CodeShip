@@ -1,3 +1,10 @@
+## 2026-11-29 — Finished chats an agent started settle on their own
+
+- A chat that another chat's agent launched now settles automatically once its run succeeds and nothing is pending, as scheduled-task chats already did. The chat it came from is recorded, and the launch shows in that chat's run.
+- A message you type in such a chat claims it, so it stays active. Messages the server sends for you (recoveries after a network or usage-limit stop, scheduled prompts) no longer count as yours.
+- These chats now also stay active while a restore failed, a scheduled task will post in them again, or a chat they launched is still working, waiting on you, or failed. The check runs again at the moment of settling.
+- The setting is now **Auto-settle finished threads an agent started** under **Settings → Threads → Auto-settle**.
+
 ## 2026-11-29 — macOS updates are published again
 
 - The macOS build of 2026.1129.1 still failed its signing check: signing rewrites the native modules the app keeps outside its archive, and the check compared them to their unsigned bytes. Those files are already checked on disk, where a signed program is accepted only if it stays a program, so the archive now records only that they stay unpacked. Mac updates publish again with the next release.
