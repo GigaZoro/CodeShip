@@ -22,6 +22,10 @@
 - On mobile, long-press a waiting chat in the chat list and choose Show running work to open its background work.
 - The waiting line at the end of a chat lists each subagent and task on its own row, with its own Open and, for subagents, its own Stop; Stop all still stops everything. The mobile background work sheet gets the same per-subagent Stop.
 
+## 2026-11-29 — Fit scripts tests within loaded-machine timeout budgets
+
+- `scripts` package tests (`cli-external-packages`, `knip-schemas`, and `cached-tests`) now run concurrently and within bounded fixtures so `cd scripts && vp run test` fits its timeout budget on loaded machines (AB#5511).
+
 ## 2026-11-29 — Validate uncached test lists in check:changed
 
 - `check:changed` now fails fast before running checks if any entry in `uncachedTests` or `hostUncachedTests` is no longer a regular file listed by Git, preventing renamed or replaced tests from silently running cached (AB#6058).

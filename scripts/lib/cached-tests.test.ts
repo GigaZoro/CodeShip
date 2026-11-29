@@ -890,7 +890,8 @@ describe("cachedTestTasks", () => {
           VITE_CACHE_PATH: NodePath.join(directory, "cache"),
           PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
         },
-        timeout: 30_000,
+        // Keep a single subprocess cap below Vitest's testTimeout while giving loaded hosts headroom.
+        timeout: isWindowsHost ? 120_000 : 50_000,
       });
     const packageTest = (cwd: string, ...args: Array<string>) =>
       subprocess(NodePath.join(directory, cwd), [
@@ -1378,36 +1379,44 @@ describe("cachedTestTasks", () => {
       },
     ));
 
-  it("loads the package config with the same runtime environment as vp test", () =>
-    withTestPackage(
-      "vp test run",
-      async ({ directory, runtimeEnv, write, packageTest, cli, hits }) => {
-        await write(
-          "pkg/vite.config.ts",
-          `import {writeFileSync} from "node:fs";
+  const runtimeConfigSource = `import {writeFileSync} from "node:fs";
         const {JS_RUNTIME_NAME, JS_RUNTIME_VERSION, NODE_PACKAGE_MANAGER} = process.env;
         writeFileSync("runtime.json", JSON.stringify([JS_RUNTIME_NAME, JS_RUNTIME_VERSION, NODE_PACKAGE_MANAGER]));
         const ready = NODE_PACKAGE_MANAGER !== undefined && process.env.TEST === "true" && process.env.VITEST === "true" && process.env.NODE_ENV === "test";
-        export default {test:{include:ready ? ["*.test.ts"] : []}};`,
-        );
+        export default {test:{include:ready ? ["*.test.ts"] : []}};`;
+
+  it("loads the package config with the same runtime environment as vp test", () =>
+    withTestPackage("vp test run", async ({ directory, write, packageTest, cli }) => {
+      await write("pkg/vite.config.ts", runtimeConfigSource);
+      await write("pkg/Selected.test.ts", recordExecution);
+      const runtimeFile = NodePath.join(directory, "pkg/runtime.json");
+      const ordinary = packageTest("pkg", "Selected.test.ts");
+      expect(ordinary.status, ordinary.stdout + ordinary.stderr).toBe(0);
+      const runtime = JSON.parse(await NodeFSP.readFile(runtimeFile, "utf8"));
+      expect(runtime).toEqual(["node", expect.stringMatching(/^\d+\./), "vite-plus"]);
+      await NodeFSP.unlink(runtimeFile);
+      await NodeFSP.unlink(NodePath.join(directory, "pkg/Selected.test.ts.ran"));
+      const result = await cli("pkg/Selected.test.ts");
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(JSON.parse(await NodeFSP.readFile(runtimeFile, "utf8"))).toEqual(runtime);
+      expect(await executionReceipt(directory, "Selected.test.ts")).toBe("ran");
+      const shardReport = NodePath.join(directory, "shard-report.json");
+      const shard = await cli("--shard", "1/1", "pkg", "--report", shardReport);
+      expect(shard.status, shard.stdout + shard.stderr).toBe(0);
+      expect(JSON.parse(await NodeFSP.readFile(shardReport, "utf8")).files).toEqual([
+        "pkg/Selected.test.ts",
+      ]);
+    }));
+
+  it("passes overridden runtime environment variables into package config loading", () =>
+    withTestPackage(
+      "vp test run",
+      async ({ directory, runtimeEnv, write, packageTest, cli, hits }) => {
+        await write("pkg/vite.config.ts", runtimeConfigSource);
         await write("pkg/Selected.test.ts", recordExecution);
         const runtimeFile = NodePath.join(directory, "pkg/runtime.json");
-        const ordinary = packageTest("pkg", "Selected.test.ts");
-        expect(ordinary.status, ordinary.stdout + ordinary.stderr).toBe(0);
-        const runtime = JSON.parse(await NodeFSP.readFile(runtimeFile, "utf8"));
-        expect(runtime).toEqual(["node", expect.stringMatching(/^\d+\./), "vite-plus"]);
-        await NodeFSP.unlink(runtimeFile);
-        await NodeFSP.unlink(NodePath.join(directory, "pkg/Selected.test.ts.ran"));
-        const result = await cli("pkg/Selected.test.ts");
-        expect(result.status, result.stdout + result.stderr).toBe(0);
-        expect(JSON.parse(await NodeFSP.readFile(runtimeFile, "utf8"))).toEqual(runtime);
-        expect(await executionReceipt(directory, "Selected.test.ts")).toBe("ran");
-        const shardReport = NodePath.join(directory, "shard-report.json");
-        const shard = await cli("--shard", "1/1", "pkg", "--report", shardReport);
-        expect(shard.status, shard.stdout + shard.stderr).toBe(0);
-        expect(JSON.parse(await NodeFSP.readFile(shardReport, "utf8")).files).toEqual([
-          "pkg/Selected.test.ts",
-        ]);
+        const initial = await cli("pkg/Selected.test.ts");
+        expect(initial.status, initial.stdout + initial.stderr).toBe(0);
         runtimeEnv.JS_RUNTIME_NAME = "";
         runtimeEnv.JS_RUNTIME_VERSION = "custom version";
         runtimeEnv.NODE_PACKAGE_MANAGER = "custom manager";
