@@ -1,6 +1,7 @@
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import { repositoryKeysOf } from "@t3tools/contracts/environment";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
@@ -14,6 +15,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import { isActiveRun } from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
@@ -80,6 +82,8 @@ export interface RepoConcurrencyCheckInput {
   readonly projectId: ProjectId;
   /** Number of new implementation threads being admitted in this request (defaults to 1). */
   readonly requestedCount?: number;
+  /** An idle local thread this request wakes: it is the requested slot, so it is not also counted. */
+  readonly wakeThreadId?: ThreadId;
 }
 
 export interface RepoConcurrencyAdmissionOptions {
@@ -129,6 +133,7 @@ export function maxRepoCountForKeys(
 
 export function formatRepoConcurrencyFailure(
   decision: RepoConcurrencyDecision,
+  request: "launch" | "wake" = "launch",
 ): OrchestratorMcpFailure {
   const details = decision.breakdown
     .filter((entry) => entry.count > 0)
@@ -138,11 +143,13 @@ export function formatRepoConcurrencyFailure(
   const where = details.length > 0 ? ` (${details})` : "";
   const requesting =
     decision.requestedCount > 1 ? ` while requesting ${decision.requestedCount} more` : "";
+  const next =
+    request === "wake"
+      ? "Wait for an active implementation or landing thread to finish before waking this idle implementation thread."
+      : 'Wait for an active implementation or landing thread to finish before starting another, or pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.';
   return new OrchestratorMcpFailure({
     code: "repo_capacity_full",
-    message:
-      `Repository concurrency limit reached for ${repoLabel}: ${decision.activeCount}/${decision.limit} active or landing implementation threads${where}${requesting}. ` +
-      `Wait for an active implementation or landing thread to finish before starting another, or pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.`,
+    message: `Repository concurrency limit reached for ${repoLabel}: ${decision.activeCount}/${decision.limit} active or landing implementation threads${where}${requesting}. ${next}`,
   });
 }
 
@@ -176,10 +183,35 @@ export class RepoConcurrencyAdmission extends Context.Service<
   }
 >()("t3/peer/RepoConcurrencyAdmission") {}
 
+/**
+ * Whether an agent's or a linked environment's send starts new work in an idle implementation
+ * thread, so it takes a repository slot like a launch. People send from the app, not over MCP.
+ */
+export function wakesIdleImplementationThread(input: {
+  readonly target: Pick<OrchestrationV2ThreadProjection, "thread"> &
+    Partial<Pick<OrchestrationV2ThreadProjection, "runs">>;
+  readonly senderThreadId: ThreadId | undefined;
+  readonly linkedCaller: boolean;
+  readonly mode: "auto" | "queue" | "steer" | "restart";
+}): boolean {
+  const { thread } = input.target;
+  return (
+    (input.senderThreadId !== undefined || input.linkedCaller) &&
+    thread.id !== input.senderThreadId &&
+    thread.archivedAt === null &&
+    // Steer and restart need a running turn and fail on an idle thread.
+    input.mode !== "steer" &&
+    input.mode !== "restart" &&
+    input.target.runs?.some(isActiveRun) !== true &&
+    !MachinePlacement.isNonImplementationThread(thread)
+  );
+}
+
 export const withRepoConcurrencySlot = <A, E, R>(input: {
   readonly admission: Option.Option<RepoConcurrencyAdmission["Service"]>;
   readonly projectId: ProjectId;
   readonly requestedCount?: number;
+  readonly wakeThreadId?: ThreadId;
   readonly use: () => Effect.Effect<A, E, R>;
 }): Effect.Effect<A, E | OrchestratorMcpFailure, R> => {
   if (Option.isNone(input.admission)) return input.use();
@@ -188,6 +220,7 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
       {
         projectId: input.projectId,
         ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
+        ...(input.wakeThreadId === undefined ? {} : { wakeThreadId: input.wakeThreadId }),
       },
       () => input.use(),
     )
@@ -195,7 +228,12 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
       Effect.flatMap((result) =>
         result.admitted
           ? Effect.succeed(result.value)
-          : Effect.fail(formatRepoConcurrencyFailure(result.decision)),
+          : Effect.fail(
+              formatRepoConcurrencyFailure(
+                result.decision,
+                input.wakeThreadId === undefined ? "launch" : "wake",
+              ),
+            ),
       ),
     );
 };
@@ -375,6 +413,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const evaluateForKeys = Effect.fn("RepoConcurrencyAdmission.evaluateForKeys")(function* (
     targetKeys: ReadonlyArray<string>,
     requestedCount: number,
+    wakeThreadId: ThreadId | undefined,
   ) {
     const inFlight = maxInFlightForKeys(targetKeys);
     const readLocalCount = MachinePlacement.readLocalCapacity({
@@ -382,6 +421,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       memoryAdmission,
       projections,
       projects,
+      excludeThreadId: wakeThreadId,
     }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
       Effect.map((capacity): RepoConcurrencyMachineCount => ({
@@ -460,7 +500,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         breakdown: [],
       } satisfies RepoConcurrencyDecision;
     }
-    return yield* evaluateForKeys(targetKeys, requestedCount);
+    return yield* evaluateForKeys(targetKeys, requestedCount, input.wakeThreadId);
   });
 
   const withReservation: RepoConcurrencyAdmission["Service"]["withReservation"] = Effect.fn(
@@ -492,7 +532,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             targetKeys,
             Effect.uninterruptibleMask((restoreInLock) =>
               Effect.gen(function* () {
-                const evaluated = yield* restoreInLock(evaluateForKeys(targetKeys, requestedCount));
+                const evaluated = yield* restoreInLock(
+                  evaluateForKeys(targetKeys, requestedCount, input.wakeThreadId),
+                );
                 if (evaluated.allowed) {
                   reserveKeys(targetKeys, requestedCount);
                   reserved = true;

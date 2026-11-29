@@ -5254,14 +5254,24 @@ const make = Effect.gen(function* () {
         requestKey: key,
         operation: "thread-send",
       });
-      const result = yield* threadManagement
+      const commandId = stableCommandId({
+        scope,
+        requestKey: key,
+        operation: "thread-send",
+      });
+      const wakesIdleImplementationThread =
+        Option.isSome(repoConcurrencyAdmission) &&
+        RepoConcurrencyAdmission.wakesIdleImplementationThread({
+          target,
+          senderThreadId: parent?.thread.id,
+          linkedCaller: scope.client?.linked === true,
+          mode,
+        }) &&
+        !(yield* threadManagement.hasReceipt(commandId));
+      const send = threadManagement
         .sendToThread({
           projectId: target.thread.projectId,
-          commandId: stableCommandId({
-            scope,
-            requestKey: key,
-            operation: "thread-send",
-          }),
+          commandId,
           threadId: input.threadId,
           ...(parent === undefined
             ? { demandId: demandWithoutCaller(scope, "thread-send", input.threadId, messageId) }
@@ -5286,6 +5296,14 @@ const make = Effect.gen(function* () {
                 ),
           ),
         );
+      const result = wakesIdleImplementationThread
+        ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+            admission: repoConcurrencyAdmission,
+            projectId: target.thread.projectId,
+            wakeThreadId: target.thread.id,
+            use: () => send,
+          })
+        : yield* send;
       return {
         threadId: input.threadId,
         link: threadLinkFor(scope, input.threadId),

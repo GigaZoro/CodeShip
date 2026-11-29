@@ -29,6 +29,7 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as CommandRunner from "../commandRunner/CommandRunner.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -667,5 +668,115 @@ it("readThread and sendToThread reach threads in other projects", async () => {
       .sendToThread(makeScope(), { threadId: foreignThreadId, message: "after stop" })
       .pipe(Effect.flip);
     expect(stopped.code).toBe("parent_not_active");
+  }).pipe(Effect.provide(layer), Effect.runPromise);
+});
+
+it("an agent waking an idle implementation thread takes a repository slot", async () => {
+  const idleThreadId = ThreadId.make("thread-mcp-orchestrator-idle");
+  const projection = (
+    threadId: ThreadId,
+    input: { readonly runs?: ReadonlyArray<unknown>; readonly thread?: object } = {},
+  ) =>
+    ({
+      thread: {
+        ...baseThread({
+          threadId,
+          title: threadId,
+          instanceId: parentInstanceId,
+          model: "gpt-5.4",
+        }),
+        ...input.thread,
+      },
+      runs: input.runs ?? [],
+      visibleTurnItems: [],
+      runtimeRequests: [],
+      messages: [],
+      contextTransfers: [],
+      subagents: [],
+      updatedAt: now,
+    }) as unknown as OrchestrationV2ThreadProjection;
+  const parentProjection = projection(parentThreadId, {
+    runs: [makeRun({ id: RunId.make("run-parent-live"), ordinal: 1, status: "running" })],
+  });
+  let target = projection(idleThreadId);
+  let replayed = false;
+  const checks: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
+  const sends: Array<ThreadId> = [];
+
+  const layer = layerOrchestratorService.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadRecords: (threadId) =>
+            Effect.succeed(threadId === parentThreadId ? parentProjection : target),
+          getProjectThreadRecords: () => Effect.succeed(target),
+          getThreadShell: (threadId) =>
+            Effect.succeed(
+              threadId === idleThreadId
+                ? (target.thread as unknown as OrchestrationV2ThreadShell)
+                : null,
+            ),
+          hasReceipt: () => Effect.succeed(replayed),
+          sendToThread: (input) =>
+            Effect.sync(() => {
+              sends.push(input.threadId);
+              return {
+                run: { id: "run-woken", status: "queued" },
+                delivery: "started",
+              } as unknown as ThreadManagementService.ThreadManagementSendResult;
+            }),
+        } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
+        RepoConcurrencyAdmission.layerTest((input) =>
+          Effect.sync(() => {
+            checks.push(input);
+            return {
+              allowed: false,
+              activeCount: 4,
+              requestedCount: 1,
+              limit: 4,
+              repoKey: "github.com/gigazoro/codeship",
+              breakdown: [{ environmentId, label: "local", count: 4 }],
+            };
+          }),
+        ),
+        ServerSettings.layerTest(),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(CommandRunner.CommandRunner)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([]),
+        }),
+        NodeCrypto.layer,
+      ),
+    ),
+  );
+
+  await Effect.gen(function* () {
+    const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+    const wake = () => service.sendToThread(makeScope(), { threadId: idleThreadId, message: "go" });
+
+    const refused = yield* wake().pipe(Effect.flip);
+    expect(refused.code).toBe("repo_capacity_full");
+    expect(refused.message).toContain("before waking this idle implementation thread");
+    expect(checks).toEqual([{ projectId, wakeThreadId: idleThreadId }]);
+    expect(sends).toEqual([]);
+
+    replayed = true;
+    yield* wake();
+    replayed = false;
+    target = projection(idleThreadId, {
+      runs: [makeRun({ id: RunId.make("run-idle-live"), ordinal: 1, status: "running" })],
+    });
+    yield* wake();
+    target = projection(idleThreadId, { thread: { interactionMode: "plan" } });
+    yield* wake();
+    target = projection(idleThreadId, { thread: { tags: ["review"] } });
+    yield* wake();
+
+    expect(checks).toHaveLength(1);
+    expect(sends).toEqual([idleThreadId, idleThreadId, idleThreadId, idleThreadId]);
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });

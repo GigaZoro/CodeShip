@@ -112,6 +112,10 @@ const HOST_SNAPSHOT: HostResourcesSnapshot = {
 function makeAdmissionDependencies(input: {
   readonly activeWorkspaces?: ReadonlyArray<ActiveTurnWorkspace>;
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
+  readonly awaitingWake?: ReadonlyArray<{
+    readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
+  }>;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
   readonly onPeerList?: () => Effect.Effect<ReadonlyArray<PeerLinkSummary>>;
@@ -145,6 +149,7 @@ function makeAdmissionDependencies(input: {
     Layer.mock(ProjectionStoreV2)({
       getActiveTurnWorkspaces: () => Effect.succeed(input.activeWorkspaces ?? []),
       getOpenCommandTasks: Effect.succeed(input.openCommands ?? []),
+      getWorktreeThreadsAwaitingWake: () => Effect.succeed(input.awaitingWake ?? []),
       getThread: (threadId) => {
         const found = threads.get(threadId);
         return found === undefined
@@ -171,6 +176,10 @@ function makeAdmissionDependencies(input: {
 function makeAdmissionLayer(input: {
   readonly activeWorkspaces?: ReadonlyArray<ActiveTurnWorkspace>;
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
+  readonly awaitingWake?: ReadonlyArray<{
+    readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
+  }>;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
   readonly onPeerList?: () => Effect.Effect<ReadonlyArray<PeerLinkSummary>>;
@@ -243,6 +252,61 @@ describe("RepoConcurrencyAdmission helpers", () => {
     assert.notInclude(failure.message, "Idle");
     assert.include(failure.message, "while requesting 2 more");
     assert.include(failure.message, 'capExemption: "broken_main" or "incident"');
+  });
+});
+
+describe("wakesIdleImplementationThread", () => {
+  type WakeInput = Parameters<typeof RepoConcurrencyAdmission.wakesIdleImplementationThread>[0];
+  const idle = {
+    thread: {
+      id: ThreadId.make("thread:idle"),
+      archivedAt: null,
+      interactionMode: "default",
+    },
+  } as unknown as WakeInput["target"];
+  const wakes = (overrides: Partial<WakeInput>) =>
+    RepoConcurrencyAdmission.wakesIdleImplementationThread({
+      target: idle,
+      senderThreadId: ThreadId.make("thread:sender"),
+      linkedCaller: false,
+      mode: "auto",
+      ...overrides,
+    });
+  const target = (
+    thread: Partial<WakeInput["target"]["thread"]>,
+    runs?: ReadonlyArray<{ readonly status: string }>,
+  ) =>
+    ({
+      thread: { ...idle.thread, ...thread },
+      ...(runs === undefined ? {} : { runs }),
+    }) as unknown as WakeInput["target"];
+
+  it("gates an agent's or a linked environment's send to an idle implementation thread", () => {
+    assert.deepEqual(
+      [
+        wakes({}),
+        wakes({ mode: "queue" }),
+        wakes({ senderThreadId: undefined, linkedCaller: true }),
+        wakes({ target: target({}, [{ status: "completed" }, { status: "queued" }]) }),
+      ],
+      [true, true, true, true],
+    );
+  });
+
+  it("leaves people, self-sends, steering, archived, busy, and read-only threads ungated", () => {
+    assert.deepEqual(
+      [
+        wakes({ senderThreadId: undefined }),
+        wakes({ senderThreadId: idle.thread.id }),
+        wakes({ mode: "steer" }),
+        wakes({ mode: "restart" }),
+        wakes({ target: target({ archivedAt: "2026-11-29T00:00:00.000Z" as never }) }),
+        wakes({ target: target({}, [{ status: "waiting" }]) }),
+        wakes({ target: target({ interactionMode: "plan" }) }),
+        wakes({ target: target({ tags: ["review"] }) }),
+      ],
+      [false, false, false, false, false, false, false, false],
+    );
   });
 });
 
@@ -663,6 +727,49 @@ describe("RepoConcurrencyAdmission.check", () => {
           assert.equal(yield* countAfterRace(olderProbe(answer(3)), revoked), 0);
           assert.equal(yield* countAfterRace(olderUnreachableListing, answer(3)), 3);
         }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "counts an idle implementation thread waiting on its own work, except the one being woken",
+    () =>
+      Effect.gen(function* () {
+        const running = ThreadId.make("thread:running");
+        const idleAwaiting = ThreadId.make("thread:idle-awaiting");
+        const idleReview = ThreadId.make("thread:idle-review");
+        const implementation = {
+          projectId: TARGET_PROJECT_ID,
+          interactionMode: "default",
+          archivedAt: null,
+        } as unknown as OrchestrationV2AppThread;
+        const layer = makeAdmissionLayer({
+          activeWorkspaces: [
+            { threadId: running, projectId: TARGET_PROJECT_ID, worktreePath: "/worktrees/run" },
+          ],
+          awaitingWake: [
+            { threadId: idleAwaiting, projectId: TARGET_PROJECT_ID },
+            { threadId: idleReview, projectId: TARGET_PROJECT_ID },
+          ],
+          threads: new Map([
+            [running, implementation],
+            [idleAwaiting, implementation],
+            [idleReview, { ...implementation, tags: ["review"] }],
+          ]),
+          options: { limit: 2 },
+        });
+
+        const [launch, wake] = yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          return [
+            yield* admission.check({ projectId: TARGET_PROJECT_ID }),
+            yield* admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId: idleAwaiting }),
+          ] as const;
+        }).pipe(Effect.provide(layer));
+
+        assert.equal(launch.activeCount, 2);
+        assert.isFalse(launch.allowed);
+        assert.equal(wake.activeCount, 1);
+        assert.isTrue(wake.allowed);
       }),
   );
 

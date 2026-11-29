@@ -947,7 +947,15 @@ const restartCancelledWorkSurvivesStaleRunUpdate = Effect.gen(function* () {
 const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   const store = yield* ProjectionStore.ProjectionStoreV2;
   const now = yield* DateTime.now;
-  const create = (id: string, input: { worktreePath: string | null; archived?: boolean }) => {
+  const create = (
+    id: string,
+    input: {
+      worktreePath: string | null;
+      archived?: boolean;
+      settledOverride?: "settled";
+      settled?: boolean;
+    },
+  ) => {
     const threadId = ThreadId.make(id);
     const thread = {
       createdBy: "user" as const,
@@ -967,8 +975,8 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       createdAt: now,
       updatedAt: now,
       archivedAt: input.archived === true ? now : null,
-      settledOverride: null,
-      settledAt: null,
+      settledOverride: input.settledOverride ?? null,
+      settledAt: input.settled === true ? now : null,
       lastVisitedAt: null,
       deletedAt: null,
     };
@@ -1007,6 +1015,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     ordinal: number,
     status: OrchestrationV2RunStatus,
     account = providerInstanceId,
+    queueHeld = false,
   ) => {
     const threadId = ThreadId.make(id);
     const runId = RunId.make(`run:${id}:${ordinal}`);
@@ -1036,6 +1045,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
         completedAt: status === "completed" ? now : null,
         checkpointId: null,
         contextHandoffId: null,
+        ...(queueHeld ? { queueHeld } : {}),
       },
     });
   };
@@ -1063,6 +1073,171 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       },
       { threadId: ThreadId.make("thread:local"), projectId, worktreePath: null },
     ],
+  );
+
+  // Idle between turns, each thread below has one reason to start again by itself, or none.
+  yield* addRun("thread:archived", 2, "queued");
+  yield* addRun("thread:local", 4, "queued");
+  yield* create("wake:held", { worktreePath: "/worktrees/held" });
+  yield* addRun("wake:held", 1, "queued", providerInstanceId, true);
+  yield* create("wake:override-settled", {
+    worktreePath: "/worktrees/override-settled",
+    settledOverride: "settled",
+  });
+  yield* addRun("wake:override-settled", 1, "queued");
+  yield* create("wake:settled-at", { worktreePath: "/worktrees/settled-at", settled: true });
+  yield* addRun("wake:settled-at", 1, "queued");
+  yield* create("wake:idle", { worktreePath: "/worktrees/idle" });
+
+  const addTask = (
+    id: string,
+    origin: "app_owned" | "provider_native",
+    status: "running" | "completed",
+  ) => {
+    const threadId = ThreadId.make(id);
+    const nodeId = NodeId.make(`node:${id}:task`);
+    return store.apply({
+      id: EventId.make(`event:${id}:task`),
+      type: "subagent.updated",
+      threadId,
+      nodeId,
+      driver,
+      providerInstanceId,
+      occurredAt: now,
+      payload: {
+        id: nodeId,
+        threadId,
+        runId: null,
+        parentNodeId: NodeId.make(`node:${id}:parent`),
+        origin,
+        createdBy: "agent",
+        driver,
+        providerInstanceId,
+        providerThreadId: null,
+        childThreadId: ThreadId.make(`${id}:child`),
+        nativeTaskRef: null,
+        prompt: "Do the work",
+        title: id,
+        model: null,
+        status,
+        result: status === "completed" ? "done" : null,
+        startedAt: now,
+        completedAt: status === "completed" ? now : null,
+        updatedAt: now,
+      },
+    });
+  };
+  for (const [id, origin, status] of [
+    ["wake:task-open", "app_owned", "running"],
+    ["wake:task-done", "app_owned", "completed"],
+    ["wake:task-native", "provider_native", "running"],
+  ] as const) {
+    yield* create(id, { worktreePath: `/worktrees/${id}` });
+    yield* addTask(id, origin, status);
+  }
+
+  const addProviderThread = (id: string, providerThreadId: ProviderThreadId, working: boolean) =>
+    store.apply({
+      id: EventId.make(`event:${id}:${providerThreadId}`),
+      type: "provider-thread.updated",
+      threadId: ThreadId.make(id),
+      driver,
+      occurredAt: now,
+      payload: {
+        id: providerThreadId,
+        driver,
+        providerInstanceId,
+        providerSessionId: null,
+        appThreadId: ThreadId.make(id),
+        ownerNodeId: null,
+        nativeThreadRef: { driver, nativeId: `native:${id}`, strength: "strong" },
+        nativeConversationHeadRef: null,
+        status: "active",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        pendingBackgroundTasks: working
+          ? [{ kind: "background_task", taskId: `task:${id}`, description: "CI wait" }]
+          : [],
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+  yield* create("wake:background", { worktreePath: "/worktrees/background" });
+  yield* addProviderThread(
+    "wake:background",
+    ProviderThreadId.make("provider-thread:background"),
+    true,
+  );
+  // Work left on a provider thread the chat moved off does not wake it.
+  yield* create("wake:background-replaced", { worktreePath: "/worktrees/background-replaced" });
+  yield* addProviderThread(
+    "wake:background-replaced",
+    ProviderThreadId.make("provider-thread:replaced"),
+    true,
+  );
+  yield* addProviderThread(
+    "wake:background-replaced",
+    ProviderThreadId.make("provider-thread:current"),
+    false,
+  );
+
+  const at = DateTime.formatIso(now);
+  const watch = {
+    startedAt: at,
+    headSha: null,
+    failedChecks: [],
+    passed: false,
+    passedChecks: [],
+    remarksThrough: at,
+    remarkIds: [],
+    conflicting: false,
+    wakes: 0,
+  };
+  const link = (number: number) => ({
+    host: "github.com",
+    repository: "owner/repository",
+    number,
+    url: `https://github.com/owner/repository/pull/${number}`,
+    source: "agent" as const,
+    linkedAt: at,
+    snapshot: null,
+    stack: null,
+  });
+  const merged = {
+    state: "merged" as const,
+    title: "Ship it",
+    headBranch: "feature",
+    baseBranch: "main",
+    isDraft: false,
+    updatedAt: at,
+    syncedAt: at,
+  };
+  for (const [id, pullRequest] of [
+    ["wake:pr-watched", { ...link(1), watch }],
+    ["wake:pr-unwatched", link(2)],
+    ["wake:pr-merged", { ...link(3), watch, snapshot: merged }],
+    ["wake:pr-dismissed", { ...link(4), watch, source: "stack-dismissed" as const }],
+  ] as const) {
+    const thread = yield* create(id, { worktreePath: `/worktrees/${id}` });
+    yield* store.apply({
+      id: EventId.make(`event:${id}:pull-requests`),
+      type: "thread.pull-request-synced",
+      threadId: thread.id,
+      occurredAt: now,
+      payload: { ...thread, pullRequests: [pullRequest] },
+    });
+  }
+
+  assert.deepEqual(
+    (yield* store.getWorktreeThreadsAwaitingWake())
+      .map((thread) => {
+        assert.equal(thread.projectId, projectId);
+        return thread.threadId;
+      })
+      .toSorted(),
+    ["thread:active", "wake:background", "wake:pr-watched", "wake:task-open"],
   );
 });
 

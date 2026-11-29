@@ -218,6 +218,7 @@ it.effect(
           apply: () => Effect.void,
           getRunTurnItemIdentities: () => Effect.die("unused getRunTurnItemIdentities"),
           getRunsWithLostBackgroundWork: () => Effect.die("unused getRunsWithLostBackgroundWork"),
+          getWorktreeThreadsAwaitingWake: () => Effect.die("unused getWorktreeThreadsAwaitingWake"),
           liftUsageLimitHolds: () => Effect.die("unused liftUsageLimitHolds"),
           recordUsageLimitRefusal: () => Effect.die("unused recordUsageLimitRefusal"),
           getScheduledTaskRecoveryState: () => Effect.die("unused"),

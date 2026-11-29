@@ -1,3 +1,8 @@
+## 2026-11-29 — Repository cap no longer leaks past its limit
+
+- Implementation threads in a worktree that sit idle between turns but are about to start again on their own (an open delegated task or command, a queued turn, background work, or a watched pull request) now count toward the limit.
+- When an agent or a linked machine sends a message or attachments that wake an idle implementation thread, the send now checks for a free slot like a new launch and returns `repo_capacity_full` when the repository is full. Your own messages from the app are never held back.
+
 ## 2026-11-29 — Busy sidebar folders fold again
 
 - An open sidebar folder lists its first 5 chats and folds the rest behind "Show more". Unread finished chats no longer stay listed past those 5, so a folder that collects scheduled runs, which all finish unread, no longer lists every chat. Chats that need you, are working or were woken from snooze still stay listed. Project cards on the Projects page fold the same way.

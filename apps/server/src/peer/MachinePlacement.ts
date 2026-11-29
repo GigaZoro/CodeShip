@@ -54,10 +54,15 @@ export interface ReadLocalCapacityDeps {
   readonly projections: Option.Option<
     Pick<
       ProjectionStore.ProjectionStoreV2["Service"],
-      "getActiveTurnWorkspaces" | "getOpenCommandTasks" | "getThread"
+      | "getActiveTurnWorkspaces"
+      | "getOpenCommandTasks"
+      | "getThread"
+      | "getWorktreeThreadsAwaitingWake"
     >
   >;
   readonly projects: Pick<ProjectService.ProjectService["Service"], "getWithRepositoryIdentity">;
+  /** Left out of the per-repository counts: a thread about to be woken is the slot it asks for. */
+  readonly excludeThreadId?: ThreadId | undefined;
 }
 
 export interface ResolveAutomaticPlacementInput {
@@ -112,7 +117,7 @@ function effectiveLoadPressure(capacity: OrchestratorMcpMachineCapacity): number
   );
 }
 
-function isNonImplementationThread(
+export function isNonImplementationThread(
   thread: Pick<OrchestrationV2AppThread, "interactionMode" | "reviewAssignment" | "tags">,
 ): boolean {
   if (thread.interactionMode === "plan") return true;
@@ -183,10 +188,11 @@ export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")
     }
 
     const store = deps.projections.value;
-    const [activeWorkspaces, openCommands] = yield* Effect.all(
+    const [activeWorkspaces, openCommands, awaitingWake] = yield* Effect.all(
       [
         fallbackOnNonInterrupt(store.getActiveTurnWorkspaces(), () => []),
         fallbackOnNonInterrupt(store.getOpenCommandTasks, () => []),
+        fallbackOnNonInterrupt(store.getWorktreeThreadsAwaitingWake(), () => []),
       ],
       { concurrency: "unbounded" },
     );
@@ -203,10 +209,15 @@ export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")
     for (const command of landingCommands) {
       activeThreadIds.add(command.parentThreadId);
     }
+    // Idle between turns, these hold their repository slot but add no host load.
+    const countedThreadIds = new Set(activeThreadIds);
+    for (const thread of awaitingWake) {
+      countedThreadIds.add(thread.threadId);
+    }
 
-    if (activeThreadIds.size > 0) {
+    if (countedThreadIds.size > 0) {
       const threadEntries = yield* Effect.forEach(
-        [...activeThreadIds],
+        [...countedThreadIds],
         (threadId) =>
           fallbackOnNonInterrupt(store.getThread(threadId), () => null).pipe(
             Effect.map((thread) => ({ threadId, thread })),
@@ -221,11 +232,11 @@ export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")
         ): entry is { readonly threadId: ThreadId; readonly thread: OrchestrationV2AppThread } =>
           entry.thread != null && entry.thread.archivedAt == null,
       );
-      activeThreads = liveThreads.length;
+      activeThreads = liveThreads.filter(({ threadId }) => activeThreadIds.has(threadId)).length;
 
       const implementationCountByProject = new Map<ProjectId, number>();
-      for (const { thread } of liveThreads) {
-        if (isNonImplementationThread(thread)) {
+      for (const { threadId, thread } of liveThreads) {
+        if (threadId === deps.excludeThreadId || isNonImplementationThread(thread)) {
           continue;
         }
         implementationCountByProject.set(

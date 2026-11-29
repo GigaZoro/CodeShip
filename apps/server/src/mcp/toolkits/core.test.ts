@@ -71,6 +71,7 @@ import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as PeerLinkBack from "../../peer/PeerLinkBack.ts";
 import * as PeerLinkRequests from "../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as RepoConcurrencyAdmission from "../../peer/RepoConcurrencyAdmission.ts";
 import * as SharedSettings from "../../sharedSettings/SharedSettings.ts";
 import { MCP_TOOLKITS } from "../toolkits.testkit.ts";
 
@@ -727,6 +728,7 @@ it.effect("sending attachments copies one from the caller's thread into the targ
     sizeBytes: 3,
   });
   const sent: Array<ReadonlyArray<ChatAttachment>> = [];
+  const slotChecks: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
   return Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const { attachmentsDir } = yield* ServerConfig.ServerConfig;
@@ -748,6 +750,8 @@ it.effect("sending attachments copies one from the caller's thread into the targ
       );
 
     expect(result.isError).toBe(false);
+    // The target is idle, so an agent's send takes a repository slot like a launch.
+    expect(slotChecks.map((check) => check.wakeThreadId)).toEqual([target]);
     const [copy, reused] = sent[0] ?? [];
     expect(copy?.id).toMatch(/^thread-target-/);
     expect(copy?.name).toBe("screenshot.png");
@@ -764,6 +768,21 @@ it.effect("sending attachments copies one from the caller's thread into the targ
         Layer.provideMerge(McpServer.McpServer.layer),
         Layer.provide(NodeCrypto.layer),
         Layer.provide(Layer.mock(ServerSecretStore.ServerSecretStore)({})),
+        Layer.provide(
+          RepoConcurrencyAdmission.layerTest((input) =>
+            Effect.sync(() => {
+              slotChecks.push(input);
+              return {
+                allowed: true,
+                activeCount: 0,
+                requestedCount: 1,
+                limit: 4,
+                repoKey: null,
+                breakdown: [],
+              };
+            }),
+          ),
+        ),
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
