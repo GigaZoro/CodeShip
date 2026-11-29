@@ -595,6 +595,27 @@ it.live.each(["saved cache", "installed dependency", "setup proof"] as const)(
     }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
 );
 
+it.live.each(["index.lock", "index.t3-refresh.lock", "locked"] as const)(
+  "refuses an interrupted removal while another process holds %s",
+  (lock) =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, admin, git } = fixture;
+      const { file } = yield* queueRelease(fixture);
+      const request = yield* decodeReleaseRequest(yield* fs.readFileString(file));
+      yield* fs.rename(file, file + ".releasing");
+      const verify = recoverInterruptedWorktree(checkout, project, "feature", {
+        original: { ...request, backupDirectory: path.dirname(file) },
+      });
+      yield* verify;
+      if (lock === "locked") yield* git(project, "worktree", "lock", checkout);
+      else yield* fs.writeFileString(path.join(admin, lock), "");
+      expect(yield* Effect.flip(verify)).toMatchObject({
+        detail: "The restored checkout is locked.",
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
 it.live("retains unknown ignored build files without relinking installed dependencies", () =>
   Effect.gen(function* () {
     const platform = yield* HostProcess.Platform;

@@ -1423,6 +1423,9 @@ const worktreeRegistration = Effect.fn("WorktreeRelease.registration")(function*
       yield* readGit(projectRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
     ),
   );
+  // A checkout created moments ago may still be swapping in its refreshed index. Any lock or
+  // refresh file left after that belongs to another process or a crash, so callers still refuse it.
+  yield* (yield* GitVcsDriver.GitVcsDriver).awaitWorktreeIndexRefresh(admin);
   const backPointer = gitOutputLine(yield* fs.readFileString(path.join(admin, "gitdir")));
   if (
     path.dirname(admin) !== path.join(common, "worktrees") ||

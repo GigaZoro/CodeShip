@@ -4614,7 +4614,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
 
     // regression: #25367 a checkout that writes over 1 MB to stderr failed on the output cap
 
-    it.effect("refreshes a new worktree's index once its checkout second is over", () =>
+    it.effect("finishes a new worktree's index refresh before its admin folder is inspected", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
         const { initialBranch } = yield* initRepoWithCommit(cwd);
@@ -4661,10 +4661,19 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           assert.equal(entrySeconds.length, 51);
           return entrySeconds.filter((seconds) => seconds >= indexSecond);
         });
-        while ((yield* racyEntries).length > 0 || (yield* fs.exists(`${indexPath}.t3-refresh`))) {
+        // Lock checks run as soon as the copy appears; the refresh must be complete when they read.
+        while ((yield* racyEntries).length > 0 && !(yield* fs.exists(`${indexPath}.t3-refresh`))) {
           yield* Queue.take(indexChanges);
         }
-        assert.isFalse(yield* fs.exists(`${indexPath}.lock`));
+        const gitDir = yield* fs.realPath(path.dirname(indexPath));
+        yield* driver.awaitWorktreeIndexRefresh(gitDir);
+        assert.deepEqual(
+          (yield* fs.readDirectory(gitDir)).filter(
+            (name) => name.endsWith(".lock") || name.includes("t3-refresh"),
+          ),
+          [],
+        );
+        assert.deepEqual(yield* racyEntries, []);
       }),
     );
 

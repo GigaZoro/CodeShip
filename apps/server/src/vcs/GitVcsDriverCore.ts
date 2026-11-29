@@ -1437,6 +1437,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const random = yield* SecureRandom.SecureRandom;
   const hostPlatform = yield* HostProcess.Platform;
   const serviceScope = yield* Effect.scope;
+  const pendingIndexRefreshes = new Map<string, { fiber?: Fiber.Fiber<void> }>();
   const automaticFetchInterval = yield* VcsAutomaticFetchInterval;
   type StatusFetchState = {
     phase: "queued" | "running" | "claimed";
@@ -7017,7 +7018,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const lockPath = `${indexPath}.lock`;
     const stamp = (info: FileSystem.File.Info) =>
       `${info.size}:${Option.getOrUndefined(info.ino)}:${Option.getOrUndefined(info.mtime)?.getTime()}`;
-    yield* Effect.gen(function* () {
+    const gitDir = yield* fileSystem.realPath(path.dirname(indexPath));
+    const previous = pendingIndexRefreshes.get(gitDir);
+    const pending: { fiber?: Fiber.Fiber<void> } = {};
+    pendingIndexRefreshes.set(gitDir, pending);
+    pending.fiber = yield* Effect.gen(function* () {
+      if (previous?.fiber) yield* Fiber.await(previous.fiber);
       yield* Effect.sleep(Duration.millis(delay));
       const copied = stamp(yield* fileSystem.stat(indexPath));
       yield* fileSystem.copyFile(indexPath, copyPath);
@@ -7042,8 +7048,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }).pipe(
       Effect.ensuring(fileSystem.remove(copyPath).pipe(Effect.ignore)),
       Effect.ignore({ log: "Debug" }),
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (pendingIndexRefreshes.get(gitDir) === pending) pendingIndexRefreshes.delete(gitDir);
+        }),
+      ),
       Effect.forkIn(serviceScope),
     );
+  });
+
+  const awaitWorktreeIndexRefresh = Effect.fn("awaitWorktreeIndexRefresh")(function* (
+    gitDir: string,
+  ) {
+    const fiber = pendingIndexRefreshes.get(gitDir)?.fiber;
+    if (fiber) yield* Fiber.await(fiber);
   });
 
   // Git writes the lock reason during registration, before checkout or user hooks can run.
@@ -8794,6 +8812,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   return GitVcsDriver.GitVcsDriver.of({
     execute,
     executeRemote,
+    awaitWorktreeIndexRefresh,
     status,
     statusDetails,
     statusDetailsLocal,
