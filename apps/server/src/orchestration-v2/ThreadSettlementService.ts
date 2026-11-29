@@ -308,6 +308,7 @@ export function resolveAutoSettlementAt(input: {
   if (
     input.autoSettleScheduledThreads === true &&
     thread.startedByScheduledTask &&
+    thread.latestUserAuthoredMessageAt === null &&
     thread.lineage.parentThreadId === null &&
     thread.status === "completed" &&
     thread.hasPendingScheduledWork === false &&
@@ -533,7 +534,7 @@ export const make = Effect.gen(function* () {
         ? "keep-for-delegator"
         : !opensPullRequests
           ? "keep-worktree-active"
-          : (yield* projections.hasUserWrittenMessage(thread.id))
+          : thread.latestUserAuthoredMessageAt !== null
             ? "open-pull-request"
             : "keep-thread-active";
       return yield* checkUnmergedWork(thread, cwd, action, nowMs).pipe(
@@ -582,6 +583,7 @@ export const make = Effect.gen(function* () {
     const candidates = threads.filter((thread) =>
       configured ||
       (thread.startedByScheduledTask &&
+        thread.latestUserAuthoredMessageAt === null &&
         thread.status === "completed" &&
         !thread.hasPendingScheduledWork &&
         resolveProjectSettings(settings, thread.projectId).settings

@@ -260,6 +260,7 @@ describe("resolveAutoSettlementAt", () => {
     ).toBeNull();
     for (const changes of [
       { startedByScheduledTask: false },
+      { latestUserAuthoredMessageAt: at(-5) },
       { status: "failed" as const },
       { hasPendingScheduledWork: true },
       { pinnedAt: at(-10) },
@@ -712,7 +713,6 @@ interface HarnessOptions {
   readonly unmergedWork?: VcsUnmergedWorkResult;
   readonly hasPrimaryRemote?: boolean;
   /** Threads only agents or scheduled tasks wrote in; the user wrote in every other thread. */
-  readonly unwrittenThreadIds?: ReadonlyArray<ThreadId>;
   readonly onDispatch?: (command: AutoSettleCommand) => Effect.Effect<void>;
   readonly onScriptRun?: (
     input: ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput,
@@ -839,8 +839,6 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
               : snapshot.threads.filter((thread) => thread.id === threadId),
           ),
         ),
-      hasUserWrittenMessage: (threadId) =>
-        Effect.succeed(!(options.unwrittenThreadIds ?? []).includes(threadId)),
       getThread: (threadId) => {
         const thread = options.currentThreads?.find((candidate) => candidate.id === threadId);
         return thread
@@ -1112,6 +1110,9 @@ describe("ThreadSettlementServiceV2 worker", () => {
           const thread = makeThread(threadId, {
             branch: "feature",
             worktreePath: "/worktrees/feature",
+            ...(testCase.name === "nobody wrote" || testCase.name === "subagent"
+              ? { latestUserAuthoredMessageAt: null }
+              : {}),
             ...(testCase.name === "subagent"
               ? {
                   lineage: {
@@ -1132,8 +1133,6 @@ describe("ThreadSettlementServiceV2 worker", () => {
             existingWorktreePaths: ["/worktrees/feature"],
             ...(testCase.work === undefined ? {} : { unmergedWork: testCase.work }),
             hasPrimaryRemote: testCase.name !== "no remote",
-            unwrittenThreadIds:
-              testCase.name === "nobody wrote" || testCase.name === "subagent" ? [threadId] : [],
             branchPullRequest: () =>
               Effect.succeed(
                 testCase.pr === null
@@ -1643,6 +1642,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
             branch: "feature",
             worktreePath: "/worktrees/feature",
             updatedAt: DateTime.makeUnsafe("2026-08-19T00:00:00.000Z"),
+            latestUserAuthoredMessageAt: null,
           });
           const written = makeThread("shared-written", {
             branch: "feature",
@@ -1653,7 +1653,6 @@ describe("ThreadSettlementServiceV2 worker", () => {
             settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
             existingWorktreePaths: ["/worktrees/feature"],
             unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
-            unwrittenThreadIds: [scheduled.id],
           });
 
           yield* Effect.gen(function* () {
@@ -1689,6 +1688,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
         const thread = makeThread("unwritten-held", {
           branch: "feature",
           worktreePath: "/worktrees/feature",
+          latestUserAuthoredMessageAt: null,
         });
         const lookups: Array<Parameters<GitManager.GitManager["Service"]["branchPullRequest"]>[1]> =
           [];
@@ -1697,7 +1697,6 @@ describe("ThreadSettlementServiceV2 worker", () => {
           settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
           existingWorktreePaths: ["/worktrees/feature"],
           unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
-          unwrittenThreadIds: [thread.id],
           branchPullRequest: (_input, lookupOptions) =>
             Effect.sync(() => lookups.push(lookupOptions)).pipe(Effect.as(null)),
         });
@@ -1852,6 +1851,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
         status: "completed",
         parentResultAt: resultAt,
         parentResultKey: `task:${id}:hash`,
+        latestUserAuthoredMessageAt: null,
         ...overrides,
       });
     const delivered = child("delivered");
@@ -1888,7 +1888,6 @@ describe("ThreadSettlementServiceV2 worker", () => {
             existingWorktreePaths: ["/worktrees/parent", "/worktrees/own"],
             // The parent's worktree has work to land; it, not its children, keeps it in view.
             unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
-            unwrittenThreadIds: [delivered, native, ...keptActive].map((thread) => thread.id),
           });
           yield* Effect.gen(function* () {
             const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;

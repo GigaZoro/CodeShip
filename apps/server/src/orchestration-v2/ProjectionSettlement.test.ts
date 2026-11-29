@@ -346,7 +346,7 @@ it.effect("sql: the user-authored message time ignores agent notifications", () 
   }).pipe(Effect.provide(layerSql)),
 );
 
-it.effect("sql: only a message the user wrote counts as written in the thread", () =>
+it.effect("sql: only a message a person typed counts as written, and claims a scheduled chat", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const threadId = yield* createThread("scheduled-run");
@@ -356,12 +356,13 @@ it.effect("sql: only a message the user wrote counts as written in the thread", 
         OrchestrationV2ConversationMessage,
         "createdBy" | "creationSource" | "scheduledTaskId"
       >,
+      at = now,
     ) =>
       store.apply({
         id: EventId.make(`event:written:${id}`),
         type: "message.updated",
         threadId,
-        occurredAt: now,
+        occurredAt: at,
         payload: {
           ...origin,
           id: MessageId.make(`message:written:${id}`),
@@ -372,23 +373,45 @@ it.effect("sql: only a message the user wrote counts as written in the thread", 
           text: id,
           attachments: [],
           streaming: false,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: at,
+          updatedAt: at,
         },
       });
     // A scheduled run's prompt carries the creator and source of its task.
-    yield* message("prompt", {
-      createdBy: "user",
-      creationSource: "web",
-      scheduledTaskId: ScheduledTaskId.make("task"),
-    });
+    yield* message(
+      "prompt",
+      {
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId: ScheduledTaskId.make("task"),
+      },
+      DateTime.subtract(now, { minutes: 5 }),
+    );
     yield* message("agent", { createdBy: "agent", creationSource: "mcp" });
     // Recovering after a network or usage-limit stop sends "continue" as the user.
     yield* message("recovery", { createdBy: "user", creationSource: "server" });
-    assert.isFalse(yield* store.hasUserWrittenMessage(threadId));
+    yield* createRun(threadId);
+    const candidate = Effect.map(store.getSettlementCandidates(threadId), ([found]) => found!);
+    const settlesAsScheduled = Effect.map(candidate, (thread) =>
+      resolveAutoSettlementAt({
+        thread,
+        pullRequest: null,
+        nowMs: DateTime.toEpochMillis(DateTime.add(now, { hours: 1 })),
+        autoSettleAfterDays: null,
+        autoSettleOnMerge: false,
+        autoSettleScheduledThreads: true,
+      }),
+    );
+    assert.isNull((yield* candidate).latestUserAuthoredMessageAt);
+    assert.isNotNull(yield* settlesAsScheduled);
 
+    // A person replying claims the scheduled run's chat.
     yield* message("typed", { createdBy: "user", creationSource: "mobile" });
-    assert.isTrue(yield* store.hasUserWrittenMessage(threadId));
+    assert.equal(
+      DateTime.formatIso((yield* candidate).latestUserAuthoredMessageAt!),
+      DateTime.formatIso(now),
+    );
+    assert.isNull(yield* settlesAsScheduled);
   }).pipe(Effect.provide(layerSql)),
 );
 
