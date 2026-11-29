@@ -105,7 +105,8 @@ it.layer(
   Layer.mergeAll(
     NodeServices.layer,
     NodeCrypto.layer,
-    ServerConfig.layerTest(process.cwd(), { prefix: "native-child-work-" }).pipe(
+    // Short: Antigravity's database below it must fit Windows MAX_PATH.
+    ServerConfig.layerTest(process.cwd(), { prefix: "t3-ncw-" }).pipe(
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     ),
   ),

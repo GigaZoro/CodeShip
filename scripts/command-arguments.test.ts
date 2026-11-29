@@ -217,6 +217,13 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
       "Usage: node scripts/i18n-catalog.ts check | missing <file> | merge <file>...",
     ],
   ],
+  "./lint-baseline.ts": [
+    [
+      [UNREAD],
+      2,
+      "Usage: node scripts/lint-baseline.ts <require-toast-source | no-provider-driver-branching>",
+    ],
+  ],
   "./mobile-behavior/fake-fx.ts": [
     [["status", "--typo"], 2, "fake-fx: unsupported command status --typo"],
     [["models", "--json", UNREAD], 2, "fake-fx: unsupported command models --json " + UNREAD],

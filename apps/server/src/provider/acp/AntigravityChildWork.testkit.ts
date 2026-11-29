@@ -1,7 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off -- fixtures write a native session database.
+import * as NodeOS from "node:os";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
+import { expect } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -9,6 +11,10 @@ import * as Path from "effect/Path";
 export const ROOT = "7d40e54d-5977-4239-940b-246cdd81a12b";
 export const CHILD = "a357bf2720914589dd1ec49f7a816115";
 export const LAUNCH = { role: "Readme Reader", prompt: "Read README.md and report the marker" };
+
+// Windows MAX_PATH leaves 259 characters. The Windows check's temp folder takes 63 of
+// them (scripts/check-changed.ts), and SQLite adds "-journal" to a database path.
+const DATABASE_PATH_BELOW_TEMP = 259 - 63 - "-journal".length;
 
 // Mirrors the 1.4.5 runtime: Step{5: metadata{4: tool call{1 id, 2 name}}, 20: planner{7: calls},
 // 143: invoke_subagent{9: specs{2 role, 3 prompt}, 10: results{1 conversation, 2 log uri}}}.
@@ -80,7 +86,8 @@ export const makeProfile = Effect.fn("makeProfile")(function* (input: {
   const profile = input.profile ?? (yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-child-" }));
   const acp = path.join(profile, "antigravity-acp");
   const logs = path.join(acp, "brain", CHILD, ".system_generated", "logs");
-  yield* fs.makeDirectory(path.join(acp, "conversations"), { recursive: true });
+  const conversations = path.join(acp, "conversations");
+  yield* fs.makeDirectory(conversations, { recursive: true });
   yield* fs.makeDirectory(logs, { recursive: true });
   const transcriptPath = path.join(logs, "transcript.jsonl");
   yield* fs.writeFileString(
@@ -88,7 +95,16 @@ export const makeProfile = Effect.fn("makeProfile")(function* (input: {
     input.transcript ?? transcriptLines.map((line) => JSON.stringify(line)).join("\n") + "\n",
   );
   const logUri = NodeURL.pathToFileURL(transcriptPath).href;
-  const database = new NodeSqlite.DatabaseSync(path.join(acp, "conversations", `${ROOT}.db`));
+  const databasePath = path.join(conversations, `${ROOT}.db`);
+  const belowTemp = path.relative(
+    yield* fs.realPath(NodeOS.tmpdir()),
+    yield* fs.realPath(conversations),
+  );
+  expect(
+    path.join(belowTemp, path.basename(databasePath)).length,
+    "SQLite cannot open this database on Windows: shorten the temp folder prefix",
+  ).toBeLessThanOrEqual(DATABASE_PATH_BELOW_TEMP);
+  const database = new NodeSqlite.DatabaseSync(databasePath);
   database.exec(
     "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, step_format integer NOT NULL DEFAULT 0, step_payload blob)",
   );

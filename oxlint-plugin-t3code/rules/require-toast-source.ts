@@ -110,7 +110,7 @@ export default defineRule({
         for (const node of untagged) {
           context.report({
             node,
-            message: `Tag this toast with data.source (a NoticeSource from components/ui/toastNoticeLog). This file has ${untagged.length} untagged toasts; require-toast-source.baseline.json allows ${allowed}. After tagging or removing toasts, or an upstream sync, run node scripts/toast-source-baseline.ts.`,
+            message: `Tag this toast with data.source (a NoticeSource from components/ui/toastNoticeLog). This file has ${untagged.length} untagged toasts; require-toast-source.baseline.json allows ${allowed}. After tagging or removing toasts, or an upstream sync, run node scripts/lint-baseline.ts require-toast-source.`,
           });
         }
       },

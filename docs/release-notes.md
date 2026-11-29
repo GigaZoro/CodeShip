@@ -1,3 +1,33 @@
+## 2026-11-29 — Windows desktop releases build their verification scripts again
+
+- The Windows release job failed to bundle its post-build verification script after the installer-file check started loading electron-builder's helpers, because the bundler followed that import into a package it cannot resolve. The check now loads those helpers only when it runs, and a test bundles every verification script the release builds, so this fails before main instead of in the release.
+
+## 2026-11-29 — The desktop release checks installer-added files byte for byte
+
+- The release's post-signing check now compares the files the Windows and Linux installers add after staging with what electron-builder itself writes. The Windows elevation helper must be electron-builder's own `elevate.exe` apart from its signature (before, any Windows program passed), the AppArmor profile must match electron-builder's rendered template (before, any content passed), and each file is accepted only on its own platform. The release also uploads its dependency verification record again, so the signing jobs no longer warn that it is missing.
+
+## 2026-11-29 — Antigravity test databases fit Windows paths
+
+- Maintainers: two tests put Antigravity's database below a long temp folder name, past the 260 characters Windows allows, so a landing that selected one failed its Windows check. Their temp folder names are shorter, and the Antigravity test helper now fails on every OS when its database path would not fit.
+
+## 2026-11-29 — Two server test groups no longer fail on a busy machine
+
+- Maintainers: the command-runner "Linux process identity" stop tests now wait for the stopped command's child to exit before checking what it wrote, since delivery of a stop can be recorded first.
+- Maintainers: the steering tests share one `drainPastStop` wait for a stop the provider reports late, and the two that check nothing starts after Stop now wait for the stopped run to end. No product behavior changed.
+
+## 2026-11-29 — Desktop updates are published again
+
+- Desktop releases stopped publishing on 2026-11-28 at 23:17 UTC, so no update reached installed apps after that. The release's new signing check rejected files the Windows and Linux installers add themselves (`elevate.exe`, the AppArmor profile and the package-type marker), and would next have rejected the macOS app, whose `Info.plist` records a hash of the edited app archive. It now accepts exactly those changes, checking each one, so updates flow again on every platform; any other change after staging still fails the release.
+
+## 2026-11-29 — Windows test checks use the test cache again, and the Windows-only test failures are fixed
+
+- For people who work on T3.CodeShip: on Windows, `vp run check:changed` and `vp run test:cached` cache test groups again, so a rerun replays passed groups instead of running every one. They ran uncached since Vite+ 1.4's file tracker crashed Git for Windows' `sh`; Vite+ 1.8.0 fixed that.
+- Tests that failed on every Windows run now pass or are skipped only where Windows cannot run them (a symlink without Developer Mode, a POSIX shell script).
+
+## 2026-11-29 — Provider checks outside provider code stop growing
+
+- Maintainers: a new lint rule, `t3code/no-provider-driver-branching`, reports code outside a provider's own files that branches on a driver kind such as `"codex"`. A per-file baseline holds the 246 existing checks and can only shrink, and `node scripts/lint-baseline.ts <rule>` rewrites a ratchet rule's baseline (it replaces `scripts/toast-source-baseline.ts`). [Provider constraints](internals/03_providers.md) lists where each kind of provider fact belongs.
+
 ## 2026-11-29 — Thread details items you turn on always show
 
 - Usage limits, Machine load, Servers, Automations, Ask the agent, Git actions, Environment, Open in editor and Web assistants no longer disappear from the thread details card when it runs out of room. Turning more items on used to hide exactly those items; the card now scrolls instead.

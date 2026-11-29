@@ -68,7 +68,7 @@ import {
   uncachedTests,
 } from "./check-changed.ts";
 import { localVitePlusCommand } from "./check-changed-command.ts";
-import { cachedTestTasks, cachesTestGroups, changedTestRequestEnv } from "./lib/cached-tests.ts";
+import { cachedTestTasks, changedTestRequestEnv } from "./lib/cached-tests.ts";
 import { stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { workingTree } from "../.github/scripts/check-changed-receipt.cjs";
@@ -76,7 +76,6 @@ import { workingTree } from "../.github/scripts/check-changed-receipt.cjs";
 vi.mock("node:fs/promises", { spy: true });
 
 const GiB = 1024 ** 3;
-const cachesOnHost = cachesTestGroups(HostProcess.Platform.defaultValue());
 
 const cacheDb = (cache: string) => NodePath.join(cache, "v18", "cache.db");
 function storePass(cache: string, key: string, value = "pass") {
@@ -4394,7 +4393,7 @@ it("isolates test TMPDIR without busting cache, removes leaked files on pass and
   });
   expect(second.status, second.stdout + second.stderr).toBe(0);
   expect(second.stdout).toContain("pass  test (1 files)");
-  if (cachesOnHost) expect(second.stdout).toContain("cache hit, replaying");
+  expect(second.stdout).toContain("cache hit, replaying");
   expect(NodeFS.readdirSync(outerTmp2)).toEqual([]);
 
   project.write(
@@ -4674,16 +4673,11 @@ it("runs apps/server groups in parallel chains with distinct group TMPDIRs and r
   for (const dir of groupTmps) expect(NodeFS.existsSync(dir)).toBe(false);
   expect(NodeFS.existsSync(stepTmp!)).toBe(false);
 
-  // Lowering concurrency changes serverChains (3 -> 1) and task dependsOn; where groups are cached,
-  // every group replays from cache.
+  // Lowering concurrency changes serverChains (3 -> 1) and task dependsOn, yet every group replays from cache.
   const serial = project.run("", "", project.source, ["--concurrency", "1"]);
   expect(serial.status, serial.stdout + serial.stderr).toBe(0);
   expect(serial.stdout).toContain("pass  test (3 files)");
-  if (cachesOnHost) {
-    expect(serial.stdout.match(/cache hit, replaying/g)).toHaveLength(3);
-  } else {
-    expect(serial.stdout.match(/SERVER_GROUP_TMP=/g)).toHaveLength(3);
-  }
+  expect(serial.stdout.match(/cache hit, replaying/g)).toHaveLength(3);
 });
 
 it("sizes serverGroups slots and concurrency-limit by actual apps/server group count rather than file count", () => {
@@ -4721,13 +4715,11 @@ it("sizes serverGroups slots and concurrency-limit by actual apps/server group c
   expect(Number(testCacheCalls[0]!.args[limitIndex + 1])).toBe(1);
 });
 
-it.runIf(cachesOnHost)(
-  "reuses passes in another worktree with the same inputs and tracked environment, at another worker count",
-  () => {
-    using project = launcherFixture();
-    project.write(
-      "fixture.test.ts",
-      `import { execSync } from "node:child_process";
+it("reuses passes in another worktree with the same inputs and tracked environment, at another worker count", () => {
+  using project = launcherFixture();
+  project.write(
+    "fixture.test.ts",
+    `import { execSync } from "node:child_process";
      import { readFileSync } from "node:fs";
      import { isAbsolute } from "node:path";
      import { it, expect } from "vite-plus/test";
@@ -4740,56 +4732,55 @@ it.runIf(cachesOnHost)(
        expect(process.env.HOME || process.env.USERPROFILE).toBeTruthy();
      });
     `,
-    );
-    project.write("input.txt", "pass");
-    project.write("second.test.ts", `import { it } from "vite-plus/test"; it("passes", () => {});`);
-    project.write("node_modules/.bin/fixture-tool", "#!/bin/sh\necho tool\n");
-    NodeFS.chmodSync(NodePath.join(project.root, "node_modules/.bin/fixture-tool"), 0o755);
-    project.write("node_modules/.bin/fixture-tool.cmd", "@echo tool\r\n");
+  );
+  project.write("input.txt", "pass");
+  project.write("second.test.ts", `import { it } from "vite-plus/test"; it("passes", () => {});`);
+  project.write("node_modules/.bin/fixture-tool", "#!/bin/sh\necho tool\n");
+  NodeFS.chmodSync(NodePath.join(project.root, "node_modules/.bin/fixture-tool"), 0o755);
+  project.write("node_modules/.bin/fixture-tool.cmd", "@echo tool\r\n");
 
-    const passthrough = { INVOCATION_ID: "first", PLAYWRIGHT_CACHE_FIXTURE: "present", TZ: "UTC" };
-    const files = ["fixture.test.ts", "second.test.ts", "input.txt"];
-    project.write(
-      "node_modules/.modules.yaml",
-      JSON.stringify({ layoutVersion: 5, prunedAt: "first" }),
-    );
-    const firstCheckout = project.checkout(files);
-    // Two workers here (7 preceding steps + 2 test slots under --concurrency 9) and one in the retry;
-    // pass each checkout as PWD, which PowerShell leaves unset.
-    const first = project.run(
-      "",
-      "",
-      project.source,
-      ["--concurrency", "9"],
-      { ...passthrough, PWD: firstCheckout },
-      firstCheckout,
-    );
-    expect(first.status, first.stdout + first.stderr).toBe(0);
-    expect(first.stdout).toContain("pass  test (2 files)");
-    expect(project.testWorkers(firstCheckout)).toEqual(["2"]);
+  const passthrough = { INVOCATION_ID: "first", PLAYWRIGHT_CACHE_FIXTURE: "present", TZ: "UTC" };
+  const files = ["fixture.test.ts", "second.test.ts", "input.txt"];
+  project.write(
+    "node_modules/.modules.yaml",
+    JSON.stringify({ layoutVersion: 5, prunedAt: "first" }),
+  );
+  const firstCheckout = project.checkout(files);
+  // Two workers here (7 preceding steps + 2 test slots under --concurrency 9) and one in the retry;
+  // pass each checkout as PWD, which PowerShell leaves unset.
+  const first = project.run(
+    "",
+    "",
+    project.source,
+    ["--concurrency", "9"],
+    { ...passthrough, PWD: firstCheckout },
+    firstCheckout,
+  );
+  expect(first.status, first.stdout + first.stderr).toBe(0);
+  expect(first.stdout).toContain("pass  test (2 files)");
+  expect(project.testWorkers(firstCheckout)).toEqual(["2"]);
 
-    project.write(
-      "node_modules/.modules.yaml",
-      JSON.stringify({ layoutVersion: 5, prunedAt: "second" }),
-    );
-    const retryCheckout = project.checkout(files);
-    const repeat = project.run(
-      "",
-      "",
-      project.source,
-      ["--concurrency", "1"],
-      { ...passthrough, INVOCATION_ID: "retry", PWD: retryCheckout },
-      retryCheckout,
-    );
-    expect(repeat.status, repeat.stdout + repeat.stderr).toBe(0);
-    expect(repeat.stdout).toContain("pass  test (2 files)");
-    expect(repeat.stdout).toContain("cache hit, replaying");
-    expect(project.testWorkers(retryCheckout)).toEqual(["1"]);
-    expect(NodeFS.readdirSync(NodePath.join(project.root, ".git/t3-check-changed/tests"))).toEqual([
-      expect.stringMatching(/^[0-9a-f]{64}\.0$/),
-    ]);
-  },
-);
+  project.write(
+    "node_modules/.modules.yaml",
+    JSON.stringify({ layoutVersion: 5, prunedAt: "second" }),
+  );
+  const retryCheckout = project.checkout(files);
+  const repeat = project.run(
+    "",
+    "",
+    project.source,
+    ["--concurrency", "1"],
+    { ...passthrough, INVOCATION_ID: "retry", PWD: retryCheckout },
+    retryCheckout,
+  );
+  expect(repeat.status, repeat.stdout + repeat.stderr).toBe(0);
+  expect(repeat.stdout).toContain("pass  test (2 files)");
+  expect(repeat.stdout).toContain("cache hit, replaying");
+  expect(project.testWorkers(retryCheckout)).toEqual(["1"]);
+  expect(NodeFS.readdirSync(NodePath.join(project.root, ".git/t3-check-changed/tests"))).toEqual([
+    expect.stringMatching(/^[0-9a-f]{64}\.0$/),
+  ]);
+});
 
 it("skips a test by the host capabilities the run probes, which key its cached result", () => {
   using project = launcherFixture();
@@ -5014,13 +5005,11 @@ it.skipIf(isWindowsHost)("replays a test after an executable it does not read ch
   expect(next.stdout).toContain("cache hit, replaying");
 });
 
-it.runIf(cachesOnHost)(
-  "fingerprints environment reads reported by the cooperative Vite+ client, without its cache path",
-  () => {
-    using project = launcherFixture();
-    project.write(
-      "fixture.test.ts",
-      `import { createRequire } from "node:module";
+it("fingerprints environment reads reported by the cooperative Vite+ client, without its cache path", () => {
+  using project = launcherFixture();
+  project.write(
+    "fixture.test.ts",
+    `import { createRequire } from "node:module";
     import { it, expect } from "vite-plus/test";
     it("reads a tool input", () => {
       expect(process.env.COOPERATIVE_FIXTURE).toBeUndefined();
@@ -5028,16 +5017,15 @@ it.runIf(cachesOnHost)(
       const runner = createRequire(import.meta.url)(process.env.VP_RUN_NODE_CLIENT_PATH).load();
       expect(runner.getEnv("COOPERATIVE_FIXTURE")).toBe("first");
     });`,
-    );
-    const run = (value: string) =>
-      project.run("", "", project.source, [], { COOPERATIVE_FIXTURE: value });
-    const first = run("first");
-    expect(first.status, first.stdout + first.stderr).toBe(0);
-    const changed = run("changed");
-    expect(changed.status, changed.stdout + changed.stderr).toBe(1);
-    expect(changed.stdout).toContain("FAIL  test");
-  },
-);
+  );
+  const run = (value: string) =>
+    project.run("", "", project.source, [], { COOPERATIVE_FIXTURE: value });
+  const first = run("first");
+  expect(first.status, first.stdout + first.stderr).toBe(0);
+  const changed = run("changed");
+  expect(changed.status, changed.stdout + changed.stderr).toBe(1);
+  expect(changed.stdout).toContain("FAIL  test");
+});
 
 it("runs tests without the user's global Git config, as CI does", () => {
   using project = launcherFixture();
@@ -5099,10 +5087,7 @@ it("resumes completed test tasks after another group fails", () => {
   project.write(failing, `${testImport} it("passes", () => {});`);
   const repeat = project.run("", "", project.source, args);
   expect(repeat.status, repeat.stdout + repeat.stderr).toBe(0);
-  // Where groups run uncached, the passed group runs again.
-  expect(repeat.stdout).toMatch(
-    cachesOnHost ? /a-quick\.test\.ts.*cache hit, replaying/ : /a-quick\.test\.ts \(1 test\)/,
-  );
+  expect(repeat.stdout).toMatch(/a-quick\.test\.ts.*cache hit, replaying/);
   expect(repeat.stdout).toContain("z-failing.test.ts (1 test)");
 });
 
@@ -5121,8 +5106,7 @@ it("keeps test results when a concurrent check writes generated inputs", () => {
 
   const repeat = project.run("");
   expect(repeat.status, repeat.stdout + repeat.stderr).toBe(0);
-  // Where groups run uncached, the group runs again.
-  expect(repeat.stdout).toContain(cachesOnHost ? "cache hit, replaying" : "pass  test (1 files)");
+  expect(repeat.stdout).toContain("cache hit, replaying");
 });
 
 it("discards test results when an ignored runtime input changes", () => {
@@ -5230,8 +5214,7 @@ it("discards test results recorded while HEAD moved, and replays them at a commi
   project.git("commit", "-m", "unread change");
   const rebased = project.run();
   expect(rebased.status, rebased.stdout + rebased.stderr).toBe(0);
-  // Where groups run uncached, the group runs again.
-  expect(rebased.stdout).toContain(cachesOnHost ? "cache hit, replaying" : "pass  test (1 files)");
+  expect(rebased.stdout).toContain("cache hit, replaying");
 });
 
 // Each case reads the checkout's Git from a test, with `root` the checkout and `other` a folder
@@ -5627,7 +5610,7 @@ it("surfaces slow passing tests in check:changed summary across cached runs and 
   NodeFS.rmSync(NodePath.join(project.root, "node_modules/.cache/check-changed.json"));
   const testCacheReplay = project.run("");
   expect(testCacheReplay.status, testCacheReplay.stdout + testCacheReplay.stderr).toBe(0);
-  if (cachesOnHost) expect(testCacheReplay.stdout).toContain("cache hit, replaying");
+  expect(testCacheReplay.stdout).toContain("cache hit, replaying");
   expect(testCacheReplay.stdout).toContain(
     "fixture.test.ts :: takes over 25 percent of timeout (3.00s / 10.00s, 30%)",
   );

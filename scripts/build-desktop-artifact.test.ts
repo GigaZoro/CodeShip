@@ -2815,3 +2815,42 @@ it.effect.skipIf(!symlinksSupported)("preserves relative links when replacing di
     assert.equal(yield* fs.readFileString(path.join(output, app, "Current")), "rebuilt-app");
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+// The release bundles these entry points for runners that install no node_modules, so whatever
+// build-desktop-artifact.ts reaches statically (literal dynamic imports included) must bundle.
+it("bundles every verification script the release workflow builds", async () => {
+  const { build } = await import("esbuild");
+  const workflow = await import("node:fs/promises").then((fs) =>
+    fs.readFile(
+      NodePath.join(import.meta.dirname, "../.github/workflows/release-desktop.yml"),
+      "utf8",
+    ),
+  );
+  const entryPoints = [...workflow.matchAll(/"\$esbuild" (scripts\/[\w.-]+\.ts) --bundle/g)].map(
+    ([, entry]) => entry!,
+  );
+  assert.includeMembers(entryPoints, [
+    "scripts/verify-windows-desktop-artifact.ts",
+    "scripts/smoke-cli-archive.ts",
+  ]);
+  for (const entry of entryPoints) {
+    const result = await build({
+      absWorkingDir: NodePath.join(import.meta.dirname, ".."),
+      entryPoints: [entry],
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      target: "node24",
+      define: { "import.meta.main": "false" },
+      write: false,
+      logLevel: "silent",
+    }).catch((error: { readonly errors?: ReadonlyArray<{ readonly text: string }> }) => ({
+      errors: error.errors ?? [{ text: String(error) }],
+    }));
+    assert.deepEqual(
+      result.errors.map((message) => message.text),
+      [],
+      entry,
+    );
+  }
+});

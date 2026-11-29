@@ -62,6 +62,7 @@ import {
   findUnpackedAppDir,
   readUnsignedAppManifest,
   sha256File,
+  resolveElectronBuilderTargetAddedFiles,
   verifySignedAppAgainstManifest,
   writeUnsignedAppManifest,
 } from "./lib/desktop-stage-manifest.ts";
@@ -4856,8 +4857,10 @@ const packageDesktopApp = Effect.fn("packageDesktopApp")(function* (
         ),
       }
     : undefined;
+  // Outside the app dir: electron-builder packs everything there into app.asar, which the
+  // signed-app check compares with the stage manifest.
   const macEntitlementsPath = macPasskeySigning
-    ? path.join(stageAppDir, "entitlements.mac.plist")
+    ? path.join(stageRoot, "entitlements.mac.plist")
     : undefined;
   let macWebAuthn: MacWebAuthnEntitlements | undefined;
   if (macPasskeySigning && macEntitlementsPath) {
@@ -4980,6 +4983,10 @@ const packageDesktopApp = Effect.fn("packageDesktopApp")(function* (
         (options.platform === "mac" || options.platform === "win") &&
         buildConfig.publish !== null &&
         options.target !== "dir",
+      targetAddedFiles: yield* resolveElectronBuilderTargetAddedFiles({
+        platform: options.platform,
+        buildConfig,
+      }),
       ...(expectedProvisioningProfileSha256 === undefined
         ? {}
         : { expectedProvisioningProfileSha256 }),

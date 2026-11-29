@@ -184,14 +184,13 @@ describe("ManagedTunnelLimits", () => {
   it.effect("counts each allocation by its tunnel and link state", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
       const pg = yield* Effect.acquireRelease(
         Effect.promise(() => PGlite.create()),
         (client) => Effect.promise(() => client.close()),
       );
-      const path = yield* Path.Path;
-      const migrationsDir = yield* path.fromFileUrl(
-        new URL("../../migrations/postgres/", import.meta.url),
-      );
+      // A URL pathname is `/C:/...` on Windows; fromFileUrl yields a path the OS accepts.
+      const migrationsDir = `${yield* path.fromFileUrl(new URL("../../migrations/postgres/", import.meta.url))}/`;
       const migrations = (yield* fs.readDirectory(migrationsDir)).toSorted();
       const applyMigrations = (names: ReadonlyArray<string>) =>
         Effect.forEach(names, (name) =>

@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - The commands under test are real processes, watched through the files they leave.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -777,7 +778,23 @@ const cancellationOf = (threadId: ThreadId, taskId: string) =>
  * Starts a child that writes `ready` once it can note a stop signal, and `stopped` on one. It ends
  * once the test's folder is gone, since the cleanup leaves alone a group the runner let go.
  */
-const STOP_NOTING_CHILD = `sh -c 'trap "echo > stopped; exit 0" TERM; echo > ready; while [ -e ready ]; do sleep 1; done' &`;
+const STOP_NOTING_CHILD = `sh -c 'exec 9>child-alive; trap "echo > stopped; exit 0" TERM; echo > ready; while [ -e ready ]; do sleep 1; done' &`;
+
+/**
+ * Call before the command starts; the effect it returns resolves once the stop-noting child has
+ * exited. Delivery of a stop can come first: without the holder, the runner lets the group go
+ * when its wrapper ends, which can be before the child's trap has run.
+ */
+const watchStopNotingChild = (workspace: string) =>
+  Effect.gen(function* () {
+    const pipe = NodePath.join(workspace, "child-alive");
+    NodeChildProcess.execFileSync("mkfifo", [pipe]);
+    // `cat` reads end of file once the child and its `sleep`, which hold the pipe, have exited.
+    const reader = NodeChildProcess.spawn("cat", [pipe], { stdio: "ignore" });
+    const exited = NodeEvents.EventEmitter.once(reader, "exit");
+    yield* Effect.addFinalizer(() => Effect.sync(() => reader.kill("SIGKILL")));
+    return Effect.promise(() => exited);
+  });
 /** Polls until the test writes `go`, or exits once teardown removes the workspace. */
 const WAIT_FOR_GO = 'until [ -e go ]; do [ -d "$PWD" ] || exit 0; sleep 0.05; done';
 /** Once `go` exists it kills its wrapper, leaving no exit status, then writes `orphaned`. */
@@ -1157,6 +1174,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     it.effect("still stops a command after a step of the wall clock moved what ps reports", () =>
       Effect.gen(function* () {
         const chat = yield* liveChat("command-clock-step");
+        const childExited = yield* watchStopNotingChild(chat.workspace);
         const started = yield* withServer((runner) =>
           runner.run(callerOf(chat.threadId), keyed({ command: `${STOP_NOTING_CHILD} wait` })),
         );
@@ -1184,8 +1202,9 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
                 : processRunner.run(input),
           }),
         );
-        assert.isTrue(NodeFS.existsSync(NodePath.join(chat.workspace, "stopped")));
         assert.equal((yield* commandRow(started.taskId))?.status, "stopped");
+        yield* childExited;
+        assert.isTrue(NodeFS.existsSync(NodePath.join(chat.workspace, "stopped")));
       }),
     );
 
@@ -2044,6 +2063,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       () =>
         Effect.gen(function* () {
           const chat = yield* liveChat("command-boot-clock-step");
+          const childExited = yield* watchStopNotingChild(chat.workspace);
           const ready = awaitFile(NodePath.join(chat.workspace, "ready"));
           const started = yield* withServer((runner) =>
             runner.run(callerOf(chat.threadId), keyed({ command: `${STOP_NOTING_CHILD} wait` })),
@@ -2076,14 +2096,16 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
               }),
             ),
           );
-          assert.isTrue(NodeFS.existsSync(NodePath.join(chat.workspace, "stopped")));
           assert.equal((yield* commandRow(started.taskId))?.status, "stopped");
+          yield* childExited;
+          assert.isTrue(NodeFS.existsSync(NodePath.join(chat.workspace, "stopped")));
         }),
     );
 
     it.effect("still stops a command recorded with its start time, as before boot identities", () =>
       Effect.gen(function* () {
         const chat = yield* liveChat("command-time-identity");
+        const childExited = yield* watchStopNotingChild(chat.workspace);
         const ready = awaitFile(NodePath.join(chat.workspace, "ready"));
         const started = yield* withServer((runner) =>
           runner.run(callerOf(chat.threadId), keyed({ command: `${STOP_NOTING_CHILD} wait` })),
@@ -2107,8 +2129,9 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           ),
         );
 
-        assert.isTrue(NodeFS.existsSync(NodePath.join(chat.workspace, "stopped")));
         assert.equal((yield* commandRow(started.taskId))?.status, "stopped");
+        yield* childExited;
+        assert.isTrue(NodeFS.existsSync(NodePath.join(chat.workspace, "stopped")));
       }),
     );
   });
