@@ -1,3 +1,7 @@
+## 2026-11-29 — More desktop, mobile and server tests pass on Windows
+
+- For people who work on T3.CodeShip: the remaining desktop, mobile and server tests that failed on Windows now pass there, and cases that need file symlinks are skipped when Windows cannot create them. A new test checks that an agent installed with `uvx` is found when `uv` lists its package under an equivalent spelling.
+
 ## 2026-11-29 — Windows checks no longer time out on worktree and session-host tests
 
 - Maintainers: `check:changed` runs each cached test group with only the environment variables it lists, and that list left out Windows' `PSModulePath`. Without it, Windows PowerShell takes about 20 seconds instead of a quarter of one to load a module (`Add-Type`, the CIM cmdlets), so the storage-cleanup, session-host recovery and parallel-worktree tests timed out inspecting worktrees and ending process trees whenever a landing selected them. Cached test groups, in `check:changed` and `test:cached`, now get `PSModulePath`.
