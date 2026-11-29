@@ -2307,15 +2307,52 @@ it.effect("thread.auto-settle of an agent-started chat rechecks its clean finish
         agentStarted: true,
       });
 
-    // The chat it launched fails without touching the launcher's own record.
-    yield* writeRun(launchedThreadId, 1, "failed");
+    // The chat it launched finishes but stays active, without touching the launcher's own record.
+    yield* writeRun(launchedThreadId, 1, "completed");
     const held = yield* settle("held").pipe(Effect.flip);
     assert.instanceOf(held, Orchestrator.OrchestratorDispatchError);
     assert.isNull((yield* projections.getThread(launcherThreadId)).settledOverride);
 
-    yield* writeRun(launchedThreadId, 2, "completed");
+    yield* orchestrator.dispatch({
+      type: "thread.settle",
+      commandId: CommandId.make("agent-started-settle:launched"),
+      threadId: launchedThreadId,
+    });
     yield* settle("clean");
     assert.equal((yield* projections.getThread(launcherThreadId)).settledOverride, "settled");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("thread.create keeps launchedFrom only for an agent's own launch", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const launchedFrom = { threadId: ThreadId.make("thread:launch-origin") };
+    const create = (name: string, createdBy: "user" | "agent") =>
+      orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create-launched:${name}`),
+        threadId: ThreadId.make(`thread:launched:${name}`),
+        projectId: ProjectId.make("project:launched"),
+        title: name,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy,
+        creationSource: createdBy === "agent" ? "mcp" : "web",
+        launchedFrom,
+      });
+    yield* create("user", "user");
+    yield* create("agent", "agent");
+    assert.isUndefined(
+      (yield* projections.getThread(ThreadId.make("thread:launched:user"))).launchedFrom,
+    );
+    assert.deepEqual(
+      (yield* projections.getThread(ThreadId.make("thread:launched:agent"))).launchedFrom,
+      launchedFrom,
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 

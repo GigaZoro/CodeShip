@@ -175,10 +175,11 @@ export function dropExpiredHolds<K>(holds: Map<K, number>, nowMs: number): void 
 
 /** The fields the inactivity and pull request rules read; delegated children add their parent's. */
 type AgentStartedOnlyFields =
+  | "hasPersonWrittenMessage"
   | "startedByScheduledTask"
   | "hasPendingScheduledWork"
   | "hasScheduledFollowUp"
-  | "hasUnfinishedLaunchedChat";
+  | "hasActiveLaunchedChat";
 type SettlementRuleThread = Omit<
   ProjectionStore.ProjectionSettlementCandidate,
   "parentWorktreePath" | "parentResultAt" | "parentResultKey" | AgentStartedOnlyFields
@@ -537,7 +538,7 @@ export const make = Effect.gen(function* () {
         ? "keep-for-delegator"
         : !opensPullRequests
           ? "keep-worktree-active"
-          : thread.latestUserAuthoredMessageAt !== null
+          : thread.hasPersonWrittenMessage
             ? "open-pull-request"
             : "keep-thread-active";
       return yield* checkUnmergedWork(thread, cwd, action, nowMs).pipe(

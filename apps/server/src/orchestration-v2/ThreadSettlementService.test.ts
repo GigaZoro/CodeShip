@@ -69,13 +69,14 @@ type SettlementShell = OrchestrationV2ThreadShell &
   Pick<
     ProjectionStore.ProjectionSettlementCandidate,
     | "latestUserAuthoredMessageAt"
+    | "hasPersonWrittenMessage"
     | "startedByScheduledTask"
     | "hasPendingScheduledWork"
     | "parentWorktreePath"
     | "parentResultAt"
     | "parentResultKey"
     | "hasScheduledFollowUp"
-    | "hasUnfinishedLaunchedChat"
+    | "hasActiveLaunchedChat"
   >;
 
 function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
@@ -116,13 +117,14 @@ function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
     latestRunCompletedAt: null,
     latestUserMessageAt: null,
     latestUserAuthoredMessageAt: overrides.latestUserMessageAt ?? null,
+    hasPersonWrittenMessage: (overrides.latestUserMessageAt ?? null) !== null,
     startedByScheduledTask: false,
     hasPendingScheduledWork: false,
     parentWorktreePath: null,
     parentResultAt: null,
     parentResultKey: null,
     hasScheduledFollowUp: false,
-    hasUnfinishedLaunchedChat: false,
+    hasActiveLaunchedChat: false,
     createdAt: at(-30 * DAY_MS),
     updatedAt: at(-10 * DAY_MS),
     archivedAt: null,
@@ -271,12 +273,12 @@ describe("resolveAutoSettlementAt", () => {
       ).toBeNull();
       for (const changes of [
         { startedByScheduledTask: false, launchedFrom: undefined },
-        { latestUserAuthoredMessageAt: at(-5) },
+        { hasPersonWrittenMessage: true },
         { status: "failed" as const },
         { hasPendingScheduledWork: true },
         { rollbackFailure: { requestId: CommandId.make("rollback"), message: "Restore failed" } },
         { hasScheduledFollowUp: true },
-        { hasUnfinishedLaunchedChat: true },
+        { hasActiveLaunchedChat: true },
         {
           delegatedFrom: {
             environmentId: EnvironmentId.make("remote"),
@@ -1097,6 +1099,46 @@ describe("ThreadSettlementServiceV2 worker", () => {
     ),
   );
 
+  it.effect(
+    "settles a clean launched chat as agent-started and holds one with an active chat",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const launched = {
+            launchedFrom: { threadId: ThreadId.make("launcher") },
+            status: "completed" as const,
+            latestRunCompletedAt: DateTime.makeUnsafe("2026-08-20T00:00:00.000Z"),
+            latestUserMessageAt: null,
+          };
+          const clean = makeThread("launched-clean", launched);
+          const holding = makeThread("launched-holding", {
+            ...launched,
+            hasActiveLaunchedChat: true,
+          });
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([clean, holding]),
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              sidebarAutoSettleAfterDays: null,
+              sidebarAutoSettleOnMerge: false,
+              sidebarAutoSettleScheduledThreads: true,
+            },
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            expect(
+              (yield* Ref.get(fixture.commands)).map((command) => [
+                command.threadId,
+                command.agentStarted,
+              ]),
+            ).toEqual([[clean.id, true]]);
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+      ),
+  );
+
   it.effect("opens a pull request for unmerged worktree work instead of settling it", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1140,7 +1182,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
             branch: "feature",
             worktreePath: "/worktrees/feature",
             ...(testCase.name === "nobody wrote" || testCase.name === "subagent"
-              ? { latestUserAuthoredMessageAt: null }
+              ? { hasPersonWrittenMessage: false }
               : {}),
             ...(testCase.name === "subagent"
               ? {
@@ -1671,7 +1713,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
             branch: "feature",
             worktreePath: "/worktrees/feature",
             updatedAt: DateTime.makeUnsafe("2026-08-19T00:00:00.000Z"),
-            latestUserAuthoredMessageAt: null,
+            hasPersonWrittenMessage: false,
           });
           const written = makeThread("shared-written", {
             branch: "feature",
@@ -1717,7 +1759,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
         const thread = makeThread("unwritten-held", {
           branch: "feature",
           worktreePath: "/worktrees/feature",
-          latestUserAuthoredMessageAt: null,
+          hasPersonWrittenMessage: false,
         });
         const lookups: Array<Parameters<GitManager.GitManager["Service"]["branchPullRequest"]>[1]> =
           [];
@@ -1880,7 +1922,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
         status: "completed",
         parentResultAt: resultAt,
         parentResultKey: `task:${id}:hash`,
-        latestUserAuthoredMessageAt: null,
+        hasPersonWrittenMessage: false,
         ...overrides,
       });
     const delivered = child("delivered");

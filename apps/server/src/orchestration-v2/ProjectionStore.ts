@@ -305,8 +305,9 @@ export type ProjectionSettlementCandidate = Pick<
     OrchestrationV2AppThread,
     "lastSnoozeWakeAt" | "launchedFrom" | "delegatedFrom" | "rollbackFailure"
   > & {
-    /** The last message a person typed in a client; null when nobody ever wrote in the thread. */
     readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
+    /** A person typed a message in a client; imports and server or scheduled prompts do not count. */
+    readonly hasPersonWrittenMessage: boolean;
     readonly startedByScheduledTask: boolean;
     readonly hasPendingScheduledWork: boolean;
     /** The parent's worktree, which a subagent or side chat working in it leaves to the parent. */
@@ -317,8 +318,8 @@ export type ProjectionSettlementCandidate = Pick<
     readonly parentResultKey: string | null;
     /** An enabled scheduled task will post into this thread again. */
     readonly hasScheduledFollowUp: boolean;
-    /** A chat this thread launched is still working, waiting on a person, or failed. */
-    readonly hasUnfinishedLaunchedChat: boolean;
+    /** A chat this thread launched is still unsettled, so it still shows among active chats. */
+    readonly hasActiveLaunchedChat: boolean;
   };
 
 const ProjectionCheckpointContext = Schema.Struct({
@@ -1364,6 +1365,7 @@ type SettlementThreadRow = Pick<
   | "latest_user_authored_message_at"
 > & {
   readonly started_by_scheduled_task: number | null;
+  readonly has_person_written_message: number;
   readonly has_pending_scheduled_work: number;
   readonly parent_worktree_path: string | null;
   readonly parent_result_at: string | null;
@@ -7852,19 +7854,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_message_at,
-              -- Mirrors typedByPersonInClient: server recoveries, reviews and answers carry createdBy
-              -- user too, and a scheduled run's prompt carries its task's creator.
               (
                 SELECT message.updated_at
                 FROM orchestration_v2_projection_messages message
                 WHERE message.thread_id = t.thread_id AND message.role = 'user'
                   AND json_extract(message.payload_json, '$.createdBy') = 'user'
-                  AND json_extract(message.payload_json, '$.creationSource') IN ('web', 'mobile')
-                  AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
                   AND NOT ${isIdleCompactionMessage("message")}
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_authored_message_at,
+              -- Mirrors typedByPersonInClient: server recoveries, reviews and answers carry createdBy
+              -- user too, and a scheduled run's prompt carries its task's creator.
+              EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_messages message
+                WHERE message.thread_id = t.thread_id AND message.role = 'user'
+                  AND json_extract(message.payload_json, '$.createdBy') = 'user'
+                  AND json_extract(message.payload_json, '$.creationSource') IN ('web', 'mobile')
+                  AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
+              ) AS has_person_written_message,
               (
                 SELECT json_type(message.payload_json, '$.scheduledTaskId') IS 'text'
                   OR message.message_id GLOB 'scheduled-task-message:*'
@@ -7954,32 +7961,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             const followUpThreadIds = new Set(
               (yield* sql<{ readonly thread_id: string }>`
                 SELECT DISTINCT thread_id FROM scheduled_tasks
-                WHERE enabled = 1 AND next_run_at IS NOT NULL AND thread_id IS NOT NULL
+                WHERE enabled = 1 AND next_run_at IS NOT NULL
+                  AND ${threadId === undefined ? sql`thread_id IS NOT NULL` : sql`thread_id = ${threadId}`}
               `).map((row) => row.thread_id),
             );
-            const unfinishedLauncherIds = new Set(
+            // The first two terms match orchestration_v2_projection_threads_launched_from_idx.
+            const activeLauncherIds = new Set(
               (yield* sql<{ readonly launcher_id: string }>`
                 SELECT DISTINCT json_extract(child.payload_json, '$.launchedFrom.threadId') AS launcher_id
                 FROM orchestration_v2_projection_threads child
                 WHERE child.deleted_at IS NULL
-                  AND json_type(child.payload_json, '$.launchedFrom.threadId') = 'text'
+                  AND json_extract(child.payload_json, '$.launchedFrom.threadId') IS NOT NULL
+                  ${threadId === undefined ? sql`` : sql`AND json_extract(child.payload_json, '$.launchedFrom.threadId') = ${threadId}`}
                   AND json_extract(child.payload_json, '$.archivedAt') IS NULL
                   AND json_extract(child.payload_json, '$.settledOverride') IS NOT 'settled'
-                  AND (
-                    EXISTS (
-                      SELECT 1 FROM orchestration_v2_projection_runs run
-                      WHERE run.thread_id = child.thread_id
-                        AND run.status IN ('preparing', 'queued', 'starting', 'running', 'waiting')
-                    ) OR EXISTS (
-                      SELECT 1 FROM orchestration_v2_projection_runtime_requests request
-                      WHERE request.thread_id = child.thread_id AND request.status = 'pending'
-                    ) OR (
-                      SELECT latest.status FROM orchestration_v2_projection_runs latest
-                      WHERE latest.thread_id = child.thread_id
-                      ORDER BY latest.ordinal DESC, latest.run_id DESC
-                      LIMIT 1
-                    ) IN ('failed', 'interrupted')
-                  )
               `).map((row) => row.launcher_id),
             );
             const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
@@ -8022,6 +8017,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     row.latest_user_authored_message_at === null
                       ? null
                       : DateTime.makeUnsafe(row.latest_user_authored_message_at),
+                  hasPersonWrittenMessage: row.has_person_written_message === 1,
                   startedByScheduledTask: row.started_by_scheduled_task === 1,
                   hasPendingScheduledWork: row.has_pending_scheduled_work === 1,
                   parentWorktreePath: row.parent_worktree_path,
@@ -8034,7 +8030,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                       ? null
                       : `${row.parent_result_task_id}:${row.parent_result_at ?? ""}:${row.parent_result_text.length}:${Hash.string(row.parent_result_text)}`,
                   hasScheduledFollowUp: followUpThreadIds.has(row.thread_id),
-                  hasUnfinishedLaunchedChat: unfinishedLauncherIds.has(row.thread_id),
+                  hasActiveLaunchedChat: activeLauncherIds.has(row.thread_id),
                   activityRunStatus: null,
                   activityRunStartedAt: null,
                   pendingRuntimeRequest: null,

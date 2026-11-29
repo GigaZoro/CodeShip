@@ -162,7 +162,7 @@ The choice is saved on the environment, so every device connected to it shows th
 
 CodeShip automatically settles chats that a scheduled task or another chat's agent started, once
 the run succeeds and nothing is pending: no queued work, failed restore, upcoming scheduled run in
-that chat, or chat it launched that is still working, waiting on you, or failed. A chat you write
+that chat, or chat it launched that is still in your active list. A chat you write
 in becomes yours and stays in the active list. To keep all of these chats after completion, turn
 off **Auto-settle finished threads an agent started** under **Settings → Threads → Auto-settle**.
 

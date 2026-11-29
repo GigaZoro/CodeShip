@@ -283,7 +283,8 @@ it.effect(
               startedByScheduledTask: candidate.startedByScheduledTask,
               hasPendingScheduledWork: candidate.hasPendingScheduledWork,
               hasScheduledFollowUp: candidate.hasScheduledFollowUp,
-              hasUnfinishedLaunchedChat: candidate.hasUnfinishedLaunchedChat,
+              hasActiveLaunchedChat: candidate.hasActiveLaunchedChat,
+              hasPersonWrittenMessage: candidate.hasPersonWrittenMessage,
             },
           }),
         );
@@ -407,15 +408,12 @@ it.effect("sql: only a message a person typed counts as written, and claims a sc
         autoSettleAgentStartedThreads: true,
       }),
     );
-    assert.isNull((yield* candidate).latestUserAuthoredMessageAt);
+    assert.isFalse((yield* candidate).hasPersonWrittenMessage);
     assert.isNotNull(yield* settlesAsScheduled);
 
     // A person replying claims the scheduled run's chat.
     yield* message("typed", { createdBy: "user", creationSource: "mobile" });
-    assert.equal(
-      DateTime.formatIso((yield* candidate).latestUserAuthoredMessageAt!),
-      DateTime.formatIso(now),
-    );
+    assert.isTrue((yield* candidate).hasPersonWrittenMessage);
     assert.isNull(yield* settlesAsScheduled);
   }).pipe(Effect.provide(layerSql)),
 );
@@ -652,24 +650,47 @@ it.effect(
     }).pipe(Effect.provide(layerSql)),
 );
 
-it.effect("sql: a scheduled follow-up or an unfinished launched chat holds its chat", () =>
+it.effect("sql: a scheduled follow-up or a launched chat still active holds its chat", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const sql = yield* SqlClient.SqlClient;
-    const launcherId = yield* createThread("launcher");
-    yield* createRun(launcherId);
-    const launchedId = yield* createThread("launched", {
-      launchedFrom: { threadId: launcherId },
+    const launchedChild = Effect.fn(function* (
+      name: string,
+      overrides: Partial<OrchestrationV2AppThread>,
+    ) {
+      const launcherId = yield* createThread(`launcher-${name}`);
+      yield* createRun(launcherId);
+      const launchedId = yield* createThread(`launched-${name}`, {
+        launchedFrom: { threadId: launcherId },
+        ...overrides,
+      });
+      yield* createRun(launchedId, "completed");
+      return launcherId;
     });
-    yield* createRun(launchedId, "failed");
+    const launcherId = yield* launchedChild("active", {});
+    const settledLauncherId = yield* launchedChild("settled", {
+      settledOverride: "settled",
+      settledAt: old,
+    });
+    const archivedLauncherId = yield* launchedChild("archived", { archivedAt: old });
+    const deletedLauncherId = yield* launchedChild("deleted", { deletedAt: old });
     const candidate = Effect.map(store.getSettlementCandidates(launcherId), ([found]) => found!);
     assert.include(yield* candidate, {
       hasScheduledFollowUp: false,
-      hasUnfinishedLaunchedChat: true,
+      hasActiveLaunchedChat: true,
     });
-
-    yield* createRun(launchedId, "completed", 2);
-    assert.isFalse((yield* candidate).hasUnfinishedLaunchedChat);
+    const all = new Map(
+      (yield* store.getSettlementCandidates()).map((thread) => [
+        thread.id,
+        thread.hasActiveLaunchedChat,
+      ]),
+    );
+    assert.deepEqual(
+      [launcherId, settledLauncherId, archivedLauncherId, deletedLauncherId].map((id) =>
+        all.get(id),
+      ),
+      [true, false, false, false],
+    );
 
     const addTask = (taskId: string, enabled: number, nextRunAt: string | null) => sql`
       INSERT INTO scheduled_tasks (
