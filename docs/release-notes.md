@@ -1,3 +1,8 @@
+## 2026-11-30 — The repo cap counts landing units, not chats
+
+- An implementation chat delegated with `delegate_task` from a chat that already holds a repository slot now shares that slot instead of taking its own, for up to 3 such children; a 4th child takes a slot of its own. A chat and its sharing children count as one landing unit in `orchestrator_capabilities`' `activeImplementationThreadsByRepo`, and memory admission still applies to each child.
+- Implementation children of a landing chat only commit: `t3_command_run` refuses their `landing-turn.cjs land`, `land-rebased` and `push` with the new `landing_not_allowed` error, and the landing chat lands their work.
+
 ## 2026-11-30 — Landings renumber a branch's new migration when main took its number
 
 - Maintainers: when two branches each add the next server migration, the one that lands second no longer fails its landing on the conflict in `Migrations.ts`. The landing renumbers its new migrations after main's last one, renaming their files and updating the imports, registry entries and their tests' `toMigrationInclusive`, then reports `renumbered migration 127 -> 128` and goes on. Any other conflict in that file still stops the landing.

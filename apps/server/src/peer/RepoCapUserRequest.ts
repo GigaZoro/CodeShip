@@ -82,9 +82,13 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
   readonly projections: Option.Option<ProjectionStore.ProjectionStoreV2["Service"]>;
   readonly projectId: ProjectId;
   readonly requestedCount?: number;
+  readonly delegatingThreadId?: ThreadId;
   readonly caller: ShellOrigin | undefined;
   readonly runId: RunId | null;
-  readonly use: (bypass: "user_requested" | undefined) => Effect.Effect<A, E, R>;
+  readonly use: (
+    bypass: "user_requested" | undefined,
+    decision?: RepoConcurrencyAdmission.RepoConcurrencyDecision,
+  ) => Effect.Effect<A, E, R>;
 }): Effect.Effect<A, E | OrchestratorMcpFailure, R> =>
   Effect.suspend(() => {
     // Only the admission's own refusal falls back; a cap failure from inside `use` is its own.
@@ -93,9 +97,12 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
       admission: input.admission,
       projectId: input.projectId,
       ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
-      use: () => {
+      ...(input.delegatingThreadId === undefined
+        ? {}
+        : { delegatingThreadId: input.delegatingThreadId }),
+      use: (decision) => {
         admitted = true;
-        return input.use(undefined);
+        return input.use(undefined, decision);
       },
     }).pipe(
       Effect.catchIf(

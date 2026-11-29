@@ -1694,6 +1694,8 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "repo_capacity_full",
       /** A thread whose intent holds no repository slot asked to land or run check:changed. */
       "passive_intent_cannot_land",
+      /** The calling thread may not take main's landing turn, such as a child whose landing chat lands its work. */
+      "landing_not_allowed",
       /** A fourth review round of one part of a change, refused until it is re-planned or split. */
       "review_round_limit",
       /** Auto mode is off where the thread would start, or its provider has no enabled account there. */

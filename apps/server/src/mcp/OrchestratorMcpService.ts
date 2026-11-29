@@ -4117,9 +4117,10 @@ const make = Effect.gen(function* () {
         !isPlanInteractionMode;
       const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(function* (
         repoCapBypass: RepoCapBypass | undefined,
+        sharesParentSlot = false,
       ) {
         if (explicitEnvironmentId !== undefined) {
-          return yield* delegateToEnvironment(explicitEnvironmentId);
+          return { taskId: yield* delegateToEnvironment(explicitEnvironmentId) };
         }
         const providers = yield* loadProviders;
         const committedThread = isRetryOfAcceptedDelegation
@@ -4140,7 +4141,9 @@ const make = Effect.gen(function* () {
             ? yield* delegatedTaskRoleSelection(input)
             : undefined;
         // A person's request passed this machine's cap; another machine's cap never saw it.
+        // A child sharing its landing chat's slot is free only on that chat's machine.
         const automaticEnvironmentId =
+          !sharesParentSlot &&
           original === undefined &&
           !isRetryOfAcceptedDelegation &&
           repoCapBypass !== "user_requested" &&
@@ -4169,7 +4172,7 @@ const make = Effect.gen(function* () {
               })
             : undefined;
         if (automaticEnvironmentId !== undefined) {
-          return yield* delegateToEnvironment(automaticEnvironmentId);
+          return { taskId: yield* delegateToEnvironment(automaticEnvironmentId) };
         }
         // The child runs in its own project, so that project's accounts and Auto settings apply.
         const projectId = foreignProjectId ?? parent.thread.projectId;
@@ -4655,21 +4658,22 @@ const make = Effect.gen(function* () {
           (stored) =>
             stored.event.type === "run.created" && stored.event.threadId === childThreadId,
         );
-        if (
+        // The child's preparing run already counts against the repo cap, so its checkout is
+        // prepared after the admission reservation ends rather than counted twice meanwhile.
+        const prepareChildRun =
           childThreadId !== null &&
           childRunEvent?.event.type === "run.created" &&
           childRunEvent.event.payload.workspacePreparation !== undefined
-        ) {
-          yield* threadLaunch.prepareRun({
-            commandId,
-            threadId: childThreadId,
-            runId: childRunEvent.event.payload.id,
-          });
-        }
-        return taskId;
+            ? threadLaunch.prepareRun({
+                commandId,
+                threadId: childThreadId,
+                runId: childRunEvent.event.payload.id,
+              })
+            : undefined;
+        return { taskId, prepareChildRun };
       });
 
-      const taskId = !needsRepoSlot
+      const { taskId, prepareChildRun } = !needsRepoSlot
         ? yield* dispatchDelegation(undefined)
         : input.capExemption !== undefined
           ? yield* dispatchDelegation(input.capExemption)
@@ -4677,10 +4681,16 @@ const make = Effect.gen(function* () {
               admission: repoConcurrencyAdmission,
               projections,
               projectId: input.target?.projectId ?? parent.thread.projectId,
+              // A child on another machine is counted there, apart from its parent's unit.
+              ...(explicitEnvironmentId === undefined
+                ? { delegatingThreadId: parent.thread.id }
+                : {}),
               caller: parent.thread,
               runId: parentRun.id,
-              use: dispatchDelegation,
+              use: (bypass, decision) =>
+                dispatchDelegation(bypass, decision?.sharesSlotOf !== undefined),
             });
+      if (prepareChildRun !== undefined) yield* prepareChildRun;
 
       if (input.mode !== "wait") {
         return yield* readTask(scope, taskId, false, parentRun);

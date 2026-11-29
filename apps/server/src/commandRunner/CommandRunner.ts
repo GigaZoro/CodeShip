@@ -62,6 +62,7 @@ import * as PortScanner from "../preview/PortScanner.ts";
 import { escapePowerShellStringLiteral } from "../process/externalLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as MachinePlacement from "../peer/MachinePlacement.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as CpuAdmission from "../resourceTelemetry/CpuAdmission.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
@@ -2767,6 +2768,17 @@ const make = Effect.gen(function* () {
           "Commands require an active run owned by this MCP provider session.",
         );
       }
+      const landingRefusal = yield* MachinePlacement.landingTurnRefusal(
+        parent.thread,
+        input.command,
+        (threadId) =>
+          threads.getThreadRecords(threadId, []).pipe(
+            Effect.map((projection) => projection.thread),
+            Effect.orElseSucceed(() => null),
+          ),
+      );
+      if (landingRefusal !== undefined)
+        return yield* failure("landing_not_allowed", landingRefusal);
       if (isNonImplementationThread(parent.thread) && isLandingOrCheckCommand(input.command))
         return yield* failure(
           "passive_intent_cannot_land",

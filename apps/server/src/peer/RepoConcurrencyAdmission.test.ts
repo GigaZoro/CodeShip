@@ -111,6 +111,7 @@ const HOST_SNAPSHOT: HostResourcesSnapshot = {
 
 function makeAdmissionDependencies(input: {
   readonly activeWorkspaces?: ReadonlyArray<ActiveTurnWorkspace>;
+  readonly afterActiveTurnWorkspaces?: Effect.Effect<void>;
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
   readonly awaitingWake?: ReadonlyArray<{
     readonly threadId: ThreadId;
@@ -147,7 +148,11 @@ function makeAdmissionDependencies(input: {
         Effect.succeed(Option.fromUndefinedOr(projectsMap.get(projectId))),
     }),
     Layer.mock(ProjectionStoreV2)({
-      getActiveTurnWorkspaces: () => Effect.succeed(input.activeWorkspaces ?? []),
+      getActiveTurnWorkspaces: () =>
+        Effect.suspend(() => {
+          const snapshot = [...(input.activeWorkspaces ?? [])];
+          return (input.afterActiveTurnWorkspaces ?? Effect.void).pipe(Effect.as(snapshot));
+        }),
       getOpenCommandTasks: Effect.succeed(input.openCommands ?? []),
       getWorktreeThreadsAwaitingWake: () => Effect.succeed(input.awaitingWake ?? []),
       getThread: (threadId) => {
@@ -175,6 +180,7 @@ function makeAdmissionDependencies(input: {
 
 function makeAdmissionLayer(input: {
   readonly activeWorkspaces?: ReadonlyArray<ActiveTurnWorkspace>;
+  readonly afterActiveTurnWorkspaces?: Effect.Effect<void>;
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
   readonly awaitingWake?: ReadonlyArray<{
     readonly threadId: ThreadId;
@@ -1051,6 +1057,473 @@ describe("RepoConcurrencyAdmission.withReservation", () => {
           const r1 = yield* Fiber.join(f1);
           assert.equal(r1.admitted, true);
         }).pipe(Effect.provide(layer));
+      }),
+  );
+});
+
+describe("RepoConcurrencyAdmission landing units", () => {
+  const LAND = "node .github/scripts/landing-turn.cjs land";
+
+  const makeUnitFixture = () => {
+    const threads = new Map<ThreadId, OrchestrationV2AppThread>();
+    const activeWorkspaces: Array<ActiveTurnWorkspace> = [];
+    const addThread = (
+      name: string,
+      parent?: { readonly id: ThreadId; readonly relationship: "subagent" | "fork" },
+    ): ThreadId => {
+      const id = ThreadId.make(`thread:${name}`);
+      threads.set(id, {
+        id,
+        projectId: TARGET_PROJECT_ID,
+        interactionMode: "default",
+        archivedAt: null,
+        lineage: {
+          rootThreadId: id,
+          parentThreadId: parent?.id ?? null,
+          relationshipToParent: parent?.relationship ?? null,
+        },
+      } as unknown as OrchestrationV2AppThread);
+      return id;
+    };
+    const startTurn = (threadId: ThreadId) =>
+      activeWorkspaces.push({ threadId, projectId: TARGET_PROJECT_ID, worktreePath: null });
+    const getThread = (threadId: ThreadId) => Effect.succeed(threads.get(threadId) ?? null);
+    return { threads, activeWorkspaces, addThread, startTurn, getThread };
+  };
+
+  it.effect(
+    "admits 4 landing units of 12 chats, refuses a 5th unit and a 4th child, and refuses a child's land",
+    () =>
+      Effect.gen(function* () {
+        const fixture = makeUnitFixture();
+        const deps = makeAdmissionDependencies(fixture);
+        const fullLayer = Layer.merge(
+          deps,
+          RepoConcurrencyAdmission.layerLive().pipe(Layer.provide(deps)),
+        );
+
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const launch = (name: string, delegatingThreadId?: ThreadId) =>
+            Effect.gen(function* () {
+              const outcome = yield* admission.withReservation(
+                {
+                  projectId: TARGET_PROJECT_ID,
+                  ...(delegatingThreadId === undefined ? {} : { delegatingThreadId }),
+                },
+                (decision) =>
+                  Effect.sync(() => {
+                    const id = fixture.addThread(
+                      name,
+                      delegatingThreadId === undefined
+                        ? undefined
+                        : { id: delegatingThreadId, relationship: "subagent" },
+                    );
+                    fixture.startTurn(id);
+                    return { id, sharesSlotOf: decision.sharesSlotOf };
+                  }),
+              );
+              return outcome;
+            });
+          const admitted = (
+            outcome: RepoConcurrencyAdmission.RepoConcurrencyReservationResult<{
+              readonly id: ThreadId;
+              readonly sharesSlotOf: ThreadId | undefined;
+            }>,
+          ) => {
+            assert.isTrue(outcome.admitted);
+            if (!outcome.admitted) throw new Error("unreachable");
+            return outcome.value;
+          };
+
+          const heads = [];
+          for (const name of ["a", "b", "c", "d"]) {
+            heads.push(admitted(yield* launch(name)).id);
+          }
+          const [a, b, c, d] = heads as [ThreadId, ThreadId, ThreadId, ThreadId];
+          const children: Array<ThreadId> = [];
+          for (const [head, count] of [
+            [a, 3],
+            [b, 3],
+            [c, 1],
+            [d, 1],
+          ] as const) {
+            for (let index = 0; index < count; index++) {
+              const child = admitted(yield* launch(`${head}-child-${index}`, head));
+              assert.equal(child.sharesSlotOf, head);
+              children.push(child.id);
+            }
+          }
+          assert.equal(fixture.activeWorkspaces.length, 12);
+
+          const occupancy = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          assert.equal(occupancy.activeCount, 4);
+
+          const fifthUnit = yield* launch("e");
+          assert.isFalse(fifthUnit.admitted);
+          assert.equal(fifthUnit.decision.activeCount, 4);
+
+          const fourthChildOfA = yield* launch("a-child-3", a);
+          assert.isFalse(fourthChildOfA.admitted);
+
+          // A grandchild joins its landing chat's unit, so it is refused once that unit is full.
+          const grandchildOfB = yield* launch("b-grandchild", children[3]);
+          assert.isFalse(grandchildOfB.admitted);
+
+          const childOfAChild = children[0] as ThreadId;
+          assert.isString(
+            yield* MachinePlacement.landingTurnRefusal(
+              fixture.threads.get(childOfAChild)!,
+              LAND,
+              fixture.getThread,
+            ),
+          );
+          assert.isString(
+            yield* MachinePlacement.landingTurnRefusal(
+              fixture.threads.get(childOfAChild)!,
+              `node .github/scripts/landing-turn.cjs push ${"f".repeat(40)}`,
+              fixture.getThread,
+            ),
+          );
+          assert.isString(
+            yield* MachinePlacement.landingTurnRefusal(
+              fixture.threads.get(childOfAChild)!,
+              `node ".github/scripts/landing-turn.cjs" "land-rebased" --base ${"a".repeat(40)} --head ${"b".repeat(40)}`,
+              fixture.getThread,
+            ),
+          );
+          assert.isString(
+            yield* MachinePlacement.landingTurnRefusal(
+              fixture.threads.get(childOfAChild)!,
+              `${LAND}&&echo landed`,
+              fixture.getThread,
+            ),
+          );
+          for (const split of [
+            "node .github/scripts/landing-turn.cjs 'la''nd'",
+            "node .github/scripts/landing-turn.cjs \\land",
+            "node .github/scripts/landing-turn.cjs \\\n  land",
+          ]) {
+            assert.isString(
+              yield* MachinePlacement.landingTurnRefusal(
+                fixture.threads.get(childOfAChild)!,
+                split,
+                fixture.getThread,
+              ),
+            );
+          }
+          assert.isUndefined(
+            yield* MachinePlacement.landingTurnRefusal(
+              fixture.threads.get(a)!,
+              LAND,
+              fixture.getThread,
+            ),
+          );
+          assert.isUndefined(
+            yield* MachinePlacement.landingTurnRefusal(
+              fixture.threads.get(childOfAChild)!,
+              "git commit -m done",
+              fixture.getThread,
+            ),
+          );
+          const fork = fixture.addThread("a-fork", { id: a, relationship: "fork" });
+          assert.isUndefined(
+            yield* MachinePlacement.landingTurnRefusal(
+              fixture.threads.get(fork)!,
+              LAND,
+              fixture.getThread,
+            ),
+          );
+        }).pipe(Effect.provide(fullLayer));
+      }),
+  );
+
+  it.effect(
+    "wakes a landing chat or its child within the unit's slot, and an unrelated idle chat only with room",
+    () =>
+      Effect.gen(function* () {
+        const fixture = makeUnitFixture();
+        const head = fixture.addThread("head");
+        const running = fixture.addThread("head-child-running", {
+          id: head,
+          relationship: "subagent",
+        });
+        const idleChild = fixture.addThread("head-child-idle", {
+          id: head,
+          relationship: "subagent",
+        });
+        const other = fixture.addThread("other");
+        const idleOther = fixture.addThread("idle-other");
+        fixture.startTurn(running);
+        fixture.startTurn(other);
+        const layer = RepoConcurrencyAdmission.layerLive({ limit: 2 }).pipe(
+          Layer.provide(
+            makeAdmissionDependencies({
+              ...fixture,
+              // `idleOther` waits on nothing, so it holds no slot until it is woken.
+              awaitingWake: [head, idleChild].map((threadId) => ({
+                threadId,
+                projectId: TARGET_PROJECT_ID,
+              })),
+            }),
+          ),
+        );
+
+        const [wakeHead, wakeChild, wakeOther] = yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const wake = (wakeThreadId: ThreadId) =>
+            admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId });
+          return [yield* wake(head), yield* wake(idleChild), yield* wake(idleOther)] as const;
+        }).pipe(Effect.provide(layer));
+
+        assert.deepEqual(
+          [wakeHead.allowed, wakeChild.allowed, wakeOther.allowed],
+          [true, true, false],
+        );
+      }),
+  );
+
+  it.effect("admits concurrent children of one unit only while it has room for them", () =>
+    Effect.gen(function* () {
+      const fixture = makeUnitFixture();
+      const head = fixture.addThread("head");
+      fixture.startTurn(head);
+      for (const name of ["other-1", "other-2", "other-3"]) {
+        fixture.startTurn(fixture.addThread(name));
+      }
+      const layer = makeAdmissionLayer(fixture);
+
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const release = yield* Deferred.make<void>();
+        const held = [];
+        for (let index = 0; index < 3; index++) {
+          const entered = yield* Deferred.make<void>();
+          const fiber = yield* admission
+            .withReservation({ projectId: TARGET_PROJECT_ID, delegatingThreadId: head }, () =>
+              Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+            )
+            .pipe(Effect.forkChild);
+          held.push(fiber);
+          // A refused child finishes without entering, so this fails instead of hanging.
+          const first = yield* Effect.raceFirst(
+            Deferred.await(entered).pipe(Effect.as("entered" as const)),
+            Fiber.join(fiber).pipe(Effect.as("finished" as const)),
+          );
+          assert.equal(first, "entered");
+        }
+
+        const overflow = yield* admission.withReservation(
+          { projectId: TARGET_PROJECT_ID, delegatingThreadId: head },
+          () => Effect.void,
+        );
+        assert.isFalse(overflow.admitted);
+        assert.equal(overflow.decision.activeCount, 4);
+
+        yield* Deferred.succeed(release, undefined);
+        for (const fiber of held) {
+          assert.isTrue((yield* Fiber.join(fiber)).admitted);
+        }
+        const afterRelease = yield* admission.withReservation(
+          { projectId: TARGET_PROJECT_ID, delegatingThreadId: head },
+          (decision) => Effect.succeed(decision.sharesSlotOf),
+        );
+        assert.isTrue(afterRelease.admitted);
+        if (afterRelease.admitted) assert.equal(afterRelease.value, head);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "counts an in-flight shared child once a 4th child of its unit commits first, so a new unit cannot exceed the cap",
+    () =>
+      Effect.gen(function* () {
+        const fixture = makeUnitFixture();
+        const head = fixture.addThread("u1");
+        fixture.startTurn(head);
+        for (const name of ["u1-c1", "u1-c2"]) {
+          fixture.startTurn(fixture.addThread(name, { id: head, relationship: "subagent" }));
+        }
+        fixture.startTurn(fixture.addThread("u2"));
+        fixture.startTurn(fixture.addThread("u3"));
+        const layer = makeAdmissionLayer(fixture);
+
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const entered = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const sharedChild = yield* admission
+            .withReservation({ projectId: TARGET_PROJECT_ID, delegatingThreadId: head }, () =>
+              Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+            )
+            .pipe(Effect.forkChild);
+          const first = yield* Effect.raceFirst(
+            Deferred.await(entered).pipe(Effect.as("entered" as const)),
+            Fiber.join(sharedChild).pipe(Effect.as("finished" as const)),
+          );
+          assert.equal(first, "entered");
+
+          const fourthChild = yield* admission.withReservation(
+            { projectId: TARGET_PROJECT_ID, delegatingThreadId: head },
+            (decision) =>
+              Effect.sync(() => {
+                fixture.startTurn(
+                  fixture.addThread("u1-c4", { id: head, relationship: "subagent" }),
+                );
+                return decision.sharesSlotOf;
+              }),
+          );
+          assert.isTrue(fourthChild.admitted);
+          if (fourthChild.admitted) assert.isUndefined(fourthChild.value);
+
+          const newUnit = yield* admission.withReservation(
+            { projectId: TARGET_PROJECT_ID },
+            () => Effect.void,
+          );
+          assert.isFalse(newUnit.admitted);
+          assert.equal(newUnit.decision.activeCount, 4);
+
+          yield* Deferred.succeed(release, undefined);
+          assert.isTrue((yield* Fiber.join(sharedChild)).admitted);
+          fixture.startTurn(fixture.addThread("u1-c3", { id: head, relationship: "subagent" }));
+          // Four children of one landing chat take two slots.
+          const settled = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          assert.equal(settled.activeCount, 4);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "sees a shared child that commits while the projections are read, so its unit is not overfilled",
+    () =>
+      Effect.gen(function* () {
+        const fixture = makeUnitFixture();
+        const head = fixture.addThread("u1");
+        fixture.startTurn(head);
+        for (const name of ["u1-c1", "u1-c2"]) {
+          fixture.startTurn(fixture.addThread(name, { id: head, relationship: "subagent" }));
+        }
+        for (const name of ["u2", "u3", "u4"]) fixture.startTurn(fixture.addThread(name));
+        const paused = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        let gateArmed = false;
+        const layer = makeAdmissionLayer({
+          ...fixture,
+          afterActiveTurnWorkspaces: Effect.suspend(() => {
+            if (!gateArmed) return Effect.void;
+            gateArmed = false;
+            return Deferred.succeed(paused, undefined).pipe(Effect.andThen(Deferred.await(resume)));
+          }),
+        });
+
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const entered = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const thirdChild = yield* admission
+            .withReservation({ projectId: TARGET_PROJECT_ID, delegatingThreadId: head }, () =>
+              Deferred.succeed(entered, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.andThen(
+                  Effect.sync(() =>
+                    fixture.startTurn(
+                      fixture.addThread("u1-c3", { id: head, relationship: "subagent" }),
+                    ),
+                  ),
+                ),
+              ),
+            )
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(entered);
+
+          gateArmed = true;
+          const fourthChild = yield* admission
+            .withReservation(
+              { projectId: TARGET_PROJECT_ID, delegatingThreadId: head },
+              () => Effect.void,
+            )
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(paused);
+          // The third child commits and releases after the fourth read the projections.
+          yield* Deferred.succeed(release, undefined);
+          assert.isTrue((yield* Fiber.join(thirdChild)).admitted);
+          yield* Deferred.succeed(resume, undefined);
+
+          const fourth = yield* Fiber.join(fourthChild);
+          assert.isFalse(fourth.admitted);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("counts an archived landing chat's in-flight children as units of their own", () =>
+    Effect.gen(function* () {
+      const fixture = makeUnitFixture();
+      const head = fixture.addThread("u1");
+      for (const name of ["u2", "u3", "u4"]) fixture.startTurn(fixture.addThread(name));
+      fixture.startTurn(head);
+      const layer = makeAdmissionLayer(fixture);
+
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const child = yield* admission
+          .withReservation({ projectId: TARGET_PROJECT_ID, delegatingThreadId: head }, () =>
+            Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+          )
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(entered);
+        fixture.threads.set(head, {
+          ...fixture.threads.get(head)!,
+          archivedAt: DateTime.makeUnsafe("2026-11-29T00:00:00Z"),
+        });
+
+        const newUnit = yield* admission.withReservation(
+          { projectId: TARGET_PROJECT_ID },
+          () => Effect.void,
+        );
+        assert.isFalse(newUnit.admitted);
+        assert.equal(newUnit.decision.activeCount, 4);
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(child);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "shares no slot with a landing chat that holds none, and a deleted landing chat lands no child's work",
+    () =>
+      Effect.gen(function* () {
+        const fixture = makeUnitFixture();
+        const idleHead = fixture.addThread("idle");
+        for (const name of ["u1", "u2", "u3", "u4"]) {
+          fixture.startTurn(fixture.addThread(name));
+        }
+        const layer = makeAdmissionLayer(fixture);
+
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const childOfIdle = yield* admission.withReservation(
+            { projectId: TARGET_PROJECT_ID, delegatingThreadId: idleHead },
+            () => Effect.void,
+          );
+          assert.isFalse(childOfIdle.admitted);
+          assert.equal(childOfIdle.decision.activeCount, 4);
+        }).pipe(Effect.provide(layer));
+
+        const deletedHead = fixture.addThread("deleted");
+        fixture.threads.set(deletedHead, {
+          ...fixture.threads.get(deletedHead)!,
+          deletedAt: DateTime.makeUnsafe("2026-11-29T00:00:00Z"),
+        });
+        const orphan = fixture.addThread("orphan", { id: deletedHead, relationship: "subagent" });
+        assert.isUndefined(
+          yield* MachinePlacement.landingTurnRefusal(
+            fixture.threads.get(orphan)!,
+            LAND,
+            fixture.getThread,
+          ),
+        );
       }),
   );
 });
