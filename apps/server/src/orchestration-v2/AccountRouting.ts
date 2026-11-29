@@ -85,6 +85,16 @@ import {
   type EvaluateUsableAllowancesInput,
   type UsableAllowancesResult,
 } from "./AutoQuotaAllowance.ts";
+import {
+  createFreshAutoRotationState,
+  evaluateFreshAutoCandidates,
+  freshAutoLaunchLimit,
+  freshAutoUsageBlock,
+  selectFreshAutoCandidate,
+  type FreshAutoCapabilityRequirements,
+  type FreshAutoEvaluation,
+  type FreshAutoSelectionResult,
+} from "./FreshAutoSelector.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
@@ -2067,8 +2077,26 @@ export function usageBlock(
     ...input.delegates,
     ...obligations.strictNamedDrivers,
   ]);
+  const selectionWait =
+    input.selection === null
+      ? null
+      : input.selection.quotaAwareAuto === true
+        ? (() => {
+            const freshBlock = freshAutoUsageBlock({
+              ...input,
+              selection: input.selection,
+              mcpSignInsNeeded: new Map(),
+            });
+            if (freshBlock === null) return null;
+            return {
+              driver: freshBlock.driver,
+              end: freshBlock.until === null ? Infinity : Date.parse(freshBlock.until),
+              accounts: freshBlock.accounts,
+            };
+          })()
+        : launchWait({ ...input, selection: input.selection });
   const waits = [
-    input.selection === null ? null : launchWait({ ...input, selection: input.selection }),
+    selectionWait,
     ...[...delegateDrivers].map((driver) => delegateWait(input, driver)),
   ].filter((wait) => wait !== null);
 
@@ -2339,6 +2367,37 @@ export class AccountRouting extends Context.Service<
         readonly funding?: "verified" | "any";
       } & CreditRequest,
     ) => Effect.Effect<UsableAllowancesResult>;
+    /**
+     * Single destination-server selector for fresh Auto launches (interactive, scheduled, CLI,
+     * MCP, role-Auto delegate, and Auto reviewer). Advances provider-first rotation on selection.
+     */
+    readonly selectFreshAuto?: (
+      input: {
+        readonly selection?: ModelSelection | undefined;
+        readonly projectId: ProjectId;
+        readonly scheduled?: boolean | undefined;
+        readonly background?: boolean | undefined;
+        readonly routingConstraints?: AutoRoutingConstraints | undefined;
+        readonly capabilities?: FreshAutoCapabilityRequirements | undefined;
+        readonly discoverMcpSignIns?: boolean | undefined;
+        readonly funding?: "verified" | "any" | undefined;
+      } & CreditRequest,
+    ) => Effect.Effect<FreshAutoSelectionResult>;
+    /**
+     * Read-only start-eligibility evaluation for fresh Auto launches sharing the exact same
+     * candidate evaluation boundary as selectFreshAuto without mutating rotation state.
+     */
+    readonly checkFreshAutoEligibility?: (
+      input: {
+        readonly selection?: ModelSelection | undefined;
+        readonly projectId: ProjectId;
+        readonly scheduled?: boolean | undefined;
+        readonly background?: boolean | undefined;
+        readonly routingConstraints?: AutoRoutingConstraints | undefined;
+        readonly capabilities?: FreshAutoCapabilityRequirements | undefined;
+        readonly funding?: "verified" | "any" | undefined;
+      } & CreditRequest,
+    ) => Effect.Effect<FreshAutoEvaluation>;
   }
 >()("t3/orchestration-v2/AccountRouting") {}
 
@@ -2601,6 +2660,48 @@ export const layer = Layer.effect(
       return { block, providers, recordedLimits };
     });
     const probedAt = yield* Ref.make(new Map<ProviderInstanceId, number>());
+    const freshAutoRotation = createFreshAutoRotationState();
+    const buildFreshAutoInput = Effect.fn("AccountRouting.buildFreshAutoInput")(function* (input: {
+      readonly selection?: ModelSelection | undefined;
+      readonly projectId: ProjectId;
+      readonly scheduled?: boolean | undefined;
+      readonly background?: boolean | undefined;
+      readonly routingConstraints?: AutoRoutingConstraints | undefined;
+      readonly capabilities?: FreshAutoCapabilityRequirements | undefined;
+      readonly discoverMcpSignIns?: boolean | undefined;
+      readonly funding?: "verified" | "any" | undefined;
+      readonly requesterThreadId?: ThreadId | undefined;
+    }) {
+      const now = yield* DateTime.now;
+      const nowMs = DateTime.toEpochMillis(now);
+      const providers = yield* providerRegistry.getProviders;
+      const settings = yield* serverSettings.getSettings;
+      const recordedLimits = yield* readLimits(now, providers);
+      const mcpSignInsNeeded = yield* readMcpSignIns(mcp, {
+        settings,
+        providers,
+        nowMs,
+        mode: input.discoverMcpSignIns === true ? "discover" : "loaded",
+      });
+      const creditAccess = yield* readCreditAccess(settings, providers, input.requesterThreadId);
+      return {
+        ...(input.selection === undefined ? {} : { selection: input.selection }),
+        projectId: input.projectId,
+        settings,
+        providers,
+        recordedLimits,
+        mcpSignInsNeeded,
+        nowMs,
+        creditAccess,
+        ...(input.scheduled === undefined ? {} : { scheduled: input.scheduled }),
+        ...(input.background === undefined ? {} : { background: input.background }),
+        ...(input.routingConstraints === undefined
+          ? {}
+          : { routingConstraints: input.routingConstraints }),
+        ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
+        ...(input.funding === undefined ? {} : { funding: input.funding }),
+      };
+    });
     // Only a full read after the last refusal can say it no longer holds; a streamed update moves
     // `checkedAt` without reading the permission. A wrong lift costs one refused turn an hour. The
     // provider's own answer outranks its percentages, and the lift ends at the read, so a refusal
@@ -3031,7 +3132,16 @@ export const layer = Layer.effect(
       ),
       launchLimit: Effect.fn("AccountRouting.launchLimit")(
         function* (input) {
-          if (input.selection.quotaAwareAuto === true) return null;
+          if (input.selection.quotaAwareAuto === true) {
+            const freshInput = yield* buildFreshAutoInput({
+              selection: input.selection,
+              projectId: input.projectId,
+              background: input.background,
+              routingConstraints: input.routingConstraints,
+              requesterThreadId: input.requesterThreadId,
+            });
+            return freshAutoLaunchLimit(freshInput);
+          }
           const now = yield* DateTime.now;
           const providers = yield* providerRegistry.getProviders;
           const limited = yield* readLimits(now, providers);
@@ -3066,7 +3176,26 @@ export const layer = Layer.effect(
       failoverLaunch: Effect.fn("AccountRouting.failoverLaunch")(
         function* (input) {
           const stay: LaunchRoute = { selection: input.selection, failover: null };
-          if (input.selection.quotaAwareAuto === true) return stay;
+          if (input.selection.quotaAwareAuto === true) {
+            const freshInput = yield* buildFreshAutoInput({
+              selection: input.selection,
+              projectId: input.projectId,
+              scheduled: input.scheduled,
+              background: input.background,
+              routingConstraints: input.routingConstraints,
+              discoverMcpSignIns: input.discoverMcpSignIns,
+              requesterThreadId: input.requesterThreadId,
+            });
+            const picked = selectFreshAutoCandidate(freshInput, freshAutoRotation);
+            if (picked.status === "no_eligible") return stay;
+            return {
+              selection: picked.selection,
+              failover: null,
+              ...(picked.degradedReason === undefined
+                ? {}
+                : { degradedReason: picked.degradedReason }),
+            };
+          }
           const settings = yield* serverSettings.getSettings;
           const now = yield* DateTime.now;
           const providers = yield* providerRegistry.getProviders;
@@ -3261,6 +3390,91 @@ export const layer = Layer.effect(
                     earliestKnown: null,
                   },
                 } satisfies UsableAllowancesResult;
+              }),
+            ),
+          ),
+      ),
+      selectFreshAuto: Effect.fn("AccountRouting.selectFreshAuto")(
+        function* (input) {
+          const freshInput = yield* buildFreshAutoInput(input);
+          return selectFreshAutoCandidate(freshInput, freshAutoRotation);
+        },
+        (effect) =>
+          effect.pipe(
+            Effect.catchCause((cause) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning(
+                  "orchestration-v2.account-routing.select-fresh-auto-failed",
+                  { cause },
+                );
+                const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+                const emptyAllowances: UsableAllowancesResult = {
+                  nowMs,
+                  accounts: [],
+                  usableAccounts: [],
+                  distinctEntitlements: [],
+                  byDriver: new Map(),
+                  overall: {
+                    usableNow: false,
+                    usableAccountIds: [],
+                    earliestReported: null,
+                    earliestEstimated: null,
+                    unknownRecoveryAccountIds: [],
+                    earliestKnown: null,
+                  },
+                };
+                return {
+                  status: "no_eligible",
+                  evaluation: {
+                    eligible: [],
+                    ineligible: [],
+                    allowances: emptyAllowances,
+                    recovery: null,
+                  },
+                  recovery: null,
+                } satisfies FreshAutoSelectionResult;
+              }),
+            ),
+          ),
+      ),
+      checkFreshAutoEligibility: Effect.fn("AccountRouting.checkFreshAutoEligibility")(
+        function* (input) {
+          const freshInput = yield* buildFreshAutoInput({
+            ...input,
+            discoverMcpSignIns: false,
+          });
+          return evaluateFreshAutoCandidates(freshInput);
+        },
+        (effect) =>
+          effect.pipe(
+            Effect.catchCause((cause) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning(
+                  "orchestration-v2.account-routing.check-fresh-auto-failed",
+                  { cause },
+                );
+                const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+                const emptyAllowances: UsableAllowancesResult = {
+                  nowMs,
+                  accounts: [],
+                  usableAccounts: [],
+                  distinctEntitlements: [],
+                  byDriver: new Map(),
+                  overall: {
+                    usableNow: false,
+                    usableAccountIds: [],
+                    earliestReported: null,
+                    earliestEstimated: null,
+                    unknownRecoveryAccountIds: [],
+                    earliestKnown: null,
+                  },
+                };
+                return {
+                  eligible: [],
+                  ineligible: [],
+                  allowances: emptyAllowances,
+                  recovery: null,
+                } satisfies FreshAutoEvaluation;
               }),
             ),
           ),

@@ -1,3 +1,8 @@
+## 2026-11-29 — Destination-server fresh Auto selector (AB#7420)
+
+- Routed fresh Auto launches across interactive, scheduled, CLI, MCP, role-Auto delegate, and Auto reviewer entry points through one destination-server selection boundary so start eligibility and dispatch always agree.
+- Balanced fresh Auto across all project-enabled provider instances from the destination registry regardless of the started-thread failover setting, with provider-first rotation on equally eligible unknown meters and full preservation of project permissions, capabilities, options-only targets, pins, named destinations, and native child affinity.
+
 ## 2026-11-29 — Landings refuse to start on a nearly full disk
 
 - Maintainers: `landing-turn.cjs land` now stops at once, naming the volume and its free space, when the clone's Git folder or its warm checkouts have less than 10 GiB free. Before, a landing on a full disk failed halfway through a git write and lost its status.

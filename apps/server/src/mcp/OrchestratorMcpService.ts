@@ -4167,27 +4167,85 @@ const make = Effect.gen(function* () {
             },
             recheckBy,
           );
+        const targetPinsProviderOrModel =
+          input.target?.providerInstanceId !== undefined ||
+          input.target?.driverKind !== undefined ||
+          input.target?.model !== undefined;
+        const optionsOnlyRequired =
+          !targetPinsProviderOrModel && input.target?.options !== undefined
+            ? Object.entries(input.target.options).flatMap(([id, value]) =>
+                typeof value === "string" || typeof value === "boolean" ? [{ id, value }] : [],
+              )
+            : undefined;
+        const usesQuotaAwareFreshAuto =
+          committedThread === null &&
+          !isRetryOfAcceptedDelegation &&
+          input.auto !== false &&
+          !targetPinsProviderOrModel &&
+          Option.isSome(accountRouting) &&
+          accountRouting.value.selectFreshAuto !== undefined &&
+          (roleSelection?.quotaAwareAuto === true ||
+            (input.auto === true &&
+              (currentSettings.defaultModelSelection?.quotaAwareAuto === true ||
+                parent.thread.modelSelection.quotaAwareAuto === true ||
+                (input.role === "review" &&
+                  currentSettings.finalReviewModelSelections.some(
+                    (selection) => selection.quotaAwareAuto === true,
+                  )))));
+        const freshAutoResult = usesQuotaAwareFreshAuto
+          ? yield* accountRouting.value.selectFreshAuto!({
+              ...(roleSelection?.quotaAwareAuto === true ? { selection: roleSelection } : {}),
+              projectId,
+              background: true,
+              discoverMcpSignIns: false,
+              requesterThreadId: parent.thread.id,
+              ...(input.routing !== undefined ? { routingConstraints: input.routing } : {}),
+              ...(optionsOnlyRequired !== undefined || reviewAssignment !== undefined
+                ? {
+                    capabilities: {
+                      ...(optionsOnlyRequired !== undefined && optionsOnlyRequired.length > 0
+                        ? { requiredOptions: optionsOnlyRequired }
+                        : {}),
+                      ...(reviewAssignment !== undefined
+                        ? { requiredDrivers: RESTRICTED_REVIEW_DRIVERS }
+                        : {}),
+                    },
+                  }
+                : {}),
+            })
+          : undefined;
+        if (freshAutoResult?.status === "no_eligible") {
+          const until =
+            freshAutoResult.recovery === null
+              ? " until an account reports available usage again"
+              : ` until ${freshAutoResult.recovery.resetsAt}`;
+          return yield* failure(
+            "provider_unavailable",
+            `Auto has no eligible provider account${until}. The thread was not created. Retry when usage is available, or name another provider's model.`,
+          );
+        }
+        const freshAutoPick =
+          freshAutoResult?.status === "selected" ? freshAutoResult.selection : undefined;
         // A role's model set to Auto runs where Auto mode starts a new chat, and on its saved model
         // while Auto mode cannot run, as the Settings picker shows it.
         const autoPick =
           committedThread !== null
             ? undefined
-            : input.auto === true
-              ? yield* requireAutoModePick(currentSettings, providers, projectId)
-              : input.auto === undefined && roleSelection?.autoAccount === true
-                ? (autoModePick({
-                    settings: currentSettings,
-                    accounts: providers,
-                    projectId,
-                    background: true,
-                  }) ?? undefined)
-                : undefined;
-        const targetPinsModel =
-          input.target?.providerInstanceId !== undefined ||
-          input.target?.driverKind !== undefined ||
-          input.target?.model !== undefined ||
-          input.target?.options !== undefined;
+            : freshAutoPick !== undefined
+              ? freshAutoPick
+              : input.auto === true
+                ? yield* requireAutoModePick(currentSettings, providers, projectId)
+                : input.auto === undefined && roleSelection?.autoAccount === true
+                  ? (autoModePick({
+                      settings: currentSettings,
+                      accounts: providers,
+                      projectId,
+                      background: true,
+                    }) ?? undefined)
+                  : undefined;
+        const targetPinsModel = targetPinsProviderOrModel || input.target?.options !== undefined;
         const autoRoutingBase =
+          freshAutoPick === undefined &&
           !isRetryOfAcceptedDelegation &&
           committedThread === null &&
           reviewAssignment === undefined &&
@@ -4387,6 +4445,7 @@ const make = Effect.gen(function* () {
           }
         }
         const route =
+          freshAutoPick !== undefined ||
           constrainedRoute !== undefined ||
           isRetryOfAcceptedDelegation ||
           input.target !== undefined ||
@@ -4406,7 +4465,10 @@ const make = Effect.gen(function* () {
           constrainedRoute?.crossProviderFailoverFrom ??
           routeCrossProviderFailoverFrom ??
           prefailoverCrossProviderFrom;
-        const degradedReason = constrainedRoute?.degradedReason ?? route?.degradedReason;
+        const degradedReason =
+          (freshAutoResult?.status === "selected" ? freshAutoResult.degradedReason : undefined) ??
+          constrainedRoute?.degradedReason ??
+          route?.degradedReason;
         const target =
           route !== null && routeCrossProviderFailoverFrom !== undefined
             ? {
@@ -4416,7 +4478,7 @@ const make = Effect.gen(function* () {
                 )?.supportedRuntimeModes,
               }
             : primaryTarget;
-        if (!isRetryOfAcceptedDelegation) {
+        if (!isRetryOfAcceptedDelegation && freshAutoPick === undefined) {
           yield* requireAccountWithRoom(
             {
               selection: target.modelSelection,
@@ -4913,14 +4975,42 @@ const make = Effect.gen(function* () {
                       .getThreadShell(threadId)
                       .pipe(Effect.mapError(threadManagementFailure))
                   : null;
-                const autoPick =
-                  request.auto === true && committedThread === null
-                    ? yield* requireAutoModePick(
-                        yield* readSettings,
-                        providers,
-                        parent.thread.projectId,
-                      )
-                    : undefined;
+                let autoPick: ModelSelection | undefined = undefined;
+                let autoPickFromFreshSelector = false;
+                if (request.auto === true && committedThread === null) {
+                  const batchSettings = yield* readSettings;
+                  if (
+                    Option.isSome(accountRouting) &&
+                    accountRouting.value.selectFreshAuto !== undefined &&
+                    (batchSettings.defaultModelSelection?.quotaAwareAuto === true ||
+                      parent.thread.modelSelection.quotaAwareAuto === true)
+                  ) {
+                    const selected = yield* accountRouting.value.selectFreshAuto({
+                      projectId: parent.thread.projectId,
+                      background: true,
+                      discoverMcpSignIns: false,
+                      requesterThreadId: parent.thread.id,
+                    });
+                    if (selected.status === "no_eligible") {
+                      const until =
+                        selected.recovery === null
+                          ? " until an account reports available usage again"
+                          : ` until ${selected.recovery.resetsAt}`;
+                      return yield* failure(
+                        "provider_unavailable",
+                        `Auto has no eligible provider account${until}. The thread was not created. Retry when usage is available, or name another provider's model.`,
+                      );
+                    }
+                    autoPick = selected.selection;
+                    autoPickFromFreshSelector = true;
+                  } else {
+                    autoPick = yield* requireAutoModePick(
+                      batchSettings,
+                      providers,
+                      parent.thread.projectId,
+                    );
+                  }
+                }
                 // An accepted entry answers from its committed thread: its provider instance may be gone by now.
                 const resolved: ResolvedTarget =
                   committedThread !== null
@@ -4961,7 +5051,7 @@ const make = Effect.gen(function* () {
                   request.interactionMode,
                 );
                 yield* assertTargetEnabledForProject(parent, commandId, target);
-                if (!isRetryOfAcceptedCreation)
+                if (!isRetryOfAcceptedCreation && !autoPickFromFreshSelector)
                   yield* requireAccountWithRoom(
                     {
                       selection: target.modelSelection,

@@ -7,7 +7,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
-import { autoModePick } from "@t3tools/shared/serverSettings";
+import { autoModePick, canAccountRun } from "@t3tools/shared/serverSettings";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -98,8 +98,12 @@ export function finalReviewCommand(input: {
       projectId: thread.projectId,
       background: true,
     }) !== null;
+  const quotaAwareAutoRuns = input.providers.some((provider) =>
+    canAccountRun(provider, input.settings, thread.projectId, { background: true }),
+  );
   const reviewers = input.settings.finalReviewModelSelections.map((selection) =>
-    selection.autoAccount === true && autoRuns
+    (selection.quotaAwareAuto === true && quotaAwareAutoRuns) ||
+    (selection.autoAccount === true && autoRuns)
       ? `- Auto mode: ${JSON.stringify({ auto: true })}`
       : `- ${reviewerLabel(selection, providerOf(selection))}: ${JSON.stringify({
           target: reviewerTarget(selection),

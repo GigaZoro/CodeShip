@@ -944,18 +944,17 @@ const make = Effect.gen(function* () {
     }) {
       const thread = yield* orchestrator.getThreadShell(input.threadId);
       if (thread === null) return command;
-      if (input.selection?.quotaAwareAuto === true) return command;
       const started = !input.newThread && thread.latestRunId !== null;
       // Auto is one pick, so a started Auto thread runs where its own Auto routing settled. An
       // older Auto pick from a composer cannot pull it back to a provider it left for usage.
       const selection =
         input.selection === undefined ||
         (started &&
-          input.selection.autoAccount === true &&
-          thread.modelSelection.autoAccount === true)
+          (input.selection.autoAccount === true || input.selection.quotaAwareAuto === true) &&
+          (thread.modelSelection.autoAccount === true ||
+            thread.modelSelection.quotaAwareAuto === true))
           ? thread.modelSelection
           : input.selection;
-      if (selection.quotaAwareAuto === true) return command;
       const background =
         input.background ||
         thread.delegatedFrom !== undefined ||
@@ -972,6 +971,35 @@ const make = Effect.gen(function* () {
         .getByCommandId(command.commandId)
         .pipe(Effect.orElseSucceed(Option.none));
       if (Option.isSome(receipt)) return command;
+      if (selection.quotaAwareAuto === true) {
+        if ((!fresh && !input.newThread) || command.launchAlreadyRouted === true) {
+          return command;
+        }
+        if (routing.selectFreshAuto === undefined) {
+          return command;
+        }
+        const selected = yield* routing.selectFreshAuto({
+          selection,
+          projectId,
+          scheduled: input.scheduled,
+          ...(background && !input.scheduled ? { background: true } : {}),
+          discoverMcpSignIns: false,
+          requesterThreadId: input.threadId,
+          ...(input.routingConstraints !== undefined
+            ? { routingConstraints: input.routingConstraints }
+            : {}),
+        });
+        if (selected.status === "no_eligible") {
+          return command;
+        }
+        const degradedReason = selected.degradedReason ?? command.degradedReason;
+        return {
+          ...command,
+          modelSelection: selected.selection,
+          launchAlreadyRouted: true as const,
+          ...(degradedReason === undefined ? {} : { degradedReason }),
+        };
+      }
       if (fresh) {
         const launch = yield* routing.failoverLaunch({
           selection,

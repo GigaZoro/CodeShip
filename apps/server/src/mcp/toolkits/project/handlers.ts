@@ -601,6 +601,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             .pipe(Effect.tapError(placement.forget));
           return { ...launchedThere, environmentId: placement.environmentId };
         }
+        const routingService = yield* Effect.serviceOption(AccountRouting.AccountRouting);
         if (!replaying)
           yield* OrchestrationMcp.requireAccountWithRoom(
             {
@@ -609,8 +610,33 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               allowFailover: delegatedFrom === undefined,
               background: true,
             },
-            yield* Effect.serviceOption(AccountRouting.AccountRouting),
+            routingService,
           );
+        let resolvedModelSelection = modelSelection;
+        if (
+          !replaying &&
+          modelSelection.quotaAwareAuto === true &&
+          Option.isSome(routingService) &&
+          routingService.value.selectFreshAuto !== undefined
+        ) {
+          const selected = yield* routingService.value.selectFreshAuto({
+            selection: modelSelection,
+            projectId,
+            background: true,
+            discoverMcpSignIns: false,
+          });
+          if (selected.status === "no_eligible") {
+            const until =
+              selected.recovery === null
+                ? " until an account reports available usage again"
+                : ` until ${selected.recovery.resetsAt}`;
+            return yield* new OrchestratorMcpFailure({
+              code: "provider_unavailable",
+              message: `Auto has no eligible provider account${until}. The thread was not created. Retry when usage is available, or name a provider model.`,
+            });
+          }
+          resolvedModelSelection = selected.selection;
+        }
         // Another machine's delegate_task child: judged by this machine's memory, which runs it.
         if (!replaying && delegatedFrom !== undefined)
           yield* OrchestrationMcp.requireMemoryForDelegation(
@@ -641,9 +667,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           if (!replaying) {
             const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
             startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
-              modelSelection,
+              modelSelection: resolvedModelSelection,
               supportedRuntimeModes: providers.find(
-                (provider) => provider.instanceId === modelSelection.instanceId,
+                (provider) => provider.instanceId === resolvedModelSelection.instanceId,
               )?.supportedRuntimeModes,
             });
           }
@@ -656,7 +682,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               threadId,
               projectId,
               title: input.title,
-              modelSelection,
+              modelSelection: resolvedModelSelection,
               runtimeMode: startedRuntimeMode,
               interactionMode,
               workspaceStrategy: strategy ?? { type: "root" },
