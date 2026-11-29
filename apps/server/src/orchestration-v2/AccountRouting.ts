@@ -74,6 +74,11 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ApiCreditRecovery from "../provider/ApiCreditRecovery.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  evaluateUsableAllowances,
+  type EvaluateUsableAllowancesInput,
+  type UsableAllowancesResult,
+} from "./AutoQuotaAllowance.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
@@ -2264,6 +2269,21 @@ export class AccountRouting extends Context.Service<
      * leaves the hold to its reset.
      */
     readonly releaseAllowedHolds: Effect.Effect<boolean>;
+    /**
+     * Single-account usable allowance and earliest credible recovery across executable accounts,
+     * deduplicating duplicate local/remote/hub sightings per distinct entitlement.
+     */
+    readonly usableAllowances: (
+      input: {
+        readonly projectId: ProjectId;
+        readonly modelForProvider: EvaluateUsableAllowancesInput["modelForProvider"];
+        readonly observations?: EvaluateUsableAllowancesInput["observations"];
+        readonly workspaceFunding?: EvaluateUsableAllowancesInput["workspaceFunding"];
+        readonly background?: boolean | undefined;
+        readonly scheduled?: boolean | undefined;
+        readonly funding?: "verified" | "any";
+      } & CreditRequest,
+    ) => Effect.Effect<UsableAllowancesResult>;
   }
 >()("t3/orchestration-v2/AccountRouting") {}
 
@@ -3136,6 +3156,56 @@ export const layer = Layer.effect(
               Effect.logWarning("orchestration-v2.account-routing.failed", { cause }).pipe(
                 Effect.as({ selection: input.selection, move: null }),
               ),
+            ),
+          ),
+      ),
+      usableAllowances: Effect.fn("AccountRouting.usableAllowances")(
+        function* (input) {
+          const now = yield* DateTime.now;
+          const providers = yield* providerRegistry.getProviders;
+          const settings = yield* serverSettings.getSettings;
+          return evaluateUsableAllowances({
+            providers,
+            settings,
+            projectId: input.projectId,
+            modelForProvider: input.modelForProvider,
+            recordedLimits: yield* readLimits(now, providers),
+            nowMs: DateTime.toEpochMillis(now),
+            creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
+            ...(input.observations === undefined ? {} : { observations: input.observations }),
+            ...(input.workspaceFunding === undefined
+              ? {}
+              : { workspaceFunding: input.workspaceFunding }),
+            ...(input.background === undefined ? {} : { background: input.background }),
+            ...(input.scheduled === undefined ? {} : { scheduled: input.scheduled }),
+            ...(input.funding === undefined ? {} : { funding: input.funding }),
+          });
+        },
+        (effect) =>
+          effect.pipe(
+            Effect.catchCause((cause) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning(
+                  "orchestration-v2.account-routing.usable-allowances-failed",
+                  { cause },
+                );
+                const now = yield* DateTime.now;
+                return {
+                  nowMs: DateTime.toEpochMillis(now),
+                  accounts: [],
+                  usableAccounts: [],
+                  distinctEntitlements: [],
+                  byDriver: new Map(),
+                  overall: {
+                    usableNow: false,
+                    usableAccountIds: [],
+                    earliestReported: null,
+                    earliestEstimated: null,
+                    unknownRecoveryAccountIds: [],
+                    earliestKnown: null,
+                  },
+                } satisfies UsableAllowancesResult;
+              }),
             ),
           ),
       ),

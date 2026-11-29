@@ -292,6 +292,22 @@ it.effect.each([
           accountsWithRoom: () => Effect.succeed([]),
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
+          usableAllowances: () =>
+            Effect.succeed({
+              nowMs: 0,
+              accounts: [],
+              usableAccounts: [],
+              distinctEntitlements: [],
+              byDriver: new Map(),
+              overall: {
+                usableNow: false,
+                usableAccountIds: [],
+                earliestReported: null,
+                earliestEstimated: null,
+                unknownRecoveryAccountIds: [],
+                earliestKnown: null,
+              },
+            }),
           threadLimitStand: () => Effect.succeed(null),
           route: (input) =>
             Effect.sync(() => {
@@ -474,6 +490,22 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
           accountsWithRoom: () => Effect.succeed([]),
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
+          usableAllowances: () =>
+            Effect.succeed({
+              nowMs: 0,
+              accounts: [],
+              usableAccounts: [],
+              distinctEntitlements: [],
+              byDriver: new Map(),
+              overall: {
+                usableNow: false,
+                usableAccountIds: [],
+                earliestReported: null,
+                earliestEstimated: null,
+                unknownRecoveryAccountIds: [],
+                earliestKnown: null,
+              },
+            }),
           threadLimitStand: () => Effect.succeed(null),
           route: (input) =>
             Effect.sync(() => {
@@ -684,6 +716,22 @@ it.effect("a buffered provider wake-up stays on its account when routing would m
         accountsWithRoom: () => Effect.succeed([]),
         scheduledRunBlock: () => Effect.succeed(null),
         releaseAllowedHolds: Effect.succeed(false),
+        usableAllowances: () =>
+          Effect.succeed({
+            nowMs: 0,
+            accounts: [],
+            usableAccounts: [],
+            distinctEntitlements: [],
+            byDriver: new Map(),
+            overall: {
+              usableNow: false,
+              usableAccountIds: [],
+              earliestReported: null,
+              earliestEstimated: null,
+              unknownRecoveryAccountIds: [],
+              earliestKnown: null,
+            },
+          }),
         threadLimitStand: () => Effect.succeed(null),
         route: (input) =>
           Effect.sync(() => {
@@ -1421,6 +1469,22 @@ it.effect(
           accountsWithRoom: () => Effect.succeed([]),
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
+          usableAllowances: () =>
+            Effect.succeed({
+              nowMs: 0,
+              accounts: [],
+              usableAccounts: [],
+              distinctEntitlements: [],
+              byDriver: new Map(),
+              overall: {
+                usableNow: false,
+                usableAccountIds: [],
+                earliestReported: null,
+                earliestEstimated: null,
+                unknownRecoveryAccountIds: [],
+                earliestKnown: null,
+              },
+            }),
           route: (input) =>
             Effect.succeed(
               AccountRouting.autoRoute({

@@ -756,6 +756,22 @@ it.effect.each([
           accountsWithRoom: () => Effect.succeed([]),
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
+          usableAllowances: () =>
+            Effect.succeed({
+              nowMs: 0,
+              accounts: [],
+              usableAccounts: [],
+              distinctEntitlements: [],
+              byDriver: new Map(),
+              overall: {
+                usableNow: false,
+                usableAccountIds: [],
+                earliestReported: null,
+                earliestEstimated: null,
+                unknownRecoveryAccountIds: [],
+                earliestKnown: null,
+              },
+            }),
           threadLimitStand: () => Effect.succeed(null),
           route: (input) => Effect.succeed({ selection: input.selection, move: null }),
           failoverLaunch: (input) =>

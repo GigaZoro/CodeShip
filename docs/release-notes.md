@@ -1,3 +1,7 @@
+## 2026-11-29 — Usable allowance and earliest credible provider recovery for Auto
+
+- Auto routing now evaluates single-account usable allowance across every applicable plan window, runtime hold, and funding gate while deduplicating duplicate entitlement sightings across local, remote, and hub observations, and separates reported versus estimated earliest credible recovery times without relying on synthetic or non-restoring resets.
+
 ## 2026-11-29 — Links like `d:alert(1)` stay plain text on Windows
 
 - On Windows, a chat link whose target starts with a single letter and a colon, such as `d:alert(1)`, is no longer turned into a file link to that drive. Only real file paths and `file:` links become file chips.
