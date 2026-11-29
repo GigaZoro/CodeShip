@@ -1,3 +1,7 @@
+## 2026-11-29 — Every test runs on Windows after each push to main
+
+- Maintainers: the Windows check after a push runs only the tests that push's changes select, so a test left red on Windows stayed hidden until a later landing selected it and its Windows check refused that landing. A new workflow, `windows-suite-fork.yml`, now runs the whole `apps/server` suite in eight shards, the web tests, every other package's tests and the root integration tests on Windows after each push to `main`, so the push that turns a test red shows it.
+
 ## 2026-11-29 — Text-generation tests end Claude and Codex like the server does on Windows
 
 - Maintainers: the Claude text-generation tests built their process spawner without the Windows process-tree ending the server uses, so on Windows an interrupted or timed-out CLI left its process running and the tests that wait for it to exit failed. The server and the Claude and Codex tests now share one spawner layer.

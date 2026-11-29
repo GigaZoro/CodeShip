@@ -1,0 +1,176 @@
+name: Windows suite (fork)
+
+# windows-check-fork.yml runs only the tests a push's changes select, so a test
+# that is red on Windows stays hidden until a later change selects it and the
+# Windows check blocks that landing. This runs every test on Windows after each
+# push to main, so the push that turns a test red shows it. The fork's ci.yml
+# needs Blacksmith runners and does not run here. GitHub-hosted runners cost
+# nothing for a public repository.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time, without cancelling: GitHub keeps only the newest waiting
+# run, and that run tests every commit before it, so busy landing days cannot
+# starve the suite.
+concurrency:
+  group: windows-suite-fork-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  server:
+    name: Server ${{ matrix.shard }}
+    if: github.repository != 'pingdotgg/t3code'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      # setup-vp's own cache restores a Linux-shaped store on Windows, which is
+      # slower than no cache (see #7975). Cache pnpm's Windows store directly.
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@v1
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+
+      - name: Resolve package cache path
+        id: package_cache_path
+        shell: pwsh
+        run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
+
+      - name: Cache packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.package_cache_path.outputs.path }}
+          key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install
+        run: vp install
+
+      - name: Install Chromium for server browser tests
+        run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
+
+      - name: Test
+        working-directory: apps/server
+        run: vp test run --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
+  web:
+    name: Web
+    if: github.repository != 'pingdotgg/t3code'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@v1
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+
+      - name: Resolve package cache path
+        id: package_cache_path
+        shell: pwsh
+        run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
+
+      - name: Cache packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.package_cache_path.outputs.path }}
+          key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install
+        run: vp install
+
+      - name: Install Chromium for web browser tests
+        run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
+
+      - name: Test
+        run: vp run --filter @t3tools/web test
+
+  packages:
+    name: Other packages
+    if: github.repository != 'pingdotgg/t3code'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@v1
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+
+      - name: Resolve package cache path
+        id: package_cache_path
+        shell: pwsh
+        run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
+
+      - name: Cache packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.package_cache_path.outputs.path }}
+          key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install
+        run: vp install
+
+      - name: Ensure Electron runtime is installed
+        run: vp run --filter "@t3tools/desktop" ensure:electron
+
+      # Each package runs its own `test` script, as ci.yml does. `vp run` stops
+      # the other packages once one fails, which would hide their failures, so
+      # this runs them one at a time and fails at the end.
+      - name: Test
+        shell: pwsh
+        run: |
+          $failed = @()
+          $packages = Get-ChildItem apps/*/package.json, evals/package.json, infra/*/package.json, oxlint-plugin-t3code/package.json, packages/*/package.json, scripts/package.json |
+            Where-Object { (Get-Content $_.FullName -Raw | ConvertFrom-Json).scripts.test } |
+            ForEach-Object { Resolve-Path -Relative $_.DirectoryName } |
+            Where-Object { $_ -notin '.\apps\server', '.\apps\web' }
+          foreach ($package in $packages) {
+            Push-Location $package
+            vp run test
+            if ($LASTEXITCODE -ne 0) { $failed += $package }
+            Pop-Location
+          }
+          # Tests outside every package, in the root project.
+          vp test run --project root integration/
+          if ($LASTEXITCODE -ne 0) { $failed += 'integration' }
+          # check:changed runs these with node --test, which vitest cannot.
+          node --test (Get-ChildItem .github/scripts -Filter *.test.cjs).FullName
+          if ($LASTEXITCODE -ne 0) { $failed += '.github/scripts' }
+          if ($failed.Count -gt 0) { throw "Tests failed on Windows in: $($failed -join ', ')" }
