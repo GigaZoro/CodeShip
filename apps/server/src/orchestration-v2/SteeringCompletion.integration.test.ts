@@ -1940,7 +1940,7 @@ it.effect.each([
             ),
             Stream.take(1),
             Stream.runDrain,
-            Effect.forkScoped,
+            Effect.forkScoped({ startImmediately: true }),
           );
           const turn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns[0]!;
           yield* Queue.offer(events, {

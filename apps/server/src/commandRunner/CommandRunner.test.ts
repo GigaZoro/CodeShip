@@ -1183,9 +1183,9 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
                 : processRunner.run(input),
           }),
         );
+        assert.equal((yield* commandRow(started.taskId))?.status, "stopped");
         yield* childExited;
         assert.isTrue(NodeFS.existsSync(NodePath.join(chat.workspace, "stopped")));
-        assert.equal((yield* commandRow(started.taskId))?.status, "stopped");
       }),
     );
 
@@ -2077,9 +2077,9 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
               }),
             ),
           );
+          assert.equal((yield* commandRow(started.taskId))?.status, "stopped");
           yield* childExited;
           assert.isTrue(NodeFS.existsSync(NodePath.join(chat.workspace, "stopped")));
-          assert.equal((yield* commandRow(started.taskId))?.status, "stopped");
         }),
     );
 
@@ -2110,9 +2110,9 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           ),
         );
 
+        assert.equal((yield* commandRow(started.taskId))?.status, "stopped");
         yield* childExited;
         assert.isTrue(NodeFS.existsSync(NodePath.join(chat.workspace, "stopped")));
-        assert.equal((yield* commandRow(started.taskId))?.status, "stopped");
       }),
     );
   });
