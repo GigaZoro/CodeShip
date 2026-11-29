@@ -102,7 +102,8 @@ import {
   usageLimitBlockedRun,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { originalDemandId } from "./demandId.ts";
-
+import { resultFingerprint } from "./taskResultReadEvidence.ts";
+import { withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -179,6 +180,7 @@ import {
   providerTurnCapabilities,
   resolveMessageDispatch,
   resolveMessageDispatchIntent,
+  typedByPersonInClient,
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import {
@@ -913,6 +915,8 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "provider-session.detach-idle":
     case "run.memory-admit":
     case "run.memory-wait":
+    case "delegated_task.completion-delivery.observe":
+    case "delegated_task.completion-delivery.observe-disposed":
     case "message.dispatch":
     case "notification.delivery.accept":
     case "prepared-run.release":
@@ -1207,9 +1211,17 @@ const DELEGATED_RESULT_INLINE_BYTES = 16_000;
 // Keeps a thread's hidden list from growing without bound; the oldest ids drop first.
 const MAX_HIDDEN_ARTIFACTS = 200;
 
-function delegatedCompletionWakeDetail(
+export function delegatedCompletionWakeDetail(
   taskIds: ReadonlyArray<string>,
-  tasks: ReadonlyArray<OrchestrationV2Subagent>,
+  tasks: ReadonlyArray<{
+    readonly id: string;
+    readonly status: string;
+    readonly title: string | null;
+    readonly result: string | null;
+    readonly childThreadId?: ThreadId | null;
+    readonly command?: unknown;
+  }>,
+  inlineResults?: Set<string>,
 ): string {
   let remainingBytes = DELEGATED_RESULT_INLINE_BYTES;
   return taskIds
@@ -1217,12 +1229,13 @@ function delegatedCompletionWakeDetail(
       const task = tasks.find((candidate) => candidate.id === taskId);
       // A follow-up gets a fresh task id; the child thread links it to the task delegate_task returned.
       const thread = task?.childThreadId == null ? "" : ` in child thread ${task.childThreadId}`;
-      const label = `${task?.command === undefined ? "Delegated task" : "Command"} ${taskId}${task?.title == null ? "" : ` (${task.title})`}${thread}${task === undefined ? " reached a terminal state" : ` [${task.status}]`}`;
+      const label = `${task?.command == null ? "Delegated task" : "Command"} ${taskId}${task?.title == null ? "" : ` (${task.title})`}${thread}${task === undefined ? " reached a terminal state" : ` [${task.status}]`}`;
       if (task?.result != null) {
         const detail = `${label}:\n${task.result}`;
         const bytes = Buffer.byteLength(detail);
         if (bytes <= remainingBytes) {
           remainingBytes -= bytes;
+          inlineResults?.add(taskId);
           return detail;
         }
       }
@@ -1246,6 +1259,73 @@ function isTerminalDelegatedTaskStatus(status: OrchestrationV2Subagent["status"]
     status === "cancelled" ||
     status === "interrupted"
   );
+}
+
+function taskResultReadDuringRun(
+  task: OrchestrationV2Subagent,
+  run: OrchestrationV2Run,
+  at: DateTime.Utc,
+  earliestReadAt: DateTime.Utc,
+) {
+  return (
+    task.completedAt !== null &&
+    isTerminalDelegatedTaskStatus(task.status) &&
+    typeof task.result === "string" &&
+    DateTime.isGreaterThanOrEqualTo(at, task.completedAt) &&
+    DateTime.isGreaterThanOrEqualTo(at, earliestReadAt) &&
+    (isActiveRun(run) ||
+      (run.completedAt !== null && DateTime.isLessThanOrEqualTo(at, run.completedAt)))
+  );
+}
+
+function previousTaskResultObservation(
+  task: OrchestrationV2Subagent,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+) {
+  const delivery = task.completionDelivery;
+  if (
+    (delivery?.state !== "acknowledged" && delivery?.state !== "disposed") ||
+    delivery.observedByRunId === null
+  )
+    return;
+  const run = runs.find((r) => r.id === delivery.observedByRunId && r.threadId === task.threadId);
+  if (
+    run === undefined ||
+    delivery.observedAt === undefined ||
+    delivery.resultFingerprint !== terminalTaskResultFingerprint(task)
+  )
+    return;
+  const at = DateTime.makeUnsafe(delivery.observedAt);
+  // A restart replaces startedAt on this run after the earlier read has been verified.
+  if (!taskResultReadDuringRun(task, run, at, run.requestedAt)) return;
+  return { run, at };
+}
+
+export function canRefreshDelegatedTaskObservation(
+  task: OrchestrationV2Subagent,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  observingRun: OrchestrationV2Run | undefined,
+): boolean {
+  const delivery = task.completionDelivery;
+  if (
+    (delivery?.state !== "acknowledged" && delivery?.state !== "disposed") ||
+    observingRun === undefined ||
+    observingRun.threadId !== task.threadId ||
+    !isActiveRun(observingRun)
+  )
+    return false;
+  const previous = previousTaskResultObservation(task, runs);
+  return (
+    previous === undefined ||
+    (previous.run.status !== "completed" && isOrchestrationV2TerminalRunStatus(previous.run.status))
+  );
+}
+
+export function terminalTaskResultFingerprint(
+  task: Pick<OrchestrationV2Subagent, "status" | "result">,
+): string | null {
+  if (!isTerminalDelegatedTaskStatus(task.status) || typeof task.result !== "string") return null;
+  return resultFingerprint(task.result);
 }
 
 function delegatedTaskTerminalStatus(
@@ -1328,17 +1408,6 @@ const withoutMemoryAdmission = (run: OrchestrationV2Run): OrchestrationV2Run => 
   const { memoryAdmission: _earlierWait, ...rest } = run;
   return rest;
 };
-
-/** A message a person typed in a client, not one an agent, the server or a scheduled task sent. */
-const typedByPersonInClient = (
-  command: Pick<
-    OrchestrationV2ConversationMessage,
-    "createdBy" | "creationSource" | "scheduledTaskId"
-  >,
-) =>
-  command.createdBy === "user" &&
-  (command.creationSource === "web" || command.creationSource === "mobile") &&
-  command.scheduledTaskId === undefined;
 
 function guestRunRestriction(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
@@ -4593,6 +4662,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ),
   );
 
+  const firstTaskResultObservation = Effect.fn("Orchestrator.firstTaskResultObservation")(
+    function* (
+      task: OrchestrationV2Subagent,
+      runs: ReadonlyArray<OrchestrationV2Run>,
+      observer: RunId | null,
+      now: DateTime.Utc,
+    ) {
+      const fingerprint = terminalTaskResultFingerprint(task);
+      if (fingerprint === null) return undefined;
+      const first = task.terminalResultObservation;
+      if (
+        first?.resultFingerprint === fingerprint &&
+        (first.sourceChildRunId === undefined || first.proofVersion === 2)
+      )
+        return first;
+      const state = task.completionDelivery?.state;
+      if (state === "acknowledged" || state === "disposed") {
+        const prior = yield* projectionStore
+          .firstProvenTaskResultRead(task)
+          .pipe(
+            Effect.mapError(
+              (cause) => new OrchestratorProjectionError({ threadId: task.threadId, cause }),
+            ),
+          );
+        const recorded = previousTaskResultObservation(task, runs);
+        if (recorded && (prior === null || DateTime.isLessThan(recorded.at, prior.at))) {
+          return { runId: recorded.run.id, at: recorded.at, resultFingerprint: fingerprint };
+        }
+        if (prior !== null) return { ...prior, resultFingerprint: fingerprint };
+      }
+      return observer === null
+        ? undefined
+        : { runId: observer, at: now, resultFingerprint: fingerprint };
+    },
+  );
+
   const dispatchDelegatedTaskCompletionDeliveryResolution = Effect.fn(
     "Orchestrator.dispatchDelegatedTaskCompletionDeliveryResolution",
   )(function* (
@@ -4623,15 +4728,51 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.type === "delegated_task.completion-delivery.acknowledge"
         ? "acknowledged"
         : "disposed";
+    const observingRunId =
+      command.type === "delegated_task.completion-delivery.acknowledge"
+        ? command.observedByRunId
+        : null;
+    const relevantRunIds = [
+      ...new Set(
+        [observingRunId, task.completionDelivery?.observedByRunId ?? null, task.runId].filter(
+          (id): id is RunId => id !== null,
+        ),
+      ),
+    ];
+    const { runs: relevantRuns } =
+      relevantRunIds.length === 0
+        ? { runs: [] as ReadonlyArray<OrchestrationV2Run> }
+        : yield* loadProjectionForCommand(command, ["runs"], { runIds: relevantRunIds });
+    const observer = relevantRuns.find((run) => run.id === observingRunId);
+    const acknowledgement =
+      command.type === "delegated_task.completion-delivery.acknowledge" ? command : undefined;
+    const readerActive =
+      observer !== undefined && observer.threadId === task.threadId && isActiveRun(observer);
+    const staleRead =
+      acknowledgement !== undefined &&
+      ((observingRunId !== null &&
+        (!readerActive ||
+          (acknowledgement.resultFingerprint !== undefined &&
+            acknowledgement.providerInstanceId !== observer?.providerInstanceId) ||
+          !isTerminalDelegatedTaskStatus(task.status) ||
+          typeof task.result !== "string")) ||
+        (acknowledgement.resultFingerprint !== undefined &&
+          terminalTaskResultFingerprint(task) !== acknowledgement.resultFingerprint));
+    const verifiedRead =
+      acknowledgement?.resultFingerprint !== undefined && readerActive && !staleRead;
+    const refreshObservation =
+      verifiedRead &&
+      task.completionDelivery?.state === "acknowledged" &&
+      canRefreshDelegatedTaskObservation(task, relevantRuns, observer);
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
-    const {
-      runs: [parentRun],
-    } = yield* loadProjectionForCommand(command, ["runs"], {
-      runIds: task.runId === null ? [] : [task.runId],
-    });
+    const parentRun =
+      task.runId === null
+        ? undefined
+        : relevantRuns.find((candidate) => candidate.id === task.runId);
     // A late wait can arrive after finalization held the result for its still-live spawning run.
-    if (isUnobservedAcknowledgement(command)) {
+    // Already-delivered mailbox tasks fall through to mark completionDelivery acknowledged.
+    if (isUnobservedAcknowledgement(command) && task.completionDelivery?.state !== "delivered") {
       if (
         !isTerminalDelegatedTaskStatus(task.status) ||
         task.completionDelivery?.state !== "pending"
@@ -4676,7 +4817,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // existing task row so the second dispatch is a successful idempotent
     // no-op rather than "already acknowledged/disposed" or empty-events.
     if (
-      task.completionDelivery?.state === state ||
+      staleRead ||
+      (task.completionDelivery?.state === state && !refreshObservation) ||
       (command.type === "delegated_task.completion-delivery.acknowledge" &&
         task.completionDelivery?.state === "disposed")
     ) {
@@ -4694,17 +4836,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const updatedTask: OrchestrationV2Subagent = {
       ...task,
-      ...(task.terminalResultObservation === undefined &&
-      command.type === "delegated_task.completion-delivery.acknowledge" &&
-      command.observedByRunId !== null
-        ? { terminalResultObservation: { runId: command.observedByRunId, at: now } }
-        : {}),
+      terminalResultObservation: yield* firstTaskResultObservation(
+        task,
+        relevantRuns,
+        verifiedRead ? observingRunId : null,
+        now,
+      ),
       completionDelivery: {
         state,
-        observedByRunId:
-          command.type === "delegated_task.completion-delivery.acknowledge"
-            ? command.observedByRunId
-            : null,
+        observedByRunId: verifiedRead ? observingRunId : null,
+        ...(verifiedRead && {
+          observedAt: DateTime.formatIso(now),
+          resultFingerprint: acknowledgement.resultFingerprint,
+        }),
       },
       updatedAt: now,
     };
@@ -4719,6 +4863,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       payload: updatedTask,
     });
 
+    // The initial acknowledgement already resolved this task's pending notification.
+    if (refreshObservation) return;
     const cohort = parentRun?.delegatedCompletion;
     const delivery = cohort?.delivery;
     if (
@@ -4807,6 +4953,105 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
   });
+
+  const dispatchTaskResultObservation = Effect.fn("Orchestrator.dispatchTaskResultObservation")(
+    function* (
+      command: Extract<
+        OrchestrationV2InternalCommand,
+        {
+          readonly type:
+            | "delegated_task.completion-delivery.observe"
+            | "delegated_task.completion-delivery.observe-disposed";
+        }
+      >,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    ) {
+      const { subagents } = yield* loadProjectionForCommand(command, ["subagents"], {
+        subagentIds: [command.taskId],
+      });
+      const task = subagents.find(
+        (candidate) =>
+          candidate.id === command.taskId &&
+          candidate.threadId === command.threadId &&
+          candidate.origin === "app_owned",
+      );
+      if (task === undefined || terminalTaskResultFingerprint(task) !== command.resultFingerprint)
+        return;
+      const state = task.completionDelivery?.state;
+      const disposedOnly = command.type === "delegated_task.completion-delivery.observe-disposed";
+      if (
+        disposedOnly ? state !== "disposed" : state === "disposed" && command.source === "implicit"
+      )
+        return;
+      const previous = task.completionDelivery?.observedByRunId;
+      const { runs } = yield* loadProjectionForCommand(command, ["runs"], {
+        runIds: [command.observedByRunId, previous, task.terminalResultObservation?.runId].filter(
+          (id): id is RunId => id != null,
+        ),
+      });
+      const observer = runs.find((run) => run.id === command.observedByRunId);
+      const now = yield* DateTime.now;
+      if (
+        observer?.providerInstanceId !== command.providerInstanceId ||
+        observer.threadId !== task.threadId ||
+        !isActiveRun(observer) ||
+        (!disposedOnly &&
+          (observer.activeAttemptId !== command.observedByAttemptId ||
+            !taskResultReadDuringRun(
+              task,
+              observer,
+              now,
+              observer.startedAt ?? observer.requestedAt,
+            )))
+      ) {
+        return;
+      }
+      if (state !== "acknowledged" && state !== "disposed") {
+        yield* dispatchDelegatedTaskCompletionDeliveryResolution(
+          {
+            type: "delegated_task.completion-delivery.acknowledge",
+            commandId: command.commandId,
+            parentThreadId: command.threadId,
+            taskId: command.taskId,
+            observedByRunId: command.observedByRunId,
+            providerInstanceId: command.providerInstanceId,
+            resultFingerprint: command.resultFingerprint,
+          },
+          events,
+        );
+        return;
+      }
+      if (!canRefreshDelegatedTaskObservation(task, runs, observer)) return;
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "subagent.updated",
+        threadId: task.threadId,
+        ...(task.runId === null ? {} : { runId: task.runId }),
+        nodeId: task.id,
+        driver: task.driver,
+        providerInstanceId: task.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...task,
+          terminalResultObservation: yield* firstTaskResultObservation(
+            task,
+            runs,
+            command.observedByRunId,
+            now,
+          ),
+          completionDelivery: {
+            state,
+            observedByRunId: command.observedByRunId,
+            observedAt: DateTime.formatIso(now),
+            resultFingerprint: command.resultFingerprint,
+          },
+          updatedAt: now,
+        },
+      });
+    },
+  );
 
   const disposeDelegatedCompletionCohort = Effect.fn(
     "Orchestrator.disposeDelegatedCompletionCohort",
@@ -18270,6 +18515,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerThreadId: childRun.providerThreadId,
         status: terminalStatus,
         result: result.text,
+        ...((task.completionDelivery?.state === "disposed" ||
+          task.completionDelivery?.state === "acknowledged") &&
+        task.completionDelivery.observedByRunId !== null &&
+        task.result !== result.text
+          ? { completionDelivery: { state: task.completionDelivery.state, observedByRunId: null } }
+          : {}),
         completedAt: now,
         updatedAt: now,
         // The cancelling parent gets no wake, and the task records the run it settled from.
@@ -19255,6 +19506,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "delegated_task.completion-delivery.dispose":
         yield* dispatchDelegatedTaskCompletionDeliveryResolution(command, events);
         break;
+      case "delegated_task.completion-delivery.observe":
+      case "delegated_task.completion-delivery.observe-disposed":
+        yield* dispatchTaskResultObservation(command, events);
+        break;
       case "thread.created.record":
         yield* dispatchCreatedThreadRecord(command, events);
         break;
@@ -19404,6 +19659,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               command.type === "thread.message.star" ||
               (command.type === "message.dispatch" &&
                 idleCompactionOf({ ...command, role: "user" }) !== undefined) ||
+              // Another reader or a run settlement can overtake a result observation.
+              command.type === "delegated_task.completion-delivery.observe" ||
+              command.type === "delegated_task.completion-delivery.observe-disposed" ||
               // Closing a share again, or after it ended, is not an error.
               command.type === "thread.guest-share.close" ||
               command.type === "provider-session.detach-idle" ||
@@ -19653,14 +19911,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       commandThreadId(command),
       dispatchWithReceiptEffect(command),
     );
+    if (
+      (command.type === "thread.create" || command.type === "thread.metadata.update") &&
+      command.worktreePath
+    )
+      return yield* withWorkspaceProcessStart(dispatch, [command.worktreePath]);
     // A fork holds its source's lock, so a source deletion and its fork never interleave. It takes
     // both locks at once: either thread can be created or deleted before it gets them, so no
     // earlier read decides which it needs, and no lock order between them holds.
-    if (command.type === "thread.fork")
-      return yield* threadDispatch.withLocks(
+    if (command.type === "thread.fork") {
+      const forkDispatch = threadDispatch.withLocks(
         [command.sourceThreadId, command.targetThreadId],
         dispatchWithReceiptEffect(command),
       );
+      if (command.sideChat !== true) {
+        const source = yield* findThread(command.sourceThreadId);
+        if (source?.worktreePath)
+          return yield* withWorkspaceProcessStart(forkDispatch, [source.worktreePath]);
+      }
+      return yield* forkDispatch;
+    }
     if (
       command.type === "thread.delete" ||
       command.type === "thread.archive" ||

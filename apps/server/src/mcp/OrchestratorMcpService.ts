@@ -180,6 +180,10 @@ import {
   DispatchModeLimit,
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
+import {
+  canRefreshDelegatedTaskObservation,
+  terminalTaskResultFingerprint,
+} from "../orchestration-v2/Orchestrator.ts";
 import type {
   ProjectionRecordField,
   ProjectionRecordFilter,
@@ -291,6 +295,21 @@ const isRecheckable = (provider: ServerProvider) =>
 interface ResolvedTarget {
   readonly modelSelection: ModelSelection;
   readonly supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
+}
+
+type TaskResultRead = "implicit" | "task-status" | "full-thread-read";
+type TaskResultReader = Pick<OrchestrationV2Run, "id" | "activeAttemptId">;
+
+// A provider reuses its thread credential across runs. Bind reads to the run at admission.
+function taskResultReader(
+  scope: McpThreadInvocationScope["thread"],
+  parent: Pick<OrchestrationV2ThreadProjection, "runs">,
+): OrchestrationV2Run | undefined {
+  const active = ThreadManagementService.latestActiveRun(parent);
+  return active?.providerInstanceId === scope.providerInstanceId &&
+    active.threadId === scope.threadId
+    ? active
+    : undefined;
 }
 
 type TerminalTaskStatus = Extract<
@@ -2258,7 +2277,7 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     runLimit: number,
   ) {
-    const { parent } = yield* loadCaller(scope, []);
+    const { parent } = yield* loadCaller(scope, ["runs"]);
     const shell = yield* threadManagement
       .getThreadShell(threadId)
       .pipe(Effect.mapError(threadManagementFailure));
@@ -2774,14 +2793,98 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const observeTaskResult = Effect.fn("OrchestratorMcpService.observeTaskResult")(function* (
+    scope: McpThreadInvocationScope,
+    task: OrchestrationV2Subagent,
+    parent: Pick<OrchestrationV2ThreadProjection, "runs">,
+    reader: TaskResultReader,
+    source: TaskResultRead,
+  ) {
+    const resultFingerprint = terminalTaskResultFingerprint(task);
+    if (resultFingerprint === null) return;
+    const observingRun = taskResultReader(scope.thread, parent);
+    if (observingRun?.id !== reader.id || observingRun.activeAttemptId !== reader.activeAttemptId)
+      return;
+    const logObservationError = (
+      error: Effect.Error<ReturnType<typeof threadManagement.dispatch>>,
+    ) =>
+      Effect.logError("orchestrator-mcp.task-result-observation-failed", {
+        threadId: scope.thread.threadId,
+        taskId: task.id,
+        source,
+        error: error._tag,
+        cause: error,
+      });
+    const state = task.completionDelivery?.state;
+    if (state === "disposed" && source === "implicit") return;
+    const refresh = state === "acknowledged" || state === "disposed";
+    let runsForRefresh: ReadonlyArray<OrchestrationV2Run> = parent.runs;
+    const previousObserverRunId = task.completionDelivery?.observedByRunId;
+    if (
+      refresh &&
+      previousObserverRunId != null &&
+      !parent.runs.some((run) => run.id === previousObserverRunId)
+    ) {
+      const previous = yield* loadThreadRecords(scope.thread.threadId, ["runs"], {
+        runIds: [previousObserverRunId],
+      }).pipe(Effect.orElseSucceed(() => undefined));
+      if (previous !== undefined) {
+        runsForRefresh = [...parent.runs, ...previous.runs];
+      }
+    }
+    if (refresh && !canRefreshDelegatedTaskObservation(task, runsForRefresh, observingRun)) {
+      return;
+    }
+    const dispatch = threadManagement.dispatch({
+      type: "delegated_task.completion-delivery.observe",
+      commandId: stableCommandId({
+        scope,
+        requestKey: yield* requestKey(undefined),
+        operation: `${source}-observe-result`,
+      }),
+      threadId: scope.thread.threadId,
+      taskId: task.id,
+      observedByRunId: reader.id,
+      observedByAttemptId: reader.activeAttemptId,
+      providerInstanceId: scope.thread.providerInstanceId,
+      resultFingerprint,
+      source: source === "implicit" ? "implicit" : "explicit",
+    });
+    if (refresh) {
+      yield* dispatch.pipe(Effect.catch(logObservationError));
+      return;
+    }
+    yield* dispatch.pipe(
+      Effect.mapError((error) =>
+        failure(
+          "orchestration_error",
+          `Unable to acknowledge delegated task ${task.id}: ${errorMessage(error)}`,
+        ),
+      ),
+    );
+  });
+
   const readTask = Effect.fn("OrchestratorMcpService.readTask")(function* (
     scope: McpThreadInvocationScope,
     taskId: NodeId,
     waitTimedOut = false,
-    acknowledgeTerminal = false,
-    acknowledgementOperation = "task-status-acknowledge",
+    delivery?: "task-status" | TaskResultReader,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     yield* requireCapability(scope);
+    const source: TaskResultRead = delivery === "task-status" ? "task-status" : "implicit";
+    const observeIfTerminal = Effect.fn("OrchestratorMcpService.observeIfTerminal")(function* (
+      currentTask: OrchestrationV2Subagent,
+      status: OrchestratorMcpDelegateTaskResult["status"],
+    ) {
+      if (delivery === undefined || !isTerminalTaskStatus(status)) return;
+      if (terminalTaskResultFingerprint(currentTask) === null) return;
+      if (currentTask.completionDelivery?.state === "disposed" && source === "implicit") return;
+      const parentProjection = yield* loadCallerRecords(scope.thread.threadId, ["runs"]);
+      const reader =
+        delivery === "task-status" ? taskResultReader(scope.thread, parentProjection) : delivery;
+      if (reader === undefined) return;
+      yield* observeTaskResult(scope, currentTask, parentProjection, reader, source);
+    });
     const task = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
       (candidate) =>
         candidate.id === taskId &&
@@ -2795,7 +2898,9 @@ const make = Effect.gen(function* () {
       return yield* taskNotFound(scope, taskId);
     }
     if (task.childThreadId === null) {
-      return yield* readRecordedTask(scope, task, waitTimedOut, acknowledgeTerminal);
+      const result = yield* readRecordedTask(scope, task, waitTimedOut);
+      yield* observeIfTerminal(task, result.status);
+      return result;
     }
     const childControls = yield* threadManagement
       .getThreadRecords(
@@ -2981,40 +3086,7 @@ const make = Effect.gen(function* () {
       endsTaskWait(result) || task.completionDelivery?.state === "disposed"
         ? result
         : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
-    if (
-      acknowledgeTerminal &&
-      isTerminalTaskStatus(status) &&
-      task.completionDelivery?.state !== "acknowledged" &&
-      task.completionDelivery?.state !== "disposed"
-    ) {
-      const parentProjection = yield* loadCallerRecords(scope.thread.threadId, ["runs"]);
-      const observingRun = ThreadManagementService.latestActiveRun({
-        runs: parentProjection.runs.filter(
-          (run) => run.providerInstanceId === scope.thread.providerInstanceId,
-        ),
-      });
-      const acknowledgementRequestKey = yield* requestKey(undefined);
-      yield* threadManagement
-        .dispatch({
-          type: "delegated_task.completion-delivery.acknowledge",
-          commandId: stableCommandId({
-            scope,
-            requestKey: acknowledgementRequestKey,
-            operation: acknowledgementOperation,
-          }),
-          parentThreadId: scope.thread.threadId,
-          taskId,
-          observedByRunId: observingRun?.id ?? null,
-        })
-        .pipe(
-          Effect.mapError((error) =>
-            failure(
-              "orchestration_error",
-              `Unable to acknowledge delegated task ${taskId}: ${errorMessage(error)}`,
-            ),
-          ),
-        );
-    }
+    yield* observeIfTerminal(task, status);
     return response;
   });
 
@@ -3025,6 +3097,7 @@ const make = Effect.gen(function* () {
   const awaitTask = Effect.fn("OrchestratorMcpService.awaitTask")(function* (
     scope: McpThreadInvocationScope,
     taskId: NodeId,
+    reader: TaskResultReader,
     requestedTimeoutMs: number | undefined,
     restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R> = (effect) =>
       effect,
@@ -3069,13 +3142,13 @@ const make = Effect.gen(function* () {
     // The finalizer runs uninterruptibly, and only the wait and the fallback read are
     // restored, so a cancel just before or after the wait still upgrades without the read
     // acknowledging a result the caller never receives.
-    const waited = yield* restore(waitForTask(scope, taskId, timeoutMs)).pipe(
+    const waited = yield* restore(waitForTask(scope, taskId, reader, timeoutMs)).pipe(
       Effect.onExit((exit) =>
         Exit.isSuccess(exit) && delivered(exit.value) ? Effect.void : upgradeWake,
       ),
     );
     if (Option.isSome(waited) && delivered(waited)) return waited.value;
-    return yield* restore(readTask(scope, taskId, Option.isNone(waited), true));
+    return yield* restore(readTask(scope, taskId, Option.isNone(waited), reader));
   });
 
   /**
@@ -3122,7 +3195,6 @@ const make = Effect.gen(function* () {
     scope: McpThreadInvocationScope,
     task: OrchestrationV2Subagent,
     waitTimedOut: boolean,
-    acknowledgeTerminal: boolean,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     const status: OrchestratorMcpDelegateTaskResult["status"] =
       task.result === null
@@ -3140,39 +3212,6 @@ const make = Effect.gen(function* () {
           ? task.status
           : "completed";
     const terminal = isTerminalTaskStatus(status);
-    if (
-      acknowledgeTerminal &&
-      terminal &&
-      task.completionDelivery?.state !== "acknowledged" &&
-      task.completionDelivery?.state !== "disposed"
-    ) {
-      const parentProjection = yield* loadCallerRecords(scope.thread.threadId, ["runs"]);
-      const observingRun = ThreadManagementService.latestActiveRun({
-        runs: parentProjection.runs.filter(
-          (run) => run.providerInstanceId === scope.thread.providerInstanceId,
-        ),
-      });
-      yield* threadManagement
-        .dispatch({
-          type: "delegated_task.completion-delivery.acknowledge",
-          commandId: stableCommandId({
-            scope,
-            requestKey: yield* requestKey(undefined),
-            operation: "task-status-acknowledge",
-          }),
-          parentThreadId: scope.thread.threadId,
-          taskId: task.id,
-          observedByRunId: observingRun?.id ?? null,
-        })
-        .pipe(
-          Effect.mapError((error) =>
-            failure(
-              "orchestration_error",
-              `Unable to acknowledge delegated task ${task.id}: ${errorMessage(error)}`,
-            ),
-          ),
-        );
-    }
     const reviewRound = reviewRoundText(task.review);
     return {
       taskId: task.id,
@@ -3206,11 +3245,16 @@ const make = Effect.gen(function* () {
       hasPendingQuestion: false,
       pendingApproval: null,
       waitTimedOut,
-    } satisfies OrchestratorMcpDelegateTaskResult;
+    };
   });
 
   const waitForTask = Effect.fn("OrchestratorMcpService.waitForTask")(
-    function* (scope: McpThreadInvocationScope, taskId: NodeId, _timeoutMs: number) {
+    function* (
+      scope: McpThreadInvocationScope,
+      taskId: NodeId,
+      reader: TaskResultReader,
+      _timeoutMs: number,
+    ) {
       const streamError = (error: unknown) =>
         failure(
           "orchestration_error",
@@ -3220,7 +3264,7 @@ const make = Effect.gen(function* () {
       const afterSequence = yield* threadManagement
         .getThreadEventSequence(scope.thread.threadId)
         .pipe(Effect.mapError(streamError));
-      const initial = yield* readTask(scope, taskId, false, true);
+      const initial = yield* readTask(scope, taskId, false, reader);
       if (endsTaskWait(initial)) {
         return Option.some(initial);
       }
@@ -3254,12 +3298,12 @@ const make = Effect.gen(function* () {
         { concurrency: "unbounded" },
       ).pipe(
         Stream.mapError(streamError),
-        Stream.mapEffect(() => readTask(scope, taskId, false, true)),
+        Stream.mapEffect(() => readTask(scope, taskId, false, reader)),
         Stream.filter(endsTaskWait),
         Stream.runHead,
       );
     },
-    (effect, _scope, _taskId, timeoutMs) =>
+    (effect, _scope, _taskId, _reader, timeoutMs) =>
       effect.pipe(Effect.timeoutOption(Duration.millis(timeoutMs)), Effect.map(Option.flatten)),
   );
 
@@ -4559,8 +4603,8 @@ const make = Effect.gen(function* () {
         yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode);
         yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
         return yield* input.mode === "wait"
-          ? awaitTask(scope, original.id, input.timeoutMs)
-          : readTask(scope, original.id, false, true);
+          ? awaitTask(scope, original.id, parentRun, input.timeoutMs)
+          : readTask(scope, original.id, false, parentRun);
       }
       const delegateToEnvironment = (environmentId: EnvironmentId) =>
         remoteDelegation
@@ -5098,14 +5142,14 @@ const make = Effect.gen(function* () {
             : yield* dispatchDelegation;
 
           return yield* input.mode === "wait"
-            ? awaitTask(scope, taskId, input.timeoutMs, restore)
-            : restore(readTask(scope, taskId, false, true));
+            ? awaitTask(scope, taskId, parentRun, input.timeoutMs, restore)
+            : restore(readTask(scope, taskId, false, parentRun));
         }),
       );
     }),
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
       const scope = yield* requireThreadScope(callerScope, "task_status");
-      return yield* readTask(scope, taskId, false, true);
+      return yield* readTask(scope, taskId, false, "task-status");
     }),
     reviewAssignment: Effect.fn("OrchestratorMcpService.reviewAssignment")(
       function* (callerScope, input) {
@@ -5785,6 +5829,10 @@ const make = Effect.gen(function* () {
         input.threadId,
         runLimit,
       );
+      const reader =
+        parent !== undefined && scope.thread !== undefined
+          ? taskResultReader(scope.thread, parent)
+          : undefined;
       const view = input.view ?? "messages";
       const limit = input.limit ?? DEFAULT_THREAD_READ_LIMIT;
       const maxChars = input.maxCharsPerItem ?? DEFAULT_THREAD_ITEM_MAX_CHARS;
@@ -5867,7 +5915,13 @@ const make = Effect.gen(function* () {
             );
       // A read past the end of an item's text shows the agent nothing to acknowledge.
       const readPastEnd = (input.textOffset ?? 0) > 0 && items.every((item) => !item.text);
-      if (parent !== undefined && scope.thread !== undefined && tasks.length > 0 && !readPastEnd) {
+      if (
+        parent !== undefined &&
+        scope.thread !== undefined &&
+        reader !== undefined &&
+        tasks.length > 0 &&
+        !readPastEnd
+      ) {
         for (const task of tasks) {
           const transfer = taskResultTransfer(parent.thread.id, target, task);
           const resultRunId = transfer?.sourcePoint.runId ?? delegatedTaskRun(target, task)?.id;
@@ -5888,13 +5942,8 @@ const make = Effect.gen(function* () {
               target: { ...target, ...resultRecords },
             })
           ) {
-            yield* readTask(
-              scope as McpThreadInvocationScope,
-              task.id,
-              false,
-              true,
-              "thread-read-acknowledge",
-            );
+            const threadScope = scope as McpThreadInvocationScope;
+            yield* observeTaskResult(threadScope, task, parent, reader, "full-thread-read");
           }
         }
       }

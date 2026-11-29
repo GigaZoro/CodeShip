@@ -5,7 +5,13 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 
-const { githubRepository, main, waitForWindowsCheck } = require("./windows-check.cjs");
+const {
+  dispatchWindowsCheck,
+  githubRepository,
+  main,
+  prePushWindowsCheckPlan,
+  waitForWindowsCheck,
+} = require("./windows-check.cjs");
 
 // A hook exports GIT_DIR and GIT_INDEX_FILE. Git for Windows opens /dev/null, not os.devNull (\\.\nul).
 for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name];
@@ -406,5 +412,203 @@ test("only GitHub remotes name a repository, with or without credentials, a port
     ["C:/Users/fixture/origin.git", null],
   ]) {
     assert.equal(githubRepository(url), repository, url);
+  }
+});
+
+test("windows-check-fork.yml supports workflow_dispatch with ref and base while keeping push on main", () => {
+  const workflow = fs.readFileSync(
+    path.join(__dirname, "..", "workflows", "windows-check-fork.yml"),
+    "utf8",
+  );
+  assert.match(workflow, /push:\s*\n\s*branches:\s*\[main\]/);
+  assert.match(workflow, /workflow_dispatch:\s*\n\s*inputs:/);
+  assert.match(workflow, /\n\s+ref:\s*\n/);
+  assert.match(workflow, /\n\s+base:\s*\n/);
+  assert.match(
+    workflow,
+    /ref:\s*\$\{\{\s*github\.event_name == 'workflow_dispatch' && inputs\.ref \|\| github\.sha\s*\}\}/,
+  );
+  assert.match(
+    workflow,
+    /BEFORE:\s*\$\{\{\s*github\.event_name == 'workflow_dispatch' && inputs\.base \|\| github\.event\.before\s*\}\}/,
+  );
+});
+
+test("dispatchWindowsCheck posts workflow_dispatch inputs, waits for the matching branch run, and returns failure diagnostics", async () => {
+  const base = "1".repeat(40);
+  const branch = "landing-win-check/test-run";
+  const requests = [];
+  let runPolls = 0;
+  const fetch = async (url, init = {}) => {
+    const { pathname, searchParams } = new URL(url);
+    requests.push({
+      method: init.method ?? "GET",
+      pathname,
+      body: init.body ? JSON.parse(init.body) : null,
+      auth: init.headers?.authorization,
+    });
+    if (
+      init.method === "POST" &&
+      pathname === "/repos/example/app/actions/workflows/windows-check-fork.yml/dispatches"
+    ) {
+      return new Response(null, { status: 204 });
+    }
+    if (pathname === "/repos/example/app/actions/workflows/windows-check-fork.yml/runs") {
+      assert.equal(searchParams.get("event"), "workflow_dispatch");
+      assert.equal(searchParams.get("head_sha"), COMMIT);
+      runPolls += 1;
+      const runs =
+        runPolls === 1
+          ? [
+              {
+                id: 99,
+                head_branch: "landing-win-check/other",
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://example.invalid/other",
+              },
+            ]
+          : [
+              {
+                id: 42,
+                head_branch: branch,
+                status: "in_progress",
+                conclusion: null,
+                html_url: RUN_URL,
+              },
+            ];
+      return new Response(JSON.stringify({ workflow_runs: runs }), { status: 200 });
+    }
+    if (pathname === "/repos/example/app/actions/runs/42") {
+      return new Response(
+        JSON.stringify({ id: 42, status: "completed", conclusion: "failure", html_url: RUN_URL }),
+        { status: 200 },
+      );
+    }
+    if (pathname === "/repos/example/app/actions/runs/42/jobs") {
+      return new Response(
+        JSON.stringify({
+          jobs: [
+            {
+              id: 7,
+              name: "check:changed on Windows",
+              conclusion: "failure",
+              steps: [{ name: "Check the pushed commits", conclusion: "failure" }],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (pathname === "/repos/example/app/check-runs/7/annotations") {
+      return new Response(
+        JSON.stringify([
+          {
+            annotation_level: "failure",
+            path: "scripts/foo.test.ts",
+            start_line: 12,
+            message: "EPERM on Windows",
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+    throw new Error(`unexpected request: ${init.method ?? "GET"} ${url}`);
+  };
+  let nowMs = 0;
+  const result = await dispatchWindowsCheck({
+    repository: "example/app",
+    ref: `refs/heads/${branch}`,
+    commit: COMMIT,
+    base,
+    token: "test-token",
+    fetch,
+    sleep: async (ms) => {
+      nowMs += ms;
+    },
+    clock: () => nowMs,
+    now: () => nowMs,
+  });
+  assert.equal(requests[0].method, "POST");
+  assert.equal(requests[0].auth, "Bearer test-token");
+  assert.deepEqual(requests[0].body, { ref: branch, inputs: { ref: COMMIT, base } });
+  assert.deepEqual(result, {
+    status: "failed",
+    url: RUN_URL,
+    conclusion: "failure",
+    failures: [
+      'check:changed on Windows: step "Check the pushed commits" failed',
+      "scripts/foo.test.ts:12 EPERM on Windows",
+    ],
+  });
+});
+
+test("prePushWindowsCheckPlan checks platform, GitHub remote, and base workflow_dispatch support", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "windows-check-plan-")));
+  const git = (...args) => {
+    const r = require("node:child_process").spawnSync("git", ["-C", root, ...args], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  try {
+    git("init", "-b", "main");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    git("remote", "add", "origin", "https://github.com/example/app.git");
+    fs.mkdirSync(path.join(root, ".github/workflows"), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, ".github/workflows/windows-check-fork.yml"),
+      "on:\n  push:\n    branches: [main]\n",
+    );
+    git("add", ".");
+    git("commit", "-m", "push only");
+    const pushOnly = git("rev-parse", "HEAD");
+
+    fs.writeFileSync(
+      path.join(root, ".github/workflows/windows-check-fork.yml"),
+      "on:\n  push:\n    branches: [main]\n  workflow_dispatch:\n    inputs:\n      ref: {}\n      base: {}\n",
+    );
+    git("add", ".");
+    git("commit", "-m", "with dispatch");
+    const withDispatch = git("rev-parse", "HEAD");
+
+    // Bootstrap guard: base without workflow_dispatch returns status: "none".
+    assert.equal(
+      prePushWindowsCheckPlan({
+        cwd: root,
+        remote: "origin",
+        commit: withDispatch,
+        base: pushOnly,
+        platform: "linux",
+      }).run,
+      false,
+    );
+    // Windows hosts already execute check:changed locally.
+    assert.equal(
+      prePushWindowsCheckPlan({
+        cwd: root,
+        remote: "origin",
+        commit: withDispatch,
+        base: withDispatch,
+        platform: "win32",
+      }).run,
+      false,
+    );
+    // Linux/macOS against a base that declares workflow_dispatch must dispatch.
+    assert.deepEqual(
+      prePushWindowsCheckPlan({
+        cwd: root,
+        remote: "origin",
+        commit: withDispatch,
+        base: withDispatch,
+        platform: "linux",
+      }),
+      { run: true, repository: "example/app" },
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

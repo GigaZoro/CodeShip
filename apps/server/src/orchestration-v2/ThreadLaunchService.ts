@@ -1256,63 +1256,37 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       }
-      yield* setupTracker.stageStatus(threadId, "setup-script", "running");
       // The saved setup script is the project's code too.
+      const skipSetupScript =
+        worktreePath === null || (yield* projectCommandsNow) === "agent-below-full-access";
+      if (skipSetupScript) yield* setupTracker.stageStatus(threadId, "setup-script", "skipped");
       const setup =
-        worktreePath === null || (yield* projectCommandsNow) === "agent-below-full-access"
-          ? ({ status: "no-script" } as const)
-          : yield* setupScripts
-              .runForThread({
+        skipSetupScript || worktreePath === null
+          ? null
+          : yield* WorktreeSetupTracker.runTrackedSetupScript(
+              setupTracker,
+              setupScripts,
+              {
                 threadId,
                 projectId: input.projectId,
                 projectCwd: project.workspaceRoot,
                 worktreePath,
-                ...(tracked
-                  ? {
-                      observeCompletion: {
-                        onOutputLine: (line: string) =>
-                          setupTracker.appendTail(threadId, "setup-script", line),
-                      },
-                    }
-                  : {}),
                 project: {
                   id: project.id,
                   workspaceRoot: project.workspaceRoot,
                   scripts: project.scripts,
                 },
-              })
-              .pipe(Effect.mapError(mapError(input, "run-setup-script", threadId)));
+              },
+              tracked,
+            ).pipe(Effect.mapError(mapError(input, "run-setup-script", threadId)));
 
       let awaitAsyncSetup = Effect.void;
-      if (setup.status === "started") {
+      if (setup) {
         setupTerminalId = setup.terminalId;
-        yield* setupTracker.update(threadId, (snapshot) => ({
-          ...snapshot,
-          setupScript: {
-            name: setup.scriptName,
-            command: setup.scriptCommand,
-            terminalId: setup.terminalId,
-          },
-        }));
         if (setup.completion) {
-          const awaitCompletion = Effect.gen(function* () {
-            const completion = yield* setup.completion!;
-            yield* setupTracker.stageStatus(
-              threadId,
-              "setup-script",
-              completion.exitCode === 0 ? "done" : "failed",
-              `exited with ${completion.exitCode ?? "no exit code"}`,
-            );
-            if (completion.exitCode !== 0 && !setup.async)
-              return yield* mapError(
-                input,
-                "run-setup-script",
-                threadId,
-              )(`Setup script exited with ${completion.exitCode ?? "no exit code"}.`);
-          });
           if (setup.async) {
-            // Record the result when the script ends, not after the agent starts.
-            const asyncSetup = yield* awaitCompletion.pipe(
+            awaitAsyncSetup = setup.completion.pipe(
+              Effect.asVoid,
               Effect.catchCause((cause) =>
                 setupTracker.stageStatus(
                   threadId,
@@ -1321,17 +1295,17 @@ const make = Effect.gen(function* () {
                   failureDetail(Cause.squash(cause)),
                 ),
               ),
-              Effect.forkChild,
             );
-            awaitAsyncSetup = Fiber.join(asyncSetup);
           } else {
-            yield* awaitCompletion;
+            const { exitCode } = yield* setup.completion;
+            if (exitCode !== 0)
+              return yield* mapError(
+                input,
+                "run-setup-script",
+                threadId,
+              )(`Setup script exited with ${exitCode ?? "no exit code"}.`);
           }
-        } else {
-          yield* setupTracker.stageStatus(threadId, "setup-script", "done");
         }
-      } else {
-        yield* setupTracker.stageStatus(threadId, "setup-script", "skipped");
       }
       // The agent must start on the branch name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);

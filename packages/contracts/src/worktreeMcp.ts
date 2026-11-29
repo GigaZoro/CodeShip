@@ -6,9 +6,11 @@ import { GitRefName, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas
 export const WorktreeMcpHandoffInput = Schema.Struct({
   branch: GitRefName,
   baseRef: Schema.optional(
-    GitRefName.annotate({
-      description: "Default: checked-out branch.",
-    }),
+    GitRefName.pipe(
+      Schema.annotateEncoded({
+        description: "Default: checked-out branch.",
+      }),
+    ),
   ),
   startFromOrigin: Schema.optional(
     Schema.Boolean.annotate({

@@ -159,6 +159,37 @@ const clearMetricsEnv = (
   return env;
 };
 
+// Monotonic tie-breaker when multiple sharedBudget instances enqueue at the same millisecond
+// inside one process (for example, concurrent runs under TestClock).
+let nextWaiterSequence = 0;
+
+const WAITER_MARKER_PREFIX = "waiter-";
+const WAITER_MARKER_PATTERN = /^waiter-(\d+)-(\d+)-(\d+)\.sqlite$/;
+
+interface WaiterMarkerKey {
+  readonly name: string;
+  readonly timestamp: number;
+  readonly pid: number;
+  readonly sequence: number;
+}
+
+const parseWaiterMarker = (name: string): WaiterMarkerKey | undefined => {
+  const match = WAITER_MARKER_PATTERN.exec(name);
+  if (!match) return undefined;
+  return {
+    name,
+    timestamp: Number(match[1]),
+    pid: Number(match[2]),
+    sequence: Number(match[3]),
+  };
+};
+
+const compareWaiterMarker = (left: WaiterMarkerKey, right: WaiterMarkerKey) =>
+  left.timestamp - right.timestamp ||
+  left.pid - right.pid ||
+  left.sequence - right.sequence ||
+  (left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+
 // Every run sharing `directory` draws from this budget. A slot is an open exclusive
 // transaction on its file, which the OS releases when the process exits, killed or not.
 // Open the files only through SQLite: closing any other handle drops this process's lock.
@@ -214,6 +245,12 @@ const sharedBudget = (
   const isSqliteCantOpen = (cause: unknown) =>
     cause instanceof Error && "errcode" in cause && cause.errcode === 14;
   let marker: NodeSqlite.DatabaseSync | undefined;
+  // Each waiting non-landing run holds a FIFO waiter marker so an active run releasing a slot
+  // between steps, or a later-arriving run, cannot jump ahead of older waiting runs.
+  let waiter:
+    | { readonly key: WaiterMarkerKey; readonly file: string; readonly db: NodeSqlite.DatabaseSync }
+    | undefined;
+  let waiterTicket: { readonly key: WaiterMarkerKey; readonly file: string } | undefined;
   // False when Windows keeps the file: another run has it open.
   const removeMarker = (file: string) => {
     try {
@@ -228,6 +265,30 @@ const sharedBudget = (
   const NOTADB_WARN_THRESHOLD = 3;
   const notADbPolls = new Map<string, number>();
   const warnedNotADb = new Set<string>();
+  /** True when another live process holds an exclusive transaction on `file`; removes stale markers. */
+  const probeMarkerLive = (file: string) => {
+    let db: NodeSqlite.DatabaseSync;
+    try {
+      db = new NodeSqlite.DatabaseSync(file);
+    } catch (cause) {
+      if (isSqliteCantOpen(cause)) return false;
+      if (isSqliteNotADb(cause)) return true;
+      throw cause;
+    }
+    try {
+      db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+    } catch (cause) {
+      db.close();
+      if (isSqliteBusy(cause) || isSqliteNotADb(cause)) return true;
+      throw cause;
+    }
+    // Nobody held it: a stale marker left behind by an exited process. Remove it while still locked,
+    // so a process reopening the name meanwhile fails its lock and retries; Windows cannot remove an open file.
+    if (platform !== "win32") removeMarker(file);
+    db.close();
+    // Kept on Windows only when another process opened it again since the close.
+    return platform === "win32" && !removeMarker(file);
+  };
   /** False while a landing run has yet to hold its marker; true for every other run. */
   const markLanding = () => {
     if (!landing || marker) return true;
@@ -262,41 +323,73 @@ const sharedBudget = (
     // its transaction is already closed, so a later probe removes it once the handle closes.
     removeMarker(markerFile);
   };
+  /** Acquires a FIFO waiter marker for a non-landing run that is waiting with zero held slots. */
+  const markWaiter = (now: number) => {
+    if (landing || waiter) return true;
+    if (waiterTicket === undefined) {
+      const sequence = ++nextWaiterSequence;
+      const timestamp = Math.max(0, Math.floor(now));
+      const name = `${WAITER_MARKER_PREFIX}${String(timestamp).padStart(16, "0")}-${String(process.pid).padStart(10, "0")}-${String(sequence).padStart(6, "0")}.sqlite`;
+      waiterTicket = {
+        key: { name, timestamp, pid: process.pid, sequence },
+        file: NodePath.join(directory, name),
+      };
+    }
+    let db: NodeSqlite.DatabaseSync;
+    try {
+      db = new NodeSqlite.DatabaseSync(waiterTicket.file);
+    } catch (cause) {
+      if (isSqliteCantOpen(cause) || isSqliteNotADb(cause)) return false;
+      throw cause;
+    }
+    try {
+      db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+      ensureSqliteHeader(db, waiterTicket.file);
+    } catch (cause) {
+      db.close();
+      if (isSqliteBusy(cause) || isSqliteNotADb(cause)) return false;
+      throw cause;
+    }
+    // A concurrent stale-marker probe may have removed the file during ensureSqliteHeader's COMMIT window.
+    if (!NodeFS.existsSync(waiterTicket.file)) {
+      db.close();
+      return false;
+    }
+    waiter = { ...waiterTicket, db };
+    return true;
+  };
+  const unmarkWaiter = () => {
+    const current = waiter;
+    waiter = undefined;
+    waiterTicket = undefined;
+    if (!current) return;
+    current.db.close();
+    removeMarker(current.file);
+  };
   const landingWaits = () =>
     NodeFS.readdirSync(directory)
       // A held marker's -journal file is not a database.
       .filter((name) => name.startsWith(markerPrefix) && name.endsWith(".sqlite"))
-      .some((name) => {
-        const file = NodePath.join(directory, name);
-        let db: NodeSqlite.DatabaseSync;
-        try {
-          db = new NodeSqlite.DatabaseSync(file);
-        } catch (cause) {
-          if (isSqliteCantOpen(cause)) return false;
-          if (isSqliteNotADb(cause)) return true;
-          throw cause;
-        }
-        try {
-          db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
-        } catch (cause) {
-          db.close();
-          if (isSqliteBusy(cause) || isSqliteNotADb(cause)) return true;
-          throw cause;
-        }
-        // Nobody held it: a marker its landing left behind. Remove it while still locked, so a landing
-        // reopening the name meanwhile fails its lock and retries; Windows cannot remove an open file.
-        if (platform !== "win32") removeMarker(file);
-        db.close();
-        // Kept on Windows only when a landing opened it again since the close.
-        return platform === "win32" && !removeMarker(file);
-      });
+      .some((name) => probeMarkerLive(NodePath.join(directory, name)));
+  const olderWaiterExists = () => {
+    const self = waiter?.key;
+    const candidates = NodeFS.readdirSync(directory)
+      .flatMap((name) => {
+        const parsed = parseWaiterMarker(name);
+        if (parsed === undefined) return [];
+        if (self !== undefined && compareWaiterMarker(parsed, self) >= 0) return [];
+        return [parsed];
+      })
+      .toSorted(compareWaiterMarker);
+    return candidates.some((entry) => probeMarkerLive(NodePath.join(directory, entry.name)));
+  };
 
   const lockFree = (max: number) =>
     Effect.try({
       try: () => {
         const held: Array<NodeSqlite.DatabaseSync> = [];
         const warnNotADb: Array<string> = [];
-        if (!landing && landingWaits()) return { held, warnNotADb };
+        if (!landing && (landingWaits() || olderWaiterExists())) return { held, warnNotADb };
         try {
           for (const file of files) {
             if (held.length === max) break;
@@ -352,7 +445,11 @@ const sharedBudget = (
         const { held, warnNotADb } = yield* Effect.uninterruptible(
           lockFree(max).pipe(
             Effect.tap(({ held }) =>
-              held.length > 0 ? Effect.addFinalizer(() => release(held)) : Effect.void,
+              held.length > 0
+                ? Effect.addFinalizer(() => release(held)).pipe(
+                    Effect.andThen(Effect.sync(unmarkWaiter)),
+                  )
+                : Effect.void,
             ),
           ),
         );
@@ -366,6 +463,8 @@ const sharedBudget = (
           return held.length;
         }
         if (holding === 0) {
+          const now = yield* Clock.currentTimeMillis;
+          yield* Effect.try({ try: () => markWaiter(now), catch: String });
           yield* startWait;
           if (!announced) {
             announced = true;
@@ -379,9 +478,16 @@ const sharedBudget = (
           orElse: () => Effect.void,
         });
       }
-    }).pipe(Effect.ensuring(flushWait));
+    }).pipe(Effect.ensuring(flushWait.pipe(Effect.andThen(Effect.sync(unmarkWaiter)))));
   });
-  return { take, close: unmarkLanding, flushWait, slotWaitMs: () => totalSlotWaitMs };
+  const close = () => {
+    try {
+      unmarkLanding();
+    } finally {
+      unmarkWaiter();
+    }
+  };
+  return { take, close, flushWait, slotWaitMs: () => totalSlotWaitMs };
 };
 
 export type Outcome = "pass" | "FAIL" | "TIMEOUT" | "STOPPED";
@@ -415,6 +521,72 @@ export const noticingSleep = Effect.fn("checkChanged.noticingSleep")(function* <
   return { ...result, slept };
 });
 
+export const SLOW_TEST_MARKER = "__T3_SLOW_TEST__=";
+
+export interface SlowPassingTest {
+  readonly file: string;
+  readonly name: string;
+  readonly durationMs: number;
+  readonly timeoutMs: number;
+}
+
+const ANSI_CSI_PATTERN = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
+
+const SlowPassingTestSchema = Schema.Struct({
+  file: Schema.String,
+  name: Schema.String,
+  durationMs: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+  timeoutMs: Schema.Finite.check(Schema.isGreaterThan(0)),
+});
+const decodeSlowPassingTest = Schema.decodeUnknownOption(
+  Schema.fromJsonString(SlowPassingTestSchema),
+);
+
+export const extractSlowPassingTests = (
+  output: string,
+): { readonly tests: ReadonlyArray<SlowPassingTest>; readonly cleanedOutput: string } => {
+  const byKey = new Map<string, SlowPassingTest>();
+  const keptLines: Array<string> = [];
+  for (const line of output.split(/\r?\n/)) {
+    const stripped = line.replace(ANSI_CSI_PATTERN, "");
+    const markerIndex = stripped.indexOf(SLOW_TEST_MARKER);
+    if (markerIndex >= 0) {
+      const parsed = decodeSlowPassingTest(
+        stripped.slice(markerIndex + SLOW_TEST_MARKER.length).trim(),
+      );
+      if (Option.isSome(parsed)) {
+        byKey.set(`${parsed.value.file}\0${parsed.value.name}`, parsed.value);
+        continue;
+      }
+    }
+    keptLines.push(line);
+  }
+  const tests = [...byKey.values()].toSorted(
+    (left, right) =>
+      right.durationMs / right.timeoutMs - left.durationMs / left.timeoutMs ||
+      right.durationMs - left.durationMs ||
+      left.file.localeCompare(right.file) ||
+      left.name.localeCompare(right.name),
+  );
+  return { tests, cleanedOutput: keptLines.join("\n") };
+};
+
+const formatSlowTestDuration = (ms: number) =>
+  ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
+
+export const formatSlowPassingTestsSummary = (
+  tests: ReadonlyArray<SlowPassingTest>,
+): ReadonlyArray<string> => {
+  if (tests.length === 0) return [];
+  return [
+    "  slow passing tests (>25% of timeout; test at a lower layer or make the case cheaper):",
+    ...tests.map((test) => {
+      const percent = Math.round((test.durationMs / test.timeoutMs) * 100);
+      return `    ${test.file} :: ${test.name} (${formatSlowTestDuration(test.durationMs)} / ${formatSlowTestDuration(test.timeoutMs)}, ${percent}%)`;
+    }),
+  ];
+};
+
 export interface Step<R> {
   readonly name: string;
   // Gets the number of budget slots the step holds, which is how many workers it may run.
@@ -423,7 +595,12 @@ export interface Step<R> {
     slots: number,
     collect: (chunk: string) => void,
   ) => Effect.Effect<
-    { readonly ok: boolean; readonly output: string; readonly note?: ReadonlyArray<string> },
+    {
+      readonly ok: boolean;
+      readonly output: string;
+      readonly note?: ReadonlyArray<string>;
+      readonly slowTests?: ReadonlyArray<SlowPassingTest>;
+    },
     never,
     R
   >;
@@ -432,14 +609,15 @@ export interface Step<R> {
   readonly workers?: number;
   // Vitest runs started together race to rebuild node_modules/.vitest-cache (ENOTEMPTY).
   readonly serial?: boolean;
+  // Slow test or suite step: stopped immediately when any fast static check ends FAIL or TIMEOUT.
+  readonly slowTest?: boolean;
   // Replaces the run's timeout for a step whose work grows with its input.
   readonly timeoutSeconds?: number;
 }
 
-// Interrupting a step at its timeout closes the scopes of the processes it
-// spawned, which kills each one's process group, or its tree on Windows
-// (endingWindowsTrees). Under the landing turn the first FAIL or TIMEOUT
-// interrupts the others too: the run can no longer pass, and the turn holds main.
+// Interrupting a step closes its process scopes, killing its process group (or tree on Windows).
+// Under the landing turn the first FAIL or TIMEOUT stops every remaining step; outside it, a
+// failing static check stops pending or in-flight slowTest steps while sibling static checks finish.
 export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   steps: ReadonlyArray<Step<R>>,
   options: {
@@ -455,6 +633,8 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   },
 ) {
   const stopped = yield* Deferred.make<void>();
+  const staticFailed = yield* Deferred.make<void>();
+  let staticFailure: { readonly name: string; readonly outcome: "FAIL" | "TIMEOUT" } | undefined;
   const budget = sharedBudget(
     options.slotDirectory,
     options.concurrency,
@@ -465,22 +645,31 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   // never starts ahead of one still waiting for a slot.
   const admission = yield* Semaphore.make(1);
   const serial = yield* Semaphore.make(1);
-  // `None` once a landing run stops at a failure; outside the landing nothing stops a step early.
-  const untilStopped = <A, E, R2>(effect: Effect.Effect<A, E, R2>) =>
-    options.landing
-      ? Effect.raceFirst(
-          Effect.asSome(effect),
-          Effect.as(Deferred.await(stopped), Option.none<A>()),
-        )
-      : Effect.asSome(effect);
+  const hasSlowTests = steps.some((candidate) => candidate.slowTest);
+  const stopSignalFor = (step: Step<R>) =>
+    options.landing ? stopped : step.slowTest ? staticFailed : undefined;
   return yield* Effect.forEach(
     steps,
     (step) => {
+      const stopSignal = stopSignalFor(step);
+      const untilStopped = <A, E, R2>(effect: Effect.Effect<A, E, R2>) =>
+        stopSignal !== undefined
+          ? Effect.raceFirst(
+              Effect.asSome(effect),
+              Effect.as(Deferred.await(stopSignal), Option.none<A>()),
+            )
+          : Effect.asSome(effect);
+      const isStopped =
+        stopSignal !== undefined ? Deferred.isDone(stopSignal) : Effect.succeed(false);
       const stoppedResult = () => ({
         name: step.name,
         outcome: "STOPPED" as const,
         time: "",
-        note: [],
+        note:
+          !options.landing && staticFailure !== undefined
+            ? [`stopped after ${staticFailure.name} ended ${staticFailure.outcome}`]
+            : [],
+        slowTests: [] as ReadonlyArray<SlowPassingTest>,
       });
       const timed = Effect.fnUntraced(function* (slots: number) {
         const timeoutSeconds = step.timeoutSeconds ?? options.timeoutSeconds;
@@ -504,33 +693,65 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
         const time =
           outcome === "TIMEOUT" ? `killed after ${timeoutSeconds}s` : `${seconds.toFixed(1)}s`;
         yield* Console.log(`\n> vp ${step.name}  ${outcome}  ${time}`);
-        const output = Option.isSome(result) ? result.value.output.trimEnd() : collected.trimEnd();
+        const { output, note, slowTests } = Option.match(result, {
+          onSome: (stepResult) => ({
+            output: stepResult.output.trimEnd(),
+            note: stepResult.note ?? [],
+            slowTests: stepResult.slowTests ?? [],
+          }),
+          onNone: () => {
+            const extracted = extractSlowPassingTests(collected);
+            return {
+              output: extracted.cleanedOutput.trimEnd(),
+              note: [],
+              slowTests: extracted.tests,
+            };
+          },
+        });
         if (output) yield* Console.log(output);
-        const note = Option.isSome(result) ? (result.value.note ?? []) : [];
-        return { name: step.name, outcome, time, note };
+        return { name: step.name, outcome, time, note, slowTests };
       });
       const limited = Effect.scoped(
         Effect.gen(function* () {
           const slots = yield* untilStopped(
             admission.withPermit(budget.take(Math.min(step.workers ?? 1, options.concurrency))),
           );
-          // A step whose slots came as the landing stopped does not start.
-          if (Option.isNone(slots) || (yield* Deferred.isDone(stopped))) return stoppedResult();
+          // A step whose slots came as the run stopped does not start.
+          if (Option.isNone(slots) || (yield* isStopped)) return stoppedResult();
           const result = yield* timed(slots.value);
-          // Stops the others before this step frees its slots, so none of them starts on one.
-          if (
-            options.landing &&
-            (result.outcome === "FAIL" || result.outcome === "TIMEOUT") &&
-            (yield* Deferred.succeed(stopped, undefined))
-          ) {
-            yield* Console.log(
-              `\ncheck:changed: ${step.name} ended ${result.outcome} under the landing turn; stopping the other steps.`,
-            );
+          // Stops affected steps before this step frees its slots, so none of them starts on one.
+          if (result.outcome === "FAIL" || result.outcome === "TIMEOUT") {
+            if (options.landing) {
+              if (yield* Deferred.succeed(stopped, undefined)) {
+                yield* Console.log(
+                  `\ncheck:changed: ${step.name} ended ${result.outcome} under the landing turn; stopping the other steps.`,
+                );
+              }
+            } else if (!step.slowTest && staticFailure === undefined) {
+              staticFailure = { name: step.name, outcome: result.outcome };
+              yield* Deferred.succeed(staticFailed, undefined);
+              if (hasSlowTests) {
+                yield* Console.log(
+                  `\ncheck:changed: ${step.name} ended ${result.outcome}; stopping slow test steps while the remaining static checks finish.`,
+                );
+              }
+            }
           }
           return result;
         }),
       );
-      return step.serial ? serial.withPermit(limited) : limited;
+      if (!step.serial) return limited;
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const permit = yield* untilStopped(
+            Effect.acquireRelease(serial.take(1), () => serial.release(1), {
+              interruptible: true,
+            }),
+          );
+          if (Option.isNone(permit) || (yield* isStopped)) return stoppedResult();
+          return yield* limited;
+        }),
+      );
     },
     { concurrency: "unbounded" },
   ).pipe(
@@ -1602,6 +1823,7 @@ export const suiteSteps = (
     // apps/server runs its test files one at a time, so more workers would sit idle.
     workers: directory === "apps/server" ? 1 : concurrency,
     serial: true,
+    slowTest: true,
   }));
 
 // Without -z, Git quotes a path that holds a quote, backslash, control or non-ASCII character.
@@ -2447,9 +2669,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
             { landing },
           );
           const changed = yield* finish;
+          const { tests: slowTests, cleanedOutput } = extractSlowPassingTests(result.output);
           return changed.length === 0
-            ? result
-            : { ...result, ok: false, note: discardedTestsNote(changed) };
+            ? { ...result, output: cleanedOutput, slowTests }
+            : { ...result, output: cleanedOutput, ok: false, note: discardedTestsNote(changed) };
         }),
       ).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
@@ -2459,6 +2682,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       ),
     workers: testWorkers,
     serial: true,
+    slowTest: true,
     timeoutSeconds: testStepTimeoutSeconds(
       vitestTests.length,
       timeoutSeconds,
@@ -2502,6 +2726,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...batched(nodeTests, (batch, part) => ({
       name: `node --test (${batch.length} files)${part}`,
       workers: batch.length,
+      slowTest: true,
       run: (slots: number, collect: (chunk: string) => void) =>
         spawnVpIsolated(
           fs,
@@ -2526,6 +2751,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           batch.join("|"),
         ]),
         serial: true,
+        slowTest: true,
       }),
     ),
   ];
@@ -2546,6 +2772,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     summary.push(`  ${result.outcome}  ${result.name}  ${result.time}`);
     for (const line of result.note) summary.push(`        ${line}`);
   }
+  summary.push(
+    ...formatSlowPassingTestsSummary(results.flatMap((result) => result.slowTests ?? [])),
+  );
   if (results.some((result) => result.outcome === "TIMEOUT")) {
     summary.push(
       "  TIMEOUT: ran past its time limit and was killed; this is not a check failure. " +
@@ -2554,8 +2783,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   }
   if (results.some((result) => result.outcome === "STOPPED")) {
     summary.push(
-      "  STOPPED: the landing turn ends its checks at the first failure. " +
-        "Run check:changed outside the landing to see every failure.",
+      landing
+        ? "  STOPPED: the landing turn ends its checks at the first failure. " +
+            "Run check:changed outside the landing to see every failure."
+        : "  STOPPED: a static check failed, so slow test steps were stopped. " +
+            "Fix the static check failure and run check:changed again.",
     );
   }
   const ciOnly = Object.entries({

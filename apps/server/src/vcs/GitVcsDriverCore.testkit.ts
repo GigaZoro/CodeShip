@@ -28,7 +28,7 @@ export const layerTest = GitVcsDriver.layer.pipe(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
-export const makeNonRepositoryHandle = () =>
+export const makeFailedGitHandle = (stderr: string) =>
   ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(1),
     exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(128)),
@@ -37,28 +37,16 @@ export const makeNonRepositoryHandle = () =>
     unref: Effect.succeed(Effect.void),
     stdin: Sink.drain,
     stdout: Stream.empty,
-    stderr: Stream.encodeText(Stream.make("fatal: not a git repository")),
+    stderr: Stream.encodeText(Stream.make(stderr)),
     all: Stream.empty,
     getInputFd: () => Sink.drain,
     getOutputFd: () => Stream.empty,
   });
 
+export const makeNonRepositoryHandle = () => makeFailedGitHandle("fatal: not a git repository");
+
 export const makeUnreadableConfigHandle = () =>
-  ChildProcessSpawner.makeHandle({
-    pid: ChildProcessSpawner.ProcessId(1),
-    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(128)),
-    isRunning: Effect.succeed(false),
-    kill: () => Effect.void,
-    unref: Effect.succeed(Effect.void),
-    stdin: Sink.drain,
-    stdout: Stream.empty,
-    stderr: Stream.encodeText(
-      Stream.make("fatal: unknown error occurred while reading the configuration files"),
-    ),
-    all: Stream.empty,
-    getInputFd: () => Sink.drain,
-    getOutputFd: () => Stream.empty,
-  });
+  makeFailedGitHandle("fatal: unknown error occurred while reading the configuration files");
 
 export const makeFailedHandle = (stderr: string) =>
   ChildProcessSpawner.makeHandle({

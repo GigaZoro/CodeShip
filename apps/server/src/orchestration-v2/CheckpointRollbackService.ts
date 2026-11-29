@@ -27,10 +27,15 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
-import type * as ServerConfig from "../config.ts";
+import * as ServerConfig from "../config.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
+import { releasedWorktree } from "../workspace/worktreeRelease.ts";
+import {
+  releaseReceiptPath,
+  WorktreeReleaseReceiptError,
+} from "../workspace/worktreeReleaseReceipt.ts";
 import {
   withCheckpointRestoreReservation,
   withWorkspaceLease,
@@ -77,6 +82,7 @@ export class CheckpointRollbackExecutionError extends Schema.TaggedError<Checkpo
       "provider-turn-unavailable",
       "unexpected-failure",
       "shared-workspace",
+      "worktree-recovery-required",
       "later-run-active",
     ]),
     threadId: ThreadId,
@@ -93,6 +99,10 @@ export class CheckpointRollbackExecutionError extends Schema.TaggedError<Checkpo
         return `Active provider changed before rollback target ${this.checkpointId} could execute on thread ${this.threadId}.`;
       case "provider-turn-unavailable":
         return `Provider turn for rollback target ${this.checkpointId} is unavailable on provider thread ${this.providerThreadId}.`;
+      case "worktree-recovery-required":
+        return isWorktreeReleaseReceiptError(this.cause)
+          ? this.cause.message
+          : "This checkout has a worktree release record. Send a follow-up in the owning chat to recover the checkout, then retry rollback.";
       case "shared-workspace":
         return SHARED_WORKSPACE_RESTORE_MESSAGE;
       case "later-run-active":
@@ -106,15 +116,15 @@ export class CheckpointRollbackExecutionError extends Schema.TaggedError<Checkpo
 const isCheckpointRollbackExecutionError = Schema.is(CheckpointRollbackExecutionError);
 const isVcsProcessExitError = Schema.is(VcsProcessExitError);
 const isCheckpointRestoreError = Schema.is(CheckpointRestoreError);
+const isWorktreeReleaseReceiptError = Schema.is(WorktreeReleaseReceiptError);
 
 /**
- * The message clients see when a rollback fails. A running later turn, a
- * runtime policy the thread cannot run under and a held Git index lock get their
- * own explanation; other reasons carry internal ids or raw Git output, so they
- * fall back to the generic message.
+ * Only known recovery, runtime policy and Git lock messages are safe to show clients.
+ * Other failures can include internal ids or raw Git output.
  */
 export function rollbackFailureClientMessage(error: CheckpointRollbackExecutionError): string {
-  if (error.reason === "later-run-active") return error.message;
+  if (error.reason === "later-run-active" || error.reason === "worktree-recovery-required")
+    return error.message;
   if (
     isRuntimePolicyAboveCeilingError(error.cause) ||
     isRuntimePolicyReadOnlyUnsupportedError(error.cause)
@@ -176,6 +186,7 @@ export const layer: Layer.Layer<
     const path = yield* Path.Path;
     const taskFolders = yield* TaskFolders.TaskFolders;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+    const config = yield* ServerConfig.ServerConfig;
     const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
 
     /** The events that record `work` on `run` as lost with the process a rollback closed. */
@@ -395,6 +406,44 @@ export const layer: Layer.Layer<
               };
             });
 
+      const managed =
+        worktreePath != null && branch != null && (yield* isManagedWorktreePath(worktreePath));
+      const missing = managed && !(yield* fileSystem.exists(worktreePath));
+      if (managed) {
+        // Turn start owns release recovery, including setup and the association with saved files.
+        // Rollback may use a separately registered replacement only after the same identity check.
+        const recoveryRequired = (cause?: unknown) =>
+          new CheckpointRollbackExecutionError({
+            reason: "worktree-recovery-required",
+            threadId: input.threadId,
+            providerThreadId: input.providerThreadId,
+            checkpointId: input.checkpointId,
+            cause,
+          });
+        const canonical = yield* releaseReceiptPath(worktreePath);
+        const receipt = yield* releasedWorktree(
+          fileSystem,
+          path.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY),
+          canonical,
+          context.thread,
+          projections.getThreadShell,
+          !missing,
+          Effect.fnUntraced(function* (identity: string) {
+            const project = yield* projects.get(context.thread.projectId);
+            if (Option.isNone(project)) return yield* recoveryRequired();
+            yield* gitWorkflow.recoverInterruptedWorktree(
+              canonical,
+              project.value.workspaceRoot,
+              branch,
+              {
+                replacementOf: identity,
+              },
+            );
+          }),
+        ).pipe(Effect.mapError(recoveryRequired));
+        if (receipt) return yield* recoveryRequired();
+      }
+
       const isolated = isCheckpointRestoreIsolated(context.thread, scope, taskFolder, {
         fileSystem,
         projections,
@@ -408,6 +457,8 @@ export const layer: Layer.Layer<
           providerThreadId: input.providerThreadId,
           checkpointId: input.checkpointId,
         });
+
+      if (restoreFiles && !(yield* isolated)) return yield* sharedWorkspace();
 
       if (taskFolder !== null && branch != null) {
         // Cleanup can remove any of the folder's checkouts; the linked project folder has none.
@@ -449,7 +500,6 @@ export const layer: Layer.Layer<
               ),
             );
             if (leftover) {
-              if (!(yield* isolated)) return yield* sharedWorkspace();
               // Set aside, not removed: a checkout that fails puts the folder and its files back.
               yield* Effect.acquireUseRelease(
                 Effect.gen(function* () {
@@ -488,8 +538,6 @@ export const layer: Layer.Layer<
           }
         }
       }
-
-      if (restoreFiles && !(yield* isolated)) return yield* sharedWorkspace();
 
       // Before the provider conversation changes: a rewind with nothing to restore is refused.
       const readable =

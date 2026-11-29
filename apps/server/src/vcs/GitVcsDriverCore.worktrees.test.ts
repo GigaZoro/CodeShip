@@ -6,7 +6,9 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import { assert, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -18,6 +20,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as Redacted from "effect/Redacted";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import {
   gitErrorLines,
@@ -26,9 +29,23 @@ import {
   parseGitCheckoutProgressLine,
 } from "./GitVcsDriverCore.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { windowsRemovalStage } from "./worktreeRemoval.ts";
+import {
+  decodeReleaseRequest,
+  queueWorktreeRelease,
+  recoverInterruptedWorktree,
+} from "../workspace/worktreeRelease.ts";
+import * as ServerConfig from "../config.ts";
+import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
+import {
+  familyCheckoutHook,
+  pendingFamilyCheckoutHook,
+  runningFamilyCheckoutHook,
+} from "./familyWorktreeCheckout.ts";
 import {
   layerServerConfig,
   layerTest,
+  makeFailedGitHandle,
   makeSuccessfulHandle,
   makeTmpDir,
   writeTextFile,
@@ -401,6 +418,258 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       assert.isTrue(yield* fs.exists(`${indexPath}.lock`));
     }),
   );
+  it.effect(
+    "materializes a released family outside Git's registration lock and calls the checkout hook once",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* writeTextFile(cwd, ".gitattributes", "asset.txt filter=restore\n");
+        yield* writeTextFile(cwd, "asset.txt", "original\n");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "filtered asset"]);
+        yield* git(cwd, ["config", "filter.restore.clean", "sed s/filtered/original/g"]);
+        yield* git(cwd, [
+          "config",
+          "filter.restore.smudge",
+          'if test -e "$(git rev-parse --git-path locked)"; then echo locked > lock-during-filter; fi; sed s/original/filtered/g',
+        ]);
+        yield* writeTextFile(
+          cwd,
+          ".git/hooks/post-checkout",
+          '#!/bin/sh\nprintf "%s %s %s\\n" "$1" "$2" "$3" >> hook-input\n',
+        );
+        yield* fs.chmod(path.join(cwd, ".git/hooks/post-checkout"), 0o755);
+        const worktreePath = path.join(yield* makeTmpDir("git-family-"), "restored");
+        yield* driver.createWorktree(
+          { cwd, path: worktreePath, refName: initialBranch, newRefName: "family" },
+          { releasedFamily: true },
+        );
+        assert.isFalse(yield* fs.exists(path.join(worktreePath, "lock-during-filter")));
+        assert.equal(yield* fs.readFileString(path.join(worktreePath, "asset.txt")), "filtered\n");
+        const head = yield* git(cwd, ["rev-parse", "HEAD"]);
+        assert.equal(
+          yield* fs.readFileString(path.join(worktreePath, "hook-input")),
+          `${"0".repeat(head.length)} ${head} 1\n`,
+        );
+        assert.equal(yield* git(worktreePath, ["status", "--short", "--untracked-files=no"]), "");
+      }),
+  );
+  it.effect(
+    "keeps a family checkout hook pending on older Git and retains a real hook failure",
+    () =>
+      Effect.gen(function* () {
+        const repo = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(repo);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const cwd = yield* existingWorkspacePath(yield* makeTmpDir());
+        yield* git(repo, ["worktree", "add", "-b", "recover-hook", cwd, initialBranch]);
+        const admin = yield* existingWorkspacePath(
+          yield* git(cwd, ["rev-parse", "--absolute-git-dir"]),
+        );
+        const head = yield* git(cwd, ["rev-parse", "HEAD"]);
+        const oldGit = (args: string[]) =>
+          args[0] === "--list-cmds=builtins"
+            ? Effect.succeed("checkout\r\nhook-helper\r\n")
+            : Effect.fail(
+                new GitCommandError({
+                  operation: "test.familyCheckoutHook",
+                  command: args.join(" "),
+                  cwd,
+                  detail: "git: 'hook' is not a git command",
+                }),
+              );
+        yield* familyCheckoutHook(cwd, admin, head, "prepare", oldGit);
+        const unavailable = yield* Effect.flip(
+          familyCheckoutHook(cwd, admin, head, "finish", oldGit),
+        );
+        assert.isTrue(yield* fs.exists(path.join(admin, pendingFamilyCheckoutHook)));
+        assert.isFalse(yield* fs.exists(path.join(admin, runningFamilyCheckoutHook)));
+        assert.match(
+          unavailable._tag === "GitCommandError" ? unavailable.detail : "",
+          /built-in hook.*Git 2\.36/,
+        );
+
+        const hook = path.join(repo, ".git", "hooks", "post-checkout");
+        yield* writeTextFile(
+          repo,
+          ".git/hooks/post-checkout",
+          "#!/bin/sh\nprintf called >> hook-calls\nexit 19\n",
+        );
+        yield* fs.chmod(hook, 0o755);
+        const currentGit = (args: string[]) =>
+          driver
+            .execute({ operation: "test.familyCheckoutHook", cwd, args })
+            .pipe(Effect.map((result) => result.stdout));
+        const firstRun = yield* Clock.currentTimeMillis;
+        const finish = (sentAt?: number) =>
+          familyCheckoutHook(cwd, admin, head, "finish", currentGit, sentAt);
+        const failure = yield* Effect.flip(finish(firstRun));
+        assert.include(failure.message, "19");
+        assert.include(failure.message, path.join(admin, pendingFamilyCheckoutHook));
+        assert.isTrue(yield* fs.exists(path.join(admin, pendingFamilyCheckoutHook)));
+        assert.isFalse(yield* fs.exists(path.join(admin, runningFamilyCheckoutHook)));
+        yield* fs.writeFileString(hook, "#!/bin/sh\nprintf recovered >> hook-calls\n");
+        yield* Effect.flip(finish(firstRun));
+        assert.equal(yield* fs.readFileString(path.join(cwd, "hook-calls")), "called");
+        yield* Effect.flip(finish());
+        const nextRun = (yield* Clock.currentTimeMillis) + 1;
+        const recover = recoverInterruptedWorktree(cwd, repo, "recover-hook", {
+          followUpAt: nextRun,
+        });
+        const trackedFile = path.join(cwd, (yield* git(cwd, ["ls-files"])).split("\n")[0]!);
+        const original = yield* fs.readFileString(trackedFile);
+        yield* fs.writeFileString(trackedFile, original + "local edit\n");
+        yield* Effect.flip(recover);
+        assert.equal(yield* fs.readFileString(path.join(cwd, "hook-calls")), "called");
+        assert.equal(yield* fs.readFileString(trackedFile), original + "local edit\n");
+        yield* fs.remove(trackedFile);
+        const missing = yield* Effect.flip(recover);
+        assert.include(missing.message, path.join(admin, pendingFamilyCheckoutHook));
+        assert.isFalse(yield* fs.exists(trackedFile));
+        assert.equal(yield* fs.readFileString(path.join(cwd, "hook-calls")), "called");
+        yield* fs.writeFileString(trackedFile, original);
+        yield* recover;
+        yield* recover;
+        assert.equal(yield* fs.readFileString(path.join(cwd, "hook-calls")), "calledrecovered");
+        assert.isFalse(yield* fs.exists(path.join(admin, pendingFamilyCheckoutHook)));
+        assert.isFalse(yield* fs.exists(path.join(admin, runningFamilyCheckoutHook)));
+
+        yield* familyCheckoutHook(cwd, admin, head, "prepare", currentGit, firstRun);
+        const interruptedGit = (args: string[]) =>
+          args[0] !== "hook"
+            ? currentGit(args)
+            : Effect.fail(
+                new GitCommandError({
+                  operation: "test.familyCheckoutHook",
+                  command: "git hook run",
+                  cwd,
+                  detail: "Git terminated while waiting for the hook",
+                  exitCode: 143,
+                }),
+              );
+        const interrupted = yield* Effect.flip(
+          familyCheckoutHook(cwd, admin, head, "finish", interruptedGit, firstRun),
+        );
+        assert.include(interrupted.message, path.join(admin, runningFamilyCheckoutHook));
+        yield* Effect.flip(recover);
+        assert.isTrue(yield* fs.exists(path.join(admin, runningFamilyCheckoutHook)));
+        assert.isFalse(yield* fs.exists(path.join(admin, pendingFamilyCheckoutHook)));
+        assert.equal(yield* fs.readFileString(path.join(cwd, "hook-calls")), "calledrecovered");
+      }),
+  );
+  it.effect("settles a family checkout hook record left by a stop between two record writes", () =>
+    Effect.gen(function* () {
+      const repo = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(repo);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const cwd = yield* existingWorkspacePath(yield* makeTmpDir());
+      yield* git(repo, ["worktree", "add", "-b", "settle-hook", cwd, initialBranch]);
+      const admin = yield* existingWorkspacePath(
+        yield* git(cwd, ["rev-parse", "--absolute-git-dir"]),
+      );
+      const head = yield* git(cwd, ["rev-parse", "HEAD"]);
+      const contents = head + "\n" + cwd;
+      const waiting = path.join(admin, pendingFamilyCheckoutHook);
+      const running = path.join(admin, runningFamilyCheckoutHook);
+      yield* writeTextFile(
+        repo,
+        ".git/hooks/post-checkout",
+        "#!/bin/sh\nprintf ran >> hook-calls\n",
+      );
+      yield* fs.chmod(path.join(repo, ".git", "hooks", "post-checkout"), 0o755);
+      const currentGit = (args: string[]) =>
+        driver
+          .execute({ operation: "test.familyCheckoutHook", cwd, args })
+          .pipe(Effect.map((result) => result.stdout));
+      const finish = (followUpAt?: number) =>
+        familyCheckoutHook(cwd, admin, head, "finish", currentGit, followUpAt);
+      const calls = () => fs.readFileString(path.join(cwd, "hook-calls"));
+
+      yield* fs.writeFileString(waiting, contents);
+      yield* fs.writeFileString(running, contents);
+      yield* finish();
+      assert.equal(yield* calls(), "ran");
+      assert.isFalse(yield* fs.exists(waiting));
+      assert.isFalse(yield* fs.exists(running));
+
+      const failedAt = yield* Clock.currentTimeMillis;
+      yield* fs.writeFileString(waiting, [contents, "7", String(failedAt)].join("\0"));
+      yield* fs.writeFileString(running, contents);
+      const failed = yield* Effect.flip(finish(failedAt));
+      assert.include(failed.message, "exited with 7");
+      assert.isFalse(yield* fs.exists(running));
+      assert.equal(yield* calls(), "ran");
+      yield* finish(failedAt + 1);
+      assert.equal(yield* calls(), "ranran");
+      assert.isFalse(yield* fs.exists(waiting));
+
+      for (const [pending, active, record] of [
+        [contents + "\0x", contents, waiting],
+        [contents, contents + "x", running],
+      ] as const) {
+        yield* fs.writeFileString(waiting, pending);
+        yield* fs.writeFileString(running, active);
+        const changed = yield* Effect.flip(finish(failedAt + 1));
+        assert.include(changed.message, `record changed at ${record}`);
+        assert.equal(yield* fs.readFileString(running), active);
+        assert.equal(yield* fs.readFileString(waiting), pending);
+      }
+      assert.equal(yield* calls(), "ranran");
+    }),
+  );
+  it.effect(
+    "keeps explicit worktree locks, index writers and interrupted hooks during family recovery",
+    () =>
+      Effect.gen(function* () {
+        const repo = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(repo);
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const checkout = path.join(yield* fs.realPath(yield* makeTmpDir("git-family-")), "restore");
+        yield* git(repo, [
+          "worktree",
+          "add",
+          "--no-checkout",
+          "-b",
+          "family",
+          checkout,
+          initialBranch,
+        ]);
+        const admin = yield* git(checkout, ["rev-parse", "--absolute-git-dir"]);
+        const recover = recoverInterruptedWorktree(checkout, repo, "family");
+        for (const reason of ["operator's explicit lock", "initializing"]) {
+          yield* git(repo, ["worktree", "lock", "--reason", reason, "--", checkout]);
+          assert.isTrue(Result.isFailure(yield* Effect.result(recover)));
+          assert.equal(yield* fs.readFileString(path.join(admin, "locked")), reason + "\n");
+          yield* git(repo, ["worktree", "unlock", "--", checkout]);
+        }
+        for (const name of ["index.lock", runningFamilyCheckoutHook]) {
+          const file = path.join(admin, name);
+          yield* fs.writeFileString(file, "writer evidence");
+          assert.isTrue(Result.isFailure(yield* Effect.result(recover)));
+          assert.equal(yield* fs.readFileString(file), "writer evidence");
+          assert.isFalse(yield* fs.exists(path.join(admin, "index")));
+          yield* fs.remove(file);
+        }
+        yield* writeTextFile(
+          repo,
+          ".git/hooks/post-checkout",
+          "#!/bin/sh\nprintf called >> hook-called\n",
+        );
+        yield* fs.chmod(path.join(repo, ".git/hooks/post-checkout"), 0o755);
+        yield* recover;
+        yield* recover;
+        assert.equal(yield* fs.readFileString(path.join(checkout, "hook-called")), "called");
+      }),
+  );
   it.effect.each(["commit", "short-commit", "tag", "revision"] as const)(
     "creates a worktree from a %s without recording it as a PR base",
     (kind) =>
@@ -603,6 +872,108 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         "feat/add-search-1",
         "feat/add-search-2",
       ]);
+    }),
+  );
+
+  const siblingRegistrationFailure = (commonDir: string) =>
+    "Preparing worktree (checking out 'feature/racing')\n" +
+    `fatal: failed to read ${commonDir}: Undefined error: 0`;
+
+  // Raced adds on one repository fail at random; each case fails one attempt on purpose.
+  const raceOnce = (
+    matches: (args: ReadonlyArray<string>) => boolean,
+    stderr: string,
+    beforeFailing: Effect.Effect<void> = Effect.void,
+  ) =>
+    Effect.gen(function* () {
+      const spawned = yield* Ref.make(0);
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const spawner = ChildProcessSpawner.make((command) =>
+        ChildProcess.isStandardCommand(command) &&
+        matches(command.args.map((arg) => (typeof arg === "string" ? arg : Redacted.value(arg))))
+          ? Ref.updateAndGet(spawned, (count) => count + 1).pipe(
+              Effect.flatMap((count) =>
+                count === 1
+                  ? beforeFailing.pipe(Effect.as(makeFailedGitHandle(stderr)))
+                  : delegate.spawn(command),
+              ),
+            )
+          : delegate.spawn(command),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+      return { driver, spawned };
+    });
+  const isWorktreeAdd = (args: ReadonlyArray<string>) =>
+    args.includes("worktree") && args.includes("add");
+
+  it.effect.each([
+    ".git/worktrees/sibling/commondir",
+    "/Users/alice/My Repo/.git/worktrees/sibling with space/commondir",
+    String.raw`C:\Users\alice\repo\.git\worktrees\sibling\gitdir`,
+  ])("repeats a worktree add that died on sibling %s Git was still registering", (commonDir) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["branch", "feature/racing"]);
+      const path = yield* Path.Path;
+      const { driver, spawned } = yield* raceOnce(
+        isWorktreeAdd,
+        siblingRegistrationFailure(commonDir),
+      );
+      const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "racing");
+
+      // The retry waits on the real clock.
+      yield* TestClock.withLive(
+        driver.createWorktree({ cwd, path: worktreePath, refName: "feature/racing" }),
+      );
+
+      assert.equal(yield* Ref.get(spawned), 2);
+      assert.equal(yield* git(worktreePath, ["branch", "--show-current"]), "feature/racing");
+    }),
+  );
+
+  it.effect("keeps the failure of a worktree add whose checkout Git had already created", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["branch", "feature/racing"]);
+      const path = yield* Path.Path;
+      const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "racing");
+      // A post-checkout hook that lists worktrees hits the race after the checkout exists.
+      const { driver, spawned } = yield* raceOnce(
+        isWorktreeAdd,
+        siblingRegistrationFailure(".git/worktrees/sibling/commondir"),
+        Effect.sync(() => NodeFS.mkdirSync(worktreePath, { recursive: true })),
+      );
+
+      const error = yield* TestClock.withLive(
+        driver.createWorktree({ cwd, path: worktreePath, refName: "feature/racing" }),
+      ).pipe(Effect.flip);
+
+      assert.equal(yield* Ref.get(spawned), 1);
+      assert.equal(error.reason, "worktree_registration_incomplete");
+    }),
+  );
+
+  it.effect("does not repeat another command that died on a sibling worktree", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const args = ["worktree", "add", "-b", "feature/racing", "../racing"];
+      const { driver, spawned } = yield* raceOnce(
+        (commandArgs) => commandArgs.join(" ") === args.join(" "),
+        siblingRegistrationFailure(".git/worktrees/sibling/commondir"),
+      );
+
+      const error = yield* TestClock.withLive(
+        driver.execute({ operation: "test.addWorktree", cwd, args }),
+      ).pipe(Effect.flip);
+
+      assert.equal(yield* Ref.get(spawned), 1);
+      assert.equal(error.reason, "worktree_registration_incomplete");
     }),
   );
 
@@ -893,6 +1264,127 @@ it.layer(layerTest)("Git worktree creation", (it) => {
           }
         }
         assert.equal(paths.size, 4);
+      }),
+  );
+
+  it.effect(
+    "allocates a separate managed directory when a family release reserves the default path",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const cwd = yield* existingWorkspacePath(yield* makeTmpDir());
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const base = yield* existingWorkspacePath(yield* makeTmpDir("managed-family-"));
+        const directory = path.join(base, "managed");
+        const alias = path.join(base, "alias");
+        yield* fs.makeDirectory(directory);
+        yield* linkDirectory(directory, alias);
+        const branch = "feature/" + "a".repeat(45);
+        const input = { cwd, refName: initialBranch, newRefName: branch, path: null };
+        const original = (yield* driver.createWorktree(input, { worktreesDirectory: directory }))
+          .worktree.path;
+        const { file } = yield* queueWorktreeRelease({
+          stateDir,
+          threadId: "original-owner",
+          runId: "finished",
+          worktreePath: original,
+          durableRef: "refs/heads/" + initialBranch,
+        });
+        const request = yield* decodeReleaseRequest(yield* fs.readFileString(file));
+        const family = ({ threadId: owner, runId }: typeof request) =>
+          [owner, owner + "-child"].map((threadId) => ({
+            threadId,
+            runId,
+            projectId: "project",
+            lineage: {
+              parentThreadId: threadId === owner ? null : owner,
+              relationshipToParent: threadId === owner ? null : "subagent",
+              rootThreadId: owner,
+            },
+          }));
+        const contents = JSON.stringify({ ...request, family: family(request) });
+        yield* fs.writeFileString(file, contents);
+        yield* fs.rename(file, file + ".released");
+        yield* git(cwd, ["worktree", "remove", original]);
+        yield* git(cwd, ["branch", "-d", branch]);
+        yield* fs.remove(path.dirname(original), { recursive: true });
+
+        const replacement = (yield* driver.createWorktree(input, { worktreesDirectory: alias }))
+          .worktree.path;
+        assert.notEqual(yield* existingWorkspacePath(replacement), original);
+        assert.isFalse(yield* fs.exists(original));
+        assert.equal(yield* git(replacement, ["symbolic-ref", "--short", "HEAD"]), branch);
+        assert.equal(yield* fs.readFileString(file + ".released"), contents);
+        assert.isAtMost(path.basename(replacement).length, 40);
+        const next = yield* queueWorktreeRelease({
+          stateDir,
+          threadId: "new-owner",
+          runId: "next",
+          worktreePath: replacement,
+          durableRef: "refs/heads/" + initialBranch,
+        });
+        assert.notEqual(next.file, file);
+        yield* git(cwd, ["worktree", "remove", replacement]);
+        const queued = yield* decodeReleaseRequest(yield* fs.readFileString(next.file));
+        yield* fs.writeFileString(next.file, JSON.stringify({ ...queued, family: family(queued) }));
+        yield* fs.rename(next.file, next.file + ".setup");
+        const subsequent = (yield* driver.createWorktree(
+          { cwd, refName: branch, path: null },
+          { worktreesDirectory: alias },
+        )).worktree.path;
+        assert.notEqual(subsequent, replacement);
+        yield* git(cwd, ["worktree", "remove", subsequent]);
+        yield* fs.writeFileString(subsequent, "local data");
+        const fresh = (yield* driver.createWorktree(
+          { cwd, refName: branch, path: null },
+          { worktreesDirectory: alias },
+        )).worktree.path;
+        assert.notEqual(fresh, subsequent);
+        assert.equal(yield* fs.readFileString(subsequent), "local data");
+        yield* git(cwd, ["worktree", "remove", fresh]);
+        const restored = yield* driver.createWorktree({ cwd, refName: branch, path: original });
+        assert.equal(restored.worktree.path, original);
+        assert.equal(yield* git(original, ["symbolic-ref", "--short", "HEAD"]), branch);
+      }),
+  );
+
+  it.effect(
+    "allocates a separate managed directory when a singleton release reserves the default path",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const cwd = yield* existingWorkspacePath(yield* makeTmpDir());
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const worktreesDirectory = yield* existingWorkspacePath(
+          yield* makeTmpDir("managed-singleton-"),
+        );
+        const create = (newRefName: string) =>
+          driver.createWorktree(
+            { cwd, refName: initialBranch, newRefName, path: null },
+            { worktreesDirectory },
+          );
+        const original = (yield* create("feature/restore")).worktree.path;
+        const { file } = yield* queueWorktreeRelease({
+          stateDir,
+          threadId: "original-owner",
+          runId: "finished",
+          worktreePath: original,
+          durableRef: "refs/heads/" + initialBranch,
+        });
+        const contents = yield* fs.readFileString(file);
+        yield* git(cwd, ["worktree", "remove", original]);
+        yield* fs.rename(file, file + ".released");
+
+        const replacement = (yield* create("feature-restore")).worktree.path;
+
+        assert.notEqual(replacement, original);
+        assert.isFalse(yield* fs.exists(original));
+        assert.equal(yield* fs.readFileString(file + ".released"), contents);
       }),
   );
 
@@ -1427,6 +1919,31 @@ it.layer(layerTest)("Git worktree locks and removal", (it) => {
     }),
   );
 
+  it.effect("preserves an unpinned staged Windows checkout when another checkout prunes", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const checkout = path.join(yield* makeTmpDir("git-worktrees-"), "staged");
+      yield* driver.createWorktree({
+        cwd,
+        path: checkout,
+        refName: initialBranch,
+        newRefName: "recover-me",
+      });
+      const admin = yield* git(checkout, ["rev-parse", "--absolute-git-dir"]);
+      yield* fs.rename(checkout, windowsRemovalStage(checkout));
+      yield* driver.pruneWorktrees({ cwd });
+      assert.isTrue(yield* fs.exists(path.join(admin.trim(), "HEAD")));
+      assert.include(
+        yield* git(cwd, ["worktree", "list", "--porcelain"]),
+        "branch refs/heads/recover-me",
+      );
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
+
   it.effect("prunes stale registrations when removing an already-gone worktree", () =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
@@ -1452,6 +1969,65 @@ it.layer(layerTest)("Git worktree locks and removal", (it) => {
 
       const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
       assert.notInclude(registered, "stale");
+    }),
+  );
+
+  it.effect(
+    "prunes an unrelated missing worktree while pinning an unpinned staged sibling on Windows",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const pathService = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const worktreesRoot = yield* makeTmpDir("git-worktrees-");
+        const missingCheckout = pathService.join(worktreesRoot, "missing-a");
+        const stagedCheckout = pathService.join(worktreesRoot, "staged-b");
+
+        yield* driver.createWorktree({
+          cwd,
+          path: missingCheckout,
+          refName: initialBranch,
+          newRefName: "recover-a",
+        });
+        yield* driver.createWorktree({
+          cwd,
+          path: stagedCheckout,
+          refName: initialBranch,
+          newRefName: "staged-b",
+        });
+        const stagedAdmin = (yield* git(stagedCheckout, [
+          "rev-parse",
+          "--absolute-git-dir",
+        ])).trim();
+        yield* fileSystem.remove(missingCheckout, { recursive: true });
+        yield* fileSystem.rename(stagedCheckout, windowsRemovalStage(stagedCheckout));
+
+        yield* driver.pruneWorktrees({ cwd });
+
+        const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+        assert.notInclude(registered, "branch refs/heads/recover-a");
+        assert.include(registered, "branch refs/heads/staged-b");
+        assert.isTrue(yield* fileSystem.exists(pathService.join(stagedAdmin, "locked")));
+      }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
+
+  it.effect("reads localStatus branch names starting with '(' accurately", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+
+      for (const branchName of ["(release)", "(detached)", "(initial)"]) {
+        yield* git(cwd, ["checkout", "-b", branchName]);
+        const status = yield* driver.statusDetailsLocal(cwd);
+        assert.equal(status.branch, branchName);
+      }
+
+      yield* git(cwd, ["checkout", "--detach", "HEAD"]);
+      const detached = yield* driver.statusDetailsLocal(cwd);
+      assert.isNull(detached.branch);
     }),
   );
 });

@@ -1,3 +1,40 @@
+## 2026-11-29 — Pre-push Windows check:changed gate in landing-turn
+
+- Maintainers: `landing-turn.cjs land` now pushes the rebased tree to a temporary `refs/heads/landing-win-check/*` ref, dispatches `.github/workflows/windows-check-fork.yml` (`workflow_dispatch` with `ref` and `base` inputs) alongside the local `check:changed`, waits for Windows to pass before pushing to `main`, refuses the push on failure, and deletes the temporary ref. The post-push `main` trigger stays as a backstop for pushes outside the turn.
+
+## 2026-11-29 — Faster, fairer `check:changed` runs with slow-test reporting and Windows fixture safety
+
+- Maintainers: `vp run check:changed` now stops pending and in-flight slow test and suite steps as soon as any fast static check (`format`, `lint`, `translations`, `knip`, `typecheck`, `release notes`, `unused patches`, `third-party licenses`, `graphql`, or `server loads`) fails or times out, while letting sibling static checks finish (`--landing` still stops all steps at the first failure).
+- Maintainers: `check:changed` now orders waiting non-landing runs in FIFO order with SQLite-locked waiter markers (`ensureSqliteHeader`-initialized) so busy or late-arriving runs cannot starve older waiters while landing-turn priority still outranks normal runs.
+- Maintainers: `check:changed` now reports passing Vitest cases whose duration exceeds 25% of their effective test timeout in the summary across both uncached and cached runs, and fixes Windows `EISDIR` on copied `node_modules/vite-plus` junctions in `scripts/check-changed.test.ts`.
+
+## 2026-11-29 — Windows session-host shutdown and cross-platform test fixes
+
+- Detached Windows session-host brokers now run from the system temp directory instead of holding a directory handle on the workspace folder, await child exit before closing the client connection, and remove their ready file prior to closing the client so workspace and temp directories can be deleted immediately after shutdown.
+- For people who work on T3.CodeShip: fixed all 10 pre-existing Windows and race test failures across symlink tests (using unprivileged directory junctions via `linkDirectory` and gating file-only symlink cases on `symlinksSupported`), OpenCode path/Windows-job test mocks, Pi replay Windows job ownership, and async turn-interrupt queue promotion races in `SteeringCompletion.integration.test.ts`.
+
+## 2026-11-29 — Isolated signing runner for desktop releases
+
+- Maintainers: split `.github/workflows/release-desktop.yml` into separate `build`, `sign`, and `verify` jobs so signing credentials only exist on a fresh runner that installs packaging tools with `--ignore-scripts --frozen-lockfile`, never runs dependency install scripts, native builds, or packaged app binaries, and verifies every file in the signed app against the stage manifest (allowing only executable signature rewrites, code-signature/provisioning metadata, `app-update.yml`, and macOS signing flags in `app.asar` package metadata).
+
+## 2026-11-29 — Warm test-cache rollover retention and Vite+ transient env exclusions
+
+- Maintainers: raised `scripts/lib/staged-test-cache.ts`'s shared test-cache partition limit from 256 MiB to 1 GiB so a single full-repo `check:changed` run (~320–380 MiB) no longer overflows on creation, compacted active `task_fingerprints`-referenced and newest `cache_entries` rows (up to half the limit) into the next generation on rollover instead of wiping to an empty database, and skipped rewriting identical rows during unseeded concurrent publishes.
+- Maintainers: excluded transient Vite+ shim and runner variables (`VP_RUN`, `VP_PATH_INJECTED_TOOLS`, `VP_CLI_BIN`, `VP_RAW_SUBCOMMAND`, `VP_USER_AGENT`, `VP_PACKAGE_NAME`, `VP_RUN_IPC_NAME`, `VP_RUN_NODE_CLIENT_PATH`, `VP_RUN_CONCURRENCY_LIMIT`, `VP_TOOL_RECURSION`, `VP_SHIM_TOOL`, `VP_EMIT_MILESTONES`, and `VP_RESOLVING_CONFIG_METADATA`) from `scripts/lib/cached-tests.ts`'s `VP_*` cache fingerprint so switching between `vp run` and direct `node` invocations no longer busts cached test groups.
+
+## 2026-11-28 — Open delegated tasks and commands stay visible after compaction
+
+- When Claude or Codex compacts a thread's context, the post-compaction hook now restores the thread's open delegated tasks and `t3_command_run` commands (with `taskId`, `childThreadId`, and status, newest first and bounded, excluding finished tasks and subagent compactions) so the agent can inspect or cancel them instead of duplicating the work.
+
+## 2026-11-28 — Release a completed family's shared checkout and recover build output
+
+- A root chat can release its shared checkout once its subagents and side chats finish and their published results are verified as read. A follow-up from the family or a new fork recreates the checkout from the project's current base and restores the pull request base recorded at release, including its remote and exact branch name.
+- Standard worktree setup records installed dependencies and environment links on macOS, Linux, and Windows. A finished chat can release its checkout when those files still match, preserving new build caches (including Astro generated data) and other ignored output in a private backup inspectable with `t3 thread backups <thread-id>`.
+- Follow-ups show setup progress in the recreated checkout; interrupted setup can resume, and a failed configure step can retry with already-installed dependencies. CodeShip keeps checkouts with modified dependencies, in-place installs, or tracked metadata Git cannot restore (including macOS/Linux resource forks, extended attributes, ACLs, and Windows alternate data streams).
+- A task you cancel, and any task of a chat you stop or archive, no longer keeps the checkout, while an unread finished task result keeps it until a completed run reads the published result. Cleanup rechecks the branch and commit before release, names the failing check or timeout when holding a checkout, and handles case-sensitive volumes and Windows NTFS short names safely.
+- After a restart or interrupted removal, CodeShip verifies saved ignored files, installed dependencies, checkout absence, and Git registration before reopening or confirming release; if rollback encounters a checkout awaiting release recovery, it directs you to send a follow-up in the owning chat first.
+- Creating several worktrees of one repository at once no longer fails intermittently with `failed to read .git/worktrees/…/commondir`; CodeShip repeats a checkout that Git refused while another worktree was still being registered.
+
 ## 2026-11-28 — check:changed fixture tests no longer time out under load
 
 - For people who work on T3.CodeShip: the fixture projects in `scripts/check-changed.test.ts` ran their tests with vitest's 5-second default, so a fixture that clones a checkout timed out on a busy machine and failed the landing check. They now run under the outer test's timeout only.

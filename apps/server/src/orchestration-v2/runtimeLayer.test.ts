@@ -165,6 +165,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 
 const layerPlatformTest = Layer.mergeAll(
   ProviderSkillsTestkit.layer,
+  WorktreeSetupTracker.layer,
   Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
     runForThread: () => Effect.succeed({ status: "no-script" }),
   }),
@@ -172,6 +173,10 @@ const layerPlatformTest = Layer.mergeAll(
   Layer.mock(DocumentText.DocumentText)({}),
   Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
     resolveLink: () => Effect.die("unused title link"),
+  }),
+  Layer.mock(TerminalManager.TerminalManager)({
+    close: () => Effect.void,
+    activeWorkspaces: Effect.succeed([]),
   }),
 );
 
@@ -543,7 +548,10 @@ const layerResourceCleanupTest = ResourceCleanupService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(PreviewManager.PreviewManager)({ close: () => Effect.void }),
-      Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),
+      Layer.mock(TerminalManager.TerminalManager)({
+        close: () => Effect.void,
+        activeWorkspaces: Effect.succeed([]),
+      }),
     ),
   ),
 );
@@ -18694,7 +18702,10 @@ const layerProductionBrowserAccessTest = RuntimeLayer.layerProduction.pipe(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(PreviewManager.PreviewManager)({ close: () => Effect.void }),
-      Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),
+      Layer.mock(TerminalManager.TerminalManager)({
+        close: () => Effect.void,
+        activeWorkspaces: Effect.succeed([]),
+      }),
     ),
   ),
   Layer.provide(

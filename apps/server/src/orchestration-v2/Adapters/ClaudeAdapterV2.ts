@@ -61,6 +61,8 @@ import {
 import { WindowsJobHost, windowsJobOf } from "@t3tools/shared/windowsJob";
 import { windowsJobSpawn } from "@t3tools/shared/windowsJobNode";
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
+import * as ProjectionStore from "../ProjectionStore.ts";
+import { compactionDelegatedTasksNote } from "../RestartBackgroundNote.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import {
   compactDynamicToolOutput,
@@ -7262,6 +7264,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const readOpenDelegatedTasksNote = Effect.fn("ClaudeAdapterV2.readOpenDelegatedTasksNote")(
+    function* (threadId: ThreadId) {
+      if (Option.isNone(projections)) return undefined;
+      return yield* projections.value.getThreadRecords(threadId, ["subagents"]).pipe(
+        Effect.map(({ subagents }) =>
+          compactionDelegatedTasksNote(subagents.filter((task) => task.origin === "app_owned")),
+        ),
+        Effect.catch((cause) =>
+          Effect.logWarning("Failed to read open delegated tasks for Claude compaction context.", {
+            threadId,
+            cause,
+          }).pipe(Effect.as(undefined)),
+        ),
+      );
+    },
+  );
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
   const loadModelCatalog = (
     adapterOptions.modelCatalog ?? Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG)
@@ -15781,7 +15800,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const canUseTool: CanUseTool = (toolName, toolInput, callbackOptions) =>
           runPromise(canUseToolEffect(toolName, toolInput, callbackOptions));
 
-        // Only the turn's prompt carries the Auto brief, so a compaction summary can drop it.
+        // Only the turn's prompt carries the Auto brief, and compaction can drop open delegated
+        // task and t3_command_run ids that no tool can list back.
         const restoreAutoBriefAfterCompaction: HookCallback = async (hookInput) => {
           if (
             hookInput.hook_event_name !== "SessionStart" ||
@@ -15790,12 +15810,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           )
             return {};
           const brief = (await runPromise(Ref.get(activeTurn)))?.input.autoModeInstructions;
-          return brief === undefined
+          const openTasksNote = await runPromise(readOpenDelegatedTasksNote(input.threadId));
+          const parts = [
+            ...(brief === undefined ? [] : [autoModePromptBlock(brief)]),
+            ...(openTasksNote === undefined ? [] : [openTasksNote]),
+          ];
+          return parts.length === 0
             ? {}
             : {
                 hookSpecificOutput: {
                   hookEventName: "SessionStart",
-                  additionalContext: autoModePromptBlock(brief),
+                  additionalContext: parts.join("\n\n"),
                 },
               };
         };

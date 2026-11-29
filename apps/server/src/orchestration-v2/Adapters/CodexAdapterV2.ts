@@ -48,6 +48,8 @@ import { type AgentFeedbackMode, CodexSettings } from "@t3tools/contracts/settin
 import { pipe } from "effect/Function";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
+import * as ProjectionStore from "../ProjectionStore.ts";
+import { compactionDelegatedTasksNote } from "../RestartBackgroundNote.ts";
 import { revertCodexThread } from "../../provider/CodexThreadRevert.ts";
 import { AUTO_MODE_CONTEXT_KEY } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
@@ -2605,6 +2607,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     return yield* Effect.fail(cause);
   });
 
+  const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const readOpenDelegatedTasksNote = Effect.fn("CodexAdapterV2.readOpenDelegatedTasksNote")(
+    function* (threadId: ThreadId) {
+      if (Option.isNone(projections)) return undefined;
+      return yield* projections.value.getThreadRecords(threadId, ["subagents"]).pipe(
+        Effect.map(({ subagents }) =>
+          compactionDelegatedTasksNote(subagents.filter((task) => task.origin === "app_owned")),
+        ),
+        Effect.catch((cause) =>
+          Effect.logWarning("Failed to read open delegated tasks for Codex compaction context.", {
+            threadId,
+            cause,
+          }).pipe(Effect.as(undefined)),
+        ),
+      );
+    },
+  );
+
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
     driver: CODEX_PROVIDER,
@@ -2686,32 +2706,62 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           new Map<string, NonNullable<CodexTurnStartParams["additionalContext"]>>(),
         );
         const threadsAwaitingContextRestore = yield* Ref.make(new Set<string>());
+        const subagentThreads = yield* Ref.make(new Map<string, CodexSubagentThreadContext>());
         // Codex drops client developer messages during compaction but only resends additionalContext
-        // when it changes. Restore after turn/completed: items injected mid-turn make the turn sample again.
+        // when it changes, and can also drop open delegated tasks and commands. Restore after
+        // turn/completed: items injected mid-turn make the turn sample again.
         const restoreAdditionalContext = Effect.fn("CodexAdapterV2.restoreAdditionalContext")(
           function* (threadId: string) {
             const context = (yield* Ref.get(additionalContextByThread)).get(threadId);
-            if (!context) return;
-            yield* client.request("thread/inject_items", {
-              threadId,
-              items: Object.entries(context).map(([key, entry]) =>
-                entry.kind === "untrusted"
-                  ? {
-                      type: "message",
-                      role: "user",
+            const isSubagent = (yield* Ref.get(subagentThreads)).has(threadId);
+            const openTasksNote = isSubagent
+              ? undefined
+              : yield* readOpenDelegatedTasksNote(input.threadId);
+            const items = [
+              ...(context
+                ? Object.entries(context).map(([key, entry]) =>
+                    entry.kind === "untrusted"
+                      ? {
+                          type: "message" as const,
+                          role: "user" as const,
+                          content: [
+                            {
+                              type: "input_text" as const,
+                              text: `<external_${key}>${entry.value}</external_${key}>`,
+                            },
+                          ],
+                        }
+                      : {
+                          type: "message" as const,
+                          role: "developer" as const,
+                          content: [
+                            {
+                              type: "input_text" as const,
+                              text: `<${key}>${entry.value}</${key}>`,
+                            },
+                          ],
+                        },
+                  )
+                : []),
+              ...(openTasksNote === undefined
+                ? []
+                : [
+                    {
+                      type: "message" as const,
+                      role: "developer" as const,
                       content: [
                         {
-                          type: "input_text",
-                          text: `<external_${key}>${entry.value}</external_${key}>`,
+                          type: "input_text" as const,
+                          text: `<t3_open_delegated_tasks>\n${openTasksNote}\n</t3_open_delegated_tasks>`,
                         },
                       ],
-                    }
-                  : {
-                      type: "message",
-                      role: "developer",
-                      content: [{ type: "input_text", text: `<${key}>${entry.value}</${key}>` }],
                     },
-              ),
+                  ]),
+            ];
+            if (items.length === 0) return;
+            yield* client.request("thread/inject_items", {
+              threadId,
+              items,
             });
           },
           Effect.timeout("10 seconds"),
@@ -2908,7 +2958,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           >(),
         );
         const turnWaiters = yield* Ref.make(new Map<string, Deferred.Deferred<void, never>>());
-        const subagentThreads = yield* Ref.make(new Map<string, CodexSubagentThreadContext>());
         const subagentSelections = new Map<string, Omit<ModelSelection, "instanceId">>();
         // A reroute names one turn; until new settings arrive, the thread's model is unknown.
         const reroutedTurnModels = new Map<string, string>();

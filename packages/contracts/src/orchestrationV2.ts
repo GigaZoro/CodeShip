@@ -14,7 +14,6 @@ import {
   AgentFeedbackTrace,
 } from "./agentFeedback.ts";
 import {
-  GitRefName,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
@@ -30,6 +29,7 @@ import {
   NodeId,
   ForwardCompatibleUnion,
   ForwardCompatibleUnionArray,
+  GitRefName,
   hasUnknownUnionTag,
   isUnknownUnionMember,
   NonNegativeInt,
@@ -812,6 +812,8 @@ export type OrchestrationV2DelegatedCompletionTaskDeliveryState =
 export const OrchestrationV2DelegatedCompletionTaskDelivery = Schema.Struct({
   state: OrchestrationV2DelegatedCompletionTaskDeliveryState,
   observedByRunId: Schema.NullOr(RunId),
+  observedAt: Schema.optional(IsoDateTime),
+  resultFingerprint: Schema.optional(Schema.String),
 });
 export type OrchestrationV2DelegatedCompletionTaskDelivery =
   typeof OrchestrationV2DelegatedCompletionTaskDelivery.Type;
@@ -1333,7 +1335,13 @@ export const OrchestrationV2Subagent = Schema.Struct({
   // The run whose unfinished task was cancelled, committed with its Stop.
   cancelledRunId: Schema.optional(RunId),
   terminalResultObservation: Schema.optional(
-    Schema.Struct({ runId: RunId, at: Schema.DateTimeUtc }),
+    Schema.Struct({
+      runId: RunId,
+      at: Schema.DateTimeUtc,
+      resultFingerprint: Schema.optional(Schema.String),
+      sourceChildRunId: Schema.optional(RunId),
+      proofVersion: Schema.optional(Schema.Literal(2)),
+    }),
   ),
   review: Schema.optional(OrchestrationV2SubagentReview),
   status: Schema.Literals([
@@ -3118,7 +3126,13 @@ export type OrchestrationV2ExecutionNodeJson = typeof OrchestrationV2ExecutionNo
 export const OrchestrationV2SubagentJson = OrchestrationV2Subagent.mapFields((fields) => ({
   ...fields,
   terminalResultObservation: Schema.optional(
-    Schema.Struct({ runId: RunId, at: Schema.DateTimeUtcFromString }),
+    Schema.Struct({
+      runId: RunId,
+      at: Schema.DateTimeUtcFromString,
+      resultFingerprint: Schema.optional(Schema.String),
+      sourceChildRunId: Schema.optional(RunId),
+      proofVersion: Schema.optional(Schema.Literal(2)),
+    }),
   ),
   startedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   completedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
@@ -4320,6 +4334,8 @@ export const OrchestrationV2Command = Schema.Union([
     parentThreadId: ThreadId,
     taskId: NodeId,
     observedByRunId: Schema.NullOr(RunId),
+    providerInstanceId: Schema.optional(ProviderInstanceId),
+    resultFingerprint: Schema.optional(Schema.String),
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.completion-delivery.dispose"),
@@ -4357,6 +4373,26 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
     runId: RunId,
     value: Schema.Json,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("delegated_task.completion-delivery.observe"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    taskId: NodeId,
+    observedByRunId: RunId,
+    observedByAttemptId: Schema.NullOr(RunAttemptId),
+    providerInstanceId: ProviderInstanceId,
+    resultFingerprint: Schema.String,
+    source: Schema.Literals(["implicit", "explicit"]),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("delegated_task.completion-delivery.observe-disposed"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    taskId: NodeId,
+    observedByRunId: RunId,
+    providerInstanceId: ProviderInstanceId,
+    resultFingerprint: Schema.String,
   }),
   // Guest share commands the server issues after checking T3 Connect and the guest token.
   Schema.Struct({

@@ -1056,8 +1056,16 @@ const make = Effect.gen(function* () {
     return taskFolder;
   });
   // The same lease storage cleanup and file rewind take: the thread's worktree path.
-  const locked = <A, E>(taskFolder: Pick<TaskFolder, "projectPath">, effect: Effect.Effect<A, E>) =>
-    withWorkspaceLease(path.resolve(taskFolder.projectPath), effect);
+  const locked = <A, E>(
+    operation: Parameters<typeof fail>[0],
+    taskFolder: Pick<TaskFolder, "projectPath">,
+    effect: Effect.Effect<A, E>,
+  ) =>
+    withWorkspaceLease(path.resolve(taskFolder.projectPath), effect).pipe(
+      Effect.catchTags({
+        WorkspaceLeasePathError: fail(operation, "Could not lock the task folder"),
+      }),
+    );
 
   const createRepositoryWorktree = Effect.fnUntraced(function* (
     taskFolder: TaskFolder,
@@ -1421,6 +1429,7 @@ const make = Effect.gen(function* () {
       input.startFromOrigin ?? (yield* startsFromOrigin("add-repository", thread.projectId));
     const found = yield* requireTaskFolder("add-repository", thread.worktreePath);
     return yield* locked(
+      "add-repository",
       found,
       Effect.gen(function* () {
         // Read again under the lease: another add may have landed.

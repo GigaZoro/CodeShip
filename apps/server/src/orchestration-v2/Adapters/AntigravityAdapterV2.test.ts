@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import {
   compactDynamicToolOutput,
   htmlRenderFromToolItem,
@@ -559,21 +560,40 @@ describe("AntigravityAdapterV2 client file system", () => {
         context("fs/read_text_file"),
       ).pipe(Effect.exit);
       assert.isTrue(Exit.isFailure(outsideRead));
-      const linkPath = path.join(workspace, "linked-secret.txt");
-      yield* fileSystem.symlink(outsideFile, linkPath);
-      const linkedRead = yield* readTextFile(
-        { sessionId: "mock-session-1", path: linkPath },
+      const linkedOutsideDir = path.join(workspace, "linked-outside");
+      yield* linkDirectory(outside, linkedOutsideDir);
+      const linkedOutsideRead = yield* readTextFile(
+        { sessionId: "mock-session-1", path: path.join(linkedOutsideDir, "secret.txt") },
         context("fs/read_text_file"),
       ).pipe(Effect.exit);
-      assert.isTrue(Exit.isFailure(linkedRead), "a read through an escaping symlink is denied");
-      const insideLink = path.join(workspace, "inside-link.ts");
-      yield* fileSystem.symlink(insidePath, insideLink);
-      const viaInsideLink = yield* readTextFile(
-        { sessionId: "mock-session-1", path: insideLink },
+      assert.isTrue(
+        Exit.isFailure(linkedOutsideRead),
+        "a read through an escaping directory link is denied",
+      );
+      const linkedInsideDir = path.join(workspace, "linked-src");
+      yield* linkDirectory(path.dirname(insidePath), linkedInsideDir);
+      const viaInsideDirLink = yield* readTextFile(
+        { sessionId: "mock-session-1", path: path.join(linkedInsideDir, "inside.ts") },
         context("fs/read_text_file"),
       );
-      assert.equal(viaInsideLink.content, "inside");
-    }).pipe(Effect.provide(layerSession)),
+      assert.equal(viaInsideDirLink.content, "inside");
+      if (symlinksSupported) {
+        const linkPath = path.join(workspace, "linked-secret.txt");
+        yield* fileSystem.symlink(outsideFile, linkPath);
+        const linkedRead = yield* readTextFile(
+          { sessionId: "mock-session-1", path: linkPath },
+          context("fs/read_text_file"),
+        ).pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(linkedRead), "a read through an escaping symlink is denied");
+        const insideLink = path.join(workspace, "inside-link.ts");
+        yield* fileSystem.symlink(insidePath, insideLink);
+        const viaInsideLink = yield* readTextFile(
+          { sessionId: "mock-session-1", path: insideLink },
+          context("fs/read_text_file"),
+        );
+        assert.equal(viaInsideLink.content, "inside");
+      }
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 });
 

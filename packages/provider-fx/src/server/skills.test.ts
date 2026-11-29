@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 import { discoverFxSkills } from "./skills.ts";
 
@@ -135,15 +136,7 @@ describe("discoverFxSkills", () => {
         "---\nname: \u00e9t\u00e9\n---\n",
       );
       yield* writeSkillFile(path.join(home, "library/linked"), "---\nname: linked\n---\n");
-      yield* fileSystem.symlink(
-        path.join(home, "library/linked"),
-        path.join(home, ".fx/skills/linked"),
-      );
-      yield* fileSystem.makeDirectory(path.join(home, ".fx/skills/linked-file"));
-      yield* fileSystem.symlink(
-        path.join(home, "library/linked/SKILL.md"),
-        path.join(home, ".fx/skills/linked-file/SKILL.md"),
-      );
+      yield* linkDirectory(path.join(home, "library/linked"), path.join(home, ".fx/skills/linked"));
 
       const skills = yield* discoverFxSkills({ cwd: workspace, environment: { HOME: home } });
       const realHome = yield* fileSystem.realPath(home);
@@ -164,6 +157,34 @@ describe("discoverFxSkills", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  // File symlinks need Developer Mode or elevation on Windows.
+  it.effect.skipIf(!symlinksSupported)("skips a symlinked SKILL.md inside ~/.fx/skills", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-fx-skills-home-" });
+      yield* fileSystem.makeDirectory(path.join(home, "library/linked"), { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(home, "library/linked/SKILL.md"),
+        "---\nname: linked\n---\n",
+      );
+      yield* fileSystem.makeDirectory(path.join(home, ".fx/skills/linked-file"), {
+        recursive: true,
+      });
+      yield* fileSystem.symlink(
+        path.join(home, "library/linked/SKILL.md"),
+        path.join(home, ".fx/skills/linked-file/SKILL.md"),
+      );
+
+      const skills = yield* discoverFxSkills({
+        cwd: path.join(home, "app"),
+        environment: { HOME: home },
+      });
+
+      assert.deepEqual(skills, []);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
   // Nix home-manager and dotfile setups link ~/.fx/skills; fx then loads
   // nothing from it, while the compatibility roots still count.
   it.effect("lists nothing from a linked ~/.fx/skills", () =>
@@ -182,10 +203,7 @@ describe("discoverFxSkills", () => {
         );
       }
       yield* fileSystem.makeDirectory(path.join(home, ".fx"));
-      yield* fileSystem.symlink(
-        path.join(home, "dotfiles/fx-skills"),
-        path.join(home, ".fx/skills"),
-      );
+      yield* linkDirectory(path.join(home, "dotfiles/fx-skills"), path.join(home, ".fx/skills"));
 
       const skills = yield* discoverFxSkills({
         cwd: path.join(home, "app"),

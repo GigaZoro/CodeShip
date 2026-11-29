@@ -19,6 +19,7 @@ import {
   changedTestRuntime,
   checkoutSearchPath,
   countServerTestGroups,
+  darwinNativeProcessTests,
   gitEnvironment,
   gitPaths,
   installFingerprint,
@@ -78,6 +79,24 @@ describe("cachedTestTasks", () => {
       }
     },
   );
+
+  it("runs every suite that releases a worktree outside macOS file tracking", async () => {
+    const root = NodePath.resolve(import.meta.dirname, "../..");
+    const tests = NodeChildProcess.execFileSync(
+      "git",
+      ["ls-files", "-z", "--", "*.test.ts", "*.test.tsx", "*.test.mjs", ":(exclude).repos"],
+      { cwd: root, encoding: "utf8" },
+    )
+      .split("\0")
+      .filter((file) => file !== "");
+    const releasing = [];
+    for (const file of tests) {
+      const source = await NodeFSP.readFile(NodePath.join(root, file), "utf8");
+      if (/\/(?:worktreeRelease|storageCleanup)\.ts["']/.test(source)) releasing.push(file);
+    }
+    expect(releasing).toContain("apps/server/src/storageCleanup.test.ts");
+    expect(releasing.filter((file) => !darwinNativeProcessTests.includes(file))).toEqual([]);
+  });
 
   it("matches Git and shard selections to the same package, file and cache exception", () => {
     const root = NodePath.resolve(import.meta.dirname, "../..");
@@ -462,6 +481,26 @@ describe("cachedTestTasks", () => {
         ]);
         for (const name of ["T3CODE_TEST_MAX_WORKERS", "TMP", "TEMP", "TMPDIR"]) {
           expect(task.cache && task.cache.env).not.toContain(name);
+        }
+        const trackedEnv = task.cache ? task.cache.env : [];
+        const vpWildcardIndex = trackedEnv.indexOf("VP_*");
+        expect(vpWildcardIndex).toBeGreaterThanOrEqual(0);
+        for (const excluded of [
+          "!VP_RUN",
+          "!VP_PATH_INJECTED_TOOLS",
+          "!VP_CLI_BIN",
+          "!VP_RAW_SUBCOMMAND",
+          "!VP_USER_AGENT",
+          "!VP_PACKAGE_NAME",
+          "!VP_RUN_IPC_NAME",
+          "!VP_RUN_NODE_CLIENT_PATH",
+          "!VP_RUN_CONCURRENCY_LIMIT",
+          "!VP_TOOL_RECURSION",
+          "!VP_SHIM_TOOL",
+          "!VP_EMIT_MILESTONES",
+          "!VP_RESOLVING_CONFIG_METADATA",
+        ]) {
+          expect(trackedEnv.indexOf(excluded)).toBeGreaterThan(vpWildcardIndex);
         }
       }
       const ci = cachedTestTasks(JSON.stringify(raw), undefined, "linux");
@@ -1494,6 +1533,94 @@ describe("cachedTestTasks", () => {
       expect(await run()).toBe(0);
       expect(await hits()).toBe(1);
     }),
+  );
+
+  it.runIf(cachesOnHost)(
+    "reuses cached check:changed test groups when transient VP_* runner env vars change",
+    () =>
+      withFixture(async ({ directory, hits }) => {
+        const root = NodePath.resolve(import.meta.dirname, "../..");
+        const request = NodePath.join(directory, "request.json");
+        await NodeFSP.writeFile(request, JSON.stringify({ files: ["b.test.ts"], groupSize: 1 }));
+        const baseEnv = changedTestRequestEnv(
+          request,
+          "runtime",
+          1,
+          NodePath.join(directory, "cache"),
+          "checkout-state",
+          "head-sha",
+          "install-fp",
+        );
+        const runWithVpEnv = (vpEnv: Record<string, string | undefined>) =>
+          new Promise<number | null>((resolve, reject) => {
+            const child = NodeChildProcess.spawn(
+              process.execPath,
+              [NodePath.join(root, "node_modules/vite-plus/dist/bin.js"), "run", "test-cache"],
+              {
+                cwd: directory,
+                env: {
+                  ...process.env,
+                  ...baseEnv,
+                  ...vpEnv,
+                  NODE_OPTIONS: "",
+                  VP_REMOTE_CACHE: "off",
+                  PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
+                },
+                stdio: "ignore",
+              },
+            );
+            child.once("error", reject);
+            child.once("close", resolve);
+          });
+
+        expect(
+          await runWithVpEnv({
+            VP_RUN: undefined,
+            VP_PATH_INJECTED_TOOLS: "node,npm,npx",
+            VP_CLI_BIN: "/first/bin/vp",
+            VP_RAW_SUBCOMMAND: "run",
+            VP_USER_AGENT: "vp/1.8.0",
+            VP_PACKAGE_NAME: "@t3tools/monorepo",
+            VP_RUN_IPC_NAME: undefined,
+            VP_RUN_NODE_CLIENT_PATH: undefined,
+            VP_CUSTOM_TRACKED_FLAG: "alpha",
+          }),
+        ).toBe(0);
+        expect(await hits()).toBe(0);
+
+        // Switching from direct node (VP_RUN unset) to vp run (VP_RUN="1") and changing other
+        // excluded Vite+ runner metadata must still hit the cached test group.
+        expect(
+          await runWithVpEnv({
+            VP_RUN: "1",
+            VP_PATH_INJECTED_TOOLS: "node,pnpm,pnpx",
+            VP_CLI_BIN: "/second/bin/vp",
+            VP_RAW_SUBCOMMAND: "exec",
+            VP_USER_AGENT: undefined,
+            VP_PACKAGE_NAME: undefined,
+            VP_RUN_IPC_NAME: "ipc-session-2",
+            VP_RUN_NODE_CLIENT_PATH: "/second/client.js",
+            VP_CUSTOM_TRACKED_FLAG: "alpha",
+          }),
+        ).toBe(0);
+        expect(await hits()).toBe(1);
+
+        // Non-excluded VP_* variables remain part of the cache key and must miss when changed.
+        expect(
+          await runWithVpEnv({
+            VP_RUN: "1",
+            VP_PATH_INJECTED_TOOLS: "node,pnpm,pnpx",
+            VP_CLI_BIN: "/second/bin/vp",
+            VP_RAW_SUBCOMMAND: "exec",
+            VP_USER_AGENT: undefined,
+            VP_PACKAGE_NAME: undefined,
+            VP_RUN_IPC_NAME: "ipc-session-2",
+            VP_RUN_NODE_CLIENT_PATH: "/second/client.js",
+            VP_CUSTOM_TRACKED_FLAG: "beta",
+          }),
+        ).toBe(0);
+        expect(await hits()).toBe(0);
+      }),
   );
 
   it.runIf(cachesOnHost)("never caches failures", () =>

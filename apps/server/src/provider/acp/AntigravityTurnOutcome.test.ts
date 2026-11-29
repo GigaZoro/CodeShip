@@ -6,6 +6,7 @@ import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
 
@@ -382,7 +383,8 @@ describe("watchAntigravityPromptOutcome", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("reads only this session's own unlinked log, and keeps a typed refusal", () =>
+  // File symlinks need Developer Mode or elevation on Windows.
+  it.effect.skipIf(!symlinksSupported)("reads only this session's own unlinked log", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -415,10 +417,20 @@ describe("watchAntigravityPromptOutcome", () => {
       append(peer, ERROR_MESSAGE, QUOTA_ERROR);
       assert.isUndefined(yield* linked({ stopReason: "end_turn" }));
       assert.equal((yield* linked({ stopReason: "refusal" }))?.failure.class, "usage_limit");
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect("keeps a typed refusal when the session log is unreadable", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      const own = "e6aba774-5472-4277-b6ee-27b2e05570a7";
 
       // An unreadable log gives no evidence, but the agent's typed refusal still fails the turn,
       // holding the meter of the turn's model.
-      yield* fs.remove(path.join(conversations, `${own}.db`));
       yield* fs.writeFileString(path.join(conversations, `${own}.db`), "not a database");
       const corrupt = yield* watchAntigravityPromptOutcome(
         profileDirectory,

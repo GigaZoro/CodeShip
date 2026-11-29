@@ -52,6 +52,7 @@
         "toast-source-baseline.ts",
         "upstream-drift-radar.mjs",
         "upstream-sync.ts",
+        "smoke-cli-archive.ts",
         "verify-windows-desktop-artifact.ts",
       ],
       "ignoreDependencies": ["esbuild"],

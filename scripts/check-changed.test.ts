@@ -41,6 +41,8 @@ import {
   defaultConcurrency,
   dependencyChangeFiles,
   docReaderTests,
+  extractSlowPassingTests,
+  formatSlowPassingTestsSummary,
   GIT_TIMEOUT,
   gitLines,
   ignoredInputs,
@@ -53,6 +55,7 @@ import {
   noticingSleep,
   runTestGroups,
   selectTestTempBase,
+  SLOW_TEST_MARKER,
   spawnVp,
   spawnVpIsolated,
   splitTests,
@@ -102,15 +105,15 @@ describe("check:changed", () => {
     assert.strictEqual(defaultConcurrency(1, 64 * GiB), 1);
   });
 
-  it("budgets each full suite as a serial step, one worker for the server", () => {
+  it("budgets each full suite as a serial slowTest step, one worker for the server", () => {
     const steps = suiteSteps(["apps/web", "apps/server"], 6, () =>
       Effect.succeed({ ok: true, output: "" }),
     );
     assert.deepStrictEqual(
-      steps.map(({ name, workers, serial }) => [name, workers, serial]),
+      steps.map(({ name, workers, serial, slowTest }) => [name, workers, serial, slowTest]),
       [
-        ["suite apps/web", 6, true],
-        ["suite apps/server", 1, true],
+        ["suite apps/web", 6, true, true],
+        ["suite apps/server", 1, true, true],
       ],
     );
   });
@@ -987,6 +990,196 @@ describe("check:changed", () => {
       }),
   );
 
+  it.effect(
+    "stops in-flight and waiting slowTest steps when a static check fails or times out while sibling static checks finish",
+    () =>
+      Effect.gen(function* () {
+        const testStarted = yield* Deferred.make<void>();
+        const testInterrupted = yield* Deferred.make<void>();
+        const finishSiblingStatic = yield* Deferred.make<void>();
+        const waitingTestStarted = yield* Deferred.make<void>();
+        const fiber = yield* runSteps(
+          [
+            {
+              name: "lint",
+              run: () =>
+                Deferred.await(testStarted).pipe(Effect.as({ ok: false, output: "lint error" })),
+            },
+            {
+              name: "typecheck @t3tools/shared",
+              run: () =>
+                Deferred.await(finishSiblingStatic).pipe(Effect.as({ ok: true, output: "" })),
+            },
+            {
+              name: "test (12 files)",
+              serial: true,
+              slowTest: true,
+              run: () =>
+                Deferred.succeed(testStarted, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.onInterrupt(() => Deferred.succeed(testInterrupted, undefined)),
+                ),
+            },
+            {
+              name: "suite apps/server",
+              serial: true,
+              slowTest: true,
+              run: () =>
+                Deferred.succeed(waitingTestStarted, undefined).pipe(
+                  Effect.as({ ok: true, output: "" }),
+                ),
+            },
+          ],
+          { concurrency: 3, timeoutSeconds: 60, slotDirectory: yield* slotDirectory },
+        ).pipe(Effect.forkChild);
+
+        yield* Deferred.await(testInterrupted);
+        yield* Deferred.succeed(finishSiblingStatic, undefined);
+        const results = yield* Fiber.join(fiber);
+
+        assert.deepStrictEqual(
+          results.map(({ name, outcome, note }) => [name, outcome, note]),
+          [
+            ["lint", "FAIL", []],
+            ["typecheck @t3tools/shared", "pass", []],
+            ["test (12 files)", "STOPPED", ["stopped after lint ended FAIL"]],
+            ["suite apps/server", "STOPPED", ["stopped after lint ended FAIL"]],
+          ],
+        );
+        assert.isFalse(yield* Deferred.isDone(waitingTestStarted));
+
+        // A static check TIMEOUT also stops slowTest steps while sibling static checks finish.
+        const timeoutInterrupted = yield* Deferred.make<void>();
+        const finishAfterTimeout = yield* Deferred.make<void>();
+        const timeoutFiber = yield* runSteps(
+          [
+            { name: "knip 1/1", timeoutSeconds: 5, run: () => Effect.never },
+            {
+              name: "format",
+              run: () =>
+                Deferred.await(finishAfterTimeout).pipe(Effect.as({ ok: true, output: "" })),
+            },
+            {
+              name: "test (3 files)",
+              slowTest: true,
+              run: () =>
+                Effect.never.pipe(
+                  Effect.onInterrupt(() => Deferred.succeed(timeoutInterrupted, undefined)),
+                ),
+            },
+          ],
+          { concurrency: 3, timeoutSeconds: 60, slotDirectory: yield* slotDirectory },
+        ).pipe(Effect.forkChild);
+        yield* TestClock.adjust("5 seconds");
+        yield* Deferred.await(timeoutInterrupted);
+        yield* Deferred.succeed(finishAfterTimeout, undefined);
+        const timeoutResults = yield* Fiber.join(timeoutFiber);
+        assert.deepStrictEqual(
+          timeoutResults.map(({ name, outcome, note }) => [name, outcome, note]),
+          [
+            ["knip 1/1", "TIMEOUT", []],
+            ["format", "pass", []],
+            ["test (3 files)", "STOPPED", ["stopped after knip 1/1 ended TIMEOUT"]],
+          ],
+        );
+      }),
+  );
+
+  it.effect.each([false, true])(
+    "slowTest failure leaves sibling static checks running outside landing but stops them under landing (%s)",
+    (landing) =>
+      Effect.gen(function* () {
+        const staticStarted = yield* Deferred.make<void>();
+        const staticInterrupted = yield* Deferred.make<void>();
+        const releaseStatic = yield* Deferred.make<void>();
+        const fiber = yield* runSteps(
+          [
+            {
+              name: "test (2 files)",
+              slowTest: true,
+              run: () =>
+                Deferred.await(staticStarted).pipe(Effect.as({ ok: false, output: "test failed" })),
+            },
+            {
+              name: "typecheck @t3tools/web",
+              run: () =>
+                Deferred.succeed(staticStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseStatic)),
+                  Effect.as({ ok: true, output: "" }),
+                  Effect.onInterrupt(() => Deferred.succeed(staticInterrupted, undefined)),
+                ),
+            },
+          ],
+          { concurrency: 2, timeoutSeconds: 60, slotDirectory: yield* slotDirectory, landing },
+        ).pipe(Effect.forkChild);
+
+        if (landing) {
+          yield* Deferred.await(staticInterrupted);
+        } else {
+          yield* Deferred.await(staticStarted);
+          yield* Deferred.succeed(releaseStatic, undefined);
+        }
+        const results = yield* Fiber.join(fiber);
+
+        assert.deepStrictEqual(
+          results.map(({ name, outcome, note }) => [name, outcome, note]),
+          landing
+            ? [
+                ["test (2 files)", "FAIL", []],
+                ["typecheck @t3tools/web", "STOPPED", []],
+              ]
+            : [
+                ["test (2 files)", "FAIL", []],
+                ["typecheck @t3tools/web", "pass", []],
+              ],
+        );
+        assert.strictEqual(yield* Deferred.isDone(staticInterrupted), landing);
+      }),
+  );
+
+  it("extracts slow passing test markers from ANSI-prefixed output and formats a summary", () => {
+    assert.strictEqual(SLOW_TEST_MARKER, "__T3_SLOW_TEST__=");
+    const ansi = `${String.fromCharCode(0x1b)}[36m@t3tools/server#test-cache:${String.fromCharCode(0x1b)}[0m `;
+    const slower = {
+      file: "apps/server/src/slow.test.ts",
+      name: "handles heavy integration",
+      durationMs: 7_500,
+      timeoutMs: 10_000,
+    };
+    const moderate = {
+      file: "apps/web/src/medium.test.ts",
+      name: "renders table",
+      durationMs: 400,
+      timeoutMs: 1_000,
+    };
+    const output = [
+      " ✓ apps/web/src/medium.test.ts (1 test) 400ms",
+      `${ansi}${SLOW_TEST_MARKER}${JSON.stringify(moderate)}`,
+      `${ansi}${SLOW_TEST_MARKER}${JSON.stringify({ ...moderate, durationMs: 450 })}`,
+      `${SLOW_TEST_MARKER}${JSON.stringify(slower)}`,
+      `${SLOW_TEST_MARKER}{not valid json`,
+      "Test Files  2 passed (2)",
+    ].join("\n");
+
+    const extracted = extractSlowPassingTests(output);
+    assert.deepStrictEqual(extracted.tests, [slower, { ...moderate, durationMs: 450 }]);
+    assert.strictEqual(
+      extracted.cleanedOutput,
+      [
+        " ✓ apps/web/src/medium.test.ts (1 test) 400ms",
+        `${SLOW_TEST_MARKER}{not valid json`,
+        "Test Files  2 passed (2)",
+      ].join("\n"),
+    );
+
+    assert.deepStrictEqual(formatSlowPassingTestsSummary([]), []);
+    assert.deepStrictEqual(formatSlowPassingTestsSummary(extracted.tests), [
+      "  slow passing tests (>25% of timeout; test at a lower layer or make the case cheaper):",
+      "    apps/server/src/slow.test.ts :: handles heavy integration (7.50s / 10.00s, 75%)",
+      "    apps/web/src/medium.test.ts :: renders table (450ms / 1.00s, 45%)",
+    ]);
+  });
+
   it.effect("does not count a Mac's sleep against a step's timeout", () =>
     Effect.gen(function* () {
       // A timer of a Mac that sleeps: it fires once, however long past its time the Mac woke.
@@ -1297,6 +1490,7 @@ describe("check:changed", () => {
         const slot0 = NodePath.join(dir, "slot-0.sqlite");
         // Seed a 0-byte slot file (the exact macOS state when another holder has an unsynced journal).
         NodeFS.writeFileSync(slot0, "");
+        const realSlot0 = NodeFS.realpathSync(slot0);
         const notADbError = () =>
           Object.assign(new Error("file is not a database"), { errcode: 26 });
         const busyError = () => Object.assign(new Error("database is locked"), { errcode: 5 });
@@ -1308,7 +1502,11 @@ describe("check:changed", () => {
         using execSpy = vi
           .spyOn(NodeSqlite.DatabaseSync.prototype, "exec")
           .mockImplementation(function (this: NodeSqlite.DatabaseSync, sql: string) {
-            if (remainingNotADb > 0 && sql.includes("BEGIN EXCLUSIVE")) {
+            if (
+              remainingNotADb > 0 &&
+              sql.includes("BEGIN EXCLUSIVE") &&
+              (this.location() === slot0 || this.location() === realSlot0)
+            ) {
               remainingNotADb -= 1;
               throw notADbError();
             }
@@ -1559,6 +1757,213 @@ describe("check:changed", () => {
         ioErrSpy.mockRestore();
         assert.include(String(failure), "cannot take a budget slot");
         assert.include(String(failure), "disk I/O error");
+      }),
+  );
+
+  it.effect(
+    "grants budget slots in FIFO order across waiting runs, preserves landing priority, and cleans up waiter markers",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* slotDirectory;
+        const staleWaiter = NodePath.join(dir, "waiter-0000000000000001-0000000001-000001.sqlite");
+        NodeFS.writeFileSync(staleWaiter, "");
+        const waiterFiles = () =>
+          NodeFS.readdirSync(dir).filter(
+            (name) => name.startsWith("waiter-") && name.endsWith(".sqlite"),
+          );
+
+        const order: Array<string> = [];
+        const watchWait = (entered: Deferred.Deferred<void>) => ({
+          ...globalThis.console,
+          log: (...args: ReadonlyArray<unknown>) => {
+            if (args.join(" ").includes("hold every slot")) {
+              Deferred.doneUnsafe(entered, Exit.void);
+            }
+          },
+        });
+
+        const holder1Started = yield* Deferred.make<void>();
+        const releaseHolder1 = yield* Deferred.make<void>();
+        const holder2Waiting = yield* Deferred.make<void>();
+        const holder2Started = yield* Deferred.make<void>();
+        const releaseHolder2 = yield* Deferred.make<void>();
+        const holderRun = yield* runSteps(
+          [
+            {
+              name: "holder-1",
+              run: () =>
+                Deferred.succeed(holder1Started, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseHolder1)),
+                  Effect.as({ ok: true, output: "" }),
+                ),
+            },
+            {
+              name: "holder-2",
+              run: () =>
+                Effect.sync(() => {
+                  order.push("holder-2");
+                }).pipe(
+                  Effect.andThen(Deferred.succeed(holder2Started, undefined)),
+                  Effect.andThen(Deferred.await(releaseHolder2)),
+                  Effect.as({ ok: true, output: "" }),
+                ),
+            },
+          ],
+          { concurrency: 1, timeoutSeconds: 60, slotDirectory: dir },
+        ).pipe(
+          Effect.provideService(Console.Console, watchWait(holder2Waiting) as Console.Console),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(holder1Started);
+
+        const waiter1Waiting = yield* Deferred.make<void>();
+        const waiter1Started = yield* Deferred.make<void>();
+        const releaseWaiter1 = yield* Deferred.make<void>();
+        const waiter1Run = yield* runSteps(
+          [
+            {
+              name: "waiter-1",
+              run: () =>
+                Effect.sync(() => {
+                  order.push("waiter-1");
+                }).pipe(
+                  Effect.andThen(Deferred.succeed(waiter1Started, undefined)),
+                  Effect.andThen(Deferred.await(releaseWaiter1)),
+                  Effect.as({ ok: true, output: "" }),
+                ),
+            },
+          ],
+          { concurrency: 1, timeoutSeconds: 60, slotDirectory: dir },
+        ).pipe(
+          Effect.provideService(Console.Console, watchWait(waiter1Waiting) as Console.Console),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(waiter1Waiting);
+
+        // Stale waiter marker was cleaned up and the live waiter marker has a valid SQLite header.
+        assert.isFalse(NodeFS.existsSync(staleWaiter));
+        const activeWaiters = waiterFiles();
+        assert.strictEqual(activeWaiters.length, 1);
+        const waiter1File = NodePath.join(dir, activeWaiters[0]!);
+        assert.isAtLeast(NodeFS.statSync(waiter1File).size, 4096);
+        assert.strictEqual(
+          NodeFS.readFileSync(waiter1File).subarray(0, 16).toString("utf8"),
+          "SQLite format 3\0",
+        );
+
+        // Waiter 2 arrives strictly later while the slot is still held.
+        yield* TestClock.adjust("100 millis");
+        const waiter2Waiting = yield* Deferred.make<void>();
+        const waiter2Started = yield* Deferred.make<void>();
+        const releaseWaiter2 = yield* Deferred.make<void>();
+        const waiter2Run = yield* runSteps(
+          [
+            {
+              name: "waiter-2",
+              run: () =>
+                Effect.sync(() => {
+                  order.push("waiter-2");
+                }).pipe(
+                  Effect.andThen(Deferred.succeed(waiter2Started, undefined)),
+                  Effect.andThen(Deferred.await(releaseWaiter2)),
+                  Effect.as({ ok: true, output: "" }),
+                ),
+            },
+          ],
+          { concurrency: 1, timeoutSeconds: 60, slotDirectory: dir },
+        ).pipe(
+          Effect.provideService(Console.Console, watchWait(waiter2Waiting) as Console.Console),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(waiter2Waiting);
+
+        // Interrupting a waiting run cleans up its waiter marker cleanly.
+        const cancelledWaiting = yield* Deferred.make<void>();
+        const cancelledRun = yield* runSteps(
+          [{ name: "cancelled", run: () => Effect.succeed({ ok: true, output: "" }) }],
+          { concurrency: 1, timeoutSeconds: 60, slotDirectory: dir },
+        ).pipe(
+          Effect.provideService(Console.Console, watchWait(cancelledWaiting) as Console.Console),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(cancelledWaiting);
+        assert.strictEqual(waiterFiles().length, 3);
+        yield* Fiber.interrupt(cancelledRun);
+        assert.strictEqual(waiterFiles().length, 2);
+
+        // Releasing holder-1 must NOT let holder-2 jump ahead of waiter-1 and waiter-2.
+        yield* Deferred.succeed(releaseHolder1, undefined);
+        yield* Deferred.await(holder2Waiting);
+
+        // A latecomer arriving while slot-0 is free still yields to older live waiters.
+        const latecomerWaiting = yield* Deferred.make<void>();
+        const latecomerRun = yield* runSteps(
+          [
+            {
+              name: "latecomer",
+              run: () =>
+                Effect.sync(() => {
+                  order.push("latecomer");
+                  return { ok: true, output: "" };
+                }),
+            },
+          ],
+          { concurrency: 1, timeoutSeconds: 60, slotDirectory: dir },
+        ).pipe(
+          Effect.provideService(Console.Console, watchWait(latecomerWaiting) as Console.Console),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(latecomerWaiting);
+
+        // Waiter 1 takes the free slot first and removes its waiter marker.
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(waiter1Started);
+        assert.deepStrictEqual(order, ["waiter-1"]);
+        assert.isFalse(NodeFS.existsSync(waiter1File));
+
+        // A landing-turn run arriving now still outranks all waiting normal runs.
+        const landingWaiting = yield* Deferred.make<void>();
+        const landingRun = yield* runSteps(
+          [
+            {
+              name: "landing",
+              run: () =>
+                Effect.sync(() => {
+                  order.push("landing");
+                  return { ok: true, output: "" };
+                }),
+            },
+          ],
+          { concurrency: 1, timeoutSeconds: 60, slotDirectory: dir, landing: true },
+        ).pipe(
+          Effect.provideService(Console.Console, watchWait(landingWaiting) as Console.Console),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(landingWaiting);
+
+        yield* Deferred.succeed(releaseWaiter1, undefined);
+        yield* Fiber.join(waiter1Run);
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(landingRun);
+        assert.deepStrictEqual(order, ["waiter-1", "landing"]);
+
+        // Normal waiters resume in strict FIFO order: waiter-2 -> holder-2 -> latecomer.
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(waiter2Started);
+        assert.deepStrictEqual(order, ["waiter-1", "landing", "waiter-2"]);
+        yield* Deferred.succeed(releaseWaiter2, undefined);
+        yield* Fiber.join(waiter2Run);
+
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(holder2Started);
+        assert.deepStrictEqual(order, ["waiter-1", "landing", "waiter-2", "holder-2"]);
+        yield* Deferred.succeed(releaseHolder2, undefined);
+        yield* Fiber.join(holderRun);
+
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(latecomerRun);
+        assert.deepStrictEqual(order, ["waiter-1", "landing", "waiter-2", "holder-2", "latecomer"]);
+        assert.deepStrictEqual(waiterFiles(), []);
       }),
   );
 
@@ -2549,8 +2954,50 @@ const writeUnder = (root: string, file: string, content = "input") => {
   NodeFS.writeFileSync(path, content);
 };
 
+// Remove a file, symlink, Windows junction, or directory tree without traversing symlinks/junctions
+// into a shared package store, and without throwing EISDIR on Windows directory junctions.
+const removePathWithoutFollowingLinks = (
+  targetPath: string,
+  fsOps: Pick<typeof NodeFS, "lstatSync" | "readdirSync" | "rmdirSync" | "unlinkSync"> = NodeFS,
+): void => {
+  let stat: NodeFS.Stats;
+  try {
+    stat = fsOps.lstatSync(targetPath);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw cause;
+  }
+  if (stat.isSymbolicLink()) {
+    try {
+      fsOps.unlinkSync(targetPath);
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException).code;
+      if (code === "EPERM" || code === "EISDIR") {
+        fsOps.rmdirSync(targetPath);
+        return;
+      }
+      throw cause;
+    }
+    return;
+  }
+  if (stat.isDirectory()) {
+    for (const entry of fsOps.readdirSync(targetPath)) {
+      removePathWithoutFollowingLinks(NodePath.join(targetPath, entry), fsOps);
+    }
+    fsOps.rmdirSync(targetPath);
+    return;
+  }
+  fsOps.unlinkSync(targetPath);
+};
+
 // On Windows cpSync copies a junction inside a folder as the folder it points to, verbatimSymlinks or not.
-const copyKeepingLinks = (from: string, to: string, hardlinkFiles = false): void => {
+const copyKeepingLinks = (
+  from: string,
+  to: string,
+  hardlinkFiles = false,
+  skip?: (srcPath: string) => boolean,
+): void => {
+  if (skip?.(from)) return;
   NodeFS.mkdirSync(NodePath.dirname(to), { recursive: true });
   const stat = NodeFS.lstatSync(from);
   if (stat.isSymbolicLink()) {
@@ -2558,7 +3005,7 @@ const copyKeepingLinks = (from: string, to: string, hardlinkFiles = false): void
   } else if (stat.isDirectory()) {
     NodeFS.mkdirSync(to, { recursive: true });
     for (const entry of NodeFS.readdirSync(from)) {
-      copyKeepingLinks(NodePath.join(from, entry), NodePath.join(to, entry), hardlinkFiles);
+      copyKeepingLinks(NodePath.join(from, entry), NodePath.join(to, entry), hardlinkFiles, skip);
     }
   } else if (hardlinkFiles) {
     try {
@@ -3144,6 +3591,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     ".github/scripts/check-changed-receipt.cjs",
     ".github/scripts/landing-turn.cjs",
     ".github/scripts/landing-record.cjs",
+    ".github/scripts/windows-check.cjs",
     ".github/scripts/bounded-git.cjs",
     ".github/scripts/process-tree.cjs",
     "packages/shared/src/windowsProcessTreeScript.ts",
@@ -3345,15 +3793,20 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       );
       worktrees.push(checkout);
       git("worktree", "add", "--detach", checkout, "HEAD");
-      for (const file of ["node_modules", ...files]) {
+      const rootModules = NodePath.join(root, "node_modules");
+      const skippedModules = new Set(
+        linkedPackages.map((name) => NodePath.join(rootModules, name)),
+      );
+      const modules = NodePath.join(checkout, "node_modules");
+      copyKeepingLinks(rootModules, modules, false, (src) => skippedModules.has(src));
+      for (const file of files) {
         copyKeepingLinks(NodePath.join(root, file), NodePath.join(checkout, file));
       }
-      const modules = NodePath.join(checkout, "node_modules");
-      // Windows copies a junction as a real folder, which loses the sibling packages that resolve
-      // beside its target, so the linked packages are linked again. Removing a link, or a copied
-      // folder, takes the same call.
+      // Link workspace/runtime packages directly rather than copying and deleting them, which
+      // preserves sibling resolution on Windows and avoids EISDIR on copied directory junctions.
       for (const name of linkedPackages) {
-        NodeFS.rmSync(NodePath.join(modules, name), { recursive: true, force: true });
+        if (name === "vite-plus") continue;
+        removePathWithoutFollowingLinks(NodePath.join(modules, name));
         linkPackage(modules, name);
       }
       const store = (name: string) => NodePath.join(modules, ".pnpm", name, "node_modules");
@@ -3386,7 +3839,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
           }
         }
       }
-      NodeFS.rmSync(NodePath.join(modules, "vite-plus"), { recursive: true, force: true });
+      removePathWithoutFollowingLinks(NodePath.join(modules, "vite-plus"));
       NodeFS.symlinkSync(
         NodePath.join(store("vite-plus"), "vite-plus"),
         NodePath.join(modules, "vite-plus"),
@@ -3801,12 +4254,12 @@ it("isolates test TMPDIR without busting cache, removes leaked files on pass and
     });`,
   );
 
-  const first = project.run("lint", "", project.source, [], {
+  const first = project.run("", "", project.source, [], {
     TMPDIR: outerTmp1,
     TEMP: outerTmp1,
     TMP: outerTmp1,
   });
-  expect(first.status, first.stdout + first.stderr).toBe(1);
+  expect(first.status, first.stdout + first.stderr).toBe(0);
   expect(first.stdout).toContain("pass  test (1 files)");
   const matched = /GROUP_TMP=(.+)/.exec(first.stdout);
   expect(matched, first.stdout).not.toBeNull();
@@ -3821,12 +4274,12 @@ it("isolates test TMPDIR without busting cache, removes leaked files on pass and
   expect(NodeFS.existsSync(freshDir)).toBe(true);
   expect(NodeFS.existsSync(unrelatedDir)).toBe(true);
 
-  const second = project.run("lint", "", project.source, [], {
+  const second = project.run("", "", project.source, [], {
     TMPDIR: outerTmp2,
     TEMP: outerTmp2,
     TMP: outerTmp2,
   });
-  expect(second.status, second.stdout + second.stderr).toBe(1);
+  expect(second.status, second.stdout + second.stderr).toBe(0);
   expect(second.stdout).toContain("pass  test (1 files)");
   if (cachesOnHost) expect(second.stdout).toContain("cache hit, replaying");
   expect(NodeFS.readdirSync(outerTmp2)).toEqual([]);
@@ -4084,8 +4537,8 @@ it("runs apps/server groups in parallel chains with distinct group TMPDIRs and r
   }
 
   // Nine fast steps precede testStep in launcherFixture; 15 total slots leave 6 for testStep (3 chains).
-  const parallel = project.run("lint", "", project.source, ["--concurrency", "15"]);
-  expect(parallel.status, parallel.stdout + parallel.stderr).toBe(1);
+  const parallel = project.run("", "", project.source, ["--concurrency", "15"]);
+  expect(parallel.status, parallel.stdout + parallel.stderr).toBe(0);
   expect(parallel.stdout).toContain("pass  test (3 files)");
 
   const testCacheCalls = project
@@ -4110,8 +4563,8 @@ it("runs apps/server groups in parallel chains with distinct group TMPDIRs and r
 
   // Lowering concurrency changes serverChains (3 -> 1) and task dependsOn; where groups are cached,
   // every group replays from cache.
-  const serial = project.run("lint", "", project.source, ["--concurrency", "1"]);
-  expect(serial.status, serial.stdout + serial.stderr).toBe(1);
+  const serial = project.run("", "", project.source, ["--concurrency", "1"]);
+  expect(serial.status, serial.stdout + serial.stderr).toBe(0);
   expect(serial.stdout).toContain("pass  test (3 files)");
   if (cachesOnHost) {
     expect(serial.stdout.match(/cache hit, replaying/g)).toHaveLength(3);
@@ -4143,8 +4596,8 @@ it("sizes serverGroups slots and concurrency-limit by actual apps/server group c
     );
   }
 
-  const result = project.run("lint", "", project.source, ["--concurrency", "14"]);
-  expect(result.status, result.stdout + result.stderr).toBe(1);
+  const result = project.run("", "", project.source, ["--concurrency", "14"]);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
   expect(result.stdout).toContain("pass  test (4 files)");
 
   const testCacheCalls = project
@@ -4188,17 +4641,17 @@ it.runIf(cachesOnHost)(
       JSON.stringify({ layoutVersion: 5, prunedAt: "first" }),
     );
     const firstCheckout = project.checkout(files);
-    // Two workers here (6 preceding steps + 2 test slots under --concurrency 8) and one in the retry;
+    // Two workers here (7 preceding steps + 2 test slots under --concurrency 9) and one in the retry;
     // pass each checkout as PWD, which PowerShell leaves unset.
     const first = project.run(
-      "lint",
+      "",
       "",
       project.source,
-      ["--concurrency", "8"],
+      ["--concurrency", "9"],
       { ...passthrough, PWD: firstCheckout },
       firstCheckout,
     );
-    expect(first.status, first.stdout + first.stderr).toBe(1);
+    expect(first.status, first.stdout + first.stderr).toBe(0);
     expect(first.stdout).toContain("pass  test (2 files)");
     expect(project.testWorkers(firstCheckout)).toEqual(["2"]);
 
@@ -4208,14 +4661,14 @@ it.runIf(cachesOnHost)(
     );
     const retryCheckout = project.checkout(files);
     const repeat = project.run(
-      "lint",
+      "",
       "",
       project.source,
       ["--concurrency", "1"],
       { ...passthrough, INVOCATION_ID: "retry", PWD: retryCheckout },
       retryCheckout,
     );
-    expect(repeat.status, repeat.stdout + repeat.stderr).toBe(1);
+    expect(repeat.status, repeat.stdout + repeat.stderr).toBe(0);
     expect(repeat.stdout).toContain("pass  test (2 files)");
     expect(repeat.stdout).toContain("cache hit, replaying");
     expect(project.testWorkers(retryCheckout)).toEqual(["1"]);
@@ -4549,12 +5002,12 @@ it("keeps test results when a concurrent check writes generated inputs", () => {
     `import { it } from "vite-plus/test";
      it("passes", () => {});`,
   );
-  const first = project.run("lint", "test-cache", generated);
-  expect(first.status, first.stdout + first.stderr).toBe(1);
+  const first = project.run("", "test-cache", generated);
+  expect(first.status, first.stdout + first.stderr).toBe(0);
   expect(first.stdout).toContain("pass  test (1 files)");
 
-  const repeat = project.run("lint");
-  expect(repeat.status, repeat.stdout + repeat.stderr).toBe(1);
+  const repeat = project.run("");
+  expect(repeat.status, repeat.stdout + repeat.stderr).toBe(0);
   // Where groups run uncached, the group runs again.
   expect(repeat.stdout).toContain(cachesOnHost ? "cache hit, replaying" : "pass  test (1 files)");
 });
@@ -4954,4 +5407,116 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
   } finally {
     removeDir(metricsRoot);
   }
+});
+
+it("removePathWithoutFollowingLinks unlinks symlinks/junctions with Windows EISDIR fallback without touching link targets", () => {
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-remove-link-"));
+  try {
+    const sharedStore = NodePath.join(root, "shared-store");
+    NodeFS.mkdirSync(sharedStore, { recursive: true });
+    const storeFile = NodePath.join(sharedStore, "index.js");
+    NodeFS.writeFileSync(storeFile, "export {};\n");
+
+    // Direct symlink/junction removal preserves target contents.
+    const directLink = NodePath.join(root, "vite-plus");
+    NodeFS.symlinkSync(sharedStore, directLink, "junction");
+    removePathWithoutFollowingLinks(directLink);
+    expect(NodeFS.existsSync(directLink)).toBe(false);
+    expect(NodeFS.existsSync(storeFile)).toBe(true);
+
+    // Real directory containing a nested symlink/junction removes the tree without touching the target.
+    const copiedDir = NodePath.join(root, "copied-dir");
+    NodeFS.mkdirSync(copiedDir, { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(copiedDir, "local.txt"), "local");
+    NodeFS.symlinkSync(sharedStore, NodePath.join(copiedDir, "nested-link"), "junction");
+    removePathWithoutFollowingLinks(copiedDir);
+    expect(NodeFS.existsSync(copiedDir)).toBe(false);
+    expect(NodeFS.existsSync(storeFile)).toBe(true);
+
+    // Regular file and missing path are handled cleanly.
+    const regularFile = NodePath.join(root, "plain.txt");
+    NodeFS.writeFileSync(regularFile, "plain");
+    removePathWithoutFollowingLinks(regularFile);
+    expect(NodeFS.existsSync(regularFile)).toBe(false);
+    removePathWithoutFollowingLinks(NodePath.join(root, "does-not-exist"));
+
+    // Simulated Windows EISDIR / EPERM on unlinkSync of a directory junction falls back to rmdirSync.
+    for (const code of ["EISDIR", "EPERM"] as const) {
+      const removedWithRmdir: Array<string> = [];
+      removePathWithoutFollowingLinks("C:\\fake\\node_modules\\vite-plus", {
+        lstatSync: (() => ({
+          isSymbolicLink: () => true,
+          isDirectory: () => false,
+        })) as unknown as typeof NodeFS.lstatSync,
+        readdirSync: (() => {
+          throw new Error("must not traverse symlink target");
+        }) as unknown as typeof NodeFS.readdirSync,
+        unlinkSync: () => {
+          throw Object.assign(new Error(code), { code });
+        },
+        rmdirSync: (path) => {
+          removedWithRmdir.push(String(path));
+        },
+      });
+      expect(removedWithRmdir).toEqual(["C:\\fake\\node_modules\\vite-plus"]);
+    }
+  } finally {
+    removeDir(root);
+  }
+});
+
+it("surfaces slow passing tests in check:changed summary across cached runs and stops test step when a static check fails", () => {
+  using project = launcherFixture();
+  const slowEntry = {
+    file: "fixture.test.ts",
+    name: "takes over 25 percent of timeout",
+    durationMs: 3_000,
+    timeoutMs: 10_000,
+  };
+  project.write(
+    "fixture.test.ts",
+    `import { it } from "vite-plus/test";
+    it("emits a slow-test marker", () => {
+      console.log(${JSON.stringify(`${SLOW_TEST_MARKER}${JSON.stringify(slowEntry)}`)});
+    });`,
+  );
+
+  // When a static check fails, test step is stopped cleanly rather than running to completion.
+  const failedStatic = project.run("lint", "", project.source, ["--concurrency", "1"]);
+  expect(failedStatic.status, failedStatic.stdout + failedStatic.stderr).toBe(1);
+  expect(failedStatic.stdout).toContain("FAIL  lint");
+  expect(failedStatic.stdout).toContain("STOPPED  test (1 files)");
+  expect(failedStatic.stdout).toContain("stopped after lint ended FAIL");
+  expect(failedStatic.stdout).toContain(
+    "STOPPED: a static check failed, so slow test steps were stopped.",
+  );
+
+  // When static checks pass, slow passing tests appear cleanly in the summary and raw markers are stripped.
+  const firstPass = project.run("");
+  expect(firstPass.status, firstPass.stdout + firstPass.stderr).toBe(0);
+  expect(firstPass.stdout).toContain(
+    "slow passing tests (>25% of timeout; test at a lower layer or make the case cheaper):",
+  );
+  expect(firstPass.stdout).toContain(
+    "fixture.test.ts :: takes over 25 percent of timeout (3.00s / 10.00s, 30%)",
+  );
+  expect(firstPass.stdout).not.toContain(SLOW_TEST_MARKER);
+
+  // Cached check:changed replay also preserves the slow passing tests summary.
+  const cachedPass = project.run("");
+  expect(cachedPass.status, cachedPass.stdout + cachedPass.stderr).toBe(0);
+  expect(cachedPass.stdout).toContain("Checks passed with the previous run's summary.");
+  expect(cachedPass.stdout).toContain(
+    "fixture.test.ts :: takes over 25 percent of timeout (3.00s / 10.00s, 30%)",
+  );
+
+  // Deleting the check:changed pass-cache marker forces a fresh run whose test group replays from vp test-cache.
+  NodeFS.rmSync(NodePath.join(project.root, "node_modules/.cache/check-changed.json"));
+  const testCacheReplay = project.run("");
+  expect(testCacheReplay.status, testCacheReplay.stdout + testCacheReplay.stderr).toBe(0);
+  if (cachesOnHost) expect(testCacheReplay.stdout).toContain("cache hit, replaying");
+  expect(testCacheReplay.stdout).toContain(
+    "fixture.test.ts :: takes over 25 percent of timeout (3.00s / 10.00s, 30%)",
+  );
+  expect(testCacheReplay.stdout).not.toContain(SLOW_TEST_MARKER);
 });

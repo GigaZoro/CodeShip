@@ -16,6 +16,29 @@ module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => 
     console.log("[server-compile-cache] Skipping untrusted bundle");
     return;
   }
+
+  const product = packager.appInfo.productFilename;
+  const resources =
+    electronPlatformName === "darwin"
+      ? path.join(appOutDir, `${product}.app`, "Contents", "Resources")
+      : path.join(appOutDir, "resources");
+
+  // In a split signing job, never run the packaged Electron executable while signing credentials
+  // are loaded. Copy the portable bytecode cache produced in the unsigned stage job instead.
+  const prebuiltDir = process.env.T3CODE_PREBUILT_SERVER_COMPILE_CACHE_DIR;
+  if (prebuiltDir) {
+    if (fs.existsSync(prebuiltDir)) {
+      const targetDir = path.join(resources, "server-compile-cache");
+      fs.rmSync(targetDir, { recursive: true, force: true });
+      fs.cpSync(prebuiltDir, targetDir, { recursive: true });
+      console.log("[server-compile-cache] Copied prebuilt server bytecode cache from stage");
+    } else {
+      console.log(
+        "[server-compile-cache] No prebuilt server bytecode cache from stage; skipping without starting packaged Electron",
+      );
+    }
+    return;
+  }
   const targetArch = ["ia32", "x64", "armv7l", "arm64", "universal"][arch];
   const runsWithRosetta =
     electronPlatformName === "darwin" &&
@@ -31,11 +54,6 @@ module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => 
     );
     return;
   }
-  const product = packager.appInfo.productFilename;
-  const resources =
-    electronPlatformName === "darwin"
-      ? path.join(appOutDir, `${product}.app`, "Contents", "Resources")
-      : path.join(appOutDir, "resources");
   const executable =
     electronPlatformName === "darwin"
       ? path.join(appOutDir, `${product}.app`, "Contents", "MacOS", product)

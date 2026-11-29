@@ -1,5 +1,9 @@
+// @effect-diagnostics nodeBuiltinImport:off -- The release CLI reads its thread bindings from SQLite.
+import * as NodeSqlite from "node:sqlite";
+import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as AccountRouting from "./AccountRouting.ts";
+import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import * as ProviderSkills from "../provider/ProviderSkills.ts";
@@ -29,6 +33,8 @@ import {
   ThreadId,
   TurnItemId,
   ProjectId,
+  GuestMessageId,
+  GuestShareId,
 } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
@@ -36,12 +42,19 @@ import {
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2ThreadProjection,
+  OrchestrationV2AppThread,
+  OrchestrationV2Command,
   OrchestrationV2DomainEvent,
+  OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import { AwakeSinceWake } from "@t3tools/shared/AwakeTime";
+import { gitOutputLine } from "@t3tools/shared/git";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
 import * as Cause from "effect/Cause";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -54,24 +67,50 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { Command } from "effect/cli";
 
+import { threadCommand } from "../cli/thread.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
-import { queueWorktreeRelease } from "../workspace/worktreeRelease.ts";
+import {
+  decodeReleaseRequest,
+  listWorktreeBackups,
+  queueWorktreeRelease,
+  releaseHold,
+  releasePath,
+  restoreStagedWindowsCheckout,
+  worktreeReleaseName,
+} from "../workspace/worktreeRelease.ts";
 import {
   withCheckpointRestoreReservation,
   withWorkspaceLease,
+  withWorkspaceProcessStart,
 } from "../workspace/workspaceLease.ts";
+import { releaseDigest } from "../workspace/worktreeReleaseReceipt.ts";
+import {
+  sealSetupMarkers,
+  sealSetupTrees,
+  setupFileStamp,
+  writeSetupProof,
+} from "../../../../scripts/lib/worktree-setup-proof.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import {
   layerThreadWorktreeRestore,
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import {
+  familyHookOperation,
+  pendingFamilyCheckoutHook,
+  runningFamilyCheckoutHook,
+} from "../vcs/familyWorktreeCheckout.ts";
+import * as TerminalManager from "../terminal/Manager.ts";
+import { prepareLinkedWorktreeRemoval, windowsRemovalStage } from "../vcs/worktreeRemoval.ts";
 import { layerNoTaskFolders, layerRealGit } from "./ProviderTurnStartService.testkit.ts";
+import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
@@ -118,6 +157,9 @@ import { sleepingTestClock } from "./testkit/DeterministicRuntime.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 const isDomainEvent = Schema.is(OrchestrationV2DomainEvent);
+const decodeCommand = Schema.decodeEffect(OrchestrationV2Command);
+const encodeShellBranch = Schema.encodeEffect(OrchestrationV2ThreadShell.fields.branch);
+const decodeAppBranch = Schema.decodeEffect(OrchestrationV2AppThread.fields.branch);
 
 const managedWorktreesDir = "/tmp/provider-turn-start-worktrees";
 // fs.realpath applies `..` and `.` before following symlinks.
@@ -133,12 +175,13 @@ const layerWorktreeLocation = (
   worktreesDir = managedWorktreesDir,
   skillFailure?: ProviderSkills.ProviderSkillInvocationError,
   pathLayer: Layer.Layer<Path.Path> = Path.layer,
+  stateDir = `${worktreesDir}/../state`,
 ) =>
   Layer.mergeAll(
     pathLayer,
     Layer.mock(ServerConfig.ServerConfig)({
       worktreesDir,
-      stateDir: `${worktreesDir}/../state`,
+      stateDir,
     } as ServerConfig.ServerConfig["Service"]),
     ServerSettings.layerTest({
       providerInstances: {
@@ -240,8 +283,12 @@ function startWithMissingWorktree(
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
+        WorktreeSetupTracker.layer,
         Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
           runForThread: () => Effect.succeed({ status: "no-script" }),
+        }),
+        Layer.mock(TerminalManager.TerminalManager)({
+          activeWorkspaces: Effect.succeed([]),
         }),
         Layer.mock(ThreadWorktreeRestore)({ takeRecreated: () => Effect.undefined }),
         Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
@@ -275,6 +322,7 @@ function startWithMissingWorktree(
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getForkSourceRunIds: () => Effect.succeed(projection.runs.map((run) => run.id)),
+          listActiveCommandCwds: () => Effect.succeed([]),
           getThreadRecords: () => {
             projectionReadCount += 1;
             return Effect.succeed(projection);
@@ -300,12 +348,24 @@ function startWithMissingWorktree(
             );
           },
         }),
-        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          occupiedWorkspaces: Effect.succeed([]),
+        }),
+        Layer.mock(TerminalManager.TerminalManager)({
+          activeWorkspaces: Effect.succeed([]),
+        }),
         Layer.mock(ProviderAuthService.ProviderAuthService)({
           tryHandlePromptCommand: () => Effect.succeed(false),
         }),
         Layer.mock(RunExecutionService.RunExecutionServiceV2)({ startRootRun }),
-        Layer.mock(RuntimePolicy.RuntimePolicyV2)({}),
+        Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+          resolve: () =>
+            Effect.succeed({
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: worktreePath,
+            }),
+        }),
       ),
     ),
   );
@@ -552,10 +612,12 @@ function makeLocalCommandHarness(input: {
   readonly goalDriver?: "opencode" | "antigravity";
   readonly worktreePath?: string;
   readonly worktreesDir?: string;
+  readonly stateDir?: string;
   readonly workspaceRoot?: string;
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
-  readonly fileSystem?: FileSystem.FileSystem;
+  readonly gitWorkflowMock?: Partial<GitWorkflow.GitWorkflowService["Service"]>;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
+  readonly fileSystem?: FileSystem.FileSystem;
   readonly recreatedBeforeDispatch?: boolean;
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
@@ -620,6 +682,9 @@ function makeLocalCommandHarness(input: {
   readonly sessionLive?: boolean;
   /** Account routing says this turn would spend prepaid credits the user did not allow it. */
   readonly creditRefusal?: AccountRouting.CreditRefusal;
+  readonly activeTerminalWorkspaces?: ReadonlyArray<string>;
+  readonly activeCommandCwds?: ReadonlyArray<string>;
+  readonly occupiedWorkspaces?: ReadonlyArray<string>;
 }) {
   const settledRuns: Array<string> = [];
   const now = DateTime.makeUnsafe("2026-09-04T12:00:00Z");
@@ -1467,12 +1532,16 @@ function makeLocalCommandHarness(input: {
             return { committed, storedEvents: [] };
           }),
   );
-  const resolveRuntimePolicy = vi.fn(
-    ({ thread }: Parameters<RuntimePolicy.RuntimePolicyV2Shape["resolve"]>[0]) =>
-      Effect.succeed({
-        cwd: thread.worktreePath ?? "/tmp/native-account-command",
-        runtimeMode: thread.runtimeMode,
-      } as never),
+  const resolveRuntimePolicy = vi.fn<RuntimePolicy.RuntimePolicyV2Shape["resolve"]>(({ thread }) =>
+    Effect.succeed({
+      cwd: thread.worktreePath ?? "/tmp/native-account-command",
+      runtimeMode: thread.runtimeMode,
+    } as never),
+  );
+  const getProject = vi.fn<ProjectService.ProjectService["Service"]["getById"]>(() =>
+    Effect.succeedSome({
+      workspaceRoot: input.workspaceRoot ?? "/tmp/native-account-project",
+    } as never),
   );
   const createWorktree = vi.fn<GitWorkflow.GitWorkflowService["Service"]["createWorktree"]>(() =>
     Effect.succeed({} as never),
@@ -1532,8 +1601,12 @@ function makeLocalCommandHarness(input: {
   );
   const recreatedBeforeDispatch = { pending: input.recreatedBeforeDispatch === true };
   const layer = ProviderTurnStart.layer.pipe(
+    Layer.provideMerge(WorktreeSetupTracker.layer),
     Layer.provide(
       Layer.mergeAll(
+        Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
+          runForThread: input.runSetup ?? (() => Effect.succeed({ status: "no-script" })),
+        }),
         Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
           prepareProviderHandoff,
         }),
@@ -1550,9 +1623,7 @@ function makeLocalCommandHarness(input: {
         }),
         IdAllocator.layer,
         Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
-        Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
-          runForThread: input.runSetup ?? (() => Effect.succeed({ status: "no-script" })),
-        }),
+        layerNoTaskFolders,
         Layer.mock(ThreadWorktreeRestore)({
           takeRecreated: () =>
             Effect.sync(() => {
@@ -1566,7 +1637,12 @@ function makeLocalCommandHarness(input: {
               };
             }),
         }),
-        layerWorktreeLocation(input.worktreesDir, input.skillFailure, NodePath.layer),
+        layerWorktreeLocation(
+          input.worktreesDir,
+          input.skillFailure,
+          NodePath.layer,
+          input.stateDir,
+        ),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
           getProviders: Effect.succeed(
             input.otherAutoProvider
@@ -1641,21 +1717,22 @@ function makeLocalCommandHarness(input: {
             }),
         layerNoTaskFolders,
         input.fileSystem === undefined
-          ? FileSystem.layerNoop({ exists: () => Effect.succeed(true) })
+          ? FileSystem.layerNoop({
+              exists: (target) =>
+                Effect.succeed(!target.endsWith(ServerConfig.WORKTREE_RELEASE_DIRECTORY)),
+            })
           : Layer.succeed(FileSystem.FileSystem, input.fileSystem),
         input.gitWorkflow === undefined
-          ? Layer.mock(GitWorkflow.GitWorkflowService)({
-              pruneWorktrees: () => Effect.void,
-              listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
-              createWorktree,
-            })
+          ? Layer.mock(GitWorkflow.GitWorkflowService)(
+              input.gitWorkflowMock ?? {
+                pruneWorktrees: () => Effect.void,
+                listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
+                currentBranch: () => Effect.succeed("feature/restore"),
+                createWorktree,
+              },
+            )
           : Layer.succeed(GitWorkflow.GitWorkflowService, input.gitWorkflow),
-        Layer.mock(ProjectService.ProjectService)({
-          getById: () =>
-            Effect.succeedSome({
-              workspaceRoot: input.workspaceRoot ?? "/tmp/native-account-project",
-            } as never),
-        }),
+        Layer.mock(ProjectService.ProjectService)({ getById: getProject }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getUsageLimitedProviderInstances: () =>
             input.limitsReadFailure
@@ -1666,6 +1743,7 @@ function makeLocalCommandHarness(input: {
                 )
               : Effect.succeed(new Map()),
           getForkSourceRunIds: () => Effect.succeed(parentRecords.runs.map((run) => run.id)),
+          listActiveCommandCwds: () => Effect.succeed(input.activeCommandCwds ?? []),
           getThreadRecords,
           getTurnStartContext,
           getRuntimeRecoveryProjection,
@@ -1680,7 +1758,11 @@ function makeLocalCommandHarness(input: {
                   }),
                 ),
         }),
+        Layer.mock(TerminalManager.TerminalManager)({
+          activeWorkspaces: Effect.succeed(input.activeTerminalWorkspaces ?? []),
+        }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          occupiedWorkspaces: Effect.succeed(input.occupiedWorkspaces ?? []),
           open,
           releaseIfSilent,
           isLive: () => Effect.succeed(input.sessionLive === true),
@@ -1715,6 +1797,7 @@ function makeLocalCommandHarness(input: {
     layer,
     interruptRun,
     settledRuns,
+    getProject,
     getThreadRecords,
     getTurnStartContext,
     getRuntimeRecoveryProjection,
@@ -1740,6 +1823,7 @@ function makeLocalCommandHarness(input: {
     attemptId,
     providerSessionId,
     projection: () => projection,
+    withRuntime: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.provide(layer)),
     start: Effect.gen(function* () {
       yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).start({ threadId, runId });
     }).pipe(
@@ -2218,7 +2302,7 @@ effectIt.effect("preserves a replacement committed before exhausted start settle
   }),
 );
 
-effectIt.effect(
+effectIt.live(
   "recovers the local or pushed thread tip, else the current branch, remote default, or detached HEAD",
   () =>
     Effect.gen(function* () {
@@ -2226,7 +2310,9 @@ effectIt.effect(
       const path = yield* Path.Path;
       const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
       const driver = yield* GitVcsDriver.GitVcsDriver;
-      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-recreate-repo-" });
+      const root = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-recreate-repo-" }),
+      );
       const workspaceRoot = path.join(root, "project");
       const originRoot = path.join(root, "origin.git");
       const worktreesDir = path.join(root, "worktrees");
@@ -2273,6 +2359,13 @@ effectIt.effect(
         // A failed removal can leave the folder behind with only dependencies inside.
         leftover: { tip: threadTip, file: "thread.txt", upstream: null, base: "" },
         released: { tip: projectTip, file: "project.txt", upstream: null, base: "" },
+        "released-diverged-and-deleted": {
+          tip: projectTip,
+          file: "project.txt",
+          upstream: null,
+          base: "",
+        },
+        "released-async": { tip: projectTip, file: "project.txt", upstream: null, base: "" },
         deleted: { tip: projectTip, file: "project.txt", upstream: null, base: "project-current" },
         pushed: {
           tip: threadTip,
@@ -2316,15 +2409,40 @@ effectIt.effect(
         if (scenario === "detached-no-remote") {
           yield* git(workspaceRoot, ["remote", "remove", "origin"]);
         }
-        if (scenario === "released") {
-          yield* git(worktreePath, ["reset", "--hard", baseTip]);
+        const asyncSetup = scenario === "released-async";
+        const archived = scenario === "released-diverged-and-deleted";
+        const released = scenario === "released" || asyncSetup || archived;
+        const setupResult =
+          yield* Deferred.make<ProjectSetupScriptRunner.ProjectSetupScriptCompletion>();
+        let receipt: string | undefined;
+        if (released) {
+          yield* git(worktreePath, ["reset", "--hard", archived ? threadTip : baseTip]);
+          if (archived)
+            yield* git(workspaceRoot, ["update-ref", "refs/archive/previous-task", threadTip]);
           const { file: request } = yield* queueWorktreeRelease({
             threadId: "thread-native-account-command",
             runId: "finished",
             worktreePath,
-            durableRef: "refs/heads/project-current",
+            durableRef: archived ? "refs/archive/previous-task" : "refs/heads/project-current",
             stateDir: path.join(root, "state"),
           });
+          receipt = request;
+          if (scenario === "released") {
+            const current = JSON.parse(yield* fileSystem.readFileString(request));
+            const savedFiles = path.join(path.dirname(request), "saved-legacy");
+            yield* fileSystem.makeDirectory(savedFiles);
+            yield* fileSystem.writeFileString(path.join(savedFiles, "private.txt"), "old backup");
+            yield* fileSystem.writeFileString(
+              request + ".setup",
+              JSON.stringify({
+                ...current,
+                runId: "obsolete-release",
+                head: threadTip,
+                savedFiles,
+                savedAllocatedBytes: 4096,
+              }),
+            );
+          }
           yield* fileSystem.rename(request, request + ".released");
         }
         yield* fileSystem.remove(worktreePath, { recursive: true });
@@ -2333,24 +2451,72 @@ effectIt.effect(
             recursive: true,
           });
         }
-        if (scenario !== "retained" && scenario !== "leftover" && scenario !== "released") {
+        if (scenario !== "retained" && scenario !== "leftover" && (!released || archived)) {
           yield* git(workspaceRoot, ["worktree", "prune"]);
           yield* git(workspaceRoot, ["branch", "-D", "feature/restore"]);
         }
+        let setupCalls = 0;
+        let interruptRecreation = scenario === "released";
         const harness = makeLocalCommandHarness({
           text: "Continue",
           workspaceRoot,
           worktreePath,
           worktreesDir,
           fileSystem,
-          gitWorkflow,
+          gitWorkflow: {
+            ...gitWorkflow,
+            createWorktree: (...args) =>
+              gitWorkflow.createWorktree(...args).pipe(
+                Effect.flatMap((result) => {
+                  if (!interruptRecreation) return Effect.succeed(result);
+                  interruptRecreation = false;
+                  return Effect.interrupt;
+                }),
+              ),
+          },
           failReadsAfterRunning: true,
+          runSetup: (input) =>
+            !released
+              ? Effect.succeed({ status: "no-script" as const })
+              : withWorkspaceLease(
+                  worktreePath,
+                  Effect.gen(function* () {
+                    expect(input.worktreePath).toBe(worktreePath);
+                    expect(input.projectCwd).toBe(workspaceRoot);
+                    expect(yield* fileSystem.exists(path.join(worktreePath, expected.file!))).toBe(
+                      true,
+                    );
+                    setupCalls++;
+                    if (asyncSetup || archived || setupCalls > 2) {
+                      yield* fileSystem.writeFileString(
+                        path.join(worktreePath, "setup-ran"),
+                        "ready",
+                      );
+                    }
+                    return {
+                      status: "started",
+                      scriptId: "install",
+                      scriptName: "Install",
+                      scriptCommand: "install",
+                      terminalId: "setup-install",
+                      cwd: worktreePath,
+                      async: asyncSetup,
+                      completion: asyncSetup
+                        ? Deferred.await(setupResult)
+                        : Effect.succeed({
+                            exitCode: !archived && setupCalls <= 2 ? 2 : 0,
+                            durationMs: 0,
+                          }),
+                    } as const;
+                  }),
+                ).pipe(Effect.orDie),
         });
         const open = harness.open.getMockImplementation()!;
         harness.open.mockImplementation(() =>
           Effect.gen(function* () {
             expect(yield* git(worktreePath, ["branch", "--show-current"])).toBe("feature/restore");
             expect(yield* git(worktreePath, ["rev-parse", "HEAD"])).toBe(expected.tip);
+            expect(yield* fileSystem.exists(path.join(worktreePath, "setup-ran"))).toBe(released);
             for (const file of ["thread.txt", "project.txt"]) {
               expect(yield* fileSystem.exists(path.join(worktreePath, file))).toBe(
                 file === expected.file,
@@ -2365,11 +2531,127 @@ effectIt.effect(
               ).toBe(expected.upstream);
             }
             expect(yield* branchConfig("t3-merge-base")).toBe(expected.base);
+            if (archived) expect(yield* branchConfig("t3-merge-base-ref")).toBe("");
             return yield* open();
           }).pipe(Effect.orDie),
         );
 
+        if (asyncSetup) {
+          yield* harness.withRuntime(
+            Effect.gen(function* () {
+              const starter = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+              const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+              const { thread, runs } = harness.projection();
+              const start = starter.start({ threadId: thread.id, runId: runs[0]!.id });
+              const original = harness.projection();
+              yield* start;
+              expect(harness.open).toHaveBeenCalledOnce();
+              expect((yield* tracker.get(thread.id))?.phase).toBe("running");
+              harness.setProjection(original);
+              yield* start;
+              expect(setupCalls).toBe(1);
+              expect(harness.startRootRun).toHaveBeenCalledTimes(2);
+              yield* Deferred.succeed(setupResult, { exitCode: 2, durationMs: 0 });
+              const snapshot = yield* tracker.stream(thread.id).pipe(
+                Stream.filter((snapshot) => snapshot?.phase === "failed"),
+                Stream.runHead,
+              );
+              expect(Option.getOrUndefined(snapshot)).toMatchObject({
+                phase: "failed",
+                error: expect.stringContaining("Install exited with 2"),
+                setupScript: expect.objectContaining({ name: "Install", command: "install" }),
+                stages: [
+                  { id: "setup-script", status: "failed" },
+                  { id: "agent", status: "done" },
+                ],
+              });
+              const diagnostic = Option.getOrUndefined(snapshot)?.error;
+              for (const detail of [
+                worktreePath,
+                "feature/restore",
+                receipt + ".setup",
+                "Actions",
+                "follow-up",
+              ])
+                expect(diagnostic).toContain(detail);
+              expect(yield* fileSystem.exists(receipt + ".setup")).toBe(true);
+              yield* git(worktreePath, ["switch", "-c", "user-branch"]);
+              for (const branch of ["user-branch", ""]) {
+                if (branch === "") yield* git(worktreePath, ["switch", "--detach"]);
+                harness.setProjection(original);
+                yield* start;
+                expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+                const item = harness
+                  .projection()
+                  .turnItems.findLast((item) => item.type === "error");
+                for (const detail of [
+                  branch || "detached HEAD",
+                  "feature/restore",
+                  worktreePath,
+                  receipt + ".setup",
+                ])
+                  expect(item?.failure?.message).toContain(detail);
+                expect(yield* git(worktreePath, ["branch", "--show-current"])).toBe(branch);
+                expect(yield* git(worktreePath, ["rev-parse", "HEAD"])).toBe(projectTip);
+                expect(yield* fileSystem.exists(receipt + ".setup")).toBe(true);
+              }
+              expect(setupCalls).toBe(1);
+              yield* git(worktreePath, ["switch", "feature/restore"]);
+              yield* fileSystem.remove(receipt + ".setup");
+            }),
+          );
+          continue;
+        }
+        if (scenario === "released") {
+          const original = harness.projection();
+          const interrupted = yield* Effect.exit(harness.startWithRetry);
+          expect(interrupted._tag).toBe("Failure");
+          if (interrupted._tag === "Failure")
+            expect(Cause.hasInterruptsOnly(interrupted.cause)).toBe(true);
+          expect(setupCalls).toBe(0);
+          expect(JSON.parse(yield* fileSystem.readFileString(receipt + ".setup")).runId).toBe(
+            "finished",
+          );
+          yield* harness.startWithRetry;
+          expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+          yield* harness.startWithRetry;
+          expect(setupCalls).toBe(1);
+          expect(harness.open).not.toHaveBeenCalled();
+          expect(yield* fileSystem.exists(worktreePath)).toBe(true);
+          expect(yield* fileSystem.exists(receipt + ".released")).toBe(false);
+          expect(yield* fileSystem.exists(receipt + ".setup")).toBe(true);
+          yield* fileSystem.writeFileString(
+            path.join(worktreePath, "local.txt"),
+            "retain on retry",
+          );
+          harness.setProjection(original);
+          yield* harness.startWithRetry;
+          expect(setupCalls).toBe(2);
+          expect(yield* fileSystem.exists(receipt + ".setup")).toBe(true);
+          const item = harness.projection().turnItems.findLast((item) => item.type === "error");
+          expect(item?.failure?.message).toContain(receipt + ".setup");
+          expect(harness.open).not.toHaveBeenCalled();
+          harness.setProjection(original);
+        }
         yield* harness.start;
+        if (scenario === "released") {
+          expect(yield* fileSystem.readFileString(path.join(worktreePath, "local.txt"))).toBe(
+            "retain on retry",
+          );
+          expect(setupCalls).toBe(3);
+          expect(yield* fileSystem.exists(receipt + ".setup")).toBe(false);
+          const backups = yield* listWorktreeBackups(path.join(root, "state"));
+          expect(backups).toEqual([
+            expect.objectContaining({
+              runId: "obsolete-release",
+              worktreePath,
+              savedAllocatedBytes: 4096,
+            }),
+          ]);
+          expect(
+            yield* fileSystem.readFileString(path.join(backups[0]!.savedFiles, "private.txt")),
+          ).toBe("old backup");
+        }
 
         expect(harness.open).toHaveBeenCalledOnce();
         expect(harness.startRootRun).toHaveBeenCalledWith(
@@ -2424,6 +2706,7 @@ effectIt.effect.each([
       failReadsAfterRunning: true,
       runSetup: () =>
         withWorkspaceLease(worktreePath, Deferred.succeed(setupStarted, undefined)).pipe(
+          Effect.orDie,
           Effect.as({
             status: "started",
             scriptId: "setup",
@@ -2491,6 +2774,1457 @@ effectIt.effect("runs setup for a worktree a send recreated before dispatch", ()
     expect(runSetup).toHaveBeenCalledWith(expect.objectContaining({ worktreePath }));
     expect(harness.open).toHaveBeenCalledTimes(1);
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+effectIt.live.each([
+  "deleted branch",
+  "owner recreated the branch",
+  "legacy base setting",
+  "singleton deleted branch",
+  "singleton owner recreated the branch",
+  "local base ref",
+  "significant Unicode branch suffix",
+  "significant Unicode base suffix",
+] as const)(
+  "preserves the recorded pull request base from CLI release through provider start: %s",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* releasePath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-release-pr-base-" }),
+      );
+      const workspaceRoot = path.join(root, "project");
+      const baseDir = path.join(root, "server");
+      const { dbPath, stateDir, worktreesDir } = yield* ServerConfig.deriveServerPaths(
+        baseDir,
+        undefined,
+      );
+      const worktreePath = path.join(worktreesDir, "project", "feature-restore");
+      const plainBranch = "feature/restore";
+      const unicode = scenario === "significant Unicode branch suffix";
+      const branch = unicode ? plainBranch + "\u00a0" : plainBranch;
+      const unicodeBase = scenario === "significant Unicode base suffix";
+      const base = unicodeBase ? "release/1.2\u00a0" : "release/1.2";
+      const baseRef =
+        scenario === "local base ref" ? "refs/heads/" + base : "refs/remotes/upstream/" + base;
+      const archive = "refs/archive/pr-base-task";
+      const git = (cwd: string, args: string[]) =>
+        driver
+          .execute({ operation: "test.releasePrBase", cwd, args })
+          .pipe(Effect.map((result) => gitOutputLine(result.stdout)));
+      const config = (key: string) => `branch.${branch}.${key}`;
+      const readBase = () =>
+        Effect.forEach(["t3-merge-base", "t3-merge-base-ref"], (key) =>
+          driver
+            .execute({
+              operation: "test.readPrBase",
+              cwd: workspaceRoot,
+              args: ["config", "--local", "--get-all", config(key)],
+              allowNonZeroExit: true,
+            })
+            .pipe(
+              Effect.map(({ exitCode, stdout }) => {
+                expect([0, 1]).toContain(exitCode);
+                return exitCode === 1 ? null : gitOutputLine(stdout);
+              }),
+            ),
+        );
+      yield* git(root, ["init", "-b", "main", workspaceRoot]);
+      yield* git(workspaceRoot, ["config", "user.name", "Test"]);
+      yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
+      yield* fs.writeFileString(path.join(workspaceRoot, "README"), "shared history\n");
+      yield* git(workspaceRoot, ["add", "README"]);
+      yield* git(workspaceRoot, ["commit", "-m", "common root"]);
+      const common = yield* git(workspaceRoot, ["rev-parse", "HEAD"]);
+      yield* git(root, ["init", "--bare", path.join(root, "upstream.git")]);
+      yield* git(workspaceRoot, ["remote", "add", "upstream", path.join(root, "upstream.git")]);
+      yield* git(workspaceRoot, ["switch", "-c", base]);
+      yield* git(workspaceRoot, ["commit", "--allow-empty", "-m", "release branch base"]);
+      yield* git(workspaceRoot, ["push", "upstream", base]);
+      yield* git(workspaceRoot, ["switch", "main"]);
+      yield* git(workspaceRoot, ["commit", "--allow-empty", "-m", "diverged default"]);
+      const main = yield* git(workspaceRoot, ["rev-parse", "HEAD"]);
+      if (unicode) yield* git(workspaceRoot, ["branch", plainBranch, main]);
+      if (unicodeBase) {
+        yield* git(workspaceRoot, ["push", "upstream", "main:refs/heads/release/1.2"]);
+      }
+      yield* gitWorkflow.createWorktree({
+        cwd: workspaceRoot,
+        refName: baseRef,
+        baseRefName: baseRef,
+        newRefName: branch,
+        path: worktreePath,
+      });
+      yield* git(worktreePath, ["commit", "--allow-empty", "-m", "archived pull request"]);
+      const tip = yield* git(worktreePath, ["rev-parse", "HEAD"]);
+      yield* git(workspaceRoot, ["update-ref", archive, tip]);
+      expect(yield* git(workspaceRoot, ["merge-base", "main", archive])).toBe(common);
+      if (scenario === "local base ref")
+        yield* git(workspaceRoot, ["config", config("t3-merge-base-ref"), baseRef]);
+      expect(yield* readBase()).toEqual([base, baseRef]);
+      const legacy = scenario === "legacy base setting";
+      if (legacy) {
+        yield* git(workspaceRoot, ["config", "--unset", config("t3-merge-base")]);
+        yield* git(workspaceRoot, ["config", "--unset", config("t3-merge-base-ref")]);
+        yield* git(workspaceRoot, ["config", config("gh-merge-base"), base]);
+      }
+
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        nativeTurn: true,
+        workspaceRoot,
+        worktreePath,
+        worktreesDir,
+        stateDir,
+        fileSystem: fs,
+        gitWorkflow,
+        runSetup: () => Effect.succeed({ status: "no-script" as const }),
+      });
+      const { thread } = harness.projection();
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const db = yield* Effect.acquireRelease(
+        Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
+        (db) => Effect.sync(() => db.close()),
+      );
+      db.exec(`
+      CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
+      CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, ordinal INTEGER);
+    `);
+      const singleton = scenario.startsWith("singleton ");
+      for (const id of singleton ? [thread.id] : [thread.id, "child"]) {
+        db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)").run(
+          id,
+          thread.projectId,
+          JSON.stringify({
+            worktreePath,
+            branch: unicode ? plainBranch : branch,
+            lineage:
+              id === thread.id
+                ? thread.lineage
+                : {
+                    rootThreadId: thread.id,
+                    parentThreadId: thread.id,
+                    relationshipToParent: "subagent",
+                  },
+          }),
+        );
+        db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1)").run(
+          id,
+          id + "-finished",
+        );
+      }
+      const file = path.join(
+        stateDir,
+        ServerConfig.WORKTREE_RELEASE_DIRECTORY,
+        worktreeReleaseName(worktreePath),
+      );
+      const queueRelease = Command.runWith(threadCommand, { version: "0.0.0" })([
+        "release-worktree",
+        thread.id,
+        "--run",
+        thread.id + "-finished",
+        "--worktree",
+        worktreePath,
+        "--durable-ref",
+        archive,
+        "--base-dir",
+        baseDir,
+      ]).pipe(
+        Effect.provide(
+          Layer.merge(NetService.layer, ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
+        ),
+      );
+      if (unicode) {
+        // Both refs exist. An old projection cannot authorize the differently named checkout.
+        const hold = yield* Effect.flip(queueRelease);
+        expect(hold).toMatchObject({
+          detail: "Only the root of the exact checkout family can release its current run.",
+        });
+        expect(yield* fs.exists(file)).toBe(false);
+        const update = yield* decodeCommand({
+          type: "thread.metadata.update",
+          commandId: "save-exact-branch",
+          threadId: thread.id,
+          branch,
+        });
+        if (update.type !== "thread.metadata.update") throw new Error("Expected a branch update");
+        const storedBranch = yield* encodeShellBranch(update.branch ?? null);
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.branch',?)",
+        ).run(storedBranch);
+        harness.setProjection({
+          ...harness.projection(),
+          thread: {
+            ...thread,
+            branch: yield* decodeAppBranch(storedBranch),
+          },
+        });
+      }
+      yield* queueRelease;
+      const request = yield* decodeReleaseRequest(yield* fs.readFileString(file));
+      expect(request.branch).toBe(branch);
+      if (singleton) expect(request.family).toBeUndefined();
+      else expect(request.family).toHaveLength(2);
+      expect(yield* releaseHold(request, workspaceRoot)).toBeNull();
+      yield* fs.rename(file, file + ".releasing");
+      yield* git(workspaceRoot, ["worktree", "remove", worktreePath]);
+      yield* fs.rename(file + ".releasing", file + ".released");
+      if (unicode) {
+        const saved = harness.projection();
+        harness.setProjection({ ...saved, thread: { ...saved.thread, branch: plainBranch } });
+        yield* harness.start;
+        expect(harness.open).not.toHaveBeenCalled();
+        expect(yield* fs.exists(worktreePath)).toBe(false);
+        expect(yield* fs.exists(file + ".released")).toBe(true);
+        harness.setProjection(saved);
+      } else {
+        yield* git(workspaceRoot, ["branch", "-D", branch]);
+        expect(yield* readBase()).toEqual([null, null]);
+        expect(yield* git(workspaceRoot, ["branch", "--list", branch])).toBe("");
+      }
+
+      const expectedBase = scenario.endsWith("owner recreated the branch")
+        ? (["release/2.0", "refs/remotes/upstream/release/2.0"] as const)
+        : ([base, baseRef] as const);
+      if (scenario.endsWith("owner recreated the branch")) {
+        yield* git(workspaceRoot, ["push", "upstream", "main:refs/heads/release/2.0"]);
+        yield* git(workspaceRoot, ["branch", branch, archive]);
+        yield* git(workspaceRoot, ["config", config("t3-merge-base"), expectedBase[0]]);
+        yield* git(workspaceRoot, ["config", config("t3-merge-base-ref"), expectedBase[1]]);
+      }
+      yield* harness.start;
+      expect(harness.open).toHaveBeenCalledOnce();
+      expect(harness.startTurn).toHaveBeenCalledOnce();
+      expect(yield* git(worktreePath, ["rev-parse", "HEAD"])).toBe(main);
+      expect(yield* git(worktreePath, ["symbolic-ref", "HEAD"])).toBe("refs/heads/" + branch);
+      if (unicode) {
+        expect(yield* gitWorkflow.currentBranch(worktreePath)).toBe(branch);
+        expect(yield* git(workspaceRoot, ["rev-parse", "refs/heads/" + plainBranch])).toBe(main);
+      }
+      expect(yield* readBase()).toEqual(legacy ? [null, null] : expectedBase);
+      if (unicodeBase) expect(yield* driver.readBranchBase(workspaceRoot, branch)).toBe(base);
+      expect(yield* driver.readConfigValue(workspaceRoot, config("gh-merge-base"))).toBe(
+        legacy ? base : null,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
+for (const scenario of [
+  "new fork",
+  "new side chat",
+  "unrelated thread",
+  "unrelated thread under an alias with a missing parent",
+  "different lineage root",
+  "setup pending for a new side chat",
+  "setup pending for an unrelated thread",
+  "setup pending in another repository",
+  "complete checkout",
+  "no checkout",
+  "index without files",
+  "partially restored tracked files",
+  "partially restored with an edited file",
+  "interrupted with local files",
+  "unrelated repository",
+  "released with a foreign checkout",
+  "released with a local file",
+  "project read failed before restore",
+  "released with an empty directory",
+  "removal interrupted with the original checkout",
+  "removal interrupted with a saved backup",
+  "removal interrupted with a missing saved file",
+  "removal interrupted with a missing saved root",
+  "removal interrupted with a missing tracked file",
+  "removal interrupted with replaced Git metadata",
+  "removal interrupted after the branch moved",
+] as const) {
+  effectIt.effect(`restores a released family checkout safely: ${scenario}`, () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-family-restore-" }),
+      );
+      const workspaceRoot = path.join(root, "project");
+      const worktreesDir = path.join(root, "worktrees");
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const branch = "feature/restore";
+      const git = (cwd: string, args: string[]) =>
+        driver.execute({ operation: "test.familyRestore", cwd, args });
+      yield* fileSystem.makeDirectory(workspaceRoot);
+      yield* git(workspaceRoot, ["init", "-b", "main"]);
+      yield* git(workspaceRoot, ["config", "user.name", "Test"]);
+      yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
+      yield* fileSystem.writeFileString(path.join(workspaceRoot, "tracked"), "from Git");
+      yield* fileSystem.writeFileString(path.join(workspaceRoot, "remaining"), "second file");
+      yield* git(workspaceRoot, ["add", "."]);
+      yield* git(workspaceRoot, ["commit", "-m", "base"]);
+      yield* git(workspaceRoot, ["worktree", "add", "-b", branch, worktreePath]);
+
+      const setupPending = scenario.startsWith("setup pending");
+      const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+      const aliasWithMissingParent =
+        scenario === "unrelated thread under an alias with a missing parent";
+      const alias = path.join(root, "saved-worktrees");
+      if (aliasWithMissingParent) yield* linkDirectory(worktreesDir, alias);
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        worktreesDir,
+        worktreePath: aliasWithMissingParent
+          ? path.join(alias, "project", "restore")
+          : worktreePath,
+        workspaceRoot,
+        fileSystem,
+        gitWorkflow,
+        runSetup,
+        failReadsAfterRunning: true,
+      });
+      const projection = harness.projection();
+      const actor = projection.thread.id;
+      const owner = ThreadId.make("original-owner");
+      const unrelatedThread =
+        scenario === "unrelated thread" ||
+        scenario === "setup pending for an unrelated thread" ||
+        aliasWithMissingParent;
+      const isNewThread =
+        unrelatedThread ||
+        [
+          "new fork",
+          "new side chat",
+          "different lineage root",
+          "setup pending for a new side chat",
+        ].includes(scenario);
+      const originalChild = isNewThread ? ThreadId.make("original-child") : actor;
+      const childLineage = {
+        parentThreadId: owner,
+        relationshipToParent: "subagent" as const,
+        rootThreadId: owner,
+      };
+      const hasBackup =
+        scenario === "removal interrupted with a saved backup" ||
+        scenario.startsWith("removal interrupted with a missing saved");
+      const ignoredDir = path.join(worktreePath, "private-cache");
+      if (hasBackup) {
+        yield* fileSystem.writeFileString(
+          path.join(workspaceRoot, ".git/info/exclude"),
+          "private-cache/\n",
+        );
+        yield* fileSystem.makeDirectory(ignoredDir);
+        yield* fileSystem.writeFileString(path.join(ignoredDir, "settings"), "private data");
+        yield* fileSystem.writeFileString(path.join(ignoredDir, "cache"), "other data");
+      }
+      const { file, savedFiles } = yield* queueWorktreeRelease({
+        threadId: owner,
+        runId: "finished",
+        worktreePath,
+        durableRef: "refs/heads/main",
+        stateDir: path.join(root, "state"),
+        saveIgnored: hasBackup,
+      });
+      const request = yield* decodeReleaseRequest(yield* fileSystem.readFileString(file));
+      const removalInterrupted = scenario.startsWith("removal interrupted");
+      const intactRemoval =
+        scenario === "removal interrupted with the original checkout" ||
+        scenario === "removal interrupted with a saved backup";
+      if (hasBackup) {
+        // An older release may hold the only pointer to the private backup in its claim.
+        yield* fileSystem.remove(savedFiles + ".json");
+        if (scenario === "removal interrupted with a saved backup")
+          yield* fileSystem.writeFileString(
+            path.join(worktreePath, "new-note"),
+            "owner's new note",
+          );
+        if (scenario === "removal interrupted with a missing saved file")
+          yield* fileSystem.remove(path.join(ignoredDir, "settings"));
+        if (scenario === "removal interrupted with a missing saved root")
+          yield* fileSystem.remove(ignoredDir, { recursive: true });
+      }
+      const partialRestore = scenario.startsWith("partially restored");
+      const newlyReleased = isNewThread || scenario.startsWith("released with");
+      const receipt =
+        file +
+        (setupPending
+          ? ".setup"
+          : removalInterrupted
+            ? ".releasing"
+            : newlyReleased
+              ? ".released"
+              : ".restoring");
+      yield* fileSystem.writeFileString(
+        file,
+        JSON.stringify({
+          ...request,
+          family: [
+            {
+              threadId: owner,
+              runId: "finished",
+              projectId: projection.thread.projectId,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: owner },
+            },
+            {
+              threadId: originalChild,
+              runId: "child-run",
+              projectId: projection.thread.projectId,
+              lineage: childLineage,
+            },
+          ],
+        }),
+      );
+      yield* fileSystem.rename(file, receipt);
+      if (!removalInterrupted) yield* git(workspaceRoot, ["worktree", "remove", worktreePath]);
+      if (aliasWithMissingParent)
+        yield* fileSystem.remove(path.dirname(worktreePath), { recursive: true });
+      const lineage = !isNewThread
+        ? childLineage
+        : unrelatedThread
+          ? projection.thread.lineage
+          : {
+              parentThreadId: owner,
+              relationshipToParent: "fork" as const,
+              rootThreadId: scenario === "different lineage root" ? actor : owner,
+              ...(["new side chat", "setup pending for a new side chat"].includes(scenario)
+                ? { sideChat: true }
+                : {}),
+            };
+      harness.setProjection({ ...projection, thread: { ...projection.thread, lineage } });
+
+      if (
+        [
+          "unrelated repository",
+          "released with a foreign checkout",
+          "setup pending in another repository",
+        ].includes(scenario)
+      ) {
+        const otherRepo = path.join(root, "other-project");
+        yield* git(root, ["clone", "--quiet", workspaceRoot, otherRepo]);
+        yield* git(otherRepo, ["worktree", "add", "-b", branch, worktreePath]);
+      } else if (
+        scenario === "released with a local file" ||
+        scenario === "released with an empty directory"
+      ) {
+        yield* fileSystem.makeDirectory(worktreePath);
+        if (scenario === "released with a local file")
+          yield* fileSystem.writeFileString(path.join(worktreePath, "tracked"), "local copy");
+      } else if (setupPending || (!isNewThread && !removalInterrupted)) {
+        yield* git(workspaceRoot, [
+          "worktree",
+          "add",
+          ...(setupPending || scenario === "complete checkout" || partialRestore
+            ? []
+            : ["--no-checkout"]),
+          worktreePath,
+          branch,
+        ]);
+      }
+      if (scenario === "setup pending for a new side chat")
+        yield* fileSystem.writeFileString(path.join(worktreePath, "tracked"), "local setup edit");
+      if (scenario === "index without files") yield* git(worktreePath, ["read-tree", "HEAD"]);
+      if (scenario === "removal interrupted with a missing tracked file" || partialRestore)
+        yield* fileSystem.remove(path.join(worktreePath, "remaining"));
+      if (scenario === "removal interrupted with replaced Git metadata") {
+        const pointer = path.join(worktreePath, ".git");
+        yield* fileSystem.writeFileString(
+          pointer + ".new",
+          yield* fileSystem.readFileString(pointer),
+        );
+        yield* fileSystem.rename(pointer + ".new", pointer);
+      }
+      if (scenario === "removal interrupted after the branch moved")
+        yield* git(worktreePath, ["commit", "--allow-empty", "-m", "later work"]);
+      if (
+        scenario === "interrupted with local files" ||
+        scenario === "partially restored with an edited file"
+      )
+        yield* fileSystem.writeFileString(path.join(worktreePath, "tracked"), "local copy");
+      if (scenario === "project read failed before restore") {
+        harness.getProject.mockReturnValueOnce(
+          Effect.fail(
+            new ProjectService.ProjectOperationError({ operation: "read-project", cause: "busy" }),
+          ),
+        );
+        const retry = yield* Effect.result(harness.startWithRetry);
+        expect(retry).toMatchObject({
+          _tag: "Failure",
+          failure: {
+            cause: { _tag: "WorktreeRecreateError", cause: { _tag: "ProjectOperationError" } },
+          },
+        });
+        expect(harness.open).not.toHaveBeenCalled();
+        expect(yield* fileSystem.exists(receipt)).toBe(true);
+      }
+      yield* scenario === "released with a local file" ? harness.startWithRetry : harness.start;
+      if (
+        (removalInterrupted && !intactRemoval) ||
+        scenario === "partially restored with an edited file" ||
+        scenario === "released with a foreign checkout" ||
+        scenario === "released with a local file" ||
+        scenario === "unrelated repository" ||
+        scenario === "setup pending in another repository" ||
+        scenario === "interrupted with local files" ||
+        unrelatedThread ||
+        scenario === "different lineage root"
+      ) {
+        expect(yield* fileSystem.exists(receipt)).toBe(true);
+        expect(harness.open).not.toHaveBeenCalled();
+        expect(runSetup).not.toHaveBeenCalled();
+        if (aliasWithMissingParent) expect(yield* fileSystem.exists(worktreePath)).toBe(false);
+        if (removalInterrupted || scenario.startsWith("released with")) {
+          expect(harness.projection().turnItems.at(-1)).toMatchObject({
+            failure: {
+              message: expect.stringContaining(
+                removalInterrupted ? "removal was interrupted" : "already occupied",
+              ),
+            },
+          });
+        }
+        if (hasBackup) {
+          expect(
+            yield* fileSystem.readFileString(path.join(savedFiles!, "private-cache/settings")),
+          ).toBe("private data");
+          expect(yield* fileSystem.exists(path.join(ignoredDir, "settings"))).toBe(false);
+        }
+        if (scenario === "removal interrupted with a missing tracked file")
+          expect(yield* fileSystem.exists(path.join(worktreePath, "remaining"))).toBe(false);
+        if (
+          scenario === "interrupted with local files" ||
+          scenario === "partially restored with an edited file" ||
+          scenario === "released with a local file"
+        )
+          expect(yield* fileSystem.readFileString(path.join(worktreePath, "tracked"))).toBe(
+            "local copy",
+          );
+      } else {
+        expect(yield* fileSystem.readFileString(path.join(worktreePath, "remaining"))).toBe(
+          "second file",
+        );
+        expect(yield* fileSystem.readFileString(path.join(worktreePath, "tracked"))).toBe(
+          scenario === "setup pending for a new side chat" ? "local setup edit" : "from Git",
+        );
+        expect(runSetup).toHaveBeenCalledTimes(intactRemoval ? 0 : 1);
+        expect(yield* fileSystem.exists(receipt)).toBe(false);
+        if (savedFiles) {
+          const withdrawn = (yield* fileSystem.readDirectory(path.dirname(receipt))).filter(
+            (name) => name.endsWith(".withdrawn"),
+          );
+          expect(withdrawn).toHaveLength(1);
+          const savedRequest = yield* decodeReleaseRequest(
+            yield* fileSystem.readFileString(path.join(path.dirname(receipt), withdrawn[0]!)),
+          );
+          expect(savedRequest.savedFiles).toBe(savedFiles);
+          expect(yield* fileSystem.readFileString(path.join(worktreePath, "new-note"))).toBe(
+            "owner's new note",
+          );
+          // A withdrawn claim from an older server is discoverable without a separate backup index.
+          yield* fileSystem.remove(savedFiles + ".json");
+          expect(yield* listWorktreeBackups(path.join(root, "state"))).toMatchObject([
+            { savedFiles, threadId: owner, runId: "finished" },
+          ]);
+          expect(yield* fileSystem.readFileString(path.join(ignoredDir, "settings"))).toBe(
+            "private data",
+          );
+        }
+        expect(harness.open).toHaveBeenCalledOnce();
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  );
+}
+
+effectIt.effect(
+  "starts a new checkout at a released family's path only for its own project and branch",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-reallocation-" }),
+      );
+      const project = path.join(root, "project");
+      const worktreesDir = path.join(root, "worktrees");
+      const worktreePath = path.join(worktreesDir, "project", "feature-restore");
+      const git = (cwd: string, args: string[]) =>
+        driver.execute({ operation: "test.reallocation", cwd, args });
+      yield* fs.makeDirectory(project);
+      yield* git(project, ["init", "-b", "main"]);
+      yield* git(project, ["config", "user.name", "Test"]);
+      yield* git(project, ["config", "user.email", "test@example.com"]);
+      yield* fs.writeFileString(path.join(project, "tracked"), "base");
+      yield* git(project, ["add", "tracked"]);
+      yield* git(project, ["commit", "-m", "base"]);
+      yield* git(project, ["worktree", "add", "-b", "feature/restore", worktreePath]);
+      const owner = ThreadId.make("released-owner");
+      const { file } = yield* queueWorktreeRelease({
+        threadId: owner,
+        runId: "finished",
+        worktreePath,
+        durableRef: "refs/heads/main",
+        stateDir: path.join(root, "state"),
+      });
+      const request = yield* decodeReleaseRequest(yield* fs.readFileString(file));
+      const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+      const makeHarness = (workspaceRoot: string) =>
+        makeLocalCommandHarness({
+          text: "Continue",
+          nativeTurn: true,
+          worktreesDir,
+          worktreePath,
+          workspaceRoot,
+          fileSystem: fs,
+          gitWorkflow,
+          runSetup,
+        });
+      const { projectId } = makeHarness(project).projection().thread;
+      const contents = JSON.stringify({
+        ...request,
+        family: [
+          {
+            threadId: owner,
+            runId: "finished",
+            projectId,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: owner },
+          },
+          {
+            threadId: "released-child",
+            runId: "finished-child",
+            projectId,
+            lineage: {
+              parentThreadId: owner,
+              relationshipToParent: "subagent",
+              rootThreadId: owner,
+            },
+          },
+        ],
+      });
+      yield* fs.writeFileString(file, contents);
+      yield* fs.rename(file, file + ".released");
+      const start = Effect.fnUntraced(function* (
+        workspaceRoot: string,
+        branch: string,
+        caller: "new owner" | "original family" | "read-only" = "new owner",
+      ) {
+        const harness = makeHarness(workspaceRoot);
+        const projection = harness.projection();
+        harness.setProjection({
+          ...projection,
+          thread: {
+            ...projection.thread,
+            branch,
+            projectId: workspaceRoot === project ? projectId : ProjectId.make("new-project"),
+            ...(caller === "original family"
+              ? {
+                  lineage: {
+                    parentThreadId: owner,
+                    relationshipToParent: "fork" as const,
+                    rootThreadId: owner,
+                  },
+                }
+              : {}),
+          },
+          runs: projection.runs.map((run) =>
+            caller === "read-only" ? { ...run, readOnlyGuestShare: true } : run,
+          ),
+        });
+        yield* harness.start;
+        expect(harness.startTurn.mock.calls).toHaveLength(harness.open.mock.calls.length);
+        return harness.startTurn.mock.calls.length;
+      });
+      yield* git(worktreePath, ["switch", "-c", "renamed-original"]);
+      const pointer = path.join(worktreePath, ".git");
+      // Git hides this file on Windows. Open the existing pointer without creating or truncating it.
+      yield* fs.writeFile(pointer, yield* fs.readFile(pointer), { flag: "r+" });
+      expect(yield* start(project, "renamed-original")).toBe(0);
+      yield* git(project, ["worktree", "remove", worktreePath]);
+      yield* git(project, ["worktree", "add", worktreePath, "feature/restore"]);
+      expect(yield* start(project, "feature/restore")).toBe(0);
+      yield* git(project, ["worktree", "remove", worktreePath]);
+      yield* git(project, [
+        "worktree",
+        "add",
+        "--no-checkout",
+        "-b",
+        "feature-restore",
+        worktreePath,
+      ]);
+      expect(yield* start(project, "feature-restore")).toBe(0);
+      expect(yield* fs.exists(path.join(worktreePath, "tracked"))).toBe(false);
+      yield* git(worktreePath, ["reset", "--hard", "HEAD"]);
+      yield* fs.writeFileString(path.join(worktreePath, "tracked"), "new owner's edit");
+      const otherProject = path.join(root, "other-project");
+      yield* git(root, ["clone", "--quiet", project, otherProject]);
+      for (const suffix of [".releasing", ".restoring", ".setup"]) {
+        yield* fs.rename(file + ".released", file + suffix);
+        expect(yield* start(project, "feature-restore")).toBe(0);
+        yield* fs.rename(file + suffix, file + ".released");
+      }
+      expect(yield* start(otherProject, "feature-restore")).toBe(0);
+      expect(yield* start(project, "feature/restore")).toBe(0);
+      expect(yield* start(project, "feature/restore", "original family")).toBe(0);
+      expect(yield* start(project, "feature-restore", "original family")).toBe(0);
+      yield* fs.writeFileString(
+        file + ".released",
+        JSON.stringify({ ...(yield* decodeReleaseRequest(contents)), identity: "unknown" }),
+      );
+      expect(yield* start(project, "feature-restore")).toBe(0);
+      yield* fs.writeFileString(file + ".released", contents);
+      expect(yield* start(project, "feature-restore")).toBe(1);
+      expect(yield* start(project, "feature-restore", "read-only")).toBe(1);
+      const admin = (yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+      const head = (yield* git(worktreePath, ["rev-parse", "HEAD"])).stdout.trim();
+      const hookRecord = head + "\n" + worktreePath;
+      const pending = path.join(admin, pendingFamilyCheckoutHook);
+      const running = path.join(admin, runningFamilyCheckoutHook);
+      yield* fs.writeFileString(pending, hookRecord);
+      yield* fs.writeFileString(running, hookRecord);
+      expect(yield* start(project, "feature-restore", "read-only")).toBe(0);
+      expect(yield* fs.readFileString(running)).toBe(hookRecord);
+      expect(yield* fs.readFileString(pending)).toBe(hookRecord);
+      yield* fs.remove(running);
+      yield* fs.remove(pending);
+      expect(yield* fs.readFileString(file + ".released")).toBe(contents);
+      expect(yield* fs.readFileString(path.join(worktreePath, "tracked"))).toBe("new owner's edit");
+      yield* git(worktreePath, ["add", "tracked"]);
+      yield* git(worktreePath, ["commit", "-m", "new owner's work"]);
+      yield* git(project, ["worktree", "remove", worktreePath]);
+      yield* git(otherProject, ["worktree", "add", "-b", "feature/restore", worktreePath]);
+      expect(yield* start(otherProject, "feature/restore")).toBe(1);
+      expect(yield* start(project, "feature/restore", "original family")).toBe(0);
+      expect(yield* fs.readFileString(file + ".released")).toBe(contents);
+      expect(runSetup).not.toHaveBeenCalled();
+    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
+effectIt.effect.each([
+  {
+    name: "resumes the claimant after an intact removal interruption",
+    state: "intact",
+    owner: true,
+    allowsStart: true,
+  },
+  {
+    name: "holds the claimant after a partial removal",
+    state: "partial",
+    owner: true,
+    allowsStart: false,
+  },
+  {
+    name: "holds the claimant while the original Windows checkout is staged",
+    state: "windows staged",
+    owner: true,
+    allowsStart: false,
+  },
+  {
+    name: "finishes a verified partial Windows setup release after its durable ref advances",
+    state: "verified partial setup",
+    owner: true,
+    allowsStart: true,
+  },
+  {
+    name: "preserves a changed dependency in a staged Windows setup release",
+    state: "verified changed setup",
+    owner: true,
+    allowsStart: false,
+  },
+  {
+    name: "holds a staged Windows setup release after its durable ref is rewritten",
+    state: "verified rewritten anchor",
+    owner: true,
+    allowsStart: false,
+  },
+  {
+    name: "holds an unrelated chat while removal is claimed",
+    state: "intact",
+    owner: false,
+    allowsStart: false,
+  },
+  {
+    name: "recovers a missing checkout for its recorded owner",
+    state: "missing",
+    owner: true,
+    allowsStart: true,
+  },
+  {
+    name: "recreates an unregistered Windows checkout with an empty removal stage",
+    state: "windows unregistered",
+    owner: true,
+    allowsStart: true,
+  },
+  {
+    name: "recovers a missing checkout while another Windows release is staged",
+    state: "sibling staged",
+    owner: true,
+    allowsStart: true,
+  },
+  {
+    name: "holds an unrelated chat at the missing path",
+    state: "missing",
+    owner: false,
+    allowsStart: false,
+  },
+  {
+    name: "holds the former owner when a replacement occupies the path",
+    state: "replacement",
+    owner: true,
+    allowsStart: false,
+  },
+  {
+    name: "allows the unrelated owner of a complete replacement",
+    state: "replacement",
+    owner: false,
+    allowsStart: true,
+  },
+  {
+    name: "holds an unrelated owner of a checkout without an index",
+    state: "no-index",
+    owner: false,
+    allowsStart: false,
+  },
+  {
+    name: "holds setup before Git writes its index",
+    state: "setup without index",
+    owner: true,
+    allowsStart: false,
+  },
+  {
+    name: "holds setup during Git's initializing lock",
+    state: "setup locked",
+    owner: true,
+    allowsStart: false,
+  },
+  {
+    name: "holds setup with an index but missing tracked files",
+    state: "setup missing file",
+    owner: true,
+    allowsStart: false,
+  },
+  {
+    name: "retries setup with modified and untracked files",
+    state: "setup retry",
+    owner: true,
+    allowsStart: true,
+  },
+] as const)("singleton release $name", ({ state, owner, allowsStart }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+    const root = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-singleton-restore-" }),
+    );
+    const workspaceRoot = path.join(root, "project");
+    const worktreesDir = path.join(root, "worktrees");
+    const worktreePath = path.join(worktreesDir, "project", "restore");
+    const tracked = path.join(worktreePath, "tracked");
+    const remaining = path.join(worktreePath, "remaining");
+    const oldBranch = "feature/restore";
+    const newBranch = "feature-restore";
+    const git = (cwd: string, args: string[]) =>
+      driver.execute({ operation: "test.singletonRestore", cwd, args });
+    yield* fs.makeDirectory(workspaceRoot);
+    yield* git(workspaceRoot, ["init", "-b", "main"]);
+    yield* git(workspaceRoot, ["config", "user.name", "Test"]);
+    yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
+    yield* fs.writeFileString(path.join(workspaceRoot, "tracked"), "original");
+    yield* fs.writeFileString(path.join(workspaceRoot, "remaining"), "preserved");
+    const unregistered = state === "windows unregistered";
+    const changedSetup = state === "verified changed setup";
+    const rewrittenAnchor = state === "verified rewritten anchor";
+    const interruptedSetup = state === "verified partial setup" || changedSetup || rewrittenAnchor;
+    if (interruptedSetup)
+      yield* fs.writeFileString(path.join(workspaceRoot, ".gitignore"), ".t3/\nnode_modules/\n");
+    yield* git(workspaceRoot, ["add", "."]);
+    yield* git(workspaceRoot, ["commit", "-m", "base"]);
+    yield* git(workspaceRoot, ["worktree", "add", "-b", oldBranch, worktreePath]);
+    const isSetup = state.startsWith("setup ");
+    if (interruptedSetup) {
+      const marker = "83c3b572-0640-4e21-bdc7-c24f84a7830c\n";
+      yield* fs.makeDirectory(path.join(worktreePath, ".t3"));
+      yield* fs.writeFileString(path.join(worktreePath, ".t3", "setup-done"), marker);
+      yield* fs.makeDirectory(path.join(worktreePath, "node_modules"));
+      yield* fs.writeFileString(path.join(worktreePath, "node_modules", "installed.js"), "module");
+      const admin = gitOutputLine(
+        (yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"])).stdout,
+      );
+      const head = gitOutputLine((yield* git(worktreePath, ["rev-parse", "HEAD"])).stdout);
+      yield* Effect.promise(async (signal) =>
+        writeSetupProof(admin, path.join(admin, "pending-setup"), {
+          root: await NodeFSP.realpath(workspaceRoot),
+          checkout: setupFileStamp(
+            await NodeFSP.lstat(path.join(worktreePath, ".git"), { bigint: true }),
+          ),
+          head,
+          marker,
+          ...(await sealSetupTrees(worktreePath, ["node_modules"], signal)),
+          markerMetadataV1: await sealSetupMarkers(worktreePath, "setup-done", signal),
+          links: [],
+        }),
+      );
+    }
+    if (isSetup) {
+      yield* fs.writeFileString(path.join(workspaceRoot, ".git/info/exclude"), "private.txt\n");
+      yield* fs.writeFileString(path.join(worktreePath, "private.txt"), "saved private data");
+    }
+    const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      nativeTurn: true,
+      workspaceRoot,
+      worktreesDir,
+      worktreePath,
+      fileSystem: fs,
+      gitWorkflow,
+      runSetup,
+    });
+    const queue = queueWorktreeRelease({
+      threadId: owner ? harness.projection().thread.id : "old-owner",
+      runId: "finished",
+      worktreePath,
+      durableRef: "refs/heads/main",
+      stateDir: path.join(root, "state"),
+      saveIgnored: isSetup,
+    });
+    const { file, savedFiles } = yield* unregistered
+      ? queue.pipe(Effect.provideService(HostProcess.Platform, "win32"))
+      : queue;
+    const contents = yield* fs.readFileString(file);
+    const release = yield* decodeReleaseRequest(contents);
+    expect(release.family).toBeUndefined();
+    const staged = state === "windows staged";
+    const siblingStaged = state === "sibling staged";
+    const missing = state === "missing" || siblingStaged || unregistered;
+    const stage = windowsRemovalStage(worktreePath);
+    const removing =
+      state === "intact" || state === "partial" || staged || interruptedSetup || unregistered;
+    const receipt = file + (removing ? ".releasing" : isSetup ? ".setup" : ".released");
+    yield* fs.rename(file, receipt);
+    let lock: string | undefined;
+    if (removing) {
+      if (state === "partial") yield* fs.remove(tracked);
+      if (staged || unregistered) yield* fs.rename(worktreePath, stage);
+      if (unregistered) {
+        yield* git(workspaceRoot, ["worktree", "remove", "--", worktreePath]);
+        for (const name of ["tracked", "remaining", ".git"])
+          yield* fs.remove(path.join(stage, name));
+      }
+      if (interruptedSetup) {
+        expect(release.requiresSetupProof).toBe(true);
+        const operation = "test.singletonRestore.interruptedSetup";
+        const prepared = yield* prepareLinkedWorktreeRemoval({
+          operation,
+          cwd: workspaceRoot,
+          worktreePath,
+          force: false,
+          release: { ...release, setupReceiptHash: releaseDigest(contents) },
+          execute: driver.execute,
+          run: (args) => driver.execute({ operation, cwd: workspaceRoot, args }),
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            remove: (target, options) =>
+              target === path.join(stage, "node_modules", "installed.js")
+                ? fs.remove(path.join(target, "locked"))
+                : fs.remove(target, options),
+          }),
+        );
+        yield* Effect.flip(prepared);
+        expect(yield* fs.exists(path.join(stage, ".t3", "setup-done"))).toBe(false);
+        expect(yield* fs.exists(path.join(stage, "node_modules", "installed.js"))).toBe(true);
+        if (changedSetup)
+          yield* fs.writeFileString(
+            path.join(stage, "node_modules", "installed.js"),
+            "owner edits",
+          );
+        if (rewrittenAnchor) {
+          const unrelated = gitOutputLine(
+            (yield* git(workspaceRoot, [
+              "commit-tree",
+              `${release.head}^{tree}`,
+              "-m",
+              "Rewrite durable ref",
+            ])).stdout,
+          );
+          yield* git(workspaceRoot, ["update-ref", "refs/heads/main", unrelated]);
+        } else if (!changedSetup) {
+          yield* git(workspaceRoot, ["commit", "--allow-empty", "-m", "Advance durable ref"]);
+        }
+      }
+    } else {
+      yield* git(workspaceRoot, ["worktree", "remove", "--force", worktreePath]);
+      if (!missing) {
+        yield* git(workspaceRoot, [
+          "worktree",
+          "add",
+          ...(state === "no-index" || state === "setup without index" ? ["--no-checkout"] : []),
+          ...(isSetup ? [] : ["-b", newBranch]),
+          worktreePath,
+          ...(isSetup ? [oldBranch] : []),
+        ]);
+        if (isSetup) {
+          const admin = (yield* git(worktreePath, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
+          expect(yield* fs.exists(path.join(admin, "index"))).toBe(state !== "setup without index");
+          yield* fs.writeFileString(
+            path.join(worktreePath, "setup.local"),
+            "retain local setup output",
+          );
+          if (state === "setup locked") {
+            lock = path.join(admin, "locked");
+            yield* fs.writeFileString(lock, "initializing\n");
+          }
+          if (state === "setup missing file") yield* fs.remove(tracked);
+          if (state === "setup retry") yield* fs.writeFileString(tracked, "tracked setup edit");
+        }
+        if (state === "replacement") yield* fs.writeFileString(tracked, "new owner's edit");
+        if (!owner) {
+          const projection = harness.projection();
+          harness.setProjection({
+            ...projection,
+            thread: { ...projection.thread, branch: newBranch },
+          });
+        }
+      }
+    }
+
+    if (siblingStaged) {
+      const sibling = path.join(worktreesDir, "project", "sibling");
+      yield* git(workspaceRoot, ["worktree", "add", "-b", "sibling", sibling]);
+      const release = yield* queueWorktreeRelease({
+        threadId: "sibling-owner",
+        runId: "finished",
+        worktreePath: sibling,
+        durableRef: "refs/heads/main",
+        stateDir: path.join(root, "state"),
+      });
+      const claim = release.file + ".releasing";
+      yield* fs.rename(release.file, claim);
+      yield* fs.rename(sibling, windowsRemovalStage(sibling));
+      yield* harness.start.pipe(Effect.provideService(HostProcess.Platform, "win32"));
+      const request = yield* decodeReleaseRequest(yield* fs.readFileString(claim));
+      expect(
+        yield* restoreStagedWindowsCheckout(workspaceRoot, request).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+        ),
+      ).toBe(true);
+      expect(yield* fs.readFileString(path.join(sibling, "remaining"))).toBe("preserved");
+    } else if (staged || interruptedSetup || unregistered)
+      yield* harness.start.pipe(Effect.provideService(HostProcess.Platform, "win32"));
+    else yield* harness.start;
+
+    expect(harness.open).toHaveBeenCalledTimes(allowsStart ? 1 : 0);
+    expect(harness.startTurn).toHaveBeenCalledTimes(allowsStart ? 1 : 0);
+    expect(runSetup).toHaveBeenCalledTimes(
+      allowsStart && (missing || isSetup || interruptedSetup) ? 1 : 0,
+    );
+    if (allowsStart && owner) expect(yield* fs.exists(receipt)).toBe(false);
+    else expect(yield* fs.readFileString(receipt)).toBe(contents);
+    expect(yield* fs.exists(worktreePath)).toBe(
+      !staged && !changedSetup && !rewrittenAnchor && (!missing || allowsStart),
+    );
+    if (unregistered) expect(yield* fs.exists(stage)).toBe(false);
+    if (changedSetup)
+      expect(yield* fs.readFileString(path.join(stage, "node_modules", "installed.js"))).toBe(
+        "owner edits",
+      );
+    if (rewrittenAnchor)
+      expect(yield* fs.readFileString(path.join(stage, "node_modules", "installed.js"))).toBe(
+        "module",
+      );
+    if (state === "replacement") expect(yield* fs.readFileString(tracked)).toBe("new owner's edit");
+    if (
+      state === "partial" ||
+      state === "no-index" ||
+      state === "setup without index" ||
+      state === "setup missing file"
+    )
+      expect(yield* fs.exists(tracked)).toBe(false);
+    if (removing && !changedSetup && !rewrittenAnchor)
+      expect(yield* fs.readFileString(staged ? path.join(stage, "remaining") : remaining)).toBe(
+        "preserved",
+      );
+    if (staged)
+      expect((yield* git(workspaceRoot, ["worktree", "list", "--porcelain"])).stdout).toContain(
+        "branch refs/heads/" + oldBranch,
+      );
+    if (isSetup) {
+      if (savedFiles === undefined) return yield* Effect.die("Expected a private backup.");
+      expect(yield* fs.readFileString(path.join(savedFiles, "private.txt"))).toBe(
+        "saved private data",
+      );
+      expect(yield* listWorktreeBackups(path.join(root, "state"))).toMatchObject([
+        { savedFiles, threadId: harness.projection().thread.id, runId: "finished" },
+      ]);
+      expect(yield* fs.readFileString(path.join(worktreePath, "setup.local"))).toBe(
+        "retain local setup output",
+      );
+      if (lock !== undefined) expect(yield* fs.readFileString(lock)).toBe("initializing\n");
+      if (state === "setup retry")
+        expect(yield* fs.readFileString(tracked)).toBe("tracked setup edit");
+    }
+  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
+effectIt.effect.each([
+  { share: "open", checkout: "missing", blocked: true },
+  { share: "closed", checkout: "setup pending", blocked: true },
+  { share: "closed", checkout: "replacement receipt", blocked: false },
+  { share: "open", checkout: "intact", blocked: false },
+  { share: "unsupported", checkout: "missing", blocked: true },
+] as const)(
+  "keeps worktree startup read-only for $checkout when the guest link is $share",
+  ({ share, checkout, blocked }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-read-only-turn-" }),
+      );
+      const worktreesDir = path.join(root, "worktrees");
+      const worktreePath = path.join(worktreesDir, "project", "checkout");
+      const directory = path.join(root, "state", ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+      const pruneWorktrees = vi.fn(() => Effect.void);
+      const createWorktree = vi.fn(() => Effect.succeed({} as never));
+      const recoverInterruptedWorktree = vi.fn(() => Effect.void);
+      const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        fileSystem: fs,
+        worktreesDir,
+        worktreePath,
+        nativeTurn: true,
+        gitWorkflowMock: {
+          pruneWorktrees,
+          createWorktree,
+          recoverInterruptedWorktree,
+          listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
+          currentBranch: () => Effect.succeed("feature/restore"),
+        },
+        runSetup,
+      });
+      const projection = harness.projection();
+      if (checkout === "missing") {
+        yield* fs.makeDirectory(path.dirname(worktreePath), { recursive: true });
+      } else {
+        yield* fs.makeDirectory(worktreePath, { recursive: true });
+      }
+      const receipt = path.join(directory, worktreeReleaseName(worktreePath));
+      const marker =
+        checkout === "setup pending"
+          ? receipt + ".setup"
+          : checkout === "replacement receipt"
+            ? receipt + ".released"
+            : null;
+      const contents = JSON.stringify({
+        threadId: checkout === "replacement receipt" ? "former-owner" : projection.thread.id,
+        runId: "finished",
+        worktreePath,
+        branch: checkout === "replacement receipt" ? "old-branch" : projection.thread.branch,
+        durableRef: "refs/heads/main",
+        head: "1".repeat(40),
+        identity: "1/2/3/4",
+      });
+      if (marker !== null) {
+        yield* fs.makeDirectory(directory, { recursive: true });
+        yield* fs.writeFileString(marker, contents);
+      }
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          guestShare:
+            share === "closed"
+              ? null
+              : {
+                  id: GuestShareId.make("read-only-link"),
+                  host: "example.test",
+                  access: "read-only",
+                  createdAt: "2026-09-04T11:00:00Z",
+                  expiresAt: "2026-09-04T13:00:00Z",
+                  guestName: "Guest",
+                  messages: [],
+                },
+        },
+        runs: projection.runs.map((run) =>
+          share === "closed" ? { ...run, readOnlyGuestShare: true } : run,
+        ),
+      });
+      if (share === "unsupported") {
+        harness.resolveRuntimePolicy.mockReturnValue(
+          Effect.fail(
+            new RuntimePolicy.RuntimePolicyReadOnlyUnsupportedError({
+              threadId: projection.thread.id,
+              providerInstanceId: harness.newInstanceId,
+            }),
+          ),
+        );
+      }
+
+      yield* harness.startWithRetry;
+
+      expect(pruneWorktrees).not.toHaveBeenCalled();
+      expect(createWorktree).not.toHaveBeenCalled();
+      if (checkout === "replacement receipt") {
+        expect(recoverInterruptedWorktree.mock.calls).toEqual([
+          [
+            worktreePath,
+            expect.any(String),
+            projection.thread.branch,
+            { replacementOf: "1/2/3/4" },
+          ],
+        ]);
+      } else {
+        expect(recoverInterruptedWorktree).not.toHaveBeenCalled();
+      }
+      expect(runSetup).not.toHaveBeenCalled();
+      if (marker !== null) expect(yield* fs.readFileString(marker)).toBe(contents);
+      if (blocked) {
+        expect(harness.startTurn).not.toHaveBeenCalled();
+        expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+        expect(harness.projection().turnItems.at(-1)).toMatchObject(
+          share === "unsupported"
+            ? { title: "Provider cannot run read-only" }
+            : {
+                failure: {
+                  class: "permission_error",
+                  message: expect.stringContaining("read-only"),
+                },
+              },
+        );
+      } else {
+        expect(harness.startTurn).toHaveBeenCalledOnce();
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect.each([
+  { author: "owner on web", source: "web", retry: true },
+  { author: "owner on mobile", source: "mobile", retry: true },
+  { author: "approved guest", source: "web", retry: false },
+  { author: "server follow-up", source: "server", retry: false },
+  { author: "continuation of existing work", source: "web", retry: false },
+] as const)(
+  "uses only fresh owner input to retry a failed checkout hook ($author)",
+  ({ author, source, retry }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-hook-retry-policy-" }),
+      );
+      const worktreesDir = path.join(root, "worktrees");
+      const worktreePath = path.join(worktreesDir, "project", "checkout");
+      const directory = path.join(root, "state", ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+      yield* fs.makeDirectory(directory, { recursive: true });
+      yield* fs.makeDirectory(worktreePath, { recursive: true });
+      yield* fs.writeFileString(path.join(worktreePath, ".git"), "Git registration fixture");
+      const recoverInterruptedWorktree = vi.fn<
+        GitWorkflow.GitWorkflowService["Service"]["recoverInterruptedWorktree"]
+      >((_cwd, _project, _branch, options) =>
+        options?.followUpAt === undefined
+          ? Effect.fail(
+              new GitCommandError({
+                operation: familyHookOperation,
+                command: "checkout hook",
+                cwd: worktreePath,
+                detail: "The checkout hook needs a new follow-up.",
+              }),
+            )
+          : Effect.void,
+      );
+      const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        fileSystem: fs,
+        worktreesDir,
+        worktreePath,
+        nativeTurn: true,
+        gitWorkflowMock: { recoverInterruptedWorktree },
+        runSetup,
+      });
+      const projection = harness.projection();
+      const receipt = path.join(directory, worktreeReleaseName(worktreePath)) + ".restoring";
+      yield* fs.writeFileString(
+        receipt,
+        JSON.stringify({
+          threadId: projection.thread.id,
+          runId: "finished",
+          worktreePath,
+          branch: projection.thread.branch,
+          durableRef: "refs/heads/main",
+          head: "1".repeat(40),
+          identity: "original",
+        }),
+      );
+      harness.setProjection({
+        ...projection,
+        runs: projection.runs.map((run) =>
+          author === "continuation of existing work" ? { ...run, demandId: null } : run,
+        ),
+        messages: projection.messages.map((message) => ({
+          ...message,
+          creationSource: source,
+          ...(author === "approved guest"
+            ? {
+                context: {
+                  version: 1 as const,
+                  records: [],
+                  guest: {
+                    guestMessageId: GuestMessageId.make("guest-message"),
+                    name: "Guest",
+                    text: message.text,
+                  },
+                },
+              }
+            : {}),
+        })),
+      });
+
+      yield* harness.startWithRetry;
+
+      expect(
+        recoverInterruptedWorktree.mock.calls.map(([, , , options]) => options?.followUpAt),
+      ).toEqual([retry ? DateTime.toEpochMillis(projection.messages[0]!.createdAt) : undefined]);
+      expect(runSetup).toHaveBeenCalledTimes(retry ? 1 : 0);
+      expect(harness.startTurn).toHaveBeenCalledTimes(retry ? 1 : 0);
+      expect(yield* fs.exists(receipt)).toBe(!retry);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "holds a damaged release receipt before setup and settles the start without retrying",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-invalid-receipt-" }),
+      );
+      const worktreesDir = path.join(root, "worktrees");
+      const worktreePath = path.join(worktreesDir, "project", "checkout");
+      const directory = path.join(root, "state", ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+      yield* fs.makeDirectory(directory, { recursive: true });
+      yield* fs.makeDirectory(worktreePath, { recursive: true });
+      const file = path.join(directory, worktreeReleaseName(worktreePath));
+      const setup = JSON.stringify({
+        threadId: "thread-native-account-command",
+        runId: "finished",
+        worktreePath,
+        branch: "feature/restore",
+        durableRef: "refs/heads/main",
+        head: "1".repeat(40),
+        identity: "original",
+      });
+      yield* fs.writeFileString(file + ".setup", setup);
+      const marker = file + ".restoring";
+      const invalid = "unrecognized receipt content";
+      yield* fs.writeFileString(marker, invalid);
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        fileSystem: fs,
+        worktreesDir,
+        worktreePath,
+      });
+      yield* harness.startWithRetry;
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      const failure = harness.projection().turnItems.at(-1);
+      expect(failure).toMatchObject({ failure: { message: expect.stringContaining(marker) } });
+      expect(JSON.stringify(failure)).not.toContain(invalid);
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.createWorktree).not.toHaveBeenCalled();
+      expect(yield* fs.readFileString(marker)).toBe(invalid);
+      expect(yield* fs.readFileString(file + ".setup")).toBe(setup);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting run", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+    const root = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-recovered-setup-cancel-" }),
+    );
+    const project = path.join(root, "project");
+    const worktreesDir = path.join(root, "worktrees");
+    const checkout = path.join(worktreesDir, "project", "checkout");
+    const receipts = path.join(root, "state", ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+    const git = (args: string[]) =>
+      driver.execute({ operation: "test.setupCancellation", cwd: project, args });
+    yield* fs.makeDirectory(project);
+    yield* git(["init", "-b", "main"]);
+    yield* git(["config", "user.name", "Test"]);
+    yield* git(["config", "user.email", "test@example.com"]);
+    yield* fs.writeFileString(path.join(project, "tracked"), "base");
+    yield* git(["add", "tracked"]);
+    yield* git(["commit", "-m", "base"]);
+    yield* git(["worktree", "add", "-b", "feature/restore", checkout]);
+    yield* fs.makeDirectory(receipts, { recursive: true });
+    const worktreePath = yield* fs.realPath(checkout);
+    const receipt = path.join(receipts, worktreeReleaseName(worktreePath) + ".setup");
+    yield* fs.writeFileString(
+      receipt,
+      JSON.stringify({
+        threadId: "thread-native-account-command",
+        runId: "finished",
+        worktreePath,
+        branch: "feature/restore",
+        durableRef: "refs/heads/main",
+        identity: "removed checkout",
+        head: "1".repeat(40),
+      }),
+    );
+    const cancel = vi.fn();
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      fileSystem: fs,
+      worktreesDir,
+      worktreePath,
+      workspaceRoot: project,
+      gitWorkflow,
+      runSetup: () =>
+        Effect.succeed({
+          status: "started",
+          scriptId: "install",
+          scriptName: "Install",
+          scriptCommand: "install",
+          terminalId: "setup-install",
+          cwd: worktreePath,
+          async: false,
+          completion: Effect.never,
+          cancel: Effect.sync(cancel),
+        }),
+    });
+    yield* harness.withRuntime(
+      Effect.gen(function* () {
+        const starter = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+        const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+        const { thread, runs } = harness.projection();
+        const start = yield* starter
+          .start({ threadId: thread.id, runId: runs[0]!.id, willRetry: true })
+          .pipe(Effect.forkScoped);
+        yield* tracker.stream(thread.id).pipe(
+          Stream.filter((snapshot) => snapshot?.setupScript != null),
+          Stream.runHead,
+        );
+        expect(yield* tracker.cancel(thread.id)).toBe(true);
+        yield* Fiber.join(start);
+        expect(cancel).toHaveBeenCalledOnce();
+        expect((yield* tracker.get(thread.id))?.phase).toBe("cancelled");
+        expect(harness.projection().runs.at(-1)?.status).toBe("cancelled");
+        expect(harness.open).not.toHaveBeenCalled();
+        expect(yield* fs.exists(receipt)).toBe(true);
+        expect(yield* fs.exists(worktreePath)).toBe(true);
+      }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
 );
 
 effectIt.effect(
@@ -3390,16 +5124,23 @@ effectIt.effect("does not resume a continuation stopped while recovery was in fl
 );
 
 effectIt.effect.each(["cleanup-first", "startup-first"])(
-  "coordinates provider startup with %s",
+  "coordinates provider startup with %s across stored and canonical checkout paths",
   (order) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-start-" });
+      const temp = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-start-" });
+      const managed = path.join(yield* fileSystem.realPath(temp), "managed");
+      yield* fileSystem.makeDirectory(managed);
+      const workspaceRoot = path.join(temp, "saved-managed");
+      yield* linkDirectory(managed, workspaceRoot);
       const worktreePath = path.join(workspaceRoot, "project", "worktree");
+      const canonical = path.join(managed, "project", "worktree");
       yield* fileSystem.makeDirectory(path.join(worktreePath, ".git"), { recursive: true });
       const release = yield* Deferred.make<void>();
       const openEntered = yield* Deferred.make<void>();
+      const cleanupHeld = yield* Deferred.make<void>();
+      const startupRequested = yield* Deferred.make<void>();
       const harness = makeLocalCommandHarness({
         text: "Continue",
         worktreePath,
@@ -3407,11 +5148,12 @@ effectIt.effect.each(["cleanup-first", "startup-first"])(
         fileSystem,
         failReadsAfterRunning: true,
       });
-      harness.createWorktree.mockImplementation(() =>
-        fileSystem
+      harness.createWorktree.mockImplementation(({ path: savedPath }) => {
+        expect(savedPath).toBe(worktreePath);
+        return fileSystem
           .makeDirectory(path.join(worktreePath, ".git"), { recursive: true })
-          .pipe(Effect.as({} as never), Effect.orDie),
-      );
+          .pipe(Effect.as({} as never), Effect.orDie);
+      });
       const open = harness.open.getMockImplementation()!;
       harness.open.mockImplementation(() =>
         Effect.gen(function* () {
@@ -3422,24 +5164,42 @@ effectIt.effect.each(["cleanup-first", "startup-first"])(
         }),
       );
       let cleanupEntered = false;
+      let cleanupFinished = false;
+      if (order === "cleanup-first") {
+        harness.getThreadRecords.mockImplementationOnce(() =>
+          Deferred.succeed(startupRequested, undefined).pipe(Effect.as(harness.projection())),
+        );
+        const read = harness.getTurnStartContext.getMockImplementation()!;
+        harness.getTurnStartContext.mockImplementation(() => {
+          expect(cleanupFinished).toBe(true);
+          return read();
+        });
+      }
       const cleanupEffect = withWorkspaceLease(
-        worktreePath,
+        canonical,
         Effect.gen(function* () {
           cleanupEntered = true;
-          if (order === "cleanup-first") yield* Deferred.await(release);
-          else {
+          if (order === "startup-first") {
             expect(harness.projection().providerSessions).toHaveLength(1);
             expect(harness.projection().runs.at(-1)?.status).toBe("running");
           }
-          yield* fileSystem.remove(worktreePath, { recursive: true, force: true });
+          // Both the leaf and the project directory can disappear before a family follow-up begins.
+          yield* fileSystem.remove(path.dirname(canonical), { recursive: true });
+          yield* Deferred.succeed(cleanupHeld, undefined);
+          if (order === "cleanup-first") yield* Deferred.await(release);
+          cleanupFinished = true;
         }),
       );
       const cleanup =
         order === "cleanup-first"
           ? yield* cleanupEffect.pipe(Effect.forkChild({ startImmediately: true }))
           : undefined;
+      if (cleanup) yield* Deferred.await(cleanupHeld);
       const startup = yield* harness.start.pipe(Effect.forkChild({ startImmediately: true }));
-      if (order === "cleanup-first") expect(harness.open).not.toHaveBeenCalled();
+      if (order === "cleanup-first") {
+        yield* Deferred.await(startupRequested);
+        expect(harness.open).not.toHaveBeenCalled();
+      }
       if (order === "startup-first") yield* Deferred.await(openEntered);
       const laterCleanup =
         order === "startup-first"
@@ -3577,9 +5337,12 @@ effectIt.effect("reads current startup state after waiting for the workspace lea
     );
     // The service keys its lease by the resolved path, which gains a drive letter on Windows.
     const resolvedPath = (yield* Path.Path).resolve(worktreePath);
-    const holder = yield* withWorkspaceLease(resolvedPath, Deferred.await(release)).pipe(
-      Effect.forkChild({ startImmediately: true }),
-    );
+    const holderEntered = yield* Deferred.make<void>();
+    const holder = yield* withWorkspaceLease(
+      resolvedPath,
+      Deferred.succeed(holderEntered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+    ).pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Deferred.await(holderEntered);
     const startup = yield* harness.start.pipe(Effect.forkChild({ startImmediately: true }));
     yield* Deferred.await(readEntered);
     expect(harness.getTurnStartContext).not.toHaveBeenCalled();
@@ -5293,8 +7056,12 @@ function makeUsageLimitFailoverHarness(input: {
           turnCompleted: () => Effect.void,
           runSettled: () => Effect.void,
         }),
+        WorktreeSetupTracker.layer,
         Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
           runForThread: () => Effect.succeed({ status: "no-script" }),
+        }),
+        Layer.mock(TerminalManager.TerminalManager)({
+          activeWorkspaces: Effect.succeed([]),
         }),
         Layer.mock(ThreadWorktreeRestore)({ takeRecreated: () => Effect.undefined }),
         Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
@@ -6058,4 +7825,289 @@ effectIt.effect(
         expect.objectContaining({ background: true }),
       );
     }),
+);
+
+effectIt.effect.each(["terminal", "command", "process start"] as const)(
+  "blocks Windows staged setup deletion during turn start when %s is active inside the stage",
+  (blocker) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-turn-stage-admit-" }),
+      );
+      const workspaceRoot = path.join(root, "repo");
+      const worktreesDir = path.join(root, "worktrees");
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const oldBranch = "feature/restore";
+      const git = (cwd: string, args: string[]) =>
+        driver.execute({ operation: "test.stageAdmit", cwd, args });
+      yield* fs.makeDirectory(workspaceRoot);
+      yield* git(workspaceRoot, ["init", "-b", "main"]);
+      yield* git(workspaceRoot, ["config", "user.name", "Test"]);
+      yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
+      yield* fs.writeFileString(path.join(workspaceRoot, "tracked"), "original");
+      yield* fs.writeFileString(path.join(workspaceRoot, ".gitignore"), ".t3/\nnode_modules/\n");
+      yield* git(workspaceRoot, ["add", "."]);
+      yield* git(workspaceRoot, ["commit", "-m", "base"]);
+      yield* git(workspaceRoot, ["worktree", "add", "-b", oldBranch, worktreePath]);
+      const marker = "83c3b572-0640-4e21-bdc7-c24f84a7830c\n";
+      yield* fs.makeDirectory(path.join(worktreePath, ".t3"));
+      yield* fs.writeFileString(path.join(worktreePath, ".t3", "setup-done"), marker);
+      yield* fs.makeDirectory(path.join(worktreePath, "node_modules"));
+      yield* fs.writeFileString(path.join(worktreePath, "node_modules", "installed.js"), "module");
+      const admin = gitOutputLine(
+        (yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"])).stdout,
+      );
+      const head = gitOutputLine((yield* git(worktreePath, ["rev-parse", "HEAD"])).stdout);
+      yield* Effect.promise(async (signal) =>
+        writeSetupProof(admin, path.join(admin, "pending-setup"), {
+          root: await NodeFSP.realpath(workspaceRoot),
+          checkout: setupFileStamp(
+            await NodeFSP.lstat(path.join(worktreePath, ".git"), { bigint: true }),
+          ),
+          head,
+          marker,
+          ...(await sealSetupTrees(worktreePath, ["node_modules"], signal)),
+          markerMetadataV1: await sealSetupMarkers(worktreePath, "setup-done", signal),
+          links: [],
+        }),
+      );
+      const stage = windowsRemovalStage(worktreePath);
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        nativeTurn: true,
+        workspaceRoot,
+        worktreesDir,
+        worktreePath,
+        fileSystem: fs,
+        gitWorkflow,
+        runSetup: () => Effect.succeed({ status: "no-script" as const }),
+        ...(blocker === "terminal"
+          ? { activeTerminalWorkspaces: [path.join(stage, "node_modules")] }
+          : {}),
+        ...(blocker === "command" ? { activeCommandCwds: [path.join(stage, "node_modules")] } : {}),
+      });
+      const { file } = yield* queueWorktreeRelease({
+        threadId: harness.projection().thread.id,
+        runId: "finished",
+        worktreePath,
+        durableRef: "refs/heads/main",
+        stateDir: path.join(root, "state"),
+      });
+      const contents = yield* fs.readFileString(file);
+      const release = yield* decodeReleaseRequest(contents);
+      const receipt = file + ".releasing";
+      yield* fs.rename(file, receipt);
+      const operation = "test.stageAdmit.prepare";
+      const prepared = yield* prepareLinkedWorktreeRemoval({
+        operation,
+        cwd: workspaceRoot,
+        worktreePath,
+        force: false,
+        release: { ...release, setupReceiptHash: releaseDigest(contents) },
+        execute: driver.execute,
+        run: (args) => driver.execute({ operation, cwd: workspaceRoot, args }),
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          remove: (target, options) =>
+            target === path.join(stage, "node_modules", "installed.js")
+              ? fs.remove(path.join(target, "locked"))
+              : fs.remove(target, options),
+        }),
+      );
+      yield* Effect.flip(prepared);
+      expect(yield* fs.exists(path.join(stage, "node_modules", "installed.js"))).toBe(true);
+
+      const startTurnOnWin = harness.start.pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+      );
+      if (blocker === "process start") {
+        const started = yield* Deferred.make<void>();
+        const done = yield* Deferred.make<void>();
+        const fiber = yield* withWorkspaceProcessStart(
+          Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(done))),
+          [path.join(stage, "node_modules")],
+        ).pipe(Effect.provideService(HostProcess.Platform, "win32"), Effect.forkScoped);
+        yield* Deferred.await(started);
+        yield* startTurnOnWin;
+        yield* Deferred.succeed(done, undefined);
+        yield* Fiber.join(fiber);
+      } else {
+        yield* startTurnOnWin;
+      }
+
+      expect(harness.open).toHaveBeenCalledTimes(0);
+      expect(harness.startTurn).toHaveBeenCalledTimes(0);
+      expect(harness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          status: "failed",
+          title: "Couldn't recreate thread workspace",
+          failure: {
+            message: `Worktree removal was interrupted at ${worktreePath}. The existing checkout must be inspected before this thread can start.`,
+          },
+        },
+      ]);
+      expect(yield* fs.exists(path.join(stage, "node_modules", "installed.js"))).toBe(true);
+      expect(yield* fs.readFileString(receipt)).toBe(contents);
+
+      // Once the active blocker clears, a fresh turn start finishes the staged Windows removal.
+      const unblocked = makeLocalCommandHarness({
+        text: "Continue",
+        nativeTurn: true,
+        workspaceRoot,
+        worktreesDir,
+        worktreePath,
+        fileSystem: fs,
+        gitWorkflow,
+        runSetup: () => Effect.succeed({ status: "no-script" as const }),
+      });
+      yield* unblocked.start.pipe(Effect.provideService(HostProcess.Platform, "win32"));
+      expect(unblocked.open).toHaveBeenCalledTimes(1);
+      expect(unblocked.startTurn).toHaveBeenCalledTimes(1);
+      expect(yield* fs.exists(stage)).toBe(false);
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.scoped,
+      Effect.provide(layerRealGit),
+    ),
+);
+
+effectIt.effect(
+  "recovers a missing registered checkout while a different sibling is staged unpinned on Windows",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-turn-prune-pin-" });
+      const workspaceRoot = path.join(root, "repo");
+      const worktreesDir = path.join(root, "worktrees");
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const sibling = path.join(worktreesDir, "project", "sibling");
+      const git = (cwd: string, args: string[]) =>
+        driver.execute({ operation: "test.prunePin", cwd, args });
+      yield* fs.makeDirectory(workspaceRoot);
+      yield* git(workspaceRoot, ["init", "-b", "main"]);
+      yield* git(workspaceRoot, ["config", "user.name", "Test"]);
+      yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
+      yield* fs.writeFileString(path.join(workspaceRoot, "tracked"), "original");
+      yield* git(workspaceRoot, ["add", "."]);
+      yield* git(workspaceRoot, ["commit", "-m", "base"]);
+      yield* git(workspaceRoot, ["worktree", "add", "-b", "feature/restore", worktreePath]);
+      yield* git(workspaceRoot, ["worktree", "add", "-b", "sibling", sibling]);
+
+      // Delete A on disk while still registered; stage B unpinned.
+      yield* fs.remove(worktreePath, { recursive: true });
+      yield* fs.rename(sibling, windowsRemovalStage(sibling));
+
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        nativeTurn: true,
+        workspaceRoot,
+        worktreesDir,
+        worktreePath,
+        fileSystem: fs,
+        gitWorkflow,
+      });
+      yield* harness.start.pipe(Effect.provideService(HostProcess.Platform, "win32"));
+
+      expect(harness.open).toHaveBeenCalledTimes(1);
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      expect(yield* fs.exists(worktreePath)).toBe(true);
+      const registered = (yield* git(workspaceRoot, ["worktree", "list", "--porcelain"])).stdout;
+      expect(registered).toContain("branch refs/heads/feature/restore");
+      expect(registered).toContain("branch refs/heads/sibling");
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.scoped,
+      Effect.provide(layerRealGit),
+    ),
+);
+
+effectIt.effect(
+  "restores a released checkout from a checked-out project branch starting with '(' instead of origin/HEAD",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-turn-paren-branch-" });
+      const remoteRoot = path.join(root, "remote.git");
+      const workspaceRoot = path.join(root, "repo");
+      const worktreesDir = path.join(root, "worktrees");
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const oldBranch = "feature/restore";
+      const git = (cwd: string, args: string[]) =>
+        driver.execute({ operation: "test.parenBranch", cwd, args });
+
+      yield* fs.makeDirectory(remoteRoot);
+      yield* git(remoteRoot, ["init", "--bare", "-b", "main"]);
+      yield* fs.makeDirectory(workspaceRoot);
+      yield* git(workspaceRoot, ["init", "-b", "main"]);
+      yield* git(workspaceRoot, ["config", "user.name", "Test"]);
+      yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
+      yield* fs.writeFileString(path.join(workspaceRoot, "base.txt"), "delivered\n");
+      yield* git(workspaceRoot, ["add", "."]);
+      yield* git(workspaceRoot, ["commit", "-m", "delivered"]);
+      yield* git(workspaceRoot, ["remote", "add", "origin", remoteRoot]);
+      yield* git(workspaceRoot, ["push", "-u", "origin", "main"]);
+      yield* git(workspaceRoot, ["remote", "set-head", "origin", "main"]);
+
+      // Create worktree at delivered commit, then advance origin/main and local (release) differently.
+      yield* git(workspaceRoot, ["worktree", "add", "-b", oldBranch, worktreePath]);
+      yield* git(workspaceRoot, ["checkout", "-b", "(release)"]);
+      yield* fs.writeFileString(path.join(workspaceRoot, "tip.txt"), "from local (release)\n");
+      yield* git(workspaceRoot, ["add", "tip.txt"]);
+      yield* git(workspaceRoot, ["commit", "-m", "local paren branch tip"]);
+      const localParenTip = gitOutputLine(
+        (yield* git(workspaceRoot, ["rev-parse", "HEAD"])).stdout,
+      );
+
+      // Advance origin/main to a distinct commit that also contains the delivered commit.
+      yield* git(workspaceRoot, ["checkout", "main"]);
+      yield* fs.writeFileString(path.join(workspaceRoot, "tip.txt"), "from origin main\n");
+      yield* git(workspaceRoot, ["add", "tip.txt"]);
+      yield* git(workspaceRoot, ["commit", "-m", "origin main tip"]);
+      yield* git(workspaceRoot, ["push", "origin", "main"]);
+      yield* git(workspaceRoot, ["checkout", "(release)"]);
+
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        nativeTurn: true,
+        workspaceRoot,
+        worktreesDir,
+        worktreePath,
+        fileSystem: fs,
+        gitWorkflow,
+        runSetup: vi.fn(() => Effect.succeed({ status: "no-script" as const })),
+      });
+      const { file } = yield* queueWorktreeRelease({
+        threadId: harness.projection().thread.id,
+        runId: "finished",
+        worktreePath,
+        durableRef: "refs/heads/(release)",
+        stateDir: path.join(root, "state"),
+      });
+      yield* fs.rename(file, file + ".released");
+      yield* git(workspaceRoot, ["worktree", "remove", "--force", worktreePath]);
+
+      yield* harness.start;
+
+      expect(harness.open).toHaveBeenCalledTimes(1);
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      expect(gitOutputLine((yield* git(worktreePath, ["rev-parse", "HEAD"])).stdout)).toBe(
+        localParenTip,
+      );
+      expect(yield* fs.readFileString(path.join(worktreePath, "tip.txt"))).toBe(
+        "from local (release)\n",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
 );

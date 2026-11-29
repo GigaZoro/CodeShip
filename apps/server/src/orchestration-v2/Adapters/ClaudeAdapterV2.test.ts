@@ -193,6 +193,8 @@ import {
   PROVIDER_RETRY_BUDGET_MS,
 } from "@t3tools/provider-core/server/failure";
 import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
+import * as ProjectionStore from "../ProjectionStore.ts";
+import { compactionDelegatedTasksNote } from "../RestartBackgroundNote.ts";
 import { compileClaudeModelSelection } from "../../claudeModelOptions.ts";
 import * as ClaudeSettingsCascade from "../../provider/Drivers/ClaudeSettingsCascade.ts";
 
@@ -6231,6 +6233,146 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       assert.equal(harness.getOpenedOptions()?.resume, "cleared-native-session");
     }).pipe(
       Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("restores open delegated tasks and commands after Claude compaction", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const openTask = {
+        demandId: null,
+        id: NodeId.make("node:delegated-task:open-1"),
+        threadId: ThreadId.make("thread-wake"),
+        runId: null,
+        parentNodeId: NodeId.make("node:root"),
+        origin: "app_owned" as const,
+        createdBy: { kind: "agent" as const, label: "claude" },
+        driver: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId: ProviderInstanceId.make("claude"),
+        providerThreadId: null,
+        childThreadId: ThreadId.make("thread:child-open-1"),
+        nativeTaskRef: null,
+        prompt: "Audit routes",
+        title: "Audit routes",
+        model: null,
+        status: "running" as const,
+        result: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+      };
+      const openCommand = {
+        ...openTask,
+        id: NodeId.make("node:delegated-task:cmd-1"),
+        childThreadId: null,
+        title: "Run check:changed",
+        prompt: "vp run check:changed",
+        command: {
+          command: "vp run check:changed",
+          cwd: "/workspace",
+          logPath: "/state/logs/commands/1/output.log",
+          timeoutMinutes: 30,
+        },
+      };
+      const finishedTask = {
+        ...openTask,
+        id: NodeId.make("node:delegated-task:done-1"),
+        childThreadId: ThreadId.make("thread:child-done-1"),
+        title: "Already done",
+        status: "completed" as const,
+        completedAt: now,
+      };
+      const nativeTask = {
+        ...openTask,
+        id: NodeId.make("node:native-task:1"),
+        origin: "provider_native" as const,
+        title: "Native helper",
+      };
+      let subagents = [finishedTask, openTask, openCommand, nativeTask];
+      const projectionsLayer = Layer.mock(ProjectionStore.ProjectionStoreV2)({
+        getThreadRecords: () => Effect.succeed({ subagents } as never),
+      });
+
+      const brief = "Auto: coordinate as Opus.";
+      const harness = yield* makeWakeHarness.pipe(Effect.provide(projectionsLayer));
+      const sessionStart = (source: "compact" | "startup", agentId?: string) =>
+        Effect.promise(() =>
+          Promise.all(
+            (harness.getOpenedOptions()?.hooks?.SessionStart ?? [])
+              .filter((matcher) => matcher.matcher === undefined || matcher.matcher === source)
+              .flatMap((matcher) =>
+                matcher.hooks.map((hook) =>
+                  hook(
+                    {
+                      hook_event_name: "SessionStart",
+                      source,
+                      ...(agentId === undefined
+                        ? {}
+                        : { agent_id: agentId, agent_type: "general-purpose" }),
+                      session_id: WAKE_NATIVE_SESSION,
+                      transcript_path: "/transcript.jsonl",
+                      cwd: "/workspace",
+                    },
+                    undefined,
+                    { signal: new AbortController().signal },
+                  ),
+                ),
+              ),
+          ),
+        );
+      const turnInput = makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now,
+        attemptId: RunAttemptId.make("open-tasks-compaction-0"),
+        text: "Continue",
+        attachments: [],
+      });
+      yield* harness.runtime.startTurn({ ...turnInput, autoModeInstructions: brief });
+      const expectedNote = compactionDelegatedTasksNote([openTask, openCommand])!;
+      assert.deepEqual(yield* sessionStart("compact"), [
+        {
+          hookSpecificOutput: {
+            hookEventName: "SessionStart",
+            additionalContext: `<t3_auto_mode>\n${brief}\n</t3_auto_mode>\n\n${expectedNote}`,
+          },
+        },
+      ]);
+      // Subagent compaction never receives parent open tasks.
+      assert.deepEqual(yield* sessionStart("compact", "agent-1"), [{}]);
+
+      yield* harness.offerAndWait(
+        makeResultFrame({ uuid: "open-tasks-compaction-result-0", result: "Done" }),
+      );
+      yield* Queue.take(harness.terminalReceipts);
+
+      // Without an Auto brief, open delegated tasks and commands are still restored.
+      yield* harness.runtime.startTurn({
+        ...turnInput,
+        attemptId: RunAttemptId.make("open-tasks-compaction-1"),
+        providerTurnOrdinal: 2,
+      });
+      assert.deepEqual(yield* sessionStart("compact"), [
+        {
+          hookSpecificOutput: {
+            hookEventName: "SessionStart",
+            additionalContext: expectedNote,
+          },
+        },
+      ]);
+
+      // Once every task finishes, compaction injects nothing.
+      subagents = [finishedTask, nativeTask];
+      assert.deepEqual(yield* sessionStart("compact"), [{}]);
+    }).pipe(
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,

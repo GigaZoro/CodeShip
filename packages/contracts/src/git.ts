@@ -1,8 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
-  GitRefName,
   ForwardCompatibleOptional,
+  GitRefName,
   NonNegativeInt,
   PositiveInt,
   ProjectId,
@@ -286,7 +286,7 @@ export type VcsStatusResult = typeof VcsStatusResult.Type;
 
 /** Work in a checkout that the default branch does not have yet. Zero counts outside a repository. */
 export const VcsUnmergedWorkResult = Schema.Struct({
-  refName: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  refName: Schema.NullOr(GitRefName),
   /** Uncommitted and untracked files. */
   changedFileCount: NonNegativeInt,
   /** Commits missing from the default branch; zero once the branch's pull request merged. */
@@ -403,6 +403,7 @@ export const GitCommandFailureReason = Schema.Literals([
   "ref_not_found",
   "remote_unreachable",
   "tag_would_be_clobbered",
+  "worktree_registration_incomplete",
 ]);
 export type GitCommandFailureReason = typeof GitCommandFailureReason.Type;
 

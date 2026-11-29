@@ -372,6 +372,7 @@ test("the CLI continues with main's copy of the script after it rebases before t
       "git-history.cjs",
       "release-notes.cjs",
       "landing-record.cjs",
+      "windows-check.cjs",
     ]) {
       fs.copyFileSync(path.join(__dirname, file), path.join(scripts, file));
     }
@@ -770,6 +771,171 @@ test("a lander stops when its checkout is switched while it fetches a main that 
     });
     assert.equal(result.status, "head-moved");
     assert.equal(git(origin, "rev-parse", "main"), git(racer, "rev-parse", "HEAD"));
+    assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("land pushes to a temporary ref, runs Windows check alongside local check, refuses push on failure, and deletes the temporary ref", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const lander = clone("lander");
+    const base = git(origin, "rev-parse", "main");
+    commit(lander, "feature.txt");
+    const tip = git(lander, "rev-parse", "HEAD");
+
+    // 1. Failing Windows check refuses push to main, even when local check passes, and deletes the temp ref.
+    let sawTempRefOnOrigin = false;
+    let ranInParallel = false;
+    let markWinStarted;
+    const winStarted = new Promise((resolve) => {
+      markWinStarted = resolve;
+    });
+    let releaseWin;
+    const winGate = new Promise((resolve) => {
+      releaseWin = resolve;
+    });
+    let localFinished = false;
+    const reports = [];
+    const failed = await land({
+      cwd: lander,
+      remote: origin,
+      report: (msg) => reports.push(msg),
+      check: async () => {
+        await winStarted;
+        localFinished = true;
+        releaseWin();
+        return true;
+      },
+      windowsCheck: async ({ commit: checkedCommit, base: checkedBase, ref }) => {
+        assert.equal(checkedCommit, tip);
+        assert.equal(checkedBase, base);
+        assert.match(ref, /^refs\/heads\/landing-win-check\//);
+        sawTempRefOnOrigin = git(origin, "rev-parse", ref) === tip;
+        if (!localFinished) ranInParallel = true;
+        markWinStarted();
+        await winGate;
+        return {
+          status: "failed",
+          url: "https://github.com/example/app/actions/runs/99",
+          conclusion: "failure",
+          failures: ["scripts/foo.test.ts:1 failed on Windows"],
+        };
+      },
+    });
+    assert.equal(failed.status, "windows-check-failed");
+    assert.equal(
+      sawTempRefOnOrigin,
+      true,
+      "temporary ref must hold tip on origin while Windows check runs",
+    );
+    assert.equal(ranInParallel, true, "Windows check must run alongside local check");
+    assert.equal(
+      git(origin, "rev-parse", "main"),
+      base,
+      "failing Windows check must refuse push to main",
+    );
+    assert.equal(
+      git(origin, "for-each-ref", "refs/heads/landing-win-check"),
+      "",
+      "temporary ref must be deleted after failure",
+    );
+    assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
+    assert.ok(reports.some((line) => line.includes("Windows check:changed did not pass")));
+
+    // 2. Passing Windows check waits before pushing main, then pushes main and deletes the temp ref.
+    let markLocalDone;
+    const localDone = new Promise((resolve) => {
+      markLocalDone = resolve;
+    });
+    let winResolved = false;
+    let mainAtWinCheck = null;
+    const passed = await land({
+      cwd: lander,
+      remote: origin,
+      check: () => {
+        markLocalDone();
+        return true;
+      },
+      windowsCheck: async ({ commit: checkedCommit, base: checkedBase, ref }) => {
+        assert.equal(checkedCommit, tip);
+        assert.equal(checkedBase, base);
+        assert.equal(git(origin, "rev-parse", ref), tip);
+        await localDone;
+        mainAtWinCheck = git(origin, "rev-parse", "main");
+        winResolved = true;
+        return { status: "passed", url: "https://github.com/example/app/actions/runs/100" };
+      },
+    });
+    assert.equal(passed.status, "landed");
+    assert.equal(winResolved, true);
+    assert.equal(mainAtWinCheck, base, "push to main must wait until Windows check finishes");
+    assert.equal(git(origin, "rev-parse", "main"), tip);
+    assert.equal(
+      git(origin, "for-each-ref", "refs/heads/landing-win-check"),
+      "",
+      "temporary ref must be deleted after pass",
+    );
+    assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("land re-runs Windows check under the turn after an under-turn rebase and refuses push if the rebased tree fails on Windows", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const lander = clone("lander");
+    const racer = clone("racer");
+    const firstBase = git(origin, "rev-parse", "main");
+    commit(lander, "mine.txt");
+    let racedBase = null;
+    const winCalls = [];
+    const result = await land({
+      cwd: lander,
+      remote: origin,
+      check: (turn) => {
+        if (turn === null && !racedBase) {
+          // Move main while lander is about to acquire the turn so it must rebase under the turn.
+          commit(racer, "raced.txt");
+          racedBase = git(racer, "rev-parse", "HEAD");
+          git(racer, "push", "-q", "origin", "HEAD:main");
+        }
+        return true;
+      },
+      windowsCheck: async ({ commit: checkedCommit, base: checkedBase, ref }) => {
+        winCalls.push({
+          commit: checkedCommit,
+          base: checkedBase,
+          refPresent: git(origin, "rev-parse", ref) === checkedCommit,
+        });
+        if (checkedBase === firstBase) {
+          return { status: "passed", url: "https://github.com/example/app/actions/runs/101" };
+        }
+        return {
+          status: "failed",
+          url: "https://github.com/example/app/actions/runs/102",
+          conclusion: "failure",
+          failures: ["rebased tree failed on Windows"],
+        };
+      },
+    });
+    assert.equal(result.status, "windows-check-failed");
+    assert.equal(
+      winCalls.length,
+      2,
+      "must re-run Windows check for the new rebased tree under the turn",
+    );
+    assert.equal(winCalls[1].base, racedBase);
+    assert.equal(winCalls[1].refPresent, true);
+    assert.notEqual(winCalls[1].commit, winCalls[0].commit);
+    assert.equal(
+      git(origin, "rev-parse", "main"),
+      racedBase,
+      "failing under-turn Windows check must refuse push",
+    );
+    assert.equal(git(origin, "for-each-ref", "refs/heads/landing-win-check"), "");
     assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

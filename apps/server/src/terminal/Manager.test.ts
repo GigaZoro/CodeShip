@@ -646,7 +646,7 @@ it.layer(
                       Effect.sync(() => {
                         assert.equal(ptyAdapter.spawnInputs.length, 1);
                       }),
-                    ).pipe(Effect.forkChild({ startImmediately: true }));
+                    ).pipe(Effect.orDie, Effect.forkChild({ startImmediately: true }));
                     yield* Deferred.succeed(cleanupQueued, cleanup);
                     return {} as never;
                   }),

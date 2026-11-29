@@ -345,6 +345,7 @@ test(
         "lease-queue.cjs",
         "process-tree.cjs",
         "release-notes.cjs",
+        "windows-check.cjs",
       ]) {
         fs.copyFileSync(path.join(__dirname, scriptFile), path.join(scriptsDir, scriptFile));
       }

@@ -26,7 +26,7 @@ export function parseRemoteRefWithRemoteNames(
 
   for (const remoteName of remoteNames) {
     const remotePrefix = `${remoteName}/`;
-    if (!trimmedRef.startsWith(remotePrefix)) {
+    if (!ref.startsWith(remotePrefix)) {
       continue;
     }
     const branchName = trimmedRef.slice(remotePrefix.length);
@@ -34,7 +34,7 @@ export function parseRemoteRefWithRemoteNames(
       return null;
     }
     return {
-      remoteRef: trimmedRef,
+      remoteRef: ref,
       remoteName,
       branchName,
     };
@@ -55,19 +55,19 @@ export function extractBranchNameFromRemoteRef(
     return "";
   }
 
-  if (normalized.startsWith("refs/remotes/")) {
-    return extractBranchNameFromRemoteRef(normalized.slice("refs/remotes/".length), options);
+  if (ref.startsWith("refs/remotes/")) {
+    return extractBranchNameFromRemoteRef(ref.slice("refs/remotes/".length), options);
   }
 
   const remoteNames = options?.remoteName ? [options.remoteName] : (options?.remoteNames ?? []);
-  const parsedRemoteRef = parseRemoteRefWithRemoteNames(normalized, remoteNames);
+  const parsedRemoteRef = parseRemoteRefWithRemoteNames(ref, remoteNames);
   if (parsedRemoteRef) {
     return parsedRemoteRef.branchName;
   }
 
-  const firstSlash = normalized.indexOf("/");
+  const firstSlash = ref.indexOf("/");
   if (firstSlash === -1) {
-    return normalized;
+    return ref;
   }
   return normalized.slice(firstSlash + 1);
 }

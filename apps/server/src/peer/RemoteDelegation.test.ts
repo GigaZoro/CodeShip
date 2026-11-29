@@ -51,6 +51,7 @@ import * as Schema from "effect/Schema";
 import { McpSchema, McpServer, Toolkit } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
+import { resultFingerprint } from "../orchestration-v2/taskResultReadEvidence.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as ProjectHandlers from "../mcp/toolkits/project/handlers.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
@@ -1435,6 +1436,8 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
       expect(acknowledged.subagents[0]?.completionDelivery).toEqual({
         state: "acknowledged",
         observedByRunId: parentRunId,
+        observedAt: expect.any(String),
+        resultFingerprint: resultFingerprint("All 412 tests pass on the box."),
       });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -1542,9 +1545,10 @@ it.effect.each(["no active parent run", "a newer run owned by another provider"]
         const acknowledged = yield* a.projections.getThreadRecords(parentThreadId, ["subagents"], {
           subagentIds: [delegated.taskId],
         });
+        // A superseded provider run must not acknowledge or consume the result for a newer run owned by another provider.
         expect(acknowledged.subagents[0]?.completionDelivery).toEqual({
-          state: "acknowledged",
-          observedByRunId: parentRunId,
+          state: "claimed",
+          observedByRunId: null,
         });
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),

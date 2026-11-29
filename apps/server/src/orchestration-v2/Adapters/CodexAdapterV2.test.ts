@@ -91,6 +91,8 @@ import * as ModelManifest from "../../provider/ModelManifest.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
+import * as ProjectionStore from "../ProjectionStore.ts";
+import { compactionDelegatedTasksNote } from "../RestartBackgroundNote.ts";
 import type { DetachedStdioHandle } from "../../sessionHost/DetachedStdioHandle.ts";
 import * as SessionHostService from "../../sessionHost/SessionHostService.ts";
 import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
@@ -5759,6 +5761,202 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "restores open delegated tasks and commands after Codex compaction, omitting them for subagents",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const nativeThreadId = "open-tasks-thread";
+          const nativeTurnId = "open-tasks-turn";
+          const childNativeThreadId = "open-tasks-subagent-thread";
+          const childNativeTurnId = "open-tasks-subagent-turn";
+          const openTask: OrchestrationV2Subagent = {
+            demandId: null,
+            id: NodeId.make("node:delegated-task:codex-open-1"),
+            threadId: ThreadId.make("thread-codex-open-tasks"),
+            runId: null,
+            parentNodeId: NodeId.make("node:root"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            providerThreadId: null,
+            childThreadId: ThreadId.make("thread:codex-child-open-1"),
+            nativeTaskRef: null,
+            prompt: "Check migration",
+            title: "Check migration",
+            model: null,
+            status: "running",
+            result: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+          };
+          const openCommand: OrchestrationV2Subagent = {
+            ...openTask,
+            id: NodeId.make("node:delegated-task:codex-cmd-1"),
+            childThreadId: null,
+            title: "Run tests",
+            prompt: "vp test",
+            command: {
+              command: "vp test",
+              cwd: "/workspace",
+              logPath: "/state/logs/commands/2/output.log",
+              timeoutMinutes: 30,
+            },
+          };
+          const finishedTask: OrchestrationV2Subagent = {
+            ...openTask,
+            id: NodeId.make("node:delegated-task:codex-done-1"),
+            childThreadId: ThreadId.make("thread:codex-child-done-1"),
+            title: "Finished task",
+            status: "completed",
+            completedAt: now,
+          };
+          const nativeTask: OrchestrationV2Subagent = {
+            ...openTask,
+            id: NodeId.make("node:native-task:codex-1"),
+            origin: "provider_native",
+            title: "Native subagent",
+          };
+          const expectedNote = compactionDelegatedTasksNote([openTask, openCommand])!;
+          const projectionsLayer = Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThreadRecords: () =>
+              Effect.succeed({
+                subagents: [finishedTask, openTask, openCommand, nativeTask],
+              } as never),
+          });
+
+          const transcript = makeCodexReplayTranscript({
+            scenario: "restore-open-delegated-tasks",
+            entries: [
+              ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" }),
+              // Spawn a Codex native subagent and compact it; it must NOT receive parent open tasks.
+              {
+                type: "emit_inbound",
+                label: "subagent started",
+                frame: {
+                  method: "item/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turnId: nativeTurnId,
+                    item: {
+                      type: "subAgentActivity",
+                      id: "call-codex-subagent",
+                      kind: "started",
+                      agentThreadId: childNativeThreadId,
+                      agentPath: "/root/helper",
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "subagent compacted",
+                frame: {
+                  method: "item/completed",
+                  params: {
+                    threadId: childNativeThreadId,
+                    turnId: childNativeTurnId,
+                    item: { type: "contextCompaction", id: "compact-subagent" },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "subagent turn completed",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: childNativeThreadId,
+                    turn: makeCodexReplayTurn({ id: childNativeTurnId, status: "completed" }),
+                  },
+                },
+              },
+              // Now compact the parent thread; even without prior additionalContext, open tasks are injected.
+              {
+                type: "emit_inbound",
+                label: "root compacted",
+                frame: {
+                  method: "item/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turnId: nativeTurnId,
+                    item: { type: "contextCompaction", id: "compact-root" },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "root done",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "restore open tasks",
+                frame: {
+                  id: 4,
+                  method: "thread/inject_items",
+                  params: {
+                    threadId: nativeThreadId,
+                    items: [
+                      {
+                        type: "message",
+                        role: "developer",
+                        content: [
+                          {
+                            type: "input_text",
+                            text: `<t3_open_delegated_tasks>\n${expectedNote}\n</t3_open_delegated_tasks>`,
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
+              { type: "emit_inbound", label: "restored", frame: { id: 4, result: {} } },
+            ],
+          });
+
+          const restoreRequested = yield* Deferred.make<void>();
+          const harness = yield* makeCodexReplayHarness(transcript, undefined, (method) =>
+            method === "thread/inject_items"
+              ? Deferred.succeed(restoreRequested, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ).pipe(Effect.provide(projectionsLayer));
+
+          yield* harness.runtime.startTurn(
+            makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("open-tasks-attempt"),
+              text: "work",
+            }),
+          );
+          yield* harness.firstTerminal;
+          yield* Deferred.await(restoreRequested);
+          assert.equal(harness.terminalEvents()[0]?.status, "completed");
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
   );
 
   it.effect("compacts Codex with the native RPC and completes the compaction turn", () =>

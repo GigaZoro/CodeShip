@@ -668,6 +668,9 @@ to **Uncommitted changes**, which protects tracked edits and untracked files but
 files such as `.env` and build output. **Any local files** also protects ignored files other than
 `node_modules`. **Edited tracked files** protects only tracked edits and allows untracked and
 ignored files to be deleted. Branches and thread history stay; starting another turn recreates the checkout.
+On macOS and Linux, cleanup keeps a checkout when a tracked file or directory has metadata
+that Git cannot restore, such as a resource fork, a custom extended attribute or an access
+control list. This also applies to tracked files inside populated submodules.
 Merge cleanup requires a merged pull request whose commits are included in the remote default
 branch. A squash or rebase merge on GitHub also counts when the pull request targeted the default
 branch and the worktree is still at the pull request's last commit.
@@ -687,23 +690,77 @@ the delivered commits.
 t3 thread release-worktree "$thread_id" --run "$run_id" --worktree "$checkout" --durable-ref refs/remotes/origin/main
 ```
 
+When a root chat shares the exact checkout and branch with its subagents or side chats, pass
+the root chat's IDs. The command records each member and its current run. The root must
+settle after the work finishes. A parent must receive each delegate's result in a
+completed run. An unfinished run or an outstanding delivery keeps the checkout.
+For an older acknowledgement, CodeShip can verify the full result in the original
+`delegate_task` response. If the available records cannot establish which result the
+parent received, read the delegate's final result again from an active parent run and
+let that run finish.
+If membership or a run changes, issue a new request once the family finishes. A member,
+or a new fork or side chat that inherits its checkout, can start the first follow-up.
+
 For a local no-change handoff, use the primary checkout's branch, such as `refs/heads/main`.
 If earlier commits are preserved elsewhere, repeat `--also-durable-ref <full-ref>` for each
 additional local branch, remote-tracking branch or archive ref that covers them.
 
-Ignored files, including `.env` and installed dependencies, normally keep the checkout.
-Add `--save-ignored` to preserve them in a private folder on the server before queuing release.
-The command prints its location. This requires hard-link support and a T3 home on the
-checkout's filesystem. The saved files retain their disk space and stay available until the
-checkout owner removes them. Newly created or replaced files without a matching saved file
-keep the checkout. Tracked changes and ordinary untracked files also keep it.
+For a checkout with verified CodeShip setup, the release command can recreate the verified
+dependencies and environment links. It keeps additional ignored files in a private backup
+and prints the location and retained file allocation. A checkout whose installed files
+cannot be verified is kept. On macOS and Linux this includes installed files with
+custom extended attributes or access control lists, and checkouts set up before
+CodeShip recorded that metadata. Add `--save-ignored` to preserve every ignored file.
+
+Backups require hard-link support and a T3 home on the checkout's filesystem. Run
+`t3 thread backups <thread-id>` on the server machine to find the original paths and
+retained file allocation for each release. For a shared checkout, use the root thread ID that
+queued the release. Use `--json` for scripting or omit the thread ID to list all backups,
+including older folders whose release receipt is missing.
+Retained allocation measures file data in the backup. It does not measure disk space freed.
+
+Copy the files you need from the listed directory to a separate location. A follow-up uses
+a fresh checkout and does not restore files from the backup. Backups have no automatic
+expiry. Once the release finishes and you have verified your copies, you can remove the
+listed backup directory and its sibling `saved-….json` receipt, if present. Newly created
+or replaced files without a matching saved file keep the checkout. Tracked changes and
+ordinary untracked files also keep it.
 
 The server checks the request at startup and every minute and waits for delivery and
 process teardown. To withdraw a pending request, remove the printed request file.
 Once it has moved to `.releasing`, wait for the result before reusing the checkout.
-**Storage & cleanup** shows the reason a checkout was kept. A follow-up recreates a released
-checkout from the project's current base. If the owner moved the task branch in the meantime,
-the follow-up uses the new branch tip.
+**Storage & cleanup** shows the reason a checkout was kept. After an interrupted family
+removal, a follow-up can resume the original checkout once CodeShip verifies its identity,
+branch, commit, tracked files and any saved ignored files. A partially removed original stays available for inspection.
+If rollback finds a checkout awaiting recovery, send a follow-up in the owning chat before retrying rollback.
+If a file replaces the checkout's parent directory or Git still lists the missing checkout,
+the release stays pending. Run `git worktree list --porcelain` in the project to inspect the
+registration. If Git lists the branch under another path, check for a moved worktree or an
+alternate spelling such as a Windows short path before repairing the registration.
+
+A follow-up starts from the project's current base when that base contains the delivered
+commit or a recorded durable ref still preserves it. If no recorded durable ref still
+preserves a diverged commit, an existing task branch keeps its tip with a warning and a
+deleted task branch refuses to recreate. When Git has deleted the task branch, CodeShip
+restores the pull request base and local or remote ref recorded in the release receipt.
+Existing branches keep their current settings. If the owner moved the task branch in the
+meantime, the follow-up uses the new branch tip.
+
+When a recovered checkout's setup action fails, open **Worktree setup** in the thread to see the
+command and its output. Fix the action in **Settings → Projects → Actions** or turn off its
+worktree trigger if setup is no longer needed. If the checkout changed branches, save your local
+changes and switch it back to the expected branch shown in the error. Send a follow-up in an
+owning chat to retry setup in this checkout. Keep the setup receipt and saved-file directory
+through recovery. Rollback becomes available after setup finishes.
+
+Read-only turns can use an intact checkout, including a replacement at a former checkout's
+path once CodeShip verifies its Git registration, branch, and hook state. If the checkout
+needs recovery, an owner must start a turn with write access. If Git's post-checkout hook exited with an error, check the
+hook's changes before retrying it. After correcting the cause, send a new message yourself
+in an owning chat. If the hook's exit could not
+be confirmed, CodeShip shows the path of its running record. Inspect the process and checkout on
+the server host before making any change to that record. A running or interrupted hook may have
+already performed some of its actions.
 
 Choose **Delete now** to run the enabled rules immediately. The latest results show which
 worktrees were removed or kept and why, plus any failures.

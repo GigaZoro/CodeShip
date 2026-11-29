@@ -124,7 +124,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     execute({
       operation: `WorktreeCheckoutCache.git.${operation}`,
       cwd,
-      args,
+      args: ["--no-optional-locks", ...args],
       allowNonZeroExit: true,
       timeoutMs: null,
       ...(env ? { env } : {}),

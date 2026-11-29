@@ -17,7 +17,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
-import { releasedWorktree } from "./worktreeRelease.ts";
+import { releaseReservesWorktree } from "./worktreeReleaseReceipt.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import { TerminalCwdRecovery } from "../terminal/Manager.ts";
 
@@ -164,39 +164,15 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
     const primaryRemoteName = gitWorkflow
       .resolvePrimaryRemoteName(cwd)
       .pipe(Effect.orElseSucceed(() => null));
-    const released = yield* releasedWorktree(
-      fileSystem,
-      path.join(serverConfig.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY),
-      worktreePath,
-      input.threadId,
-      branch,
-    );
-    if (released) {
-      const base = yield* resolveRecreateBase(cwd, yield* primaryRemoteName);
-      if (!base) return yield* new WorktreeRecreateNoBaseError({ worktreePath, branch });
-      if (localBranchNames.includes(branch)) {
-        yield* gitWorkflow.createWorktree(
-          { cwd, refName: branch, path: worktreePath },
-          {
-            releasedBranch: {
-              previousHead: released.request.head,
-              baseRef: base.refName,
-              durableRefs: [released.request.durableRef, ...(released.request.alsoDurable ?? [])],
-            },
-          },
-        );
-      } else {
-        yield* gitWorkflow.createWorktree({
-          cwd,
-          refName: base.refName,
-          newRefName: branch,
-          path: worktreePath,
-          ...(base.baseRefName ? { baseRefName: base.baseRefName } : {}),
-        });
-      }
-      yield* fileSystem.remove(released.receipt);
+    // Checkouts reserved by a release receipt recover inside ProviderTurnStartService so family
+    // ownership, read-only guards, and preserved setup/build output stay intact.
+    const releaseDir = path.join(serverConfig.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+    if (
+      yield* releaseReservesWorktree(fileSystem, releaseDir, worktreePath).pipe(
+        Effect.orElseSucceed(() => true),
+      )
+    )
       return;
-    }
     if (localBranchNames.includes(branch)) {
       yield* gitWorkflow.createWorktree({ cwd, refName: branch, path: worktreePath });
       return;
@@ -269,6 +245,14 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
     const exists = yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => true));
     const leftover = exists && (yield* isLeftoverFolder(worktreePath));
     if ((exists && !leftover) || !(yield* isManagedWorktreePath(worktreePath))) return;
+    // Defer receipt-backed checkouts to ProviderTurnStartService before touching leftovers or Git.
+    const releaseDir = path.join(serverConfig.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+    if (
+      yield* releaseReservesWorktree(fileSystem, releaseDir, worktreePath).pipe(
+        Effect.orElseSucceed(() => true),
+      )
+    )
+      return;
     const project = yield* projects.getById(thread.projectId).pipe(
       Effect.map(Option.getOrUndefined),
       Effect.orElseSucceed(() => undefined),
@@ -321,7 +305,18 @@ export const layerThreadWorktreeRestore = Layer.effect(
       restore: Effect.fn("ThreadWorktreeRestore.restore")(function* (thread: WorktreeThread) {
         const result = yield* thread.worktreePath === null
           ? restore(thread)
-          : withWorkspaceLease(path.resolve(thread.worktreePath), restore(thread));
+          : withWorkspaceLease(path.resolve(thread.worktreePath), restore(thread)).pipe(
+              Effect.catchTags({
+                WorkspaceLeasePathError: (cause) =>
+                  Effect.fail(
+                    new WorktreeRecreateError({
+                      worktreePath: thread.worktreePath!,
+                      branch: thread.branch ?? "",
+                      cause,
+                    }),
+                  ),
+              }),
+            );
         if (result !== undefined) recreated.set(thread.id, result);
       }),
       takeRecreated: Effect.fn("ThreadWorktreeRestore.takeRecreated")((threadId: ThreadId) =>

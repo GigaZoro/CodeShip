@@ -226,6 +226,14 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["compare", "before.json", "after.json", UNREAD], 1, `Unrecognized flag: ${UNREAD}`],
     [["run", UNREAD], 1, `Unrecognized flag: ${UNREAD}`],
   ],
+  "./prove-family-release.ts": [
+    [[UNREAD], 1, unknownOption(UNREAD)],
+    [
+      ["--windows-short-paths", "--windows-short-paths"],
+      1,
+      "Pass --windows-short-paths at most once.",
+    ],
+  ],
   "./sign-macos.ts": [
     [["--verify-codex-metadata", "Test.app", "staged", UNREAD], 1, metadataSigningUsage],
     [["--verify-codex-metadata", "Test.app"], 1, metadataSigningUsage],

@@ -474,12 +474,22 @@ it.effect.each(
           });
           yield* worker.drain();
           assert.equal(steerCalls, 1);
+          // The finished run can no longer claim a fresh observation after ending.
+          yield* orchestrator.dispatch({
+            type: "delegated_task.completion-delivery.acknowledge",
+            commandId: CommandId.make("stale-read-result"),
+            parentThreadId: threadId,
+            taskId,
+            observedByRunId: first.runId,
+          });
+          const stale = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(stale.subagents[0]?.completionDelivery?.state, "delivered");
           yield* orchestrator.dispatch({
             type: "delegated_task.completion-delivery.acknowledge",
             commandId: CommandId.make("read-result"),
             parentThreadId: threadId,
             taskId,
-            observedByRunId: first.runId,
+            observedByRunId: null,
           });
           const acknowledged = yield* orchestrator.getThreadProjection(threadId);
           assert.equal(acknowledged.subagents[0]?.completionDelivery?.state, "acknowledged");
@@ -4632,6 +4642,17 @@ it.effect("promotes a queued goal by stopping the running turn", () =>
       const goalRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
         (run) => run.userMessageId === MessageId.make("message:goal"),
       )!;
+      const goalStarting = yield* orchestrator.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === goalRun.id &&
+            event.payload.status === "starting",
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped({ startImmediately: true }),
+      );
       yield* orchestrator.dispatch({
         type: "queued-message.promote-to-steer",
         commandId: CommandId.make("promote"),
@@ -4639,6 +4660,8 @@ it.effect("promotes a queued goal by stopping the running turn", () =>
         queuedRunId: goalRun.id,
         targetRunId: started[0]!.runId,
       });
+      yield* worker.drain();
+      yield* Fiber.join(goalStarting);
       yield* worker.drain();
 
       assert.deepEqual(steered, []);
@@ -4748,6 +4771,17 @@ it.effect.each(["next", "/goal ship it", "fresh next"])(
         const nextRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
           (run) => run.userMessageId === MessageId.make("message:next"),
         )!;
+        const promotedStarting = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === nextRun.id &&
+              event.payload.status === "starting",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
         yield* orchestrator.dispatch({
           type: "queued-message.promote-to-steer",
           commandId: CommandId.make("promote"),
@@ -4755,6 +4789,8 @@ it.effect.each(["next", "/goal ship it", "fresh next"])(
           queuedRunId: nextRun.id,
           targetRunId: compactRun.id,
         });
+        yield* worker.drain();
+        yield* Fiber.join(promotedStarting);
         yield* worker.drain();
 
         const projection = yield* orchestrator.getThreadProjection(threadId);
@@ -4851,8 +4887,22 @@ it.effect("stops the running turn when a goal clear ends the goal driving it", (
           goal: { objective: "all tests pass", status: "active" },
         },
       });
+      const firstRunId = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!.id;
       yield* Fiber.join(goalSeen);
+      const clearStarting = yield* orchestrator.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.status === "starting" &&
+            event.payload.id !== firstRunId,
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped({ startImmediately: true }),
+      );
       yield* send("clear", "/goal clear", "auto");
+      yield* worker.drain();
+      yield* Fiber.join(clearStarting);
       yield* worker.drain();
 
       assert.deepEqual(steered, []);
@@ -5595,13 +5645,27 @@ it.effect("stops the running turn and starts a goal sent into it next", () =>
     Effect.gen(function* () {
       const { steered, layer, startFirstTurn, send, read } = yield* goalHarness("goal-steer");
       yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const threadId = yield* startFirstTurn;
+        const firstRunId = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!.id;
         yield* send("queued", "queued", "queue");
+        const nextStarting = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.status === "starting" &&
+              event.payload.id !== firstRunId,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
         yield* send("goal", "/goal all tests pass", "auto");
         yield* worker.drain();
-        const runs = (yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(threadId))
-          .runs;
+        yield* Fiber.join(nextStarting);
+        yield* worker.drain();
+        const runs = (yield* orchestrator.getThreadProjection(threadId)).runs;
         const goal = runs.find((run) => run.userMessageId === MessageId.make("message:goal"));
         assert.isString(goal?.demandId);
         assert.notEqual(goal?.demandId, runs[0]!.demandId);

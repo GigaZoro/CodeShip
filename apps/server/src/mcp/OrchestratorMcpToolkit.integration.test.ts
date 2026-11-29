@@ -528,11 +528,31 @@ const openRestrictedClaudeReview = Effect.fn("openRestrictedClaudeReview")(funct
 
 describe("orchestrator MCP toolkit", () => {
   it.live.each([
-    { label: "distinct", result: queuedFollowupResult, latestSummary: queuedFollowupResult },
-    { label: "identical", result: delegatedResult, latestSummary: null },
-    { label: "emoji", result: "😀", latestSummary: "😀" },
-    { label: "long", result: longFollowupResult, latestSummary: longFollowupResult },
-  ])("reports $label child results", ({ result, latestSummary }) =>
+    {
+      label: "distinct",
+      result: queuedFollowupResult,
+      latestSummary: queuedFollowupResult,
+      disposedRead: "task_status" as const,
+    },
+    {
+      label: "identical",
+      result: delegatedResult,
+      latestSummary: null,
+      disposedRead: null,
+    },
+    {
+      label: "emoji",
+      result: "😀",
+      latestSummary: "😀",
+      disposedRead: "t3_thread_read" as const,
+    },
+    {
+      label: "long",
+      result: longFollowupResult,
+      latestSummary: longFollowupResult,
+      disposedRead: null,
+    },
+  ])("reports $label child results", ({ result, latestSummary, disposedRead }) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("delegated-task-status");
       const rawTranscript = yield* readDelegatedTaskStatusTranscript(result);
@@ -1116,7 +1136,9 @@ describe("orchestrator MCP toolkit", () => {
               let parent = Option.getOrUndefined(span.parent);
               while (parent?._tag === "Span") {
                 if (
-                  parent.name === "Orchestrator.dispatchDelegatedTaskCompletionDeliveryResolution"
+                  parent.name ===
+                    "Orchestrator.dispatchDelegatedTaskCompletionDeliveryResolution" ||
+                  parent.name === "Orchestrator.dispatchTaskResultObservation"
                 ) {
                   acknowledgementReads.push(query);
                   break;
@@ -1178,28 +1200,92 @@ describe("orchestrator MCP toolkit", () => {
         expect(
           messageReads.filter((query) => !query.includes("$.notification.source.kind")),
         ).toHaveLength(1);
-        const parentlessRead = yield* invoke(
-          "t3_thread_read",
-          {
-            threadId: delegated.childThreadId,
-            limit: 100,
-            maxCharsPerItem: result === "😀" ? 1 : 50_000,
-          },
-          { ...invocation, thread: undefined },
-        ).pipe(Effect.withTracer(tracer));
+        const followupTaskId = followupTasks[1]!.id;
+        const followupTask = (projection: typeof finishedParent) =>
+          projection.subagents.find((task) => task.id === followupTaskId);
+        const resultItemId = finalProjection.visibleTurnItems.find(
+          (row) =>
+            row.sourceThreadId === delegated.childThreadId &&
+            row.item.runId === queuedFollowup.runId &&
+            row.item.type === "assistant_message",
+        )?.sourceItemId;
+        const readInput = {
+          threadId: delegated.childThreadId,
+          limit: 100,
+          ...(result === "😀"
+            ? { maxCharsPerItem: 1 }
+            : result.length <= 500
+              ? { maxCharsPerItem: 50_000 }
+              : {}),
+          ...(disposedRead === null ? {} : { itemId: resultItemId }),
+        };
+        if (disposedRead !== null) {
+          expect(resultItemId).toBeDefined();
+          const cancel = yield* invoke("task_cancel", {
+            taskId: followupTaskId,
+            clientRequestId: "cancel-completed-followup",
+          });
+          expect(cancel.structuredContent).toMatchObject({
+            taskId: followupTaskId,
+            status: "completed",
+          });
+        }
+        const parentlessRead = yield* invoke("t3_thread_read", readInput, {
+          ...invocation,
+          thread: undefined,
+        }).pipe(Effect.withTracer(tracer));
         expect(parentlessRead.isError).not.toBe(true);
         expect(transferReads).toHaveLength(0);
         const afterParentlessRead = yield* orchestrator.getThreadProjection(parentThreadId);
-        expect(
-          afterParentlessRead.subagents.find((task) => task.id === queuedFollowup.taskId)
-            ?.completionDelivery?.state,
-        ).toBe("claimed");
+        const expectedState = disposedRead === null ? "acknowledged" : "disposed";
+        expect(followupTask(afterParentlessRead)?.completionDelivery).toEqual({
+          state: disposedRead === null ? "claimed" : "disposed",
+          observedByRunId: null,
+        });
+        const observingRun = afterParentlessRead.runs.find((run) => run.status === "running");
+        expect(observingRun).toBeDefined();
+        const expectedDelivery = {
+          state: expectedState,
+          observedByRunId: observingRun?.id,
+          observedAt: expect.any(String),
+          resultFingerprint: expect.any(String),
+        };
 
-        const read = yield* invoke("t3_thread_read", {
-          threadId: delegated.childThreadId,
-          limit: 100,
-          ...(result === "😀" ? { maxCharsPerItem: 1 } : {}),
-        }).pipe(Effect.withTracer(tracer));
+        if (disposedRead === null && result.length <= 500) {
+          yield* orchestrator.dispatch({
+            type: "delegated_task.completion-delivery.acknowledge",
+            commandId: CommandId.make("command:mcp-replay:unattributed-acknowledge"),
+            parentThreadId,
+            taskId: followupTaskId,
+            observedByRunId: null,
+          });
+        } else if (disposedRead !== null) {
+          const firstPageRead = yield* invoke("t3_thread_read", {
+            threadId: delegated.childThreadId,
+            beforePosition: 1,
+            limit: 1,
+          });
+          expect(firstPageRead.isError).not.toBe(true);
+          const afterFirstPage = yield* orchestrator.getThreadProjection(parentThreadId);
+          expect(followupTask(afterFirstPage)?.completionDelivery).toEqual({
+            state: "disposed",
+            observedByRunId: null,
+          });
+
+          if (disposedRead === "task_status") {
+            const status = yield* invoke("task_status", { taskId: followupTaskId }).pipe(
+              Effect.withTracer(tracer),
+            );
+            expect(status.structuredContent).toMatchObject({
+              status: "completed",
+              summary: result,
+            });
+            const afterStatus = yield* orchestrator.getThreadProjection(parentThreadId);
+            expect(followupTask(afterStatus)?.completionDelivery).toEqual(expectedDelivery);
+          }
+        }
+
+        const read = yield* invoke("t3_thread_read", readInput).pipe(Effect.withTracer(tracer));
         expect(read.isError).not.toBe(true);
         expect(transferReads.length).toBeGreaterThan(0);
         const firstPage = yield* decodeThreadRead(read.structuredContent);
@@ -1238,18 +1324,22 @@ describe("orchestrator MCP toolkit", () => {
         expect(
           acknowledgementReads.filter(
             (query) =>
-              /FROM orchestration_v2_projection_(nodes|run_attempts)\b/.test(query) ||
-              (/FROM orchestration_v2_projection_runs\b/.test(query) &&
+              /FROM orchestration_v2_projection_(nodes|run_attempts)/.test(query) ||
+              (/FROM orchestration_v2_projection_runs/.test(query) &&
                 !query.includes("AND run_id IN")) ||
-              (/FROM orchestration_v2_projection_subagents\b/.test(query) &&
+              (/FROM orchestration_v2_projection_subagents/.test(query) &&
                 !query.includes("AND subagent_id IN")),
           ),
         ).toEqual([]);
         const afterRead = yield* orchestrator.getThreadProjection(parentThreadId);
-        expect(
-          afterRead.subagents.find((task) => task.id === queuedFollowup.taskId)?.completionDelivery
-            ?.state,
-        ).toBe("acknowledged");
+        expect(followupTask(afterRead)?.completionDelivery).toEqual(expectedDelivery);
+        if (disposedRead !== null) {
+          expect(afterRead.runs).toEqual(afterParentlessRead.runs);
+          expect(afterRead.messages).toEqual(afterParentlessRead.messages);
+          expect(afterRead.subagents.filter((task) => task.id !== followupTaskId)).toEqual(
+            afterParentlessRead.subagents.filter((task) => task.id !== followupTaskId),
+          );
+        }
 
         const messageReadsBeforeCapabilities = messageReads.length;
         const tableReadsBeforeCapabilities = projectionTableReads.length;
@@ -1258,9 +1348,9 @@ describe("orchestrator MCP toolkit", () => {
         );
         expect(capabilities.isError).not.toBe(true);
         expect(messageReads).toHaveLength(messageReadsBeforeCapabilities);
-        // The caller check reads only the thread row, never its history.
+        // The caller check and capacity probe read only thread rows and live run/command counts, never history.
         expect(new Set(projectionTableReads.slice(tableReadsBeforeCapabilities))).toEqual(
-          new Set(["threads"]),
+          new Set(["threads", "runs", "subagents"]),
         );
         const runReadsBeforeStatus = runReads.length;
         const transferReadsBeforeStatus = transferReads.length;
@@ -1269,15 +1359,27 @@ describe("orchestrator MCP toolkit", () => {
           Effect.withTracer(tracer),
         );
         expect(statusAgain.isError).not.toBe(true);
-        // A task wait reads result transfers and runs from the child; the parent's stay unread.
-        expect(runReads).toHaveLength(runReadsBeforeStatus + 1);
+        // A terminal status check reads result transfers and runs from the child, and checks only
+        // active runs on the parent to verify observation freshness without reading parent history.
+        const statusRunReads = runReads.slice(runReadsBeforeStatus);
+        expect(
+          statusRunReads.filter(
+            (query) => !query.includes("AND status IN") && !query.includes("AND run_id IN"),
+          ),
+        ).toHaveLength(1);
         expect(transferReads).toHaveLength(transferReadsBeforeStatus + 1);
         expect(
           threadRecordReads
             .slice(threadRecordReadsBeforeStatus)
-            .filter(({ fields }) => fields.includes("runs") || fields.includes("contextTransfers"))
+            .filter(({ fields }) => fields.includes("contextTransfers"))
             .map(({ threadId }) => threadId),
         ).toEqual([delegated.childThreadId]);
+        expect(
+          threadRecordReads
+            .slice(threadRecordReadsBeforeStatus)
+            .filter(({ fields }) => fields.includes("runs"))
+            .map(({ threadId }) => threadId),
+        ).toEqual([delegated.childThreadId, parentThreadId]);
       }).pipe(Effect.provide(layerTest));
     }),
   );

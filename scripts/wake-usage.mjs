@@ -1,3 +1,8 @@
+import {
+  provenTaskResultReadsSql,
+  recordedTaskReadsSql,
+  resultFingerprint,
+} from "../apps/server/src/orchestration-v2/taskResultReadEvidence.ts";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
@@ -220,12 +225,24 @@ export function wakeReport(db, day) {
         WHERE b.run_id=r.run_id AND b.thread_id=r.thread_id AND t.started_at IS NOT NULL
         ORDER BY ${startEvidence("t", "b")} DESC,t.started_at,t.rowid LIMIT 1)
   `);
-  const observed = db.prepare(`
-    SELECT 1 FROM orchestration_v2_projection_subagents s JOIN orchestration_v2_projection_runs r
-      ON r.thread_id=s.thread_id AND r.run_id=coalesce(json_extract(s.payload_json,'$.terminalResultObservation.runId'),json_extract(s.payload_json,'$.completionDelivery.observedByRunId'))
-    WHERE s.subagent_id=? AND s.thread_id=? AND r.run_id != ? AND coalesce(json_extract(s.payload_json,'$.terminalResultObservation.at'),s.updated_at) < ?
-      AND (json_type(s.payload_json,'$.terminalResultObservation.at')='text' OR json_extract(s.payload_json,'$.completionDelivery.state')='acknowledged')
+  const recordedReads = db.prepare(`${recordedTaskReadsSql} AND t.subagent_id=? AND t.thread_id=?`);
+  const earlierRead = db.prepare(`
+    SELECT (SELECT json_object('reader', reader, 'at', at) FROM (${provenTaskResultReadsSql})
+      ORDER BY at,read_sequence LIMIT 1) AS first_read FROM orchestration_v2_projection_subagents t
+    WHERE t.subagent_id=? AND t.thread_id=?
   `);
+  function previouslyRead(taskId, wake) {
+    const records = recordedReads.all(taskId, wake.thread_id);
+    const digest = records[0] && resultFingerprint(JSON.parse(records[0].result_json));
+    const verified = records.filter((record) => record.fingerprint === digest);
+    let first = verified.find((record) => record.priority === 0);
+    if (!first) {
+      const event = JSON.parse(earlierRead.get(taskId, wake.thread_id)?.first_read ?? "null");
+      const current = verified[0];
+      first = current && (!event || current.at < event.at) ? current : event;
+    }
+    return first != null && first.reader !== wake.run_id && first.at < wake.started_at;
+  }
   const subagentLog = db.prepare(`
     SELECT json_extract(payload_json,'$.completedAt') AS completedAt,
       json_extract(payload_json,'$.command.logPath') AS logPath
@@ -313,7 +330,7 @@ export function wakeReport(db, day) {
     if (tasks?.length || eventIds.length) wakesWithEventIdentity++;
     if (tasks?.length) {
       const members = tasks.map((id) => {
-        if (observed.get(id, row.thread_id, row.run_id, row.started_at)) return "repeated";
+        if (previouslyRead(id, row)) return "repeated";
         if (logReadCandidates) {
           const logMeta = subagentLog.get(id, row.thread_id);
           if (logMeta && logMeta.completedAt < row.started_at) {

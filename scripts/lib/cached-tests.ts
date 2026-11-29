@@ -15,15 +15,24 @@ const vitePlusTestDefaults = {
 };
 
 // On macOS file tracking replaces Bash and resolves PATH before applying a child's
-// working directory. These suites rely on native shells, job control, or exec lookup.
-const darwinNativeProcessTests = [
+// working directory. It also runs /bin/ls and other system tools as Vite+'s bundled
+// coreutils, which refuse BSD flags such as ls -O. These suites rely on native shells,
+// job control, exec lookup, or the BSD tools that check a released worktree's backup.
+export const darwinNativeProcessTests = [
+  "apps/server/src/cli/thread.test.ts",
   "apps/server/src/cli/triage.test.ts",
   "apps/server/src/commandRunner/CommandRunner.test.ts",
+  "apps/server/src/git/GitManager.test.ts",
   "apps/server/src/orchestration-v2/Adapters/ClaudeAgentSdkQueryRunner.test.ts",
+  "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts",
   "apps/server/src/preview/PortScanner.test.ts",
   "apps/server/src/process/WorkerProcessSpawner.test.ts",
   "apps/server/src/project/ProjectSetupScriptRunner.test.ts",
   "apps/server/src/server.test.ts",
+  "apps/server/src/storageCleanup.test.ts",
+  "apps/server/src/vcs/GitVcsDriverCore.worktrees.test.ts",
+  "apps/server/src/workspace/worktreeRelease.test.ts",
+  "apps/server/src/ws.test.ts",
   "packages/provider-opencode/src/server/OpenCodeServerLedger.test.ts",
   "packages/shared/src/processGroup.test.ts",
   "scripts/release-desktop-workflow.test.ts",
@@ -227,6 +236,23 @@ const testEnv = [
   "COMPOSE_*",
   "PLAYWRIGHT_*",
   "VP_*",
+  // Transient per-invocation and shim-injected Vite+ runner metadata (for example,
+  // VP_PATH_INJECTED_TOOLS differs between `vp run` and direct `node` invocations) that does not
+  // affect test behavior. Actual PATH, Node runtime, and installed Vite+ version are already keyed
+  // via T3_CHECK_CHANGED_TEST_PATH, T3_CHECK_CHANGED_TEST_RUNTIME, and T3_CHECK_CHANGED_TEST_INSTALL.
+  "!VP_RUN",
+  "!VP_PATH_INJECTED_TOOLS",
+  "!VP_CLI_BIN",
+  "!VP_RAW_SUBCOMMAND",
+  "!VP_USER_AGENT",
+  "!VP_PACKAGE_NAME",
+  "!VP_RUN_IPC_NAME",
+  "!VP_RUN_NODE_CLIENT_PATH",
+  "!VP_RUN_CONCURRENCY_LIMIT",
+  "!VP_TOOL_RECURSION",
+  "!VP_SHIM_TOOL",
+  "!VP_EMIT_MILESTONES",
+  "!VP_RESOLVING_CONFIG_METADATA",
   "*_TOKEN",
   "LC_*",
   "NODE_ENV",

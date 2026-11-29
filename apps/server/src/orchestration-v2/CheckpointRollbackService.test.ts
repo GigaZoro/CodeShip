@@ -37,6 +37,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import { encodeRequest, releaseFile } from "../workspace/worktreeReleaseReceipt.ts";
 import { withTurnStartReservation, withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import { resolveCodexRollbackTurnCount } from "./Adapters/CodexAdapterV2.ts";
@@ -132,12 +133,17 @@ it.effect.each(["initial", "waiting"])(
 
     return Effect.gen(function* () {
       const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+      const holderEntered = yield* Deferred.make<void>();
       const holder =
         state === "waiting"
-          ? yield* withWorkspaceLease(process.cwd(), Deferred.await(release)).pipe(
-              Effect.forkChild({ startImmediately: true }),
-            )
+          ? yield* withWorkspaceLease(
+              process.cwd(),
+              Deferred.succeed(holderEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+              ),
+            ).pipe(Effect.forkChild({ startImmediately: true }))
           : undefined;
+      if (holder) yield* Deferred.await(holderEntered);
       const rollback = yield* service
         .execute({
           threadId,
@@ -183,16 +189,86 @@ it.effect.each(["initial", "waiting"])(
 );
 
 it.effect.each([
-  { order: "cleanup-first", restoreFiles: true },
-  { order: "rollback-first", restoreFiles: true },
-  { order: "cleanup-first", restoreFiles: false, unmanaged: true },
-  { order: "cleanup-first", restoreFiles: true, leavesFolder: true },
-  { order: "cleanup-first", restoreFiles: false, leavesFolder: true },
-  { order: "cleanup-first", restoreFiles: true, leavesFolder: true, shared: true },
-  { order: "cleanup-first", restoreFiles: true, leavesFolder: true, createFails: true },
-])("locks rollback with %s", (row) =>
+  { name: "cleanup first", order: "cleanup-first", restoreFiles: true },
+  { name: "rollback first", order: "rollback-first", restoreFiles: true },
+  { name: "an unmanaged checkout", order: "cleanup-first", restoreFiles: false, unmanaged: true },
+  {
+    name: "leftover folder before file restore",
+    order: "cleanup-first",
+    restoreFiles: true,
+    leavesFolder: true,
+  },
+  {
+    name: "leftover folder before conversation rewind",
+    order: "cleanup-first",
+    restoreFiles: false,
+    leavesFolder: true,
+  },
+  {
+    name: "shared leftover folder",
+    order: "cleanup-first",
+    restoreFiles: true,
+    leavesFolder: true,
+    shared: true,
+  },
+  {
+    name: "leftover folder when recreate fails",
+    order: "cleanup-first",
+    restoreFiles: true,
+    leavesFolder: true,
+    createFails: true,
+  },
+  {
+    name: "a released family before file restore",
+    order: "cleanup-first",
+    restoreFiles: true,
+    stage: ".released",
+  },
+  {
+    name: "a released family before conversation rewind",
+    order: "cleanup-first",
+    restoreFiles: false,
+    stage: ".released",
+  },
+  {
+    name: "an interrupted family removal",
+    order: "cleanup-first",
+    restoreFiles: false,
+    stage: ".releasing",
+    survives: true,
+  },
+  {
+    name: "family restoration in progress",
+    order: "cleanup-first",
+    restoreFiles: true,
+    stage: ".restoring",
+  },
+  {
+    name: "family setup in progress",
+    order: "cleanup-first",
+    restoreFiles: true,
+    stage: ".setup",
+    survives: true,
+  },
+  {
+    name: "two owners of a removed checkout",
+    order: "cleanup-first",
+    restoreFiles: true,
+    sharedMissing: true,
+  },
+])("locks rollback with $name", (scenario) =>
   Effect.gen(function* () {
-    const { order, restoreFiles, unmanaged, leavesFolder, shared, createFails } = row;
+    const {
+      order,
+      restoreFiles,
+      unmanaged = false,
+      leavesFolder = false,
+      shared = false,
+      createFails = false,
+      stage,
+      survives = false,
+      sharedMissing = false,
+    } = scenario;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const workspaceRoot = yield* fileSystem.realPath(
@@ -211,9 +287,27 @@ it.effect.each([
     const checkpointId = CheckpointId.make("rollback-worktree-checkpoint");
     const scopeId = CheckpointScopeId.make("rollback-worktree-scope");
     const branch = "feature/rollback";
+    const stateDir = path.join(workspaceRoot, "state");
+    const directory = path.join(stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+    const receipt = releaseFile(directory, worktreePath) + (stage ?? "");
+    const sentinel = path.join(worktreePath, "owner.txt");
+    const lineage = { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId };
+    const otherId = ThreadId.make("other-owner");
+    const request = yield* encodeRequest({
+      worktreePath,
+      branch,
+      threadId,
+      runId: RunId.make("finished"),
+      head: "1".repeat(40),
+      durableRef: "refs/heads/main",
+      identity: "original",
+      family: [{ threadId, projectId, runId: RunId.make("finished"), lineage }],
+    });
+    if (survives) yield* fileSystem.writeFileString(sentinel, "owned");
     const release = Deferred.makeUnsafe<void>();
     const openEntered = Deferred.makeUnsafe<void>();
     const calls: string[] = [];
+    const cleanupHeld = yield* Deferred.make<void>();
     let cleanupEntered = false;
     const providerThread = { id: providerThreadId, providerSessionId, providerInstanceId };
     const projection = {
@@ -221,6 +315,7 @@ it.effect.each([
         id: threadId,
         projectId,
         worktreePath,
+        lineage,
         branch,
         activeProviderThreadId: providerThreadId,
         modelSelection: { instanceId: providerInstanceId, model: "test-model" },
@@ -246,7 +341,7 @@ it.effect.each([
           ThreadCommandExecutor.layer,
           NodeServices.layer,
           layerNoTaskFolders,
-          Layer.mock(ServerConfig.ServerConfig)({ worktreesDir } as never),
+          Layer.mock(ServerConfig.ServerConfig)({ worktreesDir, stateDir } as never),
           ServerSettings.layerTest(),
           Layer.mock(ProjectStore.ProjectStoreV2)({
             get: (id) => {
@@ -295,6 +390,15 @@ it.effect.each([
           IdAllocator.layer,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getThread: () => Effect.succeed(projection.thread),
+            getThreadShell: () => Effect.succeed(null),
+            getCheckpointContext: () =>
+              Effect.succeed({ checkpointScopes: [], runs: [], checkpoints: [] }),
+            getThreadProviderContext: () =>
+              Effect.succeed({
+                thread: projection.thread,
+                providerThreads: [],
+                providerSessions: [],
+              }),
             getCheckpointRollbackContext: () => Effect.succeed(projection),
             getRunsWithLostBackgroundWork: () => Effect.succeed([]),
             getShellSnapshot: () =>
@@ -311,11 +415,11 @@ it.effect.each([
                         lineage: {},
                       },
                     ]
-                  : [],
+                  : sharedMissing
+                    ? [{ ...projection.thread, id: otherId, deletedAt: null } as never]
+                    : [],
                 archivedThreads: [],
               } as never),
-            getCheckpointContext: () => Effect.succeed({ checkpointScopes: [] } as never),
-            getThreadProviderContext: () => Effect.succeed({ providerSessions: [] } as never),
           }),
           Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
             open: (input) =>
@@ -348,12 +452,17 @@ it.effect.each([
         worktreePath,
         Effect.gen(function* () {
           cleanupEntered = true;
+          yield* Deferred.succeed(cleanupHeld, undefined);
           if (order === "cleanup-first") yield* Deferred.await(release);
-          yield* fileSystem.remove(worktreePath, { recursive: true, force: true });
+          if (!survives) yield* fileSystem.remove(worktreePath, { recursive: true, force: true });
           // A failed `git worktree remove` can leave the folder without its checkout.
           if (leavesFolder) {
             yield* fileSystem.makeDirectory(worktreePath);
             yield* fileSystem.writeFileString(path.join(worktreePath, "unsaved.txt"), "keep");
+          }
+          if (stage) {
+            yield* fileSystem.makeDirectory(directory, { recursive: true });
+            yield* fileSystem.writeFileString(receipt, request);
           }
           calls.push("cleanup");
         }),
@@ -362,6 +471,7 @@ it.effect.each([
         order === "cleanup-first"
           ? yield* cleanupEffect.pipe(Effect.forkChild({ startImmediately: true }))
           : undefined;
+      if (cleanup) yield* Deferred.await(cleanupHeld);
       const rollback = yield* service
         .execute({ threadId, providerThreadId, checkpointId, scopeId, restoreFiles })
         .pipe(Effect.forkChild({ startImmediately: true }));
@@ -374,6 +484,26 @@ it.effect.each([
       if (order === "rollback-first") assert.isFalse(cleanupEntered);
       yield* Deferred.succeed(release, undefined);
       if (cleanup !== undefined) yield* Fiber.join(cleanup);
+      if (stage || sharedMissing) {
+        const outcome = yield* Fiber.join(rollback).pipe(Effect.result);
+        assert.deepEqual(calls, ["cleanup"]);
+        assert.isTrue(outcome._tag === "Failure");
+        if (outcome._tag === "Failure") {
+          assert.equal(
+            outcome.failure.reason,
+            stage ? "worktree-recovery-required" : "shared-workspace",
+          );
+          if (stage)
+            assert.match(
+              CheckpointRollbackService.rollbackFailureClientMessage(outcome.failure),
+              /owning chat/,
+            );
+        }
+        assert.equal(yield* fileSystem.exists(worktreePath), survives);
+        if (survives) assert.equal(yield* fileSystem.readFileString(sentinel), "owned");
+        if (stage) assert.equal(yield* fileSystem.readFileString(receipt), request);
+        return;
+      }
       if (unmanaged || shared) {
         const error = yield* Fiber.join(rollback).pipe(Effect.flip);
         assert.equal(error._tag, "CheckpointRollbackExecutionError");
@@ -458,7 +588,7 @@ it.effect.each([
         providerSession: undefined,
         checkpoint: { id: checkpointId, scopeId, status, appRunOrdinal: 0 },
         scope: { id: scopeId, cwd: worktreePath },
-        runsToRollback: [],
+        laterRuns: [],
         targetAttempt: undefined,
         rolledBackAttemptIds: [],
         staleCheckpoints: [],
@@ -470,7 +600,10 @@ it.effect.each([
           Layer.mergeAll(
             ThreadCommandExecutor.layer,
             NodeServices.layer,
-            Layer.mock(ServerConfig.ServerConfig)({ worktreesDir } as never),
+            Layer.mock(ServerConfig.ServerConfig)({
+              worktreesDir,
+              stateDir: path.join(workspaceRoot, "state"),
+            } as never),
             ServerSettings.layerTest(),
             Layer.mock(ProjectStore.ProjectStoreV2)({
               get: () => Effect.succeedSome({ workspaceRoot } as never),
@@ -490,6 +623,7 @@ it.effect.each([
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getThread: () => Effect.succeed(projection.thread),
               getCheckpointRollbackContext: () => Effect.succeed(projection),
+              getRunsWithLostBackgroundWork: () => Effect.succeed([]),
               getShellSnapshot: () =>
                 Effect.succeed({
                   schemaVersion: 1,
