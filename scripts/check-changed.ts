@@ -94,6 +94,11 @@ import {
   unlessAbsent,
 } from "./lib/cached-tests.ts";
 import {
+  isErasedTypeEditCandidate,
+  isProvablyErasedTypeEdit,
+  parseModifiedRegularFiles,
+} from "./lib/erased-type-edit.ts";
+import {
   ensureSqliteHeader,
   isSqliteBusy,
   isSqliteNotADb,
@@ -1104,7 +1109,9 @@ export const ignoredInputs = Effect.fn("checkChanged.ignoredInputs")(function* (
 });
 // Directories `scripts/i18n-catalog.ts` reads messages from.
 const TRANSLATED_SOURCE = /^(apps\/(web|mobile|desktop)|packages\/(client-runtime|shared))\/src\//;
-const TEST = /\.test\.[cm]?[jt]sx?$/;
+const TEST = /\.test(?:-d)?\.[cm]?[jt]sx?$/;
+const TYPE_TEST = /\.test-d\.[cm]?tsx?$/;
+const TYPE_ASSERTION = /\b(?:expectTypeOf|assertType)\b/;
 
 // Git can spell a file, its directory and the tests beside it in different cases or Unicode forms.
 const testsByDirectory = (files: Iterable<string>) =>
@@ -1158,6 +1165,10 @@ const isTestSupport = (file: string) => {
 // Tests that enumerate inputs at runtime can declare relative path patterns.
 const TEST_INPUT = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;
 const RELATIVE_REFERENCE = /["'`](\.\.?\/[^"'`\s$]+)["'`]/g;
+// Preceding token for module specifiers (`from`, `import`, `import(`, `require(`, `vi.mock(`);
+// omits `require.resolve(` so path-reading helpers stay classified as source readers.
+const MODULE_SPECIFIER_PREFIX =
+  /(?:\b(?:from|import)|(?:^|[^\w$])(?:import|require|vi\.(?:mock|unmock|doMock|importActual|importMock))\s*\()\s*$/;
 const PACKAGE_IMPORT = /\b(?:from|import|import\s*\(|vi\.mock\()\s*["']([^"'./][^"']*)["']/g;
 const RE_EXPORT =
   /export\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s+["'][^"']+["'];?/g;
@@ -1181,10 +1192,9 @@ const exportTarget = (exports: unknown, subpath: string) => {
 };
 
 /**
- * Tests that import a changed file directly or through test-support code, and
- * those beside a production file that imports it. The walk stops there: the full
- * import graph pulled 252 of 406 server tests in for one leaf file. A barrel
- * that only re-exports selects nothing; typecheck covers it.
+ * Tests reaching changed files directly, via test-support, or beside importing production files.
+ * Barrel-only re-exports select nothing; provably erased type-only edits skip runtime fan-out
+ * while retaining source-reading tests, `@test-input` guards, and type-assertion tests.
  */
 export const testsReaching = (input: {
   readonly changed: ReadonlyArray<string>;
@@ -1195,7 +1205,10 @@ export const testsReaching = (input: {
     readonly exports: unknown;
   }>;
   readonly read: (file: string) => string;
+  readonly erased?: ReadonlySet<string>;
 }) => {
+  const erased = input.erased ?? new Set<string>();
+  const erasedChanged = input.changed.filter((file) => erased.has(file));
   const byKey = Map.groupBy(input.files, nameKey);
   // A disk that ignores case and Unicode form opens a file an import spells otherwise than Git, so
   // an import reaches every file it can open up to the first that Git spells as the import does.
@@ -1233,11 +1246,17 @@ export const testsReaching = (input: {
     tests.add(argumentGuard);
   }
   const importers = new Map<string, Array<string>>();
+  const sourceReaders = new Map<string, Array<string>>();
+  const typeTests = new Set<string>();
   const sources = [...input.files].filter((file) => CODE.test(file) && !isReferenceRepoPath(file));
   const testsIn = testsByDirectory(sources);
+  const trackErased = erasedChanged.length > 0;
   for (const file of sources) {
     const text = input.read(file);
+    const targets = new Set<string>();
+    const readerTargets = trackErased ? new Set<string>() : undefined;
     if (TEST.test(file)) {
+      if (trackErased && (TYPE_TEST.test(file) || TYPE_ASSERTION.test(text))) typeTests.add(file);
       for (const [, pattern] of text.matchAll(TEST_INPUT)) {
         const glob = NodePath.posix.join(NodePath.posix.dirname(file), pattern!);
         if (input.changed.some((changed) => NodePath.posix.matchesGlob(changed, glob))) {
@@ -1245,25 +1264,86 @@ export const testsReaching = (input: {
         }
       }
     }
-    const targets = new Set([
-      ...[...text.matchAll(RELATIVE_REFERENCE)].flatMap(([, specifier]) =>
-        resolvePath(NodePath.posix.join(NodePath.posix.dirname(file), specifier!)),
-      ),
-      ...[...text.matchAll(PACKAGE_IMPORT)].flatMap(([, specifier]) => resolvePackage(specifier!)),
-    ]);
+    if (readerTargets !== undefined && (TEST.test(file) || isTestSupport(file))) {
+      // Preserve tests and helpers referencing an erased file by quoted repo-relative path.
+      for (const changed of erasedChanged) {
+        if (
+          text.includes(`"${changed}"`) ||
+          text.includes(`'${changed}'`) ||
+          text.includes(`\`${changed}\``)
+        ) {
+          readerTargets.add(changed);
+        }
+      }
+    }
+    for (const match of text.matchAll(RELATIVE_REFERENCE)) {
+      const specifier = match[1]!;
+      const resolved = resolvePath(NodePath.posix.join(NodePath.posix.dirname(file), specifier));
+      let isModuleSpecifier = true;
+      if (readerTargets !== undefined) {
+        const index = match.index ?? 0;
+        const prefix = text.slice(Math.max(0, index - 80), index);
+        isModuleSpecifier = MODULE_SPECIFIER_PREFIX.test(prefix);
+      }
+      for (const target of resolved) {
+        targets.add(target);
+        if (readerTargets !== undefined && !isModuleSpecifier) readerTargets.add(target);
+      }
+    }
+    for (const [, specifier] of text.matchAll(PACKAGE_IMPORT)) {
+      for (const target of resolvePackage(specifier!)) targets.add(target);
+    }
     for (const target of targets) {
       if (target === file) continue;
       const known = importers.get(target);
       if (known === undefined) importers.set(target, [file]);
       else known.push(file);
     }
+    if (readerTargets !== undefined) {
+      for (const target of readerTargets) {
+        if (target === file) continue;
+        const known = sourceReaders.get(target);
+        if (known === undefined) sourceReaders.set(target, [file]);
+        else known.push(file);
+      }
+    }
   }
 
   const isBarrel = (file: string) =>
     CODE.test(file) &&
     input.read(file).replace(COMMENT, "").replace(RE_EXPORT, "").trim().length === 0;
-  const queue = input.changed.filter((file) => !input.files.has(file) || !isBarrel(file));
+  const queue = input.changed.filter(
+    (file) => !erased.has(file) && (!input.files.has(file) || !isBarrel(file)),
+  );
   const seen = new Set(queue);
+
+  // Erased type-only edits skip runtime importer fan-out, but still reach source-reading
+  // tests/helpers and type-assertion tests (*.test-d.* or expectTypeOf/assertType).
+  for (const file of erasedChanged) {
+    for (const reader of sourceReaders.get(file) ?? []) {
+      if (seen.has(reader)) continue;
+      seen.add(reader);
+      if (TEST.test(reader)) tests.add(reader);
+      else if (isTestSupport(reader)) queue.push(reader);
+      else for (const test of testsBeside(testsIn, reader)) tests.add(test);
+    }
+    const typeQueue = [file];
+    const typeSeen = new Set(typeQueue);
+    for (let index = 0; index < typeQueue.length; index += 1) {
+      for (const importer of importers.get(typeQueue[index]!) ?? []) {
+        if (typeSeen.has(importer)) continue;
+        typeSeen.add(importer);
+        if (typeTests.has(importer)) tests.add(importer);
+        else if (isTestSupport(importer)) typeQueue.push(importer);
+        else {
+          for (const test of testsBeside(testsIn, importer)) {
+            if (typeTests.has(test)) tests.add(test);
+          }
+        }
+      }
+    }
+  }
+
   for (let index = 0; index < queue.length; index += 1) {
     for (const importer of importers.get(queue[index]!) ?? []) {
       if (seen.has(importer)) continue;
@@ -1925,6 +2005,15 @@ export const changedWhileCheckingMessage = (paths: ReadonlyArray<string>) =>
       : []),
   ].join("\n");
 
+export const formatErasedTypeOnlyMessage = (files: ReadonlyArray<string>): string | undefined => {
+  if (files.length === 0) return undefined;
+  const sorted = files.toSorted();
+  const shown = sorted.slice(0, CHANGED_PATHS_SHOWN);
+  const rest = sorted.length - shown.length;
+  const list = rest > 0 ? `${shown.join(", ")}, and ${rest} more` : shown.join(", ");
+  return `check:changed: skipping runtime importer fan-out for ${sorted.length} provably erased type-only ${sorted.length === 1 ? "edit" : "edits"} (typecheck, colocated, and source-reading tests kept): ${list}`;
+};
+
 // What the test step's results depend on beyond its test files: the bytes of the changed files, the
 // ignored files tests read, the install, the checkout's modes and names, and Git's environment.
 interface TestInputs {
@@ -2357,11 +2446,53 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       }),
     { concurrency: 64, discard: true },
   );
+  const erasedTypeOnly = new Set<string>();
+  const modifiedRegularFiles = yield* names([
+    "diff-tree",
+    "-r",
+    "--no-renames",
+    "--raw",
+    "-z",
+    base,
+    tree,
+  ]).pipe(
+    Effect.map((fields) =>
+      parseModifiedRegularFiles(fields).filter(
+        (file) => !TEST.test(file) && !isReferenceRepoPath(file) && isErasedTypeEditCandidate(file),
+      ),
+    ),
+    Effect.orElseSucceed(() => [] as Array<string>),
+  );
+  yield* Effect.forEach(
+    modifiedRegularFiles,
+    (file) =>
+      Effect.gen(function* () {
+        const beforeBytes = yield* Effect.option(git(root, ["show", `${base}:${file}`]));
+        if (Option.isNone(beforeBytes)) return;
+        const afterBytes = yield* Effect.option(fs.readFile(inRoot(file)));
+        if (Option.isNone(afterBytes)) return;
+        if (
+          yield* Effect.promise(() =>
+            isProvablyErasedTypeEdit({
+              filePath: file,
+              before: beforeBytes.value,
+              after: afterBytes.value,
+            }),
+          )
+        ) {
+          erasedTypeOnly.add(file);
+        }
+      }),
+    { concurrency: 8, discard: true },
+  );
+  const erasedMessage = formatErasedTypeOnlyMessage([...erasedTypeOnly]);
+  if (erasedMessage !== undefined) yield* Console.log(erasedMessage);
   for (const test of testsReaching({
     changed: files,
     files: workspaceFiles,
     packages,
     read: (file) => contents.get(file) ?? "",
+    erased: erasedTypeOnly,
   })) {
     tests.add(test);
   }

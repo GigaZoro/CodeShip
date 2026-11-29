@@ -1,3 +1,7 @@
+## 2026-11-29 — Narrow `check:changed` runtime test fan-out for provably erased TypeScript edits
+
+- Maintainers: `vp run check:changed` now proves when a modified TypeScript file changes only erased types (comparing `typescript-legacy` ASTs and emitted JavaScript CSTs while failing open on decorators, `const enum`, runtime namespaces, pragma comments, parse/transpile diagnostics, or any uncertainty) and skips runtime importer fan-out for those files while keeping affected typechecks, static checks, colocated tests, source-reading tests, type-assertion tests, dependency coverage, and the verified-tree push-gate receipt.
+
 ## 2026-11-29 — Clearer Background notices
 
 - **Background notices** now keep ongoing notices at the top, mark the ones you had not seen as **New**, show an icon for each kind, and say how long a resolved one lasted.

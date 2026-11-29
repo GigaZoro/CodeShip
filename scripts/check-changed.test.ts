@@ -42,6 +42,7 @@ import {
   dependencyChangeFiles,
   docReaderTests,
   extractSlowPassingTests,
+  formatErasedTypeOnlyMessage,
   formatSlowPassingTestsSummary,
   GIT_TIMEOUT,
   gitLines,
@@ -2682,6 +2683,110 @@ describe("check:changed", () => {
     );
   });
 
+  it("skips runtime importer fan-out for provably erased edits while retaining source readers, type tests, and runtime changes", () => {
+    const sources: Record<string, string> = {
+      "server/Types.ts":
+        "export interface Msg { demandId?: string | null }\nexport const tag = 1;\n",
+      "server/Runtime.ts": "export const run = () => 1;\n",
+      "server/Consumer.ts": 'import { tag } from "./Types.ts";\nexport const c = tag;\n',
+      "server/Consumer.test.ts": 'import { c } from "./Consumer.ts";\n',
+      "server/RuntimeConsumer.ts": 'import { run } from "./Runtime.ts";\nexport const r = run();\n',
+      "server/RuntimeConsumer.test.ts": 'import { r } from "./RuntimeConsumer.ts";\n',
+      "server/DirectImport.test.ts": 'import { tag } from "./Types.ts";\n',
+      "server/testkit/typesHelper.ts":
+        'import { tag } from "../Types.ts";\nexport const h = tag;\n',
+      "server/ViaHelper.test.ts": 'import { h } from "./testkit/typesHelper.ts";\n',
+      // Non-import relative path reference (reads source text directly).
+      "server/SourceReader.test.ts":
+        'const raw = readFileSync(new URL("./Types.ts", import.meta.url), "utf8");\n',
+      // Source-reading helper via require.resolve.
+      "server/testkit/sourceHelper.ts": 'export const path = require.resolve("../Types.ts");\n',
+      "server/ViaSourceHelper.test.ts": 'import { path } from "./testkit/sourceHelper.ts";\n',
+      // Production file reading source text directly -> keeps its sibling test.
+      "server/Codegen.ts":
+        'export const src = readFileSync(new URL("./Types.ts", import.meta.url), "utf8");\n',
+      "server/Codegen.test.ts": 'import { src } from "./Codegen.ts";\n',
+      // Explicit @test-input glob.
+      "scripts/CheckTypes.test.ts": "// @test-input ../server/*.ts\nexport const ok = true;\n",
+      // Repo-relative quoted path reference.
+      "scripts/QuotedPath.test.ts":
+        'const src = readFileSync(join(root, "server/Types.ts"), "utf8");\n',
+      // Type-assertion tests (*.test-d.ts and expectTypeOf / assertType).
+      "server/TypesContract.test-d.ts": 'import type { Msg } from "./Types.ts";\n',
+      "server/AssertTypes.test.ts":
+        'import type { Msg } from "./Types.ts";\nexpectTypeOf<Msg>().toBeObject();\n',
+      "server/ViaHelperTypes.test.ts":
+        'import { h } from "./testkit/typesHelper.ts";\nassertType<number>(h);\n',
+    };
+    const files = new Set(Object.keys(sources));
+    const read = (file: string) => sources[file] ?? "";
+
+    assert.deepStrictEqual(
+      testsReaching({
+        changed: ["server/Types.ts"],
+        files,
+        packages: [],
+        read,
+        erased: new Set(["server/Types.ts"]),
+      }),
+      [
+        "scripts/CheckTypes.test.ts",
+        "scripts/QuotedPath.test.ts",
+        "server/AssertTypes.test.ts",
+        "server/Codegen.test.ts",
+        "server/SourceReader.test.ts",
+        "server/TypesContract.test-d.ts",
+        "server/ViaHelperTypes.test.ts",
+        "server/ViaSourceHelper.test.ts",
+      ],
+    );
+
+    // Runtime-changing sibling file in the same change still gets full runtime importer fan-out.
+    assert.deepStrictEqual(
+      testsReaching({
+        changed: ["server/Types.ts", "server/Runtime.ts"],
+        files,
+        packages: [],
+        read,
+        erased: new Set(["server/Types.ts"]),
+      }),
+      [
+        "scripts/CheckTypes.test.ts",
+        "scripts/QuotedPath.test.ts",
+        "server/AssertTypes.test.ts",
+        "server/Codegen.test.ts",
+        "server/RuntimeConsumer.test.ts",
+        "server/SourceReader.test.ts",
+        "server/TypesContract.test-d.ts",
+        "server/ViaHelperTypes.test.ts",
+        "server/ViaSourceHelper.test.ts",
+      ],
+    );
+
+    // Without erased proof, full runtime importer fan-out applies.
+    assert.includeMembers(
+      testsReaching({
+        changed: ["server/Types.ts"],
+        files,
+        packages: [],
+        read,
+      }),
+      ["server/Consumer.test.ts", "server/DirectImport.test.ts", "server/ViaHelper.test.ts"],
+    );
+  });
+
+  it("formats a concise diagnostic line for provably erased type-only edits", () => {
+    assert.isUndefined(formatErasedTypeOnlyMessage([]));
+    assert.strictEqual(
+      formatErasedTypeOnlyMessage(["b.ts", "a.ts"]),
+      "check:changed: skipping runtime importer fan-out for 2 provably erased type-only edits (typecheck, colocated, and source-reading tests kept): a.ts, b.ts",
+    );
+    assert.strictEqual(
+      formatErasedTypeOnlyMessage(["only.ts"]),
+      "check:changed: skipping runtime importer fan-out for 1 provably erased type-only edit (typecheck, colocated, and source-reading tests kept): only.ts",
+    );
+  });
+
   describe("dependencyChangeFiles", () => {
     const workspace = (patch: string) => `patchedDependencies:\n  dep-a@1.0.0: patches/${patch}\n`;
     const lock = (version: string) =>
@@ -3512,6 +3617,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
     "scripts/lib/staged-test-cache.ts",
+    "scripts/lib/erased-type-edit.ts",
     ".github/scripts/ci-changes.cjs",
     ".github/scripts/check-node-runtime.cjs",
     ".github/scripts/check-changed-receipt.cjs",
@@ -3632,7 +3738,13 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     export const probeHostCapabilities = async () =>
       JSON.parse(readFileSync(${JSON.stringify(capabilities)}, "utf8"));`,
   );
-  const linkedPackages = ["effect", "@effect/platform-node", "@t3tools/shared", "vite-plus"];
+  const linkedPackages = [
+    "effect",
+    "@effect/platform-node",
+    "@t3tools/shared",
+    "typescript-legacy",
+    "vite-plus",
+  ];
   const linkPackage = (modules: string, name: string) => {
     const dest = NodePath.join(modules, name);
     NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true });
@@ -3777,12 +3889,13 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       checkArgs: ReadonlyArray<string> = [],
       extraEnv?: Record<string, string>,
       checkout = root,
+      base = "HEAD",
     ) {
       return NodeChildProcess.spawnSync(
         process.execPath,
         [
           "scripts/check-changed.ts",
-          "HEAD",
+          base,
           ...(checkArgs.includes("--concurrency") ? [] : ["--concurrency", "6"]),
           ...checkArgs,
         ],
@@ -5429,4 +5542,141 @@ it("surfaces slow passing tests in check:changed summary across cached runs and 
     "fixture.test.ts :: takes over 25 percent of timeout (3.00s / 10.00s, 30%)",
   );
   expect(testCacheReplay.stdout).not.toContain(SLOW_TEST_MARKER);
+});
+
+it("narrows runtime importer fan-out for provably erased type-only edits while retaining typecheck, colocated/source-reading tests, push gate receipt, and fail-open behavior", () => {
+  using project = launcherFixture();
+  const typesFile = "packages/example/types.ts";
+  project.write(
+    typesFile,
+    [
+      "export interface LaunchInput {",
+      "  readonly demandId?: string;",
+      "}",
+      "export const buildTag = () => 1;",
+      "export const version = buildTag();",
+      "",
+    ].join("\n"),
+  );
+  project.write(
+    "packages/example/types.test.ts",
+    [
+      'import { expect, it } from "vite-plus/test";',
+      'import { version } from "./types.ts";',
+      'it("runs colocated test", () => { expect(version).toBeGreaterThan(0); });',
+      "",
+    ].join("\n"),
+  );
+  project.write(
+    "packages/example/consumer.ts",
+    ['import { version } from "./types.ts";', "export const consumed = version;", ""].join("\n"),
+  );
+  project.write(
+    "packages/example/consumer.test.ts",
+    [
+      'import { expect, it } from "vite-plus/test";',
+      'import { consumed } from "./consumer.ts";',
+      'it("runs importer sibling test", () => { expect(consumed).toBeGreaterThan(0); });',
+      "",
+    ].join("\n"),
+  );
+  project.write(
+    "packages/example/source-reader.test.ts",
+    [
+      'import * as NodeFS from "node:fs";',
+      'import { expect, it } from "vite-plus/test";',
+      'it("reads changed source file directly", () => {',
+      '  const source = NodeFS.readFileSync(new URL("./types.ts", import.meta.url), "utf8");',
+      '  expect(source).toContain("LaunchInput");',
+      "});",
+      "",
+    ].join("\n"),
+  );
+  project.commit("baseline");
+
+  // Positive control: widening an interface property is provably erased at runtime.
+  project.write(
+    typesFile,
+    [
+      "export interface LaunchInput {",
+      "  readonly demandId?: string | null;",
+      "}",
+      "export const buildTag = () => 1;",
+      "export const version = buildTag();",
+      "",
+    ].join("\n"),
+  );
+  const erasedRun = project.run("");
+  expect(erasedRun.status, erasedRun.stdout + erasedRun.stderr).toBe(0);
+  expect(erasedRun.stdout).toContain(
+    "check:changed: skipping runtime importer fan-out for 1 provably erased type-only edit (typecheck, colocated, and source-reading tests kept): packages/example/types.ts",
+  );
+  expect(erasedRun.stdout).toContain("pass  typecheck example");
+  expect(erasedRun.stdout).toContain("pass  test (2 files)");
+  expect(erasedRun.stdout).toContain("push gate: recorded this pass for the working tree");
+
+  // Negative control: a runtime value edit keeps full importer fan-out (including consumer.test.ts).
+  project.write(
+    typesFile,
+    [
+      "export interface LaunchInput {",
+      "  readonly demandId?: string | null;",
+      "}",
+      "export const buildTag = () => 2;",
+      "export const version = buildTag();",
+      "",
+    ].join("\n"),
+  );
+  const runtimeRun = project.run("");
+  expect(runtimeRun.status, runtimeRun.stdout + runtimeRun.stderr).toBe(0);
+  expect(runtimeRun.stdout).not.toContain("skipping runtime importer fan-out");
+  expect(runtimeRun.stdout).toContain("pass  typecheck example");
+  expect(runtimeRun.stdout).toContain("pass  test (3 files)");
+  expect(runtimeRun.stdout).toContain("push gate: recorded this pass for the working tree");
+
+  // Negative control (fail open on pragma/uncertain change): adding a bundler pragma comment keeps full selection.
+  project.write(
+    typesFile,
+    [
+      "export interface LaunchInput {",
+      "  readonly demandId?: string | null;",
+      "}",
+      "export const buildTag = () => 1;",
+      "export const version = /* #__PURE__ */ buildTag();",
+      "",
+    ].join("\n"),
+  );
+  const pragmaRun = project.run("");
+  expect(pragmaRun.status, pragmaRun.stdout + pragmaRun.stderr).toBe(0);
+  expect(pragmaRun.stdout).not.toContain("skipping runtime importer fan-out");
+  expect(pragmaRun.stdout).toContain("pass  test (3 files)");
+
+  // Mixed committed erased edit + uncommitted runtime edit against baseline fails open to full fan-out.
+  project.write(
+    typesFile,
+    [
+      "export interface LaunchInput {",
+      "  readonly demandId?: string | null;",
+      "}",
+      "export const buildTag = () => 1;",
+      "export const version = buildTag();",
+      "",
+    ].join("\n"),
+  );
+  project.commit("committed erased edit");
+  project.write(
+    typesFile,
+    [
+      "export interface LaunchInput {",
+      "  readonly demandId?: string | null;",
+      "}",
+      "export const buildTag = () => 3;",
+      "export const version = buildTag();",
+      "",
+    ].join("\n"),
+  );
+  const mixedRun = project.run("", "", project.source, [], {}, project.root, "HEAD~1");
+  expect(mixedRun.status, mixedRun.stdout + mixedRun.stderr).toBe(0);
+  expect(mixedRun.stdout).not.toContain("skipping runtime importer fan-out");
+  expect(mixedRun.stdout).toContain("pass  test (3 files)");
 });
