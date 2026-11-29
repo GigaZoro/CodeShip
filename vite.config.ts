@@ -2,7 +2,7 @@ import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
 import * as NodeURL from "node:url";
 import { remoteCacheUrl } from "./infra/task-cache/src/remoteCache.ts";
-import { cachedTestTasks } from "./scripts/lib/cached-tests.ts";
+import { cachedTestTasks, repositoryCheckTasks } from "./scripts/lib/cached-tests.ts";
 import { TEST_MAX_WORKERS } from "./scripts/lib/test-workers.ts";
 
 const TEST_EXCLUDE = [
@@ -119,7 +119,10 @@ const taskCacheConfig = {
 export default defineConfig({
   run: {
     cache: taskCacheConfig,
-    tasks: cachedTestTasks(process.env.T3_CACHED_TESTS),
+    tasks: {
+      ...cachedTestTasks(process.env.T3_CACHED_TESTS),
+      ...repositoryCheckTasks(),
+    },
   },
   resolve: {
     alias: {

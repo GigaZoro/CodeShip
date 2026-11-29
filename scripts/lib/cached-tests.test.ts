@@ -21,6 +21,7 @@ import {
   gitEnvironment,
   gitPaths,
   installFingerprint,
+  knipReadsUntrackedIgnores,
   matchesTestPath,
   MAX_SERVER_CHAINS,
   relativeTestPath,
@@ -1961,6 +1962,119 @@ describe("readsCheckoutGit", () => {
       ).toBe(false);
     } finally {
       NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("repositoryCheckTasks", () => {
+  it.each([
+    ["no .git, so knip reads the .gitignore files above it", {}, true],
+    ["an exclude file of comments", { ".git/info/exclude": "# git init\n" }, false],
+    ["an exclude pattern", { ".git/info/exclude": "# git init\nsrc/local.ts\n" }, true],
+    ["a worktree's .git file", { ".git": "gitdir: ../main/.git/worktrees/x\n" }, false],
+    [
+      "an exclude pattern a worktree's .git file leads to",
+      { ".git": "gitdir: gitdir\n", "gitdir/info/exclude": "src/local.ts\n" },
+      true,
+    ],
+    ["a .git file that names no gitdir", { ".git": "not a gitdir\n" }, true],
+    ["a gitdir it cannot read", { ".git": "gitdir: a\0b\n" }, true],
+  ] as const)("knip reads untracked ignores with %s", (_name, files, expected) => {
+    const directory = NodeFS.mkdtempSync(NodePath.join(tracedTempDir(), "knip-ignores-"));
+    try {
+      for (const [file, content] of Object.entries(files)) {
+        NodeFS.mkdirSync(NodePath.dirname(NodePath.join(directory, file)), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(directory, file), content);
+      }
+      expect(knipReadsUntrackedIgnores(directory)).toBe(expected);
+    } finally {
+      NodeFS.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("replays knip after a rebase over release notes and reruns it for every input that matters", () => {
+    const root = NodePath.resolve(import.meta.dirname, "../..");
+    const directory = NodeFS.realpathSync(
+      NodeFS.mkdtempSync(NodePath.join(tracedTempDir(), "repository-checks-")),
+    );
+    try {
+      const write = (file: string, content: string) => {
+        NodeFS.mkdirSync(NodePath.dirname(NodePath.join(directory, file)), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(directory, file), content);
+      };
+      const env = Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")),
+      );
+      Object.assign(env, { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" });
+      const git = (...args: Array<string>) =>
+        NodeChildProcess.execFileSync(
+          "git",
+          ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args],
+          { cwd: directory, env, stdio: "pipe" },
+        );
+      const knip = () =>
+        NodeChildProcess.spawnSync(
+          process.execPath,
+          [NodeURL.fileURLToPath(import.meta.resolve("vite-plus/bin")), "run", "knip:check:files"],
+          {
+            cwd: directory,
+            encoding: "utf8",
+            env: {
+              ...env,
+              NODE_OPTIONS: "",
+              VP_REMOTE_CACHE: "off",
+              VITE_CACHE_PATH: NodePath.join(directory, "cache"),
+              PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
+            },
+            timeout: 60_000,
+          },
+        );
+      write(".gitignore", "node_modules/\ncache/\n");
+      write("package.json", JSON.stringify({ name: "fixture", type: "module" }));
+      write("knip.json", JSON.stringify({ entry: ["src/index.ts"], project: ["src/**/*.ts"] }));
+      write(
+        "vite.config.mjs",
+        `import { repositoryCheckTasks } from ${JSON.stringify(
+          NodeURL.pathToFileURL(NodePath.join(import.meta.dirname, "cached-tests.ts")).href,
+        )};
+          const { "knip:check:files": files } = repositoryCheckTasks(${JSON.stringify(directory)});
+          export default { run: { tasks: { "knip:check:files": files } } };`,
+      );
+      write("src/index.ts", 'export { default } from "../docs/release-notes.md?raw";\n');
+      write("docs/release-notes.md", "## First\n");
+      write("node_modules/.pnpm/lock.yaml", "lockfileVersion: '9.0'\n");
+      git("init", "-q");
+      git("add", ".");
+      git("commit", "-q", "-m", "fixture");
+
+      const first = knip();
+      expect(first.status, first.stdout + first.stderr).toBe(0);
+
+      write("docs/release-notes.md", "## Second\n\n## First\n");
+      git("commit", "-q", "-am", "an unrelated commit on main");
+      const rebased = knip();
+      expect(rebased.status, rebased.stdout + rebased.stderr).toBe(0);
+      expect(rebased.stdout + rebased.stderr).toContain("cache hit");
+
+      write("node_modules/.pnpm/lock.yaml", "lockfileVersion: '9.0'\n\nsettings: {}\n");
+      const relinked = knip();
+      expect(relinked.status, relinked.stdout + relinked.stderr).toBe(0);
+      expect(relinked.stdout + relinked.stderr).toContain("cache miss");
+
+      write("src/unused.ts", "export const unused = 1;\n");
+      const added = knip();
+      expect(added.status, added.stdout + added.stderr).toBe(1);
+      expect(added.stdout).toContain("src/unused.ts");
+
+      write(".git/info/exclude", "src/unused.ts\n");
+      const excluded = knip();
+      expect(excluded.status, excluded.stdout + excluded.stderr).toBe(0);
+      write(".git/info/exclude", "# no patterns\n");
+      const included = knip();
+      expect(included.status, included.stdout + included.stderr).toBe(1);
+      expect(included.stdout).toContain("src/unused.ts");
+    } finally {
+      NodeFS.rmSync(directory, { recursive: true, force: true });
     }
   });
 });

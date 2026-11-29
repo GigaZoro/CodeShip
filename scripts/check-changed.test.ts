@@ -3644,7 +3644,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     JSON.stringify({
       type: "module",
       engines: { node: process.versions.node },
-      scripts: { "knip:check": "knip --include files" },
+      scripts: { "knip:check": "vp run knip:check:files && vp run knip:check:exports" },
     }),
   );
   write(
@@ -3970,6 +3970,9 @@ it("checks changed source paths through the Windows launcher with a fixed step b
   expect(calls.some(({ args }) => args[0] === "fmt" && args.includes(project.source))).toBe(true);
   expect(calls.some(({ args }) => args[0] === "run" && args.includes("typecheck"))).toBe(true);
   expect(calls.some(({ args }) => args.join(" ") === "run licenses:check")).toBe(true);
+  for (const task of ["knip:check:files", "knip:check:exports"]) {
+    expect(calls.some(({ args }) => args.join(" ") === `run ${task}`)).toBe(true);
+  }
   expect(calls.filter(({ args }) => args[0] === "install")).toEqual([
     { args: ["install", "--frozen-lockfile", "--prefer-offline"], cwd: project.root },
   ]);
@@ -4552,8 +4555,8 @@ it("runs apps/server groups in parallel chains with distinct group TMPDIRs and r
     );
   }
 
-  // Eight fast steps precede testStep in launcherFixture; 14 total slots leave 6 for testStep (3 chains).
-  const parallel = project.run("", "", project.source, ["--concurrency", "14"]);
+  // Nine fast steps precede testStep in launcherFixture; 15 total slots leave 6 for testStep (3 chains).
+  const parallel = project.run("", "", project.source, ["--concurrency", "15"]);
   expect(parallel.status, parallel.stdout + parallel.stderr).toBe(0);
   expect(parallel.stdout).toContain("pass  test (3 files)");
 
@@ -4650,13 +4653,13 @@ it("reuses passes in another worktree with the same inputs and tracked environme
     JSON.stringify({ layoutVersion: 5, prunedAt: "first" }),
   );
   const firstCheckout = project.checkout(files);
-  // Two workers here (6 preceding steps + 2 test slots under --concurrency 8) and one in the retry;
+  // Two workers here (7 preceding steps + 2 test slots under --concurrency 9) and one in the retry;
   // pass each checkout as PWD, which PowerShell leaves unset.
   const first = project.run(
     "",
     "",
     project.source,
-    ["--concurrency", "8"],
+    ["--concurrency", "9"],
     { ...passthrough, PWD: firstCheckout },
     firstCheckout,
   );

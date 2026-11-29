@@ -1,3 +1,7 @@
+## 2026-11-29 — knip and the license check replay across rebases in `check:changed`
+
+- Maintainers: `vp run check:changed` now runs knip's two passes and the third-party license check as Vite+ tasks (`knip:check:files`, `knip:check:exports`, `licenses:check` in `vite.config.ts`) that replay their last result while none of the files they read changed, so the recheck after a rebase over unrelated commits skips them instead of running them cold. `vp run knip:check` runs the same tasks.
+
 ## 2026-11-29 — Landers free their warm checkout while they wait on Windows
 
 - Maintainers: a landing gives its warm checkout back as soon as its local `check:changed` passes, instead of holding it through the Windows check, so other landers on the same machine start their checks without queueing behind it. The landing now prints a line when it starts waiting on the Windows check.

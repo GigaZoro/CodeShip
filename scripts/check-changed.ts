@@ -2588,19 +2588,20 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const runKnip = files.some(
     (file) => CODE.test(file) || path.basename(file) === "package.json" || file === "knip.jsonc",
   );
-  // CI runs knip:check as one script of `knip ... && knip ...` passes. The passes
-  // do not depend on each other, so they run side by side here.
+  // CI runs knip:check as one script of `vp run <task> && vp run <task>` passes, each a
+  // cached task in vite.config.ts. The passes do not depend on each other, so they run side by
+  // side here.
   const rootPackage = yield* fs
     .readFileString(inRoot("package.json"))
     .pipe(Effect.flatMap(decodeRootPackageJson), Effect.orDie);
   const knipCheck = rootPackage.scripts["knip:check"];
   const knipPasses: Array<Array<string>> = [];
   for (const command of knipCheck.split(" && ")) {
-    const [bin, ...args] = command.trim().split(/\s+/);
-    if (bin !== "knip" || /["'$\\|;&<>]/.test(command)) {
+    const task = /^vp run ([\w:-]+)$/.exec(command.trim())?.[1];
+    if (task === undefined) {
       return yield* Effect.fail(`check:changed cannot split knip:check: ${command}`);
     }
-    knipPasses.push(["exec", "knip", ...args]);
+    knipPasses.push(["run", task]);
   }
 
   // A version bump can leave a patch unused, causing pnpm to reject the install
@@ -2799,7 +2800,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     command("release notes", ["exec", "node", ".github/scripts/release-notes.cjs", "check", base]),
     ...(runPatchCheck ? [{ name: "unused patches", run: () => checkPatches }] : []),
     // The web and mobile builds stop on a shipped package without a license notice. Notices come
-    // from installed packages and files the license config names anywhere, so this always runs.
+    // from installed packages and files the license config names anywhere, so this always runs, and
+    // its task replays the last result while none of those changed.
     command("third-party licenses", ["run", "licenses:check"]),
     ...batched(present, (batch, part) =>
       command(`format${part}`, ["fmt", "--check", "--no-error-on-unmatched-pattern", ...batch]),

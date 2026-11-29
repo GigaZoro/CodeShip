@@ -25,6 +25,8 @@
       // release-desktop.yml runs the desktop launch check through xvfb-run, which knip
       // does not trace. The upstream sync task's prompt runs upstream-sync.ts.
       "entry": [
+        // The `licenses:check` task (scripts/lib/cached-tests.ts) runs it by path.
+        "check-third-party-licenses.ts",
         // These fixture scripts are injected into a browser page by path.
         "fixtures/*/*.js",
         "knip-schemas.ts",

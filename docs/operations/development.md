@@ -231,7 +231,9 @@ compares against the closest merge base with any remote's `main`, so a fork whos
 upstream still compares against upstream, or with a ref you pass. Before any check it installs
 `pnpm-lock.yaml` with `--frozen-lockfile`, as CI does, so a branch rebased onto new dependencies
 is checked against them, and a `package.json` the lockfile does not match fails at once. Upstream CI still runs the full
-test suites and the jobs the summary lists, so a local pass does not promise a green CI run.
+test suites and the jobs the summary lists, so a local pass does not promise a green CI run. knip's
+passes and the license check are Vite+ tasks that, like typecheck, replay their last result while
+none of the files they read has changed, so a rebase over unrelated commits does not run them again.
 
 The steps run side by side, as many at once as the machine allows: one per two cores and per 6 GiB
 of available memory, with a typecheck per affected package and the test step's workers counted
@@ -351,7 +353,8 @@ unused exports in `apps/web/src/components/ui/*.tsx`, while still reporting an e
 Use `vp run knip --workspace apps/web` to audit one workspace, including exports,
 or `vp run knip:production --workspace apps/web` to find code kept alive only by tests.
 The full export audit still has findings and is not a repo-wide CI gate. Extend the
-export check's workspace selectors as more workspaces become clean. Review callers before
+export check's workspaces (`KNIP_EXPORT_WORKSPACES` in
+[cached-tests.ts](../../scripts/lib/cached-tests.ts)) as more workspaces become clean. Review callers before
 deleting code; production mode can also report development scripts and test fixtures.
 Runtime-discovered entrypoints and dependency exceptions belong in [knip.jsonc](../../knip.jsonc).
 
