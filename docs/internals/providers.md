@@ -9,6 +9,24 @@ A driver kind identifies an integration; an instance identifies one configuratio
 lifecycle. Route work by instance, so two accounts using the same driver do not share mutable
 session or catalog state. For a new driver, start with [adding a provider](./adding-a-provider.md).
 
+## Where a provider fact goes
+
+Code outside a provider's own files never compares a driver kind such as `"codex"` or
+`"claudeAgent"`. The `t3code/no-provider-driver-branching` lint rule enforces this. Its per-file
+baseline holds the existing checks and only shrinks. Put each fact about a provider in its home:
+
+| The fact                                                                               | Its home                                                                           |
+| -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| What orchestration may ask of a session (goals, compaction, native subagent control)   | `OrchestrationV2ProviderCapabilities` on the adapter                               |
+| Server work only one integration needs (session import, usage identity, quota sources) | A hook on its `ProviderDriver`, absent for the others                              |
+| A static client fact (default model, icon, traits style, settings sections)            | Its `ProviderClientDefinition` in `packages/client-runtime/src/providerClients.ts` |
+| A per-instance fact the client renders (flags, usage windows, option roles)            | A `ServerProvider` field the driver fills when it builds the snapshot              |
+| Product policy across providers (ordering, which ones onboarding features)             | One list in the composition root, not a check per call site                        |
+| Stored keys that hold a driver name (drafts, settings, usage rows)                     | Unchanged: renaming them loses user data                                           |
+
+Fallbacks for servers older than a `ServerProvider` field read the field once, in the client's
+compatibility code, so new code reads only the field.
+
 ## Process and account isolation
 
 Accounts of one provider share MCP server configuration but never MCP sign-ins. OAuth servers

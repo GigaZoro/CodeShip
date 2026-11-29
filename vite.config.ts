@@ -377,6 +377,11 @@ export default defineConfig({
         rules: { "t3code/no-dom-test-environment": "error" },
       },
       {
+        // The rule skips provider code and tests itself; see its PROVIDER_CODE_PATH.
+        files: ["apps/{server,web,mobile,desktop}/src/**", "packages/**/src/**"],
+        rules: { "t3code/no-provider-driver-branching": "error" },
+      },
+      {
         files: ["packages/client-runtime/src/state/**", "apps/{web,mobile,desktop}/src/**"],
         rules: { "t3code/no-rpc-permission-bypass": ["error", { allowRawClientAccess: false }] },
       },

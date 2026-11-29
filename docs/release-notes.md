@@ -1,3 +1,7 @@
+## 2026-11-29 — Provider checks outside provider code stop growing
+
+- Maintainers: a new lint rule, `t3code/no-provider-driver-branching`, reports code outside a provider's own files that branches on a driver kind such as `"codex"`. A per-file baseline holds the 246 existing checks and can only shrink, and `node scripts/lint-baseline.ts <rule>` rewrites a ratchet rule's baseline (it replaces `scripts/toast-source-baseline.ts`). [Provider constraints](internals/providers.md) lists where each kind of provider fact belongs.
+
 ## 2026-11-29 — Thread details items you turn on always show
 
 - Usage limits, Machine load, Servers, Automations, Ask the agent, Git actions, Environment, Open in editor and Web assistants no longer disappear from the thread details card when it runs out of room. Turning more items on used to hide exactly those items; the card now scrolls instead.

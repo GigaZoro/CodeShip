@@ -1,20 +1,37 @@
 #!/usr/bin/env node
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off - A synchronous maintainer script over oxlint's output.
-// Rewrites oxlint-plugin-t3code/rules/require-toast-source.baseline.json: how many
-// toastManager.add calls in each apps/web file still have no data.source. Run it after
-// tagging toasts, or after an upstream sync brings new untagged ones.
+// Rewrites a ratchet rule's oxlint-plugin-t3code/rules/<rule>.baseline.json: how many findings of
+// the rule each file still has. Run it after fixing findings, or after an upstream sync brings new ones:
+//   node scripts/lint-baseline.ts require-toast-source
+//   node scripts/lint-baseline.ts no-provider-driver-branching
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+/** Where each ratchet rule runs. Keep these in step with the rule's overrides in vite.config.ts. */
+const RATCHETS: Record<string, { paths: string[]; ignorePatterns: string[] }> = {
+  "require-toast-source": {
+    paths: ["apps/web/src"],
+    ignorePatterns: ["**/*.test.ts", "**/*.test.tsx", "**/test/**"],
+  },
+  "no-provider-driver-branching": {
+    // The rule itself skips provider code and tests (PROVIDER_CODE_PATH).
+    paths: ["apps", "packages"],
+    ignorePatterns: ["**/node_modules/**", "**/dist/**", "apps/marketing/**"],
+  },
+};
+
+const RULE = process.argv[2] ?? "";
+const ratchet = Object.hasOwn(RATCHETS, RULE) ? RATCHETS[RULE] : undefined;
+if (ratchet === undefined) {
+  console.error(`Usage: node scripts/lint-baseline.ts <${Object.keys(RATCHETS).join(" | ")}>`);
+  process.exit(2);
+}
+
 const ROOT = NodePath.resolve(import.meta.dirname, "..");
-const BASELINE = NodePath.join(
-  ROOT,
-  "oxlint-plugin-t3code/rules/require-toast-source.baseline.json",
-);
-const RULE = "require-toast-source";
+const BASELINE = NodePath.join(ROOT, `oxlint-plugin-t3code/rules/${RULE}.baseline.json`);
 
 const requireFromRoot = NodeModule.createRequire(NodePath.join(ROOT, "package.json"));
 const oxlintPackage = NodeModule.createRequire(
@@ -22,7 +39,7 @@ const oxlintPackage = NodeModule.createRequire(
 ).resolve("oxlint/package.json");
 const oxlintBin = NodePath.join(NodePath.dirname(oxlintPackage), "bin", "oxlint");
 
-const configDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "toast-source-baseline-"));
+const configDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "lint-baseline-"));
 try {
   const configPath = NodePath.join(configDir, "oxlintrc.json");
   NodeFS.writeFileSync(
@@ -32,12 +49,12 @@ try {
         { name: "t3code", specifier: NodePath.join(ROOT, "oxlint-plugin-t3code/index.ts") },
       ],
       rules: { [`t3code/${RULE}`]: ["error", { grandfathered: {} }] },
-      ignorePatterns: ["**/*.test.ts", "**/*.test.tsx", "**/test/**"],
+      ignorePatterns: ratchet.ignorePatterns,
     }),
   );
   const run = NodeChildProcess.spawnSync(
     process.execPath,
-    [oxlintBin, "--config", configPath, "-f", "json", "apps/web/src"],
+    [oxlintBin, "--config", configPath, "-f", "json", ...ratchet.paths],
     { cwd: ROOT, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 },
   );
   // oxlint exits 1 when it reports anything, which is the point here.
@@ -56,7 +73,7 @@ try {
   const sorted = Object.fromEntries([...counts].sort(([a], [b]) => a.localeCompare(b)));
   NodeFS.writeFileSync(BASELINE, `${JSON.stringify(sorted, null, 2)}\n`);
   const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
-  console.log(`${counts.size} files, ${total} untagged toasts`);
+  console.log(`${RULE}: ${counts.size} files, ${total} findings`);
 } finally {
   NodeFS.rmSync(configDir, { recursive: true, force: true });
 }
