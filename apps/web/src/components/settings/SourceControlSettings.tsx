@@ -600,9 +600,16 @@ function SourceControlDiscoverySections() {
           onScan={handleScan}
         />
       )}
-      {environmentId === null ? null : (
-        <IssueTrackerSettings key={environmentId} environmentId={environmentId} />
-      )}
+      <SettingScope setting="issue-trackers">
+        {({ environment: trackerEnvironment }) =>
+          trackerEnvironment?.connection.phase === "connected" ? (
+            <IssueTrackerSettings
+              key={trackerEnvironment.environmentId}
+              environmentId={trackerEnvironment.environmentId}
+            />
+          ) : null
+        }
+      </SettingScope>
     </>
   );
 }

@@ -1745,6 +1745,13 @@ it.effect("gives every interval, one-time, run-now and bound occurrence a demand
             sent.push({ title: "Bound", messageId: input.messageId, demandId: input.demandId });
             return {} as never;
           }),
+        getThreadShell: () =>
+          Effect.succeed({
+            projectId: "project-run-history",
+            deletedAt: null,
+            archivedAt: null,
+          } as never),
+        getThreadRecords: () => Effect.succeed({ runs: [], messages: [] } as never),
       }),
     );
     yield* Effect.gen(function* () {

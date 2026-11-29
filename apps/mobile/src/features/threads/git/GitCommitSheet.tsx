@@ -54,9 +54,6 @@ export function GitCommitSheet(props: GitCommitSheetProps) {
   );
 
   const busy = gitState.gitOperationLabel !== null;
-  const isCurrentThread =
-    selectedThread?.environmentId === props.route.params.environmentId &&
-    selectedThread.id === props.route.params.threadId;
   const isDefaultRef = gitStatus.data?.isDefaultRef ?? false;
   const allFiles = gitStatus.data?.workingTree?.files ?? [];
 
@@ -80,18 +77,11 @@ export function GitCommitSheet(props: GitCommitSheetProps) {
   const selectedFiles = allFiles.filter((file) => !excludedFiles.has(file.path));
   const allSelected = excludedFiles.size === 0;
   const noneSelected = selectedFiles.length === 0;
-  const canCommit =
-    isCurrentThread &&
-    canWriteSourceControl &&
-    !busy &&
-    !noneSelected &&
-    gitStatus.data?.isRepo === true &&
-    gitStatus.data.refName === selectionBranch;
   const selectedInsertions = selectedFiles.reduce((sum, file) => sum + file.insertions, 0);
   const selectedDeletions = selectedFiles.reduce((sum, file) => sum + file.deletions, 0);
 
   const runCommitAction = async (featureBranch: boolean) => {
-    if (!canCommit || (featureBranch && !canCreateFeatureBranch)) return;
+    if (!canWriteSourceControl || (featureBranch && !canCreateFeatureBranch)) return;
     const commitMessage = dialogCommitMessage.trim();
     if (selectionKey !== null) {
       retainedExclusions.set(selectionKey, { refName: selectionBranch, excluded: excludedFiles });
@@ -251,7 +241,7 @@ export function GitCommitSheet(props: GitCommitSheetProps) {
           icon="checkmark"
           tone="primary"
           fullWidth
-          disabled={!canCommit}
+          disabled={!canWriteSourceControl || noneSelected || busy}
           onPress={() => void runCommitAction(false)}
         />
         <Button
@@ -259,7 +249,7 @@ export function GitCommitSheet(props: GitCommitSheetProps) {
           icon="arrow.branch"
           tone="text"
           fullWidth
-          disabled={!canCommit || !canCreateFeatureBranch}
+          disabled={!canWriteSourceControl || !canCreateFeatureBranch || noneSelected || busy}
           onPress={() => void runCommitAction(true)}
         />
       </View>

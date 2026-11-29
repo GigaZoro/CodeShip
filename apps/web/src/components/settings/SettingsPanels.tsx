@@ -1323,7 +1323,9 @@ export function ChatSettingsPanel() {
             }
           />
         </AdvancedSettings>
-        <PromptSuggestionsRow />
+        <SettingScope setting="prompt-suggestions-beta">
+          <PromptSuggestionsRow />
+        </SettingScope>
       </SettingsSection>
 
       <SettingsSection id="messages" title={t("Messages")}>
@@ -2532,9 +2534,51 @@ export function MaintenanceSettingsPanel() {
 
           <SettingsSection id="background" title={t("Background activity")}>
             <BackgroundActivitySettingsRow />
-            <WorkflowsRow />
-            <WorkflowSkippedRunsRow />
-            <AgentFeedbackRow />
+            <SettingScope setting="workflows-beta">
+              <WorkflowsRow />
+            </SettingScope>
+            <SettingScope setting="workflow-skipped-runs">
+              <WorkflowSkippedRunsRow />
+            </SettingScope>
+            <SettingScope setting="keep-awake-while-agents-work">
+              {({ settings, updateSettings }) => (
+                <SettingsRow
+                  serverScoped
+                  settingKeys={["keepAwakeWhileAgentsWork"]}
+                  {...searchableSetting("keep-awake-while-agents-work")}
+                  description={t(
+                    "Stop the computer from going to sleep while agents are working, and let it sleep once they finish. Closing a laptop lid still puts it to sleep.",
+                  )}
+                  resetAction={
+                    settings.keepAwakeWhileAgentsWork !==
+                    DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork ? (
+                      <SettingResetButton
+                        label={t("keep awake while agents work")}
+                        onClick={() =>
+                          updateSettings({
+                            keepAwakeWhileAgentsWork:
+                              DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork,
+                          })
+                        }
+                      />
+                    ) : null
+                  }
+                  control={
+                    <ScopedSwitch
+                      settingKeys={["keepAwakeWhileAgentsWork"]}
+                      checked={settings.keepAwakeWhileAgentsWork}
+                      onCheckedChange={(checked) =>
+                        updateSettings({ keepAwakeWhileAgentsWork: Boolean(checked) })
+                      }
+                      aria-label={t("Keep awake while agents work")}
+                    />
+                  }
+                />
+              )}
+            </SettingScope>
+            <SettingScope setting="agent-feedback">
+              <AgentFeedbackRow />
+            </SettingScope>
             <AutomatedStartMemoryGuardRow />
             <AdvancedSettings
               targetIds={[

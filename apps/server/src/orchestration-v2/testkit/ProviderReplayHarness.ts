@@ -279,6 +279,12 @@ export function layerWithRegistry<Error>(
     readonly runContinuationWorker?: boolean;
     readonly recoverOnStartup?: boolean;
     readonly continueThreadsAfterServerUpdate?: boolean;
+    /**
+     * Admits held automatic starts as production does, with memory always to spare. On by default
+     * only with an effect worker or a recovery: a test that drives the effect worker itself owns
+     * admission too, and may run a memory admission queue of its own.
+     */
+    readonly runMemoryAdmission?: boolean;
     /** Lets a test hold a projection read open to order concurrent dispatches. */
     readonly wrapProjectionStore?: (
       store: ProjectionStore.ProjectionStoreV2Shape,
@@ -685,8 +691,10 @@ export function layerWithRegistry<Error>(
             }),
           ).pipe(Layer.provideMerge(layerReplayRuntime), Layer.provide(layerStartupRecovery));
         })();
-  // Held automatic starts go as they do in production, with memory always to spare here, also
-  // when the test drives the effect worker itself.
+  const runMemoryAdmission =
+    options.runMemoryAdmission ??
+    (options.runEffectWorker !== false || options.recoverOnStartup === true);
+  if (!runMemoryAdmission) return layerRuntimeWithWorker;
   return MemoryAdmissionQueue.layer.pipe(
     Layer.provide(Layer.merge(Scheduler.layer, MemoryAdmission.layerTest())),
     Layer.provideMerge(layerRuntimeWithWorker),

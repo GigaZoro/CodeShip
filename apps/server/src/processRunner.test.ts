@@ -318,8 +318,12 @@ describe("runProcess", () => {
   );
 });
 
+// ProcessRunner.layer runs commands through WorkerProcessSpawner, so the launcher tests build the
+// runner on the spawner in context, as the server's other spawn sites receive it.
+const layerRunner = Layer.effect(ProcessRunner.ProcessRunner, ProcessRunner.make());
+
 // The server's spawner stack, as server.ts builds it.
-const layerLaunched = ProcessRunner.layer.pipe(Layer.provide(ProcessLauncher.layerServer));
+const layerLaunched = layerRunner.pipe(Layer.provide(ProcessLauncher.layerServer));
 
 // A command's $PPID, required to be the helper: signalling a fallback's parent would hit the test runner.
 const expectHelperPid = (stdout: string) => {
@@ -628,7 +632,7 @@ describe("ProcessRunner.layer", () => {
         expect(yield* launcher.currentPid).toBe(replacement);
       }).pipe(
         Effect.provide(
-          ProcessRunner.layer.pipe(
+          layerRunner.pipe(
             Layer.provideMerge(Layer.effectContext(ProcessLauncher.make("1 second"))),
             Layer.provide(NodeServices.layer),
           ),
@@ -668,9 +672,7 @@ describe("ProcessRunner.layer", () => {
         );
         const runner = Context.get(
           yield* Layer.build(
-            ProcessRunner.layer.pipe(
-              Layer.provide(Layer.effectContext(ProcessLauncher.make("1 second"))),
-            ),
+            layerRunner.pipe(Layer.provide(Layer.effectContext(ProcessLauncher.make("1 second")))),
           ),
           ProcessRunner.ProcessRunner,
         );

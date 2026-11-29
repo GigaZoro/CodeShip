@@ -1506,7 +1506,8 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "issue-trackers",
     title: msg("Issue trackers"),
     to: "/settings/source-control",
-    scope: "environment-defaults",
+    // Trackers connect and bind per machine, so the section works on one machine at a time.
+    scope: "environment",
     searchTerms: ["linear jira issues tracker team api key connect bind project"],
   },
   {

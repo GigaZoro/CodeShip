@@ -144,6 +144,7 @@ import {
   SettingsSection,
 } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
+import { SettingScope } from "./SettingScope";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
@@ -519,10 +520,9 @@ function DictionaryEditor(props: {
 
 /** Vocabulary stored on the environment with the project, read by everyone who dictates there. */
 function ProjectDictionaryRow() {
-  const scope = useOptionalSettingsScope();
+  const scope = useSettingsScope();
   const words = useScopedSettings((settings) => settings.speechProjectCustomWords);
   const updateScopedSettings = useUpdateScopedSettings();
-  if (scope === null) return null;
   const isProjectScope = scope.scope.kind === "project" || scope.scope.kind === "checkout";
   return (
     <SettingsRow
@@ -1784,7 +1784,11 @@ export function VoiceSettingsPanel() {
             />
           </div>
         </SettingsRow>
-        <ProjectDictionaryRow />
+        {settingsScope !== null ? (
+          <SettingScope setting="speech-project-dictionary">
+            <ProjectDictionaryRow />
+          </SettingScope>
+        ) : null}
       </SettingsSection>
 
       <SettingsSection id={searchableSetting("speech-post-processing").id} title={t("Cleanup")}>
@@ -1859,7 +1863,11 @@ export function VoiceSettingsPanel() {
             ) : null}
           </SettingsRow>
         ) : null}
-        {cleanupEnabled && settingsScope !== null ? <CleanupModelRow /> : null}
+        {cleanupEnabled && settingsScope !== null ? (
+          <SettingScope setting="speech-post-processing-model">
+            <CleanupModelRow />
+          </SettingScope>
+        ) : null}
         {cleanupEnabled ? (
           <SettingsRow
             {...searchableSetting("speech-correction-word")}

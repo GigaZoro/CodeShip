@@ -2878,13 +2878,22 @@ const make = Effect.gen(function* () {
       status: OrchestratorMcpDelegateTaskResult["status"],
     ) {
       if (delivery === undefined || !isTerminalTaskStatus(status)) return;
-      if (terminalTaskResultFingerprint(currentTask) === null) return;
-      if (currentTask.completionDelivery?.state === "disposed" && source === "implicit") return;
+      // The task row read before its child settled has no result to fingerprint yet, so the
+      // row is read again; one still without a result is observed by a later read.
+      const observedTask =
+        terminalTaskResultFingerprint(currentTask) !== null
+          ? currentTask
+          : (yield* loadTasks(scope.thread.threadId, [currentTask.id])).find(
+              (candidate) => candidate.id === currentTask.id,
+            );
+      if (observedTask === undefined || terminalTaskResultFingerprint(observedTask) === null)
+        return;
+      if (observedTask.completionDelivery?.state === "disposed" && source === "implicit") return;
       const parentProjection = yield* loadCallerRecords(scope.thread.threadId, ["runs"]);
       const reader =
         delivery === "task-status" ? taskResultReader(scope.thread, parentProjection) : delivery;
       if (reader === undefined) return;
-      yield* observeTaskResult(scope, currentTask, parentProjection, reader, source);
+      yield* observeTaskResult(scope, observedTask, parentProjection, reader, source);
     });
     const task = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
       (candidate) =>

@@ -1624,7 +1624,8 @@ const exitWhileIdle = (options: {
           ProviderReplayHarness.layerWithRegistry(
             { name: "claude-idle-exit-awaited-task" },
             registry,
-            { runEffectWorker: false, runContinuationWorker: true },
+            // The wake is an automatic start, so it waits for memory admission before it starts.
+            { runEffectWorker: false, runContinuationWorker: true, runMemoryAdmission: true },
           ),
         ),
       );

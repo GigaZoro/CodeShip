@@ -1189,7 +1189,11 @@ it.effect("bounds runtime provider-thread reads by ownership and preserves recov
     const nodeStatements: typeof statements = [];
     const observe: Statement.Transformer = (statement) => {
       const compiled = statement.compile();
-      if (compiled[0].includes("SELECT provider_thread.payload_json")) statements.push(compiled);
+      // The selected payload folds in pinned system instructions, so match the aliased source.
+      if (
+        compiled[0].includes("FROM orchestration_v2_projection_provider_threads AS provider_thread")
+      )
+        statements.push(compiled);
       if (
         compiled[0].includes("FROM orchestration_v2_projection_nodes AS node") &&
         compiled[0].includes("INDEXED BY orchestration_v2_projection_nodes_live_idx")

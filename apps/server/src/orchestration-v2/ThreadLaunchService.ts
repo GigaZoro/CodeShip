@@ -1285,7 +1285,8 @@ const make = Effect.gen(function* () {
         setupTerminalId = setup.terminalId;
         if (setup.completion) {
           if (setup.async) {
-            awaitAsyncSetup = setup.completion.pipe(
+            // Record the result when the script ends, not after the agent starts.
+            const asyncSetup = yield* setup.completion.pipe(
               Effect.asVoid,
               Effect.catchCause((cause) =>
                 setupTracker.stageStatus(
@@ -1295,7 +1296,9 @@ const make = Effect.gen(function* () {
                   failureDetail(Cause.squash(cause)),
                 ),
               ),
+              Effect.forkChild,
             );
+            awaitAsyncSetup = Fiber.join(asyncSetup);
           } else {
             const { exitCode } = yield* setup.completion;
             if (exitCode !== 0)

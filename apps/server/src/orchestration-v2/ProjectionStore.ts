@@ -345,6 +345,37 @@ export type ProjectionSettlementCandidate = Pick<
     readonly latestResumingMessageAt: DateTime.Utc | null;
   };
 
+/** What a subagent's automatic settle saw of its parent's task when it was decided. */
+export interface AutoSettleParentExpectation {
+  readonly parentResultKey?: string | undefined;
+  readonly parentResultAt?: DateTime.Utc | undefined;
+}
+
+/**
+ * Whether a subagent's automatic settle still matches its parent's task. A settle on a delivered
+ * result names that result (its key, or else its time); one without a result settles with a parent
+ * that is still done, so a reopened parent keeps the child.
+ */
+export const autoSettleParentHolds = (
+  candidate:
+    | Pick<ProjectionSettlementCandidate, "parentResultKey" | "parentResultAt" | "parentDone">
+    | undefined,
+  expected: AutoSettleParentExpectation,
+): boolean => {
+  if (candidate === undefined) return false;
+  if (expected.parentResultKey !== undefined) {
+    return candidate.parentResultKey === expected.parentResultKey;
+  }
+  if (expected.parentResultAt !== undefined) {
+    return (
+      candidate.parentResultAt !== null &&
+      DateTime.toEpochMillis(candidate.parentResultAt) ===
+        DateTime.toEpochMillis(expected.parentResultAt)
+    );
+  }
+  return candidate.parentDone;
+};
+
 const ProjectionCheckpointContext = Schema.Struct({
   runs: Schema.Array(
     OrchestrationV2RunJsonSchema.mapFields(({ id, ordinal, status }) => ({ id, ordinal, status })),

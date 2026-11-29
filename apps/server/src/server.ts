@@ -439,14 +439,15 @@ const layerRelayClient = Layer.unwrap(
 const layerSpawner = SpawnWorker.layerServer.pipe(Layer.provide(NodeServices.layer));
 
 // Wraps the spawner beneath it. On Windows, what a command left running ends with it once
-// something shows it did.
+// something shows it did. Elsewhere each detached command's group number stays held through
+// cleanup, over the launcher too: a command it hosts is signalled the same way.
 const layerServerSpawner = Layer.effect(
   ChildProcessSpawner.ChildProcessSpawner,
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     return endingWindowsTrees(spawner, yield* HostProcess.Platform, "leftBehind");
   }),
-).pipe(Layer.provideMerge(ProcessLauncher.layerServer));
+).pipe(Layer.provideMerge(layerHeldProcessGroups), Layer.provideMerge(ProcessLauncher.layerServer));
 
 const isAddressInUse = (cause: unknown) =>
   typeof cause === "object" && cause !== null && "code" in cause && cause.code === "EADDRINUSE";
@@ -539,7 +540,6 @@ const layerMigrationProgress = Layer.effect(
 
 export const layerPlatformServices = DocumentText.layer.pipe(
   Layer.provideMerge(layerServerSpawner),
-  Layer.provideMerge(layerHeldProcessGroups),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerSpawner)),
 );
 

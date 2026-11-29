@@ -248,6 +248,7 @@ import {
 } from "./DispatchModeLimit.ts";
 import {
   applyToProjection,
+  autoSettleParentHolds,
   emptyProjection,
   threadShellFromProjection,
   ProjectionStoreV2,
@@ -2856,14 +2857,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (!isUndeliveredMailboxSteer({ ...messages, ...runs, ...turns }, delivery.messageId))
           return;
       }
-      const projection = yield* projectionStore.getThreadRecords(
-        threadId,
-        ["providerThreads", "runs"],
-        {
-          providerThreadIds:
-            parentRun.providerThreadId === null ? [] : [parentRun.providerThreadId],
-        },
-      );
+      const projection = yield* projectionStore.getThreadRecords(threadId, ["providerThreads"], {
+        providerThreadIds: parentRun.providerThreadId === null ? [] : [parentRun.providerThreadId],
+      });
       const providerThread =
         parentRun.providerThreadId === null
           ? undefined
@@ -2875,8 +2871,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       // Hold fresh turns on idle threads while draining; the open delivery stays durable in SQLite
       // and is re-offered automatically when drain clears or on post-restart startup.
-      if ((yield* isDrainingRef(updateDrain)) && !projection.runs.some(isActiveRun)) {
-        return;
+      if (yield* isDrainingRef(updateDrain)) {
+        // Only the thread's active runs, so a long thread's history stays unread.
+        const { runs: activeRuns } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+          runStatuses: ["preparing", "starting", "running", "waiting"],
+        });
+        if (!activeRuns.some(isActiveRun)) return;
       }
       yield* continuationRequests.offer({
         threadId,
@@ -19010,16 +19010,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
               ),
             );
-          const resultAt = candidate?.parentResultAt ?? null;
-          if (
-            candidate === undefined ||
-            (command.parentResultKey !== undefined &&
-              candidate.parentResultKey !== command.parentResultKey) ||
-            (command.parentResultAt === undefined
-              ? !candidate.parentDone
-              : resultAt === null ||
-                DateTime.toEpochMillis(resultAt) !== DateTime.toEpochMillis(command.parentResultAt))
-          ) {
+          if (!autoSettleParentHolds(candidate, command)) {
             return yield* new OrchestratorDispatchError({
               commandId: command.commandId,
               commandType: command.type,
@@ -19820,6 +19811,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     ...(command.parentResultKey === undefined
                       ? {}
                       : { parentResultKey: command.parentResultKey }),
+                    ...(command.parentResultAt === undefined
+                      ? {}
+                      : { parentResultAt: command.parentResultAt }),
                   },
                 }
               : {}),

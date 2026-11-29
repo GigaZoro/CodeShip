@@ -1538,12 +1538,17 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
       expect(calls).toEqual([]);
       return;
     }
+    if (primaryState === "signed out, fallback failed") {
+      // A signed-out account with nothing to fall back to is refused before its CLI is started.
+      expect(Exit.isFailure(generated)).toBe(true);
+      expect(calls).toEqual([]);
+      return;
+    }
     expect(generated).toEqual(Exit.succeed({ title: "Generated title" }));
     expect(calls).toEqual([
       primaryState === "ready" ||
       primaryState === "pending" ||
-      primaryState === "not installed, fallback disabled for project" ||
-      primaryState === "signed out, fallback failed"
+      primaryState === "not installed, fallback disabled for project"
         ? selection
         : primaryState === "not installed, fallback model cannot generate text" ||
             primaryState === "disabled, thread default model cannot generate text"

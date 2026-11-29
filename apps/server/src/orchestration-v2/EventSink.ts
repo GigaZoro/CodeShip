@@ -235,9 +235,8 @@ export interface EventSinkV2Shape {
       readonly reason: string;
     };
     /** Rechecked inside the commit transaction so concurrent writes cannot invalidate an auto-settle. */
-    readonly autoSettleGuard?: {
+    readonly autoSettleGuard?: ProjectionStore.AutoSettleParentExpectation & {
       readonly snapshotAt: DateTime.Utc;
-      readonly parentResultKey?: string;
     };
   }) => Effect.Effect<
     {
@@ -909,11 +908,7 @@ const layerBase: Layer.Layer<
       }
       if (thread.lineage.relationshipToParent === "subagent") {
         const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
-        if (
-          candidate === undefined ||
-          (guard.parentResultKey !== undefined &&
-            candidate.parentResultKey !== guard.parentResultKey)
-        ) {
+        if (!ProjectionStore.autoSettleParentHolds(candidate, guard)) {
           return `Thread ${threadId}'s parent task changed before automatic settlement.`;
         }
       }

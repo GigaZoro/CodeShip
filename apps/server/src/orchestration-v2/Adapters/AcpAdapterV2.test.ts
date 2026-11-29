@@ -44,6 +44,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
 import { deriveBlockedOnThreadWait } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { markWindowsJobSpawner } from "@t3tools/shared/windowsJobSpawner";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -614,10 +615,14 @@ it.effect("detaches owned ACP processes on POSIX hosts but not on Windows", () =
         Effect.provideService(HostProcess.Platform, platform),
         Effect.provideService(
           ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make((command) => {
-            if (ChildProcess.isStandardCommand(command)) detached = command.options.detached;
-            return Effect.die("spawn stopped by test");
-          }),
+          // Windows commands go through a job host this test has none of; marking the spawner
+          // as one that already owns jobs hands the command through as the runtime built it.
+          markWindowsJobSpawner(
+            ChildProcessSpawner.make((command) => {
+              if (ChildProcess.isStandardCommand(command)) detached = command.options.detached;
+              return Effect.die("spawn stopped by test");
+            }),
+          ),
         ),
         Effect.scoped,
         Effect.exit,
