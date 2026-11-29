@@ -1,3 +1,8 @@
+## 2026-11-29 — Clearer Background notices
+
+- **Background notices** now keep ongoing notices at the top and move a notice up when it updates, mark the ones you had not seen as **New**, show an icon for each kind, and say how long a resolved one lasted.
+- **Clear resolved** in **Background notices** hides finished notices; **Settings > Diagnostics > Recent notices** still counts them.
+
 ## 2026-11-29 — The per-repository chat limit holds when a linked machine answers slowly
 
 - The limit of 4 implementation chats per repository across linked machines no longer lets extra chats start when a linked machine is slow to report its count. A reachable machine that misses one check keeps the count it last reported for up to 10 minutes instead of counting as 0.

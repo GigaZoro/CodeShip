@@ -2,6 +2,7 @@ import type { ToastManager } from "@base-ui/react/toast";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  activityLogEntries,
   NOTICE_COALESCE_WINDOW_MS,
   NOTICE_LOG_CAPACITY,
   createNoticeLog,
@@ -266,6 +267,34 @@ describe("withNoticeLog", () => {
       NOTICE_LOG_CAPACITY,
       "open",
     ]);
+  });
+});
+
+describe("activityLogEntries", () => {
+  it("lists ongoing entries first, newest activity first, and hides cleared ended ones", () => {
+    const { log, manager, advance } = setup();
+    const quiet = (title: string, id?: string) =>
+      manager.add({ ...(id ? { id } : {}), title, data: { source: "slow-rpc", quiet: true } });
+    const titles = () =>
+      activityLogEntries(log.getSnapshot(), log.clearedAt()).map((record) => record.title);
+
+    quiet("Cloning", "clone");
+    advance(1_000);
+    manager.close(quiet("Recovered"));
+    advance(1_000);
+    quiet("Slow");
+    manager.add({ title: "Toast", data: { source: "guide-run" } });
+    advance(1_000);
+    // The clone reporting progress moves it above the newer slow request.
+    quiet("Cloning 50%", "clone");
+    expect(titles()).toEqual(["Cloning 50%", "Slow", "Recovered"]);
+
+    log.clearEnded();
+    advance(1_000);
+    manager.close("clone");
+    expect(titles()).toEqual(["Slow", "Cloning 50%"]);
+    // Diagnostics still sees what the popover hides.
+    expect(summarizeNoticeEmitters(log.getSnapshot())[0]?.logged).toBe(3);
   });
 });
 

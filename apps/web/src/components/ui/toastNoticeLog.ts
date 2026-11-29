@@ -122,6 +122,10 @@ export interface NoticeLog {
   readonly isDismissing: (id: string) => boolean;
   readonly lastSeenAt: () => number;
   readonly markSeen: () => void;
+  /** Activity log entries that ended at or before this time are hidden from the popover. */
+  readonly clearedAt: () => number;
+  /** Hides ended activity log entries; Diagnostics still counts them. */
+  readonly clearEnded: () => void;
 }
 
 export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
@@ -131,6 +135,7 @@ export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
   const eventListeners = new Set<(event: NoticeEvent) => void>();
   const dismissing = new Set<string>();
   let seenAt = 0;
+  let clearedAt = 0;
 
   const notify = () => {
     for (const listener of listeners) listener();
@@ -273,7 +278,28 @@ export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
       seenAt = clock.now();
       notify();
     },
+    clearedAt: () => clearedAt,
+    clearEnded() {
+      clearedAt = clock.now();
+      notify();
+    },
   };
+}
+
+/** The popover's entries: ongoing ones first, then the rest, each newest first. */
+export function activityLogEntries(
+  records: ReadonlyArray<NoticeRecord>,
+  clearedAt: number,
+): ReadonlyArray<NoticeRecord> {
+  return records
+    .filter(
+      (record) =>
+        record.delivery === "activity-log" &&
+        (record.endedAt === null || record.endedAt > clearedAt),
+    )
+    .toSorted(
+      (a, b) => Number(b.outcome === "open") - Number(a.outcome === "open") || b.lastAt - a.lastAt,
+    );
 }
 
 export const noticeLog = createNoticeLog();
