@@ -35,6 +35,7 @@ import { OtlpTracer, OtlpSerialization } from "effect/observability";
 
 import * as ServerConfig from "./config.ts";
 import { MachineRestartHold } from "./cloud/machineRestartHold.ts";
+import * as UpdateDrain from "./cloud/updateDrain.ts";
 import * as DesktopTelemetryReceiver from "./resourceTelemetry/DesktopTelemetryReceiver.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
@@ -398,9 +399,11 @@ export const layerDesktopRestartHoldRoute = HttpRouter.add(
       return HttpServerResponse.empty({ status: 404 });
     }
     const request = yield* HttpServerRequest.HttpServerRequest;
-    const drain = Option.exists(
-      HttpServerRequest.toURL(request),
-      (url) => url.searchParams.get("drain") === "1",
+    const drain = Option.getOrUndefined(
+      Option.filter(
+        Option.map(HttpServerRequest.toURL(request), (url) => url.searchParams.get("drain")),
+        UpdateDrain.isDrainHolds,
+      ),
     );
     const machine = yield* MachineRestartHold;
     // The compression middleware buffers a body it compresses; no-transform keeps lines flowing.

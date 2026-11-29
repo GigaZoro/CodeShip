@@ -89,7 +89,8 @@ published after the scheduled time are available, it waits for the next day. You
 setting across machines.
 
 The machine first gives chats two hours to finish, then holds new scheduled starts and gives
-running chats another three hours. After that it waits up to one more hour for background work
+running chats another three hours. Messages you send still start while it waits; agents' wakes and
+automatic retries wait for the update. After that it waits up to one more hour for background work
 and running tool calls, then installs. A chat that starts while the release downloads does not
 restart these waits. Scheduled starts and accepted webhooks stay held while the release downloads
 and until the restart, and run after it (or when the wait ends without an install). A held

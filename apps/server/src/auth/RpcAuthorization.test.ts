@@ -542,6 +542,7 @@ it.effect(
     Effect.gen(function* () {
       const drainRef = yield* SubscriptionRef.make<UpdateDrain.DrainState>({
         holders: 0,
+        peopleHolders: 0,
         admitting: 0,
       });
       const tested = [WS_METHODS.serverDrainForUpdate] as const;
@@ -553,7 +554,7 @@ it.effect(
       );
       const handler = group.toLayerHandler(WS_METHODS.serverDrainForUpdate, () =>
         Stream.unwrap(
-          UpdateDrain.drainUntilClosed.pipe(
+          UpdateDrain.drainUntilClosed("everything").pipe(
             Effect.provideService(UpdateDrain.UpdateDrain, drainRef),
             Effect.as(
               UpdateDrain.watchDrainingRef(drainRef).pipe(

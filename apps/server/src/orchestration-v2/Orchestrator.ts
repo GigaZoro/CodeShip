@@ -132,9 +132,11 @@ import * as Stream from "effect/Stream";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
   isDrainingRef,
+  type StartedBy,
   tryAdmitStartRef,
   UpdateDrain,
   watchDrainingRef,
+  watchHoldingPeopleRef,
 } from "../cloud/updateDrain.ts";
 import { nextScheduledRunAt } from "../scheduledTasks/Schedule.ts";
 import {
@@ -1174,6 +1176,27 @@ function guestRunRestriction(
     ? { readOnlyGuestShare: true }
     : {};
 }
+
+// A person waits on the message they typed, so an automatic update's hours-long drain lets it start.
+const drainStartedBy = (
+  message: Pick<
+    OrchestrationV2ConversationMessage,
+    "createdBy" | "creationSource" | "scheduledTaskId"
+  >,
+): StartedBy => (typedByPersonInClient(message) ? "person" : "automatic");
+
+// Queue commands stay automatic: agents send them too, and a queued person's message is admitted
+// by its author when it starts.
+const commandStartedBy = (command: OrchestrationV2ServerCommand): StartedBy => {
+  switch (command.type) {
+    case "message.dispatch":
+      return drainStartedBy(command);
+    case "prepared-run.retry":
+      return command.automatic === true ? "automatic" : "person";
+    default:
+      return "automatic";
+  }
+};
 
 const sameKnownDemand = (left: string | null | undefined, right: string | null | undefined) =>
   left != null && left === right;
@@ -2313,10 +2336,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (storedQueuedRun === undefined) {
         return;
       }
-      if (!(yield* tryAdmitStartRef(updateDrain))) {
-        const storedMessage = projection.messages.find(
-          (candidate) => candidate.id === storedQueuedRun.userMessageId,
-        );
+      const storedMessage = projection.messages.find(
+        (candidate) => candidate.id === storedQueuedRun.userMessageId,
+      );
+      if (
+        !(yield* tryAdmitStartRef(
+          updateDrain,
+          storedMessage === undefined ? "automatic" : drainStartedBy(storedMessage),
+        ))
+      ) {
         if (storedMessage === undefined || !isBufferedProviderNotification(storedMessage)) {
           if (
             storedQueuedRun.queueHeld !== true &&
@@ -16331,7 +16359,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const committedOrResult = yield* Effect.scoped(
       Effect.gen(function* () {
-        const admitted = yield* tryAdmitStartRef(updateDrain);
+        const admitted = yield* tryAdmitStartRef(updateDrain, commandStartedBy(command));
         const decision = yield* dispatchOnce(command, sideChatIds).pipe(
           Effect.provideService(UpdateDrainAdmission, admitted),
           Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
@@ -16860,6 +16888,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.asVoid,
         Effect.catchCause((cause) =>
           Effect.logWarning("Failed to release work held by update drain", { cause }),
+        ),
+      ),
+    ),
+    Effect.forkScoped,
+  );
+  // A manual drain can end inside an automatic one, which still holds automatic starts only.
+  yield* watchHoldingPeopleRef(updateDrain).pipe(
+    Stream.zipWithPrevious,
+    Stream.filter(([previous, current]) => Option.isSome(previous) && previous.value && !current),
+    Stream.runForEach(() =>
+      Effect.gen(function* () {
+        if (yield* isDrainingRef(updateDrain)) yield* resumeQueuedRuns;
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to release people's messages held by update drain", { cause }),
         ),
       ),
     ),

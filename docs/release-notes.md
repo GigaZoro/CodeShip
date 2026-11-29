@@ -38,6 +38,10 @@
 - On mobile, long-press a waiting chat in the chat list and choose Show running work to open its background work.
 - The waiting line at the end of a chat lists each subagent and task on its own row, with its own Open and, for subagents, its own Stop; Stop all still stops everything. The mobile background work sheet gets the same per-subagent Stop.
 
+## 2026-11-29 — Your messages start during the automatic update's wait
+
+- Fixed chats that looked stuck for hours overnight. While an automatic update waited up to three hours for running chats to finish, it also held every new message, so a message you sent sat queued until the restart. Now only automatic starts wait: scheduled runs, agents' wakes and messages, and automatic retries. Your own messages and Retry start right away. A manual update and the last minutes before the restart still hold everything, on every backend of the desktop app.
+
 ## 2026-11-29 — Pre-send model and effort verification for Auto launches
 
 - ACP, Claude, and Codex adapters now verify the requested model and binding reasoning effort strictly before sending a prompt, failing with a typed pre-send option/model rejection instead of silently downgrading when an effort level is missing, unsupported, rejected, or unapplied; fresh Auto launches retry the next eligible provider with zero prompts sent to the rejected target while manual named efforts remain binding and ambiguous errors never duplicate execution.

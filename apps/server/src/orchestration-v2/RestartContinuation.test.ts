@@ -1602,6 +1602,7 @@ it.effect(
         resumeCommands(
           cutBeforePrompt({ workspacePreparation: { type: "worktree", baseRef: "main" } }),
         ),
+        "automatic",
       ).pipe(Effect.provide(UpdateDrain.layer));
       assert.deepEqual(commands, [
         {

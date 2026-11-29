@@ -260,7 +260,7 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
       Effect.asVoid,
     );
   // Each test gets its own drain: a hold kept past the handoff must not leak into the next test.
-  const drain = yield* SubscriptionRef.make({ holders: 0, admitting: 0 });
+  const drain = yield* SubscriptionRef.make({ holders: 0, peopleHolders: 0, admitting: 0 });
   const hold = yield* SubscriptionRef.make<OrchestrationV2RestartHold>({
     work: options.hold ?? [],
     runningTurns: options.answering === true ? answering : [],
@@ -876,7 +876,7 @@ it.layer(NodeServices.layer)("automatic server update", (it) => {
   it.effect("counts a failed drain acquisition before preparation", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();
-      yield* SubscriptionRef.set(harness.drain, { holders: 0, admitting: 1 });
+      yield* SubscriptionRef.set(harness.drain, { holders: 0, peopleHolders: 0, admitting: 1 });
       const check = yield* Effect.forkChild(harness.auto.check());
       yield* SubscriptionRef.changes(harness.drain).pipe(
         Stream.filter(({ holders }) => holders === 1),
@@ -890,7 +890,7 @@ it.layer(NodeServices.layer)("automatic server update", (it) => {
         targetVersion: NEWER,
       });
       expect(harness.events).toEqual([]);
-      yield* SubscriptionRef.set(harness.drain, { holders: 0, admitting: 0 });
+      yield* SubscriptionRef.set(harness.drain, { holders: 0, peopleHolders: 0, admitting: 0 });
       yield* harness.auto.check();
       expect(harness.events).toEqual([]);
     }),

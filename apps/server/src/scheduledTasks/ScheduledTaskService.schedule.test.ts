@@ -335,7 +335,7 @@ it.effect.each([
         Effect.provide(layer),
         Effect.provideServiceEffect(
           UpdateDrain,
-          SubscriptionRef.make({ holders: 1, admitting: 0 }),
+          SubscriptionRef.make({ holders: 1, peopleHolders: 1, admitting: 0 }),
         ),
       );
 
@@ -414,7 +414,10 @@ it.effect("runs a fixed-time run an update held once a restart cut its run condi
       return task;
     }).pipe(
       Effect.provide(layer),
-      Effect.provideServiceEffect(UpdateDrain, SubscriptionRef.make({ holders: 1, admitting: 0 })),
+      Effect.provideServiceEffect(
+        UpdateDrain,
+        SubscriptionRef.make({ holders: 1, peopleHolders: 1, admitting: 0 }),
+      ),
     );
 
     yield* Effect.gen(function* () {

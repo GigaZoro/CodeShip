@@ -177,6 +177,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
   );
   const drainRef = yield* SubscriptionRef.make<UpdateDrain.DrainState>({
     holders: 0,
+    peopleHolders: 0,
     admitting: 0,
   });
   const selfUpdate = yield* ServerSelfUpdate.make().pipe(
@@ -489,7 +490,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       Effect.gen(function* () {
         const { selfUpdate, drainRef } = yield* makeHarness();
         const clientDrainScope = yield* Scope.make();
-        yield* UpdateDrain.drainUntilClosed.pipe(
+        yield* UpdateDrain.drainUntilClosed("everything").pipe(
           Scope.provide(clientDrainScope),
           Effect.provideService(UpdateDrain.UpdateDrain, drainRef),
         );
@@ -535,7 +536,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
           },
         });
         const clientDrainScope = yield* Scope.make();
-        yield* UpdateDrain.drainUntilClosed.pipe(
+        yield* UpdateDrain.drainUntilClosed("everything").pipe(
           Scope.provide(clientDrainScope),
           Effect.provideService(UpdateDrain.UpdateDrain, drainRef),
         );

@@ -61,20 +61,22 @@ export class MachineRestartHold extends Context.Service<
     readonly restartHold: Effect.Effect<OrchestrationV2RestartHold, MachineRestartHoldError>;
     /** The merged hold now and after every change in any backend or in which backends run. */
     readonly watchRestartHold: Stream.Stream<OrchestrationV2RestartHold, MachineRestartHoldError>;
-    /** Holds scheduled starts in every backend for the life of `effect`. */
+    /** Holds what `holds` names in every backend for the life of `effect`. */
     readonly whileDraining: <A, E, R>(
       effect: Effect.Effect<A, E, R>,
+      holds: UpdateDrain.DrainHolds,
     ) => Effect.Effect<A, E | MachineRestartHoldError, R>;
     /**
-     * Holds scheduled starts in every backend from now until `effect`, run in the background,
+     * Holds what `holds` names in every backend from now until `effect`, run in the background,
      * ends; it starts before this returns, so it outlasts a `whileDraining` the caller leaves.
      */
     readonly drainInBackground: <A, E>(
       effect: Effect.Effect<A, E>,
+      holds: UpdateDrain.DrainHolds,
     ) => Effect.Effect<Fiber.Fiber<A, E>, BackendRestartHoldError>;
-    /** This backend's hold as JSON lines for the primary; `drain` holds its scheduled starts. */
+    /** This backend's hold as JSON lines for the primary, holding what `drain` names, if any. */
     readonly serveToPrimary: (
-      drain: boolean,
+      drain: UpdateDrain.DrainHolds | undefined,
     ) => Stream.Stream<Uint8Array, ProviderRuntimeRecoveryError>;
   }
 >()("t3/cloud/machineRestartHold") {}
@@ -113,7 +115,11 @@ export const make = Effect.fn("cloud.machine_restart_hold.make")(function* () {
   const backends = receiver.desktopBackends.pipe(Stream.changesWith(sameBackends));
 
   /** A backend's stream ends only when it stops, so its end fails like silence does. */
-  const linkTo = (backend: DesktopBackendEndpoint, drain: boolean, invalidate = Effect.void) => {
+  const linkTo = (
+    backend: DesktopBackendEndpoint,
+    drain: UpdateDrain.DrainHolds | undefined,
+    invalidate = Effect.void,
+  ) => {
     const failure = (cause: unknown) =>
       new BackendRestartHoldError({ backend: backend.label, cause });
     return Stream.unwrap(
@@ -127,7 +133,9 @@ export const make = Effect.fn("cloud.machine_restart_hold.make")(function* () {
           HttpClientRequest.bearerToken(
             currentDesktopControlToken(secret, yield* Clock.currentTimeMillis),
           ),
-          drain ? HttpClientRequest.setUrlParam("drain", "1") : (request) => request,
+          drain === undefined
+            ? (request) => request
+            : HttpClientRequest.setUrlParam("drain", drain),
         );
         return (yield* httpClient.execute(request)).stream;
       }),
@@ -159,14 +167,14 @@ export const make = Effect.fn("cloud.machine_restart_hold.make")(function* () {
           ? recovery.watchRestartHold
           : Stream.zipLatestAll(
               recovery.watchRestartHold,
-              ...others.map((backend) => linkTo(backend, false)),
+              ...others.map((backend) => linkTo(backend, undefined)),
             ).pipe(Stream.map(mergeHolds)),
       ),
     );
 
   /** A backend's link only ends by failing, so its first hold is always there. */
   const firstHold = (backend: DesktopBackendEndpoint) =>
-    linkTo(backend, false).pipe(
+    linkTo(backend, undefined).pipe(
       Stream.runHead,
       Effect.map(Option.getOrThrowWith(() => new Error("the link ended without a hold"))),
     );
@@ -174,54 +182,61 @@ export const make = Effect.fn("cloud.machine_restart_hold.make")(function* () {
   type LinkHolds = ReadonlyMap<string, { hold: OrchestrationV2RestartHold; at: number }>;
   const endpointKey = (backend: DesktopBackendEndpoint) =>
     encodeURIComponent(backend.id) + ":" + backend.httpBaseUrl;
-  const activeLinks = yield* Ref.make<SubscriptionRef.SubscriptionRef<LinkHolds> | undefined>(
-    undefined,
+  const activeLinks = yield* Ref.make<ReadonlyArray<SubscriptionRef.SubscriptionRef<LinkHolds>>>(
+    [],
   );
-  // Preparations, the patience drain and the installer overlap. Only their last release closes the links.
-  const othersHeld = yield* RcRef.make({
-    acquire: Effect.gen(function* () {
-      const lines = yield* SubscriptionRef.make<LinkHolds>(new Map());
-      yield* Effect.acquireRelease(Ref.set(activeLinks, lines), () =>
-        Ref.update(activeLinks, (active) => (active === lines ? undefined : active)),
-      );
-      const links = yield* FiberMap.make<string>();
-      yield* backends.pipe(
-        Stream.retry(DRAIN_RELINK),
-        Stream.runForEach((others) =>
-          Effect.gen(function* () {
-            const listed = new Map(others.map((backend) => [endpointKey(backend), backend]));
-            for (const [key] of links) {
-              if (!listed.has(key)) yield* FiberMap.remove(links, key);
-            }
-            for (const [key, backend] of listed) {
-              if (yield* FiberMap.has(links, key)) continue;
-              const forget = SubscriptionRef.update(lines, (holds) => {
-                const next = new Map(holds);
-                next.delete(key);
-                return next;
-              });
-              const listen = linkTo(backend, true, forget).pipe(
-                Stream.runForEach((hold) =>
-                  Clock.currentTimeMillis.pipe(
-                    Effect.flatMap((at) =>
-                      SubscriptionRef.update(lines, (holds) =>
-                        new Map(holds).set(key, { hold, at }),
+  // Preparations, the patience drain and the installer overlap. Only the last release of each kind
+  // of drain closes its links.
+  const linksHolding = (kind: UpdateDrain.DrainHolds) =>
+    RcRef.make({
+      acquire: Effect.gen(function* () {
+        const lines = yield* SubscriptionRef.make<LinkHolds>(new Map());
+        yield* Effect.acquireRelease(
+          Ref.update(activeLinks, (active) => [...active, lines]),
+          () => Ref.update(activeLinks, (active) => active.filter((other) => other !== lines)),
+        );
+        const links = yield* FiberMap.make<string>();
+        yield* backends.pipe(
+          Stream.retry(DRAIN_RELINK),
+          Stream.runForEach((others) =>
+            Effect.gen(function* () {
+              const listed = new Map(others.map((backend) => [endpointKey(backend), backend]));
+              for (const [key] of links) {
+                if (!listed.has(key)) yield* FiberMap.remove(links, key);
+              }
+              for (const [key, backend] of listed) {
+                if (yield* FiberMap.has(links, key)) continue;
+                const forget = SubscriptionRef.update(lines, (holds) => {
+                  const next = new Map(holds);
+                  next.delete(key);
+                  return next;
+                });
+                const listen = linkTo(backend, kind, forget).pipe(
+                  Stream.runForEach((hold) =>
+                    Clock.currentTimeMillis.pipe(
+                      Effect.flatMap((at) =>
+                        SubscriptionRef.update(lines, (holds) =>
+                          new Map(holds).set(key, { hold, at }),
+                        ),
                       ),
                     ),
                   ),
-                ),
-                Effect.ensuring(forget),
-                Effect.retry(DRAIN_RELINK),
-              );
-              yield* FiberMap.run(links, key, listen);
-            }
-          }),
-        ),
-        Effect.forkScoped,
-      );
-      return lines;
-    }),
-  });
+                  Effect.ensuring(forget),
+                  Effect.retry(DRAIN_RELINK),
+                );
+                yield* FiberMap.run(links, key, listen);
+              }
+            }),
+          ),
+          Effect.forkScoped,
+        );
+        return lines;
+      }),
+    });
+  const othersHeld = {
+    automatic: yield* linksHolding("automatic"),
+    everything: yield* linksHolding("everything"),
+  };
 
   const currentBackends = backends.pipe(
     Stream.runHead,
@@ -294,7 +309,7 @@ export const make = Effect.fn("cloud.machine_restart_hold.make")(function* () {
     const local = yield* recovery.restartHold.pipe(
       Effect.timeoutOrElse({ duration: LINK_SILENCE_LIMIT, orElse: localTimeout }),
     );
-    const links = yield* Ref.get(activeLinks);
+    const links = (yield* Ref.get(activeLinks)).at(-1);
     if (links !== undefined) {
       const snapshot = yield* readDrainSnapshot(links);
       if (Result.isFailure(snapshot)) return yield* snapshot.failure;
@@ -307,16 +322,17 @@ export const make = Effect.fn("cloud.machine_restart_hold.make")(function* () {
     ]);
   });
 
-  const startDrain = <A, E>(effect: Effect.Effect<A, E>) =>
+  const startDrain = <A, E>(effect: Effect.Effect<A, E>, holds: UpdateDrain.DrainHolds) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const ready = yield* Deferred.make<SubscriptionRef.SubscriptionRef<LinkHolds>>();
         const child = yield* UpdateDrain.whileDraining(
-          RcRef.get(othersHeld).pipe(
+          RcRef.get(othersHeld[holds]).pipe(
             Effect.flatMap((lines) => Deferred.succeed(ready, lines)),
             Effect.andThen(effect),
             Effect.scoped,
           ),
+          holds,
         ).pipe(
           Effect.provideService(UpdateDrain.UpdateDrain, drainRef),
           Effect.interruptible,
@@ -331,30 +347,30 @@ export const make = Effect.fn("cloud.machine_restart_hold.make")(function* () {
       }),
     );
 
-  const drainInBackground = <A, E>(effect: Effect.Effect<A, E>) =>
-    startDrain(effect).pipe(Effect.map(({ child }) => child));
+  const drainInBackground = <A, E>(effect: Effect.Effect<A, E>, holds: UpdateDrain.DrainHolds) =>
+    startDrain(effect, holds).pipe(Effect.map(({ child }) => child));
 
-  const whileDraining = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  const whileDraining = <A, E, R>(effect: Effect.Effect<A, E, R>, holds: UpdateDrain.DrainHolds) =>
     Effect.acquireUseRelease(
-      startDrain(Effect.never),
+      startDrain(Effect.never, holds),
       ({ links }) => awaitAcknowledgements(links).pipe(Effect.andThen(effect)),
       ({ child }) => Fiber.interrupt(child),
     );
 
-  const serveToPrimary = (drain: boolean) => {
+  const serveToPrimary = (drain: UpdateDrain.DrainHolds | undefined) => {
     const lines = recovery.watchRestartHold.pipe(
       Stream.switchMap((hold) => Stream.tick(LINK_KEEPALIVE).pipe(Stream.as(hold))),
       Stream.map((hold) => `${encodeHoldLine(hold)}\n`),
       Stream.encodeText,
     );
-    return drain
-      ? Stream.unwrap(
-          UpdateDrain.drainUntilClosed.pipe(
+    return drain === undefined
+      ? lines
+      : Stream.unwrap(
+          UpdateDrain.drainUntilClosed(drain).pipe(
             Effect.as(lines),
             Effect.provideService(UpdateDrain.UpdateDrain, drainRef),
           ),
-        )
-      : lines;
+        );
   };
 
   return MachineRestartHold.of({

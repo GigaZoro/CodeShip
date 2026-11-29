@@ -57,10 +57,13 @@ class OfferQueue extends Context.Service<
   Queue.Queue<ProviderContinuationRequests.ProviderContinuationRequest>
 >()("t3/orchestration-v2/UpdateDrainBarrier.test/OfferQueue") {}
 
-const acquireDrain = (drain: SubscriptionRef.SubscriptionRef<UpdateDrain.DrainState>) =>
+const acquireDrain = (
+  drain: SubscriptionRef.SubscriptionRef<UpdateDrain.DrainState>,
+  holds: UpdateDrain.DrainHolds = "everything",
+) =>
   Effect.gen(function* () {
     const scope = yield* Scope.make();
-    yield* UpdateDrain.drainUntilClosed.pipe(
+    yield* UpdateDrain.drainUntilClosed(holds).pipe(
       Scope.provide(scope),
       Effect.provideService(UpdateDrain.UpdateDrain, drain),
     );
@@ -188,6 +191,75 @@ it.effect("queues new user turns on an idle thread during drain and starts them 
     assert.equal(startedRun?.status, "starting");
     assert.equal(startedRun?.queueHeldByUpdateDrain, undefined);
     assert.equal(startedRun?.queueHeld, undefined);
+  }).pipe(Effect.provide(makeLayerTest())),
+);
+
+it.effect("starts a person's message during an automatic update's drain but holds an agent's", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const drain = yield* UpdateDrain.UpdateDrain;
+    const personThreadId = yield* createIdleThread("person-turn-automatic-drain");
+    const agentThreadId = yield* createIdleThread("agent-turn-automatic-drain");
+
+    const lease = yield* acquireDrain(drain, "automatic");
+    for (const [threadId, createdBy, creationSource] of [
+      [personThreadId, "user", "web"],
+      [agentThreadId, "agent", "mcp"],
+    ] as const) {
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`command:msg:${threadId}`),
+        threadId,
+        messageId: MessageId.make(`message:${threadId}`),
+        text: "Hello during an automatic update's drain",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy,
+        creationSource,
+        modelSelection,
+      });
+    }
+
+    const [personRun] = (yield* orchestrator.getThreadProjection(personThreadId)).runs;
+    assert.notEqual(personRun?.status, "queued");
+    assert.equal(personRun?.queueHeldByUpdateDrain, undefined);
+    const [agentRun] = (yield* orchestrator.getThreadProjection(agentThreadId)).runs;
+    assert.equal(agentRun?.status, "queued");
+    assert.equal(agentRun?.queueHeldByUpdateDrain, true);
+    yield* releaseDrain(lease);
+  }).pipe(Effect.provide(makeLayerTest())),
+);
+
+it.effect("starts a person's held message when a manual drain ends inside an automatic one", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const drain = yield* UpdateDrain.UpdateDrain;
+    const threadId = yield* createIdleThread("person-turn-nested-drain");
+
+    const automaticLease = yield* acquireDrain(drain, "automatic");
+    const manualLease = yield* acquireDrain(drain, "everything");
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("command:msg:person-turn-nested-drain"),
+      threadId,
+      messageId: MessageId.make("message:person-turn-nested-drain"),
+      text: "Hello during a manual drain",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "user",
+      creationSource: "web",
+      modelSelection,
+    });
+    const [heldRun] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+    assert.equal(heldRun?.queueHeldByUpdateDrain, true);
+
+    const promoted = yield* Effect.forkChild(waitForRunStarting(threadId, heldRun!.id), {
+      startImmediately: true,
+    });
+    yield* releaseDrain(manualLease);
+    yield* Fiber.join(promoted);
+    assert.isTrue(yield* UpdateDrain.isDrainingRef(drain));
+    yield* releaseDrain(automaticLease);
   }).pipe(Effect.provide(makeLayerTest())),
 );
 
@@ -523,6 +595,7 @@ it.effect(
         const drainEntered = yield* Deferred.make<void>();
         const drainFiber = yield* UpdateDrain.whileDraining(
           Deferred.succeed(drainEntered, undefined).pipe(Effect.andThen(recovery.restartHold)),
+          "everything",
         ).pipe(Effect.provideService(UpdateDrain.UpdateDrain, drain), Effect.forkChild);
 
         yield* Effect.yieldNow;

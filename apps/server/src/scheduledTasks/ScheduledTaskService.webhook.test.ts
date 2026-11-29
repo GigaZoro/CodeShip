@@ -157,8 +157,8 @@ it.effect.each(["local", "link"] as const)(
             const readHold = Queue.size(launches);
             const drain = yield* (
               kind === "local"
-                ? whileDraining(readHold)
-                : Effect.scoped(drainUntilClosed.pipe(Effect.andThen(readHold)))
+                ? whileDraining(readHold, "automatic")
+                : Effect.scoped(drainUntilClosed("automatic").pipe(Effect.andThen(readHold)))
             ).pipe(Effect.forkChild({ startImmediately: true }));
             assert.isFalse(yield* Effect.scoped(tryAdmitStart));
             yield* Deferred.succeed(release, undefined);
@@ -250,10 +250,14 @@ it.effect("persists immediate and coalesced webhooks across a draining restart",
             assert.equal(yield* Queue.size(launches), 0);
             assert.lengthOf(yield* sql`SELECT 1 FROM scheduled_task_webhook_pending`, 2);
           }),
+          "automatic",
         ),
       { sql, workers },
     ).pipe(
-      Effect.provideServiceEffect(UpdateDrain, SubscriptionRef.make({ holders: 0, admitting: 0 })),
+      Effect.provideServiceEffect(
+        UpdateDrain,
+        SubscriptionRef.make({ holders: 0, peopleHolders: 0, admitting: 0 }),
+      ),
     );
 
     const restartedWorkers = new Map<string, Effect.Effect<void>>();

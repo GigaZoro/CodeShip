@@ -51,7 +51,7 @@ const setup = Effect.fn("test.setup_machine_restart_hold")(function* (
   const fetch = yield* FetchHttpClient.Fetch;
   const countingFetch: typeof fetch = (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
-    if (url.searchParams.get("drain") === "1") {
+    if (url.searchParams.get("drain") !== null) {
       drainLinks.opened += 1;
       if (drainResponse) {
         const response = drainResponse();
@@ -62,7 +62,7 @@ const setup = Effect.fn("test.setup_machine_restart_hold")(function* (
     }
     return fetch(input, init);
   };
-  const localDrain = yield* SubscriptionRef.make({ holders: 0, admitting: 0 });
+  const localDrain = yield* SubscriptionRef.make({ holders: 0, peopleHolders: 0, admitting: 0 });
   // Built in the test's scope, so its drain links live as long as the test.
   const services = yield* Layer.build(
     Layer.effect(MachineRestartHold.MachineRestartHold, MachineRestartHold.make()).pipe(
@@ -140,6 +140,7 @@ it.layer(NodeServices.layer)("machine restart hold", (it) => {
       const body = yield* machine
         .whileDraining(
           Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(finish))),
+          "automatic",
         )
         .pipe(Effect.forkChild);
       yield* Deferred.await(connected);
@@ -173,6 +174,7 @@ it.layer(NodeServices.layer)("machine restart hold", (it) => {
           yield* TestClock.adjust("5 seconds");
           expect((yield* machine.restartHold).runningTurns).toEqual(answering.runningTurns);
         }),
+        "automatic",
       );
     }),
   );
@@ -182,10 +184,11 @@ it.layer(NodeServices.layer)("machine restart hold", (it) => {
       const { machine, backend, localDrain } = yield* setup(idle);
       yield* machine.whileDraining(
         Effect.gen(function* () {
-          const child = yield* machine.drainInBackground(Effect.never);
+          const child = yield* machine.drainInBackground(Effect.never, "everything");
           yield* Fiber.interrupt(child);
           expect((yield* SubscriptionRef.get(localDrain)).holders).toBe(1);
         }),
+        "everything",
       );
       expect((yield* SubscriptionRef.get(localDrain)).holders).toBe(0);
       yield* SubscriptionRef.changes(backend.drain).pipe(
@@ -203,7 +206,7 @@ it.layer(NodeServices.layer)("machine restart hold", (it) => {
         () => new Response(new ReadableStream()),
       );
       const waiting = yield* Effect.forkChild(
-        Effect.flip(machine.whileDraining(Effect.die("premature entry"))),
+        Effect.flip(machine.whileDraining(Effect.die("premature entry"), "automatic")),
       );
       yield* TestClock.adjust("1 minute");
       expect(yield* Fiber.join(waiting)).toMatchObject({ backend: "WSL" });
@@ -214,13 +217,17 @@ it.layer(NodeServices.layer)("machine restart hold", (it) => {
   it.effect("bounds local drain acquisition and releases the holder on timeout", () =>
     Effect.gen(function* () {
       const { machine, localDrain } = yield* setup(idle);
-      yield* SubscriptionRef.set(localDrain, { holders: 0, admitting: 1 });
+      yield* SubscriptionRef.set(localDrain, { holders: 0, peopleHolders: 0, admitting: 1 });
       const waiting = yield* Effect.forkChild(
-        Effect.flip(machine.whileDraining(Effect.die("premature entry"))),
+        Effect.flip(machine.whileDraining(Effect.die("premature entry"), "automatic")),
       );
       yield* TestClock.adjust("1 minute");
       expect(yield* Fiber.join(waiting)).toMatchObject({ backend: "primary" });
-      expect(yield* SubscriptionRef.get(localDrain)).toEqual({ holders: 0, admitting: 1 });
+      expect(yield* SubscriptionRef.get(localDrain)).toEqual({
+        holders: 0,
+        peopleHolders: 0,
+        admitting: 1,
+      });
     }),
   );
 
@@ -232,7 +239,7 @@ it.layer(NodeServices.layer)("machine restart hold", (it) => {
         Stream.runHead,
       );
 
-      yield* machine.whileDraining(heldThere);
+      yield* machine.whileDraining(heldThere, "automatic");
 
       const releasedThere = yield* SubscriptionRef.changes(backend.drain).pipe(
         Stream.filter(({ holders }) => holders === 0),
@@ -242,12 +249,31 @@ it.layer(NodeServices.layer)("machine restart hold", (it) => {
     }),
   );
 
+  it.effect(
+    "another backend holds people's messages only under a drain that holds everything",
+    () =>
+      Effect.gen(function* () {
+        const { machine, backend } = yield* setup(idle);
+        const heldThere = (peopleHolders: number) =>
+          SubscriptionRef.changes(backend.drain).pipe(
+            Stream.filter((state) => state.holders === 1 && state.peopleHolders === peopleHolders),
+            Stream.runHead,
+          );
+
+        yield* machine.whileDraining(heldThere(0), "automatic");
+        yield* machine.whileDraining(heldThere(1), "everything");
+      }),
+  );
+
   it.effect("the drain a handoff keeps holds another backend on the same link, until it ends", () =>
     Effect.gen(function* () {
       const { machine, backend, drainLinks } = yield* setup(idle);
       const installerStops = yield* Deferred.make<void>();
 
-      yield* machine.whileDraining(machine.drainInBackground(Deferred.await(installerStops)));
+      yield* machine.whileDraining(
+        machine.drainInBackground(Deferred.await(installerStops), "everything"),
+        "everything",
+      );
       yield* machine.restartHold;
       expect(drainLinks).toEqual({ opened: 1, closed: 0 });
       expect((yield* SubscriptionRef.get(backend.drain)).holders).toBe(1);
