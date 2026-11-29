@@ -171,19 +171,54 @@ describe("pay-per-use account priority", () => {
     const search = input([api("available"), provider(second)]);
     for (const autoAccount of [false, true]) {
       for (const failoverLimitedThreads of [false, true]) {
-        assert.strictEqual(
-          routeAutoAccount({
-            ...search,
-            settings: { ...search.settings, failoverLimitedThreads },
-            selection: { instanceId: primary, model: auto.model, autoAccount },
-            currentInstanceId: primary,
-            started: true,
-          }).instanceId,
-          second,
-        );
+        for (const currentHoldsThinking of [false, true]) {
+          assert.strictEqual(
+            routeAutoAccount({
+              ...search,
+              settings: { ...search.settings, failoverLimitedThreads },
+              selection: { instanceId: primary, model: auto.model, autoAccount },
+              currentInstanceId: primary,
+              currentHoldsThinking,
+              started: true,
+            }).instanceId,
+            second,
+          );
+        }
       }
     }
   });
+
+  const plan = (instanceId: ProviderInstanceId, resetsAt: string) =>
+    provider(instanceId, {
+      usageLimits: {
+        ...full,
+        windows: [{ ...full.windows[0]!, usedPercent: 20, resetsAt }],
+      },
+    });
+
+  it.each([
+    { history: "no saved thinking", currentHoldsThinking: false, expected: third },
+    { history: "saved thinking", currentHoldsThinking: true, expected: second },
+  ])(
+    "gives a thread with $history the account its API-billing rank calls for",
+    ({ currentHoldsThinking, expected }) => {
+      const search = input([
+        api("available"),
+        plan(second, "2026-11-06T12:00:00.000Z"),
+        plan(third, "2026-11-04T12:00:00.000Z"),
+      ]);
+      assert.strictEqual(
+        routeAutoAccount({
+          ...search,
+          selection: { instanceId: second, model: auto.model, autoAccount: true },
+          currentInstanceId: second,
+          currentHoldsThinking,
+          started: true,
+        }).instanceId,
+        expected,
+      );
+    },
+  );
 
   it("keeps provider admission open until API credits are spent, then waits for a real plan reset", () => {
     for (const balance of ["available", "exhausted"] as const) {
@@ -280,11 +315,13 @@ const route = (input: {
   readonly limitedUntil?: ReadonlyArray<readonly [ProviderInstanceId, string]>;
   /** API-key accounts, which have no usage limits. */
   readonly metered?: ReadonlyArray<ProviderInstanceId>;
+  readonly holdsThinking?: boolean;
 }) =>
   routeAutoAccount({
     selection: input.selection ?? auto,
     projectId,
     currentInstanceId: input.currentInstanceId,
+    currentHoldsThinking: input.holdsThinking,
     mcpSignInsNeeded: signIns(input.needingSignIn),
     started: input.currentInstanceId !== null,
     // Listed out of settings order, so the saved order decides.
@@ -322,6 +359,41 @@ describe("routeAutoAccount", () => {
       instanceId: expected,
     });
   });
+
+  // Claude refuses a conversation's saved thinking from another account, so a move starts fresh.
+  it.each([
+    {
+      name: "moves for an MCP sign-in",
+      holdsThinking: false,
+      blocked: "signIn",
+      expected: primary,
+    },
+    {
+      name: "keeps it for an MCP sign-in",
+      holdsThinking: true,
+      blocked: "signIn",
+      expected: second,
+    },
+    { name: "leaves a limited one", holdsThinking: true, blocked: "limit", expected: primary },
+    { name: "waits on it, all limited", holdsThinking: true, blocked: "all", expected: second },
+    { name: "leaves a signed-out one", holdsThinking: true, blocked: "signOut", expected: primary },
+  ])(
+    "a thread on an account (saved thinking: $holdsThinking) $name",
+    ({ holdsThinking, blocked, expected }) => {
+      const current = [second];
+      assert.strictEqual(
+        route({
+          currentInstanceId: second,
+          holdsThinking,
+          ...(blocked === "signIn" ? { needingSignIn: current } : {}),
+          ...(blocked === "limit" ? { limited: current } : {}),
+          ...(blocked === "all" ? { limited: [primary, second, third] } : {}),
+          ...(blocked === "signOut" ? { signedOut: current } : {}),
+        }).instanceId,
+        expected,
+      );
+    },
+  );
 
   // Every account is limited here, in reverse of the saved order: third gets room first.
   const limitedUntil = [

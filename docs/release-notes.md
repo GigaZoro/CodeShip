@@ -1,3 +1,32 @@
+## 2026-11-29 — A Claude thread keeps the account that wrote its saved thinking
+
+- Claude accepts saved thinking only from the account that produced it. CodeShip no longer resumes or forks a Claude conversation with another account's thinking, which failed with "can't use thinking from another organization"; the thread continues in a fresh Claude session that gets a text summary of the conversation instead.
+- With account switching on, an Auto thread with saved thinking stays on its account while that account has plan usage left, even when a higher account in your order has room or it needs an MCP sign-in. When its account is out of usage, your usage-limit settings decide as before: wait for the reset, or continue on another account in a fresh session.
+
+## 2026-11-29 — More desktop, mobile and server tests pass on Windows
+
+- For people who work on T3.CodeShip: the remaining desktop, mobile and server tests that failed on Windows now pass there, and cases that need file symlinks are skipped when Windows cannot create them. A new test checks that an agent installed with `uvx` is found when `uv` lists its package under an equivalent spelling.
+
+## 2026-11-29 — Windows checks no longer time out on worktree and session-host tests
+
+- Maintainers: `check:changed` runs each cached test group with only the environment variables it lists, and that list left out Windows' `PSModulePath`. Without it, Windows PowerShell takes about 20 seconds instead of a quarter of one to load a module (`Add-Type`, the CIM cmdlets), so the storage-cleanup, session-host recovery and parallel-worktree tests timed out inspecting worktrees and ending process trees whenever a landing selected them. Cached test groups, in `check:changed` and `test:cached`, now get `PSModulePath`.
+
+## 2026-11-29 — Every test runs on Windows after each push to main
+
+- Maintainers: the Windows check after a push runs only the tests that push's changes select, so a test left red on Windows stayed hidden until a later landing selected it and its Windows check refused that landing. A new workflow, `windows-suite-fork.yml`, now runs the whole `apps/server` suite in eight shards, the web tests, every other package's tests and the root integration tests on Windows after each push to `main`, so the push that turns a test red shows it.
+
+## 2026-11-29 — Text-generation tests end Claude and Codex like the server does on Windows
+
+- Maintainers: the Claude text-generation tests built their process spawner without the Windows process-tree ending the server uses, so on Windows an interrupted or timed-out CLI left its process running and the tests that wait for it to exit failed. The server and the Claude and Codex tests now share one spawner layer.
+
+## 2026-11-29 — Process-scope tests pass on a Windows test host
+
+- Maintainers: the agent-scope tests that simulate a Linux or macOS server expected the agent launcher at a Windows-style path, but the simulated host resolves `PATH` with that OS's separators. They now expect the POSIX path, so a landing that selects them clears its Windows check.
+
+## 2026-11-29 — Git fixture tests in every package ignore the machine's line-ending settings
+
+- Maintainers: the stable Git config for test fixtures (no line-ending conversion, long paths, no signing, `main` as the first branch) was set only for the server's tests, so on Windows runners, which convert line endings globally, the Forgejo checkout test read files back with CRLF and the GitHub template test failed to add its long fixture paths. The shared test setup now sets it for every package.
+
 ## 2026-11-29 — Always-on witness for one-machine scheduled tasks
 
 - A project's machine order for **One machine** scheduled tasks can name an **Always-on witness** (web Settings, or `machineWitness` in `schedule_task`). Its vote counts twice and breaks ties, so with an always-on server and two machines that go off together, the server runs each time on its own, and a task that leaves the server out still runs on whichever other machine is up and reaches the server. Mobile shows the witness in the order. Saving a witness, or adding a machine under one, is refused until each machine new to it is confirmed to run this version; a machine that joins the order and brings in other linked machines clears the witness.

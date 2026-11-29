@@ -2269,6 +2269,8 @@ export const layer: Layer.Layer<
       let activeProviderThread: OrchestrationV2ProviderThread = providerThread;
       let activeRuntimePolicy = resolvedRuntimePolicy;
       let activeCanResumeNatively = false;
+      // The account was chosen because no handoff could carry the history, only native resume.
+      let activeRequiresNativeResume = false;
       let openedAlternateSessionId: ProviderSessionId | null = null;
 
       const catchNonInterrupt =
@@ -2573,6 +2575,7 @@ export const layer: Layer.Layer<
           activeProviderThread = nextProviderThread;
           activeRuntimePolicy = nextPolicy.success;
           activeCanResumeNatively = canResumeAcrossInstances;
+          activeRequiresNativeResume = selectInput.requireNativeResume;
 
           yield* Effect.logInfo("orchestration-v2.provider-turn-start.usage-limit-failover", {
             threadId: projection.thread.id,
@@ -2864,6 +2867,7 @@ export const layer: Layer.Layer<
         });
         let effectiveHandoffs = handoffs;
         let resumeFellBack = false;
+        let refusedByAlternate = false;
         // Restricted reviews and read-only guest turns never expand host skills into the prompt.
         const expandedText = yield* Effect.result(
           providerMessage.createdBy === "user" &&
@@ -3354,66 +3358,79 @@ export const layer: Layer.Layer<
                   .map((attempt) => attempt.id),
               );
               const forked = yield* Effect.result(
-                session.forkThread({
-                  sourceProviderThread,
-                  sourceProviderTurns: sourceProjection.providerTurns.filter(
-                    (turn) =>
-                      turn.runAttemptId === null || !rolledBackAttemptIds.has(turn.runAttemptId),
-                  ),
-                  targetThreadId: projection.thread.id,
-                  modelSelection: activeRun.modelSelection,
-                  runtimePolicy: activeRuntimePolicy,
-                  ...(sourceProviderTurn === undefined
-                    ? {}
-                    : { providerTurnId: sourceProviderTurn.id }),
-                }),
+                session
+                  .forkThread({
+                    sourceProviderThread,
+                    sourceProviderTurns: sourceProjection.providerTurns.filter(
+                      (turn) =>
+                        turn.runAttemptId === null || !rolledBackAttemptIds.has(turn.runAttemptId),
+                    ),
+                    targetThreadId: projection.thread.id,
+                    modelSelection: activeRun.modelSelection,
+                    runtimePolicy: activeRuntimePolicy,
+                    ...(sourceProviderTurn === undefined
+                      ? {}
+                      : { providerTurnId: sourceProviderTurn.id }),
+                  })
+                  .pipe(withStartStepTimeout("load the conversation")),
               );
               if (forked._tag === "Success") {
                 return { _tag: "loaded" as const, providerThread: forked.success };
               }
-              if (
-                yield* tryFailoverOnUsageLimit({
-                  signal: "provider-thread-load-failure",
-                  title: "Provider turn failed to start",
-                  error: forked.failure,
-                  detachPreviousSession: true,
-                })
-              ) {
-                return { _tag: "retry_failover" as const };
+              // A fork copies native history, so a refused one carries the context portably.
+              if (ProviderAdapter.refusesHistoryFromAnotherAccount(forked.failure)) {
+                yield* Effect.logWarning("Forking provider context through a handoff", {
+                  driver: session.driver,
+                  providerThreadId: activeProviderThread.id,
+                  runId,
+                  reason: "history_from_another_account",
+                  errorTag: forked.failure._tag,
+                });
+              } else {
+                if (
+                  yield* tryFailoverOnUsageLimit({
+                    signal: "provider-thread-load-failure",
+                    title: "Provider turn failed to start",
+                    error: forked.failure,
+                    detachPreviousSession: true,
+                  })
+                ) {
+                  return { _tag: "retry_failover" as const };
+                }
+                if (
+                  failoverState.initialUsageLimitFailure === undefined &&
+                  input.willRetry === true
+                ) {
+                  return yield* forked.failure;
+                }
+                if (!(yield* isCurrentAttemptInStatus("starting"))) {
+                  yield* detachOpenedAlternateSession(
+                    "Detaching failover session for superseded run.",
+                  );
+                  runFailoverStates.delete(runId);
+                  return { _tag: "stop" as const };
+                }
+                // Retries are spent (e.g. the source's native session is gone): start fresh with portable history.
+                yield* Effect.logWarning("Starting a native fork in a fresh native session", {
+                  driver: session.driver,
+                  providerThreadId: activeProviderThread.id,
+                  sourceProviderThreadId: sourceProviderThread.id,
+                  runId,
+                  errorTag: forked.failure._tag,
+                });
+                nativeForkFailure = makeProviderFailure({
+                  cause: forked.failure,
+                  message: startFailureMessage(forked.failure),
+                  class: "provider_error",
+                }).message;
+                sourceProjection = {
+                  ...sourceProjection,
+                  ...(yield* projectionStore.getThreadRecords(nativeForkTransfer.sourceThreadId, [
+                    "runs",
+                    "attempts",
+                  ])),
+                };
               }
-              if (
-                failoverState.initialUsageLimitFailure === undefined &&
-                input.willRetry === true
-              ) {
-                return yield* forked.failure;
-              }
-              if (!(yield* isCurrentAttemptInStatus("starting"))) {
-                yield* detachOpenedAlternateSession(
-                  "Detaching failover session for superseded run.",
-                );
-                runFailoverStates.delete(runId);
-                return { _tag: "stop" as const };
-              }
-              // Retries are spent (e.g. the source's native session is gone): start fresh with portable history.
-              yield* Effect.logWarning("Starting a native fork in a fresh native session", {
-                driver: session.driver,
-                providerThreadId: activeProviderThread.id,
-                sourceProviderThreadId: sourceProviderThread.id,
-                runId,
-                errorTag: forked.failure._tag,
-              });
-              nativeForkFailure = makeProviderFailure({
-                cause: forked.failure,
-                message: startFailureMessage(forked.failure),
-                class: "provider_error",
-              }).message;
-              sourceProjection = {
-                ...sourceProjection,
-                ...(yield* projectionStore.getThreadRecords(nativeForkTransfer.sourceThreadId, [
-                  "runs",
-                  "attempts",
-                ])),
-              };
             }
             const nativeForkFailed = nativeForkFailure !== undefined;
             const sourceItems = yield* ContextHandoffService.readForkHistoryItems(
@@ -3722,8 +3739,16 @@ export const layer: Layer.Layer<
           ) {
             return { _tag: "retry_failover" as const };
           }
+          // History this account may not replay continues in a fresh session with a handoff.
+          const refusedHistory =
+            resumed._tag === "Failure" &&
+            ProviderAdapter.refusesHistoryFromAnotherAccount(resumed.failure);
           // If an alternate account fails to resume after failover, do not blame it or run blank.
-          if (resumed._tag === "Failure" && failoverState.initialUsageLimitFailure !== undefined) {
+          if (
+            resumed._tag === "Failure" &&
+            failoverState.initialUsageLimitFailure !== undefined &&
+            (!refusedHistory || activeRequiresNativeResume)
+          ) {
             yield* detachOpenedAlternateSession("Detaching failover session after resume failure.");
             yield* settleWithInitialUsageLimitOr({
               signal: "provider-thread-load-failure",
@@ -3771,9 +3796,11 @@ export const layer: Layer.Layer<
                 ? "native_session_lacks_kept_turns"
                 : rejectedHistory
                   ? "rejected_native_history"
-                  : resumed._tag === "Success"
-                    ? "handoff_budget_exhausted"
-                    : "resume_failed",
+                  : refusedHistory
+                    ? "history_from_another_account"
+                    : resumed._tag === "Success"
+                      ? "handoff_budget_exhausted"
+                      : "resume_failed",
             errorTag:
               resumed._tag === "Failure" ? resumed.failure._tag : "ContextHandoffBudgetError",
           });
@@ -3820,6 +3847,12 @@ export const layer: Layer.Layer<
               }),
             });
             return { _tag: "stop" as const };
+          }
+          // An account switch saves its handoff with the run, once the check below proved it fits.
+          if (refusedHistory && failoverState.initialUsageLimitFailure !== undefined) {
+            refusedByAlternate = true;
+            resumeFellBack = true;
+            return replacement;
           }
           const { handoff, transferId, createdAt } = yield* recoveryHandoff;
           const previousRun = projection.runs.findLast(
@@ -3929,15 +3962,16 @@ export const layer: Layer.Layer<
         let failoverHandoff: Effect.Success<typeof recoveryHandoff> | undefined;
         let handoffContext = resumedHandoffContext ?? handoffContextForThread(loadedProviderThread);
         if (
-          activeRun.providerInstanceId !== run.providerInstanceId &&
-          !activeCanResumeNatively &&
-          !resumeFellBack &&
-          portableForkFallback === undefined &&
-          providerThread.nativeThreadRef !== null &&
-          projection.runs.some(
-            (source) =>
-              source.ordinal < run.ordinal && source.providerThreadId === providerThread.id,
-          )
+          refusedByAlternate ||
+          (activeRun.providerInstanceId !== run.providerInstanceId &&
+            !activeCanResumeNatively &&
+            !resumeFellBack &&
+            portableForkFallback === undefined &&
+            providerThread.nativeThreadRef !== null &&
+            projection.runs.some(
+              (source) =>
+                source.ordinal < run.ordinal && source.providerThreadId === providerThread.id,
+            ))
         ) {
           const preparedFailoverHandoff = yield* Effect.result(recoveryHandoff);
           let handoffFits = false;

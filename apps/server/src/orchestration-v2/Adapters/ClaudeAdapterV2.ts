@@ -207,6 +207,13 @@ import {
   supportsClaudeGuestAnalysis,
   type ClaudeGuestSandbox,
 } from "./ClaudeGuestSandbox.ts";
+import {
+  holdsClaudeThinking,
+  isClaudeThinkingContent,
+  isForeignClaudeThinking,
+  readClaudeSavedThinking,
+  readClaudeThinkingOrganization,
+} from "./ClaudeThinkingAccount.ts";
 import { STALL_LOG_NOTE } from "../../observability/EventLoopMonitor.ts";
 import { snapshotMcpApp } from "../../mcpApps/McpAppSnapshot.ts";
 import {
@@ -7735,6 +7742,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         // Digests of MCP app notes already in each native session's history, by key. Cleared when it
         // compacts; persisted in native metadata so a restarted server does not resend them.
         const deliveredAppContext = new Map<string, ReadonlyMap<string, string>>();
+        // Native sessions this account added thinking to, and the organization it had at each load.
+        const nativeThreadsWithOwnThinking = new Set<string>();
+        const loadedThinkingOrganizations = new Map<string, string | undefined>();
         const pinnedSystemInstructionsByNativeThread = new Map<
           string,
           OrchestrationV2PinnedSystemInstructions
@@ -8143,11 +8153,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const hasAppliedTitle = appliedSessionTitles.has(nativeThreadId);
           const recordedTitle = providerThread.nativeMetadata?.title;
           const delivered = deliveredAppContext.get(nativeThreadId);
+          const ownThinking = nativeThreadsWithOwnThinking.has(nativeThreadId);
           if (
             budget === undefined &&
             !hasAppliedTitle &&
             recordedTitle === undefined &&
-            delivered === undefined
+            delivered === undefined &&
+            !ownThinking
           ) {
             return providerThread;
           }
@@ -8160,6 +8172,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ...(delivered === undefined || delivered.size === 0
                 ? {}
                 : { claudeDeliveredAppContext: Object.fromEntries(delivered) }),
+              ...(ownThinking ? { claudeThinkingInstanceId: adapterOptions.instanceId } : {}),
               ...(budget === undefined
                 ? {}
                 : {
@@ -8224,7 +8237,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const requestedQueries = new WeakSet<ClaudeAgentSdkQuerySession>();
         let connectingTurn: ActiveClaudeTurnContext | undefined;
 
-        const persistAttachmentBudget = Effect.fnUntraced(function* (nativeThreadId: string) {
+        const persistNativeThreadMetadata = Effect.fnUntraced(function* (nativeThreadId: string) {
           const providerThread = (yield* Ref.get(lastProviderThreadByNativeThread)).get(
             nativeThreadId,
           );
@@ -11546,7 +11559,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
           if (dropped.pdfReservation.delivered && !dropped.pdfReservation.refunded) {
             dropped.pdfReservation.refund();
-            yield* persistAttachmentBudget(context.nativeThreadId);
+            yield* persistNativeThreadMetadata(context.nativeThreadId);
           }
           if (context.pendingSteers.size === 0 && context.heldResult !== undefined) {
             yield* finalizeActiveTurn({
@@ -13675,6 +13688,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (
             message.type === "assistant" &&
             !message.parent_tool_use_id &&
+            !nativeThreadsWithOwnThinking.has(context.nativeThreadId) &&
+            isClaudeThinkingContent(message.message.content)
+          ) {
+            nativeThreadsWithOwnThinking.add(context.nativeThreadId);
+            yield* persistNativeThreadMetadata(context.nativeThreadId);
+          }
+          if (
+            message.type === "assistant" &&
+            !message.parent_tool_use_id &&
             !context.reasoning.snapshots.has(message.uuid)
           ) {
             context.reasoning.snapshots.add(message.uuid);
@@ -13907,7 +13929,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 budget.committed.bytes -= compacted.bytes;
               }
               budget.compacting = null;
-              yield* persistAttachmentBudget(context.nativeThreadId);
+              yield* persistNativeThreadMetadata(context.nativeThreadId);
             }
             deliveredAppContext.set(context.nativeThreadId, new Map());
             context.appContextOffered = undefined;
@@ -17367,7 +17389,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
             const pdfReservation = yield* reserveClaudePdfBudget(
               pdfBudgets.get(nativeThreadId)!,
-              persistAttachmentBudget(nativeThreadId),
+              persistNativeThreadMetadata(nativeThreadId),
             );
             const promptText =
               turnInput.autoModeInstructions === undefined
@@ -18094,7 +18116,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   pagesUsed: CLAUDE_ATTACHMENT_MAX_PAGES,
                   bytesUsed: CLAUDE_ATTACHMENT_MAX_BYTES,
                 }),
-              persistAttachmentBudget(existing.nativeThreadId),
+              persistNativeThreadMetadata(existing.nativeThreadId),
             );
             // A selection sent with the steer applies to the running turn when the live process can switch to it.
             const steerSelection =
@@ -18365,6 +18387,70 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           return found && !unreadable ? ("empty" as const) : ("missing" as const);
         });
 
+        /** This session's transcript files, passing over folders this user may not read. */
+        const findClaudeTranscripts = Effect.fn("ClaudeAdapterV2.findClaudeTranscripts")(function* (
+          nativeThreadId: string,
+        ) {
+          const projectsDir = yield* claudeProjectsDir;
+          if (!(yield* fileSystem.exists(projectsDir))) return [];
+          const transcripts: string[] = [];
+          for (const project of yield* fileSystem.readDirectory(projectsDir)) {
+            const transcriptPath = path.join(projectsDir, project, `${nativeThreadId}.jsonl`);
+            // Stray files beside the project dirs fail with ENOTDIR; other failures leave it unknown.
+            const exists = yield* fileSystem.exists(transcriptPath).pipe(
+              Effect.catchReason("PlatformError", "BadResource", () => Effect.succeed(false)),
+              Effect.catchIf(
+                (error) => error.reason._tag === "PermissionDenied",
+                (cause) =>
+                  Effect.logWarning("orchestration-v2.claude-transcript-folder-unreadable", {
+                    sessionId: nativeThreadId,
+                    cause,
+                  }).pipe(Effect.as(false)),
+              ),
+            );
+            if (exists) {
+              transcripts.push(transcriptPath);
+            }
+          }
+          return transcripts;
+        });
+
+        const readThinkingOrganization = readClaudeThinkingOrganization({
+          environment: adapterOptions.environment,
+          cwd: session.cwd,
+          payPerUse: paid,
+        }).pipe(
+          Effect.provideService(Path.Path, path),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+        );
+
+        /** Refuses to replay another account's thinking; true when the history holds thinking. */
+        const assertReplayableThinking = Effect.fn("ClaudeAdapterV2.assertReplayableThinking")(
+          function* (providerThread: OrchestrationV2ProviderThread, nativeThreadId: string) {
+            // The CLI cannot replay a transcript from a folder this user may not read.
+            const transcripts = yield* findClaudeTranscripts(nativeThreadId);
+            const saved = yield* readClaudeSavedThinking(transcripts).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+            );
+            if (!holdsClaudeThinking(saved)) return false;
+            if (
+              isForeignClaudeThinking({
+                saved,
+                organization: yield* readThinkingOrganization,
+                instanceId: adapterOptions.instanceId,
+                recordedInstanceId: providerThread.nativeMetadata?.claudeThinkingInstanceId,
+              })
+            ) {
+              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: CLAUDE_PROVIDER,
+                reason: "history_from_another_account",
+                detail: `Claude session ${nativeThreadId} holds another account's thinking.`,
+              });
+            }
+            return true;
+          },
+        );
+
         const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
           instanceId: adapterOptions.instanceId,
           driver: CLAUDE_PROVIDER,
@@ -18436,6 +18522,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ).size > 0
             );
           }),
+          loadedThreadNeedsResume: Effect.fn("ClaudeAdapterV2.loadedThreadNeedsResume")(
+            function* (providerThread) {
+              const nativeThreadId = providerThread.nativeThreadRef?.nativeId ?? "";
+              return (
+                loadedThinkingOrganizations.has(nativeThreadId) &&
+                loadedThinkingOrganizations.get(nativeThreadId) !==
+                  (yield* readThinkingOrganization)
+              );
+            },
+          ),
           ensureThread: Effect.fn("ClaudeAdapterV2.ensureThread")(
             function* (threadInput: ProviderAdapter.ProviderAdapterV2EnsureThreadInput) {
               const createdAt = yield* DateTime.now;
@@ -18443,6 +18539,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               if (threadInput.title !== undefined) {
                 appliedSessionTitles.set(nativeThreadId, threadInput.title);
               }
+              loadedThinkingOrganizations.set(nativeThreadId, yield* readThinkingOrganization);
               const providerThread = makeProviderThread({
                 idAllocator,
                 providerInstanceId: adapterOptions.instanceId,
@@ -18496,6 +18593,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   appliedSessionTitles.set(nativeThreadId, recordedTitle);
                 }
               }
+              // Checked for a live process too: its account can change under it.
+              const holdsThinking =
+                nativeThreadId !== undefined &&
+                nativeThreadId !== null &&
+                (yield* assertReplayableThinking(threadInput.providerThread, nativeThreadId));
               if (
                 nativeThreadId !== undefined &&
                 nativeThreadId !== null &&
@@ -18530,20 +18632,31 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   );
                 }
               }
+              if (nativeThreadId !== undefined && nativeThreadId !== null) {
+                loadedThinkingOrganizations.set(nativeThreadId, yield* readThinkingOrganization);
+              }
               const updatedAt = yield* DateTime.now;
               const appliedTitle =
                 nativeThreadId !== undefined && nativeThreadId !== null
                   ? appliedSessionTitles.get(nativeThreadId)
                   : undefined;
+              const recordsThinking =
+                holdsThinking &&
+                threadInput.providerThread.nativeMetadata?.claudeThinkingInstanceId === undefined;
               const providerThread: OrchestrationV2ProviderThread = {
                 ...threadInput.providerThread,
                 providerSessionId: input.providerSessionId,
                 status: "idle" as const,
-                ...(appliedTitle !== undefined
+                ...(recordsThinking || appliedTitle !== undefined
                   ? {
                       nativeMetadata: {
                         ...threadInput.providerThread.nativeMetadata,
-                        title: normalizeClaudeSessionTitle(appliedTitle),
+                        ...(recordsThinking
+                          ? { claudeThinkingInstanceId: adapterOptions.instanceId }
+                          : {}),
+                        ...(appliedTitle === undefined
+                          ? {}
+                          : { title: normalizeClaudeSessionTitle(appliedTitle) }),
                       },
                     }
                   : {}),
@@ -19037,6 +19150,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
               const sourceNativeThreadId = yield* getNativeThreadId(forkInput.sourceProviderThread);
               yield* closeLiveQueryForNativeThread(sourceNativeThreadId);
+              const holdsThinking = yield* assertReplayableThinking(
+                forkInput.sourceProviderThread,
+                sourceNativeThreadId,
+              );
               const upToMessageId = yield* resolveClaudeForkUpToMessageId(forkInput);
               // A moved project still has its transcript under the original cwd.
               // Let the SDK find the session by ID within this Claude home.
@@ -19059,6 +19176,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               // usage even at an earlier fork point; this is conservative.
               const claudeAttachmentBudget =
                 forkInput.sourceProviderThread.nativeMetadata?.claudeAttachmentBudget;
+              const claudeThinkingInstanceId =
+                forkInput.sourceProviderThread.nativeMetadata?.claudeThinkingInstanceId ??
+                (holdsThinking ? adapterOptions.instanceId : undefined);
+              const nativeMetadata = {
+                ...(forked.headMessageId === undefined
+                  ? {}
+                  : { forkHeadMessageId: forked.headMessageId }),
+                ...(claudeAttachmentBudget === undefined ? {} : { claudeAttachmentBudget }),
+                ...(claudeThinkingInstanceId === undefined ? {} : { claudeThinkingInstanceId }),
+              };
+              loadedThinkingOrganizations.set(forked.sessionId, yield* readThinkingOrganization);
               const inheritedPinnedSystemInstructions =
                 pinnedSystemInstructionsByNativeThread.get(sourceNativeThreadId) ??
                 forkInput.sourceProviderThread.pinnedSystemInstructions ??
@@ -19082,16 +19210,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ? {}
                     : { providerTurnId: forkInput.providerTurnId }),
                 },
-                ...(forked.headMessageId === undefined && claudeAttachmentBudget === undefined
-                  ? {}
-                  : {
-                      nativeMetadata: {
-                        ...(forked.headMessageId === undefined
-                          ? {}
-                          : { forkHeadMessageId: forked.headMessageId }),
-                        ...(claudeAttachmentBudget === undefined ? {} : { claudeAttachmentBudget }),
-                      },
-                    }),
+                ...(Object.keys(nativeMetadata).length === 0 ? {} : { nativeMetadata }),
                 now,
               });
             },

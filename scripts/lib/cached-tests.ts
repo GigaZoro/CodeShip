@@ -226,6 +226,9 @@ const testEnv = [
   "PATHEXT",
   "ProgramFiles",
   "ProgramFiles[(]x86[)]",
+  // Without it, Windows PowerShell takes about 20 seconds instead of a quarter of one to load a
+  // module (Add-Type, the CIM cmdlets), so tests that run PowerShell for worktrees or processes time out.
+  "PSModulePath",
   "ELECTRON_RUN_AS_NODE",
   "JB_INTERPRETER",
   "_JETBRAINS_TEST_RUNNER_RUN_SCOPE_TYPE",
@@ -836,7 +839,10 @@ export function cachedTestTasks(
               output: [],
               // Worker count (scripts/lib/test-workers.ts) and the step's isolated temp directory
               // reach tests without entering the cache key.
-              ...(changed ? { untrackedEnv: [testWorkersEnv, "TMP", "TEMP", "TMPDIR"] } : {}),
+              untrackedEnv: changed
+                ? [testWorkersEnv, "TMP", "TEMP", "TMPDIR"]
+                : // Vite+'s untracked defaults lack it; see testEnv.
+                  ["PSModulePath"],
             },
       };
     }

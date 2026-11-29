@@ -116,6 +116,7 @@ const layerDispatchChokepointTest =
       readonly started?: boolean;
       readonly accountRouting?: Layer.Layer<AccountRouting.AccountRouting>;
       readonly runs?: (threadId: ThreadId) => ReadonlyArray<Partial<OrchestrationV2Run>>;
+      readonly providerThreads?: ReadonlyArray<unknown>;
       /** The thread's own pick, when it is not `codex_work`'s "test" model. */
       readonly modelSelection?: ModelSelection;
     } = {},
@@ -145,6 +146,7 @@ const layerDispatchChokepointTest =
             Effect.succeed({
               thread,
               runs: options.runs?.(threadId) ?? [],
+              providerThreads: options.providerThreads ?? [],
               providerTurns: [],
               messages: [],
               turnItems: [],
@@ -669,6 +671,55 @@ it.effect("a started Auto thread that routing moves to another provider carries 
         usageLimitMove: { from, notice: "Codex is out." },
       },
     ]);
+  }).pipe(Effect.provide(layerTest));
+});
+
+it.effect.each([
+  { history: "thinking this account produced", recorded: true },
+  { history: "no saved thinking", recorded: false },
+])("tells routing whether a thread holds $history", ({ recorded }) => {
+  const current = ProviderInstanceId.make("codex_work");
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const held: Array<boolean | undefined> = [];
+  const layerTest = layerDispatchChokepointTest(
+    ServerSettings.layerTest({
+      providerInstances: { [current]: { driver: "claudeAgent", enabled: true } },
+    }),
+    {
+      autoAccount: true,
+      started: true,
+      providerThreads: [
+        {
+          id: ProviderThreadId.make("provider-thread:started"),
+          providerInstanceId: current,
+          ...(recorded ? { nativeMetadata: { claudeThinkingInstanceId: current } } : {}),
+        },
+      ],
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        route: (input) =>
+          Effect.sync(() => {
+            held.push(input.currentHoldsThinking);
+            return { selection: input.selection, move: null };
+          }),
+      }),
+    },
+  )(dispatched);
+
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("command:thread-management:saved-thinking"),
+      threadId: ThreadId.make("thread:thread-management:chokepoint"),
+      messageId: MessageId.make("message:thread-management:saved-thinking"),
+      text: "Carry on",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+
+    expect(held).toEqual([recorded ? true : undefined]);
   }).pipe(Effect.provide(layerTest));
 });
 
@@ -1846,9 +1897,12 @@ it.effect.each([
   }),
 );
 
-it.effect(
-  "routes web follow-ups, continuations, and server wakes through real routeAutoAccount without losing Sonnet or effort",
-  () => {
+it.effect.each([
+  { firstRun: "running", activeProviderThreadId: "provider-thread:sonnet" },
+  { firstRun: "still starting", activeProviderThreadId: null },
+])(
+  "routes web follow-ups, continuations, and server wakes through real routeAutoAccount without losing Sonnet or effort, the first run $firstRun",
+  ({ activeProviderThreadId }) => {
     const claude = ProviderDriverKind.make("claudeAgent");
     const claudeMain = ProviderInstanceId.make("claude_main");
     const projectId = ProjectId.make("project:thread-management:chokepoint");
@@ -1923,7 +1977,7 @@ it.effect(
       id: ThreadId;
       projectId: ProjectId;
       providerInstanceId: ProviderInstanceId;
-      activeProviderThreadId: string;
+      activeProviderThreadId: string | null;
       latestRunId: RunId;
       activeRunId: RunId | null;
       queueHeld?: boolean;
@@ -1933,7 +1987,7 @@ it.effect(
       id: threadId,
       projectId,
       providerInstanceId: claudeMain,
-      activeProviderThreadId: "provider-thread:sonnet",
+      activeProviderThreadId,
       latestRunId: RunId.make("run:initial-sonnet"),
       activeRunId: RunId.make("run:initial-sonnet"),
       deletedAt: null,

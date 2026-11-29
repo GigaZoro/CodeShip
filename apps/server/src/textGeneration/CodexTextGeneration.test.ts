@@ -26,12 +26,12 @@ import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SeaRequiresCodexMetadata } from "./packagedCodexMetadata.ts";
 import { createModelSelection } from "@t3tools/shared/model";
-import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { ChildProcessSpawner } from "effect/process";
 import { expect } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
+import { layerChildProcessSpawner } from "../process/childProcessSpawner.ts";
 import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.ts";
 import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
 import * as TextGeneration from "./TextGeneration.ts";
@@ -52,18 +52,7 @@ const DEFAULT_TEST_MODEL_SELECTION = createModelSelection(
 
 const layerCodexTextGenerationTest = ServerConfig.ServerConfig.layerTest(process.cwd(), {
   prefix: "t3code-codex-text-generation-test-",
-}).pipe(
-  Layer.provideMerge(
-    // Production wraps the spawner the same way: on Windows a kill ends only the `.cmd` launcher.
-    Layer.effect(
-      ChildProcessSpawner.ChildProcessSpawner,
-      Effect.gen(function* () {
-        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        return endingWindowsTrees(spawner, yield* HostProcess.Platform, "leftBehind");
-      }),
-    ).pipe(Layer.provideMerge(NodeServices.layer)),
-  ),
-);
+}).pipe(Layer.provideMerge(layerChildProcessSpawner.pipe(Layer.provideMerge(NodeServices.layer))));
 
 interface FakeCodexInput {
   output: string;

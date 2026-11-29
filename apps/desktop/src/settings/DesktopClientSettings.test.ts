@@ -8,10 +8,12 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -113,7 +115,7 @@ const withClientSettings = <A, E, R>(
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 describe("DesktopClientSettings", () => {
-  it.effect(
+  it.effect.skipIf(!symlinksSupported)(
     "reads migrated preferences through a read-only symlink target and retries persistence",
     () =>
       withClientSettings(
@@ -123,7 +125,7 @@ describe("DesktopClientSettings", () => {
           const dotfiles = yield* fileSystem.makeTempDirectoryScoped({
             prefix: "t3-read-only-settings-",
           });
-          const targetPath = `${dotfiles}/client-settings.json`;
+          const targetPath = (yield* Path.Path).join(dotfiles, "client-settings.json");
           const original = JSON.stringify({
             sidebarGroupBy: "machine",
             timestampFormat: "12-hour",
@@ -173,32 +175,34 @@ describe("DesktopClientSettings", () => {
         }),
       ),
   );
-  it.effect("saves through a symlinked client settings file without replacing the link", () =>
-    withClientSettings(
-      Effect.gen(function* () {
-        const environment = yield* DesktopEnvironment.DesktopEnvironment;
-        const fileSystem = yield* FileSystem.FileSystem;
-        const settings = yield* DesktopClientSettings.DesktopClientSettings;
-        const dotfiles = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-desktop-client-settings-dotfiles-",
-        });
-        const linkedSettingsPath = `${dotfiles}/client-settings.json`;
-        yield* fileSystem.writeFileString(linkedSettingsPath, "{}\n");
-        yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
-        yield* fileSystem.symlink(linkedSettingsPath, environment.clientSettingsPath);
+  it.effect.skipIf(!symlinksSupported)(
+    "saves through a symlinked client settings file without replacing the link",
+    () =>
+      withClientSettings(
+        Effect.gen(function* () {
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const settings = yield* DesktopClientSettings.DesktopClientSettings;
+          const dotfiles = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-desktop-client-settings-dotfiles-",
+          });
+          const linkedSettingsPath = (yield* Path.Path).join(dotfiles, "client-settings.json");
+          yield* fileSystem.writeFileString(linkedSettingsPath, "{}\n");
+          yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+          yield* fileSystem.symlink(linkedSettingsPath, environment.clientSettingsPath);
 
-        yield* settings.set(clientSettings);
+          yield* settings.set(clientSettings);
 
-        assert.equal(
-          yield* fileSystem.readLink(environment.clientSettingsPath),
-          linkedSettingsPath,
-        );
-        assert.deepEqual(
-          yield* decodeClientSettingsJson(yield* fileSystem.readFileString(linkedSettingsPath)),
-          clientSettings,
-        );
-      }),
-    ),
+          assert.equal(
+            yield* fileSystem.readLink(environment.clientSettingsPath),
+            linkedSettingsPath,
+          );
+          assert.deepEqual(
+            yield* decodeClientSettingsJson(yield* fileSystem.readFileString(linkedSettingsPath)),
+            clientSettings,
+          );
+        }),
+      ),
   );
 
   it.effect("removes its temporary file when replacing the settings file fails", () =>

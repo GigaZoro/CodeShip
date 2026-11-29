@@ -866,6 +866,8 @@ export interface AutoRouteInput extends AccountRoutingContext, McpSignIns {
   readonly currentInstanceId: ProviderInstanceId | null;
   /** A thread that already ran stays on its provider until none of its accounts has room. */
   readonly started: boolean;
+  /** The current account produced thinking in the thread's history, which no other may replay. */
+  readonly currentHoldsThinking?: boolean | undefined;
   /** A scheduled task's run, which spends the room that would be lost first. */
   readonly scheduled?: boolean | undefined;
   /** A background/automated/delegated run, which must never consume interactive-only accounts. */
@@ -1041,7 +1043,12 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
           const keep = { instanceId: current.instanceId, model };
           const onCredits = runsOnCredits(current, input, canonicalModel(current, model));
           const signedIn = pendingSignIns(input, current.instanceId).length === 0;
-          if (!onCredits && signedIn && !billingPriority) return keep;
+          // Moving a thread with saved thinking starts it fresh, so plan room outweighs rank.
+          const pinned =
+            input.currentHoldsThinking === true &&
+            !isPayPerUseAccount(current) &&
+            accountUsageTier(current, input.nowMs, model) === 0;
+          if (pinned || (!onCredits && signedIn && !billingPriority)) return keep;
           // Plan usage comes first, then no sign-in, so the top one is the move or there is none.
           const top = withRoomList[0];
           if (top === undefined || top.instanceId === current.instanceId) return keep;
@@ -1413,8 +1420,9 @@ export function routeAutoAccountWithDetails(input: AutoRouteInput): AutoRouteRes
 
 /**
  * Where an Auto selection runs. With account switching on, a thread keeps an account with room
- * unless the top one ranks above it (plan usage over credits, then no MCP sign-in); else the top one
- * with room. With none, it keeps one that can still run, else the one whose limit ends first.
+ * unless the top one ranks above it (plan usage over credits, then no MCP sign-in), or while it has
+ * plan room and the thread holds its thinking; else the top one with room. With none, it keeps one
+ * that can still run, else the one whose limit ends first.
  */
 export function routeAutoAccount(input: AutoRouteInput): ModelSelection {
   return autoRoute(input).selection;
@@ -2178,6 +2186,7 @@ export class AccountRouting extends Context.Service<
         readonly projectId: ProjectId;
         readonly currentInstanceId: ProviderInstanceId | null;
         readonly started: boolean;
+        readonly currentHoldsThinking?: boolean | undefined;
         readonly scheduled?: boolean;
         readonly background?: boolean | undefined;
         readonly observe?: ObserveAccount;
@@ -2194,6 +2203,7 @@ export class AccountRouting extends Context.Service<
         readonly projectId: ProjectId;
         readonly currentInstanceId: ProviderInstanceId | null;
         readonly started: boolean;
+        readonly currentHoldsThinking?: boolean | undefined;
         readonly scheduled?: boolean;
         readonly observe?: ObserveAccount;
         readonly requestPrompt?: AutoRequestPrompt | undefined;

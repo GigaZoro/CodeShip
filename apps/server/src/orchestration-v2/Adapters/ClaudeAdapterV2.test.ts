@@ -101,6 +101,7 @@ import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Predicate from "effect/Predicate";
 import * as PubSub from "effect/PubSub";
 
@@ -315,6 +316,9 @@ beforeEach(() => {
 });
 
 const DEFAULT_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({});
+const PAY_PER_USE_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({
+  billingKind: "payPerUse",
+});
 
 const AUTO_COMPACT_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({
   autoCompactWindow: "300000",
@@ -2931,6 +2935,265 @@ describe("ClaudeAdapterV2 resumeThread", () => {
           }),
         );
         assert.equal(missingImport._tag, "ProviderAdapterResumeThreadError");
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+});
+
+describe("ClaudeAdapterV2 saved thinking", () => {
+  const SESSION = "native-thread-thinking";
+  const marker = (organizationUuid: string) =>
+    `{"type":"attachment","attachment":{"type":"credential_org","organizationUuid":"${organizationUuid}"}}`;
+  const reply = (type: "thinking" | "redacted_thinking" | "text") =>
+    `{"type":"assistant","message":{"role":"assistant","content":[{"type":"${type}"}]}}`;
+  const writeAccount = Effect.fnUntraced(function* (configDir: string, organization: string) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    yield* fileSystem.writeFileString(
+      path.join(configDir, ".claude.json"),
+      `{"oauthAccount":{"organizationUuid":"${organization}"}}`,
+    );
+  });
+  const openSavedSession = Effect.fnUntraced(function* (input: {
+    readonly transcript: ReadonlyArray<string>;
+    readonly record?: string;
+    readonly settings?: ClaudeSettings;
+    readonly environment?: NodeJS.ProcessEnv;
+    /** A project folder beside the session's that this user may not read. */
+    readonly deniedProject?: string;
+  }) {
+    const hostFileSystem = yield* FileSystem.FileSystem;
+    const fileSystem: FileSystem.FileSystem = {
+      ...hostFileSystem,
+      exists: (target) =>
+        input.deniedProject !== undefined && target.includes(input.deniedProject)
+          ? Effect.fail(
+              PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "FileSystem",
+                method: "exists",
+                pathOrDescriptor: target,
+              }),
+            )
+          : hostFileSystem.exists(target),
+    };
+    const path = yield* Path.Path;
+    const configDir = yield* fileSystem.makeTempDirectoryScoped({
+      prefix: "t3-claude-thinking-",
+    });
+    if (input.deniedProject !== undefined) {
+      yield* fileSystem.makeDirectory(path.join(configDir, "projects", input.deniedProject), {
+        recursive: true,
+      });
+    }
+    const projectDir = path.join(configDir, "projects", "-workspace");
+    yield* fileSystem.makeDirectory(projectDir, { recursive: true });
+    yield* writeAccount(configDir, "ORG-B");
+    yield* fileSystem.writeFileString(
+      path.join(projectDir, `${SESSION}.jsonl`),
+      `${input.transcript.join("\n")}\n`,
+    );
+    const forkedSessions: Array<string> = [];
+    const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+      instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+      settings: input.settings ?? DEFAULT_CLAUDE_SETTINGS,
+      environment: { ...input.environment, CLAUDE_CONFIG_DIR: configDir },
+      attachmentsDir: configDir,
+      fileSystem,
+      path,
+      random: yield* SecureRandom.SecureRandom,
+      idAllocator: yield* IdAllocator.IdAllocatorV2,
+      queryRunner: {
+        allocateSessionId: Effect.succeed(SESSION),
+        open: () => Effect.die("unused"),
+        forkSession: ({ sessionId }) =>
+          Effect.sync(() => {
+            forkedSessions.push(sessionId);
+            return { sessionId: "native-thread-fork" };
+          }),
+        subagentLaunchToolUseId: () => Effect.succeed(null),
+        subagentModel: () => Effect.succeed(null),
+        assertComplete: Effect.void,
+      },
+    });
+    const threadId = ThreadId.make("thread-claude-thinking");
+    const runtime = yield* adapter.openSession({
+      threadId,
+      providerSessionId: ProviderSessionId.make("provider-session-claude-thinking"),
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+    });
+    const created = yield* runtime.ensureThread({
+      threadId,
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+    });
+    const providerThread =
+      input.record === undefined
+        ? created
+        : {
+            ...created,
+            nativeMetadata: { claudeThinkingInstanceId: ProviderInstanceId.make(input.record) },
+          };
+    return { configDir, runtime, providerThread, forkedSessions };
+  });
+  const own = ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID;
+  const tokenAuth = { CLAUDE_CODE_OAUTH_TOKEN: "test-token" };
+  const credit = ApiCreditBalance.ApiCreditBalance.of({
+    configure: () => Effect.die("unused"),
+    snapshot: () => Effect.die("unused"),
+    assertAvailable: () => Effect.void,
+    recordFailure: () => Effect.die("unused"),
+    recordSuccess: () => Effect.die("unused"),
+    recordCheckSpend: () => Effect.die("unused"),
+    changes: Stream.empty,
+  });
+
+  it.effect.each([
+    { name: "no thinking", transcript: [marker("org-a"), reply("text")], expected: undefined },
+    {
+      name: "its own organization",
+      transcript: [marker("org-b"), reply("thinking")],
+      expected: own,
+    },
+    {
+      name: "its own organization, beside a project folder it may not read",
+      transcript: [marker("org-b"), reply("thinking")],
+      deniedProject: "-denied",
+      expected: own,
+    },
+    {
+      name: "its recorded token account",
+      transcript: [reply("thinking")],
+      record: own,
+      environment: tokenAuth,
+      expected: own,
+    },
+    {
+      name: "an unrecorded token account",
+      transcript: [reply("thinking")],
+      environment: tokenAuth,
+      expected: own,
+    },
+  ])("resumes and forks a session with $name", (row) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { runtime, providerThread, forkedSessions } = yield* openSavedSession(row);
+        const resumed = yield* runtime.resumeThread({ providerThread });
+        assert.equal(resumed.nativeMetadata?.claudeThinkingInstanceId, row.expected);
+        const forked = yield* runtime.forkThread({
+          sourceProviderThread: providerThread,
+          targetThreadId: ThreadId.make("thread-claude-thinking-fork"),
+        });
+        assert.equal(forked.nativeMetadata?.claudeThinkingInstanceId, row.expected);
+        assert.deepEqual(forkedSessions, [SESSION]);
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect.each([
+    { name: "another organization", transcript: [marker("org-a"), reply("thinking")] },
+    {
+      name: "another organization, redacted",
+      transcript: [marker("org-a"), reply("redacted_thinking")],
+    },
+    {
+      name: "two organizations",
+      transcript: [marker("org-a"), reply("thinking"), marker("org-b"), reply("thinking")],
+    },
+    {
+      name: "a subscription, now on pay per use",
+      transcript: [marker("org-b"), reply("thinking")],
+      record: own,
+      settings: PAY_PER_USE_CLAUDE_SETTINGS,
+    },
+    {
+      name: "a subscription, now on a token that names no organization",
+      transcript: [marker("org-b"), reply("thinking")],
+      record: own,
+      environment: tokenAuth,
+    },
+    {
+      name: "a sign-in without an organization, now on a subscription",
+      transcript: [reply("thinking")],
+      record: own,
+    },
+    {
+      name: "a producer older than the first organization marker",
+      transcript: [reply("thinking"), marker("org-b"), reply("text")],
+      record: own,
+    },
+    {
+      name: "a producer after a blank organization marker",
+      transcript: [marker("org-b"), reply("text"), marker(""), reply("thinking")],
+      record: own,
+    },
+    {
+      name: "another token account",
+      transcript: [reply("thinking")],
+      record: "claude-other",
+      environment: tokenAuth,
+    },
+  ])("never resends thinking from $name", (row) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { runtime, providerThread, forkedSessions } = yield* openSavedSession(row);
+        const resume = yield* Effect.flip(runtime.resumeThread({ providerThread }));
+        assert.equal(resume._tag, "ProviderAdapterResumeThreadError");
+        assert.nestedPropertyVal(resume, "cause.reason", "history_from_another_account");
+        const fork = yield* Effect.flip(
+          runtime.forkThread({
+            sourceProviderThread: providerThread,
+            targetThreadId: ThreadId.make("thread-claude-thinking-fork"),
+          }),
+        );
+        assert.equal(fork._tag, "ProviderAdapterForkThreadError");
+        assert.nestedPropertyVal(fork, "cause.reason", "history_from_another_account");
+        assert.deepEqual(forkedSessions, []);
+      }),
+    ).pipe(
+      Effect.provideService(ApiCreditBalance.ApiCreditBalance, credit),
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("asks to resume a loaded session again after its account signs in elsewhere", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { configDir, runtime, providerThread } = yield* openSavedSession({
+          transcript: [marker("org-b"), reply("thinking")],
+        });
+        const resumed = yield* runtime.resumeThread({ providerThread });
+        assert.isFalse(yield* runtime.loadedThreadNeedsResume!(resumed));
+        yield* writeAccount(configDir, "org-c");
+        assert.isTrue(yield* runtime.loadedThreadNeedsResume!(resumed));
+        const error = yield* Effect.flip(runtime.resumeThread({ providerThread: resumed }));
+        assert.nestedPropertyVal(error, "cause.reason", "history_from_another_account");
       }),
     ).pipe(
       Effect.provide(
@@ -11699,6 +11962,56 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         { effortLevel: "medium", fastMode: false, ultracode: false },
       ]);
     }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect.each([
+    { name: "its own reply", parent: null, expected: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID },
+    { name: "a subagent reply", parent: "child-tool", expected: undefined },
+  ])("records which account produced the thinking of $name", ({ parent, expected }) =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("thinking-account-attempt"),
+          text: "Check the plan",
+          attachments: [],
+        }),
+      );
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "assistant",
+          uuid: "thinking-account-snapshot",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: parent,
+          message: {
+            id: "thinking-account-message",
+            model: "claude-sonnet-4-6",
+            content: [{ type: "thinking", thinking: "Plan", signature: "signature" }],
+          },
+        }),
+      );
+      yield* harness.offerAndWait(makeResultFrame({ uuid: "thinking-account-result", result: "" }));
+      yield* Queue.take(harness.terminalReceipts);
+      const latest = harness.events
+        .flatMap((event) =>
+          event.type === "provider_thread.updated" ? [event.providerThread] : [],
+        )
+        .at(-1);
+      assert.equal(latest?.nativeMetadata?.claudeThinkingInstanceId, expected);
+    }).pipe(
+      Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,

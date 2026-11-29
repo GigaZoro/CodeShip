@@ -3505,10 +3505,19 @@ export const layerWithOptions = (
               ),
               Effect.flatMap((loaded) =>
                 loaded
-                  ? Effect.succeed({
-                      loaded: input.providerThread,
-                      linkedEnvironments: undefined,
-                    })
+                  ? (
+                      runtime.loadedThreadNeedsResume?.(input.providerThread) ??
+                      Effect.succeed(false)
+                    ).pipe(
+                      Effect.flatMap((needsResume) =>
+                        needsResume
+                          ? loadNatively(runtime.resumeThread(input))
+                          : Effect.succeed({
+                              loaded: input.providerThread,
+                              linkedEnvironments: undefined,
+                            }),
+                      ),
+                    )
                   : loadNatively(runtime.resumeThread(input)),
               ),
               Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>

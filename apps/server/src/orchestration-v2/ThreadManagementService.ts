@@ -1179,14 +1179,23 @@ const make = Effect.gen(function* () {
         }
       }
       let previousSelection = started ? thread.modelSelection : undefined;
-      if (
+      const readsQueue =
         started &&
         input.steersActiveRun !== true &&
-        (thread.activeRunId != null || thread.queueHeld === true)
-      ) {
-        const records = yield* orchestrator
-          .getThreadRecords(input.threadId, ["runs"])
-          .pipe(Effect.orElseSucceed(() => null));
+        (thread.activeRunId != null || thread.queueHeld === true);
+      const records =
+        readsQueue || (!input.newThread && thread.activeProviderThreadId !== null)
+          ? yield* orchestrator
+              .getThreadRecords(
+                input.threadId,
+                readsQueue ? ["providerThreads", "runs"] : ["providerThreads"],
+              )
+              .pipe(Effect.orElseSucceed(() => null))
+          : null;
+      const activeProviderThread = records?.providerThreads?.find(
+        (candidate) => candidate.id === thread.activeProviderThreadId,
+      );
+      if (readsQueue) {
         const latestQueued = records?.runs
           ?.filter((run) => run.status === "queued")
           .toSorted(
@@ -1209,6 +1218,10 @@ const make = Effect.gen(function* () {
             ? null
             : thread.providerInstanceId,
         started,
+        ...(activeProviderThread?.nativeMetadata?.claudeThinkingInstanceId !== undefined &&
+        activeProviderThread.providerInstanceId === thread.providerInstanceId
+          ? { currentHoldsThinking: true }
+          : {}),
         scheduled: input.scheduled,
         ...(background && !input.scheduled ? { background: true } : {}),
         requesterThreadId: input.threadId,

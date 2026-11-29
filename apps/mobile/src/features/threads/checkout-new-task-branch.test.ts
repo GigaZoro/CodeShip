@@ -25,6 +25,10 @@ beforeEach(async () => {
   await exec("git", ["init", "-b", "main", cwd]);
   await git("config", "user.name", "Branch test");
   await git("config", "user.email", "branch-test@example.com");
+  // Windows Git defaults to autocrlf, which would check out the fixture files with CRLF.
+  await git("config", "core.autocrlf", "false");
+  // The long-query case's ref and reflog paths pass Windows' 260-character MAX_PATH.
+  await git("config", "core.longpaths", "true");
   await NodeFSP.writeFile(NodePath.join(cwd, "file.txt"), "main\n");
   await git("add", ".");
   await git("commit", "-m", "main");
@@ -77,14 +81,16 @@ const readRefs: CheckoutInput["readRefs"] = (request) =>
           current: head.trim() === `refs/heads/${name}`,
           isDefault: name === "main",
           isRemote: false,
-          worktreePath: path || null,
+          // Git prints forward-slash paths on Windows; the fixtures build host-joined ones.
+          worktreePath: path ? NodePath.normalize(path) : null,
           ...(upstreamRef ? { upstreamRef } : {}),
         };
       })
       .filter((ref) => ref.name.includes(input.query ?? ""));
     const cursor = input.cursor ?? 0;
     return {
-      isAtRepositoryRoot: (await NodeFSP.realpath(input.cwd)) === rootPath.trim(),
+      isAtRepositoryRoot:
+        (await NodeFSP.realpath(input.cwd)) === NodePath.normalize(rootPath.trim()),
       refs: refs.slice(cursor, cursor + REF_PAGE_SIZE),
       isRepo: true,
       hasPrimaryRemote: false,

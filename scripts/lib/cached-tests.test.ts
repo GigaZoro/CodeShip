@@ -480,6 +480,7 @@ describe("cachedTestTasks", () => {
           expect(task.cache && task.cache.env).not.toContain(name);
         }
         const trackedEnv = task.cache ? task.cache.env : [];
+        expect(trackedEnv).toContain("PSModulePath");
         const vpWildcardIndex = trackedEnv.indexOf("VP_*");
         expect(vpWildcardIndex).toBeGreaterThanOrEqual(0);
         for (const excluded of [
@@ -504,6 +505,7 @@ describe("cachedTestTasks", () => {
       for (const key of keys) {
         expect(ci[key]!.dependsOn).toBeUndefined();
         expect(ci[key]!.command).not.toContain("--allow-excluded");
+        expect(ci[key]!.cache && ci[key]!.cache.untrackedEnv).toEqual(["PSModulePath"]);
       }
     } finally {
       vi.unstubAllEnvs();

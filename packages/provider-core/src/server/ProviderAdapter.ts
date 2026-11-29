@@ -536,6 +536,7 @@ export class ProviderAdapterEventStreamError extends Schema.TaggedError<Provider
 const ProviderAdapterFailureReason = Schema.Literals([
   "previous_turn_active",
   "attachment_unreadable",
+  "history_from_another_account",
 ]);
 export type ProviderAdapterFailureReason = typeof ProviderAdapterFailureReason.Type;
 
@@ -562,6 +563,12 @@ export class ProviderAdapterSessionStoppedError extends Schema.TaggedError<Provi
     return `No running ${this.driver} session owns this thread.`;
   }
 }
+
+const isProtocolError = Schema.is(ProviderAdapterProtocolError);
+
+/** An adapter refused to replay native history to an account that may not read it. */
+export const refusesHistoryFromAnotherAccount = (error: { readonly cause?: unknown }): boolean =>
+  isProtocolError(error.cause) && error.cause.reason === "history_from_another_account";
 
 export const ProviderAdapterV2Error = Schema.Union([
   ProviderAdapterCapabilitiesError,
@@ -856,6 +863,10 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly hasPendingBackgroundWorkForThread?: (
     providerThread: OrchestrationV2ProviderThread,
     options?: { readonly includeSubagents?: boolean },
+  ) => Effect.Effect<boolean>;
+  /** True when a loaded thread must pass `resumeThread` again, as after its account changed. */
+  readonly loadedThreadNeedsResume?: (
+    providerThread: OrchestrationV2ProviderThread,
   ) => Effect.Effect<boolean>;
   /**
    * Set only if all session background tasks and tool calls end with its process. Releasing the

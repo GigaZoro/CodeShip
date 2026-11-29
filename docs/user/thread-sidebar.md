@@ -779,8 +779,10 @@ reading over unread ones, and breaking ties by soonest weekly reset and then the
 order), or, when none has room, on the signed-in one whose limit ends
 first, and switches accounts at usage limits. Once started, an Auto thread stays on its current
 account to preserve prompt caches unless it hits a hard limit, would spend prepaid credits, or
-needs an MCP sign-in. A scheduled task on Auto avoids soft-draining accounts and starts its new
-thread on the healthy account whose weekly limit resets soonest (breaking ties by remaining
+needs an MCP sign-in. A Claude thread with
+[saved thinking](./providers-claude.md#usage-limits) does not move for an MCP sign-in or a higher
+account in your order while its account has plan usage left. A scheduled task on Auto avoids
+soft-draining accounts and starts its new thread on the healthy account whose weekly limit resets soonest (breaking ties by remaining
 headroom and then the saved account order), so usage that would reset unused
 is spent first. A thread whose account signed out moves the
 same way on its next message. The turn a

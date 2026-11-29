@@ -23,6 +23,17 @@ export const GIT_REPOSITORY_ENV = [
   "GIT_INTERNAL_SUPER_PREFIX",
 ] as const;
 
+// Every package's fixtures get these, not only the server's: Windows runners set
+// core.autocrlf=true globally, and fixture paths under a long temp dir pass MAX_PATH.
+const FIXTURE_GIT_CONFIG: ReadonlyArray<readonly [key: string, value: string]> = [
+  ["core.autocrlf", "false"],
+  ["core.filemode", "false"],
+  ["core.longpaths", "true"],
+  ["commit.gpgsign", "false"],
+  ["tag.gpgsign", "false"],
+  ["init.defaultBranch", "main"],
+];
+
 // A test run started from `git bisect run`, `git rebase --exec` or a hook inherits GIT_DIR. Every git
 // command a test or the code under test starts would then write into that repository.
 for (const key of GIT_REPOSITORY_ENV) delete process.env[key];
@@ -31,3 +42,8 @@ for (const name of Object.keys(
 )) {
   delete process.env[name];
 }
+process.env.GIT_CONFIG_COUNT = String(FIXTURE_GIT_CONFIG.length);
+FIXTURE_GIT_CONFIG.forEach(([key, value], index) => {
+  process.env[`GIT_CONFIG_KEY_${index}`] = key;
+  process.env[`GIT_CONFIG_VALUE_${index}`] = value;
+});

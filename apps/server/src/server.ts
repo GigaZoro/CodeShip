@@ -26,7 +26,6 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
@@ -36,7 +35,6 @@ import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -91,6 +89,7 @@ import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRunt
 import * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/OpenCodeServerLedger";
 import * as ProviderHostLive from "./provider/ProviderHostLive.ts";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
+import { layerChildProcessSpawner } from "./process/childProcessSpawner.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
@@ -438,16 +437,13 @@ const layerRelayClient = Layer.unwrap(
 // NodeServices and NodeHttpServer each output Node's own spawner, so each is followed by this one.
 const layerSpawner = SpawnWorker.layerServer.pipe(Layer.provide(NodeServices.layer));
 
-// Wraps the spawner beneath it. On Windows, what a command left running ends with it once
-// something shows it did. Elsewhere each detached command's group number stays held through
-// cleanup, over the launcher too: a command it hosts is signalled the same way.
-const layerServerSpawner = Layer.effect(
-  ChildProcessSpawner.ChildProcessSpawner,
-  Effect.gen(function* () {
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    return endingWindowsTrees(spawner, yield* HostProcess.Platform, "leftBehind");
-  }),
-).pipe(Layer.provideMerge(layerHeldProcessGroups), Layer.provideMerge(ProcessLauncher.layerServer));
+// Wraps the spawner beneath it. Besides ending Windows trees, each detached command's group
+// number stays held through cleanup, over the launcher too: a command it hosts is signalled the
+// same way.
+const layerServerSpawner = layerChildProcessSpawner.pipe(
+  Layer.provideMerge(layerHeldProcessGroups),
+  Layer.provideMerge(ProcessLauncher.layerServer),
+);
 
 const isAddressInUse = (cause: unknown) =>
   typeof cause === "object" && cause !== null && "code" in cause && cause.code === "EADDRINUSE";

@@ -946,6 +946,44 @@ describe("AcpRegistrySupport", () => {
     );
   });
 
+  // uv lists the tool under its own spelling; PEP 503 makes `Fast_Agent.acp` the same package as
+  // the registry's `fast-agent-acp`, so the install is found instead of failing discovery.
+  it.effect.skipIf(isWindowsHost)(
+    "finds a uvx package that uv lists under a PEP 503 equivalent name",
+    () => {
+      const agent = makeAgent({
+        uvx: { package: "fast-agent-acp==0.10.1", args: ["--acp"] },
+      });
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-acp-registry-uvx-normalized-",
+        });
+        const toolchain = yield* makeFakeUvToolchain(cacheDir);
+        const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir,
+          toolsDir: `${cacheDir}/tools`,
+          registryUrl,
+        });
+
+        const resolved = yield* resolver.resolve(settings(), "/workspace", {
+          ...toolchain.environment,
+          FAKE_UV_LIST_NAME: "Fast_Agent.acp",
+        });
+        const log = yield* fileSystem.readFileString(toolchain.logPath);
+        expect(resolved.spawn.command).toBe(toolchain.executablePath);
+        expect(log.match(/^tool install /gmu)).toHaveLength(1);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerResolver((request) =>
+            Effect.succeed(HttpClientResponse.fromWeb(request, new Response(makeRegistry(agent)))),
+          ),
+        ),
+      );
+    },
+  );
+
   it.effect("honors an exact Windows PATH override when launching a global package", () => {
     const agent = makeAgent({
       npx: { package: "@example/acp@1.2.3", args: ["--stdio"] },

@@ -1531,6 +1531,8 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   /** MCP app notes already in the Claude session's history: note key to a digest of its text. */
   claudeDeliveredAppContext: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   claudeReadOnlyGuestShare: Schema.optional(Schema.Boolean),
+  /** The instance whose account produced thinking in this native history. */
+  claudeThinkingInstanceId: Schema.optional(ProviderInstanceId),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;

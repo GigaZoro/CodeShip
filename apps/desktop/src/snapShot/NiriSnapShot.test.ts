@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 vi.mock("electron", () => ({
@@ -42,7 +43,10 @@ const send = (socket: NodeNet.Socket, value: unknown) => socket.write(`${JSON.st
 
 beforeEach(async () => {
   directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-niri-test-"));
-  socketPath = NodePath.join(directory, "ipc");
+  // Node cannot listen on a socket file on Windows, so the same transport is a named pipe there.
+  socketPath = isWindowsHost
+    ? `\\\\.\\pipe\\${NodePath.basename(directory)}`
+    : NodePath.join(directory, "ipc");
   sockets = new Set();
   events = [];
   calls = [];
