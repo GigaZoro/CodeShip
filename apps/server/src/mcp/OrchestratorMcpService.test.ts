@@ -8543,6 +8543,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                           creationSource: input.turnStartedBy === "person" ? "web" : "mcp",
                         } as OrchestrationV2ConversationMessage,
                       ]),
+                    runHasAgentAnswer: () => Effect.succeed(false),
                     getThreadOrigin: () =>
                       Effect.succeed({ startedByScheduledTask: false, launchedByThreadId: null }),
                     getThreadShell: () => Effect.succeed(null),

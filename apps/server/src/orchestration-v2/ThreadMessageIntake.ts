@@ -1,7 +1,10 @@
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
 import { appendUserInputAttachmentPaths } from "../provider/userInputAttachments.ts";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
-import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2ServerCommand,
+} from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
@@ -87,7 +90,7 @@ const withGuestAttachments = Effect.fn("ThreadMessageIntake.withGuestAttachments
 });
 
 export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(function* (
-  incoming: OrchestrationV2Command,
+  incoming: OrchestrationV2ServerCommand,
 ) {
   const command =
     incoming.type === "message.dispatch" ? yield* withGuestAttachments(incoming) : incoming;

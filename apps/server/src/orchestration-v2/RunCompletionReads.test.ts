@@ -1,5 +1,13 @@
 import { assert, it } from "@effect/vitest";
-import { EventId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  EventId,
+  MessageId,
+  NodeId,
+  ProjectId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2Run,
@@ -138,6 +146,60 @@ it.effect.each(["sqlite"] as const)(
         });
       }
       assert.deepEqual(yield* store.getRunUserMessages(threadId, runId), [message, steered]);
+      // Only an agent's answer to a question this run asked counts.
+      const putQuestion = (name: string, nodeRunId: RunId, answeredByAgent?: true) =>
+        Effect.gen(function* () {
+          const nodeId = NodeId.make(`node:${name}`);
+          yield* store.apply({
+            id: EventId.make(`event:node:${name}`),
+            type: "node.updated",
+            threadId,
+            runId: nodeRunId,
+            nodeId,
+            occurredAt: now,
+            payload: {
+              id: nodeId,
+              threadId,
+              runId: nodeRunId,
+              parentNodeId: null,
+              rootNodeId: nodeId,
+              kind: "user_input_request",
+              status: "completed",
+              countsForRun: false,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: RuntimeRequestId.make(name),
+              checkpointScopeId: null,
+              startedAt: null,
+              completedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:request:${name}`),
+            type: "runtime-request.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: RuntimeRequestId.make(name),
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "user_input",
+              status: "resolved",
+              responseCapability: { type: "message" },
+              createdAt: now,
+              resolvedAt: now,
+              answers: { pick: "A" },
+              ...(answeredByAgent ? { answeredByAgent } : {}),
+            },
+          });
+        });
+      yield* putQuestion("answered-by-person", runId);
+      yield* putQuestion("answered-by-agent-elsewhere", RunId.make("run:other"), true);
+      assert.isFalse(yield* store.runHasAgentAnswer(threadId, runId));
+      yield* putQuestion("answered-by-agent", runId, true);
+      assert.isTrue(yield* store.runHasAgentAnswer(threadId, runId));
       assert.isTrue(yield* store.canStartQueuedRun(threadId));
       yield* putRun({ ...run, queueHeld: true });
       assert.isFalse(yield* store.canStartQueuedRun(threadId));

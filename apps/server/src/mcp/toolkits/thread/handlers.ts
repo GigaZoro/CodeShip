@@ -87,6 +87,11 @@ const setThreadIntent = Effect.fn("mcp.setThreadIntent")(function* (input: {
   readonly intent: ThreadIntent;
 }) {
   const { threads, caller, thread } = input;
+  if (thread.reviewAssignment !== undefined && input.intent !== "review")
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "A review assignment's thread stays a review; launch another thread instead.",
+    });
   const target = passiveIntentOf(input.intent);
   const tags = thread.tags ?? [];
   // The new tag goes on first, so a passive-to-passive switch never passes through implementation.
@@ -111,10 +116,7 @@ const setThreadIntent = Effect.fn("mcp.setThreadIntent")(function* (input: {
   if (target === undefined && isNonImplementationThread(retagged))
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
-      message:
-        thread.reviewAssignment !== undefined
-          ? "A review assignment's thread stays a review; launch an implementation thread instead."
-          : "Plan mode holds no repository slot; leave plan mode to implement.",
+      message: "Plan mode holds no repository slot; leave plan mode to implement.",
     });
   if (changes.length === 0) return undefined;
   const apply = Effect.gen(function* () {
@@ -364,6 +366,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             commandId: yield* newCommandId(),
             requestId,
             answers,
+            answeredByAgent: true,
           })
           .pipe(Effect.mapError(dispatchFailure));
         return { sequence: result.sequence };
@@ -416,7 +419,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               type: "queued-run.edit",
               runId,
               text,
-              editedByAgent: true,
+              editedBy: { createdBy: "agent", creationSource: "mcp" },
             }));
           }
           case "reorder": {

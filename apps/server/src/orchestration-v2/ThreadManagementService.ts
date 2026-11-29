@@ -92,7 +92,7 @@ export interface ThreadManagementProvenance {
 export function withCreationProvenance(
   command: OrchestrationV2Command,
   provenance: ThreadManagementProvenance,
-): OrchestrationV2Command {
+): OrchestrationV2ServerCommand {
   switch (command.type) {
     case "thread.create": {
       // Only the server stamps a link's origin, a launching chat or a cap bypass, so a client cannot set one.
@@ -110,6 +110,9 @@ export function withCreationProvenance(
     case "thread.merge_back":
     case "delegated_task.request":
       return { ...command, ...provenance };
+    // A person's rewrite makes the words theirs again, after an agent's edit too.
+    case "queued-run.edit":
+      return { ...command, editedBy: provenance };
     default:
       return command;
   }

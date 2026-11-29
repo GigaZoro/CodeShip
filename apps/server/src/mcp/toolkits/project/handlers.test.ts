@@ -1814,6 +1814,7 @@ it.effect(
         caller: OrchestrationV2ThreadShell,
         message: Partial<OrchestrationV2ConversationMessage>,
         steered: ReadonlyArray<Partial<OrchestrationV2ConversationMessage>> = [],
+        agentAnswered = false,
       ) =>
         Effect.gen(function* () {
           const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
@@ -1834,6 +1835,7 @@ it.effect(
                       })) as never)
                     : [],
                 ),
+              runHasAgentAnswer: () => Effect.succeed(agentAnswered),
               getThreadShell: (threadId) =>
                 Effect.succeed(shells.find((shell) => shell.id === threadId) ?? null),
               getThreadOrigin: (threadId) =>
@@ -1896,6 +1898,10 @@ it.effect(
         expect(refused.result).toMatchObject({ code: "repo_capacity_full" });
         expect(refused.launched).toHaveLength(0);
       }
+      // An agent answered the question the person's turn asked.
+      const answered = yield* launchFrom(personRoot, human, [], true);
+      expect(answered.result).toMatchObject({ code: "repo_capacity_full" });
+      expect(answered.launched).toHaveLength(0);
     }),
 );
 

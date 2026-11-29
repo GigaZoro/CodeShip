@@ -1545,6 +1545,8 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   decision: Schema.optional(ProviderApprovalDecision),
   feedback: Schema.optional(Schema.String),
   answers: Schema.optional(ProviderUserInputAnswers),
+  /** An agent, not the person, gave the answers. */
+  answeredByAgent: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2RuntimeRequest = typeof OrchestrationV2RuntimeRequest.Type;
 
@@ -4238,11 +4240,25 @@ type LaunchCommand =
     })
   | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
 type QueuedRunEditCommand = Extract<OrchestrationV2Command, { readonly type: "queued-run.edit" }>;
+type RuntimeRequestRespondCommand = Extract<
+  OrchestrationV2Command,
+  { readonly type: "runtime-request.respond" }
+>;
 export type OrchestrationV2ServerCommand =
-  | Exclude<OrchestrationV2Command, LaunchCommand | QueuedRunEditCommand>
+  | Exclude<
+      OrchestrationV2Command,
+      LaunchCommand | QueuedRunEditCommand | RuntimeRequestRespondCommand
+    >
   | (QueuedRunEditCommand & {
-      /** Server-only: an agent rewrote the message, so it no longer counts as the person's. */
-      readonly editedByAgent?: true;
+      /** Server-only: who wrote the new words, which the message then records as its own. */
+      readonly editedBy?: {
+        readonly createdBy: OrchestrationV2Actor;
+        readonly creationSource: OrchestrationV2CreationSource;
+      };
+    })
+  | (RuntimeRequestRespondCommand & {
+      /** Server-only: an agent, not the person, answered. */
+      readonly answeredByAgent?: true;
     })
   | (LaunchCommand & {
       readonly crossProviderFailoverFrom?: ProviderInstanceId;

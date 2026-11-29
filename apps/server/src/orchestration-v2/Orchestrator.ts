@@ -9398,15 +9398,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         createdBy: command.createdBy,
         creationSource: command.creationSource,
       });
-      // The child's intent and cap bypass are its own, never the parent's.
-      const { repoCapBypass: _parentBypass, ...inheritedChildThread } = baseChildThread;
+      // The child's intent is its own, never the parent's.
       const inheritedTags = baseChildThread.tags?.filter((tag) => !isPassiveThreadIntentTag(tag));
       const mergedTags =
         command.tags === undefined || command.tags.length === 0
           ? inheritedTags
           : [...new Set([...(inheritedTags ?? []), ...command.tags])];
       const childThread: OrchestrationV2AppThread = {
-        ...inheritedChildThread,
+        ...baseChildThread,
         runtimeMode: command.runtimeMode,
         interactionMode: command.interactionMode,
         ...(mergedTags === undefined ? {} : { tags: mergedTags }),
@@ -11153,7 +11152,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const dispatchRuntimeRequestRespond = Effect.fn("Orchestrator.dispatchRuntimeRequestRespond")(
     function* (
-      command: Extract<OrchestrationV2Command, { readonly type: "runtime-request.respond" }>,
+      command: Extract<OrchestrationV2ServerCommand, { readonly type: "runtime-request.respond" }>,
       events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
       effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
       // The server's own replies show as T3.CodeShip's, not the person's.
@@ -11304,6 +11303,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.decision === undefined ? {} : { decision: command.decision }),
         ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
         ...(answers === undefined ? {} : { answers }),
+        ...(answers !== undefined && command.answeredByAgent
+          ? { answeredByAgent: true as const }
+          : {}),
       };
       const emitEvent = emit(events, command);
       const requestNode = context.node;
@@ -12135,9 +12137,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const emitEvent = emit(events, command);
     const editedAttachments =
       command.attachments === undefined ? {} : { attachments: command.attachments };
-    const editor = command.editedByAgent
-      ? { createdBy: "agent" as const, creationSource: "mcp" as const }
-      : {};
+    const editor = command.editedBy ?? {};
     yield* emitEvent({
       type: "message.updated",
       threadId: command.threadId,

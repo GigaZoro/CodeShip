@@ -1662,11 +1662,15 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           threadId,
           requestId,
           answers: { color: "Blue", sizes: ["Small", "Large"] },
+          answeredByAgent: true,
         });
         const answered = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(
           answered.runtimeRequests.find((row) => row.id === requestId)?.status,
           "resolved",
+        );
+        assert.isTrue(
+          answered.runtimeRequests.find((row) => row.id === requestId)?.answeredByAgent,
         );
         assert.equal(answered.nodes.find((row) => row.id === nodeId)?.status, "completed");
         assert.equal(answered.turnItems.find((row) => row.id === itemId)?.status, "completed");
@@ -1745,6 +1749,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       const answered = yield* orchestrator.getThreadProjection(threadId);
       assert.equal(answered.runtimeRequests[0]?.status, "resolved");
       assert.deepEqual(answered.runtimeRequests[0]?.answers, command.answers);
+      assert.isUndefined(answered.runtimeRequests[0]?.answeredByAgent);
       assert.equal(answered.nodes.find((node) => node.id === nodeId)?.status, "completed");
       assert.equal(answered.turnItems.find((item) => item.id === itemId)?.status, "completed");
       const answeredItem = answered.turnItems.find((item) => item.id === itemId);
@@ -8787,12 +8792,26 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         runId: queuedRun.id,
         text: "An agent rewrote this.",
-        editedByAgent: true,
+        editedBy: { createdBy: "agent", creationSource: "mcp" },
       });
       assert.deepEqual(
         provenanceOf(yield* orchestrator.getThreadProjection(threadId)),
         ["agent", "mcp"],
         "an agent's words must not keep the person's provenance",
+      );
+
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("runtime-layer-queued-edit-person-again"),
+        threadId,
+        runId: queuedRun.id,
+        text: "The person rewrote it back.",
+        editedBy: { createdBy: "user", creationSource: "mobile" },
+      });
+      assert.deepEqual(
+        provenanceOf(yield* orchestrator.getThreadProjection(threadId)),
+        ["user", "mobile"],
+        "a person's rewrite makes the words theirs again",
       );
 
       const emptyEditError = yield* orchestrator

@@ -289,6 +289,7 @@ it.effect(
           getCheckpointCaptureContext: () => Effect.die("not used"),
           getRunMessage: () => Effect.die("not used"),
           getRunUserMessages: () => Effect.die("not used"),
+          runHasAgentAnswer: () => Effect.die("not used"),
           getThreadOrigin: () => Effect.die("not used"),
           isNodeStored: () => Effect.die("not used"),
           canStartQueuedRun: () => Effect.die("not used"),

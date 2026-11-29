@@ -82,6 +82,18 @@ it("stamps authoritative provenance on commands that create threads or messages"
   expect(stamped).not.toHaveProperty("delegatedFrom");
   expect(stamped).not.toHaveProperty("launchedFrom");
   expect(stamped).not.toHaveProperty("repoCapBypass");
+
+  const edit = ThreadManagementService.withCreationProvenance(
+    {
+      type: "queued-run.edit",
+      commandId: CommandId.make("command:thread-management:edit"),
+      threadId: ThreadId.make("thread:thread-management:create"),
+      runId: RunId.make("run:thread-management:edit"),
+      text: "Mine again",
+    },
+    { createdBy: "user", creationSource: "mobile" },
+  );
+  expect(edit).toMatchObject({ editedBy: { createdBy: "user", creationSource: "mobile" } });
 });
 
 const layerReceiptsTest = CommandReceiptStore.layer.pipe(

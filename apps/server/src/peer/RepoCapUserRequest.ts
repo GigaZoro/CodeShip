@@ -7,6 +7,7 @@ import type {
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
+import { typedByPersonInClient } from "../orchestration-v2/CommandPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
 
@@ -24,10 +25,8 @@ type ShellOrigin = Pick<
  */
 const isHumanWrittenMessage = (message: OrchestrationV2ConversationMessage): boolean =>
   message.role === "user" &&
-  message.createdBy === "user" &&
-  (message.creationSource === "web" || message.creationSource === "mobile") &&
+  typedByPersonInClient(message) &&
   !message.id.startsWith("scheduled-task-message:") &&
-  message.scheduledTaskId === undefined &&
   message.notification === undefined &&
   message.senderThreadId === undefined &&
   message.delegatedCompletion === undefined &&
@@ -35,8 +34,9 @@ const isHumanWrittenMessage = (message: OrchestrationV2ConversationMessage): boo
   message.idleCompaction === undefined;
 
 /**
- * Whether the caller's turn `runId` began from a person's message and received no other kind, in a
- * thread no scheduled task started, directly or through the threads that launched or delegated it.
+ * Whether the caller's turn `runId` began from a person's message and took in no other kind and no
+ * agent's answer to its questions, in a thread no scheduled task started, directly or through the
+ * threads that launched or delegated it.
  * The server derives this so no agent can claim it; any unreadable or ambiguous link answers false.
  */
 const isUserRequestedLaunch = Effect.fn("RepoCapUserRequest.isUserRequestedLaunch")(
@@ -50,6 +50,7 @@ const isUserRequestedLaunch = Effect.fn("RepoCapUserRequest.isUserRequestedLaunc
     // Another thread can steer a message into a person's running turn, so every one must be theirs.
     const messages = yield* projections.getRunUserMessages(caller.id, runId);
     if (messages.length === 0 || !messages.every(isHumanWrittenMessage)) return false;
+    if (yield* projections.runHasAgentAnswer(caller.id, runId)) return false;
     let thread: ShellOrigin = caller;
     const seen = new Set<ThreadId>();
     for (let hop = 0; hop < MAX_LAUNCH_HOPS; hop += 1) {

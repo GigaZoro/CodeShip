@@ -902,6 +902,11 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     runId: RunId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2ConversationMessage>, ProjectionStoreV2Error>;
+  /** Whether an agent answered a question the run asked, which feeds its words into the run. */
+  readonly runHasAgentAnswer: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   /** How the thread's first user message reached it: a scheduled task, or another thread's launch. */
   readonly getThreadOrigin: (threadId: ThreadId) => Effect.Effect<
     {
@@ -6655,6 +6660,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const runHasAgentAnswer: ProjectionStoreV2Shape["runHasAgentAnswer"] = (threadId, runId) =>
+      sql<{ readonly answered: number }>`
+        SELECT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
+          JOIN orchestration_v2_projection_nodes AS node ON node.node_id = request.node_id
+          WHERE request.thread_id = ${threadId} AND node.run_id = ${runId}
+            AND json_extract(request.payload_json, '$.answeredByAgent') = 1
+        ) AS answered
+      `.pipe(
+        Effect.map(([row]) => row?.answered === 1),
+        Effect.mapError(controlReadError(threadId)),
+      );
+
     // Matches `started_by_scheduled_task` in the shell rows: the first user message decides.
     const getThreadOrigin: ProjectionStoreV2Shape["getThreadOrigin"] = (threadId) =>
       sql<{
@@ -8973,6 +8991,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getCheckpointRollbackContext: readOnReader(getCheckpointRollbackContext),
       getRunMessage: readOnReader(getRunMessage),
       getRunUserMessages: readOnReader(getRunUserMessages),
+      runHasAgentAnswer: readOnReader(runHasAgentAnswer),
       getThreadOrigin: readOnReader(getThreadOrigin),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
