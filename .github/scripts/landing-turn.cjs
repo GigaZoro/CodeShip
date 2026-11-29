@@ -3497,8 +3497,11 @@ async function runLanding(
               if (turnWinPromise) await turnWinPromise.catch(() => {});
             }
           } finally {
-            await stopSpeculative("turn ended");
-            held();
+            try {
+              await stopSpeculative("turn ended");
+            } finally {
+              held();
+            }
           }
         },
       ));

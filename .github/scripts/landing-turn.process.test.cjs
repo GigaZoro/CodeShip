@@ -426,10 +426,8 @@ test("a signal whose waiting process is ended mid-wait resets its connection, as
   try {
     const waiter = net.connect(signals.port, "127.0.0.1", () => waiter.write("stalled\n"));
     await stalled;
-    const { promise: reset, resolve: onReset } = Promise.withResolvers();
-    waiter.on("close", onReset);
     waiter.resetAndDestroy();
-    await reset;
+    await signals.idle();
     const next = spawn(signals.command("next"), { shell: true, stdio: "ignore" });
     const [code] = await new Promise((resolve) => next.once("exit", (...exit) => resolve(exit)));
     assert.equal(code, 0, "the next signal was not answered");

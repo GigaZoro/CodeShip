@@ -157,9 +157,13 @@ function loseNextAnswer(lander, origin, git, disconnect = false) {
 async function signalServer(root, onSignal) {
   const sockets = new Set();
   const failures = [];
+  const idleWaiters = [];
   const server = net.createServer((socket) => {
     sockets.add(socket);
-    socket.on("close", () => sockets.delete(socket));
+    socket.on("close", () => {
+      sockets.delete(socket);
+      if (sockets.size === 0) for (const resolve of idleWaiters.splice(0)) resolve();
+    });
     // Windows resets the connection of a waiting process whose tree a landing ends; that wait is simply over.
     socket.on("error", (error) => {
       if (error.code !== "ECONNRESET" && error.code !== "EPIPE") failures.push(error);
@@ -186,6 +190,9 @@ async function signalServer(root, onSignal) {
   const { port } = server.address();
   return {
     port,
+    /** Resolves once the server has closed every connection it accepted. */
+    idle: () =>
+      sockets.size === 0 ? Promise.resolve() : new Promise((resolve) => idleWaiters.push(resolve)),
     command: (name) => `"${process.execPath}" "${script}" ${port} ${name}`,
     notifyCommand: (name) => `"${process.execPath}" "${script}" ${port} ${name} notify`,
     close: async () => {
@@ -291,14 +298,18 @@ const REPO_ROOT = path.resolve(__dirname, "../..");
 // What the lander and the pre-push hook run with `node`; whatever those require comes with them.
 const LANDER_ENTRY_SCRIPTS = [
   ".github/scripts/landing-turn.cjs",
+  ".github/scripts/bounded-git.cjs",
   ".github/scripts/release-notes.cjs",
   ".github/scripts/check-changed-receipt.cjs",
 ];
 
+const RELATIVE_SPECIFIER = /(?:require(?:\.resolve)?\(\s*|\bfrom\s+)["'`](\.\.?\/[^"'`]+)["'`]/g;
+
 /**
- * Copies the lander's scripts into `repo` at their own paths, with every file they require by a relative path,
- * found the way Node finds it, so a dependency loaded on one platform only (process-tree.cjs needs
- * packages/shared/src/windowsProcessTreeScript.ts on Windows) comes too.
+ * Copies the lander's scripts into `repo` at their own paths, with every file they reach by a relative
+ * `require`, `require.resolve` or `import`/`export ... from`, resolved the way Node resolves it, so a dependency
+ * loaded on one platform only (process-tree.cjs needs packages/shared/src/windowsProcessTreeScript.ts on Windows)
+ * comes too. Returns the copied paths.
  */
 function copyLanderScripts(repo) {
   const pending = [...LANDER_ENTRY_SCRIPTS];
@@ -310,10 +321,9 @@ function copyLanderScripts(repo) {
     const source = path.join(REPO_ROOT, file);
     fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
     fs.copyFileSync(source, path.join(repo, file));
-    for (const [, request] of fs
-      .readFileSync(source, "utf8")
-      .matchAll(/require\("(\.\.?\/[^"]+)"\)/g)) {
-      pending.push(path.posix.join(path.posix.dirname(file), request));
+    for (const [, request] of fs.readFileSync(source, "utf8").matchAll(RELATIVE_SPECIFIER)) {
+      const resolved = require.resolve(request, { paths: [path.dirname(source)] });
+      pending.push(path.relative(REPO_ROOT, resolved).replaceAll("\\", "/"));
     }
   }
   return [...copied].sort();

@@ -363,7 +363,8 @@ test("the CLI continues with main's copy of the script after it rebases before t
   try {
     const seed = path.join(root, "seed");
     const scripts = path.join(seed, ".github/scripts");
-    copyLanderScripts(seed);
+    // process-tree.cjs loads this only on Windows, so a fixture that leaves it out passes everywhere else.
+    assert.ok(copyLanderScripts(seed).includes("packages/shared/src/windowsProcessTreeScript.ts"));
     git(seed, "add", ".");
     git(seed, "commit", "-qm", "scripts");
     git(seed, "push", "-q", "origin", "HEAD:main");
