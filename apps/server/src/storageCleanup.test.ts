@@ -2241,7 +2241,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
   );
 });
 
-it.live.each([
+const AUTO_MERGE_KINDS = [
   "HEAD tree",
   "different tree",
   "commit",
@@ -2250,7 +2250,9 @@ it.live.each([
   "symlink",
   "oversized",
   "active merge",
-] as const)("inspects a worktree with AUTO_MERGE metadata (%s)", (kind) =>
+] as const;
+
+const inspectsAutoMerge = (kind: (typeof AUTO_MERGE_KINDS)[number]) =>
   runCleanupTest(
     Effect.gen(function* () {
       const fixture = yield* cleanupFixture(undefined, true);
@@ -2334,7 +2336,15 @@ it.live.each([
       expect(yield* fs.exists(marker)).toBe(true);
       expect(yield* fs.exists(worktree)).toBe(true);
     }),
-  ),
+  );
+
+it.live.each(AUTO_MERGE_KINDS.filter((kind) => kind !== "symlink"))(
+  "inspects a worktree with AUTO_MERGE metadata (%s)",
+  inspectsAutoMerge,
+);
+
+it.live.skipIf(!symlinksSupported)("inspects a worktree with AUTO_MERGE metadata (symlink)", () =>
+  inspectsAutoMerge("symlink"),
 );
 
 it.live(

@@ -56,6 +56,11 @@
 - On mobile, long-press a waiting chat in the chat list and choose Show running work to open its background work.
 - The waiting line at the end of a chat lists each subagent and task on its own row, with its own Open and, for subagents, its own Stop; Stop all still stops everything. The mobile background work sheet gets the same per-subagent Stop.
 
+## 2026-11-29 — Retired settings stop following you between machines
+
+- Settings that are no longer shared between machines are now dropped from each machine's shared settings and refused when a linked machine still sends them, instead of being passed between machines forever.
+- Maintainers: `RETIRED_SHARED_SETTING_KEYS` in `packages/contracts/src/sharedSettings.ts` lists shared keys that are gone, and `migrateRetiredSettingsKeys` in `apps/server/src/serverSettings.ts` is the one place a retired or renamed `settings.json` key is mapped to the keys that replace it when settings load.
+
 ## 2026-11-29 — Your messages start during the automatic update's wait
 
 - Fixed chats that looked stuck for hours overnight. While an automatic update waited up to three hours for running chats to finish, it also held every new message, so a message you sent sat queued until the restart. Now only automatic starts wait: scheduled runs, agents' wakes and messages, and automatic retries. Your own messages and Retry start right away. A manual update and the last minutes before the restart still hold everything, on every backend of the desktop app.
