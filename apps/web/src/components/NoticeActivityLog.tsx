@@ -32,8 +32,7 @@ const ENTRY_ICONS = {
 
 function useActivityEntries(): ReadonlyArray<NoticeRecord> {
   const records = useSyncExternalStore(noticeLog.subscribe, noticeLog.getSnapshot);
-  const clearedAt = useSyncExternalStore(noticeLog.subscribe, noticeLog.clearedAt);
-  return activityLogEntries(records, clearedAt);
+  return activityLogEntries(records);
 }
 
 function EntryIcon({ type }: { type: string }) {
@@ -45,8 +44,8 @@ function EntryIcon({ type }: { type: string }) {
 
 function outcomeLabel(record: NoticeRecord): string {
   if (record.outcome === "open") return t("Ongoing");
-  const lasted = record.endedAt === null ? 0 : record.endedAt - record.firstAt;
-  // A coalesced entry spans several notices, so first-to-end is not how long one lasted.
+  const lasted = record.durationMs ?? 0;
+  // A coalesced entry spans several notices, so its open time is not how long one lasted.
   if (record.count > 1 || lasted < MIN_SHOWN_DURATION_MS) return t("Resolved");
   return t("Resolved after {duration}", { duration: formatDuration(lasted) });
 }

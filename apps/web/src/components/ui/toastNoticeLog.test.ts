@@ -271,12 +271,11 @@ describe("withNoticeLog", () => {
 });
 
 describe("activityLogEntries", () => {
-  it("lists ongoing entries first, newest activity first, and hides cleared ended ones", () => {
-    const { log, manager, advance } = setup();
+  it("lists ongoing entries first, newest first, and hides what Clear resolved cleared", () => {
+    const { log, manager, advance, clock } = setup();
     const quiet = (title: string, id?: string) =>
       manager.add({ ...(id ? { id } : {}), title, data: { source: "slow-rpc", quiet: true } });
-    const titles = () =>
-      activityLogEntries(log.getSnapshot(), log.clearedAt()).map((record) => record.title);
+    const titles = () => activityLogEntries(log.getSnapshot()).map((record) => record.title);
 
     quiet("Cloning", "clone");
     advance(1_000);
@@ -284,15 +283,16 @@ describe("activityLogEntries", () => {
     advance(1_000);
     quiet("Slow");
     manager.add({ title: "Toast", data: { source: "guide-run" } });
-    advance(1_000);
-    // The clone reporting progress moves it above the newer slow request.
-    quiet("Cloning 50%", "clone");
-    expect(titles()).toEqual(["Cloning 50%", "Slow", "Recovered"]);
+    expect(titles()).toEqual(["Slow", "Cloning", "Recovered"]);
 
     log.clearEnded();
-    advance(1_000);
+    // Ends in the same wall-clock millisecond as the clear, and after the wall clock stepped back.
+    clock.wall -= 5_000;
+    clock.mono += 3_000;
     manager.close("clone");
-    expect(titles()).toEqual(["Slow", "Cloning 50%"]);
+    expect(titles()).toEqual(["Slow", "Cloning"]);
+    // Measured on the monotonic clock, so the wall-clock step does not shorten it.
+    expect(log.get("clone")?.durationMs).toBe(5_000);
     // Diagnostics still sees what the popover hides.
     expect(summarizeNoticeEmitters(log.getSnapshot())[0]?.logged).toBe(3);
   });

@@ -1,6 +1,6 @@
 ## 2026-11-29 — Clearer Background notices
 
-- **Background notices** now keep ongoing notices at the top and move a notice up when it updates, mark the ones you had not seen as **New**, show an icon for each kind, and say how long a resolved one lasted.
+- **Background notices** now keep ongoing notices at the top, mark the ones you had not seen as **New**, show an icon for each kind, and say how long a resolved one lasted.
 - **Clear resolved** in **Background notices** hides finished notices; **Settings > Diagnostics > Recent notices** still counts them.
 
 ## 2026-11-29 — The per-repository chat limit holds when a linked machine answers slowly
