@@ -1,3 +1,10 @@
+## 2026-11-29 — One row per scheduled task shared across machines
+
+- The sidebar and the mobile thread list now show a scheduled task that runs on several machines as one row instead of one per machine. The row shows each machine's badge and an honest status: which machines are running or failing, "Blocked" when a policy stops a run, and "Check failing" when the task's check fails. Expand it on the web (chevron or Right Arrow) to see each machine's copy.
+- The row's menu runs the task on one machine or all of them, pauses or resumes it on every machine, opens run history per machine, and unpins it everywhere with Undo.
+- Scheduled folders in the sidebar remember whether they are collapsed, show how many tasks they hold and "Paused" when every task in them is paused, and offer Pause group and Resume group.
+- A task shared to a new machine shows up where it shows on the machine that shared it, a machine that already has it keeps its own choice, and Settings says "Machines differ" instead of picking one machine's choice when copies disagree. Pinned tasks shared across machines now keep the order of the most recently moved copy.
+
 ## 2026-11-29 — Narrow `check:changed` runtime test fan-out for provably erased TypeScript edits
 
 - Maintainers: `vp run check:changed` now proves when a modified TypeScript file changes only erased types (comparing `typescript-legacy` ASTs and emitted JavaScript CSTs while failing open on decorators, `const enum`, runtime namespaces, pragma comments, parse/transpile diagnostics, or any uncertainty) and skips runtime importer fan-out for those files while keeping affected typechecks, static checks, colocated tests, source-reading tests, type-assertion tests, dependency coverage, and the verified-tree push-gate receipt.

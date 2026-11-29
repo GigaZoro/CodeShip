@@ -508,6 +508,15 @@ export function createEnvironmentThreadShellAtoms(input: {
     }).pipe(Atom.withLabel(`environment-quiet-thread-shell:${key}`));
   });
 
+  // One subscription for several rows' shells, keyed by a JSON list of thread keys (null for none).
+  const quietThreadShellListAtomFamily = Atom.family((key: string) =>
+    Atom.make((get) =>
+      (JSON.parse(key) as Array<string | null>).map((entry) =>
+        entry === null ? null : get(quietThreadShellAtomFamily(entry)),
+      ),
+    ).pipe(Atom.withLabel(`environment-quiet-thread-shell-list:${key}`)),
+  );
+
   const hasChildThreadInputsAtom = Atom.make((get) => {
     for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
       if (
@@ -930,6 +939,11 @@ export function createEnvironmentThreadShellAtoms(input: {
     threadShellAtom: (ref: ScopedThreadRef) => threadShellAtomFamily(threadKey(ref)),
     threadTagsAtom: (ref: ScopedThreadRef) => threadTagsAtomFamily(threadKey(ref)),
     quietThreadShellAtom: (ref: ScopedThreadRef) => quietThreadShellAtomFamily(threadKey(ref)),
+    /** The quiet shells of `refs`, in order, with null where a ref is null. */
+    quietThreadShellListAtom: (refs: ReadonlyArray<ScopedThreadRef | null>) =>
+      quietThreadShellListAtomFamily(
+        JSON.stringify(refs.map((ref) => (ref === null ? null : threadKey(ref)))),
+      ),
     childThreadInputsAtom: (ref: ScopedThreadRef) => childThreadInputsAtomFamily(threadKey(ref)),
     sideChatsAtom: (ref: ScopedThreadRef) => sideChatsAtomFamily(threadKey(ref)),
   };

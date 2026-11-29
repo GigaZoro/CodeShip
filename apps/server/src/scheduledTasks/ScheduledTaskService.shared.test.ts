@@ -467,6 +467,27 @@ it.effect(
     ),
 );
 
+it.effect(
+  "a new copy shows where the sender shows it, and a later copy keeps this machine's place",
+  () =>
+    withService((service) =>
+      Effect.gen(function* () {
+        yield* service.applyShared(copy("2026-09-10T00:00:00.000Z", { placement: "none" }));
+        expect((yield* taskOf(service))?.placement).toBe("none");
+        yield* service.setPlacement({
+          ids: ["scheduled-task:shared" as ScheduledTaskId],
+          placement: "pinned",
+        });
+        yield* service.applyShared(copy("2026-09-11T00:00:00.000Z", { placement: "chat" }));
+        expect((yield* taskOf(service))?.placement).toBe("pinned");
+        const relayed = yield* service.sharedCopies("environment-recipient" as never, {
+          recordPuller: false,
+        });
+        expect(relayed.tasks[0]?.placement).toBe("pinned");
+      }),
+    ),
+);
+
 it.effect("applying an older or equal revision changes nothing", () =>
   withService((service) =>
     Effect.gen(function* () {

@@ -9,16 +9,23 @@ import {
   formatNextRunCountdown,
   formatNextRunIn,
   formatScheduledTaskRunTime,
+  groupPinnedTasks,
+  pinnedTaskGroupPrimary,
   holdPinOrder,
   intervalWaitProgress,
-  pinnedTaskKey,
+  pinnedTaskGroupLead,
+  pinnedTaskGroupRowStatus,
   pinnedTaskRowStatus,
+  planPinnedTaskGroupMove,
   pinnedTaskStatusLabel,
   resolvePinnedTaskStatus,
   resolveScheduledTaskPlacement,
+  sharedScheduledTaskPlacement,
   scheduledTaskHiddenThreadKeys,
   scheduledTasksForThread,
   type HeldPinOrder,
+  type PinnedTaskCopyState,
+  type PinnedTaskEntry,
 } from "./scheduledTaskPins.ts";
 
 describe("resolvePinnedTaskStatus", () => {
@@ -80,6 +87,32 @@ describe("resolvePinnedTaskStatus", () => {
     {
       name: "a paused task between runs",
       task: { enabled: false, lastRunStatus: "succeeded" as const },
+      thread: null,
+      expected: "paused",
+    },
+    {
+      name: "a task a policy refuses never reads as healthy",
+      task: { enabled: true, lastRunStatus: "never" as const, blockedByPolicy: "No webhooks" },
+      thread: null,
+      expected: "blocked",
+    },
+    {
+      name: "a task whose run condition keeps failing",
+      task: {
+        enabled: true,
+        lastRunStatus: "succeeded" as const,
+        failingCheck: { at: "2026-11-02T10:00:00.000Z" } as never,
+      },
+      thread: null,
+      expected: "check",
+    },
+    {
+      name: "pausing a failing check counts as dealing with it",
+      task: {
+        enabled: false,
+        lastRunStatus: "succeeded" as const,
+        failingCheck: { at: "2026-11-02T10:00:00.000Z" } as never,
+      },
       thread: null,
       expected: "paused",
     },
@@ -220,6 +253,15 @@ describe("resolveScheduledTaskPlacement", () => {
   ])("$name resolves to $expected", ({ task, expected }) => {
     expect(resolveScheduledTaskPlacement(task)).toBe(expected);
   });
+
+  it("reports one placement for copies that agree and none for copies that differ", () => {
+    expect(sharedScheduledTaskPlacement([{ placement: "pinned" }, { pinnedAt: "x" }])).toBe(
+      "pinned",
+    );
+    expect(sharedScheduledTaskPlacement([{ placement: "pinned" }, { placement: "none" }])).toBe(
+      null,
+    );
+  });
 });
 
 const placedTask = (
@@ -255,13 +297,11 @@ describe("collectPinnedTasks", () => {
       ],
     ]);
 
-    const pinned = collectPinnedTasks([laptop, server], (id) => tasks.get(id) ?? []);
+    const pinned = groupPinnedTasks(
+      collectPinnedTasks([laptop, server], (id) => tasks.get(id) ?? []),
+    );
 
-    expect(pinned.map(({ environmentId, task }) => `${environmentId}:${task.id}`)).toEqual([
-      "server:ci",
-      "laptop:deploy",
-      "server:old",
-    ]);
+    expect(pinned.map((group) => group.key)).toEqual(["server:ci", "laptop:deploy", "server:old"]);
   });
 
   it("puts tasks moved by hand first, in their order, then the rest by pin time", () => {
@@ -286,9 +326,11 @@ describe("collectPinnedTasks", () => {
       ],
     ]);
 
-    const pinned = collectPinnedTasks([laptop, server], (id) => tasks.get(id) ?? []);
+    const pinned = groupPinnedTasks(
+      collectPinnedTasks([laptop, server], (id) => tasks.get(id) ?? []),
+    );
 
-    expect(pinned.map(pinnedTaskKey)).toEqual([
+    expect(pinned.map((group) => group.key)).toEqual([
       "server:ci",
       "laptop:deploy",
       "server:old",
@@ -308,10 +350,16 @@ describe("applyHeldPinOrder", () => {
     task: { id, pinnedAt, pinOrderKey } as unknown as ScheduledTask,
   });
   const order = (pinned: ReadonlyArray<ReturnType<typeof entry>>, held: HeldPinOrder) =>
-    applyHeldPinOrder(pinned, held).map(({ task }) => task.id);
+    groupPinnedTasks(applyHeldPinOrder(pinned, held)).map(({ copies }) => copies[0]!.task.id);
   const sent = [entry("a", "c"), entry("b", "m")];
+  const at = "2026-11-02T11:00:00.000Z";
   // The client moved b above a.
-  const held = holdPinOrder(sent, null, [{ environmentId, id: sent[1]!.task.id, orderKey: "b" }]);
+  const held = holdPinOrder(
+    sent,
+    null,
+    [{ environmentId, id: sent[1]!.task.id, orderKey: "b" }],
+    at,
+  );
 
   it.each([
     { name: "before the server answers", server: sent, expected: ["b", "a"] },
@@ -335,9 +383,12 @@ describe("applyHeldPinOrder", () => {
   });
 
   it("keeps an earlier move while a second one is in flight", () => {
-    const again = holdPinOrder(sent, held, [
-      { environmentId, id: sent[0]!.task.id, orderKey: "an" },
-    ]);
+    const again = holdPinOrder(
+      sent,
+      held,
+      [{ environmentId, id: sent[0]!.task.id, orderKey: "an" }],
+      at,
+    );
     expect(order(sent, again)).toEqual(["a", "b"]);
     // The first move lands before the second.
     expect(order([entry("a", "c"), entry("b", "b")], again)).toEqual(["a", "b"]);
@@ -402,12 +453,180 @@ describe("failedScheduledTaskCount", () => {
   const task = (id: string, lastRunStatus: ScheduledTask["lastRunStatus"], enabled = true) =>
     ({ id, enabled, lastRunStatus }) as unknown as ScheduledTask;
 
-  it("counts enabled tasks whose latest run failed, a shared task once", () => {
+  it("counts enabled tasks whose latest run failed, a shared task once and look-alikes apart", () => {
+    const shared = { ...task("shared", "failed"), shared: {} } as ScheduledTask;
     expect(
       failedScheduledTaskCount([
-        [task("shared", "failed"), task("recovered", "succeeded"), task("paused", "failed", false)],
-        [task("shared", "failed"), task("rerunning", "running"), task("other", "failed")],
+        {
+          environmentId: EnvironmentId.make("laptop"),
+          tasks: [
+            shared,
+            task("recovered", "succeeded"),
+            task("paused", "failed", false),
+            task("local", "failed"),
+          ],
+        },
+        {
+          environmentId: EnvironmentId.make("server"),
+          tasks: [shared, task("rerunning", "running"), task("local", "failed")],
+        },
       ]),
-    ).toBe(2);
+    ).toBe(3);
+  });
+});
+
+describe("groupPinnedTasks", () => {
+  const laptop = EnvironmentId.make("laptop");
+  const server = EnvironmentId.make("server");
+  const copy = (
+    environmentId: EnvironmentId,
+    id: string,
+    fields: Partial<Record<"shared" | "pinOrderKey" | "pinOrderedAt" | "pinnedAt", unknown>> = {},
+  ): PinnedTaskEntry => ({
+    environmentId,
+    task: { id, pinnedAt: "2026-11-02T10:00:00.000Z", ...fields } as unknown as ScheduledTask,
+  });
+
+  it("gives a shared task one row and keeps same-id local tasks apart", () => {
+    const groups = groupPinnedTasks([
+      copy(laptop, "shared", { shared: {} }),
+      copy(laptop, "local"),
+      copy(server, "shared", { shared: {} }),
+      copy(server, "local"),
+    ]);
+    expect(groups.map(({ key, copies }) => [key, copies.length])).toEqual([
+      ["laptop:local", 1],
+      ["server:local", 1],
+      ["shared:shared", 2],
+    ]);
+  });
+
+  it("sends a row's changes to the copy with the newest shared revision", () => {
+    const revision = (at: string, environmentId: EnvironmentId) => ({
+      shared: { revision: { at, environmentId } },
+    });
+    const older = copy(laptop, "a", revision("2026-11-02T09:00:00.000Z", laptop));
+    const newer = copy(server, "a", revision("2026-11-02T10:00:00.000Z", laptop));
+    expect(pinnedTaskGroupPrimary([older, newer])).toBe(newer);
+    expect(pinnedTaskGroupPrimary([newer, older])).toBe(newer);
+  });
+
+  it("places a row by its most recently moved copy, so a stale machine does not hold it", () => {
+    const groups = groupPinnedTasks([
+      copy(laptop, "a", { shared: {}, pinOrderKey: "m", pinOrderedAt: "2026-11-02T12:00:00.000Z" }),
+      // The server was offline during the move and kept its old key.
+      copy(server, "a", { shared: {}, pinOrderKey: "z", pinOrderedAt: "2026-11-01T12:00:00.000Z" }),
+      copy(laptop, "b", { pinOrderKey: "t" }),
+    ]);
+    expect(groups.map(({ key }) => key)).toEqual(["shared:a", "laptop:b"]);
+  });
+
+  it("restamps a copy that already holds the new key, so the newer stale key stops winning", () => {
+    const groups = groupPinnedTasks([
+      // The laptop kept an old key that happens to be the one the move computes.
+      copy(laptop, "a", { shared: {}, pinOrderKey: "j", pinOrderedAt: "2026-11-01T00:00:00.000Z" }),
+      copy(server, "a", {
+        shared: {},
+        pinOrderKey: "zz",
+        pinOrderedAt: "2026-11-02T00:00:00.000Z",
+      }),
+      copy(laptop, "b", { pinOrderKey: "rj" }),
+    ]);
+    const assignments = planPinnedTaskGroupMove({
+      groups,
+      visibleOrder: ["shared:a", "laptop:b"],
+      movedKey: "shared:a",
+    });
+    expect(assignments).toEqual([
+      { environmentId: laptop, id: "a", orderKey: "j" },
+      { environmentId: server, id: "a", orderKey: "j" },
+    ]);
+  });
+
+  it("writes a move to every copy of the moved row", () => {
+    const groups = groupPinnedTasks([
+      copy(laptop, "a", { shared: {}, pinOrderKey: "c" }),
+      copy(server, "a", { shared: {}, pinOrderKey: "c" }),
+      copy(laptop, "b", { pinOrderKey: "m" }),
+    ]);
+    const assignments = planPinnedTaskGroupMove({
+      groups,
+      visibleOrder: ["shared:a", "laptop:b"].reverse(),
+      movedKey: "laptop:b",
+    });
+    expect(assignments.map(({ environmentId, id }) => `${environmentId}:${id}`)).toEqual([
+      "laptop:b",
+    ]);
+    const moved = planPinnedTaskGroupMove({
+      groups,
+      visibleOrder: ["laptop:b", "shared:a"],
+      movedKey: "shared:a",
+    });
+    expect(moved.map(({ environmentId, id }) => `${environmentId}:${id}`)).toEqual([
+      "laptop:a",
+      "server:a",
+    ]);
+  });
+});
+
+describe("pinnedTaskGroupRowStatus", () => {
+  const state = (
+    machineLabel: string,
+    status: PinnedTaskCopyState["status"],
+    fields: Partial<ScheduledTask> = {},
+  ): PinnedTaskCopyState => ({
+    environmentId: EnvironmentId.make(machineLabel),
+    machineLabel,
+    status,
+    task: {
+      enabled: status !== "paused",
+      nextRunAt: null,
+      lastRunAt: null,
+      lastNoWorkSkip: null,
+      ...fields,
+    } as ScheduledTask,
+  });
+
+  it.each([
+    { name: "every copy agrees", copies: ["paused", "paused"], text: "Paused" },
+    { name: "one machine differs", copies: ["failed", "idle", "idle"], text: "Failed on m0" },
+    { name: "several differ", copies: ["failed", "failed", "idle"], text: "Failed 2/3" },
+    {
+      name: "the most pressing state leads",
+      copies: ["working", "approval", "failed"],
+      text: "Approval on m1",
+    },
+    { name: "all healthy shows no state", copies: ["idle", "idle"], text: null },
+  ] as const)("$name", ({ copies, text }) => {
+    const status = pinnedTaskGroupRowStatus(
+      copies.map((value, index) => state(`m${index}`, value)),
+    );
+    expect(status.run?.text ?? null).toBe(text);
+  });
+
+  it("shows the soonest next run and hides a skip another machine's run answered", () => {
+    const status = pinnedTaskGroupRowStatus([
+      state("mac", "idle", {
+        nextRunAt: "2026-11-02T13:00:00.000Z",
+        lastNoWorkSkip: { at: "2026-11-02T10:00:00.000Z" } as never,
+      }),
+      state("vps", "idle", {
+        nextRunAt: "2026-11-02T12:00:00.000Z",
+        lastRunAt: "2026-11-02T10:01:00.000Z",
+      }),
+    ]);
+    expect([status.timing?.at, status.skipped]).toEqual(["2026-11-02T12:00:00.000Z", null]);
+  });
+
+  it("opens the most pressing copy, else the one that ran last", () => {
+    expect(pinnedTaskGroupLead([state("mac", "idle"), state("vps", "failed")]).machineLabel).toBe(
+      "vps",
+    );
+    expect(
+      pinnedTaskGroupLead([
+        state("mac", "idle", { lastRunAt: "2026-11-02T11:00:00.000Z" }),
+        state("vps", "paused", { lastRunAt: "2026-11-02T10:00:00.000Z" }),
+      ]).machineLabel,
+    ).toBe("mac");
   });
 });

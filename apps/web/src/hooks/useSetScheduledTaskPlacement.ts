@@ -28,8 +28,8 @@ export function useSetScheduledTaskPlacement() {
     environmentId: EnvironmentId,
     tasks: ReadonlyArray<Pick<ScheduledTask, "id">>,
     placement: ScheduledTaskPlacement,
-  ) => {
-    if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
+  ): Promise<boolean> => {
+    if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return false;
     const result = await setPlacement({
       environmentId,
       input: { ids: tasks.map((task) => task.id), placement },
@@ -43,5 +43,6 @@ export function useSetScheduledTaskPlacement() {
         }),
       );
     }
+    return result._tag === "Success";
   };
 }

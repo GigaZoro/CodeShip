@@ -718,6 +718,8 @@ export const ScheduledTask = Schema.Struct({
   pinnedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   /** Where a pinned task sits once moved by hand; null until then. Absent from servers without reordering. */
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  /** When `pinOrderKey` was last written; a shared task's row takes the key its latest copy has. */
+  pinOrderedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   /** The thread the last successful run used: the bound thread, or the one it started. */
   lastRunThreadId: Schema.optional(Schema.NullOr(ThreadId)),
   /** The scheduled time the last run was for; null for one run now or by a webhook. Absent when an older app ran it. */
@@ -942,6 +944,8 @@ export const ScheduledTaskSharedCopy = Schema.Struct({
   pausedWithGroup: Schema.optional(Schema.Boolean),
   /** Who made this revision. Null or absent: unknown, as from a machine that does not record it. */
   changedBy: Schema.optional(Schema.NullOr(ScheduledTaskChangedBy)),
+  /** Where the sending machine shows the task. Only a machine creating its copy uses it; it is not part of the revision. */
+  placement: Schema.optional(ScheduledTaskPlacement),
 });
 export type ScheduledTaskSharedCopy = typeof ScheduledTaskSharedCopy.Type;
 

@@ -172,8 +172,11 @@ describe("scheduledTaskGroupUpsertField", () => {
 });
 
 describe("summarizeScheduledTaskGroup", () => {
-  it("counts a shared task once, sums every copy's runs and takes the soonest next run of a task that is on", () => {
-    const shared = task("shared", { nextRunAt: "2026-11-12T10:00:00.000Z" });
+  it("counts a shared task once and same-id local tasks apart, sums every copy's runs and takes the soonest next run of a task that is on", () => {
+    const shared = {
+      ...task("shared", { nextRunAt: "2026-11-12T10:00:00.000Z" }),
+      shared: {},
+    } as ScheduledTask;
     const summary = summarizeScheduledTaskGroup(
       [
         { environmentId: A, task: shared },
@@ -182,6 +185,7 @@ describe("summarizeScheduledTaskGroup", () => {
           environmentId: A,
           task: task("off", { enabled: false, nextRunAt: "2026-11-12T09:00:00.000Z" }),
         },
+        { environmentId: B, task: task("off", { enabled: false }) },
       ],
       (environmentId, id) =>
         id === "shared"
@@ -189,7 +193,7 @@ describe("summarizeScheduledTaskGroup", () => {
           : undefined,
     );
     expect(summary).toEqual({
-      count: 2,
+      count: 3,
       nextRunAt: "2026-11-12T10:00:00.000Z",
       health: { runs: 5, failed: 2, usageLimited: 2 },
     });

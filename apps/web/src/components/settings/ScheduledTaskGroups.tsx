@@ -58,7 +58,8 @@ const groupPausePermissionsAtom = environmentAtomList(
   serverEnvironment.setScheduledTaskGroupPaused.permissionAtom,
 );
 
-function useScheduledTaskGroupPause() {
+/** Pauses or resumes a group, asking first when a shared task would change on every machine. */
+export function useScheduledTaskGroupPause() {
   const [busy, setBusy] = useState(false);
   const setPaused = useAtomCommand(serverEnvironment.setScheduledTaskGroupPaused, {
     label: "scheduled task group paused",

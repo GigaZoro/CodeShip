@@ -9,15 +9,17 @@ import {
 } from "@t3tools/contracts";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../test/render";
 import { dismissContextMenu } from "../../contextMenuFallback";
+import { attachSidebarTree } from "../../lib/sidebarTree";
 import { ThreadFolderNameDialogHost } from "../ThreadFolderNameDialog";
 import { SidebarPinnedTasksBlock } from "./SidebarPinnedTasks";
 
 const environmentId = EnvironmentId.make("laptop");
+const serverId = EnvironmentId.make("server");
 const task: ScheduledTask = {
   id: ScheduledTaskId.make("review"),
   title: "Review issues",
@@ -44,6 +46,7 @@ const task: ScheduledTask = {
   group: null,
 };
 const tasks = Atom.make(AsyncResult.success<ScheduledTaskListResult>({ tasks: [] }));
+const serverTasks = Atom.make(AsyncResult.success<ScheduledTaskListResult>({ tasks: [] }));
 const canWrite = Atom.make(true);
 const savedFolders = Atom.make<ReadonlyArray<string>>([]).pipe(Atom.keepAlive);
 
@@ -53,7 +56,8 @@ vi.mock(import("../../state/server"), async (original) => {
     ...actual,
     serverEnvironment: {
       ...actual.serverEnvironment,
-      scheduledTasksLive: () => tasks,
+      scheduledTasksLive: ({ environmentId: id }: { environmentId: EnvironmentId }) =>
+        id === serverId ? serverTasks : tasks,
       setScheduledTaskPlacement: {
         ...actual.serverEnvironment.setScheduledTaskPlacement,
         permissionAtom: () => canWrite,
@@ -163,4 +167,58 @@ it("creates a folder from the Scheduled context menu and preserves pin order whe
   const pinnedRows = screen.getByRole("treeitem", { name: /^(Review issues|Audit changes)/ });
   await expect.element(pinnedRows.first()).toHaveAccessibleName(/^Review issues/);
   await expect.element(pinnedRows.last()).toHaveAccessibleName(/^Audit changes/);
+});
+
+it("shows a task shared by two machines as one row that expands to each machine's copy", async () => {
+  const registry = AtomRegistry.make();
+  using _registry = { [Symbol.dispose]: () => registry.dispose() };
+  const shared = {
+    ...task,
+    shared: {
+      revision: { at: "2026-09-17T00:00:00.000Z", environmentId },
+      project: { type: "none" },
+      excludedEnvironmentIds: [],
+    },
+  } as ScheduledTask;
+  registry.set(tasks, AsyncResult.success({ tasks: [shared] }));
+  registry.set(
+    serverTasks,
+    AsyncResult.success({ tasks: [{ ...shared, lastRunStatus: "failed" as const }] }),
+  );
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <ul role="tree" aria-label="Sidebar" ref={attachSidebarTree}>
+        <SidebarPinnedTasksBlock
+          environmentIdsKey={JSON.stringify([environmentId, serverId])}
+          scopedProjectKeys={null}
+          projectDisplayNameByKey={new Map()}
+          environmentLabelById={
+            new Map([
+              [environmentId, "Laptop"],
+              [serverId, "Server"],
+            ])
+          }
+          environmentMachineById={new Map()}
+          routeThreadKey={null}
+          onNavigateToThread={vi.fn()}
+        />
+      </ul>
+    </RegistryContext.Provider>,
+  );
+
+  const row = screen.getByRole("treeitem", { name: /^Review issues/ });
+  // One machine's failure names that machine instead of reading as healthy or failed everywhere.
+  await expect.element(row).toHaveAccessibleName(/Failed on Server/);
+  await expect.element(row).toHaveAttribute("aria-expanded", "false");
+  await expect.element(screen.getByRole("treeitem", { name: /^Laptop/ })).not.toBeInTheDocument();
+  row.element().focus();
+  await userEvent.keyboard("{ArrowRight}");
+  await expect.element(row).toHaveAttribute("aria-expanded", "true");
+  await expect.element(screen.getByRole("treeitem", { name: /^Laptop/ })).toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("treeitem", { name: /^Server, Failed/ }))
+    .toBeInTheDocument();
+  row.element().focus();
+  await userEvent.keyboard("{ArrowLeft}");
+  await expect.element(row).toHaveAttribute("aria-expanded", "false");
 });

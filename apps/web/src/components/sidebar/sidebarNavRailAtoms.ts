@@ -87,13 +87,14 @@ export const brokenProvidersAtom = derivedSummary<ReadonlyArray<BrokenProvider>>
 export const failedScheduledTaskCountAtom = Atom.family((environmentIdsKey: string) =>
   Atom.make((get) =>
     failedScheduledTaskCount(
-      (JSON.parse(environmentIdsKey) as ReadonlyArray<EnvironmentId>).map(
-        (environmentId) =>
+      (JSON.parse(environmentIdsKey) as ReadonlyArray<EnvironmentId>).map((environmentId) => ({
+        environmentId,
+        tasks:
           AsyncResult.getOrElse(
             get(serverEnvironment.scheduledTasksLive({ environmentId, input: {} })),
             () => null,
           )?.tasks ?? [],
-      ),
+      })),
     ),
   ).pipe(Atom.withLabel(`web:scheduled-task-failures:${environmentIdsKey}`)),
 );
