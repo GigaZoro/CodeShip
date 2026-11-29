@@ -1,7 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off globalConsole:off - a synchronous read-only report over local files.
+// @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalDate:off - a synchronous read-only report over local files.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
 import { nonBlankPath, parseCommandLine, positiveInteger } from "./lib/command-line.ts";
 
 /** Bump when a field of `LandingMetrics` changes meaning or goes away; later tasks parse this shape. */
@@ -50,7 +51,7 @@ export interface DayMetrics {
   readonly failedChecks: {
     readonly attempts: number;
     readonly minutes: number;
-    /** failedChecks.minutes / attemptMinutes, 0 to 1; null when no attempt took time. */
+    /** Failed-check time over all attempt time, from unrounded durations, 0 to 1; null when no attempt took time. */
     readonly share: number | null;
   };
   readonly speculative: {
@@ -172,7 +173,7 @@ export function aggregateLandings(
     byDay.set(record.date, [...(byDay.get(record.date) ?? []), record]);
   }
   const dates = [...byDay.keys()].toSorted();
-  const kept = days === undefined ? dates : dates.slice(-days);
+  const kept = days === undefined ? dates : dates.slice(Math.max(0, dates.length - days));
   return {
     schema: METRICS_SCHEMA,
     skippedLines,
@@ -185,7 +186,9 @@ const duration = (ms: number | null) =>
 const percent = (share: number | null) => (share === null ? "-" : `${Math.round(share * 100)}%`);
 
 export function renderLandingMetrics(metrics: LandingMetrics): string {
-  if (metrics.days.length === 0) return "No landing records.";
+  const skipped =
+    metrics.skippedLines > 0 ? [`${metrics.skippedLines} unreadable line(s) skipped.`] : [];
+  if (metrics.days.length === 0) return ["No landing records.", ...skipped].join("\n");
   const lines = [
     `| day | attempts | landed | failed-check min (share) | speculative reused | ${REPORTED_PHASES.map((phase) => `${phase} p50/p90`).join(" | ")} |`,
     `| :-- | --: | --: | --: | --: | ${REPORTED_PHASES.map(() => "--:").join(" | ")} |`,
@@ -201,8 +204,7 @@ export function renderLandingMetrics(metrics: LandingMetrics): string {
       `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${phases.join(" | ")} |`,
     );
   }
-  if (metrics.skippedLines > 0)
-    lines.push("", `${metrics.skippedLines} unreadable line(s) skipped.`);
+  if (skipped.length > 0) lines.push("", ...skipped);
   return lines.join("\n");
 }
 
@@ -216,7 +218,10 @@ export function parseLandingMetricsArguments(argv: ReadonlyArray<string>) {
       help: { type: "boolean", short: "h", default: false },
     },
   });
-  if (values.help) return { command: "help" } as const;
+  if (values.help) {
+    if (argv.length > 1) throw new Error("--help must be used alone.");
+    return { command: "help" } as const;
+  }
   return {
     command: "report",
     json: values.json,
@@ -229,6 +234,7 @@ export function parseLandingMetricsArguments(argv: ReadonlyArray<string>) {
 function defaultFiles(): string[] {
   const commonDir = NodeChildProcess.execFileSync("git", ["rev-parse", "--git-common-dir"], {
     encoding: "utf8",
+    maxBuffer: GIT_OUTPUT_MAX_BYTES,
   }).trim();
   const folder = NodePath.join(NodePath.resolve(commonDir), "t3-landing");
   return ["landings.1.jsonl", "landings.jsonl"]
@@ -242,9 +248,10 @@ if (import.meta.main) {
     console.log(HELP);
   } else {
     const files = options.file ? [options.file] : defaultFiles();
+    const texts = files.map((file) => NodeFS.readFileSync(file, "utf8"));
     const metrics = aggregateLandings(
-      files.map((file) => NodeFS.readFileSync(file, "utf8")),
-      { days: options.days },
+      texts,
+      options.days === undefined ? {} : { days: options.days },
     );
     console.log(options.json ? JSON.stringify(metrics, null, 2) : renderLandingMetrics(metrics));
   }

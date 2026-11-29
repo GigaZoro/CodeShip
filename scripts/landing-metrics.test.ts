@@ -65,6 +65,12 @@ describe("aggregateLandings", () => {
     expect(JSON.stringify(aggregateLandings([fixture]))).not.toMatch(/t3\/|aaaa|bbbb|cccc|dddd/);
   });
 
+  it("says how many lines it skipped even when none was a record", () => {
+    expect(renderLandingMetrics(aggregateLandings(["not json\n"]))).toBe(
+      "No landing records.\n1 unreadable line(s) skipped.",
+    );
+  });
+
   it("reports an empty phase as null percentiles", () => {
     const line = JSON.stringify({
       schema: 1,
@@ -91,5 +97,8 @@ describe("parseLandingMetricsArguments", () => {
       file: "x.jsonl",
     });
     expect(() => parseLandingMetricsArguments(["--days", "0"])).toThrow("--days");
+    expect(() => parseLandingMetricsArguments(["--help", "--json"])).toThrow(
+      "--help must be used alone.",
+    );
   });
 });

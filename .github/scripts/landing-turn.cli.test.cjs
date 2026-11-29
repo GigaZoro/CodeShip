@@ -328,7 +328,7 @@ test("a landing records one line with its status, commits and the time each phas
         stage: "under-turn",
         releaseConfirmed: true,
         durationMs: 6000,
-        phases: { preWaitCheck: 1000, waitForTurn: 5000, push: 0 },
+        phases: { preWaitCheck: 1000, waitForTurn: 5000, push: 0, leaseHold: 0 },
       },
     ]);
   } finally {
@@ -369,6 +369,7 @@ test("a landing records a check that failed under the turn apart from one that f
       waitForTurn: 0,
       rebase: 0,
       underTurnCheck: 3000,
+      leaseHold: 3000,
     });
     assert.equal(records[1].head, git(dir, "rev-parse", "HEAD"));
   } finally {
