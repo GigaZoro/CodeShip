@@ -14,10 +14,12 @@ import {
 import {
   isMachineSharedSettingKey,
   isNewerSharedSetting,
+  isRetiredSharedSettingKey,
   isSharedQuotaAwareSelection,
   type MachineSharedSettingKey,
   MACHINE_SHARED_SETTING_KEYS,
   providerInstanceDriver,
+  RETIRED_SHARED_SETTING_KEYS,
   SHARED_SETTING_SEED_UPDATED_AT,
   SHARED_SETTING_VALUE_MAX_BYTES,
   SHARED_SETTINGS_RESPONSE_MAX_BYTES,
@@ -155,12 +157,9 @@ const toJson = Schema.encodeSync(UnknownJson);
 
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
 
-/** Removed settings older machines may still share; kept, they would be passed on forever. */
-const RETIRED_SHARED_SETTING_KEYS: ReadonlySet<string> = new Set(["finalReviewByDefault"]);
-
-/** A setting this build keeps to one machine: never taken from another, nor passed on. */
-const isMachineOnlySettingKey = (key: string) =>
-  RETIRED_SHARED_SETTING_KEYS.has(key) ||
+/** A setting this build keeps to one machine, or a retired one: never taken from another, nor passed on. */
+const isUnsharedSettingKey = (key: string) =>
+  isRetiredSharedSettingKey(key) ||
   (!isMachineSharedSettingKey(key) && Object.hasOwn(ServerSettings.fields, key));
 
 /**
@@ -294,7 +293,7 @@ function needsNoRoom(sharing: AccountSharingDrivers, key: string, value: unknown
 const roomTakenIn = (sharing: AccountSharingDrivers, rows: ReadonlyArray<VersionRow>) =>
   new Set(
     rows.flatMap((row) => {
-      if (row.kind === "local") return [];
+      if (row.kind === "local" || isUnsharedSettingKey(row.settingKey)) return [];
       const value = row.valueJson === null ? Option.none() : parseJson(row.valueJson);
       return Option.isSome(value) && needsNoRoom(sharing, row.settingKey, value.value)
         ? []
@@ -467,6 +466,17 @@ const make = Effect.gen(function* () {
     FROM shared_setting_versions
     ORDER BY setting_key, kind
   `.pipe(Effect.mapError(storeError("read")));
+
+  if (RETIRED_SHARED_SETTING_KEYS.length > 0) {
+    yield* sql`
+      DELETE FROM shared_setting_versions
+      WHERE setting_key IN ${sql.in(RETIRED_SHARED_SETTING_KEYS)}
+    `.pipe(
+      Effect.catch((cause) =>
+        Effect.logError("Could not drop the versions of retired shared settings", { cause }),
+      ),
+    );
+  }
 
   /** For a write hook, which can only fail the way a settings write fails. */
   const readRowsForWrite = readRows.pipe(Effect.mapError((cause) => refuse("read-file", cause)));
@@ -670,7 +680,7 @@ const make = Effect.gen(function* () {
     stamp: SharedSettingStamp,
   ) {
     const key = entry.key;
-    if (isMachineOnlySettingKey(key)) return Option.none<Candidate>();
+    if (isUnsharedSettingKey(key)) return Option.none<Candidate>();
     const raw = protectedSharedValue(key, entry.value);
     let readable: Readable | undefined;
     if (isMachineSharedSettingKey(key)) {
@@ -1188,7 +1198,7 @@ const make = Effect.gen(function* () {
     const stamp: SharedSettingStamp = { updatedAt: version.updatedAt, origin: version.origin };
     const candidate = yield* toCandidate(version, stamp);
     if (Option.isNone(candidate)) {
-      return yield* Effect.logDebug("Ignored a setting this build keeps to one machine", {
+      return yield* Effect.logDebug("Ignored a setting this build does not share", {
         peer,
         key: version.key,
       });
@@ -1329,7 +1339,7 @@ const make = Effect.gen(function* () {
     const rows = yield* readRows;
     const versions = rows.flatMap((row): SharedSettingVersion[] => {
       if (row.kind !== "shared" || row.valueJson === null) return [];
-      if (isMachineOnlySettingKey(row.settingKey)) return [];
+      if (isUnsharedSettingKey(row.settingKey)) return [];
       const value = parseJson(row.valueJson);
       return Option.isNone(value)
         ? []

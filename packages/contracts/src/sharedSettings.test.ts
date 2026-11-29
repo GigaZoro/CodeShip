@@ -7,10 +7,11 @@ import {
   isMachineSharedSettingKey,
   isNewerSharedSetting,
   MACHINE_SHARED_SETTING_KEYS,
+  RETIRED_SHARED_SETTING_KEYS,
   sharedSettingKeysIn,
   SharedSettingStamp,
 } from "./sharedSettings.ts";
-import { ServerSettingsPatch } from "./settings.ts";
+import { ServerSettings, ServerSettingsPatch } from "./settings.ts";
 
 const decodeStamp = Schema.decodeUnknownSync(SharedSettingStamp);
 
@@ -52,6 +53,14 @@ describe("MACHINE_SHARED_SETTING_KEYS", () => {
     expect(new Set(MACHINE_SHARED_SETTING_KEYS).size).toBe(MACHINE_SHARED_SETTING_KEYS.length);
     for (const key of MACHINE_SHARED_SETTING_KEYS) {
       expect(Object.keys(ServerSettingsPatch.fields)).toContain(key);
+    }
+  });
+
+  it("retires only keys this build can no longer read or set, each once", () => {
+    expect(new Set(RETIRED_SHARED_SETTING_KEYS).size).toBe(RETIRED_SHARED_SETTING_KEYS.length);
+    for (const key of RETIRED_SHARED_SETTING_KEYS) {
+      expect(Object.keys(ServerSettingsPatch.fields)).not.toContain(key);
+      expect(Object.keys(ServerSettings.fields)).not.toContain(key);
     }
   });
 });
