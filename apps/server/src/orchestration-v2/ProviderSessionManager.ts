@@ -378,7 +378,10 @@ export interface ProviderSessionManagerV2Shape {
 export interface SessionDetachPreparation {
   /** Every thread the process serves. */
   readonly threadIds: ReadonlyArray<ThreadId>;
-  /** Completes once every event from output the session already got is persisted. */
+  /**
+   * Completes once every event from output the session already got is persisted. Fails when one
+   * could not be, or when the session closes first.
+   */
   readonly drain: Effect.Effect<void, ProviderSessionDetachDrainError>;
 }
 
@@ -1047,13 +1050,25 @@ export const layerWithOptions = (
         Queue.Queue<ProviderSessionEventSignal, Cause.Done>,
         Effect.Effect<void>
       >();
-      const passBarriers = (signals: ReadonlyArray<ProviderSessionEventSignal>) =>
-        Effect.forEach(
-          signals,
-          (signal) =>
-            signal.type === "barrier" ? Deferred.succeed(signal.passed, true) : Effect.void,
-          { discard: true },
-        );
+      // A dropped barrier vouches only for events its reader took, so it fails behind a dropped
+      // event, or behind events a reader took and never confirmed storing.
+      const passUnreadBarriers = (
+        signals: ReadonlyArray<ProviderSessionEventSignal>,
+        unconfirmedBefore: boolean,
+      ) =>
+        Effect.suspend(() => {
+          let unstoredBefore = unconfirmedBefore;
+          return Effect.forEach(
+            signals,
+            (signal) => {
+              if (signal.type === "event") unstoredBefore = true;
+              return signal.type === "barrier"
+                ? Deferred.succeed(signal.passed, !unstoredBefore)
+                : Effect.void;
+            },
+            { discard: true },
+          );
+        });
 
       const publishToSubscribers = (
         subscribers: Ref.Ref<
@@ -1105,9 +1120,10 @@ export const layerWithOptions = (
           const subscribers = yield* Ref.getAndSet(entry.eventSubscribers, new Map());
           yield* Effect.forEach(
             subscribers.values(),
+            // An interrupted reader confirms nothing more, so no barrier it never reached passes.
             (queue) =>
               Queue.clear(queue).pipe(
-                Effect.flatMap(passBarriers),
+                Effect.flatMap((signals) => passUnreadBarriers(signals, true)),
                 Effect.andThen(Queue.interrupt(queue)),
               ),
             { discard: true },
@@ -3197,61 +3213,72 @@ export const layerWithOptions = (
             updated.set(subscriberId, queue);
             return updated;
           });
-          // Unread signals are dropped on close, also after the manager ended the queue, so no barrier waits on a reader that left.
-          const close = Ref.modify(subscribers, (current) => {
-            if (!current.has(subscriberId)) {
-              return [false, current] as const;
-            }
-            const updated = new Map(current);
-            updated.delete(subscriberId);
-            return [true, updated] as const;
-          }).pipe(
-            Effect.flatMap((removed) =>
-              Queue.clear(queue).pipe(
-                Effect.flatMap(passBarriers),
-                Effect.andThen(removed ? Queue.end(queue) : Effect.void),
-                Effect.asVoid,
+          // Barriers a batching reader took ahead of what it stored, plus, once its stream stops,
+          // the ones it left unread: only its release knows whether the events before them stored.
+          const heldBarriers = new Set<Deferred.Deferred<boolean>>();
+          let unreleasedReadAhead = false;
+          // Unread signals are dropped also after the manager ended the queue, and the queue ends so
+          // that a barrier offered late is refused rather than left with no reader.
+          const stop = (
+            settleUnread: (
+              signals: ReadonlyArray<ProviderSessionEventSignal>,
+            ) => Effect.Effect<void>,
+          ) =>
+            Ref.update(subscribers, (current) => {
+              if (!current.has(subscriberId)) return current;
+              const updated = new Map(current);
+              updated.delete(subscriberId);
+              return updated;
+            }).pipe(
+              Effect.andThen(Queue.clear(queue)),
+              Effect.flatMap(settleUnread),
+              Effect.andThen(Queue.end(queue)),
+              // Detached so the consumer's run failure is not ordered behind release cleanup.
+              Effect.andThen(
+                Effect.suspend(() => {
+                  const cleanup = subscriberReleaseCleanup.get(queue);
+                  subscriberReleaseCleanup.delete(queue);
+                  return cleanup === undefined ? Effect.void : Effect.forkDetach(cleanup);
+                }),
               ),
-            ),
-            // Detached so the consumer's run failure is not ordered behind release cleanup.
-            Effect.andThen(
-              Effect.suspend(() => {
-                const cleanup = subscriberReleaseCleanup.get(queue);
-                subscriberReleaseCleanup.delete(queue);
-                return cleanup === undefined ? Effect.void : Effect.forkDetach(cleanup);
-              }),
-            ),
+            );
+          const holdUnread = stop((signals) =>
+            Effect.sync(() => {
+              for (const signal of signals) {
+                if (signal.type === "barrier") heldBarriers.add(signal.passed);
+              }
+            }),
           );
-          // Barriers out of the queue that the reader has not passed. Close leaves them to the
-          // reader, since a batching reader may still be storing the events before them.
-          const takenBarriers = new Set<Deferred.Deferred<boolean>>();
-          const passTaken = (passed: Deferred.Deferred<boolean>, stored: boolean) =>
+          // Without the reader's release nothing proves it stored what it read ahead.
+          const close = stop((signals) =>
             Effect.suspend(() => {
-              takenBarriers.delete(passed);
-              return Deferred.succeed(passed, stored);
-            }).pipe(Effect.asVoid);
-          // One signal per pull: a barrier is taken only once the reader asks for what follows it.
-          // A taken barrier is recorded before an interrupt can land, so it cannot be lost.
-          const takeSignal = Effect.uninterruptibleMask((restore) =>
-            restore(Queue.take(queue)).pipe(
-              Effect.map((signal) => {
-                if (signal.type === "barrier") takenBarriers.add(signal.passed);
-                return signal;
-              }),
-            ),
+              const held = [...heldBarriers];
+              heldBarriers.clear();
+              return Effect.forEach(held, (passed) => Deferred.succeed(passed, false), {
+                discard: true,
+              }).pipe(Effect.andThen(passUnreadBarriers(signals, unreleasedReadAhead)));
+            }),
           );
+          // One signal per pull: a barrier is taken only once the reader asks for what follows it.
+          // A taken barrier is passed or held before an interrupt can land, so it cannot be lost.
+          const takeSignal = (
+            onTaken: (signal: ProviderSessionEventSignal) => Effect.Effect<unknown>,
+          ) =>
+            Effect.uninterruptibleMask((restore) =>
+              restore(Queue.take(queue)).pipe(Effect.tap(onTaken)),
+            );
           const nextEvent: Effect.Effect<
             ProviderAdapter.ProviderAdapterV2Event,
             ProviderAdapter.ProviderAdapterV2Error | Cause.Done
-          > = takeSignal.pipe(
+          > = takeSignal((signal) =>
+            signal.type === "barrier" ? Deferred.succeed(signal.passed, true) : Effect.void,
+          ).pipe(
             Effect.flatMap((signal) => {
               switch (signal.type) {
                 case "event":
                   return Effect.succeed(signal.event);
                 case "barrier":
-                  return passTaken(signal.passed, true).pipe(
-                    Effect.andThen(Effect.suspend(() => nextEvent)),
-                  );
+                  return Effect.suspend(() => nextEvent);
                 case "failure":
                   return Effect.failCause(signal.cause);
               }
@@ -3261,7 +3288,12 @@ export const layerWithOptions = (
             ProviderAdapter.ProviderAdapterV2Event | ProviderAdapter.ProviderAdapterV2EventBarrier,
             ProviderAdapter.ProviderAdapterV2Error | Cause.Done
           >;
-          const nextEventOrBarrier: EventOrBarrier = takeSignal.pipe(
+          const nextEventOrBarrier: EventOrBarrier = takeSignal((signal) =>
+            Effect.sync(() => {
+              unreleasedReadAhead = true;
+              if (signal.type === "barrier") heldBarriers.add(signal.passed);
+            }),
+          ).pipe(
             Effect.flatMap((signal): EventOrBarrier => {
               switch (signal.type) {
                 case "event":
@@ -3269,7 +3301,11 @@ export const layerWithOptions = (
                 case "barrier":
                   return Effect.succeed({
                     type: "event_barrier",
-                    pass: (stored: boolean) => passTaken(signal.passed, stored),
+                    pass: (stored: boolean) =>
+                      Effect.suspend(() => {
+                        heldBarriers.delete(signal.passed);
+                        return Deferred.succeed(signal.passed, stored);
+                      }).pipe(Effect.asVoid),
                   } satisfies ProviderAdapter.ProviderAdapterV2EventBarrier);
                 case "failure":
                   return Effect.failCause(signal.cause);
@@ -3278,8 +3314,9 @@ export const layerWithOptions = (
           );
           const release = (stored: boolean) =>
             Effect.suspend(() => {
-              const left = [...takenBarriers];
-              takenBarriers.clear();
+              const left = [...heldBarriers];
+              heldBarriers.clear();
+              unreleasedReadAhead = false;
               return Effect.forEach(left, (passed) => Deferred.succeed(passed, stored), {
                 discard: true,
               });
@@ -3288,7 +3325,7 @@ export const layerWithOptions = (
             events: Stream.fromEffectRepeat(nextEvent).pipe(Stream.ensuring(close)),
             close,
             withBarriers: {
-              events: Stream.fromEffectRepeat(nextEventOrBarrier).pipe(Stream.ensuring(close)),
+              events: Stream.fromEffectRepeat(nextEventOrBarrier).pipe(Stream.ensuring(holdUnread)),
               release,
             },
           } satisfies ProviderAdapter.ProviderAdapterV2EventSubscription;
@@ -4040,15 +4077,23 @@ export const layerWithOptions = (
       });
 
       // The pump has handled the first `emitted` events, and every subscriber has stored what it got.
+      // A release stops readers early, so `whenReleased` answers once the session leaves the map.
       const awaitEntryEventsStored = Effect.fn("ProviderSessionManager.awaitEntryEventsStored")(
-        function* (entry: LiveSessionEntry, emitted: number) {
+        function* (entry: LiveSessionEntry, emitted: number, whenReleased: boolean) {
+          const released = Effect.gen(function* () {
+            if (yield* Deferred.isDone(entry.closed)) return true;
+            const live = (yield* Ref.get(sessions)).get(
+              sessionKey(entry.runtime.providerSessionId),
+            );
+            return live?.closed !== entry.closed;
+          });
           // A closed session's pump has stopped, so the count would never reach `emitted`.
           yield* SubscriptionRef.changes(entry.handledEvents).pipe(
             Stream.takeUntil((handled) => handled >= emitted),
             Stream.interruptWhen(Deferred.await(entry.closed)),
             Stream.runDrain,
           );
-          if (yield* Deferred.isDone(entry.closed)) return true;
+          if (yield* released) return whenReleased;
           const barriers = yield* Effect.forEach(
             (yield* Ref.get(entry.eventSubscribers)).values(),
             (queue) =>
@@ -4059,8 +4104,11 @@ export const layerWithOptions = (
                 return passed;
               }),
           );
-          const passed = yield* Effect.forEach(barriers, Deferred.await);
-          return !passed.includes(false);
+          const stored = yield* Effect.forEach(barriers, Deferred.await).pipe(
+            Effect.map((passed) => !passed.includes(false)),
+            Effect.raceFirst(Deferred.await(entry.closed).pipe(Effect.as(whenReleased))),
+          );
+          return (yield* released) ? whenReleased : stored;
         },
       );
 
@@ -4073,7 +4121,8 @@ export const layerWithOptions = (
           if (entry === undefined || drainForDetach === undefined) return undefined;
           const drain = Effect.gen(function* () {
             const emitted = yield* drainForDetach;
-            if (!(yield* awaitEntryEventsStored(entry, emitted))) {
+            // A session closed mid-drain has no process left to keep.
+            if (!(yield* awaitEntryEventsStored(entry, emitted, false))) {
               return yield* new ProviderSessionDetachDrainError({
                 providerSessionId: entry.runtime.providerSessionId,
               });
@@ -4088,7 +4137,7 @@ export const layerWithOptions = (
         const entry = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
         // A replacement under the same session id counts from zero, so the count is not its own.
         if (entry === undefined || entry.runtime.emitterId !== input.emitterId) return true;
-        return yield* awaitEntryEventsStored(entry, input.emittedEvents);
+        return yield* awaitEntryEventsStored(entry, input.emittedEvents, true);
       });
 
       // Shutdown must fit the launcher's 5 s deadline with up to 15 sessions.

@@ -3404,6 +3404,16 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  it.effect("names a runtime apart from one an earlier adapter opened for the same session", () =>
+    Effect.gen(function* () {
+      // A reload makes the adapter again, and both open the same deterministic session id.
+      const first = yield* openCode2ReplayRuntime(opening);
+      const reloaded = yield* openCode2ReplayRuntime(opening);
+      assert.strictEqual(reloaded.providerSessionId, first.providerSessionId);
+      assert.isDefined(first.emitterId);
+      assert.notStrictEqual(reloaded.emitterId, first.emitterId);
+    }),
+  );
   it.effect("reads the agents again while a fresh server still lists none", () =>
     Effect.gen(function* () {
       // OpenCode 2.0.18 briefly returns no agents on startup; using that response drops agent paths.

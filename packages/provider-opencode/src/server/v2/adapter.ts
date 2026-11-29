@@ -25,6 +25,7 @@ import {
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
 import * as Path from "effect/Path";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Option from "effect/Option";
 import * as NodeURL from "node:url";
 
@@ -851,8 +852,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
   const crypto = yield* Digest.Digest;
   const driver = OPENCODE_PROVIDER;
   let nativeGoalSupport: boolean | undefined;
-  // Sessions of an instance share one deterministic id, so each runtime is numbered apart.
-  let openedRuntimes = 0;
   const mcpServerNameFor = (threadId: string) =>
     t3McpServerName(threadId).pipe(Effect.provideService(Digest.Digest, crypto));
 
@@ -932,8 +931,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         if (sessionId == null) return effect;
         return sessionGates.withLock(sessionId, effect);
       };
-    openedRuntimes += 1;
-    const emitterId = `${input.providerSessionId}:${openedRuntimes}`;
+    // Sessions share a deterministic id across adapter reloads, so each runtime gets its own.
+    const emitterId = `${input.providerSessionId}:${yield* Effect.sync(() => SecureRandom.uuidV4Unsafe())}`;
     // A wake names this count, so its run starts only after the events that led to it are stored.
     const { emit, accepted: emittedEvents } = countAcceptedEvents(events);
     const ownerOf = (sessionId: string) => childOwners.get(sessionId) ?? threads.get(sessionId);

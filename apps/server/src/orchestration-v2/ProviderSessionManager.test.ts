@@ -38,6 +38,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Scheduler from "effect/Scheduler";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import { HttpServer } from "effect/http";
@@ -7523,6 +7524,190 @@ it.effect("ProviderSessionManagerV2 does not wait on a run that stopped reading 
       ),
     );
   }),
+);
+
+it.effect("ProviderSessionManagerV2 fails a drain behind events a run could not store", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const emitted = yield* Ref.make(0);
+    yield* Effect.gen(function* () {
+      const { manager, providerSessionId, runtime } = yield* openDrainableSession(
+        "provider-session-manager-drain-store-failed",
+      );
+      const subscription = yield* runtime.subscribeEvents!;
+      const adapterQueue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
+      for (let index = 0; index < 2; index += 1) {
+        yield* Queue.offer(adapterQueue!, {
+          type: "provider_session.updated",
+          driver: CODEX_DRIVER,
+          providerSession: runtime.providerSession,
+        });
+      }
+      yield* Ref.set(emitted, 2);
+      const storing = yield* Deferred.make<void>();
+      const mayFail = yield* Deferred.make<void>();
+      // Like a run: storing the first event fails while the barrier waits unread behind the second.
+      yield* subscription.withBarriers!.events.pipe(
+        Stream.runForEach(() =>
+          Deferred.succeed(storing, undefined).pipe(
+            Effect.andThen(Deferred.await(mayFail)),
+            Effect.andThen(Effect.fail("store failed")),
+          ),
+        ),
+        Effect.onExit((exit) => subscription.withBarriers!.release(Exit.isSuccess(exit))),
+        Effect.ignore,
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(storing);
+      const preparation = yield* manager.prepareDetachForUpdate(providerSessionId);
+      const drained = yield* preparation!.drain.pipe(Effect.exit, Effect.forkScoped);
+      yield* Effect.yieldNow.pipe(Effect.repeat({ times: 50 }));
+      assert.isUndefined(drained.pollUnsafe());
+
+      yield* Deferred.succeed(mayFail, undefined);
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(drained)));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, drainForDetach: Ref.get(emitted) })),
+    );
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 fails a drain behind events a run closed without reading", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const emitted = yield* Ref.make(0);
+    yield* Effect.gen(function* () {
+      const { manager, providerSessionId, runtime } = yield* openDrainableSession(
+        "provider-session-manager-drain-closed-unread",
+      );
+      const subscription = yield* runtime.subscribeEvents!;
+      const adapterQueue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
+      for (let index = 0; index < 2; index += 1) {
+        yield* Queue.offer(adapterQueue!, {
+          type: "provider_session.updated",
+          driver: CODEX_DRIVER,
+          providerSession: runtime.providerSession,
+        });
+      }
+      yield* Ref.set(emitted, 2);
+      const preparation = yield* manager.prepareDetachForUpdate(providerSessionId);
+      const drained = yield* preparation!.drain.pipe(Effect.exit, Effect.forkScoped);
+      yield* Effect.yieldNow.pipe(Effect.repeat({ times: 50 }));
+      assert.isUndefined(drained.pollUnsafe());
+
+      // A run that failed to start drops what it never read, so nothing before the barrier is stored.
+      yield* subscription.close;
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(drained)));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, drainForDetach: Ref.get(emitted) })),
+    );
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 passes a barrier a plain reader took before an interrupt", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const { manager, providerSessionId, runtime } = yield* openDrainableSession(
+        "provider-session-manager-drain-plain-interrupted",
+      );
+      // The reader yields after every step, so one of these interrupts lands right after its take.
+      for (let steps = 0; steps < 120; steps += 1) {
+        const subscription = yield* runtime.subscribeEvents!;
+        const reader = yield* subscription.events.pipe(
+          Stream.runDrain,
+          Effect.provideService(Scheduler.MaxOpsBeforeYield, 1),
+          Effect.forkScoped,
+        );
+        const preparation = yield* manager.prepareDetachForUpdate(providerSessionId);
+        const drained = yield* preparation!.drain.pipe(Effect.exit, Effect.forkScoped);
+        yield* Effect.yieldNow.pipe(Effect.repeat({ times: steps }));
+        yield* Fiber.interrupt(reader);
+        yield* subscription.close;
+        yield* Effect.yieldNow.pipe(Effect.repeat({ times: 50 }));
+        const exit = drained.pollUnsafe();
+        assert.isDefined(
+          exit,
+          `the drain still waits when the interrupt came after ${steps} steps`,
+        );
+        assert.isTrue(Exit.isSuccess(exit!));
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerTest({ state, idleTimeoutMs: 60_000, drainForDetach: Effect.succeed(0) }),
+      ),
+    );
+  }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 fails a drain when the session closes before its events arrive",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const { manager, providerSessionId } = yield* openDrainableSession(
+          "provider-session-manager-drain-closed-early",
+        );
+        // The process reports events the pump never gets, and then the session closes.
+        const preparation = yield* manager.prepareDetachForUpdate(providerSessionId);
+        const drained = yield* preparation!.drain.pipe(Effect.flip, Effect.forkScoped);
+        yield* Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+        assert.isUndefined(drained.pollUnsafe());
+
+        yield* manager.close(providerSessionId);
+        assert.equal((yield* Fiber.join(drained))._tag, "ProviderSessionDetachDrainError");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerTest({ state, idleTimeoutMs: 60_000, drainForDetach: Effect.succeed(5) }),
+        ),
+      );
+    }),
+);
+
+it.effect.each([
+  { caller: "drain", stored: false },
+  { caller: "wake", stored: true },
+] as const)(
+  "ProviderSessionManagerV2 answers a $caller whose session closes while its barrier waits",
+  ({ caller, stored }) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const { manager, providerSessionId, runtime } = yield* openDrainableSession(
+          `provider-session-manager-barrier-closed-${caller}`,
+        );
+        // A subscriber that never reads holds the barrier until the session closes.
+        yield* runtime.subscribeEvents!;
+        const waiting =
+          caller === "drain"
+            ? (yield* manager.prepareDetachForUpdate(providerSessionId))!.drain.pipe(
+                Effect.as(true),
+                Effect.catchTags({ ProviderSessionDetachDrainError: () => Effect.succeed(false) }),
+              )
+            : manager.awaitEventsStored({
+                providerSessionId,
+                emitterId: runtime.emitterId!,
+                emittedEvents: 0,
+              });
+        const result = yield* waiting.pipe(Effect.forkScoped);
+        yield* Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+        assert.isUndefined(result.pollUnsafe());
+
+        yield* manager.close(providerSessionId);
+        yield* Effect.yieldNow.pipe(Effect.repeat({ times: 50 }));
+        assert.deepEqual(result.pollUnsafe(), Exit.succeed(stored));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerTest({ state, idleTimeoutMs: 60_000, drainForDetach: Effect.succeed(0) }),
+        ),
+      );
+    }),
 );
 
 it.effect(

@@ -9,10 +9,19 @@ import * as Queue from "effect/Queue";
 export const countAcceptedEvents = <A, E>(queue: Queue.Enqueue<A, E>) => {
   let accepted = 0;
   return {
+    // Only waiting for room is interruptible, so an event the queue took is always counted.
     emit: (event: A): Effect.Effect<void> =>
-      Queue.offer(queue, event).pipe(
-        Effect.map((offered) => {
-          if (offered) accepted += 1;
+      Effect.uninterruptibleMask((restore) =>
+        Effect.suspend(() => {
+          if (Queue.offerUnsafe(queue, event)) {
+            accepted += 1;
+            return Effect.void;
+          }
+          return restore(Queue.offer(queue, event)).pipe(
+            Effect.map((offered) => {
+              if (offered) accepted += 1;
+            }),
+          );
         }),
       ),
     accepted: Effect.sync(() => accepted),

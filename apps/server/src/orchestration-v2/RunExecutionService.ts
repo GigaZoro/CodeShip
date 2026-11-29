@@ -2374,10 +2374,12 @@ export const layer: Layer.Layer<
           }
         }).pipe(
           Effect.as(true),
-          Effect.catchCause((cause) =>
-            Effect.logError("Held assistant text could not be stored", cause).pipe(
-              Effect.as(false),
-            ),
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logError("Held assistant text could not be stored", cause).pipe(
+                Effect.as(false),
+              ),
           ),
         );
         const passStoreBarrier = Effect.fn("RunExecutionService.passStoreBarrier")(function* (

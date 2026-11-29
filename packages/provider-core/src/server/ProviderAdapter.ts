@@ -752,6 +752,7 @@ export interface ProviderAdapterV2EventSubscription {
    * that stores each event before it reads the next.
    */
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
+  /** Fails each barrier left to a reader that never ran `release`, since nothing proves it stored. */
   readonly close: Effect.Effect<void>;
   /**
    * The same events with each barrier in its place, for a reader that reads ahead of what it has
@@ -763,8 +764,9 @@ export interface ProviderAdapterV2EventSubscription {
       ProviderAdapterV2Error
     >;
     /**
-     * Passes the barriers the reader took but never reached, so none waits on a reader that left.
-     * The reader runs it once it stops: true when it stopped cleanly, false when it failed.
+     * Passes the barriers the reader took but never reached, and those its stopped stream left
+     * unread, so none waits on a reader that left. The reader runs it once it stops: true when it
+     * stopped cleanly, false when it failed.
      */
     readonly release: (stored: boolean) => Effect.Effect<void>;
   };
