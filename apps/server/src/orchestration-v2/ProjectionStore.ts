@@ -4627,6 +4627,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             )
             AND json_extract(t.payload_json, '$.archivedAt') IS NULL
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
+            AND NOT ${isRemoteDelegate("t")}
             AND json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
             AND (recovery_candidate OR (
               ${booleanInt(options.observeStops === true)}
@@ -4796,6 +4797,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             )
             AND json_extract(t.payload_json, '$.archivedAt') IS NULL
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
+            AND NOT ${isRemoteDelegate("t")}
             AND EXISTS (
               SELECT 1 FROM orchestration_v2_projection_turn_items error
               WHERE error.thread_id = t.thread_id AND error.run_id = r.run_id
@@ -5195,6 +5197,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND julianday(r.completed_at) >= julianday(${sinceIso})
             -- A delegated child is its parent's call: the parent may already have replaced it.
             AND json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+            AND NOT ${isRemoteDelegate("t")}
             AND json_extract(t.payload_json, '$.archivedAt') IS NULL
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
             AND (
@@ -7510,6 +7513,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       LIMIT 1
     `;
     const SHELL_THREAD_ID = sql.literal("t.thread_id");
+    // Another machine's follower gives its parent a failed run as the task's result at once, and
+    // the parent may redo the work, so recovery here never starts it again. A local child's task
+    // instead stays open while its continuation is armed, and a cancel disarms it.
+    const isRemoteDelegate = (alias: string) =>
+      sql`json_extract(${sql.literal(alias)}.payload_json, '$.delegatedFrom') IS NOT NULL`;
     // Mirrors isSilentRunForShell.
     const isSilentShellRun = (alias: string) => {
       const run = sql.literal(alias);

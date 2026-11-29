@@ -416,8 +416,9 @@ this thread wakes with its result when it
 ends, as for any delegated task. A task from an Auto chat that names no model
 stays Auto there, on that machine's Auto settings, and runs on this chat's model
 while Auto mode is off there. Once the result is here, a thread there that
-completed with no question or queued message settles; a new message there makes
-it active again. It keeps following the task across restarts.
+ended with no question or queued message settles, whether its run completed,
+failed or was stopped, so nothing there resumes work this chat may already have
+redone; a new message there makes it active again. It keeps following the task across restarts.
 If the other machine revokes the link, or the link is removed here, the task
 fails with that reason.
 

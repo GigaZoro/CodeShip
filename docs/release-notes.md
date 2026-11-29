@@ -1,3 +1,7 @@
+## 2026-11-30 — A failed delegate is no longer resumed after its parent moved on
+
+- A chat delegated from a linked machine already gave its failed run to the chat that delegated it, which may have redone the work since. Usage-limit, sign-in and network recovery on that machine no longer resume it on their own, and it now settles there when its run fails or is stopped, not only when it completes. The parent decides what follows. A delegate on this machine still continues at its usage-limit reset only while its task stays open.
+
 ## 2026-11-30 — Preserve cross-provider combinations for brainstorms and reviews
 
 - Fresh Auto launches now softly steer unrelated flexible work away from scarce cross-provider participants while another included provider has proven room, and replace prospective preservation with exact remaining obligations once a brainstorm or review workflow is declared.

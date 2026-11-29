@@ -5659,6 +5659,12 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           message: "Stopped by the user.",
         },
       });
+      // A remote delegate is its parent's call: the parent may already have replaced it.
+      const delegate = yield* stop("network-delegate", "transport_error");
+      yield* (yield* SqlClient.SqlClient)`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.delegatedFrom',
+          json('{"environmentId":"peer","threadId":"parent","title":"Parent"}'))
+        WHERE thread_id = ${delegate.threadId}`;
       const listed = (since: DateTime.Utc) =>
         store
           .getNetworkRecoveryCandidates({ now, since })
@@ -5821,6 +5827,17 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         attachments: [screenshot],
       });
       assert.isUndefined(yield* listed(500), "an older failure is left alone");
+      const sql = yield* SqlClient.SqlClient;
+      const [threadRow] = yield* sql<{
+        payload_json: string;
+      }>`SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`;
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.delegatedFrom',
+          json('{"environmentId":"peer","threadId":"parent","title":"Parent"}'))
+        WHERE thread_id = ${threadId}`;
+      assert.isUndefined(yield* listed(), "a remote delegate is its parent's to recover");
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = ${threadRow!.payload_json} WHERE thread_id = ${threadId}`;
 
       yield* store.apply({
         id: EventId.make("event:signed-out:work"),
@@ -6497,12 +6514,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       const [originalRow] = yield* sql<{
         payload_json: string;
       }>`SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`;
+      // A remote delegate's failed run already went to its parent, which may have replaced it.
       for (const [field, value] of [
         ["archivedAt", DateTime.formatIso(now)],
         ["settledOverride", "settled"],
-      ]) {
+        ["delegatedFrom", { environmentId: "peer", threadId: "parent", title: "Parent" }],
+      ] as const) {
         yield* sql`UPDATE orchestration_v2_projection_threads
-          SET payload_json = json_set(payload_json, ${`$.${field}`}, ${value})
+          SET payload_json = json_set(payload_json, ${`$.${field}`}, json(${JSON.stringify(value)}))
           WHERE thread_id = ${threadId}`;
         assert.isUndefined(
           (yield* store.getLimitRecoveryCandidates({ now, autoResume: true, snooze: false })).find(

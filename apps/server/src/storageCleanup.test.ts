@@ -2247,7 +2247,7 @@ it.live.each([
   "commit",
   "symbolic ref",
   "newline-less tree",
-  "symlink",
+  ...(symlinksSupported ? (["symlink"] as const) : []),
   "oversized",
   "active merge",
 ] as const)("inspects a worktree with AUTO_MERGE metadata (%s)", (kind) =>
