@@ -19,4 +19,20 @@ export const GIT_REPOSITORY_ENV = [
   "GIT_COMMON_DIR",
 ] as const;
 
+// Every package's fixtures get these, not only the server's: Windows runners set
+// core.autocrlf=true globally, and fixture paths under a long temp dir pass MAX_PATH.
+const FIXTURE_GIT_CONFIG: ReadonlyArray<readonly [key: string, value: string]> = [
+  ["core.autocrlf", "false"],
+  ["core.filemode", "false"],
+  ["core.longpaths", "true"],
+  ["commit.gpgsign", "false"],
+  ["tag.gpgsign", "false"],
+  ["init.defaultBranch", "main"],
+];
+
 for (const key of GIT_REPOSITORY_ENV) delete process.env[key];
+process.env.GIT_CONFIG_COUNT = String(FIXTURE_GIT_CONFIG.length);
+FIXTURE_GIT_CONFIG.forEach(([key, value], index) => {
+  process.env[`GIT_CONFIG_KEY_${index}`] = key;
+  process.env[`GIT_CONFIG_VALUE_${index}`] = value;
+});

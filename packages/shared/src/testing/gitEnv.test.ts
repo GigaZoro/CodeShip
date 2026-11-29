@@ -95,6 +95,41 @@ it("keeps a fixture's git init and git config in its own folder when a worktree'
   }
 });
 
+it("overrides the machine's autocrlf and long-path settings for every package's fixtures", () => {
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-git-env-config-"));
+  try {
+    const globalConfig = NodePath.join(root, "gitconfig");
+    // What windows-2025 runners set globally.
+    NodeFS.writeFileSync(globalConfig, "[core]\n\tautocrlf = true\n\tlongpaths = false\n");
+    const read = (key: string) =>
+      NodeChildProcess.execFileSync(
+        process.execPath,
+        [
+          "--import",
+          NodeURL.pathToFileURL(NodePath.join(import.meta.dirname, "gitEnv.ts")).href,
+          "-e",
+          `process.stdout.write(require("node:child_process").execFileSync("git", ["config", "--get", ${JSON.stringify(key)}], { encoding: "utf8" }))`,
+        ],
+        {
+          cwd: root,
+          env: {
+            ...Object.fromEntries(
+              Object.entries(isolated).filter(
+                ([key]) => !/^GIT_CONFIG_(COUNT|KEY_|VALUE_)/i.test(key),
+              ),
+            ),
+            GIT_CONFIG_GLOBAL: globalConfig.replaceAll("\\", "/"),
+          },
+          encoding: "utf8",
+          windowsHide: true,
+        },
+      ).trim();
+    expect([read("core.autocrlf"), read("core.longpaths")]).toEqual(["false", "true"]);
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("clears every variable this git scopes to one repository", () => {
   const local = git(NodeOS.tmpdir(), ["rev-parse", "--local-env-vars"]).split(/\r?\n/);
   expect(local).toContain("GIT_DIR");

@@ -1,3 +1,7 @@
+## 2026-11-29 — Git fixture tests in every package ignore the machine's line-ending settings
+
+- Maintainers: the stable Git config for test fixtures (no line-ending conversion, long paths, no signing, `main` as the first branch) was set only for the server's tests, so on Windows runners, which convert line endings globally, the Forgejo checkout test read files back with CRLF and the GitHub template test failed to add its long fixture paths. The shared test setup now sets it for every package.
+
 ## 2026-11-29 — Always-on witness for one-machine scheduled tasks
 
 - A project's machine order for **One machine** scheduled tasks can name an **Always-on witness** (web Settings, or `machineWitness` in `schedule_task`). Its vote counts twice and breaks ties, so with an always-on server and two machines that go off together, the server runs each time on its own, and a task that leaves the server out still runs on whichever other machine is up and reaches the server. Mobile shows the witness in the order. Saving a witness, or adding a machine under one, is refused until each machine new to it is confirmed to run this version; a machine that joins the order and brings in other linked machines clears the witness.
