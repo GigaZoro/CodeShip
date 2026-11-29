@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { materializeClaudeAccountHome, shareClaudeMcpServers } from "./ClaudeAccountHome.ts";
 
 const Json = Schema.fromJsonString(Schema.Unknown);
@@ -42,18 +43,22 @@ it.layer(NodeServices.layer)("materializeClaudeAccountHome", (it) => {
       yield* fs.writeFileString(path.join(sharedHome, ".oauth_refresh.lock.owner"), "{}");
       yield* fs.makeDirectory(accountHome, { recursive: true });
       yield* fs.writeFileString(path.join(accountHome, "settings.json"), "account's own");
-      yield* fs.symlink(path.join(root, "elsewhere"), path.join(accountHome, "CLAUDE.md"));
+      // Windows without Developer Mode cannot create these stale file symlinks; the hard link below
+      // and the rest of the test still cover that host.
       const releasedLock = path.join(accountHome, ".storage-write.lock");
-      yield* fs.symlink(path.join(sharedHome, "released.lock"), releasedLock);
       const releasedRefreshLock = path.join(
         accountHome,
         "mcp-refresh-minions_0123456789abcdef.lock.lock",
       );
-      yield* fs.symlink(path.join(sharedHome, "released-refresh.lock"), releasedRefreshLock);
-      yield* fs.symlink(
-        path.join(sharedHome, "mcp-needs-auth-cache.json"),
-        path.join(accountHome, "mcp-needs-auth-cache.json"),
-      );
+      if (symlinksSupported) {
+        yield* fs.symlink(path.join(root, "elsewhere"), path.join(accountHome, "CLAUDE.md"));
+        yield* fs.symlink(path.join(sharedHome, "released.lock"), releasedLock);
+        yield* fs.symlink(path.join(sharedHome, "released-refresh.lock"), releasedRefreshLock);
+        yield* fs.symlink(
+          path.join(sharedHome, "mcp-needs-auth-cache.json"),
+          path.join(accountHome, "mcp-needs-auth-cache.json"),
+        );
+      }
       // Windows links files with a hard link when a symlink needs elevation.
       yield* fs.link(
         path.join(sharedHome, "remote-settings.json"),
