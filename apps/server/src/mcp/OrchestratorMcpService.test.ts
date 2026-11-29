@@ -3429,6 +3429,8 @@ describe("OrchestratorMcpService provider resolution", () => {
             const before = yield* orchestrator.getThreadProjection(child.threadId);
             assert.deepEqual(before.runs[0]?.modelSelection, selection);
             assert.equal(before.messages.length, 1);
+            // The created chat names the chat whose agent created it.
+            assert.deepEqual(before.thread.launchedFrom, { threadId: parentThreadId });
 
             // Routing moves a fresh run off a limited account; the call reports the one it runs on.
             yield* Ref.set(failover, true);

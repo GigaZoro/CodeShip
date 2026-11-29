@@ -147,6 +147,10 @@ export const OrchestrationV2DelegatedFrom = Schema.Struct({
 });
 export type OrchestrationV2DelegatedFrom = typeof OrchestrationV2DelegatedFrom.Type;
 
+/** The chat on this server whose agent launched this one as a separate top-level chat. */
+export const OrchestrationV2LaunchedFrom = Schema.Struct({ threadId: ThreadId });
+export type OrchestrationV2LaunchedFrom = typeof OrchestrationV2LaunchedFrom.Type;
+
 export const ReviewAssignmentHandle = Schema.String.check(
   Schema.isMaxLength(256),
   Schema.isPattern(/^[A-Za-z0-9_-]+$/),
@@ -499,6 +503,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   reviewAssignment: Schema.optional(OrchestrationV2ReviewAssignment),
   lineage: OrchestrationV2AppThreadLineage,
   forkedFrom: Schema.NullOr(
@@ -2444,6 +2449,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   latestRunId: Schema.NullOr(RunId),
   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -3371,6 +3377,8 @@ export const OrchestrationV2Command = Schema.Union([
     linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
     /** Only the server sets this, with `linkOrigin`, for a linked environment's delegated task. */
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+    /** Only the server sets this, for a chat another chat's agent launched. */
+    launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({

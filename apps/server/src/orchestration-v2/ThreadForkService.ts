@@ -102,6 +102,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
       // messages, and those past the fork point are not in the fork.
       const {
         delegatedFrom: _delegatedFrom,
+        launchedFrom: _launchedFrom,
         starredMessageIds: _starredMessageIds,
         ...inherited
       } = input.sourceProjection.thread;

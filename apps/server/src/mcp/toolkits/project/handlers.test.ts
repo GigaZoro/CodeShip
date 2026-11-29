@@ -1,11 +1,13 @@
 import * as ProviderMcp from "../../../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { type ChatAttachment, ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2AppThread,
+  OrchestrationV2ServerCommand,
+  OrchestrationV2Run,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
@@ -124,6 +126,11 @@ const clientLaunchHarness = (input: {
     readonly shell: OrchestrationV2ThreadShell;
     readonly attachments: ReadonlyArray<ChatAttachment>;
   }>;
+  /** The caller's runs, and the commands the launch dispatched on it. */
+  readonly callerRuns?: ReadonlyArray<
+    Pick<OrchestrationV2Run, "id" | "ordinal" | "status" | "rootNodeId">
+  >;
+  readonly dispatched?: Array<OrchestrationV2ServerCommand>;
 }) => {
   const callerThread = input.callerThreads?.[0]?.shell;
   const projectId = ProjectId.make("project:client-target");
@@ -145,6 +152,7 @@ const clientLaunchHarness = (input: {
       modelSelection: launch.modelSelection,
       title: launch.title,
       ...(launch.linkOrigin === undefined ? {} : { linkOrigin: launch.linkOrigin }),
+      ...(launch.launchedFrom === undefined ? {} : { launchedFrom: launch.launchedFrom }),
     };
     return input.launchShell?.(shell, read) ?? shell;
   };
@@ -213,7 +221,13 @@ const clientLaunchHarness = (input: {
                 input.callerThreads?.find(({ shell }) => shell.id === threadId)?.attachments ?? [],
             },
           ],
+          runs: input.callerRuns ?? [],
         } as never),
+      dispatch: (command) =>
+        Effect.sync(() => {
+          input.dispatched?.push(command);
+          return {} as never;
+        }),
     }),
     Layer.mock(ThreadLaunch.ThreadLaunchService)({
       checkWorktreeBase: input.checkWorktreeBase ?? (() => Effect.void),
@@ -400,6 +414,8 @@ it.effect(
       });
       expect(belowCeiling.launched[0]?.runtimeMode).toBe("approval-required");
       expect(belowCeiling.launched[0]?.initialMessage?.senderThreadId).toBeUndefined();
+      // Only a chat's agent launches a chat from it; `t3 thread start` has no caller.
+      expect(belowCeiling.launched[0]?.launchedFrom).toBeUndefined();
       // A client outside any thread serves no earlier work, so its launch starts a demand.
       expect(belowCeiling.launched[0]?.initialMessage?.demandId).toBe(
         originalDemandId(
@@ -717,6 +733,8 @@ it.effect(
       yield* launchWith("delegate:inherited", ["reasoningEffort", "serviceTier"]);
       expect(launched).toHaveLength(2);
       expect(launched[1]?.modelSelection).toEqual(launched[0]?.modelSelection);
+      // A delegated task names its parent there, not a launching chat here.
+      expect(launched.map((launch) => launch.launchedFrom)).toEqual([undefined, undefined]);
       // The delegated task serves the demand its parent's turn on the laptop serves.
       expect(launched.map((launch) => launch.initialMessage?.demandId)).toEqual([
         laptopDemand,
@@ -1134,6 +1152,50 @@ it.effect(
     }).pipe(Effect.provide(dependencies));
   },
 );
+
+it.effect("a launch from a chat names that chat and shows the launch in its active run", () => {
+  const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const projectId = ProjectId.make("project:client-target");
+  const caller = {
+    ...McpToolAccessTestkit.liveThreadShell(ThreadId.make("thread-launcher")),
+    projectId,
+  };
+  const { dependencies } = clientLaunchHarness({
+    runtimeModeCeiling: "full-access",
+    launched,
+    dispatched,
+    callerThreads: [{ shell: caller, attachments: [] }],
+    callerRuns: [
+      {
+        id: RunId.make("run:launcher"),
+        ordinal: 1,
+        status: "running",
+        rootNodeId: NodeId.make("node:launcher"),
+      },
+    ],
+  });
+  return Effect.gen(function* () {
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+    );
+    yield* toolkit
+      .handle("t3_thread_launch", { title: "Fix", projectId, message: "Fix the bug" })
+      .pipe(Stream.unwrap, Stream.runCollect);
+
+    const [launch] = launched;
+    expect(launch?.launchedFrom).toEqual({ threadId: caller.id });
+    expect(dispatched).toEqual([
+      expect.objectContaining({
+        type: "thread.created.record",
+        parentThreadId: caller.id,
+        parentRunId: RunId.make("run:launcher"),
+        parentNodeId: NodeId.make("node:launcher"),
+        targetThreadId: launch?.threadId,
+      }),
+    ]);
+  }).pipe(Effect.provide(dependencies));
+});
 
 it.effect("a launch refuses an attachment from a thread the caller cannot see", () => {
   const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
