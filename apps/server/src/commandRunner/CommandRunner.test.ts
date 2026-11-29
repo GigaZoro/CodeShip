@@ -1460,6 +1460,32 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     }),
   );
 
+  it.effect("refuses to land or run check:changed from a thread whose intent holds no slot", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("command-passive-intent");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* orchestrator.dispatch({
+        type: "thread.tag.set",
+        commandId: CommandId.make("command:tag:passive-intent"),
+        threadId: chat.threadId,
+        tag: "Brainstorm",
+        tagged: true,
+      });
+      for (const command of [
+        "node .github/scripts/landing-turn.cjs land",
+        "vp run check:changed",
+        "node scripts/check-changed.ts",
+      ]) {
+        const refused = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command })),
+        ).pipe(Effect.flip);
+        assert.equal(refused.code, "passive_intent_cannot_land");
+      }
+      const projection = yield* orchestrator.getThreadProjection(chat.threadId);
+      assert.lengthOf(projection.subagents, 0);
+    }),
+  );
+
   describe.skipIf(isWindowsHost)("POSIX shell and process groups", () => {
     describe.skipIf(!holdsGroups)(
       "where a holder keeps the number of a group its wrapper left",

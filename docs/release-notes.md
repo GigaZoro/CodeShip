@@ -1,3 +1,8 @@
+## 2026-11-29 — Passive launch intent and a server-derived user exemption for the repository cap
+
+- `t3_thread_launch` and `create_threads` take an `intent` (`implementation`, `research`, `review`, `plan`, `design` or `brainstorm`). A passive intent stamps its tag on the new thread, holds no repository slot, and so is not refused at the cap; `t3_command_run` refuses the landing turn and `check:changed` from such a thread with `passive_intent_cannot_land`. `t3_thread_configure` reads and switches a thread's `intent`, and switching to `implementation` takes a slot.
+- A launch at a full repository cap now passes when the calling turn began from a message a person typed, in a thread that no scheduled task started directly or through the threads that launched or delegated it. The server derives this from recorded provenance, so agents cannot claim it, and the new thread records `repoCapBypass: "user_requested"`. `capExemption` stays limited to `broken_main` and `incident`, and is now recorded on the thread too.
+
 ## 2026-11-29 — knip and the license check replay across rebases in `check:changed`
 
 - Maintainers: `vp run check:changed` now runs knip's two passes and the third-party license check as Vite+ tasks (`knip:check:files`, `knip:check:exports`, `licenses:check` in `vite.config.ts`) that replay their last result while none of the files they read changed, so the recheck after a rebase over unrelated commits skips them instead of running them cold. `vp run knip:check` runs the same tasks.

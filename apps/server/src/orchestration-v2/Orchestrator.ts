@@ -3840,6 +3840,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.delegatedFrom !== undefined
         ? {}
         : { launchedFrom: command.launchedFrom }),
+      ...(command.repoCapBypass === undefined ? {} : { repoCapBypass: command.repoCapBypass }),
       lineage: {
         parentThreadId: null,
         relationshipToParent: null,

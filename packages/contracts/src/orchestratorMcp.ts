@@ -24,8 +24,8 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import { ServerProviderApiCredit } from "./provider.ts";
+import { RepoCapExemption, ThreadIntent } from "./repoCap.ts";
 import {
-  RepoCapExemption,
   RUN_CONDITION_FAILING_STREAK,
   ScheduledTaskChangedBy,
   ScheduledTaskDescription,
@@ -487,6 +487,11 @@ export const OrchestratorMcpRunCommandResult = Schema.Struct({
 });
 export type OrchestratorMcpRunCommandResult = typeof OrchestratorMcpRunCommandResult.Type;
 
+export const OrchestratorMcpThreadIntent = ThreadIntent.annotate({
+  description:
+    "Default implementation. Any other intent holds no repository slot, so it is not refused at the repo cap, and cannot land or run check:changed.",
+});
+
 export const OrchestratorMcpCreateThreadRequest = Schema.Struct({
   prompt: Schema.optional(OrchestratorMcpPrompt),
   title: Schema.optional(OrchestratorMcpTitle),
@@ -494,6 +499,7 @@ export const OrchestratorMcpCreateThreadRequest = Schema.Struct({
   auto: Schema.optional(OrchestratorMcpAuto),
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+  intent: Schema.optional(OrchestratorMcpThreadIntent),
 });
 export type OrchestratorMcpCreateThreadRequest = typeof OrchestratorMcpCreateThreadRequest.Type;
 
@@ -1681,6 +1687,8 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "memory_short",
       /** The repository already reached its per-repo concurrent implementation thread cap across linked machines. */
       "repo_capacity_full",
+      /** A thread whose intent holds no repository slot asked to land or run check:changed. */
+      "passive_intent_cannot_land",
       /** A fourth review round of one part of a change, refused until it is re-planned or split. */
       "review_round_limit",
       /** Auto mode is off where the thread would start, or its provider has no enabled account there. */

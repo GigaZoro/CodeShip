@@ -20,6 +20,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
+import { isNonImplementationThread } from "./ThreadIntent.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 
@@ -146,7 +147,7 @@ export function formatRepoConcurrencyFailure(
   const next =
     request === "wake"
       ? "Wait for an active implementation or landing thread to finish before waking this idle implementation thread."
-      : 'Wait for an active implementation or landing thread to finish before starting another, or pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.';
+      : 'Wait for an active implementation or landing thread to finish before starting another. Work that will not land takes no slot: pass a passive intent (research, review, plan, design or brainstorm). Pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.';
   return new OrchestratorMcpFailure({
     code: "repo_capacity_full",
     message: `Repository concurrency limit reached for ${repoLabel}: ${decision.activeCount}/${decision.limit} active or landing implementation threads${where}${requesting}. ${next}`,
@@ -203,9 +204,14 @@ export function wakesIdleImplementationThread(input: {
     input.mode !== "steer" &&
     input.mode !== "restart" &&
     input.target.runs?.some(isActiveRun) !== true &&
-    !MachinePlacement.isNonImplementationThread(thread)
+    !isNonImplementationThread(thread)
   );
 }
+
+const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
+
+export const isRepoCapacityFull = (error: unknown): error is OrchestratorMcpFailure =>
+  isOrchestratorMcpFailure(error) && error.code === "repo_capacity_full";
 
 export const withRepoConcurrencySlot = <A, E, R>(input: {
   readonly admission: Option.Option<RepoConcurrencyAdmission["Service"]>;

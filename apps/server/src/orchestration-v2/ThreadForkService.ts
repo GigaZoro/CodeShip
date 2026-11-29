@@ -103,6 +103,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
       const {
         delegatedFrom: _delegatedFrom,
         launchedFrom: _launchedFrom,
+        repoCapBypass: _repoCapBypass,
         starredMessageIds: _starredMessageIds,
         ...inherited
       } = input.sourceProjection.thread;

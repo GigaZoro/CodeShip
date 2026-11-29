@@ -105,6 +105,7 @@ import {
   scheduledTaskMachineOrderWitness,
   scheduledTaskSharedProjectKey,
 } from "@t3tools/contracts/scheduledTask";
+import { type RepoCapBypass, passiveIntentOf } from "@t3tools/contracts/repoCap";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   type ServerSettingsPatch,
@@ -163,6 +164,7 @@ import * as ApiCreditUsage from "../provider/ApiCreditUsage.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import { withRepoSlotOrUserRequest } from "../peer/RepoCapUserRequest.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -4844,6 +4846,15 @@ const make = Effect.gen(function* () {
         const parentNodeId = parentRun.rootNodeId;
         const providers = yield* loadProviders;
         const key = yield* requestKey(input.clientRequestId);
+        const holdsNoSlot = (request: (typeof input.threads)[number]) =>
+          passiveIntentOf(request.intent) !== undefined ||
+          request.interactionMode === "plan" ||
+          ((request.interactionMode === undefined || request.interactionMode === "inherit") &&
+            parent.thread.interactionMode === "plan");
+        const intentTags = (request: (typeof input.threads)[number]) => {
+          const passive = passiveIntentOf(request.intent);
+          return passive === undefined ? {} : { tags: [passive] };
+        };
         let requestedImplementationCount = 0;
         if (input.capExemption === undefined) {
           for (const [index, request] of input.threads.entries()) {
@@ -4854,16 +4865,14 @@ const make = Effect.gen(function* () {
               index,
             });
             if (yield* threadManagement.hasReceipt(itemCommandId)) continue;
-            const isPlan =
-              request.interactionMode === "plan" ||
-              ((request.interactionMode === undefined || request.interactionMode === "inherit") &&
-                parent.thread.interactionMode === "plan");
-            if (!isPlan) {
+            if (!holdsNoSlot(request)) {
               requestedImplementationCount += 1;
             }
           }
         }
-        const createBatch = Effect.gen(function* () {
+        const createBatch = Effect.fn("OrchestratorMcpService.createThreadsBatch")(function* (
+          repoCapBypass: RepoCapBypass | undefined,
+        ) {
           // Every thread's provider re-check shares the request's one wait.
           const recheckBy = yield* recheckDeadline;
           return yield* Effect.forEach(
@@ -4979,6 +4988,10 @@ const make = Effect.gen(function* () {
                       ? {}
                       : { linkOrigin: parent.thread.linkOrigin }),
                     launchedFrom: { threadId: scope.thread.threadId },
+                    ...intentTags(request),
+                    ...(repoCapBypass === undefined || holdsNoSlot(request)
+                      ? {}
+                      : { repoCapBypass }),
                   })
                   .pipe(
                     Effect.mapError((error) =>
@@ -5083,14 +5096,18 @@ const make = Effect.gen(function* () {
           );
         });
         const created =
-          requestedImplementationCount > 0
-            ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-                admission: repoConcurrencyAdmission,
-                projectId: parent.thread.projectId,
-                requestedCount: requestedImplementationCount,
-                use: () => createBatch,
-              })
-            : yield* createBatch;
+          input.capExemption !== undefined
+            ? yield* createBatch(input.capExemption)
+            : requestedImplementationCount > 0
+              ? yield* withRepoSlotOrUserRequest({
+                  admission: repoConcurrencyAdmission,
+                  projectId: parent.thread.projectId,
+                  requestedCount: requestedImplementationCount,
+                  caller: parent.thread,
+                  runId: parentRun.id,
+                  use: createBatch,
+                })
+              : yield* createBatch(undefined);
         return { threads: created };
       },
     ),

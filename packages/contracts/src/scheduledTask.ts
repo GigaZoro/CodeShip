@@ -21,6 +21,7 @@ import {
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
 } from "./orchestrationV2.ts";
 import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
+import { RepoCapExemption } from "./repoCap.ts";
 import { ScheduledTaskPlacement } from "./settingsPrimitives.ts";
 import { ThreadFolder } from "./threadFolders.ts";
 
@@ -303,10 +304,6 @@ export const ScheduledTaskRunSkipReason = Schema.Literals([
   "other_version",
 ]);
 export type ScheduledTaskRunSkipReason = typeof ScheduledTaskRunSkipReason.Type;
-
-/** Explicit exemption from the per-repository concurrent implementation thread cap. */
-export const RepoCapExemption = Schema.Literals(["broken_main", "incident"]);
-export type RepoCapExemption = typeof RepoCapExemption.Type;
 
 /**
  * How this build checks, claims and settles one-machine occurrences. Machines that follow different

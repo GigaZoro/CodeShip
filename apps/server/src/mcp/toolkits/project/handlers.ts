@@ -9,6 +9,7 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { type RepoCapBypass, passiveIntentOf } from "@t3tools/contracts/repoCap";
 import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -25,6 +26,7 @@ import * as MachinePlacement from "../../../peer/MachinePlacement.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
+import { withRepoSlotOrUserRequest } from "../../../peer/RepoCapUserRequest.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import { latestActiveRun } from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -619,13 +621,17 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           RepoConcurrencyAdmission.isNonImplementationRole(input.delegatedRole)
             ? input.delegatedRole
             : undefined;
+        const passiveIntent = passiveIntentOf(input.intent);
+        const tags = [
+          ...new Set(
+            [nonImplementationDelegatedRole, passiveIntent].filter((tag) => tag !== undefined),
+          ),
+        ];
         const needsRepoSlot =
-          !replaying &&
-          input.scratch !== true &&
-          interactionMode !== "plan" &&
-          input.capExemption === undefined &&
-          nonImplementationDelegatedRole === undefined;
-        const performLaunch = Effect.gen(function* () {
+          !replaying && input.scratch !== true && interactionMode !== "plan" && tags.length === 0;
+        const performLaunch = Effect.fn("mcp.performThreadLaunch")(function* (
+          repoCapBypass: RepoCapBypass | undefined,
+        ) {
           let startedRuntimeMode =
             projectDefaults !== undefined && input.runtimeMode === undefined
               ? yield* resolveRuntimeMode(runtimeMode, projectDefaults.defaultRuntimeMode).pipe(
@@ -680,9 +686,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               ...(caller === undefined || delegatedFrom !== undefined
                 ? {}
                 : { launchedFrom: { threadId: caller.id } }),
-              ...(nonImplementationDelegatedRole === undefined
-                ? {}
-                : { tags: [nonImplementationDelegatedRole] }),
+              ...(tags.length === 0 ? {} : { tags }),
+              ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
             }).pipe(
               Effect.mapError((error) => {
                 if (error._tag === "AttachmentClaimError") {
@@ -709,15 +714,19 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             ),
           );
         });
-        const result = needsRepoSlot
-          ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-              admission: yield* Effect.serviceOption(
-                RepoConcurrencyAdmission.RepoConcurrencyAdmission,
-              ),
-              projectId,
-              use: () => performLaunch,
-            })
-          : yield* performLaunch;
+        const result = !needsRepoSlot
+          ? yield* performLaunch(undefined)
+          : input.capExemption !== undefined
+            ? yield* performLaunch(input.capExemption)
+            : yield* withRepoSlotOrUserRequest({
+                admission: yield* Effect.serviceOption(
+                  RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+                ),
+                projectId,
+                caller,
+                runId: caller?.activeRunId ?? null,
+                use: performLaunch,
+              });
         const thread = result.projection.thread;
         // A concurrent request can accept the key after the shell lookup.
         if (input.clientRequestId !== undefined)

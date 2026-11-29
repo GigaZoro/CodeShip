@@ -34,16 +34,10 @@ import type * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type * as PeerForwarding from "./PeerForwarding.ts";
 import type * as PeerLinks from "./PeerLinks.ts";
+import { isLandingOrCheckCommand, isNonImplementationThread } from "./ThreadIntent.ts";
 
 const GIB = 1024 ** 3;
 const CHECK_SLOT_MEMORY_GIB = 6;
-const LANDING_OR_CHECK_COMMAND_PATTERN = /landing-turn\.cjs|check:changed/i;
-const READ_ONLY_THREAD_TAGS: ReadonlySet<string> = new Set([
-  "plan",
-  "review",
-  "research",
-  "design",
-]);
 const PEER_PLACEMENT_PROBE_TIMEOUT = Duration.seconds(5);
 
 export interface MachinePlacementCandidate {
@@ -100,10 +94,6 @@ const fallbackOnNonInterrupt = <A, E, R>(
     Effect.catchDefect(() => Effect.sync(fallback)),
   );
 
-function isLandingOrCheckCommand(command: string): boolean {
-  return LANDING_OR_CHECK_COMMAND_PATTERN.test(command);
-}
-
 function computeCheckSlots(cpuCores: number, availableMemoryBytes: number | null): number {
   const cpuBudget = Math.floor(Math.max(0, cpuCores) / 2);
   const memoryBudget =
@@ -118,14 +108,6 @@ function effectiveLoadPressure(capacity: OrchestratorMcpMachineCapacity): number
     (capacity.activeThreads + capacity.activeLandingCommands) / Math.max(1, capacity.checkSlots) +
     capacity.loadPerCore
   );
-}
-
-export function isNonImplementationThread(
-  thread: Pick<OrchestrationV2AppThread, "interactionMode" | "reviewAssignment" | "tags">,
-): boolean {
-  if (thread.interactionMode === "plan") return true;
-  if (thread.reviewAssignment !== undefined) return true;
-  return thread.tags?.some((tag) => READ_ONLY_THREAD_TAGS.has(tag.trim().toLowerCase())) === true;
 }
 
 function finiteNonNegativeOrZero(value: number | undefined): number {

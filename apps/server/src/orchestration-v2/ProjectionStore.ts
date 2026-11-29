@@ -897,6 +897,14 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     runId: RunId,
   ) => Effect.Effect<OrchestrationV2ConversationMessage | undefined, ProjectionStoreV2Error>;
+  /** How the thread's first user message reached it: a scheduled task, or another thread's launch. */
+  readonly getThreadOrigin: (threadId: ThreadId) => Effect.Effect<
+    {
+      readonly startedByScheduledTask: boolean;
+      readonly launchedByThreadId: ThreadId | null;
+    },
+    ProjectionStoreV2Error
+  >;
   readonly canStartQueuedRun: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
@@ -6624,6 +6632,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    // Matches `started_by_scheduled_task` in the shell rows: the first user message decides.
+    const getThreadOrigin: ProjectionStoreV2Shape["getThreadOrigin"] = (threadId) =>
+      sql<{
+        readonly scheduled: number;
+        readonly sender_thread_id: string | null;
+      }>`
+        SELECT
+          json_type(message.payload_json, '$.scheduledTaskId') IS 'text'
+            OR message.message_id GLOB 'scheduled-task-message:*' AS scheduled,
+          json_extract(message.payload_json, '$.senderThreadId') AS sender_thread_id
+        FROM orchestration_v2_projection_messages message
+        WHERE message.thread_id = ${threadId} AND message.role = 'user'
+          AND NOT ${isIdleCompactionMessage("message")}
+          AND json_type(message.payload_json, '$.notification') IS NULL
+        ORDER BY message.created_at ASC, message.message_id ASC
+        LIMIT 1
+      `.pipe(
+        Effect.map(([row]) => ({
+          startedByScheduledTask: row?.scheduled === 1,
+          launchedByThreadId:
+            typeof row?.sender_thread_id === "string" ? ThreadId.make(row.sender_thread_id) : null,
+        })),
+        Effect.mapError(controlReadError(threadId)),
+      );
+
     const canStartQueuedRun: ProjectionStoreV2Shape["canStartQueuedRun"] = (threadId) =>
       sql
         .withTransaction(
@@ -8916,6 +8949,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getCheckpointCaptureContext: readOnReader(getCheckpointCaptureContext),
       getCheckpointRollbackContext: readOnReader(getCheckpointRollbackContext),
       getRunMessage: readOnReader(getRunMessage),
+      getThreadOrigin: readOnReader(getThreadOrigin),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getMemoryAdmissionQueue: readOnReader(getMemoryAdmissionQueue),

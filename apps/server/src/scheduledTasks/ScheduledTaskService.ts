@@ -16,8 +16,8 @@ import {
 import { AutoRoutingConstraints, type ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestratorMcpSharedScheduledTasksResult } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { RepoCapExemption } from "@t3tools/contracts/repoCap";
 import {
-  RepoCapExemption,
   ScheduledTask,
   ScheduledTaskChangedBy,
   ScheduledTaskDescription,

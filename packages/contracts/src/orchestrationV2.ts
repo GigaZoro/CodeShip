@@ -48,6 +48,7 @@ import { ChatAttachment } from "./chatAttachment.ts";
 import { GuestShareAccess, ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadFolder, ThreadFolder, threadFolderKeyOf } from "./threadFolders.ts";
 import { ThreadColor, ThreadNotificationLevel } from "./threadPreferences.ts";
+import { RepoCapBypass } from "./repoCap.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import {
   OrchestrationSearchThreadsInput,
@@ -504,6 +505,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
+  /** Why its launch skipped the repository cap; set at creation, never changed. */
+  repoCapBypass: Schema.optional(RepoCapBypass),
   reviewAssignment: Schema.optional(OrchestrationV2ReviewAssignment),
   lineage: OrchestrationV2AppThreadLineage,
   forkedFrom: Schema.NullOr(
@@ -3381,6 +3384,8 @@ export const OrchestrationV2Command = Schema.Union([
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
     /** Only the server sets this, for a chat another chat's agent launched. */
     launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
+    /** Only the server sets this, when its admission let the launch past the repository cap. */
+    repoCapBypass: Schema.optional(RepoCapBypass),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({

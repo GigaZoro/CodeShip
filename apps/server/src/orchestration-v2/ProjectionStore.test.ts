@@ -237,12 +237,12 @@ const addRolledBackRecoveryCandidate = Effect.fn("addRolledBackRecoveryCandidate
 });
 
 it.effect(
-  "settlement distinguishes a scheduled opening prompt from a later scheduled message",
+  "settlement and thread origin distinguish a scheduled or launched opening prompt from a later scheduled message",
   () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
       const now = yield* DateTime.now;
-      for (const opening of ["scheduled", "legacy", "manual"] as const) {
+      for (const opening of ["scheduled", "legacy", "manual", "launched"] as const) {
         const threadId = yield* addRolledBackRecoveryCandidate(`settle-${opening}`);
         for (const [index, source] of [opening, "scheduled"].entries()) {
           const createdAt = DateTime.add(now, { seconds: index });
@@ -262,7 +262,8 @@ it.effect(
               runId: null,
               nodeId: null,
               createdBy: source === "manual" ? "user" : "agent",
-              creationSource: source === "manual" ? "web" : "server",
+              creationSource:
+                source === "manual" ? "web" : source === "launched" ? "mcp" : "server",
               role: "user",
               text: "Prompt",
               attachments: [],
@@ -270,11 +271,17 @@ it.effect(
               createdAt,
               updatedAt: createdAt,
               ...(source === "scheduled" ? { scheduledTaskId: ScheduledTaskId.make("task") } : {}),
+              ...(source === "launched" ? { senderThreadId: ThreadId.make("launcher") } : {}),
             },
           });
         }
+        const scheduled = opening === "scheduled" || opening === "legacy";
         const [candidate] = yield* store.getSettlementCandidates(threadId);
-        assert.equal(candidate?.startedByScheduledTask, opening !== "manual");
+        assert.equal(candidate?.startedByScheduledTask, scheduled);
+        assert.deepEqual(yield* store.getThreadOrigin(threadId), {
+          startedByScheduledTask: scheduled,
+          launchedByThreadId: opening === "launched" ? ThreadId.make("launcher") : null,
+        });
       }
     }).pipe(Effect.provide(layerTest)),
 );

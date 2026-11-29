@@ -19,10 +19,11 @@ import {
 import {
   OrchestratorMcpClientRequestId,
   OrchestratorMcpFailure,
+  OrchestratorMcpThreadIntent,
 } from "@t3tools/contracts/orchestratorMcp";
 import { Project, ProjectCreatePayload, ProjectUpdatePayload } from "@t3tools/contracts/project";
 import { RuntimeMode, ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
-import { RepoCapExemption } from "@t3tools/contracts/scheduledTask";
+import { RepoCapExemption } from "@t3tools/contracts/repoCap";
 import {
   SourceControlCloneRepositoryInput,
   SourceControlCloneRepositoryResult,
@@ -175,6 +176,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     ),
     runtimeMode: Schema.optional(RuntimeMode),
     interactionMode: Schema.optional(ProviderInteractionMode),
+    intent: Schema.optional(OrchestratorMcpThreadIntent),
     workspaceStrategy: Schema.optional(
       LaunchWorkspaceStrategy.annotate({
         description:

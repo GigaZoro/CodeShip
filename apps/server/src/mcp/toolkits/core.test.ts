@@ -56,6 +56,7 @@ import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as CommandRunner from "../../commandRunner/CommandRunner.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
+import * as RepoConcurrencyAdmission from "../../peer/RepoConcurrencyAdmission.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as MemoryAdmission from "../../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -1115,6 +1116,104 @@ it.effect(
                     deletedAt: null,
                   },
                 } as never),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  commands.push(command);
+                  return { sequence: 7, storedEvents: [] };
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_configure switches intent by tag, and leaving a passive intent takes a repository slot",
+  () => {
+    const commands: Array<unknown> = [];
+    let full = true;
+    const threadRecord = (id: string, extra: Record<string, unknown>) => ({
+      thread: {
+        id: ThreadId.make(id),
+        projectId: "other-project",
+        providerInstanceId: "codex",
+        modelSelection: { instanceId: "codex", model: "gpt-5" },
+        runtimeMode: "auto",
+        interactionMode: "default",
+        deletedAt: null,
+        ...extra,
+      },
+    });
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const configure = (threadId: string, intent?: string) =>
+        server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: { threadId, ...(intent === undefined ? {} : { intent }) },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      const read = yield* configure("brainstorm-thread");
+      expect(read.structuredContent).toMatchObject({ intent: "brainstorm" });
+
+      const research = yield* configure("brainstorm-thread", "research");
+      expect(research.isError).toBe(false);
+      expect(commands).toMatchObject([
+        { type: "thread.tag.set", tag: "Brainstorm", tagged: false },
+        { type: "thread.tag.set", tag: "research", tagged: true },
+      ]);
+      commands.length = 0;
+
+      const refused = yield* configure("brainstorm-thread", "implementation");
+      expect(declaredFailure(refused)).toMatchObject({ code: "repo_capacity_full" });
+      expect(commands).toEqual([]);
+
+      const review = yield* configure("review-thread", "implementation");
+      expect(declaredFailure(review)).toMatchObject({ code: "invalid_request" });
+      expect(commands).toEqual([]);
+
+      full = false;
+      const implementation = yield* configure("brainstorm-thread", "implementation");
+      expect(implementation.isError).toBe(false);
+      expect(commands).toMatchObject([
+        { type: "thread.tag.set", tag: "Brainstorm", tagged: false },
+      ]);
+    }).pipe(
+      Effect.provide(
+        layerThreadToolkit.pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            RepoConcurrencyAdmission.layerTest(({ requestedCount }) =>
+              Effect.sync(() => ({
+                allowed: !full,
+                activeCount: full ? 4 : 0,
+                requestedCount: requestedCount ?? 1,
+                limit: 4,
+                repoKey: "github.com/pingdotgg/t3code",
+                breakdown: [],
+              })),
+            ),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(McpToolAccessTestkit.liveThreadShell(id, { runtimeMode: "auto" })),
+              getProjectThreadRecords: ({ threadId }) =>
+                Effect.succeed(
+                  (threadId === "review-thread"
+                    ? threadRecord(threadId, {
+                        tags: ["review"],
+                        reviewAssignment: { handle: "review-handle" },
+                      })
+                    : threadRecord(threadId, { tags: ["Brainstorm", "keep"] })) as never,
+                ),
               dispatch: (command) =>
                 Effect.sync(() => {
                   commands.push(command);

@@ -57,6 +57,7 @@ import * as ServerConfig from "../config.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { isLandingOrCheckCommand, isNonImplementationThread } from "../peer/ThreadIntent.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import { escapePowerShellStringLiteral } from "../process/externalLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -2766,6 +2767,11 @@ const make = Effect.gen(function* () {
           "Commands require an active run owned by this MCP provider session.",
         );
       }
+      if (isNonImplementationThread(parent.thread) && isLandingOrCheckCommand(input.command))
+        return yield* failure(
+          "passive_intent_cannot_land",
+          'This thread\'s intent holds no repository slot, so it cannot land or run check:changed. Hand the change to an implementation thread, or switch this one with t3_thread_configure intent: "implementation".',
+        );
       const parentNodeId = parentRun.rootNodeId;
       const project = yield* projects.getById(parent.thread.projectId).pipe(
         Effect.map(Option.getOrUndefined),

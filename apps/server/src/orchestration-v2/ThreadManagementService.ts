@@ -95,11 +95,12 @@ export function withCreationProvenance(
 ): OrchestrationV2Command {
   switch (command.type) {
     case "thread.create": {
-      // Only the server stamps a link's origin or a launching chat, so a client cannot set one.
+      // Only the server stamps a link's origin, a launching chat or a cap bypass, so a client cannot set one.
       const {
         linkOrigin: _linkOrigin,
         delegatedFrom: _delegatedFrom,
         launchedFrom: _launchedFrom,
+        repoCapBypass: _repoCapBypass,
         ...rest
       } = command;
       return { ...rest, ...provenance };

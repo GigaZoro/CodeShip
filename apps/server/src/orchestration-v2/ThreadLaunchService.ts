@@ -30,6 +30,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { RepoCapBypass } from "@t3tools/contracts/repoCap";
 import type { ThreadFolder } from "@t3tools/contracts/threadFolders";
 import type { ThreadTag } from "@t3tools/contracts/threadTags";
 import * as Cause from "effect/Cause";
@@ -121,6 +122,8 @@ export interface ThreadLaunchInput {
   readonly folder?: ThreadFolder;
   /** Initial tags for a newly created thread (e.g. non-implementation delegated role). */
   readonly tags?: ReadonlyArray<ThreadTag>;
+  /** Why the launch skipped the repository cap, recorded on the new thread. */
+  readonly repoCapBypass?: RepoCapBypass;
 }
 
 type PreparationInput = Pick<
@@ -1078,6 +1081,9 @@ const make = Effect.gen(function* () {
                   ? {}
                   : { delegatedFrom: input.delegatedFrom }),
                 ...(input.launchedFrom === undefined ? {} : { launchedFrom: input.launchedFrom }),
+                ...(input.repoCapBypass === undefined
+                  ? {}
+                  : { repoCapBypass: input.repoCapBypass }),
                 createdBy: input.createdBy,
                 creationSource: input.creationSource,
               });
