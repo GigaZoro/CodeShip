@@ -1,3 +1,7 @@
+## 2026-11-29 — Per-day landing metrics report
+
+- Maintainers: `node scripts/landing-metrics.ts` summarizes this clone's `t3-landing/landings.jsonl` per UTC day (attempts, landings, failed-check minutes and share, speculative reuse, and p50/p90 of `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck` and `leaseHold`), with a name-free `--json` mode for fleet reports.
+
 ## 2026-11-29 — Top-level worktree chats start on the least-loaded linked machine
 
 - `t3_thread_launch` with a `worktree` workspace strategy and no `environmentId` now starts the thread on the least-loaded reachable full-access linked machine that holds the project and offers its model (free check slots, not short on memory), as `delegate_task` already places worktree implementation delegates. The result names that machine in `environmentId`, a retry with the same `clientRequestId` goes back to it, and an explicit `environmentId`, a shared checkout, a local-only start (`startFromOrigin: false`), an unpushed `baseRef`, attachments, Auto accounts and work a link started stay as before. `create_threads` always shares the caller's checkout, so it keeps running here.
