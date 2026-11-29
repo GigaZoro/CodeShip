@@ -49,6 +49,7 @@ test("AB#7666: holder publishes candidate, head waiter speculatively pre-checks,
     let holderUnderTurnTip = null;
     let waiterUnderTurnCalls = 0;
     let waiterSpecCheck = null;
+    const waiterWinBases = [];
 
     const holderPromise = land({
       cwd: holder,
@@ -111,6 +112,10 @@ test("AB#7666: holder publishes candidate, head waiter speculatively pre-checks,
         waiterUnderTurnCalls += 1;
         return true;
       },
+      windowsCheck: async ({ base }) => {
+        waiterWinBases.push(base);
+        return { status: "passed", url: "https://github.com/example/app/actions/runs/1" };
+      },
     });
 
     await Promise.all([holderPreDone.promise, waiterPreDone.promise]);
@@ -158,6 +163,10 @@ test("AB#7666: holder publishes candidate, head waiter speculatively pre-checks,
     assert.equal(typeof waiterRecords[0].phases.speculativeCheck, "number");
     assert.equal(waiterRecords[0].phases.checkSlotWait, 450);
     assert.equal(waiterRecords[0].phases.underTurnCheck, undefined);
+    // AB#8029: the speculative Windows pass for the landed tree and base stands in for an under-turn dispatch.
+    assert.deepEqual(waiterWinBases, [initialBase, holderResult.commit]);
+    assert.equal(typeof waiterRecords[0].phases.speculativeWindowsCheck, "number");
+    assert.equal(waiterRecords[0].phases.windowsCheck, undefined);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -205,6 +214,7 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
       const allowSpecFinish = Promise.withResolvers();
 
       let waiterUnderTurnCalls = 0;
+      const waiterWinBases = [];
 
       const holderPromise = land({
         cwd: holder,
@@ -247,6 +257,13 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
           waiterUnderTurnCalls += 1;
           return true;
         },
+        // The speculative run (second call) does not finish, so the turn falls back to its own run.
+        windowsCheck: async ({ base }) => {
+          waiterWinBases.push(base);
+          return waiterWinBases.length === 2
+            ? { status: "unfinished", url: null, reason: "out of requests" }
+            : { status: "passed", url: "https://github.com/example/app/actions/runs/2" };
+        },
       });
 
       await Promise.all([holderPreDone.promise, waiterPreDone.promise]);
@@ -272,6 +289,9 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
       assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
       const waiterRecords = readLandings(waiter, git);
       assert.equal(waiterRecords.at(-1).speculativeReused, true);
+      const holderCommit = git(origin, "rev-parse", `${waiterResult.commit}^`);
+      assert.deepEqual(waiterWinBases, [initialBase, holderCommit, holderCommit]);
+      assert.equal(typeof waiterRecords.at(-1).phases.windowsCheck, "number");
     } finally {
       await signals.close();
       fs.rmSync(root, { recursive: true, force: true });

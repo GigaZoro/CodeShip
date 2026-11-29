@@ -13,7 +13,7 @@ const {
   keepAwake,
   land,
   pushChecked,
-  testing: { acquire, release, tryAcquire },
+  testing: { acquire, release, tryAcquire, runManagedWindowsCheck },
   verifyPush,
 } = require("./landing-turn.cjs");
 const {
@@ -876,7 +876,25 @@ test("land pushes to a temporary ref, runs Windows check alongside local check, 
     assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
     assert.ok(reports.some((line) => line.includes("Windows check:changed did not pass")));
 
-    // 2. Passing Windows check waits before pushing main, then pushes main and deletes the temp ref.
+    // 2. Passing Windows check waits before pushing main, then pushes main and deletes the temp ref. Origin refuses
+    // the first temporary ref push once, as GitHub now and then does with a bare "(failed)"; the lander pushes again.
+    const refusedOnce = path.join(root, "refused-win-ref");
+    fs.writeFileSync(
+      path.join(origin, "hooks", "pre-receive"),
+      [
+        "#!/bin/sh",
+        "while read old new ref; do",
+        '  case "$ref" in refs/heads/landing-win-check/*)',
+        `    if [ "$new" != "${ZERO}" ] && [ ! -e ${JSON.stringify(refusedOnce)} ]; then`,
+        `      : > ${JSON.stringify(refusedOnce)}`,
+        "      exit 1",
+        "    fi ;;",
+        "  esac",
+        "done",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
     let markLocalDone;
     const localDone = new Promise((resolve) => {
       markLocalDone = resolve;
@@ -901,6 +919,7 @@ test("land pushes to a temporary ref, runs Windows check alongside local check, 
       },
     });
     assert.equal(passed.status, "landed");
+    assert.equal(fs.existsSync(refusedOnce), true);
     assert.equal(winResolved, true);
     assert.equal(mainAtWinCheck, base, "push to main must wait until Windows check finishes");
     assert.equal(git(origin, "rev-parse", "main"), tip);
@@ -910,6 +929,83 @@ test("land pushes to a temporary ref, runs Windows check alongside local check, 
       "temporary ref must be deleted after pass",
     );
     assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the temporary Windows ref push stops retrying once aborted or timed out", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const lander = clone("lander");
+    const base = git(origin, "rev-parse", "main");
+    commit(lander, "feature.txt");
+    const tip = git(lander, "rev-parse", "HEAD");
+    fs.writeFileSync(
+      path.join(origin, "hooks", "pre-receive"),
+      [
+        "#!/bin/sh",
+        "while read old new ref; do",
+        '  case "$ref" in refs/heads/landing-win-check/*) exit 1 ;; esac',
+        "done",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const PUSH_MS = 777_777;
+    const unexpectedCheck = () =>
+      assert.fail("a ref that never reached origin must not be checked");
+
+    // Aborted while it pauses after a refused push: no further push.
+    const aborted = new AbortController();
+    const abortedWaits = [];
+    const abortedResult = await runManagedWindowsCheck({
+      cwd: lander,
+      remote: origin,
+      commit: tip,
+      base,
+      signal: aborted.signal,
+      mainCallMs: PUSH_MS,
+      windowsCheck: unexpectedCheck,
+      after: (ms, fn) => {
+        abortedWaits.push(ms);
+        if (ms !== PUSH_MS) {
+          queueMicrotask(() => aborted.abort());
+          return () => {};
+        }
+        const timer = setTimeout(fn, ms);
+        return () => clearTimeout(timer);
+      },
+    });
+    assert.equal(abortedResult.status, "aborted");
+    assert.equal(abortedWaits.filter((ms) => ms === PUSH_MS).length, 1);
+
+    // A push that timed out is not retried, and its ref, which origin may have taken, is cleaned up.
+    const timedOutWaits = [];
+    const timedOutResult = await runManagedWindowsCheck({
+      cwd: lander,
+      remote: origin,
+      commit: tip,
+      base,
+      mainCallMs: PUSH_MS,
+      windowsCheck: unexpectedCheck,
+      after: (ms, fn) => {
+        timedOutWaits.push(ms);
+        if (ms === PUSH_MS) {
+          queueMicrotask(fn);
+          return () => {};
+        }
+        const timer = setTimeout(fn, ms);
+        return () => clearTimeout(timer);
+      },
+    });
+    assert.equal(timedOutResult.status, "unreadable");
+    assert.equal(timedOutWaits.filter((ms) => ms === PUSH_MS).length, 1);
+    assert.ok(
+      timedOutWaits.length > 1,
+      "a timed-out push must be followed by the cleanup of its ref",
+    );
+    assert.equal(git(origin, "for-each-ref", "refs/heads/landing-win-check"), "");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -1,3 +1,8 @@
+## 2026-11-29 — Speculative Windows check frees the main lease on rebased landings
+
+- Maintainers: `landing-turn.cjs land` now dispatches the Windows `check:changed` for its speculative tip alongside the speculative local check while it waits for the turn. Under the turn, a speculative pass for the same tree and base stands in for a new Windows dispatch, so a rebased landing no longer holds the main lease while a cold `windows-2025` runner runs; without such a pass it still runs the Windows check under the turn. The landing record gains a `speculativeWindowsCheck` phase.
+- Maintainers: the temporary Windows-check ref push now retries up to three times with a short pause, since GitHub now and then refuses a new ref with a bare "(failed)" and accepts the same push moments later; one such refusal had failed a landing after its full local check.
+
 ## 2026-11-29 — Finished chats an agent started settle on their own
 
 - A chat that another chat's agent launched now settles automatically once its run succeeds and nothing is pending, as scheduled-task chats already did. The chat it came from is recorded, and the launch shows in that chat's run.
