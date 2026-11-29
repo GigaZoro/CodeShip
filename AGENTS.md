@@ -143,7 +143,7 @@ An empty database is a bad test. Seed your worktree's `.t3` with a copy of real 
   });
   ```
 
-- User-visible frontend changes should get one integrated pass in a real client: `test-t3-app` for web, `test-t3-mobile` for mobile. The primary agent does this once after integrating. Subagents do not launch their own dev servers.
+- Every user-visible frontend change gets an integrated pass in a real client before it lands: `test-t3-app` for web and desktop, `test-t3-mobile` for mobile. Use the changed flow as a user would, from each entry point, and keep the screenshots. Treat it as a usability test, not a render check: fix what feels confusing, slow, or inconsistent in scope and file the rest. The primary agent does this once after integrating. Subagents do not launch their own dev servers.
 
 - Real agent turns cost money. To watch a turn stream through the pipeline and UI, use the free `Replay (dev)` provider that `vp run dev` registers; [test-t3-app](.agents/skills/test-t3-app/SKILL.md) shows how to start one. Use a real provider only when the change depends on that provider's behavior: start dev with `--real-providers` (isolated homes are signed out), and pick its cheapest model, such as Haiku for Claude or Luna for Codex.
 

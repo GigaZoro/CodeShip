@@ -1,3 +1,7 @@
+## 2026-11-30 — Agents check UI changes in the running app
+
+- Maintainers: agent instructions now require every user-visible change to be used in a real client before it lands, as a usability test as well as a render check, with screenshots kept as evidence.
+
 ## 2026-11-30 — Parallel tool calls that fail alike no longer trip the thrash breaker
 
 - The run loop's thrash circuit breaker ends a run after 3 identical tool errors in a row. It counted each call of one parallel batch as a retry, so an agent that sent 3 or 4 calls at once and had all of them refused the same way (for example `t3_thread_launch` at a full repository cap) was aborted although it never retried. Calls the model sends in one step now count as one attempt; the same failure across 3 separate steps still ends the run.
