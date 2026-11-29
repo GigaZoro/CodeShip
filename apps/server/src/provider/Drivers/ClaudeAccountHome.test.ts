@@ -6,7 +6,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { materializeClaudeAccountHome, shareClaudeMcpServers } from "./ClaudeAccountHome.ts";
 
 const Json = Schema.fromJsonString(Schema.Unknown);
@@ -43,22 +43,14 @@ it.layer(NodeServices.layer)("materializeClaudeAccountHome", (it) => {
       yield* fs.writeFileString(path.join(sharedHome, ".oauth_refresh.lock.owner"), "{}");
       yield* fs.makeDirectory(accountHome, { recursive: true });
       yield* fs.writeFileString(path.join(accountHome, "settings.json"), "account's own");
-      // Windows without Developer Mode cannot create these stale file symlinks; the hard link below
-      // and the rest of the test still cover that host.
+      // Claude's locks are directories, so dangling links to released ones are junctions on Windows.
       const releasedLock = path.join(accountHome, ".storage-write.lock");
+      yield* linkDirectory(path.join(sharedHome, "released.lock"), releasedLock);
       const releasedRefreshLock = path.join(
         accountHome,
         "mcp-refresh-minions_0123456789abcdef.lock.lock",
       );
-      if (symlinksSupported) {
-        yield* fs.symlink(path.join(root, "elsewhere"), path.join(accountHome, "CLAUDE.md"));
-        yield* fs.symlink(path.join(sharedHome, "released.lock"), releasedLock);
-        yield* fs.symlink(path.join(sharedHome, "released-refresh.lock"), releasedRefreshLock);
-        yield* fs.symlink(
-          path.join(sharedHome, "mcp-needs-auth-cache.json"),
-          path.join(accountHome, "mcp-needs-auth-cache.json"),
-        );
-      }
+      yield* linkDirectory(path.join(sharedHome, "released-refresh.lock"), releasedRefreshLock);
       // Windows links files with a hard link when a symlink needs elevation.
       yield* fs.link(
         path.join(sharedHome, "remote-settings.json"),
@@ -107,6 +99,38 @@ it.layer(NodeServices.layer)("materializeClaudeAccountHome", (it) => {
         assert.isTrue(Option.isNone(yield* fs.readLink(lock).pipe(Effect.option)), lock);
       }
     }),
+  );
+
+  // Windows without Developer Mode cannot create the stale file symlinks this starts from.
+  it.effect.skipIf(!symlinksSupported)(
+    "replaces a stale file symlink and removes a linked private file",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-" }),
+        );
+        const sharedHome = path.join(root, ".claude");
+        const accountHome = path.join(root, "account", "home");
+        yield* fs.makeDirectory(sharedHome, { recursive: true });
+        yield* fs.writeFileString(path.join(sharedHome, "CLAUDE.md"), "Shared rules");
+        yield* fs.writeFileString(path.join(sharedHome, "mcp-needs-auth-cache.json"), "private");
+        yield* fs.makeDirectory(accountHome, { recursive: true });
+        yield* fs.symlink(path.join(root, "elsewhere"), path.join(accountHome, "CLAUDE.md"));
+        yield* fs.symlink(
+          path.join(sharedHome, "mcp-needs-auth-cache.json"),
+          path.join(accountHome, "mcp-needs-auth-cache.json"),
+        );
+
+        yield* materializeClaudeAccountHome({ sharedHome, accountHome });
+
+        assert.strictEqual(
+          yield* fs.readFileString(path.join(accountHome, "CLAUDE.md")),
+          "Shared rules",
+        );
+        assert.isFalse(yield* fs.exists(path.join(accountHome, "mcp-needs-auth-cache.json")));
+      }),
   );
 
   it.effect("keeps the account's MCP servers in step with the shared config", () =>

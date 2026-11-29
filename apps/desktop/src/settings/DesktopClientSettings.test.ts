@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
@@ -118,7 +119,7 @@ describe("DesktopClientSettings", () => {
           const dotfiles = yield* fileSystem.makeTempDirectoryScoped({
             prefix: "t3-read-only-settings-",
           });
-          const targetPath = `${dotfiles}/client-settings.json`;
+          const targetPath = (yield* Path.Path).join(dotfiles, "client-settings.json");
           const original = JSON.stringify({
             sidebarGroupBy: "machine",
             timestampFormat: "12-hour",
@@ -179,7 +180,7 @@ describe("DesktopClientSettings", () => {
           const dotfiles = yield* fileSystem.makeTempDirectoryScoped({
             prefix: "t3-desktop-client-settings-dotfiles-",
           });
-          const linkedSettingsPath = `${dotfiles}/client-settings.json`;
+          const linkedSettingsPath = (yield* Path.Path).join(dotfiles, "client-settings.json");
           yield* fileSystem.writeFileString(linkedSettingsPath, "{}\n");
           yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
           yield* fileSystem.symlink(linkedSettingsPath, environment.clientSettingsPath);
