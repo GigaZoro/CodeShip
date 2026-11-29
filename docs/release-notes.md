@@ -1,3 +1,7 @@
+## 2026-11-29 — Links like `d:alert(1)` stay plain text on Windows
+
+- On Windows, a chat link whose target starts with a single letter and a colon, such as `d:alert(1)`, is no longer turned into a file link to that drive. Only real file paths and `file:` links become file chips.
+
 ## 2026-11-29 — One row per scheduled task shared across machines
 
 - The sidebar and the mobile thread list now show a scheduled task that runs on several machines as one row instead of one per machine. The row shows each machine's badge and an honest status: which machines are running or failing, "Blocked" when a policy stops a run, and "Check failing" when the task's check fails. Expand it on the web (chevron or Right Arrow) to see each machine's copy.
