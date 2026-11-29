@@ -156,12 +156,13 @@ function loseNextAnswer(lander, origin, git, disconnect = false) {
  */
 async function signalServer(root, onSignal) {
   const sockets = new Set();
+  const failures = [];
   const server = net.createServer((socket) => {
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
-    // Windows resets the connection when the hook exits on "go"; a hook that fails exits 1 and fails its git call.
+    // Windows resets the connection of a waiting process whose tree a landing ends; that wait is simply over.
     socket.on("error", (error) => {
-      if (error.code !== "ECONNRESET") throw error;
+      if (error.code !== "ECONNRESET" && error.code !== "EPIPE") failures.push(error);
     });
     socket.once("data", (data) => onSignal(String(data).trim(), () => socket.end("go\n")));
   });
@@ -184,11 +185,13 @@ async function signalServer(root, onSignal) {
   );
   const { port } = server.address();
   return {
+    port,
     command: (name) => `"${process.execPath}" "${script}" ${port} ${name}`,
     notifyCommand: (name) => `"${process.execPath}" "${script}" ${port} ${name} notify`,
-    close: () => {
+    close: async () => {
       for (const socket of sockets) socket.destroy();
-      return new Promise((resolve) => server.close(resolve));
+      await new Promise((resolve) => server.close(resolve));
+      if (failures.length > 0) throw new AggregateError(failures, "a signal's connection failed");
     },
   };
 }
@@ -284,6 +287,38 @@ function readLandings(dir, git) {
     .map((line) => JSON.parse(line));
 }
 
+const REPO_ROOT = path.resolve(__dirname, "../..");
+// What the lander and the pre-push hook run with `node`; whatever those require comes with them.
+const LANDER_ENTRY_SCRIPTS = [
+  ".github/scripts/landing-turn.cjs",
+  ".github/scripts/release-notes.cjs",
+  ".github/scripts/check-changed-receipt.cjs",
+];
+
+/**
+ * Copies the lander's scripts into `repo` at their own paths, with every file they require by a relative path,
+ * found the way Node finds it, so a dependency loaded on one platform only (process-tree.cjs needs
+ * packages/shared/src/windowsProcessTreeScript.ts on Windows) comes too.
+ */
+function copyLanderScripts(repo) {
+  const pending = [...LANDER_ENTRY_SCRIPTS];
+  const copied = new Set();
+  while (pending.length > 0) {
+    const file = pending.pop();
+    if (copied.has(file)) continue;
+    copied.add(file);
+    const source = path.join(REPO_ROOT, file);
+    fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+    fs.copyFileSync(source, path.join(repo, file));
+    for (const [, request] of fs
+      .readFileSync(source, "utf8")
+      .matchAll(/require\("(\.\.?\/[^"]+)"\)/g)) {
+      pending.push(path.posix.join(path.posix.dirname(file), request));
+    }
+  }
+  return [...copied].sort();
+}
+
 /** Sets up an origin + gated clone fixture with tracked landing scripts, real pre-push hook, and push log. */
 function setupGatedRepo({ extraHooks = [] } = {}) {
   const env = setup();
@@ -291,24 +326,7 @@ function setupGatedRepo({ extraHooks = [] } = {}) {
   const pushLog = path.join(root, "main-pushes.log");
 
   const seed = clone("gated-seed");
-  const scriptsTarget = path.join(seed, ".github", "scripts");
-  fs.mkdirSync(scriptsTarget, { recursive: true });
-  for (const file of [
-    "landing-turn.cjs",
-    "landing-record.cjs",
-    "bounded-git.cjs",
-    "lease-queue.cjs",
-    "git-history.cjs",
-    "process-tree.cjs",
-    "release-notes.cjs",
-    "check-changed-receipt.cjs",
-    "windows-check.cjs",
-  ]) {
-    fs.copyFileSync(path.join(__dirname, file), path.join(scriptsTarget, file));
-  }
-  // process-tree.cjs loads it on Windows only.
-  const windowsTree = "packages/shared/src/windowsProcessTreeScript.ts";
-  fs.cpSync(path.resolve(__dirname, "../..", windowsTree), path.join(seed, windowsTree));
+  copyLanderScripts(seed);
   const viteHooksTarget = path.join(seed, ".vite-hooks");
   fs.mkdirSync(viteHooksTarget, { recursive: true });
   for (const hook of ["pre-push", ...extraHooks]) {
@@ -374,6 +392,7 @@ module.exports = {
   ZERO,
   LANDING_UPDATES,
   setup,
+  copyLanderScripts,
   setupGatedRepo,
   watchPushRecord,
   readLandings,

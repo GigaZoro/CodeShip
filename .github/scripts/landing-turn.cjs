@@ -3300,8 +3300,9 @@ async function runLanding(
           ...rest,
         },
         async (turn, signal, pushMain, publishCandidate) => {
+          waited();
+          const held = record.begin("leaseHold");
           try {
-            waited();
             record.note({ stage: "under-turn" });
             const turnStarted = turnClock();
             const leftMs = turnEnd(JSON.parse(leaseLine(cwd, turn))) - now();
@@ -3497,6 +3498,7 @@ async function runLanding(
             }
           } finally {
             await stopSpeculative("turn ended");
+            held();
           }
         },
       ));

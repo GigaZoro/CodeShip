@@ -20,6 +20,7 @@ const {
   ELSEWHERE,
   ZERO,
   LANDING_UPDATES,
+  copyLanderScripts,
   setup,
   signalServer,
   logTransactions,
@@ -242,8 +243,7 @@ test("a lander adds its tool text bytes to the ones main gained meanwhile, with 
       git(dir, "commit", "-qm", "budget");
     };
     const seed = path.join(root, "seed");
-    // The whole folder, so the copied lander finds every script it comes to require.
-    fs.cpSync(__dirname, path.join(seed, ".github/scripts"), { recursive: true });
+    copyLanderScripts(seed);
     fs.copyFileSync(
       path.join(__dirname, "../../.gitattributes"),
       path.join(seed, ".gitattributes"),
@@ -363,21 +363,7 @@ test("the CLI continues with main's copy of the script after it rebases before t
   try {
     const seed = path.join(root, "seed");
     const scripts = path.join(seed, ".github/scripts");
-    fs.mkdirSync(scripts, { recursive: true });
-    for (const file of [
-      "landing-turn.cjs",
-      "bounded-git.cjs",
-      "lease-queue.cjs",
-      "process-tree.cjs",
-      "git-history.cjs",
-      "release-notes.cjs",
-      "landing-record.cjs",
-      "windows-check.cjs",
-    ]) {
-      fs.copyFileSync(path.join(__dirname, file), path.join(scripts, file));
-    }
-    const windowsTree = "packages/shared/src/windowsProcessTreeScript.ts";
-    fs.cpSync(path.resolve(__dirname, "../..", windowsTree), path.join(seed, windowsTree));
+    copyLanderScripts(seed);
     git(seed, "add", ".");
     git(seed, "commit", "-qm", "scripts");
     git(seed, "push", "-q", "origin", "HEAD:main");

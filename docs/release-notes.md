@@ -1,3 +1,8 @@
+## 2026-11-29 — Landing-turn changes can land again, and landings record how long they hold the turn
+
+- Maintainers: the landing-turn tests pass on Windows again, so changes to `.github/scripts/landing-turn.cjs` clear the Windows check every landing runs before it pushes to `main`. Test fixtures now copy the lander's scripts together with every file they require, including the Windows process-tree script, and the tests' signal server no longer fails when Windows resets a waiting process's connection as a landing ends its process tree.
+- Each landing record in `landings.jsonl` now carries a `leaseHold` phase: how long the landing held main's turn, from taking it until the work under it ended.
+
 ## 2026-11-29 — Antigravity turns that already answered no longer fail as stalled
 
 - Antigravity sometimes keeps a request open after it has written its final answer and ignores cancel. After 10 minutes the turn failed with "model request stalled with no stream progress" even though the answer was shown. When Antigravity's own session log shows a finished reply with no tool call left, the turn now completes, the stuck Antigravity process is stopped at once, and the next turn starts a fresh one. A stall without a finished reply, or one where Antigravity still runs a background command or subagent, still cancels and retries as before.
