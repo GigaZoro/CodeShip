@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { isThreadWorking } from "./threadInbox.ts";
 import {
+  failedHoldingWorkLabel,
   isFailedThreadHoldingWork,
   isThreadWaitingOnWork,
   matchesThreadListStatus,
@@ -262,5 +263,9 @@ describe("work a parent waits on", () => {
 
   it("names the count only when there is held work", () => {
     expect([threadWaitingLabel(0), threadWaitingLabel(3)]).toEqual(["Waiting", "Waiting on 3"]);
+    expect([failedHoldingWorkLabel(1), failedHoldingWorkLabel(2)]).toEqual([
+      "Failed · 1 still running",
+      "Failed · 2 still running",
+    ]);
   });
 });

@@ -343,7 +343,8 @@ Threads that are working or waiting on work they will resume from move into a co
 **Working** section below the active list.
 That includes subagents, watched pull requests, and background commands or monitors the agent
 says it is waiting on. A dev server or other process an agent leaves running does not keep a thread
-there. A thread returns to the top of the active list when it finishes or fails, and moves to
+there. To see what a waiting thread still waits on without opening it, hover it on web and desktop,
+or long-press it and choose **Show running work** on iOS and Android. A thread returns to the top of the active list when it finishes or fails, and moves to
 **Needs you** when it needs an approval or answer. The Working section lists the thread you last sent work to first. Pinned threads stay in
 the pinned section.
 

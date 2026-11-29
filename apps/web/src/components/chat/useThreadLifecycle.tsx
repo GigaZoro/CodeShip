@@ -61,6 +61,8 @@ import { buildThreadRouteParams } from "../../threadRoutes";
 import { composerDraftHasUserContent, useComposerDraftStore } from "../../composerDraftStore";
 import { useEnvironmentScope } from "~/state/session";
 import { threadEnvironment } from "../../state/threads";
+import { orchestrationEnvironment } from "../../state/orchestration";
+import type { SubagentStopTarget } from "@t3tools/client-runtime/state/subagentRuntime";
 import { vcsEnvironment } from "../../state/vcs";
 import { useChildThreadInputs, readThreadShell, waitForThreadShell } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
@@ -114,6 +116,7 @@ interface ThreadLifecycleInput {
   readonly isWorking: boolean;
   readonly pendingBackgroundTasks: Parameters<typeof backgroundWorkNowItem>[0]["tasks"];
   readonly turnItems: Parameters<typeof backgroundWorkNowItem>[0]["turnItems"];
+  readonly subagents: Parameters<typeof backgroundWorkNowItem>[0]["subagents"];
   readonly activePendingApproval: PendingThreadRequests["activePendingApproval"];
   readonly activePendingUserInput: PendingThreadRequests["activePendingUserInput"];
   readonly localCheckoutBranchMismatch: {
@@ -165,6 +168,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     isWorking,
     pendingBackgroundTasks,
     turnItems,
+    subagents,
     activePendingApproval,
     activePendingUserInput,
     localCheckoutBranchMismatch,
@@ -465,6 +469,40 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     }
   };
   const handleStopBackgroundWorkStable = useStableCallback(handleStopBackgroundWork);
+  const stopWorkflow = useAtomCommand(orchestrationEnvironment.stopWorkflow, {
+    reportFailure: false,
+  });
+  const [stoppingTask, setStoppingTask] = useState<{
+    readonly threadKey: string;
+    readonly taskId: string;
+  } | null>(null);
+  const stoppingTaskId =
+    stoppingTask?.threadKey === `${environmentId}:${activeThreadId}` ? stoppingTask.taskId : null;
+  const handleStopBackgroundTask = async (taskId: string, target: SubagentStopTarget) => {
+    if (
+      stoppingTask !== null ||
+      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+    )
+      return;
+    const request = { threadKey: `${environmentId}:${activeThreadId}`, taskId };
+    setStoppingTask(request);
+    const result =
+      target.kind === "workflow"
+        ? await stopWorkflow({ environmentId, input: target.input })
+        : await interruptThreadTurn({ environmentId, input: target.input });
+    setStoppingTask((current) => (current === request ? null : current));
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      toastManager.add({
+        type: "error",
+        title:
+          target.kind === "workflow" ? t("Could not stop workflow") : t("Could not stop subagent"),
+        data: { source: "user-action" },
+      });
+    }
+  };
+  const handleStopBackgroundTaskStable = useStableCallback(
+    (taskId: string, target: SubagentStopTarget) => void handleStopBackgroundTask(taskId, target),
+  );
   const openRelatedThreadGenerationRef = useRef(0);
   // A task delegated to a linked environment opens there; the default is this thread's own.
   const onOpenRelatedThread = async (
@@ -606,9 +644,12 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
         threadId: activeThread.id,
         tasks: activeBackgroundTasks,
         turnItems,
+        subagents,
         stopDisabled: !canOperateThread || isStoppingBackgroundWork,
         stopping: isStoppingBackgroundWork,
         onStop: handleStopBackgroundWorkStable,
+        stoppingTaskId,
+        onStopTask: handleStopBackgroundTaskStable,
         onOpenThread: onOpenRelatedThreadStable,
       })
     : null;

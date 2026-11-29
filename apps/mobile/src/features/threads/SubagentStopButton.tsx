@@ -8,10 +8,8 @@ import { IconButton } from "../../components/ui/IconButton";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
-import {
-  resolveSubagentRowPresentation,
-  resolveSubagentStopTarget,
-} from "./threadAgentsPresentation";
+import { resolveSubagentStopTarget } from "@t3tools/client-runtime/state/subagentRuntime";
+import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
 import { t } from "../../lib/i18n";
 
 export function SubagentStopButton(props: {

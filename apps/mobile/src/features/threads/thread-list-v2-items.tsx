@@ -1601,6 +1601,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       if (nativeEvent.event === "copy-thread-id") {
         copyTextWithHaptic(thread.id, { target: "thread-id" });
       }
+      if (nativeEvent.event === "show-running-work") {
+        navigation.navigate("ThreadBackgroundWork", {
+          environmentId: thread.environmentId,
+          threadId: thread.id,
+        });
+      }
       if (nativeEvent.event === "share-guest") {
         navigation.navigate("ThreadGuestShare", {
           environmentId: thread.environmentId,
@@ -1737,6 +1743,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     </View>
   ) : null;
   const readOnlyMenuActions: MenuAction[] = [
+    ...(threadWaitingOnCount(thread) > 0
+      ? [{ id: "show-running-work", title: t("Show running work"), image: "list.bullet" }]
+      : []),
     { id: "copy-thread", title: t("Copy thread"), image: "text.bubble" },
     { id: "copy-thread-id", title: t("Copy thread ID"), image: "doc.on.doc" },
     { id: "export-markdown", title: t("Export as Markdown"), image: "square.and.arrow.up" },

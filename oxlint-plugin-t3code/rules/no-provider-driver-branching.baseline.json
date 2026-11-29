@@ -1,7 +1,6 @@
 {
   "apps/mobile/src/components/ProviderIcon.tsx": 3,
   "apps/mobile/src/features/settings/SettingsProviderAccountsRouteScreen.tsx": 8,
-  "apps/mobile/src/features/threads/threadAgentsPresentation.ts": 2,
   "apps/mobile/src/features/threads/ThreadDetailScreen.tsx": 1,
   "apps/mobile/src/features/threads/ThreadSettingsSheet.tsx": 1,
   "apps/mobile/src/features/threads/use-composer-command-menu.ts": 1,
@@ -73,6 +72,7 @@
   "packages/client-runtime/src/modelTraits.ts": 1,
   "packages/client-runtime/src/providerAuthMethodText.ts": 1,
   "packages/client-runtime/src/state/providerInstanceDisplay.ts": 1,
+  "packages/client-runtime/src/state/subagentRuntime.ts": 2,
   "packages/client-runtime/src/state/usage.ts": 1,
   "packages/contracts/src/providerUsageLimits.ts": 1,
   "packages/provider-core/src/server/maintenanceResolver.ts": 2,

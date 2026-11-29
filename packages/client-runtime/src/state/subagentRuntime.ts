@@ -426,3 +426,73 @@ export function workflowOpeningHeadline(opening: WorkflowOpening): {
     agents,
   };
 }
+
+/** How Stop ends a subagent: its workflow, or the agent itself; null when nothing can stop it. */
+export function resolveSubagentStopTarget(
+  subagent: Pick<
+    OrchestrationV2Subagent,
+    | "id"
+    | "threadId"
+    | "childThreadId"
+    | "status"
+    | "origin"
+    | "driver"
+    | "runId"
+    | "nativeTaskRef"
+    | "workflow"
+  >,
+) {
+  if (!isActiveSubagentStatus(subagent.status)) return null;
+  if (subagent.workflow !== undefined) {
+    return subagent.status === "running" &&
+      subagent.origin === "provider_native" &&
+      subagent.driver === "claudeAgent" &&
+      Boolean(subagent.nativeTaskRef?.nativeId)
+      ? {
+          kind: "workflow" as const,
+          input: { threadId: subagent.threadId, subagentId: subagent.id },
+        }
+      : null;
+  }
+  if (subagent.origin === "app_owned" && subagent.childThreadId !== null) {
+    return {
+      kind: "subagent" as const,
+      input: { threadId: subagent.threadId, subagentId: subagent.id },
+    };
+  }
+  if (
+    subagent.origin === "provider_native" &&
+    subagent.driver === "claudeAgent" &&
+    subagent.runId !== null &&
+    subagent.nativeTaskRef?.strength === "strong" &&
+    subagent.nativeTaskRef.nativeId !== null
+  ) {
+    return {
+      kind: "subagent" as const,
+      input: { threadId: subagent.threadId, subagentId: subagent.id },
+    };
+  }
+  return null;
+}
+
+export type SubagentStopTarget = NonNullable<ReturnType<typeof resolveSubagentStopTarget>>;
+
+/** The subagent a pending background task tracks: by its child thread, else by its native task id. */
+export function pendingTaskSubagent<
+  Subagent extends Pick<OrchestrationV2Subagent, "childThreadId" | "nativeTaskRef">,
+>(
+  task: {
+    readonly taskId: string;
+    readonly kind: string;
+    readonly childThreadId?: string | null | undefined;
+  },
+  subagents: ReadonlyArray<Subagent>,
+): Subagent | undefined {
+  if (task.kind !== "subagent") return undefined;
+  return (
+    (task.childThreadId == null
+      ? undefined
+      : subagents.find((subagent) => subagent.childThreadId === task.childThreadId)) ??
+    subagents.find((subagent) => subagent.nativeTaskRef?.nativeId === task.taskId)
+  );
+}

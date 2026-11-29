@@ -1,9 +1,16 @@
 import { threadPreferenceLabels } from "@t3tools/client-runtime/thread-preferences";
 import type { ThreadColor } from "@t3tools/contracts";
 import {
+  failedHoldingWorkLabel,
+  isFailedThreadHoldingWork,
   resolveThreadStatus,
+  threadWaitingLabel,
   threadWaitingOnCount,
 } from "@t3tools/client-runtime/state/thread-status";
+import {
+  backgroundWorkKindLabel,
+  previewHeldBackgroundWork,
+} from "@t3tools/client-runtime/state/thread-execution";
 import { ThreadHoverCard, ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { resolveThreadRowStatus, ThreadRowStatusContent } from "./threadRowStatus";
 import { useThreadMachineNamedByIncident } from "../../state/threadIncidents";
@@ -52,6 +59,7 @@ import {
   CheckIcon,
   CircleAlertIcon,
   CircleCheckIcon,
+  CircleDashedIcon,
   ClockIcon,
   GitBranchIcon,
   PinIcon,
@@ -276,6 +284,40 @@ function SidebarProviderStack(props: {
       })}
       <span className="relative z-10 inline-flex items-center">{current}</span>
     </span>
+  );
+}
+
+/** The child threads and tasks a quiet thread still holds, in its hover card. */
+function SidebarThreadHeldWork({ thread }: { thread: SidebarThreadSummary }) {
+  const count = threadWaitingOnCount(thread);
+  if (count === 0) return null;
+  const preview = previewHeldBackgroundWork(thread.pendingBackgroundTasks ?? []);
+  return (
+    <div className="flex min-w-0 items-start gap-2">
+      <CircleDashedIcon aria-hidden className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="text-foreground/75">
+          {isFailedThreadHoldingWork(thread)
+            ? failedHoldingWorkLabel(count)
+            : threadWaitingLabel(count)}
+        </div>
+        <ul className="space-y-0.5">
+          {preview.items.map((item) => (
+            <li key={item.taskId} className="flex min-w-0 items-baseline gap-1.5">
+              <span className="min-w-0 truncate text-foreground/85">{item.label}</span>
+              <span className="shrink-0 text-muted-foreground">
+                {backgroundWorkKindLabel(item.kind)}
+              </span>
+            </li>
+          ))}
+        </ul>
+        {preview.overflow > 0 ? (
+          <div className="text-muted-foreground">
+            {tn(preview.overflow, "+{count} more", "+{count} more")}
+          </div>
+        ) : null}
+      </div>
+    </div>
   );
 }
 
@@ -616,6 +658,7 @@ function SidebarThreadTooltip({
         ) : null}
         {!overflowMarkers.includes("scheduled") ? renderScheduledRow() : null}
         {!overflowMarkers.includes("failed") && thread.runtime?.lastError ? renderErrorRow() : null}
+        <SidebarThreadHeldWork thread={thread} />
       </ThreadHoverCard>
     </ThreadHoverCardPopup>
   );

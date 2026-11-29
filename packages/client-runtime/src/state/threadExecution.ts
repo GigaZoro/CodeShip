@@ -308,6 +308,8 @@ const BACKGROUND_WORK_KINDS: Record<
   BackgroundWorkKind,
   {
     readonly order: number;
+    /** The kind as a row's secondary line names it. */
+    readonly label: Message;
     readonly singular: Message;
     readonly waitingOnOne: Message;
     readonly runningOne: Message;
@@ -315,29 +317,37 @@ const BACKGROUND_WORK_KINDS: Record<
 > = {
   subagent: {
     order: 0,
+    label: msg("Subagent"),
     singular: msg("subagent"),
     waitingOnOne: msg("Waiting on a subagent"),
     runningOne: msg("Running a subagent"),
   },
   command: {
     order: 1,
+    label: msg("Command"),
     singular: msg("command"),
     waitingOnOne: msg("Waiting on a command"),
     runningOne: msg("Running a command"),
   },
   monitor: {
     order: 2,
+    label: msg("Monitor"),
     singular: msg("monitor"),
     waitingOnOne: msg("Waiting on a monitor"),
     runningOne: msg("Running a monitor"),
   },
   background_task: {
     order: 3,
+    label: msg("Background task"),
     singular: msg("background task"),
     waitingOnOne: msg("Waiting on a background task"),
     runningOne: msg("Running a background task"),
   },
 };
+
+export function backgroundWorkKindLabel(kind: BackgroundWorkKind): string {
+  return t(BACKGROUND_WORK_KINDS[kind].label);
+}
 
 function backgroundWorkCount(kind: BackgroundWorkKind, count: number): string {
   switch (kind) {
@@ -499,6 +509,18 @@ export function presentPendingBackgroundWork(
     items,
     waiting,
   };
+}
+
+const HELD_BACKGROUND_WORK_PREVIEW_LIMIT = 5;
+
+/** The work a thread's run waits on, as a preview lists it: the first few and how many more. */
+export function previewHeldBackgroundWork(
+  tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
+  limit = HELD_BACKGROUND_WORK_PREVIEW_LIMIT,
+): { readonly items: ReadonlyArray<PendingBackgroundWorkItem>; readonly overflow: number } {
+  const items =
+    presentPendingBackgroundWork(tasks.filter(backgroundTaskHoldsCompletion))?.items ?? [];
+  return { items: items.slice(0, limit), overflow: Math.max(0, items.length - limit) };
 }
 
 export interface ProviderGoalPresentation {

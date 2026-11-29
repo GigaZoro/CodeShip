@@ -1,3 +1,9 @@
+## 2026-11-30 — See what a waiting chat still waits on
+
+- Hovering a waiting chat in the sidebar lists the subagents and tasks it still waits on, up to five with a count of the rest. A failed chat that left work running reads "Failed · N still running".
+- On mobile, long-press a waiting chat in the chat list and choose Show running work to open its background work.
+- The waiting line at the end of a chat lists each subagent and task on its own row, with its own Open and, for subagents, its own Stop; Stop all still stops everything. The mobile background work sheet gets the same per-subagent Stop.
+
 ## 2026-11-29 — Landings from partial clones fetch before they rebase
 
 - Maintainers: before each rebase, `landing-turn.cjs` in a partial clone fetches, in one call from the landing remote, the file versions it lacks among main's version of each file the two tips differ in, both sides of every change the rebase replays, and both sides of each main change to the same files, which the rebase reads to drop changes main already has. A failed prefetch only logs, leaving the rebase to fetch as before. Git then has nothing to fetch mid-rebase, where origin once refused a fetch naming a blob the rebase had just merged and the landing failed before any check.

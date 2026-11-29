@@ -3,8 +3,14 @@ import type {
   EnvironmentId,
   OrchestrationV2PendingBackgroundTask,
   OrchestrationV2ProviderGoal,
+  OrchestrationV2Subagent,
   ThreadId,
 } from "@t3tools/contracts";
+import {
+  pendingTaskSubagent,
+  resolveSubagentStopTarget,
+  type SubagentStopTarget,
+} from "@t3tools/client-runtime/state/subagentRuntime";
 import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import {
   presentPendingBackgroundWork,
@@ -181,9 +187,13 @@ export function backgroundWorkNowItem(input: {
   readonly threadId: ThreadId;
   readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
   readonly turnItems: ThreadStructure["turnItems"];
+  readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
   readonly stopDisabled: boolean;
   readonly stopping: boolean;
   readonly onStop: () => Promise<void>;
+  /** The task whose own Stop is in flight. */
+  readonly stoppingTaskId: string | null;
+  readonly onStopTask: (taskId: string, target: SubagentStopTarget) => void;
   readonly onOpenThread: (threadId: ThreadId) => void;
 }): ThreadNowItem | null {
   const { onOpenThread } = input;
@@ -198,6 +208,12 @@ export function backgroundWorkNowItem(input: {
     );
     const subagent = item?.type === "subagent" ? item : undefined;
     const command = item?.type === "command_execution" ? item.input : subagent?.command?.command;
+    const childThreadId = task.childThreadId ?? subagent?.childThreadId ?? undefined;
+    const record =
+      task.kind === "subagent"
+        ? (input.subagents.find((candidate) => candidate.id === subagent?.subagentId) ??
+          pendingTaskSubagent({ ...task, childThreadId }, input.subagents))
+        : undefined;
     return {
       task,
       label:
@@ -212,14 +228,12 @@ export function backgroundWorkNowItem(input: {
         ),
       activity: subagent?.progress?.replace(/\s+/gu, " ").trim() || null,
       startedAtMs: item?.startedAt ? DateTime.toEpochMillis(item.startedAt) : task.startedAtMs,
-      updatedAtMs: subagent ? DateTime.toEpochMillis(subagent.updatedAt) : 0,
-      childThreadId: task.childThreadId ?? subagent?.childThreadId ?? undefined,
+      childThreadId,
+      // Commands and monitors have no Stop of their own; the line's Stop ends them.
+      stopTarget: record === undefined ? null : resolveSubagentStopTarget(record),
     };
   });
   const [only] = rows.length === 1 ? rows : [];
-  const newest = rows
-    .filter((row) => row.activity)
-    .toSorted((left, right) => right.updatedAtMs - left.updatedAtMs)[0];
   const isCommand = (row: (typeof rows)[number]) => row.task.kind !== "subagent";
   const onlyThreadId = only?.childThreadId;
   const startedAtMs = only?.startedAtMs ?? null;
@@ -236,20 +250,44 @@ export function backgroundWorkNowItem(input: {
       ) : (
         presentation.title
       ),
-    description: only ? (
-      only.activity
-    ) : newest ? (
-      <>
-        {newest.label}: {newest.activity}
-      </>
-    ) : (
-      rows.map((row, index) => (
-        <Fragment key={row.task.taskId}>
-          {index > 0 ? ", " : null}
-          {row.label}
-        </Fragment>
-      ))
-    ),
+    description: only?.activity,
+    rows: only
+      ? undefined
+      : rows.map((row) => {
+          const { stopTarget, childThreadId } = row;
+          const stopping = input.stoppingTaskId === row.task.taskId;
+          return (
+            <li key={row.task.taskId} className="flex min-w-0 items-center gap-2.5">
+              <span className="min-w-0 flex-1 truncate">
+                <span className="text-foreground/80">{row.label}</span>
+                {row.activity ? (
+                  <span className="ms-1.5 text-muted-foreground/60 light:text-muted-foreground/80">
+                    {row.activity}
+                  </span>
+                ) : null}
+              </span>
+              {childThreadId === undefined ? null : (
+                <InlineButton
+                  tone="muted"
+                  aria-label={t("Open {task}", { task: row.task.label })}
+                  onClick={() => onOpenThread(childThreadId)}
+                >
+                  {t("Open")}
+                </InlineButton>
+              )}
+              {stopTarget === null ? null : (
+                <InlineButton
+                  tone="muted"
+                  aria-label={t("Stop {task}", { task: row.task.label })}
+                  disabled={input.stopDisabled || input.stoppingTaskId !== null}
+                  onClick={() => input.onStopTask(row.task.taskId, stopTarget)}
+                >
+                  {stopping ? t("Stopping...") : t("Stop")}
+                </InlineButton>
+              )}
+            </li>
+          );
+        }),
     actions: (
       <>
         {startedAtMs === null ? null : (
@@ -274,7 +312,7 @@ export function backgroundWorkNowItem(input: {
           disabled={input.stopDisabled}
           onClick={() => void input.onStop()}
         >
-          {input.stopping ? t("Stopping...") : t("Stop")}
+          {input.stopping ? t("Stopping...") : only ? t("Stop") : t("Stop all")}
         </InlineButton>
       </>
     ),

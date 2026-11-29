@@ -163,6 +163,11 @@ export function threadWaitingLabel(count: number): string {
     : t(THREAD_STATUS_DISPLAY.waiting.label);
 }
 
+/** A failed run that still holds work, as its preview says it. */
+export function failedHoldingWorkLabel(count: number): string {
+  return tn(count, "Failed · {count} still running", "Failed · {count} still running");
+}
+
 /**
  * The colour role of a status. Each client maps it to its own classes, so a status
  * keeps one meaning everywhere while each platform keeps its palette.
