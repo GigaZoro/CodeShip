@@ -4,6 +4,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 
 const {
   CHECK_METRICS_FILE_ENV,
@@ -12,7 +13,7 @@ const {
   overlappingWorktrees,
   main,
   pushChecked,
-  testing: { release, runCheck, tryAcquire, withPrivateCheckout },
+  testing: { rebaseOnto, release, runCheck, tryAcquire, withPrivateCheckout },
 } = require("./landing-turn.cjs");
 const { startLandingRecord } = require("./landing-record.cjs");
 const { setup, watchPushRecord } = require("./landing-turn.testkit.cjs");
@@ -273,6 +274,75 @@ test("a rebase that conflicts is aborted after the overlap listing, and a worktr
     });
     assert.equal(stopped.status, "rebase-in-progress");
     assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a partial clone fetches the file versions its rebase merges before the rebase starts, so the rebase fetches none", async () => {
+  const { root, origin, git } = setup();
+  try {
+    git(origin, "config", "uploadpack.allowFilter", "true");
+    const seed = path.join(root, "seed");
+    const edit = (dir, file, change, message = file) => {
+      const target = path.join(dir, file);
+      const lines = fs.existsSync(target)
+        ? fs.readFileSync(target, "utf8").split("\n")
+        : Array.from({ length: 12 }, (_, line) => `${file} line ${line}`);
+      change(lines);
+      fs.writeFileSync(target, lines.join("\n"));
+      git(dir, "add", file);
+      git(dir, "commit", "-qm", message);
+    };
+    for (const file of ["shared.txt", "reverted.txt", "moved.txt"]) edit(seed, file, () => {});
+    git(seed, "push", "-q", "origin", "HEAD:main");
+
+    // The topic is cloned at its tip, so neither the merge base's file versions nor its own earlier ones are here.
+    edit(seed, "shared.txt", (lines) => (lines[0] = "topic"));
+    edit(seed, "reverted.txt", (lines) => (lines[0] = "topic"), "edit");
+    edit(seed, "reverted.txt", (lines) => (lines[0] = "reverted.txt line 0"), "revert");
+    edit(seed, "moved.txt", (lines) => (lines[0] = "topic"));
+    git(seed, "push", "-q", "origin", "HEAD:topic");
+    const lander = path.join(root, "lander");
+    git(
+      root,
+      "clone",
+      "-q",
+      "--filter=blob:none",
+      "--branch",
+      "topic",
+      pathToFileURL(origin).href,
+      lander,
+    );
+
+    git(seed, "reset", "-q", "--hard", "origin/main");
+    // The rebase compares each topic change with main's changes to the same files, so it reads both of main's.
+    edit(seed, "shared.txt", (lines) => (lines[10] = "main"));
+    edit(seed, "shared.txt", (lines) => (lines[11] = "main"));
+    edit(seed, "reverted.txt", (lines) => (lines[11] = "main"));
+    git(seed, "mv", "moved.txt", "renamed.txt");
+    edit(seed, "renamed.txt", (lines) => (lines[11] = "main"));
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    git(lander, "fetch", "-q", "origin", "main");
+    const base = git(lander, "rev-parse", "origin/main");
+
+    // A fetch from inside the rebase fails outright, as origin's refusal of a just-merged blob did.
+    process.env.GIT_NO_LAZY_FETCH = "1";
+    try {
+      await rebaseOnto(lander, base, { remote: pathToFileURL(origin).href });
+    } finally {
+      delete process.env.GIT_NO_LAZY_FETCH;
+    }
+
+    assert.equal(git(lander, "rev-parse", "HEAD~4"), base);
+    const lines = (file) => {
+      const text = fs.readFileSync(path.join(lander, file), "utf8").split("\n");
+      return [text[0], text[11]];
+    };
+    assert.deepEqual(lines("shared.txt"), ["topic", "main"]);
+    assert.deepEqual(lines("reverted.txt"), ["reverted.txt line 0", "main"]);
+    assert.deepEqual(lines("renamed.txt"), ["topic", "main"]);
+    assert.equal(fs.existsSync(path.join(lander, "moved.txt")), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

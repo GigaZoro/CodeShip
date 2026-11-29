@@ -1,3 +1,7 @@
+## 2026-11-29 — Landings from partial clones fetch before they rebase
+
+- Maintainers: before each rebase, `landing-turn.cjs` in a partial clone fetches, in one call from the landing remote, the file versions it lacks among main's version of each file the two tips differ in, both sides of every change the rebase replays, and both sides of each main change to the same files, which the rebase reads to drop changes main already has. A failed prefetch only logs, leaving the rebase to fetch as before. Git then has nothing to fetch mid-rebase, where origin once refused a fetch naming a blob the rebase had just merged and the landing failed before any check.
+
 ## 2026-11-29 — Destination-server fresh Auto selector (AB#7420)
 
 - Routed fresh Auto launches across interactive, scheduled, CLI, MCP, role-Auto delegate, and Auto reviewer entry points through one destination-server selection boundary so start eligibility and dispatch always agree.

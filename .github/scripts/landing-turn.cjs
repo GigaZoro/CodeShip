@@ -179,7 +179,7 @@ function runAfter(ms, run) {
 async function gitAsync(
   cwd,
   args,
-  { allowFailure = false, timeoutMs, after = runAfter, trackChild, signal, ...options } = {},
+  { allowFailure = false, timeoutMs, after = runAfter, trackChild, signal, input, ...options } = {},
 ) {
   if (signal?.aborted) {
     if (allowFailure) {
@@ -206,6 +206,9 @@ async function gitAsync(
   };
   child.stdout.on("data", collect(output.stdout));
   child.stderr.on("data", collect(output.stderr));
+  // A git that exits before reading it all closes the pipe; its exit status reports why.
+  child.stdin.on("error", () => {});
+  child.stdin.end(input);
   const cancel = limited ? after(timeoutMs, stop) : () => {};
   try {
     const { code, stopped } = await done;
@@ -1344,13 +1347,122 @@ function keepAwake({
   holder.unref();
 }
 
+// The paths and object ids of a raw diff's `:<mode> <mode> <id> <id> <status>` lines; absent files and submodules have
+// no blob.
+function rawDiff(output) {
+  const header = /^\n*:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) [A-Z]\d*$/;
+  const fields = output.split("\0");
+  const paths = [];
+  const blobs = [];
+  for (let index = 0; index < fields.length; index += 1) {
+    const match = header.exec(fields[index]);
+    if (!match) continue;
+    index += 1;
+    paths.push(fields[index]);
+    for (const [mode, oid] of [
+      [match[1], match[3]],
+      [match[2], match[4]],
+    ]) {
+      if (mode !== "000000" && mode !== "160000") blobs.push(oid);
+    }
+  }
+  return { paths: paths.sort().join("\0"), blobs };
+}
+
+// The promisor remote `remote` names, by name or by URL, as callers pass either.
+function promisorRemote(cwd, remote) {
+  const { stdout } = git(cwd, ["config", "--get-regexp", "^remote\\..*\\.(promisor|url)$"], {
+    allowFailure: true,
+  });
+  const remotes = new Map();
+  for (const line of stdout.split("\n")) {
+    const match = /^remote\.(.+)\.(promisor|url) (.*)$/.exec(line);
+    if (!match) continue;
+    const entry = remotes.get(match[1]) ?? {};
+    entry[match[2]] = match[3];
+    remotes.set(match[1], entry);
+  }
+  for (const [name, entry] of remotes) {
+    if (
+      (name === remote || entry.url === remote) &&
+      /^(true|yes|on|1)$/i.test(entry.promisor ?? "")
+    )
+      return name;
+  }
+  return null;
+}
+
+/**
+ * A partial clone fetches the file versions a rebase needs while it runs, and one such fetch once asked origin for a
+ * blob the rebase had just merged and was refused (AB#7170). Fetching them first leaves the rebase none to fetch:
+ * main's version of each file the two tips differ in, both sides of every change the rebase replays, and both sides of
+ * each main change whose paths match one, which the rebase reads to drop changes main already has.
+ */
+async function prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild }) {
+  const promisor = promisorRemote(cwd, remote);
+  if (!promisor) return;
+  const bounded = { signal, trackChild, timeoutMs: MAIN_CALL_MS };
+  const raw = ["--raw", "--no-abbrev", "--no-renames", "--no-relative", "-z"];
+  try {
+    const [tips, commits] = await Promise.all([
+      gitAsync(cwd, ["diff-tree", "-r", ...raw, "HEAD", base], bounded),
+      gitAsync(cwd, ["log", "--no-merges", "--format=%x01%m", ...raw, `${base}...HEAD`], bounded),
+    ]);
+    const changes = commits.stdout
+      .split("\x01")
+      .filter(Boolean)
+      .map((chunk) => ({ picked: chunk[0] === ">", ...rawDiff(chunk.slice(1)) }));
+    const pickedPaths = new Set(
+      changes.filter((change) => change.picked).map((change) => change.paths),
+    );
+    const wanted = new Set(rawDiff(tips.stdout).blobs);
+    for (const change of changes) {
+      if (change.picked || pickedPaths.has(change.paths))
+        for (const oid of change.blobs) wanted.add(oid);
+    }
+    if (wanted.size === 0) return;
+    const present = await gitAsync(cwd, ["cat-file", "--batch-check=%(objectname)"], {
+      ...bounded,
+      env: { GIT_NO_LAZY_FETCH: "1" },
+      input: `${[...wanted].join("\n")}\n`,
+    });
+    const missing = present.stdout
+      .split("\n")
+      .filter((line) => line.endsWith(" missing"))
+      .map((line) => line.slice(0, -" missing".length));
+    if (missing.length === 0) return;
+    await gitAsync(
+      cwd,
+      [
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--recurse-submodules=no",
+        "--filter=blob:none",
+        "--stdin",
+        promisor,
+      ],
+      {
+        ...bounded,
+        config: [["fetch.negotiationAlgorithm", "noop"]],
+        input: `${missing.join("\n")}\n`,
+      },
+    );
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    // The rebase still fetches what it lacks on its own, as it did before this prefetch.
+    console.error(`landing: could not fetch the rebase's file versions first: ${error.message}`);
+  }
+}
+
 /**
  * Rebases HEAD onto `base` unless HEAD holds it already. A conflict must not leave the worktree in the middle of the
  * rebase: the next landing would refuse it.
  */
-async function rebaseOnto(cwd, base, { signal, trackChild } = {}) {
+async function rebaseOnto(cwd, base, { remote = "origin", signal, trackChild } = {}) {
   throwIfAborted(signal);
   if (holds(cwd, base)) return;
+  await prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild });
   try {
     // Main gains release notes and tool text while a lander waits; the drivers merge them, whatever git config says.
     await gitAsync(cwd, ["rebase", base], {
@@ -3045,7 +3157,7 @@ async function runLanding(
     if (git(cwd, ["rev-parse", "HEAD"]).stdout !== tip) return { status: "head-moved" };
     if (!holds(cwd, checked)) {
       if (rebased) return { status: "head-moved" };
-      await record.time("rebase", () => rebaseOnto(cwd, checked));
+      await record.time("rebase", () => rebaseOnto(cwd, checked, { remote }));
       const rebasedHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
       worktreeLock.updateHead(rebasedHead);
       return { status: "rebased", base: checked, head: rebasedHead };
@@ -3085,7 +3197,7 @@ async function runLanding(
         if (latestBase !== checked) {
           record.note({ base: latestBase });
           if (!holds(cwd, latestBase)) {
-            await record.time("rebase", () => rebaseOnto(cwd, latestBase));
+            await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote }));
             tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
             worktreeLock.updateHead(tip);
             record.note({ head: tip });
@@ -3296,6 +3408,7 @@ async function runLanding(
                 async (directory, checkoutContext) => {
                   if (specSignal.aborted || checkHeadDrift()) return false;
                   await rebaseOnto(directory, candidate, {
+                    remote,
                     signal: specSignal,
                     trackChild: checkoutContext.trackChild,
                   });
@@ -3405,7 +3518,7 @@ async function runLanding(
               await stopSpeculative("base does not match speculative candidate");
             }
             if (rebasedUnderTurn) {
-              await record.time("rebase", () => rebaseOnto(cwd, base));
+              await record.time("rebase", () => rebaseOnto(cwd, base, { remote }));
               tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
               worktreeLock.updateHead(tip);
               record.note({ head: tip });
@@ -5140,6 +5253,7 @@ module.exports = {
   processHost,
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
+    rebaseOnto,
     tryAcquire,
     runManagedWindowsCheck,
     acquire,
