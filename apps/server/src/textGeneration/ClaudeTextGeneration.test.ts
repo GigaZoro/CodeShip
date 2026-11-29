@@ -28,6 +28,7 @@ import {
 } from "../provider/ClaudeModelCatalog.testFixtures.ts";
 import * as TextGeneration from "./TextGeneration.ts";
 import { sanitizeThreadTitle } from "@t3tools/provider-core/server/textGenerationUtils";
+import { layerChildProcessSpawner } from "../process/childProcessSpawner.ts";
 import { makeClaudeTextGeneration } from "./ClaudeTextGeneration.ts";
 import { type TextGenerationCallUsage, TextGenerationUsageSink } from "./TextGenerationUsage.ts";
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
@@ -35,7 +36,7 @@ const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 const layerClaudeTextGenerationTest = ServerConfig.ServerConfig.layerTest(process.cwd(), {
   prefix: "t3code-claude-text-generation-test-",
-}).pipe(Layer.provideMerge(NodeServices.layer));
+}).pipe(Layer.provideMerge(layerChildProcessSpawner.pipe(Layer.provideMerge(NodeServices.layer))));
 
 // The stub behaviour lives in Node so the same implementation runs on Windows,
 // where a shebang file is not executable and would fall through to the real

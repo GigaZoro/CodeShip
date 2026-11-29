@@ -1,3 +1,7 @@
+## 2026-11-29 — Text-generation tests end Claude and Codex like the server does on Windows
+
+- Maintainers: the Claude text-generation tests built their process spawner without the Windows process-tree ending the server uses, so on Windows an interrupted or timed-out CLI left its process running and the tests that wait for it to exit failed. The server and the Claude and Codex tests now share one spawner layer.
+
 ## 2026-11-29 — Process-scope tests pass on a Windows test host
 
 - Maintainers: the agent-scope tests that simulate a Linux or macOS server expected the agent launcher at a Windows-style path, but the simulated host resolves `PATH` with that OS's separators. They now expect the POSIX path, so a landing that selects them clears its Windows check.

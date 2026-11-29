@@ -14,8 +14,6 @@ import * as NodeHttp from "node:http";
 
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import * as Cause from "effect/Cause";
@@ -26,7 +24,6 @@ import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -65,6 +62,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRuntime";
 import * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/OpenCodeServerLedger";
 import * as ProviderHostLive from "./provider/ProviderHostLive.ts";
+import { layerChildProcessSpawner } from "./process/childProcessSpawner.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
@@ -476,15 +474,6 @@ const layerMigrationProgress = Layer.effect(
   Effect.gen(function* () {
     const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
     return MigrationProgress.make(launcher.reportPreparing);
-  }),
-);
-
-// On Windows, what a command left running ends with it once something shows it did.
-const layerChildProcessSpawner = Layer.effect(
-  ChildProcessSpawner.ChildProcessSpawner,
-  Effect.gen(function* () {
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    return endingWindowsTrees(spawner, yield* HostProcess.Platform, "leftBehind");
   }),
 );
 
