@@ -5,6 +5,7 @@ import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -22,6 +23,13 @@ import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 
 const nativePlatform = HostProcess.Platform.defaultValue();
+// These cases run the simulated Linux runtime on the real filesystem: POSIX execute bits and
+// shell-script toolchains that the test spawns need a POSIX host.
+const itOnPosixHost = it.effect.skipIf(isWindowsHost);
+// Runner checks otherwise depend on the test host having npm on its PATH.
+const withNpmRunner = Effect.provideService(SpawnExecutableResolution, (command) =>
+  command === "npm" ? "/usr/bin/npm" : undefined,
+);
 const registryUrl = "https://registry.test/registry.json";
 const archiveUrl = "https://registry.test/example-agent.bin";
 const decodeAcpRegistrySettings = Schema.decodeSync(AcpRegistrySettings);
@@ -388,6 +396,7 @@ describe("AcpRegistrySupport", () => {
       }
     }).pipe(
       Effect.scoped,
+      Effect.provideService(HostProcess.Platform, nativePlatform),
       Effect.provide(layerResolver(() => Effect.die("unexpected registry request"))),
     ),
   );
@@ -463,7 +472,7 @@ describe("AcpRegistrySupport", () => {
     );
   });
 
-  it.effect("installs into T3 home a package and launches its exposed command", () => {
+  itOnPosixHost("installs into T3 home a package and launches its exposed command", () => {
     const agent = makeAgent({
       npx: { package: "@example/acp@V1.2.3", args: ["--stdio"] },
     });
@@ -501,7 +510,7 @@ describe("AcpRegistrySupport", () => {
     );
   });
 
-  it.effect("uses its managed prefix despite a system-owned npm prefix", () => {
+  itOnPosixHost("uses its managed prefix despite a system-owned npm prefix", () => {
     const agent = makeAgent({ npx: { package: "@example/acp@1.2.3" } });
     return Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -541,7 +550,7 @@ describe("AcpRegistrySupport", () => {
     );
   });
 
-  it.effect("honors an exact Windows PATH override when launching a global package", () => {
+  itOnPosixHost("honors an exact Windows PATH override when launching a global package", () => {
     const agent = makeAgent({
       uvx: { package: "fast-agent-acp==0.10.1", args: ["--acp"] },
     });
@@ -594,7 +603,7 @@ describe("AcpRegistrySupport", () => {
     );
   });
 
-  it.effect("installs and reuses a registry binary in the managed cache", () => {
+  itOnPosixHost("installs and reuses a registry binary in the managed cache", () => {
     const binaryBytes = new TextEncoder().encode("#!/bin/sh\necho example\n");
     const agent = makeAgent({
       binary: {
@@ -651,7 +660,7 @@ describe("AcpRegistrySupport", () => {
     );
   });
 
-  it.effect("keeps a prepared binary ready after the registry advances its version", () => {
+  itOnPosixHost("keeps a prepared binary ready after the registry advances its version", () => {
     const makeBinaryAgent = (version: string) => ({
       ...makeAgent({
         binary: {
@@ -715,7 +724,7 @@ describe("AcpRegistrySupport", () => {
     );
   });
 
-  it.effect(
+  itOnPosixHost(
     "prepares the registry version despite an older PATH binary and permits explicit overrides",
     () => {
       const binaryBytes = new TextEncoder().encode("#!/bin/sh\necho managed\n");
@@ -799,7 +808,7 @@ describe("AcpRegistrySupport", () => {
     },
   );
 
-  it.effect("installs a tar archive with a root entry and a listing larger than 1 MiB", () => {
+  itOnPosixHost("installs a tar archive with a root entry and a listing larger than 1 MiB", () => {
     const downloadUrl = "https://registry.test/agent.tar.gz";
     const agent = makeAgent({
       binary: { "linux-x86_64": { archive: downloadUrl, cmd: "./agent" } },
@@ -913,6 +922,7 @@ describe("AcpRegistrySupport", () => {
       });
     }).pipe(
       Effect.scoped,
+      withNpmRunner,
       Effect.provide(
         layerResolver((request) =>
           Effect.succeed(
@@ -998,6 +1008,7 @@ describe("AcpRegistrySupport", () => {
       expect(requests).toBe(2);
     }).pipe(
       Effect.scoped,
+      withNpmRunner,
       Effect.provide(
         layerResolver((request) => {
           requests += 1;
@@ -1255,7 +1266,7 @@ describe("AcpRegistrySupport", () => {
     );
   });
 
-  it.effect("falls back to a valid cached registry index when refresh fails", () => {
+  itOnPosixHost("falls back to a valid cached registry index when refresh fails", () => {
     const agent = makeAgent({
       npx: {
         package: "@example/acp@1.2.3",
@@ -1354,6 +1365,7 @@ describe("AcpRegistrySupport", () => {
       expect(requests).toBe(0);
     }).pipe(
       Effect.scoped,
+      withNpmRunner,
       Effect.provide(
         layerResolver((request) => {
           requests += 1;
@@ -1365,7 +1377,7 @@ describe("AcpRegistrySupport", () => {
     );
   });
 
-  it.effect("uses the effective provider environment for inspection and resolution", () => {
+  itOnPosixHost("uses the effective provider environment for inspection and resolution", () => {
     const agent = makeAgent({ npx: { package: "@example/acp@1.2.3" } });
     return Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1405,7 +1417,7 @@ describe("AcpRegistrySupport", () => {
     );
   });
 
-  it.effect("requires a regular executable file in the managed binary cache", () => {
+  itOnPosixHost("requires a regular executable file in the managed binary cache", () => {
     const agent = makeAgent({
       binary: {
         "linux-x86_64": {
@@ -1555,7 +1567,7 @@ describe("AcpRegistrySupport", () => {
     ),
   );
 
-  it.effect("keeps a binary prepared by another client while an uninstall is waiting", () => {
+  itOnPosixHost("keeps a binary prepared by another client while an uninstall is waiting", () => {
     const agent = makeAgent({
       binary: {
         "linux-x86_64": {
@@ -1648,77 +1660,80 @@ describe("AcpRegistrySupport", () => {
     });
   });
 
-  it.effect("resolves an installed agent while another agent's download is still running", () => {
-    const slowArchiveUrl = "https://registry.test/slow-agent.bin";
-    const agent = makeAgent({
-      binary: { "linux-x86_64": { archive: archiveUrl, cmd: "./bin/example-agent" } },
-    });
-    const slowAgent = {
-      ...agent,
-      distribution: {
-        binary: { "linux-x86_64": { archive: slowArchiveUrl, cmd: "./bin/slow-agent" } },
-      },
-      id: "slow-agent",
-      name: "Slow Agent",
-    };
-    const binaryBytes = new TextEncoder().encode("#!/bin/sh\necho example\n");
-    return Effect.gen(function* () {
-      const downloadStarted = yield* Deferred.make<void>();
-      const releaseDownload = yield* Deferred.make<void>();
-      return yield* Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-acp-registry-parallel-install-",
-        });
-        const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-          cacheDir,
-          toolsDir: `${cacheDir}/tools`,
-          registryUrl,
-        });
+  itOnPosixHost(
+    "resolves an installed agent while another agent's download is still running",
+    () => {
+      const slowArchiveUrl = "https://registry.test/slow-agent.bin";
+      const agent = makeAgent({
+        binary: { "linux-x86_64": { archive: archiveUrl, cmd: "./bin/example-agent" } },
+      });
+      const slowAgent = {
+        ...agent,
+        distribution: {
+          binary: { "linux-x86_64": { archive: slowArchiveUrl, cmd: "./bin/slow-agent" } },
+        },
+        id: "slow-agent",
+        name: "Slow Agent",
+      };
+      const binaryBytes = new TextEncoder().encode("#!/bin/sh\necho example\n");
+      return Effect.gen(function* () {
+        const downloadStarted = yield* Deferred.make<void>();
+        const releaseDownload = yield* Deferred.make<void>();
+        return yield* Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-acp-registry-parallel-install-",
+          });
+          const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+            cacheDir,
+            toolsDir: `${cacheDir}/tools`,
+            registryUrl,
+          });
 
-        yield* resolver.resolve(settings(), "/workspace");
+          yield* resolver.resolve(settings(), "/workspace");
 
-        const prepareFiber = yield* resolver
-          .prepare({ agentId: slowAgent.id })
-          .pipe(Effect.forkChild({ startImmediately: true }));
-        yield* Deferred.await(downloadStarted);
+          const prepareFiber = yield* resolver
+            .prepare({ agentId: slowAgent.id })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(downloadStarted);
 
-        const resolved = yield* resolver.resolve(settings(), "/workspace");
-        expect(resolved.spawn.command).toContain(
-          "/tools/example-agent/1.2.3/linux-x86_64/bin/example-agent",
-        );
-        expect(prepareFiber.pollUnsafe()).toBeUndefined();
+          const resolved = yield* resolver.resolve(settings(), "/workspace");
+          expect(resolved.spawn.command).toContain(
+            "/tools/example-agent/1.2.3/linux-x86_64/bin/example-agent",
+          );
+          expect(prepareFiber.pollUnsafe()).toBeUndefined();
 
-        yield* Deferred.succeed(releaseDownload, undefined);
-        expect(yield* Fiber.join(prepareFiber)).toMatchObject({ prepared: true });
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(
-          layerResolver((request) => {
-            if (request.url === registryUrl) {
-              return Effect.succeed(
-                HttpClientResponse.fromWeb(
-                  request,
-                  new Response(JSON.stringify({ version: "1.0.0", agents: [slowAgent, agent] })),
-                ),
+          yield* Deferred.succeed(releaseDownload, undefined);
+          expect(yield* Fiber.join(prepareFiber)).toMatchObject({ prepared: true });
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerResolver((request) => {
+              if (request.url === registryUrl) {
+                return Effect.succeed(
+                  HttpClientResponse.fromWeb(
+                    request,
+                    new Response(JSON.stringify({ version: "1.0.0", agents: [slowAgent, agent] })),
+                  ),
+                );
+              }
+              const response = HttpClientResponse.fromWeb(
+                request,
+                new Response(binaryBytes.buffer as ArrayBuffer),
               );
-            }
-            const response = HttpClientResponse.fromWeb(
-              request,
-              new Response(binaryBytes.buffer as ArrayBuffer),
-            );
-            if (request.url !== slowArchiveUrl) return Effect.succeed(response);
-            return Deferred.succeed(downloadStarted, undefined).pipe(
-              Effect.andThen(Deferred.await(releaseDownload)),
-              Effect.as(response),
-            );
-          }),
-        ),
-      );
-    });
-  });
+              if (request.url !== slowArchiveUrl) return Effect.succeed(response);
+              return Deferred.succeed(downloadStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseDownload)),
+                Effect.as(response),
+              );
+            }),
+          ),
+        );
+      });
+    },
+  );
 
-  it.effect("reserves a prepared binary until a configured instance inspects it", () => {
+  itOnPosixHost("reserves a prepared binary until a configured instance inspects it", () => {
     const agent = makeAgent({
       binary: {
         "linux-x86_64": {

@@ -43,6 +43,8 @@ const runWithTempDirectory = <A, E, R>(
       yield* runGit(cwd, ["init", "--initial-branch=main"]);
       yield* runGit(cwd, ["config", "user.email", "test@example.com"]);
       yield* runGit(cwd, ["config", "user.name", "Test User"]);
+      // Fixture paths pass Windows' 260-character limit under nested test temp roots.
+      yield* runGit(cwd, ["config", "core.longpaths", "true"]);
       return yield* test(cwd);
     }),
   ).pipe(Effect.provide(layerPrTemplateDetectionTest));

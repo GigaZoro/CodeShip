@@ -1,3 +1,7 @@
+## 2026-11-29 — Maintenance: ACP Registry and PR template tests pass on Windows
+
+- Maintainers: the PR template fixture repository now enables `core.longpaths`, since its long file names overran Windows' 260-character path limit under nested test temp folders. In the ACP Registry tests, the runner checks no longer depend on the test machine having `npm`, the non-executable local command case follows the host's own executable rule, and cases that spawn shell-script toolchains or check POSIX execute bits are skipped on Windows.
+
 ## 2026-11-29 — Busy sidebar folders fold again
 
 - An open sidebar folder lists its first 5 chats and folds the rest behind "Show more". Unread finished chats no longer stay listed past those 5, so a folder that collects scheduled runs, which all finish unread, no longer lists every chat. Chats that need you, are working or were woken from snooze still stay listed. Project cards on the Projects page fold the same way.
