@@ -509,6 +509,33 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect(
+    "reads a retired key into the keys that replace it, unless the file already sets them",
+    () =>
+      Effect.gen(function* () {
+        const selection = { instanceId: "codex", model: "gpt-5.4" };
+        const retired = {
+          formerModel: (value: unknown) => ({ defaultModelSelection: value }),
+          formerFlag: (value: unknown) => ({ installUpdatesAutomatically: value === "on" }),
+        };
+        const decode = (stored: Record<string, unknown>) =>
+          decodeServerSettings(ServerSettingsModule.migrateRetiredSettingsKeys(stored, retired));
+
+        const fromOldShape = yield* decode({ formerModel: selection, formerFlag: "on" });
+        assert.deepEqual(fromOldShape.defaultModelSelection, selection);
+        assert.isTrue(fromOldShape.installUpdatesAutomatically);
+
+        const alreadySet = yield* decode({ formerFlag: "on", installUpdatesAutomatically: false });
+        assert.isFalse(alreadySet.installUpdatesAutomatically);
+
+        const declined = ServerSettingsModule.migrateRetiredSettingsKeys(
+          { formerModel: "unmappable" },
+          { formerModel: () => ({ defaultModelSelection: undefined }) },
+        );
+        assert.deepEqual(declined, {});
+      }),
+  );
+
   it.effect("keeps an external settings edit that the watcher has not reloaded yet", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
