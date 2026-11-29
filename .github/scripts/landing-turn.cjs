@@ -3113,19 +3113,27 @@ async function runLanding(
             plan: preWinPlan,
           });
         }
-        const preWaitPassed = await record.time("preWaitCheck", () =>
-          runInCheckoutSlot(preSlot, tip, (directory, checkoutContext) =>
-            check(null, checked, undefined, directory, undefined, {
-              ...checkoutContext,
-              recordSlotWait,
-            }),
-          ),
-        );
+        let preWaitPassed;
+        try {
+          preWaitPassed = await record.time("preWaitCheck", () =>
+            runInCheckoutSlot(preSlot, tip, (directory, checkoutContext) =>
+              check(null, checked, undefined, directory, undefined, {
+                ...checkoutContext,
+                recordSlotWait,
+              }),
+            ),
+          );
+        } finally {
+          // Nothing after the local check reads the checkout, so other landers on this machine can use it while this
+          // one waits on Windows or stops it.
+          preSlot.release();
+        }
         if (!preWaitPassed) {
           if (preWinController) preWinController.abort();
           return { status: "check-failed" };
         }
         if (preWinPromise) {
+          report("landing: local check passed; waiting for the Windows check");
           preWinResult = await record.time("preWaitWindowsCheck", () => preWinPromise);
           preWinPromise = null;
         }

@@ -1,3 +1,7 @@
+## 2026-11-29 — Landers free their warm checkout while they wait on Windows
+
+- Maintainers: a landing gives its warm checkout back as soon as its local `check:changed` passes, instead of holding it through the Windows check, so other landers on the same machine start their checks without queueing behind it. The landing now prints a line when it starts waiting on the Windows check.
+
 ## 2026-11-29 — Unattended 1Password reads stay within the daily limit
 
 - CodeShip read each unattended 1Password secret every 5 minutes, which is 288 reads a day per secret. 1Password Individual and Families accounts allow 1,000 service-account reads a day for the whole account, so a handful of secrets could exhaust it and stop every machine at once. CodeShip now reads them at start and checks for changes once an hour, so a rotated value can take up to an hour to arrive.

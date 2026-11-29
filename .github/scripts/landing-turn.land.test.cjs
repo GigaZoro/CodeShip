@@ -13,7 +13,7 @@ const {
   keepAwake,
   land,
   pushChecked,
-  testing: { acquire, release, tryAcquire, runManagedWindowsCheck },
+  testing: { acquire, acquireCheckoutSlot, release, tryAcquire, runManagedWindowsCheck },
   verifyPush,
 } = require("./landing-turn.cjs");
 const {
@@ -901,9 +901,25 @@ test("land pushes to a temporary ref, runs Windows check alongside local check, 
     });
     let winResolved = false;
     let mainAtWinCheck = null;
+    // Another lander asks for the only warm checkout once this one only waits on Windows; it must not queue.
+    const otherLanderSlot = Promise.withResolvers();
     const passed = await land({
       cwd: lander,
       remote: origin,
+      warmLimit: 1,
+      report: (line) => {
+        if (!line.includes("waiting for the Windows check")) return;
+        otherLanderSlot.resolve(
+          acquireCheckoutSlot({
+            cwd: lander,
+            role: "preWait",
+            warmLimit: 1,
+            waitSlot: () => {
+              throw new Error("the warm checkout is still held while the lander waits on Windows");
+            },
+          }),
+        );
+      },
       check: () => {
         markLocalDone();
         return true;
@@ -913,6 +929,7 @@ test("land pushes to a temporary ref, runs Windows check alongside local check, 
         assert.equal(checkedBase, base);
         assert.equal(git(origin, "rev-parse", ref), tip);
         await localDone;
+        (await otherLanderSlot.promise).release();
         mainAtWinCheck = git(origin, "rev-parse", "main");
         winResolved = true;
         return { status: "passed", url: "https://github.com/example/app/actions/runs/100" };
