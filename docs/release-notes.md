@@ -136,6 +136,12 @@
 - On mobile, long-press a waiting chat in the chat list and choose Show running work to open its background work.
 - The waiting line at the end of a chat lists each subagent and task on its own row, with its own Open and, for subagents, its own Stop; Stop all still stops everything. The mobile background work sheet gets the same per-subagent Stop.
 
+## 2026-11-29 — Child chats nest under their parent across web, desktop, and mobile
+
+- On web, desktop, and mobile, a chat with side chats, subagents, or delegated tasks shows its child count beside the title. Click or tap the count (or press Right Arrow on web and desktop) to expand its children newest first across nested levels; the list remembers which chats you expanded.
+- Opening a child chat expands the chats above it and highlights its row. On web and desktop, a side chat opens beside its parent. Subagents a provider runs on its own, such as Claude's Task tool, stay in the parent's **Agents** list, and archived child chats stay out of the tree.
+- The **Settled** count stays accurate when you expand a chat whose older delegated task runs on another machine or when a nested older delegate is deleted or archived.
+
 ## 2026-11-29 — Landings no longer spend most of their time resetting a kept checkout
 
 - For people who work on T3.CodeShip: before each check, a landing reset its kept checkout with `git clean -x`, which reads every file under each `node_modules` it keeps. On Windows, with a full pnpm install, that one step took longer than the landing allows and kept other landings waiting for the slot. The reset now lists leftovers with `git ls-files --others --directory`, which never enters those folders, and deletes the rest itself.
@@ -393,12 +399,6 @@
 
 - Maintainers: raised `scripts/lib/staged-test-cache.ts`'s shared test-cache partition limit from 256 MiB to 1 GiB so a single full-repo `check:changed` run (~320–380 MiB) no longer overflows on creation, compacted active `task_fingerprints`-referenced and newest `cache_entries` rows (up to half the limit) into the next generation on rollover instead of wiping to an empty database, and skipped rewriting identical rows during unseeded concurrent publishes.
 - Maintainers: excluded transient Vite+ shim and runner variables (`VP_RUN`, `VP_PATH_INJECTED_TOOLS`, `VP_CLI_BIN`, `VP_RAW_SUBCOMMAND`, `VP_USER_AGENT`, `VP_PACKAGE_NAME`, `VP_RUN_IPC_NAME`, `VP_RUN_NODE_CLIENT_PATH`, `VP_RUN_CONCURRENCY_LIMIT`, `VP_TOOL_RECURSION`, `VP_SHIM_TOOL`, `VP_EMIT_MILESTONES`, and `VP_RESOLVING_CONFIG_METADATA`) from `scripts/lib/cached-tests.ts`'s `VP_*` cache fingerprint so switching between `vp run` and direct `node` invocations no longer busts cached test groups.
-
-## 2026-11-28 — Child chats nest under their parent in the sidebar
-
-- On web and desktop, click the child count beside a chat’s title, or press Right Arrow on its row, to see its side chats, subagents and delegated tasks. Children appear newest first and can have children of their own. The sidebar remembers which chats you expanded.
-- Opening a child chat expands the chats above it and highlights its row. A side chat opens beside its parent. Subagents a provider runs on its own, such as Claude's Task tool, stay in the parent's **Agents** list, and archived child chats stay out of the tree.
-- The **Settled** count stays the same when you expand a chat whose older delegated task runs on another machine.
 
 ## 2026-11-28 — Usage from scheduled runs, agent launches and linked machines is charged to the work that caused it
 

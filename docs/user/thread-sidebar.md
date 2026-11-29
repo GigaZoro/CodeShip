@@ -796,10 +796,11 @@ that started side chats, subagents or delegated tasks shows how many next to its
 count, or press Right Arrow on the row, to list them underneath it, and Left Arrow to fold them
 away. Opening one of them unfolds the chats above it. Subagents a provider runs on its own, such as
 Claude's Task tool, are listed only in **Agents**.
-On mobile, open a subagent from its conversation card or **Agents**. On iOS
-layouts with an inspector, its thread opens beside the parent. Maximize it to
-fill the screen; close the full-screen view to return to the parent and inspector.
-Stop on a thread also stops the subagents it delegated to.
+On mobile, tap the child count on a thread row in the home list or tablet navigation sidebar to
+expand its side chats, subagents, and delegated tasks underneath it, or open a subagent from its
+conversation card or **Agents**. On iOS layouts with an inspector, its thread opens beside the
+parent. Maximize it to fill the screen; close the full-screen view to return to the parent and
+inspector. Stop on a thread also stops the subagents it delegated to.
 
 Subagent threads started by the agent can't take messages; message the parent
 thread instead. When such a subagent needs an approval or an answer, the parent
