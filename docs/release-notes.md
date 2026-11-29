@@ -1,3 +1,32 @@
+## 2026-11-29 — Always-on witness for one-machine scheduled tasks
+
+- A project's machine order for **One machine** scheduled tasks can name an **Always-on witness** (web Settings, or `machineWitness` in `schedule_task`). Its vote counts twice and breaks ties, so with an always-on server and two machines that go off together, the server runs each time on its own, and a task that leaves the server out still runs on whichever other machine is up and reaches the server. Mobile shows the witness in the order. Saving a witness, or adding a machine under one, is refused until each machine new to it is confirmed to run this version; a machine that joins the order and brings in other linked machines clears the witness.
+
+## 2026-11-29 — Speculative Windows check frees the main lease on rebased landings
+
+- Maintainers: `landing-turn.cjs land` now dispatches the Windows `check:changed` for its speculative tip alongside the speculative local check while it waits for the turn. Under the turn, a speculative pass for the same tree and base stands in for a new Windows dispatch, so a rebased landing no longer holds the main lease while a cold `windows-2025` runner runs; without such a pass it still runs the Windows check under the turn. The landing record gains a `speculativeWindowsCheck` phase.
+- Maintainers: the temporary Windows-check ref push now retries up to three times with a short pause, since GitHub now and then refuses a new ref with a bare "(failed)" and accepts the same push moments later; one such refusal had failed a landing after its full local check.
+
+## 2026-11-29 — Finished chats an agent started settle on their own
+
+- A chat that another chat's agent launched now settles automatically once its run succeeds and nothing is pending, as scheduled-task chats already did. The chat it came from is recorded, and the launch shows in that chat's run.
+- A message you type in such a chat claims it, so it stays active. Messages the server sends for you (recoveries after a network or usage-limit stop, scheduled prompts) and imported messages do not claim it.
+- These chats now also stay active while a restore failed, a scheduled task will post in them again, or a chat they launched is still in your active list. The check runs again at the moment of settling.
+- The setting is now **Auto-settle finished threads an agent started** under **Settings → Threads → Auto-settle**.
+
+## 2026-11-29 — macOS updates are published again
+
+- The macOS build of 2026.1129.1 still failed its signing check: signing rewrites the native modules the app keeps outside its archive, and the check compared them to their unsigned bytes. Those files are already checked on disk, where a signed program is accepted only if it stays a program, so the archive now records only that they stay unpacked. Mac updates publish again with the next release.
+
+## 2026-11-29 — Landing-turn changes can land again, and landings record how long they hold the turn
+
+- Maintainers: the landing-turn tests pass on Windows again, so changes to `.github/scripts/landing-turn.cjs` clear the Windows check every landing runs before it pushes to `main`. Test fixtures now copy the lander's scripts together with every file they require, including the Windows process-tree script, and the tests' signal server no longer fails when Windows resets a waiting process's connection as a landing ends its process tree.
+- Each landing record in `landings.jsonl` now carries a `leaseHold` phase: how long the landing held main's turn, from taking it until the work under it ended.
+
+## 2026-11-29 — Antigravity turns that already answered no longer fail as stalled
+
+- Antigravity sometimes keeps a request open after it has written its final answer and ignores cancel. After 10 minutes the turn failed with "model request stalled with no stream progress" even though the answer was shown. When Antigravity's own session log shows a finished reply with no tool call left, the turn now completes, the stuck Antigravity process is stopped at once, and the next turn starts a fresh one. A stall without a finished reply, or one where Antigravity still runs a background command or subagent, still cancels and retries as before.
+
 ## 2026-11-29 — Windows desktop releases build their verification scripts again
 
 - The Windows release job failed to bundle its post-build verification script after the installer-file check started loading electron-builder's helpers, because the bundler followed that import into a package it cannot resolve. The check now loads those helpers only when it runs, and a test bundles every verification script the release builds, so this fails before main instead of in the release.

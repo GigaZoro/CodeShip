@@ -37,6 +37,7 @@ const layerNoPeersRan = Layer.mock(SharedTaskPeerCheck.SharedTaskPeerCheck)({
       otherVersion: [],
     }),
   claim: () => Effect.succeed({ answered: [], unchecked: [] }),
+  unconfirmedWitnessSupport: () => Effect.succeed([]),
 });
 
 /** A run condition that always finds work, so a task with one runs as it would without. */

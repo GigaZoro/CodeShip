@@ -3351,6 +3351,143 @@ it.effect("thread.auto-settle rechecks the parent task inside the commit transac
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("thread.auto-settle of an agent-started chat rechecks its clean finish at commit", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const launcherThreadId = ThreadId.make("thread:agent-started-launcher");
+    const launchedThreadId = ThreadId.make("thread:agent-started-launched");
+    const createdAt = yield* DateTime.now;
+
+    const writeThread = (threadId: ThreadId, launchedFrom: ThreadId) =>
+      eventSink.write({
+        events: [
+          {
+            id: EventId.make(`event:agent-started-create:${threadId}`),
+            type: "thread.created",
+            threadId,
+            occurredAt: createdAt,
+            payload: {
+              createdBy: "agent",
+              creationSource: "mcp",
+              id: threadId,
+              projectId: ProjectId.make("project:agent-started"),
+              title: threadId,
+              providerInstanceId: instanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+              forkedFrom: null,
+              launchedFrom: { threadId: launchedFrom },
+              createdAt,
+              updatedAt: createdAt,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          },
+        ],
+      });
+    const writeRun = (threadId: ThreadId, ordinal: number, status: "completed" | "failed") => {
+      const runId = RunId.make(`run:${threadId}:${ordinal}`);
+      return eventSink.write({
+        events: [
+          {
+            id: EventId.make(`event:agent-started-run:${runId}`),
+            type: "run.created",
+            threadId,
+            occurredAt: createdAt,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal,
+              providerInstanceId: instanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`message:${runId}`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status,
+              requestedAt: createdAt,
+              startedAt: createdAt,
+              completedAt: createdAt,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+        ],
+      });
+    };
+    yield* writeThread(launcherThreadId, ThreadId.make("thread:agent-started-origin"));
+    yield* writeRun(launcherThreadId, 1, "completed");
+    yield* writeThread(launchedThreadId, launcherThreadId);
+    const snapshotAt = (yield* projections.getThread(launcherThreadId)).updatedAt;
+    const settle = (name: string) =>
+      orchestrator.dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make(`agent-started-settle:${name}`),
+        threadId: launcherThreadId,
+        snapshotAt,
+        settledAt: createdAt,
+        agentStarted: true,
+      });
+
+    // The chat it launched finishes but stays active, without touching the launcher's own record.
+    yield* writeRun(launchedThreadId, 1, "completed");
+    const held = yield* settle("held").pipe(Effect.flip);
+    assert.instanceOf(held, Orchestrator.OrchestratorDispatchError);
+    assert.isNull((yield* projections.getThread(launcherThreadId)).settledOverride);
+
+    yield* orchestrator.dispatch({
+      type: "thread.settle",
+      commandId: CommandId.make("agent-started-settle:launched"),
+      threadId: launchedThreadId,
+    });
+    yield* settle("clean");
+    assert.equal((yield* projections.getThread(launcherThreadId)).settledOverride, "settled");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("thread.create keeps launchedFrom only for an agent's own launch", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const launchedFrom = { threadId: ThreadId.make("thread:launch-origin") };
+    const create = (name: string, createdBy: "user" | "agent") =>
+      orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create-launched:${name}`),
+        threadId: ThreadId.make(`thread:launched:${name}`),
+        projectId: ProjectId.make("project:launched"),
+        title: name,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy,
+        creationSource: createdBy === "agent" ? "mcp" : "web",
+        launchedFrom,
+      });
+    yield* create("user", "user");
+    yield* create("agent", "agent");
+    assert.isUndefined(
+      (yield* projections.getThread(ThreadId.make("thread:launched:user"))).launchedFrom,
+    );
+    assert.deepEqual(
+      (yield* projections.getThread(ThreadId.make("thread:launched:agent"))).launchedFrom,
+      launchedFrom,
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("dispatch records the command outcome and its duration", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

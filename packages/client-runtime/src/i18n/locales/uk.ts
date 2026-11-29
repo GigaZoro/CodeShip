@@ -1898,6 +1898,7 @@ const catalog: MessageCatalog = {
   "{pool} {window}: {percent}% left": "{pool} {window}: залишилося {percent}%",
   "{position} of {size}": "{position} з {size}",
   "{position} of {total}": "{position} з {total}",
+  "{position}. {machine} (always-on witness)": "{position}. {machine} (постійний свідок)",
   "{preview}, signed in": "{preview}, вхід виконано",
   "{preview}, tool call failed": "{preview}, виклик інструмента не вдався",
   "{problem} The last version that did keeps running.":
@@ -2944,6 +2945,7 @@ const catalog: MessageCatalog = {
     "Також призупиняє фонові перевірки, коли хост або клієнт працює від батареї.",
   Always: "Завжди",
   "Always allow this session": "Завжди дозволяти в цій сесії",
+  "Always-on witness": "Постійний свідок",
   Amber: "Бурштиновий",
   Amount: "Кількість",
   "An accessibility call": "Рішення щодо доступності",
@@ -3437,8 +3439,9 @@ const catalog: MessageCatalog = {
   "auto-settle": "автозавершення",
   "Auto-settle": "Автозавершення",
   "Auto-settle behavior": "Поведінка автозавершення",
-  "Auto-settle completed scheduled threads": "Автоматично завершувати виконані чати за розкладом",
   "Auto-settle defaults differ": "Типові значення автозавершення відрізняються",
+  "Auto-settle finished threads an agent started":
+    "Автоматично завершувати виконані чати, запущені агентом",
   "Auto-settle inactive threads": "Автоматично завершувати неактивні чати",
   "Auto-settle merged threads": "Автоматично завершувати злиті чати",
   "auto-settle on merge": "автозавершення після злиття",
@@ -9159,6 +9162,8 @@ const catalog: MessageCatalog = {
   "Its usage limit still holds it until about {time}.":
     "Ліміт використання все ще блокує його приблизно до {time}.",
   "its version is no longer registered": "цю версію більше не зареєстровано",
+  "Its vote counts twice and breaks ties, so with three machines the task still runs while both of the others are off. It also votes for tasks that leave it out, without running them. It can be set once every machine in the order runs this version.":
+    "Його голос рахується двічі й вирішує нічию, тож із трьома машинами завдання виконується, навіть коли обидві інші вимкнені. Він також голосує за завдання, що його виключають, але не виконує їх. Його можна задати, коли всі машини в порядку працюють на цій версії.",
   "Its workflows show again when it reconnects. Pick another environment to see its runs.":
     "Робочі процеси знову з’являться після відновлення з’єднання. Виберіть інше середовище, щоб переглянути його запуски.",
   "Its worktree could not be checked for changes that are not merged yet.":
@@ -14690,8 +14695,8 @@ const catalog: MessageCatalog = {
   },
   "Settle finished threads": "Завершити готові чати",
   "Settle thread": "Завершити чат",
-  "Settle threads started by a scheduled task when they finish and have no pending work.":
-    "Завершувати чати, запущені за розкладом, після виконання, якщо не залишилося незавершених дій.",
+  "Settle threads a scheduled task or another chat started once they finish cleanly with nothing pending. Writing in one keeps it active.":
+    "Завершувати чати, запущені за розкладом або іншим чатом, коли вони успішно виконані й нічого не очікують. Якщо ви напишете в такому чаті, він залишиться активним.",
   Settled: "Завершені",
   "Settled {count}": {
     one: "Завершено {count} чат",

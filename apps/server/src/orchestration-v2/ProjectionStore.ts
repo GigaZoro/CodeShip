@@ -329,8 +329,13 @@ export type ProjectionSettlementCandidate = Pick<
   | "pendingBackgroundTasks"
   | "pendingGuestMessageCount"
 > &
-  Pick<OrchestrationV2AppThread, "lastSnoozeWakeAt"> & {
+  Pick<
+    OrchestrationV2AppThread,
+    "lastSnoozeWakeAt" | "launchedFrom" | "delegatedFrom" | "rollbackFailure"
+  > & {
     readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
+    /** A person typed a message in a client; imports and server or scheduled prompts do not count. */
+    readonly hasPersonWrittenMessage: boolean;
     readonly startedByScheduledTask: boolean;
     readonly hasPendingScheduledWork: boolean;
     /** The parent's worktree, which a subagent or side chat working in it leaves to the parent. */
@@ -343,6 +348,10 @@ export type ProjectionSettlementCandidate = Pick<
     readonly parentResultKey: string | null;
     /** Latest user or MCP agent message; automatic server and provider wakes are excluded. */
     readonly latestResumingMessageAt: DateTime.Utc | null;
+    /** An enabled scheduled task will post into this thread again. */
+    readonly hasScheduledFollowUp: boolean;
+    /** A chat this thread launched is still unsettled, so it still shows among active chats. */
+    readonly hasActiveLaunchedChat: boolean;
   };
 
 /** What a subagent's automatic settle saw of its parent's task when it was decided. */
@@ -936,10 +945,6 @@ export interface ProjectionStoreV2Shape {
   readonly getSettlementCandidates: (
     threadId?: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ProjectionSettlementCandidate>, ProjectionStoreV2Error>;
-  /** Whether the user wrote in the thread; agents' messages and scheduled tasks' prompts do not count. */
-  readonly hasUserWrittenMessage: (
-    threadId: ThreadId,
-  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   /** Whether the thread has any non-queued run whose demandId differs from the given demandId. */
   readonly hasOtherRunDemand: (
     threadId: ThreadId,
@@ -1709,6 +1714,7 @@ type SettlementThreadRow = Pick<
 > & {
   readonly latest_resuming_message_at: string | null;
   readonly started_by_scheduled_task: number | null;
+  readonly has_person_written_message: number;
   readonly has_pending_scheduled_work: number;
   readonly parent_worktree_path: string | null;
   readonly parent_result_at: string | null;
@@ -2411,6 +2417,9 @@ export function threadShellFromProjection(
     ...(projection.thread.workflowRun === undefined
       ? {}
       : { workflowRun: projection.thread.workflowRun }),
+    ...(projection.thread.launchedFrom === undefined
+      ? {}
+      : { launchedFrom: projection.thread.launchedFrom }),
     latestRunId: latestRun?.id ?? null,
     latestRunRequestedAt: latestRun?.requestedAt ?? null,
     latestRunStartedAt: latestRun?.startedAt ?? null,
@@ -2751,6 +2760,9 @@ function shellFromState(input: {
     ...(input.state.thread.workflowRun === undefined
       ? {}
       : { workflowRun: input.state.thread.workflowRun }),
+    ...(input.state.thread.launchedFrom === undefined
+      ? {}
+      : { launchedFrom: input.state.thread.launchedFrom }),
     latestRunId: input.state.latestRunId,
     latestRunRequestedAt: input.state.latestRunRequestedAt,
     latestRunStartedAt: input.state.latestRunStartedAt,
@@ -10521,6 +10533,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_authored_message_at,
+              -- Mirrors typedByPersonInClient: server recoveries, reviews and answers carry createdBy
+              -- user too, and a scheduled run's prompt carries its task's creator.
+              EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_messages message
+                WHERE message.thread_id = t.thread_id AND message.role = 'user'
+                  AND json_extract(message.payload_json, '$.createdBy') = 'user'
+                  AND json_extract(message.payload_json, '$.creationSource') IN ('web', 'mobile')
+                  AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
+              ) AS has_person_written_message,
               (
                 SELECT json_type(message.payload_json, '$.scheduledTaskId') IS 'text'
                   OR message.message_id GLOB 'scheduled-task-message:*'
@@ -10618,6 +10639,25 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           `;
             if (rows.length === 0) return [];
             const threadIds = rows.map((row) => ThreadId.make(row.thread_id));
+            const followUpThreadIds = new Set(
+              (yield* sql<{ readonly thread_id: string }>`
+                SELECT DISTINCT thread_id FROM scheduled_tasks
+                WHERE enabled = 1 AND next_run_at IS NOT NULL
+                  AND ${threadId === undefined ? sql`thread_id IS NOT NULL` : sql`thread_id = ${threadId}`}
+              `).map((row) => row.thread_id),
+            );
+            // The first two terms match orchestration_v2_projection_threads_launched_from_idx.
+            const activeLauncherIds = new Set(
+              (yield* sql<{ readonly launcher_id: string }>`
+                SELECT DISTINCT CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.launchedFrom.threadId') END AS launcher_id
+                FROM orchestration_v2_projection_threads child
+                WHERE child.deleted_at IS NULL
+                  AND CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.launchedFrom.threadId') END IS NOT NULL
+                  ${threadId === undefined ? sql`` : sql`AND CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.launchedFrom.threadId') END = ${threadId}`}
+                  AND json_extract(child.payload_json, '$.archivedAt') IS NULL
+                  AND json_extract(child.payload_json, '$.settledOverride') IS NOT 'settled'
+              `).map((row) => row.launcher_id),
+            );
             const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
               yield* pendingBackgroundDataByThreadId({
                 providerThreadRows: yield* selectShellProviderThreadRows(threadIds),
@@ -10662,6 +10702,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     row.latest_user_authored_message_at === null
                       ? null
                       : DateTime.makeUnsafe(row.latest_user_authored_message_at),
+                  hasPersonWrittenMessage: row.has_person_written_message === 1,
                   startedByScheduledTask: row.started_by_scheduled_task === 1,
                   hasPendingScheduledWork: row.has_pending_scheduled_work === 1,
                   parentWorktreePath: row.parent_worktree_path,
@@ -10674,6 +10715,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     row.parent_result_task_id === null || row.parent_result_text === null
                       ? null
                       : `${row.parent_result_task_id}:${row.parent_result_at ?? ""}:${row.parent_result_text.length}:${Hash.string(row.parent_result_text)}`,
+                  hasScheduledFollowUp: followUpThreadIds.has(row.thread_id),
+                  hasActiveLaunchedChat: activeLauncherIds.has(row.thread_id),
                   activityRunStatus: null,
                   activityRunStartedAt: null,
                   pendingRuntimeRequest: null,
@@ -10692,22 +10735,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           }),
         )
         .pipe(Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })));
-
-    // Mirrors the orchestrator's sentByUserFromClient: server recoveries, reviews and answers carry
-    // createdBy user too, and a scheduled run's prompt carries its task's creator.
-    const hasUserWrittenMessage: ProjectionStoreV2Shape["hasUserWrittenMessage"] = (threadId) =>
-      sql<{ readonly written: number }>`
-        SELECT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_messages message
-          WHERE message.thread_id = ${threadId} AND message.role = 'user'
-            AND json_extract(message.payload_json, '$.createdBy') = 'user'
-            AND json_extract(message.payload_json, '$.creationSource') IN ('web', 'mobile')
-            AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
-        ) AS written
-      `.pipe(
-        Effect.map((rows) => rows[0]?.written === 1),
-        Effect.mapError(controlReadError(threadId)),
-      );
 
     const hasOtherRunDemand: ProjectionStoreV2Shape["hasOtherRunDemand"] = (threadId, demandId) =>
       sql<{ readonly has_other: number }>`
@@ -11841,7 +11868,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThread: readOnReader(getThread),
       findThread: readOnReader(findThread),
       getSettlementCandidates: readOnReader(getSettlementCandidates),
-      hasUserWrittenMessage: readOnReader(hasUserWrittenMessage),
       hasOtherRunDemand: readOnReader(hasOtherRunDemand),
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
       getThreadTitles: readOnReader(getThreadTitles),

@@ -29,7 +29,7 @@ const {
     validateRemoteHost,
   },
 } = require("./landing-turn.cjs");
-const { running, setup } = require("./landing-turn.testkit.cjs");
+const { copyLanderScripts, running, setup } = require("./landing-turn.testkit.cjs");
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- plain CommonJS node:test script
 const POSIX_ONLY = { skip: process.platform === "win32" };
@@ -820,21 +820,7 @@ test(
     try {
       // Seed origin with the real landing scripts so the remote temp worktree runs them.
       const seed = clone("seed-scripts");
-      const scriptsTarget = path.join(seed, ".github", "scripts");
-      fs.mkdirSync(scriptsTarget, { recursive: true });
-      for (const file of [
-        "landing-turn.cjs",
-        "landing-record.cjs",
-        "bounded-git.cjs",
-        "lease-queue.cjs",
-        "git-history.cjs",
-        "process-tree.cjs",
-        "release-notes.cjs",
-        "check-changed-receipt.cjs",
-        "windows-check.cjs",
-      ]) {
-        fs.copyFileSync(path.join(__dirname, file), path.join(scriptsTarget, file));
-      }
+      copyLanderScripts(seed);
       git(seed, "add", ".");
       git(seed, "commit", "-qm", "add landing scripts");
       git(seed, "push", "-q", "origin", "HEAD:main");

@@ -65,7 +65,7 @@ it("stamps authoritative provenance on commands that create threads or messages"
     interactionMode: "default",
     branch: null,
     worktreePath: null,
-    // A client cannot claim a linked environment's origin, or a parent there.
+    // A client cannot claim a linked environment's origin, a parent there, or a launching chat.
     linkOrigin: { sessionId: "forged", label: "Somewhere else" },
     delegatedFrom: {
       environmentId: EnvironmentId.make("environment:elsewhere"),
@@ -85,6 +85,7 @@ it("stamps authoritative provenance on commands that create threads or messages"
       workflow: "fix",
       step: "write",
     },
+    launchedFrom: { threadId: ThreadId.make("thread:forged-launcher") },
   };
 
   const stamped = ThreadManagementService.withCreationProvenance(command, {
@@ -99,6 +100,7 @@ it("stamps authoritative provenance on commands that create threads or messages"
   expect(stamped).not.toHaveProperty("delegatedFrom");
   expect(stamped).not.toHaveProperty("initialMessage");
   expect(stamped).not.toHaveProperty("workflowRun");
+  expect(stamped).not.toHaveProperty("launchedFrom");
 });
 
 const layerReceiptsTest = CommandReceiptStore.layer.pipe(

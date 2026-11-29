@@ -5,6 +5,7 @@ import {
   compareScheduledTaskSharedRevisions,
   defaultScheduledTaskMachineOrder,
   repositoryGroupingKeyOf,
+  scheduledTaskMachineOrderWitness,
   scheduledTaskSharedProjectKey,
   type EnvironmentId,
   type RepositoryKeyed,
@@ -234,6 +235,22 @@ export function projectMachineOrderSubject(projectKey: string) {
   return `order:${projectKey}`;
 }
 
+// A machine before witnesses passes an order on without its witness, so at the same revision the
+// copy that has one wins.
+function supersedesMachineOrder(
+  order: ScheduledTaskProjectMachineOrder,
+  current: ScheduledTaskProjectMachineOrder | null | undefined,
+) {
+  if (!current) return true;
+  const compare = compareScheduledTaskSharedRevisions(order.revision, current.revision);
+  return (
+    compare > 0 ||
+    (compare === 0 &&
+      scheduledTaskMachineOrderWitness(order) !== null &&
+      scheduledTaskMachineOrderWitness(current) === null)
+  );
+}
+
 function planProjectMachineOrders(
   snapshots: ReadonlyArray<SharedScheduledTaskSnapshot>,
   ops: SharedScheduledTaskOp[],
@@ -242,18 +259,20 @@ function planProjectMachineOrders(
   for (const snapshot of snapshots) {
     for (const order of snapshot.projectMachineOrders ?? []) {
       const key = scheduledTaskSharedProjectKey(order.project);
-      const current = winners.get(key);
-      if (!current || compareScheduledTaskSharedRevisions(order.revision, current.revision) > 0) {
-        winners.set(key, order);
-      }
+      if (supersedesMachineOrder(order, winners.get(key))) winners.set(key, order);
     }
   }
   for (const [projectKey, winner] of winners) {
+    const witness = scheduledTaskMachineOrderWitness(winner);
     for (const snapshot of snapshots) {
       const own = (snapshot.projectMachineOrders ?? []).find(
         (order) => scheduledTaskSharedProjectKey(order.project) === projectKey,
       );
-      if (own && compareScheduledTaskSharedRevisions(own.revision, winner.revision) >= 0) continue;
+      const compare = own ? compareScheduledTaskSharedRevisions(own.revision, winner.revision) : -1;
+      // Null, not absent: a machine that stores witnesses but applied a copy without one.
+      const completesWitness =
+        compare === 0 && witness !== null && own?.witnessEnvironmentId === null;
+      if (compare > 0 || (compare === 0 && !completesWitness)) continue;
       const holdsTask = snapshot.tasks.some(
         (task) =>
           task.shared != null && scheduledTaskSharedProjectKey(task.shared.project) === projectKey,
@@ -263,7 +282,7 @@ function planProjectMachineOrders(
         environmentId: snapshot.environmentId,
         subject: projectMachineOrderSubject(projectKey),
         input: { type: "projectMachineOrder", order: winner },
-        key: `${snapshot.environmentId}:order:${projectKey}:${winner.revision.at}:${winner.revision.environmentId}`,
+        key: `${snapshot.environmentId}:order:${projectKey}:${winner.revision.at}:${winner.revision.environmentId}${completesWitness ? ":witness" : ""}`,
       });
     }
   }
@@ -404,11 +423,14 @@ export function sharedUpsertField(options: {
   readonly excludedEnvironmentIds: ReadonlyArray<EnvironmentId>;
   readonly runOn?: ScheduledTaskSharedRunOn;
   readonly machineOrder?: ReadonlyArray<EnvironmentId>;
+  /** Null clears the project's witness; omitted keeps it. */
+  readonly witnessEnvironmentId?: EnvironmentId | null;
 }): {
   readonly shared?: {
     readonly excludedEnvironmentIds: ReadonlyArray<EnvironmentId>;
     readonly runOn?: ScheduledTaskSharedRunOn;
     readonly machineOrder?: ReadonlyArray<EnvironmentId>;
+    readonly witnessEnvironmentId?: EnvironmentId | null;
   } | null;
 } {
   if (!options.supported) return {};
@@ -419,6 +441,9 @@ export function sharedUpsertField(options: {
         ...(options.runOn ? { runOn: options.runOn } : {}),
         ...(options.runOn === "one" && options.machineOrder
           ? { machineOrder: options.machineOrder }
+          : {}),
+        ...(options.runOn === "one" && options.witnessEnvironmentId !== undefined
+          ? { witnessEnvironmentId: options.witnessEnvironmentId }
           : {}),
       },
     };
@@ -438,9 +463,7 @@ export function newestProjectMachineOrder(
   for (const list of lists) {
     for (const order of list.projectMachineOrders ?? []) {
       if (scheduledTaskSharedProjectKey(order.project) !== key) continue;
-      if (!best || compareScheduledTaskSharedRevisions(order.revision, best.revision) > 0) {
-        best = order;
-      }
+      if (supersedesMachineOrder(order, best)) best = order;
     }
   }
   return best;
@@ -502,6 +525,29 @@ export function mergeMachineOrder(
   return [...visible, ...stored.filter((id) => !visible.includes(id))];
 }
 
+/**
+ * The machine order an editor saves: the user's reordering merged with machines not shown, the
+ * order a project without one starts with, or the stored order with a chosen witness it lacks.
+ * Undefined keeps the stored order as it is.
+ */
+export function machineOrderToSave(options: {
+  /** What the editor shows. */
+  readonly visible: ReadonlyArray<EnvironmentId>;
+  /** The order as the user reordered it; null when they did not. */
+  readonly edited: ReadonlyArray<EnvironmentId> | null;
+  /** The project's stored order; null when it has none. */
+  readonly stored: ReadonlyArray<EnvironmentId> | null;
+  /** A witness the user chose; null when they did not, or chose none. */
+  readonly witness: EnvironmentId | null;
+}): ReadonlyArray<EnvironmentId> | undefined {
+  if (options.edited !== null || options.stored === null) {
+    return mergeMachineOrder(options.visible, options.stored ?? []);
+  }
+  return options.witness !== null && !options.stored.includes(options.witness)
+    ? [...options.stored, options.witness]
+    : undefined;
+}
+
 export interface OneMachineLinkWarning {
   readonly kind: "checkerLinksOff" | "noLink" | "expired" | "targetLinksOff";
   /** The machine that has to ask. */
@@ -525,12 +571,19 @@ export function oneMachineLinkWarnings(
   snapshots: ReadonlyArray<SharedScheduledTaskSnapshot>,
   order: ReadonlyArray<EnvironmentId>,
   now: number,
+  /** The order's witness, which every runner asks for its vote, wherever it ranks. */
+  witness: EnvironmentId | null = null,
 ): ReadonlyArray<OneMachineLinkWarning> {
   const byId = new Map(snapshots.map((snapshot) => [snapshot.environmentId, snapshot.peerLinks]));
   const warnings: OneMachineLinkWarning[] = [];
   for (const [rank, checker] of order.entries()) {
     const own = byId.get(checker);
-    for (const target of order.slice(0, rank)) {
+    const ahead = order.slice(0, rank);
+    const targets =
+      witness === null || witness === checker || ahead.includes(witness)
+        ? ahead
+        : [...ahead, witness];
+    for (const target of targets) {
       if (own) {
         const link = own.links.find((entry) => entry.environmentId === target);
         if (!own.enabled) warnings.push({ kind: "checkerLinksOff", checker, target });

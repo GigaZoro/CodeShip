@@ -312,7 +312,7 @@ export type RepoCapExemption = typeof RepoCapExemption.Type;
  * How this build checks, claims and settles one-machine occurrences. Machines that follow different
  * ones can each decide the occurrence is theirs, so raise it with any change to that protocol.
  */
-export const SCHEDULED_TASK_CLAIM_PROTOCOL = 1;
+export const SCHEDULED_TASK_CLAIM_PROTOCOL = 2;
 
 export const DEFAULT_RUN_CONDITION_TIMEOUT_SECONDS = 60;
 export const MAX_RUN_CONDITION_TIMEOUT_SECONDS = 600;
@@ -578,9 +578,27 @@ export type ScheduledTaskSharing = typeof ScheduledTaskSharing.Type;
 export const ScheduledTaskProjectMachineOrder = Schema.Struct({
   project: ScheduledTaskSharedProject,
   order: Schema.Array(EnvironmentId),
+  /**
+   * A machine in `order` whose claim copy counts twice and breaks ties, so in an order of up to
+   * three machines it alone, or any one other member with it, decides who holds an occurrence. It
+   * counts even for tasks that exclude it, though it never runs those. Null: none; absent: written
+   * by a machine before witnesses.
+   */
+  witnessEnvironmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
   revision: ScheduledTaskSharedRevision,
 });
 export type ScheduledTaskProjectMachineOrder = typeof ScheduledTaskProjectMachineOrder.Type;
+
+/** The order's witness, only while the order names it; null: none. */
+export function scheduledTaskMachineOrderWitness(
+  order:
+    | Pick<ScheduledTaskProjectMachineOrder, "order" | "witnessEnvironmentId">
+    | null
+    | undefined,
+): EnvironmentId | null {
+  const witness = order?.witnessEnvironmentId;
+  return witness != null && order?.order.includes(witness) === true ? witness : null;
+}
 
 /** How this machine last settled an occurrence of a one-machine task. */
 export const ScheduledTaskOneMachineDecision = Schema.Struct({
@@ -920,6 +938,10 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
           description:
             "Sets the machine order of the task's project, for all its one-machine tasks.",
         }),
+        witnessEnvironmentId: Schema.optional(Schema.NullOr(EnvironmentId)).annotate({
+          description:
+            "Sets the always-on witness of the project's machine order, a machine in it. Null clears it; omitted keeps it.",
+        }),
       }),
     ),
   ).annotate({
@@ -1209,6 +1231,8 @@ export class ScheduledTaskError extends Schema.TaggedError<ScheduledTaskError>()
   {
     message: Schema.String,
     taskId: Schema.optional(ScheduledTaskId),
+    /** A save refused for its witness, which the caller can fix in what it sends. */
+    reason: Schema.optional(Schema.Literals(["witness_not_in_order", "witness_unconfirmed"])),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}

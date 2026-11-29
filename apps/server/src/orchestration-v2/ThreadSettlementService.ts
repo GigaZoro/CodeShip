@@ -51,6 +51,10 @@ import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
+import {
+  agentStartedSettlementBlockers,
+  type AgentStartedSettlementThread,
+} from "./agentStartedSettlement.ts";
 import { withGitSpawnBudget } from "../vcs/GitSpawnBudget.ts";
 
 export interface SettlementPullRequest {
@@ -207,7 +211,12 @@ export function dropExpiredHolds<K>(holds: Map<K, number>, nowMs: number): void 
 }
 
 /** The fields the inactivity and pull request rules read; delegated children add their parent's. */
-type ScheduledSettlementFields = "startedByScheduledTask" | "hasPendingScheduledWork";
+type AgentStartedOnlyFields =
+  | "hasPersonWrittenMessage"
+  | "startedByScheduledTask"
+  | "hasPendingScheduledWork"
+  | "hasScheduledFollowUp"
+  | "hasActiveLaunchedChat";
 type SettlementRuleThread = Omit<
   ProjectionStore.ProjectionSettlementCandidate,
   | "parentWorktreePath"
@@ -215,7 +224,7 @@ type SettlementRuleThread = Omit<
   | "parentDone"
   | "parentResultKey"
   | "latestUserAuthoredMessageAt"
-  | ScheduledSettlementFields
+  | AgentStartedOnlyFields
 >;
 
 export function isAutoSettlementCandidate(
@@ -308,13 +317,12 @@ function deliveredChildSettlementAt(
 }
 
 export function resolveAutoSettlementAt(input: {
-  readonly thread: SettlementRuleThread &
-    Partial<Pick<ProjectionStore.ProjectionSettlementCandidate, ScheduledSettlementFields>>;
+  readonly thread: SettlementRuleThread & AgentStartedSettlementThread;
   readonly pullRequest: SettlementPullRequest | null;
   readonly nowMs: number;
   readonly autoSettleAfterDays: number | null;
   readonly autoSettleOnMerge: boolean;
-  readonly autoSettleScheduledThreads?: boolean;
+  readonly autoSettleAgentStartedThreads?: boolean;
   readonly autoSettleLegacyRules?: boolean;
   readonly autoSettleKeepPullRequests?: boolean;
 }): DateTime.Utc | null {
@@ -352,11 +360,8 @@ export function resolveAutoSettlementAt(input: {
     thread.linkedPullRequest != null ||
     thread.branchPullRequest != null;
   if (
-    input.autoSettleScheduledThreads === true &&
-    thread.startedByScheduledTask &&
-    thread.lineage.parentThreadId === null &&
-    thread.status === "completed" &&
-    thread.hasPendingScheduledWork === false &&
+    input.autoSettleAgentStartedThreads === true &&
+    agentStartedSettlementBlockers(thread).length === 0 &&
     !hasOpenLink &&
     !(thread.pullRequests ?? []).some((link) => link.watch !== undefined) &&
     pullRequest?.state !== "open" &&
@@ -603,7 +608,7 @@ export const make = Effect.gen(function* () {
         ? "keep-for-delegator"
         : !opensPullRequests
           ? "keep-worktree-active"
-          : (yield* projections.hasUserWrittenMessage(thread.id))
+          : thread.hasPersonWrittenMessage
             ? "open-pull-request"
             : "keep-thread-active";
       return yield* checkUnmergedWork(thread, cwd, action, nowMs).pipe(
@@ -658,9 +663,7 @@ export const make = Effect.gen(function* () {
       (thread) =>
         (automaticSettlementEnabled ||
           isDelegatedAppThread(thread) ||
-          (thread.startedByScheduledTask &&
-            thread.status === "completed" &&
-            !thread.hasPendingScheduledWork &&
+          (agentStartedSettlementBlockers(thread).length === 0 &&
             resolveProjectSettings(settings, thread.projectId).settings
               .sidebarAutoSettleScheduledThreads)) &&
         isAutoSettlementCandidate(thread, nowMs),
@@ -679,6 +682,8 @@ export const make = Effect.gen(function* () {
         const settlesWithParent = subagent ? thread.parentDone : isDelegatedAppThread(thread);
         if (subagent && !settlesWithParent && deliveredAt === null) return null;
         let settledAt = deliveredAt;
+        // The command rechecks it, so a person writing in before the settle lands keeps the chat.
+        let agentStarted = false;
         if (!settlesWithParent) {
           // thread.auto-settle does not recheck settings, so read them per decision; reads are cached.
           const currentSettings = resolveProjectSettings(
@@ -691,11 +696,15 @@ export const make = Effect.gen(function* () {
             nowMs: decisionNowMs,
             autoSettleAfterDays: currentSettings.sidebarAutoSettleAfterDays,
             autoSettleOnMerge: currentSettings.sidebarAutoSettleOnMerge,
-            autoSettleScheduledThreads: currentSettings.sidebarAutoSettleScheduledThreads,
+            autoSettleAgentStartedThreads: currentSettings.sidebarAutoSettleScheduledThreads,
             autoSettleLegacyRules: automaticSettlementEnabled,
             autoSettleKeepPullRequests: currentSettings.sidebarAutoSettleKeepPullRequests,
           });
           if (settledAt === null) return thread;
+          agentStarted =
+            deliveredAt === null &&
+            currentSettings.sidebarAutoSettleScheduledThreads &&
+            agentStartedSettlementBlockers(thread).length === 0;
           if (
             !sharesParentWorktree(thread) &&
             !(yield* releasesUnmergedWork(
@@ -724,6 +733,7 @@ export const make = Effect.gen(function* () {
           ...(deliveredAt === null || settlesWithParent || thread.parentResultKey === null
             ? {}
             : { parentResultKey: thread.parentResultKey }),
+          ...(agentStarted ? { agentStarted: true as const } : {}),
         });
         return null;
       },
@@ -753,7 +763,7 @@ export const make = Effect.gen(function* () {
           nowMs,
           autoSettleAfterDays: projectSettings.sidebarAutoSettleAfterDays,
           autoSettleOnMerge: projectSettings.sidebarAutoSettleOnMerge,
-          autoSettleScheduledThreads: projectSettings.sidebarAutoSettleScheduledThreads,
+          autoSettleAgentStartedThreads: projectSettings.sidebarAutoSettleScheduledThreads,
           autoSettleLegacyRules: automaticSettlementEnabled,
           autoSettleKeepPullRequests: projectSettings.sidebarAutoSettleKeepPullRequests,
         });
@@ -867,7 +877,7 @@ export const make = Effect.gen(function* () {
             nowMs: DateTime.toEpochMillis(decisionNow),
             autoSettleAfterDays: settings.sidebarAutoSettleAfterDays,
             autoSettleOnMerge: settings.sidebarAutoSettleOnMerge,
-            autoSettleScheduledThreads: settings.sidebarAutoSettleScheduledThreads,
+            autoSettleAgentStartedThreads: settings.sidebarAutoSettleScheduledThreads,
             autoSettleLegacyRules: automaticSettlementEnabled,
             autoSettleKeepPullRequests: settings.sidebarAutoSettleKeepPullRequests,
           }) !== null

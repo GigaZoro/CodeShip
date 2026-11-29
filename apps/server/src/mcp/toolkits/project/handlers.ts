@@ -1,4 +1,10 @@
-import { CommandId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  MessageId,
+  ProjectId,
+  type RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type {
@@ -29,6 +35,7 @@ import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
+import { latestActiveRun } from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -63,6 +70,7 @@ import {
   assertTargetWithinLimits,
   type Caller,
   type CallerLimits,
+  dispatchFailure,
   newCommandId,
   readCaller,
   resolveProjectId,
@@ -419,6 +427,39 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
           forgetPlacement(input.commandId, entry);
       }),
   };
+});
+
+/**
+ * Shows the launched chat in the caller's timeline, as create_threads does. The record belongs to
+ * the caller's active run in the same project; a launch into another project or from outside a
+ * turn has no run to show it in.
+ */
+const recordLaunchedThread = Effect.fn("mcp.recordLaunchedThread")(function* (
+  context: Caller,
+  caller: OrchestrationV2ThreadShell,
+  launch: {
+    readonly commandId: CommandId;
+    readonly targetThreadId: ThreadId;
+    readonly targetProjectId: ProjectId;
+    readonly targetRunId: RunId | null;
+  },
+) {
+  if (launch.targetProjectId !== caller.projectId) return;
+  const callerRun = latestActiveRun(
+    yield* context.threads.getThreadRecords(caller.id, ["runs"]).pipe(Effect.mapError(unavailable)),
+  );
+  if (callerRun === undefined || callerRun.rootNodeId === null) return;
+  yield* context.threads
+    .dispatch({
+      type: "thread.created.record",
+      commandId: CommandId.make(`${launch.commandId}:record-launched-thread`),
+      parentThreadId: caller.id,
+      parentRunId: callerRun.id,
+      parentNodeId: callerRun.rootNodeId,
+      targetThreadId: launch.targetThreadId,
+      targetRunId: launch.targetRunId,
+    })
+    .pipe(Effect.mapError(dispatchFailure));
 });
 
 const access = Effect.gen(function* () {
@@ -902,6 +943,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 creationSource: "mcp",
                 ...(linkOrigin === undefined ? {} : { linkOrigin }),
                 ...(delegatedFrom === undefined ? {} : { delegatedFrom }),
+                ...(caller === undefined || delegatedFrom !== undefined
+                  ? {}
+                  : { launchedFrom: { threadId: caller.id } }),
                 ...(caller !== undefined ||
                 linkOrigin === undefined ||
                 input.workflowRun === undefined
@@ -950,6 +994,13 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         if (input.clientRequestId !== undefined)
           yield* checkKeyedLaunchTarget(context, limits, projectId, thread);
         const run = result.projection.runs.find((run) => run.userMessageId === messageId);
+        if (caller !== undefined && thread.launchedFrom?.threadId === caller.id)
+          yield* recordLaunchedThread(context, caller, {
+            commandId,
+            targetThreadId: thread.id,
+            targetProjectId: thread.projectId,
+            targetRunId: run?.id ?? null,
+          });
         return {
           threadId: thread.id,
           link: McpInvocationContext.threadLinkFor(scope, thread.id, thread.title),

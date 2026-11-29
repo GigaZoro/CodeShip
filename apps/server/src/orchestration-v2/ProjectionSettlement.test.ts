@@ -21,6 +21,7 @@ import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -353,6 +354,11 @@ it.effect(
             thread: {
               ...expected,
               latestResumingMessageAt: candidate.latestResumingMessageAt,
+              startedByScheduledTask: candidate.startedByScheduledTask,
+              hasPendingScheduledWork: candidate.hasPendingScheduledWork,
+              hasScheduledFollowUp: candidate.hasScheduledFollowUp,
+              hasActiveLaunchedChat: candidate.hasActiveLaunchedChat,
+              hasPersonWrittenMessage: candidate.hasPersonWrittenMessage,
             },
           }),
         );
@@ -419,7 +425,7 @@ it.effect("sql: the resuming message time counts MCP sends and ignores agent not
   }).pipe(Effect.provide(layerSql)),
 );
 
-it.effect("sql: only a message the user wrote counts as written in the thread", () =>
+it.effect("sql: only a message a person typed counts as written, and claims a scheduled chat", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const threadId = yield* createThread("scheduled-run");
@@ -429,12 +435,13 @@ it.effect("sql: only a message the user wrote counts as written in the thread", 
         OrchestrationV2ConversationMessage,
         "createdBy" | "creationSource" | "scheduledTaskId"
       >,
+      at = now,
     ) =>
       store.apply({
         id: EventId.make(`event:written:${id}`),
         type: "message.updated",
         threadId,
-        occurredAt: now,
+        occurredAt: at,
         payload: {
           ...origin,
           id: MessageId.make(`message:written:${id}`),
@@ -445,23 +452,42 @@ it.effect("sql: only a message the user wrote counts as written in the thread", 
           text: id,
           attachments: [],
           streaming: false,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: at,
+          updatedAt: at,
         },
       });
     // A scheduled run's prompt carries the creator and source of its task.
-    yield* message("prompt", {
-      createdBy: "user",
-      creationSource: "web",
-      scheduledTaskId: ScheduledTaskId.make("task"),
-    });
+    yield* message(
+      "prompt",
+      {
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId: ScheduledTaskId.make("task"),
+      },
+      DateTime.subtract(now, { minutes: 5 }),
+    );
     yield* message("agent", { createdBy: "agent", creationSource: "mcp" });
     // Recovering after a network or usage-limit stop sends "continue" as the user.
     yield* message("recovery", { createdBy: "user", creationSource: "server" });
-    assert.isFalse(yield* store.hasUserWrittenMessage(threadId));
+    yield* createRun(threadId);
+    const candidate = Effect.map(store.getSettlementCandidates(threadId), ([found]) => found!);
+    const settlesAsScheduled = Effect.map(candidate, (thread) =>
+      resolveAutoSettlementAt({
+        thread,
+        pullRequest: null,
+        nowMs: DateTime.toEpochMillis(DateTime.add(now, { hours: 1 })),
+        autoSettleAfterDays: null,
+        autoSettleOnMerge: false,
+        autoSettleAgentStartedThreads: true,
+      }),
+    );
+    assert.isFalse((yield* candidate).hasPersonWrittenMessage);
+    assert.isNotNull(yield* settlesAsScheduled);
 
+    // A person replying claims the scheduled run's chat.
     yield* message("typed", { createdBy: "user", creationSource: "mobile" });
-    assert.isTrue(yield* store.hasUserWrittenMessage(threadId));
+    assert.isTrue((yield* candidate).hasPersonWrittenMessage);
+    assert.isNull(yield* settlesAsScheduled);
   }).pipe(Effect.provide(layerSql)),
 );
 
@@ -858,5 +884,67 @@ it.effect("sql: a provider-native subagent with no run settles once its task end
       if (status === "running") assert.deepEqual(yield* ids(), [parent]);
     }
     assert.deepEqual(new Set(yield* ids()), new Set([parent, child]));
+  }).pipe(Effect.provide(layerSql)),
+);
+
+it.effect("sql: a scheduled follow-up or a launched chat still active holds its chat", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const launchedChild = Effect.fn(function* (
+      name: string,
+      overrides: Partial<OrchestrationV2AppThread>,
+    ) {
+      const launcherId = yield* createThread(`launcher-${name}`);
+      yield* createRun(launcherId);
+      const launchedId = yield* createThread(`launched-${name}`, {
+        launchedFrom: { threadId: launcherId },
+        ...overrides,
+      });
+      yield* createRun(launchedId, "completed");
+      return launcherId;
+    });
+    const launcherId = yield* launchedChild("active", {});
+    const settledLauncherId = yield* launchedChild("settled", {
+      settledOverride: "settled",
+      settledAt: old,
+    });
+    const archivedLauncherId = yield* launchedChild("archived", { archivedAt: old });
+    const deletedLauncherId = yield* launchedChild("deleted", { deletedAt: old });
+    const candidate = Effect.map(store.getSettlementCandidates(launcherId), ([found]) => found!);
+    assert.include(yield* candidate, {
+      hasScheduledFollowUp: false,
+      hasActiveLaunchedChat: true,
+    });
+    const all = new Map(
+      (yield* store.getSettlementCandidates()).map((thread) => [
+        thread.id,
+        thread.hasActiveLaunchedChat,
+      ]),
+    );
+    assert.deepEqual(
+      [launcherId, settledLauncherId, archivedLauncherId, deletedLauncherId].map((id) =>
+        all.get(id),
+      ),
+      [true, false, false, false],
+    );
+
+    const addTask = (taskId: string, enabled: number, nextRunAt: string | null) => sql`
+      INSERT INTO scheduled_tasks (
+        task_id, title, prompt, enabled, schedule_json, project_id, thread_id,
+        workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+        created_by, creation_source, created_at, updated_at, next_run_at, last_run_status,
+        run_count
+      ) VALUES (
+        ${taskId}, 'Task', 'Prompt', ${enabled}, '{}', 'project:settlement', ${launcherId},
+        '{}', '{}', 'full-access', 'default', 'user', 'web', ${DateTime.formatIso(old)},
+        ${DateTime.formatIso(old)}, ${nextRunAt}, 'never', 0
+      )
+    `;
+    yield* addTask("disabled", 0, DateTime.formatIso(now));
+    yield* addTask("finished", 1, null);
+    assert.isFalse((yield* candidate).hasScheduledFollowUp);
+    yield* addTask("due", 1, DateTime.formatIso(now));
+    assert.isTrue((yield* candidate).hasScheduledFollowUp);
   }).pipe(Effect.provide(layerSql)),
 );

@@ -261,9 +261,9 @@ export function AutoSettleSettingsRows(props: {
       <SettingsSection title={t("Auto-settle")}>
         <SettingsSwitchRow
           icon="clock"
-          label={t("Auto-settle completed scheduled threads")}
+          label={t("Auto-settle finished threads an agent started")}
           subtitle={t(
-            "Settle threads started by a scheduled task when they finish and have no pending work.",
+            "Settle threads a scheduled task or another chat started once they finish cleanly with nothing pending. Writing in one keeps it active.",
           )}
           value={referenceSettings.sidebarAutoSettleScheduledThreads}
           disabled={disabledFor("sidebarAutoSettleScheduledThreads")}

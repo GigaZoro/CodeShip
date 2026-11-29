@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
+const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 
@@ -409,6 +410,30 @@ test("a renewal origin does not answer keeps the turn, is reported once and is t
 
     assert.equal(git(origin, "for-each-ref", LEASE_REF), "", "kept the renewed lease");
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a signal whose waiting process is ended mid-wait resets its connection, as Windows does, and the signals go on", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "landing-turn-signals-"));
+  const heard = [];
+  const { promise: stalled, resolve: onStalled } = Promise.withResolvers();
+  const signals = await signalServer(root, (name, answer) => {
+    heard.push(name);
+    if (name === "stalled") onStalled();
+    else answer();
+  });
+  try {
+    const waiter = net.connect(signals.port, "127.0.0.1", () => waiter.write("stalled\n"));
+    await stalled;
+    waiter.resetAndDestroy();
+    await signals.idle();
+    const next = spawn(signals.command("next"), { shell: true, stdio: "ignore" });
+    const [code] = await new Promise((resolve) => next.once("exit", (...exit) => resolve(exit)));
+    assert.equal(code, 0, "the next signal was not answered");
+    assert.deepEqual(heard, ["stalled", "next"]);
+  } finally {
+    await signals.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

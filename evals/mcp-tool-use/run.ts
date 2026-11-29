@@ -3078,8 +3078,11 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     const requestOneMachine = save.oneMachine ?? update?.oneMachine;
     if ((save.oneMachine === true || save.excludedMachines !== undefined) && !requestShared)
       return failed("oneMachine and excludedMachines require a shared task.");
-    if (save.machineOrder !== undefined && (!requestShared || !requestOneMachine))
-      return failed("machineOrder requires a one-machine shared task.");
+    if (
+      (save.machineOrder !== undefined || save.machineWitness !== undefined) &&
+      (!requestShared || !requestOneMachine)
+    )
+      return failed("machineOrder and machineWitness require a one-machine shared task.");
     if (save.catchUpMissedRun !== undefined && schedule.type !== "fixed_time")
       return failed("catchUpMissedRun applies only to a fixed_time schedule.");
     if (bindingProblem) return failed(bindingProblem);
@@ -3129,6 +3132,11 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       ...(shared && oneMachine
         ? { machineOrder: save.machineOrder ?? stored?.machineOrder ?? [] }
         : {}),
+      ...(() => {
+        const witness =
+          save.machineWitness === undefined ? stored?.machineWitness : save.machineWitness;
+        return shared && oneMachine && witness != null ? { machineWitness: witness } : {};
+      })(),
       placement: save.placement ?? stored?.placement,
       group: save.group === undefined ? stored?.group : (save.group ?? undefined),
       delegateProviders: save.delegateProviders ?? stored?.delegateProviders,

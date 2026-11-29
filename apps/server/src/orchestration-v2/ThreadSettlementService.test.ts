@@ -1,4 +1,5 @@
 import {
+  CommandId,
   EnvironmentId,
   EventId,
   MessageId,
@@ -79,12 +80,15 @@ type SettlementShell = OrchestrationV2ThreadShell &
     ProjectionStore.ProjectionSettlementCandidate,
     | "latestUserAuthoredMessageAt"
     | "latestResumingMessageAt"
+    | "hasPersonWrittenMessage"
     | "startedByScheduledTask"
     | "hasPendingScheduledWork"
     | "parentWorktreePath"
     | "parentResultAt"
     | "parentDone"
     | "parentResultKey"
+    | "hasScheduledFollowUp"
+    | "hasActiveLaunchedChat"
   >;
 
 function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
@@ -126,12 +130,15 @@ function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
     latestUserMessageAt: null,
     latestUserAuthoredMessageAt: null,
     latestResumingMessageAt: overrides.latestUserMessageAt ?? null,
+    hasPersonWrittenMessage: (overrides.latestUserMessageAt ?? null) !== null,
     startedByScheduledTask: false,
     hasPendingScheduledWork: false,
     parentWorktreePath: null,
     parentResultAt: null,
     parentDone: false,
     parentResultKey: null,
+    hasScheduledFollowUp: false,
+    hasActiveLaunchedChat: false,
     createdAt: at(-30 * DAY_MS),
     updatedAt: at(-10 * DAY_MS),
     archivedAt: null,
@@ -263,42 +270,66 @@ describe("dropExpiredHolds", () => {
 });
 
 describe("resolveAutoSettlementAt", () => {
-  it("settles scheduled threads at completion only when the setting is on and work is clear", () => {
-    const thread = shell({
-      startedByScheduledTask: true,
-      status: "completed",
-      latestRunCompletedAt: at(-1),
-    });
-    const input = {
-      thread,
-      pullRequest: null,
-      nowMs: NOW_MS,
-      autoSettleAfterDays: null,
-      autoSettleOnMerge: false,
-      autoSettleScheduledThreads: true,
-    };
-    expect(ThreadSettlementService.resolveAutoSettlementAt(input)).toEqual(at(-1));
-    expect(
-      ThreadSettlementService.resolveAutoSettlementAt({
-        ...input,
-        autoSettleScheduledThreads: false,
-      }),
-    ).toBeNull();
-    for (const changes of [
-      { startedByScheduledTask: false },
-      { status: "failed" as const },
-      { hasPendingScheduledWork: true },
-      { pinnedAt: at(-10) },
-      { pullRequests: [persistedLink("open", at(-10))] },
-    ]) {
+  it.each([
+    ["a scheduled task", { startedByScheduledTask: true }],
+    ["another chat", { launchedFrom: { threadId: ThreadId.make("launcher") } }],
+  ])(
+    "settles a chat %s started at completion only when the setting is on and work is clear",
+    (_, starter) => {
+      const thread = shell({
+        ...starter,
+        status: "completed",
+        latestRunCompletedAt: at(-1),
+      });
+      const input = {
+        thread,
+        pullRequest: null,
+        nowMs: NOW_MS,
+        autoSettleAfterDays: null,
+        autoSettleOnMerge: false,
+        autoSettleAgentStartedThreads: true,
+      };
+      expect(ThreadSettlementService.resolveAutoSettlementAt(input)).toEqual(at(-1));
       expect(
         ThreadSettlementService.resolveAutoSettlementAt({
           ...input,
-          thread: { ...thread, ...changes },
+          autoSettleAgentStartedThreads: false,
         }),
       ).toBeNull();
-    }
-  });
+      for (const changes of [
+        { startedByScheduledTask: false, launchedFrom: undefined },
+        { hasPersonWrittenMessage: true },
+        { status: "failed" as const },
+        { hasPendingScheduledWork: true },
+        { rollbackFailure: { requestId: CommandId.make("rollback"), message: "Restore failed" } },
+        { hasScheduledFollowUp: true },
+        { hasActiveLaunchedChat: true },
+        {
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("remote"),
+            threadId: ThreadId.make("remote-parent"),
+            title: "Remote parent",
+          },
+        },
+        {
+          lineage: {
+            rootThreadId: ThreadId.make("parent"),
+            parentThreadId: ThreadId.make("parent"),
+            relationshipToParent: "fork" as const,
+          },
+        },
+        { pinnedAt: at(-10) },
+        { pullRequests: [persistedLink("open", at(-10))] },
+      ]) {
+        expect(
+          ThreadSettlementService.resolveAutoSettlementAt({
+            ...input,
+            thread: { ...thread, ...changes },
+          }),
+        ).toBeNull();
+      }
+    },
+  );
 
   it("keeps threads with a PR from inactivity settlement only when asked", () => {
     const input = {
@@ -748,7 +779,6 @@ interface HarnessOptions {
   readonly hasPrimaryRemote?: boolean;
   readonly unreadablePaths?: ReadonlyArray<string>;
   /** Threads only agents or scheduled tasks wrote in; the user wrote in every other thread. */
-  readonly unwrittenThreadIds?: ReadonlyArray<ThreadId>;
   readonly onDispatch?: (command: AutoSettleCommand) => Effect.Effect<void>;
   readonly onScriptRun?: (
     input: ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput,
@@ -903,8 +933,6 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
               ),
           ),
         ),
-      hasUserWrittenMessage: (threadId) =>
-        Effect.succeed(!(options.unwrittenThreadIds ?? []).includes(threadId)),
       getThread: (threadId) => {
         if (options.projections) return options.projections.getThread(threadId);
         const thread = options.currentThreads?.find((candidate) => candidate.id === threadId);
@@ -1189,6 +1217,46 @@ describe("ThreadSettlementServiceV2 worker", () => {
     }),
   );
 
+  it.effect(
+    "settles a clean launched chat as agent-started and holds one with an active chat",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const launched = {
+            launchedFrom: { threadId: ThreadId.make("launcher") },
+            status: "completed" as const,
+            latestRunCompletedAt: DateTime.makeUnsafe("2026-08-20T00:00:00.000Z"),
+            latestUserMessageAt: null,
+          };
+          const clean = makeThread("launched-clean", launched);
+          const holding = makeThread("launched-holding", {
+            ...launched,
+            hasActiveLaunchedChat: true,
+          });
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([clean, holding]),
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              sidebarAutoSettleAfterDays: null,
+              sidebarAutoSettleOnMerge: false,
+              sidebarAutoSettleScheduledThreads: true,
+            },
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            expect(
+              (yield* Ref.get(fixture.commands)).map((command) => [
+                command.threadId,
+                command.agentStarted,
+              ]),
+            ).toEqual([[clean.id, true]]);
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+      ),
+  );
+
   it.effect("opens a pull request for unmerged worktree work instead of settling it", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1235,6 +1303,9 @@ describe("ThreadSettlementServiceV2 worker", () => {
           const thread = makeThread(threadId, {
             branch: "feature",
             worktreePath: "/worktrees/feature",
+            ...(testCase.name === "nobody wrote" || subagent
+              ? { hasPersonWrittenMessage: false }
+              : {}),
             ...(subagent
               ? {
                   lineage: {
@@ -1258,7 +1329,6 @@ describe("ThreadSettlementServiceV2 worker", () => {
             existingWorktreePaths: ["/worktrees/feature"],
             ...(testCase.work === undefined ? {} : { unmergedWork: testCase.work }),
             hasPrimaryRemote: testCase.name !== "no remote",
-            unwrittenThreadIds: testCase.name === "nobody wrote" || subagent ? [threadId] : [],
             branchPullRequest: () =>
               Effect.succeed(
                 testCase.pr === null
@@ -2421,6 +2491,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
             branch: "feature",
             worktreePath: "/worktrees/feature",
             updatedAt: DateTime.makeUnsafe("2026-08-19T00:00:00.000Z"),
+            hasPersonWrittenMessage: false,
           });
           const written = makeThread("shared-written", {
             branch: "feature",
@@ -2431,7 +2502,6 @@ describe("ThreadSettlementServiceV2 worker", () => {
             settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
             existingWorktreePaths: ["/worktrees/feature"],
             unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
-            unwrittenThreadIds: [scheduled.id],
           });
 
           yield* Effect.gen(function* () {
@@ -2467,6 +2537,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
         const thread = makeThread("unwritten-held", {
           branch: "feature",
           worktreePath: "/worktrees/feature",
+          hasPersonWrittenMessage: false,
         });
         const lookups: Array<Parameters<GitManager.GitManager["Service"]["branchPullRequest"]>[1]> =
           [];
@@ -2475,7 +2546,6 @@ describe("ThreadSettlementServiceV2 worker", () => {
           settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
           existingWorktreePaths: ["/worktrees/feature"],
           unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
-          unwrittenThreadIds: [thread.id],
           branchPullRequest: (_input, lookupOptions) =>
             Effect.sync(() => lookups.push(lookupOptions)).pipe(Effect.as(null)),
         });
@@ -2964,6 +3034,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
         status: "completed",
         parentResultAt: resultAt,
         parentResultKey: `task:${id}:hash`,
+        hasPersonWrittenMessage: false,
         ...overrides,
       });
     const delivered = child("delivered");
@@ -3003,9 +3074,6 @@ describe("ThreadSettlementServiceV2 worker", () => {
             existingWorktreePaths: ["/worktrees/parent", "/worktrees/own"],
             // The parent's worktree has work to land; it, not its children, keeps it in view.
             unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
-            unwrittenThreadIds: [delivered, native, parentDone, ...keptActive].map(
-              (thread) => thread.id,
-            ),
           });
           yield* Effect.gen(function* () {
             const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;

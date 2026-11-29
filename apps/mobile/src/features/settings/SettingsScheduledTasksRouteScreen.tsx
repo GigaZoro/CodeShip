@@ -42,6 +42,7 @@ import { mergeSavedThreadFolders } from "@t3tools/client-runtime/thread-folders"
 import { providerDriverDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
   MAX_SCHEDULED_TASK_DESCRIPTION_LENGTH,
+  scheduledTaskMachineOrderWitness,
   MAX_THREAD_FOLDER_LENGTH,
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
   MAX_WEBHOOK_FILTERS,
@@ -1183,6 +1184,7 @@ function TaskForm({
     seedMachineOrder(storedMachineOrder, sharingTargetIds, environmentId),
     sharingTargetIds,
   );
+  const machineWitness = scheduledTaskMachineOrderWitness(storedMachineOrder);
   const [openedAt] = useState(Date.now);
   const targetLabel = (id: EnvironmentId) =>
     availableTargets.find((target) => target.environmentId === id)?.label ?? id;
@@ -1190,6 +1192,7 @@ function TaskForm({
     sharedSnapshots,
     effectiveOneMachineOrder(machineOrder, draft.sharedExcludedEnvironmentIds, sharingTargetIds),
     openedAt,
+    machineWitness,
   ).map((warning) => describeOneMachineLinkWarning(warning, targetLabel));
   const offersDefaultModel =
     config?.environment.capabilities.scheduledTaskDefaultModel === true &&
@@ -1582,7 +1585,12 @@ function TaskForm({
                   </Text>
                   {machineOrder.map((id, index) => (
                     <Text key={id} className="text-sm text-foreground">
-                      {`${index + 1}. ${targetLabel(id)}`}
+                      {id === machineWitness
+                        ? t("{position}. {machine} (always-on witness)", {
+                            position: index + 1,
+                            machine: targetLabel(id),
+                          })
+                        : `${index + 1}. ${targetLabel(id)}`}
                     </Text>
                   ))}
                   {linkWarnings.map((warning) => (

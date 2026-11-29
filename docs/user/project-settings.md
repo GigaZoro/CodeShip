@@ -484,8 +484,8 @@ A task's **Runs** choice keeps a copy of it on each of your machines:
   itself and its linked machines, sorted by their ids. Until a change to the
   order has reached every machine, which takes a few minutes, two machines may
   both run one time, so change it away from a run's time. Agents read the order
-  from `list_scheduled_tasks` (`machineOrder`) and set it with `schedule_task`
-  (`machineOrder`).
+  from `list_scheduled_tasks` (`machineOrder`, `machineWitness`) and set it
+  with `schedule_task` (`machineOrder`, `machineWitness`).
 
 For **One machine**, link each machine to every other machine in the order, in
 **Settings → Machines & access → Linked environments** on that machine (see
@@ -496,6 +496,19 @@ When too few machines answer, the time runs nowhere rather than twice, and
 reach each other; with two, the first runs alone and the second runs nothing
 while the first is off. Remove a machine you no longer use from the order, or
 it still counts.
+
+When one machine is always on, such as a server, and the others can be off at
+the same time, choose it as the **Always-on witness** under the order. Its
+vote counts twice and breaks ties, so with three machines it runs each time
+while the other two are off, and either of them runs it while the other is
+off, as long as it reaches the witness. Without the witness, the two others
+run nothing. The witness also votes for tasks that leave it out, without
+running them, so keep it linked to every machine in the order. Saving a
+witness, or adding a machine to an order that has one, is refused until each
+machine new to it answers over its link with a version of T3.CodeShip that has
+this setting, since an older machine counts votes without it and could run a
+time a second time. A machine that joins the order and brings in other
+machines linked to it clears the witness, so set it again once they are linked.
 
 Copies sync while T3.CodeShip on web, desktop, or mobile is connected to both
 machines. A machine that links to another also fetches newer copies from it

@@ -555,3 +555,48 @@ it.effect.each([
     }),
   ),
 );
+
+// A machine counts the witness only on a claim protocol that has one; anything else is unconfirmed.
+it.effect.each([
+  {
+    name: "on this claim protocol",
+    answer: { tasks: [], claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL },
+    confirmed: true,
+  },
+  {
+    name: "on the protocol before witnesses",
+    answer: { tasks: [], claimProtocol: 1 },
+    confirmed: false,
+  },
+  { name: "naming no protocol", answer: { tasks: [] }, confirmed: false },
+  {
+    name: "unlinked",
+    linked: "none" as const,
+    answer: { tasks: [], claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL },
+    confirmed: false,
+  },
+  {
+    name: "failing to answer",
+    answer: Effect.fail(
+      new OrchestratorMcpFailure({ code: "version_mismatch", message: MISMATCH }),
+    ),
+    confirmed: false,
+  },
+])("a peer $name confirms witness support: $confirmed", ({ answer, linked, confirmed }) =>
+  Effect.gen(function* () {
+    const service = yield* SharedTaskPeerCheck.SharedTaskPeerCheck;
+    const unconfirmed = yield* service.unconfirmedWitnessSupport({ taskId: TASK, peers: [PEER] });
+    expect(unconfirmed).toEqual(confirmed ? [] : [PEER]);
+  }).pipe(
+    Effect.provide(
+      peerCheckLayer(
+        { linked: linked ?? "reachable" },
+        {
+          call: decodedAs(() =>
+            Effect.isEffect(answer) ? answer : Effect.succeed(answer),
+          ) as never,
+        },
+      ),
+    ),
+  ),
+);

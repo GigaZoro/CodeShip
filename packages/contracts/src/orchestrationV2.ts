@@ -180,6 +180,9 @@ export const OrchestrationV2WorkflowOrigin = Schema.Struct({
   step: TrimmedNonEmptyString,
 });
 export type OrchestrationV2WorkflowOrigin = typeof OrchestrationV2WorkflowOrigin.Type;
+/** The chat on this server whose agent launched this one as a separate top-level chat. */
+export const OrchestrationV2LaunchedFrom = Schema.Struct({ threadId: ThreadId });
+export type OrchestrationV2LaunchedFrom = typeof OrchestrationV2LaunchedFrom.Type;
 
 export const ReviewAssignmentHandle = Schema.String.check(
   Schema.isMaxLength(256),
@@ -559,6 +562,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+  launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   reviewAssignment: Schema.optional(OrchestrationV2ReviewAssignment),
   lineage: OrchestrationV2AppThreadLineage,
   forkedFrom: Schema.NullOr(
@@ -2794,6 +2798,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+  launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   latestRunId: Schema.NullOr(RunId),
   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -3793,6 +3798,8 @@ export const OrchestrationV2Command = Schema.Union([
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
     /** Only the server sets this, for a thread that is a workflow run's agent step. */
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+    /** Only the server sets this, for a chat another chat's agent launched. */
+    launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({
@@ -3868,6 +3875,8 @@ export const OrchestrationV2Command = Schema.Union([
     /** A delegated child's settle also rejects once its parent's latest task holds another result. */
     parentResultAt: Schema.optional(Schema.DateTimeUtc),
     parentResultKey: Schema.optional(Schema.String),
+    /** Settles a chat an agent started, so it also rejects once that chat no longer finished cleanly. */
+    agentStarted: Schema.optional(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unsettle"),

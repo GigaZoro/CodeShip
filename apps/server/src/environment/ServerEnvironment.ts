@@ -269,6 +269,7 @@ export const make = Effect.gen(function* () {
       scheduledTaskRunConditions: true,
       scheduledTaskPromptFiles: true,
       scheduledTaskDescriptions: true,
+      scheduledTaskMachineWitness: true,
       scheduledTaskGroups: true,
       scheduledTaskSetGroup: true,
       threadFolders: true,

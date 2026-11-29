@@ -20,7 +20,7 @@ const {
     resolveRemoteConfig,
   },
 } = require("./landing-turn.cjs");
-const { setup } = require("./landing-turn.testkit.cjs");
+const { copyLanderScripts, setup } = require("./landing-turn.testkit.cjs");
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- plain CommonJS node:test script
 const POSIX_ONLY = { skip: process.platform === "win32" };
@@ -335,20 +335,7 @@ test(
 
       // Seed real landing-turn.cjs + helper scripts into origin/main with a fast passing check:changed stub.
       const bootstrap = clone("bootstrap");
-      const scriptsDir = path.join(bootstrap, ".github", "scripts");
-      fs.mkdirSync(scriptsDir, { recursive: true });
-      for (const scriptFile of [
-        "bounded-git.cjs",
-        "git-history.cjs",
-        "landing-record.cjs",
-        "landing-turn.cjs",
-        "lease-queue.cjs",
-        "process-tree.cjs",
-        "release-notes.cjs",
-        "windows-check.cjs",
-      ]) {
-        fs.copyFileSync(path.join(__dirname, scriptFile), path.join(scriptsDir, scriptFile));
-      }
+      copyLanderScripts(bootstrap);
       fs.writeFileSync(
         path.join(bootstrap, "package.json"),
         JSON.stringify({ name: "remote-defaults-fixture", version: "0.0.0" }, null, 2),

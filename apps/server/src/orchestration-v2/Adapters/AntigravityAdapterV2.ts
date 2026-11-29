@@ -44,7 +44,10 @@ import {
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
-import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
+import {
+  watchAntigravityPromptAnswer,
+  watchAntigravityPromptOutcome,
+} from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
   antigravityApprovalOptions,
   antigravitySwarmAddChildSessionId,
@@ -84,6 +87,18 @@ export const ANTIGRAVITY_PROMPT_STALL_FAILURE_CODE = "model_request_stalled";
 
 const ANTIGRAVITY_STALL_RETRY_PROMPT_TEXT =
   "Continue from where you left off. The previous model request stalled and was aborted.";
+
+/**
+ * Marks a prompt whose session log shows a finished answer but which never returned.
+ * Antigravity can hold `session/prompt` open after its final reply and ignore
+ * `session/cancel`, so the answered turn completes, its process is stopped and the next
+ * turn starts a new one.
+ */
+const ANTIGRAVITY_STALLED_AFTER_ANSWER_META_KEY = "t3/antigravityStalledAfterAnswer";
+
+function isAntigravityStalledAfterAnswer(result: EffectAcpSchema.PromptResponse): boolean {
+  return result._meta?.[ANTIGRAVITY_STALLED_AFTER_ANSWER_META_KEY] === true;
+}
 
 interface AntigravityPromptStallCause {
   readonly _tag: "AntigravityPromptStallCause";
@@ -274,6 +289,20 @@ export function makeAntigravityAcpAdapterFlavor(
     function* (input: AcpAdapterV2RuntimeInput) {
       const scope = yield* Scope.fork(yield* Effect.scope);
       let stallAborting: AntigravityPromptStallCause | undefined;
+      // Set when this process is stopped after its answer; its exit and late calls belong to no turn.
+      let retiredAfterAnswer = false;
+      // The runtime fills in the prompt's session itself, so the log to check follows activation.
+      let activeSessionId: string | undefined;
+      const rememberSession = <E>(
+        activation: Effect.Effect<AcpSessionRuntime.AcpSessionRuntimeStartResult, E>,
+      ) =>
+        activation.pipe(
+          Effect.tap((started) =>
+            Effect.sync(() => {
+              activeSessionId = started.sessionId;
+            }),
+          ),
+        );
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
@@ -283,11 +312,13 @@ export function makeAntigravityAcpAdapterFlavor(
               ? {}
               : {
                   onTermination: (error) =>
-                    input.onTermination!(
-                      stallAborting === undefined
-                        ? error
-                        : makeAntigravityPromptStallError(stallAborting),
-                    ),
+                    retiredAfterAnswer
+                      ? Effect.void
+                      : input.onTermination!(
+                          stallAborting === undefined
+                            ? error
+                            : makeAntigravityPromptStallError(stallAborting),
+                        ),
                 }),
             clientFileReads: true,
             sessionSystemPromptAppend:
@@ -376,7 +407,7 @@ export function makeAntigravityAcpAdapterFlavor(
               Effect.onExit((exit) => {
                 const served = reads.attempted(request.path, Exit.isSuccess(exit));
                 const repair =
-                  served === undefined || projectUpdate === undefined
+                  retiredAfterAnswer || served === undefined || projectUpdate === undefined
                     ? Effect.void
                     : updates
                         .withPermit(
@@ -394,9 +425,12 @@ export function makeAntigravityAcpAdapterFlavor(
               }),
             ),
           ),
-        cancel: Effect.sync(() => {
+        cancel: Effect.suspend(() => {
+          // The stopped process cannot answer a cancel; the turn already completed.
+          if (retiredAfterAnswer) return Effect.void;
           userCancelled = true;
-        }).pipe(Effect.andThen(runtime.cancel)),
+          return runtime.cancel;
+        }),
         prompt: Effect.fn("AntigravityAdapterV2.prompt")(function* (payload, promptOptions) {
           userCancelled = false;
           stallAborting = undefined;
@@ -413,43 +447,73 @@ export function makeAntigravityAcpAdapterFlavor(
                     ...payload,
                     prompt: [{ type: "text" as const, text: ANTIGRAVITY_STALL_RETRY_PROMPT_TEXT }],
                   };
+            const answered =
+              profileDirectory === undefined || activeSessionId === undefined
+                ? undefined
+                : yield* watchAntigravityPromptAnswer(profileDirectory, activeSessionId);
             const promptFiber = yield* runtime
               .prompt(attemptPayload, attempt === 0 ? promptOptions : undefined)
               .pipe(Effect.forkIn(scope));
-            const watchdogFiber = yield* waitForIdleStall.pipe(Effect.forkIn(scope));
-            const outcome = yield* Effect.raceFirst(
-              Fiber.await(promptFiber).pipe(
-                Effect.map((exit) => ({ _tag: "prompt" as const, exit })),
-              ),
-              Fiber.await(watchdogFiber).pipe(Effect.as({ _tag: "stalled" as const })),
-            ).pipe(
-              Effect.onInterrupt(() =>
-                Fiber.interrupt(watchdogFiber).pipe(
-                  Effect.ignore,
-                  Effect.andThen(Fiber.interrupt(promptFiber).pipe(Effect.ignore)),
+            let answeredAtStall = false;
+            // The log read below is async; anything that arrives during it resumes the wait.
+            while (true) {
+              const watchdogFiber = yield* waitForIdleStall.pipe(Effect.forkIn(scope));
+              const outcome = yield* Effect.raceFirst(
+                Fiber.await(promptFiber).pipe(
+                  Effect.map((exit) => ({ _tag: "prompt" as const, exit })),
                 ),
-              ),
-            );
-            if (outcome._tag === "prompt") {
-              yield* Fiber.interrupt(watchdogFiber).pipe(Effect.ignore);
-              if (Exit.isFailure(outcome.exit)) {
-                return yield* Effect.failCause(outcome.exit.cause);
+                Fiber.await(watchdogFiber).pipe(Effect.as({ _tag: "stalled" as const })),
+              ).pipe(
+                Effect.onInterrupt(() =>
+                  Fiber.interrupt(watchdogFiber).pipe(
+                    Effect.ignore,
+                    Effect.andThen(Fiber.interrupt(promptFiber).pipe(Effect.ignore)),
+                  ),
+                ),
+              );
+              if (outcome._tag === "prompt") {
+                yield* Fiber.interrupt(watchdogFiber).pipe(Effect.ignore);
+                if (Exit.isFailure(outcome.exit)) {
+                  return yield* Effect.failCause(outcome.exit.cause);
+                }
+                accumulatedUsage = mergeAcpUsage(accumulatedUsage, outcome.exit.value.usage);
+                return {
+                  ...outcome.exit.value,
+                  ...(accumulatedUsage === undefined ? {} : { usage: accumulatedUsage }),
+                };
               }
-              accumulatedUsage = mergeAcpUsage(accumulatedUsage, outcome.exit.value.usage);
-              return {
-                ...outcome.exit.value,
-                ...(accumulatedUsage === undefined ? {} : { usage: accumulatedUsage }),
-              };
+              const stallEpoch = progressEpoch;
+              answeredAtStall = answered !== undefined && (yield* answered);
+              if (userCancelled) {
+                const promptExit = yield* Fiber.await(promptFiber);
+                if (Exit.isFailure(promptExit)) {
+                  return yield* Effect.failCause(promptExit.cause);
+                }
+                accumulatedUsage = mergeAcpUsage(accumulatedUsage, promptExit.value.usage);
+                return {
+                  ...promptExit.value,
+                  ...(accumulatedUsage === undefined ? {} : { usage: accumulatedUsage }),
+                };
+              }
+              const stillSilent =
+                progressEpoch === stallEpoch &&
+                pendingUserInputCount === 0 &&
+                promptFiber.pollUnsafe() === undefined;
+              if (stillSilent) break;
             }
-            if (userCancelled) {
-              const promptExit = yield* Fiber.await(promptFiber);
-              if (Exit.isFailure(promptExit)) {
-                return yield* Effect.failCause(promptExit.cause);
-              }
-              accumulatedUsage = mergeAcpUsage(accumulatedUsage, promptExit.value.usage);
+            if (answeredAtStall) {
+              // Cancelling would wait on an agent that ignores it and fail the answered turn.
+              retiredAfterAnswer = true;
+              yield* Effect.logWarning("orchestration-v2.antigravity-prompt-stalled-after-answer", {
+                idleTimeoutMs,
+                attempt: attempt + 1,
+              });
+              // Stopping the process ends the open prompt and the agent's leftover work.
+              yield* Scope.close(scope, Exit.void);
+              // The answered attempt's usage never arrived, so none is reported as complete.
               return {
-                ...promptExit.value,
-                ...(accumulatedUsage === undefined ? {} : { usage: accumulatedUsage }),
+                stopReason: "end_turn" as const,
+                _meta: { [ANTIGRAVITY_STALLED_AFTER_ANSWER_META_KEY]: true },
               };
             }
             priorAttemptMadeProgress = priorAttemptMadeProgress || attemptMadeProgress;
@@ -503,6 +567,7 @@ export function makeAntigravityAcpAdapterFlavor(
         handleSessionUpdate: (handler) => {
           projectUpdate = handler;
           return runtime.handleSessionUpdate((notification) => {
+            if (retiredAfterAnswer) return Effect.void;
             const update = plans(reads.repair(notification));
             return signalProgress(true).pipe(
               Effect.andThen(
@@ -512,7 +577,7 @@ export function makeAntigravityAcpAdapterFlavor(
           });
         },
         start: () =>
-          runtime.start().pipe(
+          rememberSession(runtime.start()).pipe(
             Effect.tap(
               (started) =>
                 options.onSessionStarted?.(started, input.cwd, {
@@ -522,6 +587,12 @@ export function makeAntigravityAcpAdapterFlavor(
                 }) ?? Effect.void,
             ),
           ),
+        loadSession: (sessionId, activation) =>
+          rememberSession(runtime.loadSession(sessionId, activation)),
+        resumeSession: (sessionId, activation) =>
+          rememberSession(runtime.resumeSession(sessionId, activation)),
+        forkSession: (sessionId, activation) =>
+          rememberSession(runtime.forkSession(sessionId, activation)),
       } satisfies typeof runtime;
     },
     Effect.provideService(SecureRandom.SecureRandom, options.random),
@@ -639,6 +710,7 @@ export function makeAntigravityAcpAdapterFlavor(
     extractPromptFailureUsage: (cause) => extractAntigravityPromptStallCause(cause)?.partialUsage,
     restartRuntimeAfterPromptError: (cause) =>
       extractAntigravityPromptStallCause(cause) !== undefined,
+    restartRuntimeAfterPromptResult: isAntigravityStalledAfterAnswer,
     ...(profileDirectory === undefined
       ? {}
       : {

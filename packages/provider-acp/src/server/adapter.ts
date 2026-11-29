@@ -791,6 +791,8 @@ export interface AcpAdapterV2Flavor {
   readonly restartRuntimeAfterInterrupt?: boolean;
   /** Prompt failures after which the agent process keeps failing until replaced. */
   readonly restartRuntimeAfterPromptError?: (error: unknown) => boolean;
+  /** Completed prompts after which the flavor retired its process, so the next use starts one. */
+  readonly restartRuntimeAfterPromptResult?: (result: EffectAcpSchema.PromptResponse) => boolean;
   readonly restartRuntimeOnEveryInterrupt?: boolean;
   readonly terminateRuntimeProcessGroupOnInterrupt?: boolean;
   readonly preserveRuntimeOnSettledInterrupt?: boolean;
@@ -10570,6 +10572,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               runRuntimeCallbackAtGeneration(
                 settle.generation,
                 Effect.gen(function* () {
+                  // Even a turn that already settled must not reuse a process the flavor retired.
+                  if (flavor.restartRuntimeAfterPromptResult?.(result) === true) {
+                    yield* Ref.set(runtimeRestartRequired, true);
+                  }
                   // Record delivery only for this runtime: a replacement can reuse the session id.
                   // Grok cancels locally, refusals discard the prompt, and errors need a retry.
                   // Native compaction sends no prompt, and the compacted session needs the notes.

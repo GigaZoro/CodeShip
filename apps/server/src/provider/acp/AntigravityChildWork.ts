@@ -26,15 +26,15 @@ import {
 // Field numbers from the runtime's trajectory protos (exa.cortex_pb).
 const STEP_METADATA = 5;
 const METADATA_TOOL_CALL = 4;
-const STEP_PLANNER_RESPONSE = 20;
-const PLANNER_TOOL_CALLS = 7;
+export const STEP_PLANNER_RESPONSE = 20;
+export const PLANNER_TOOL_CALLS = 7;
 const STEP_INVOKE_SUBAGENT = 143;
 const INVOKE_SPECS = 9;
 const INVOKE_RESULTS = 10;
-const INVOKE_SUBAGENT_STEP_TYPE = 127;
+export const INVOKE_SUBAGENT_STEP_TYPE = 127;
 
 // One open reads at most this much; past any bound the batch view stays as it was.
-const MAX_STEP_BYTES = 1024 * 1024;
+export const MAX_STEP_BYTES = 1024 * 1024;
 const MAX_INVOKE_ROWS = 200;
 const MAX_SCAN_BYTES = 8 * 1024 * 1024;
 const MAX_CHILDREN = 16;

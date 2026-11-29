@@ -10,7 +10,10 @@ import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
 
-import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
+import {
+  watchAntigravityPromptAnswer,
+  watchAntigravityPromptOutcome,
+} from "./AntigravityTurnOutcome.ts";
 
 const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
@@ -449,5 +452,144 @@ describe("watchAntigravityPromptOutcome", () => {
         }),
       );
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("watchAntigravityPromptAnswer", () => {
+  const varint = (value: number) => {
+    const bytes: Array<number> = [];
+    while (value >= 0x80) {
+      bytes.push((value & 0x7f) | 0x80);
+      value = Math.floor(value / 0x80);
+    }
+    bytes.push(value);
+    return Buffer.from(bytes);
+  };
+  const field = (number: number, body: Uint8Array) =>
+    Buffer.concat([varint(number * 8 + 2), varint(body.length), body]);
+  // Step.planner_response (20) with its reply (1) and, when it acts, a tool call (7).
+  const reply = (text: string, toolCall?: string) =>
+    field(
+      20,
+      Buffer.concat([
+        field(1, Buffer.from(text)),
+        ...(toolCall === undefined ? [] : [field(7, field(2, Buffer.from(toolCall)))]),
+      ]),
+    );
+  const DONE = 3;
+  const RUNNING = 2;
+  const FAILED = 7;
+  const INVOKE_SUBAGENT = 127;
+
+  it.effect(
+    "reports an answer only when the prompt's last step is a finished reply with no tool call",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped();
+        const sessionId = "0c7e8a51-8f87-4a4e-9a3e-5d2f6b1c9d10";
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(conversations, { recursive: true });
+        const append = (session: string, type: number, status: number, payload: Uint8Array) => {
+          const database = new NodeSqlite.DatabaseSync(path.join(conversations, `${session}.db`));
+          try {
+            database.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            database
+              .prepare(
+                "INSERT INTO steps (step_type, status, step_format, step_payload) VALUES (?, ?, 0, ?)",
+              )
+              .run(type, status, payload);
+          } finally {
+            database.close();
+          }
+        };
+        const answeredAfter = (
+          steps: ReadonlyArray<readonly [number, number, Uint8Array]>,
+          session = sessionId,
+        ) =>
+          Effect.gen(function* () {
+            const answered = yield* watchAntigravityPromptAnswer(profileDirectory, session);
+            for (const [type, status, payload] of steps) append(session, type, status, payload);
+            return yield* answered;
+          });
+
+        // The log is created by the prompt itself.
+        assert.isTrue(yield* answeredAfter([[PLANNER_RESPONSE, DONE, reply("All done.")]]));
+        // Narration that still calls a tool is not the end of the turn.
+        assert.isFalse(
+          yield* answeredAfter([
+            [PLANNER_RESPONSE, DONE, reply("Editing now.", "replace_file_content")],
+          ]),
+        );
+        // The edited reply counts as the reply.
+        assert.isTrue(
+          yield* answeredAfter([
+            [PLANNER_RESPONSE, DONE, field(20, field(8, Buffer.from("Edited reply.")))],
+          ]),
+        );
+        // A blank reply is no answer.
+        assert.isFalse(yield* answeredAfter([[PLANNER_RESPONSE, DONE, reply(" \n")]]));
+        // A finished reply followed by a tool step is not the last word.
+        assert.isFalse(
+          yield* answeredAfter([
+            [PLANNER_RESPONSE, DONE, reply("Here it is.")],
+            [TOOL, DONE, Buffer.from("tool")],
+          ]),
+        );
+        // A reply that is not valid text proves nothing.
+        assert.isFalse(
+          yield* answeredAfter([
+            [PLANNER_RESPONSE, DONE, field(20, field(1, Buffer.from([0xff, 0xfe])))],
+          ]),
+        );
+        // A reply still streaming is not finished.
+        assert.isFalse(
+          yield* answeredAfter(
+            [[PLANNER_RESPONSE, RUNNING, reply("Partial")]],
+            "5b0c1f2e-1d6a-4c1b-9a77-0f3e2d4c5b61",
+          ),
+        );
+        // A reply saying it waits on a background command that is still running is not the end.
+        assert.isFalse(
+          yield* answeredAfter(
+            [
+              [TOOL, RUNNING, Buffer.from("command")],
+              [PLANNER_RESPONSE, DONE, reply("The build is running; I'll report when it ends.")],
+            ],
+            "6e1d2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b",
+          ),
+        );
+        // Nor is one waiting on a subagent it launched, which reports back into the prompt.
+        assert.isFalse(
+          yield* answeredAfter(
+            [
+              [INVOKE_SUBAGENT, DONE, Buffer.from("subagent")],
+              [PLANNER_RESPONSE, DONE, reply("Waiting for the research subagent.")],
+            ],
+            "7f2e3b4c-5d6e-4f70-9b8c-1d2e3f4a5b6c",
+          ),
+        );
+        // A failed step earlier in the session leaves nothing running.
+        assert.isTrue(
+          yield* answeredAfter(
+            [
+              [ERROR_MESSAGE, FAILED, Buffer.from("error")],
+              [PLANNER_RESPONSE, DONE, reply("Recovered and done.")],
+            ],
+            "8a3f4c5d-6e7f-4081-8c9d-2e3f4a5b6c7d",
+          ),
+        );
+        // A prompt that added no steps has no answer, even after an earlier answered turn.
+        assert.isFalse(yield* answeredAfter([]));
+        // Another session's answer is not this session's.
+        assert.isFalse(
+          yield* watchAntigravityPromptAnswer(profileDirectory, "not/a-session").pipe(
+            Effect.flatten,
+          ),
+        );
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });

@@ -46,6 +46,9 @@ const decodePeerTask = Schema.decodeUnknownOption(
   }),
 );
 
+// The first claim protocol that counts the machine order's witness.
+const WITNESS_CLAIM_PROTOCOL = 2;
+
 interface LinkStatus {
   readonly enabled: boolean;
   readonly links: ReadonlyArray<{
@@ -136,6 +139,11 @@ export class SharedTaskPeerCheck extends Context.Service<
       readonly replaces: EnvironmentId | null;
       readonly peers: ReadonlyArray<EnvironmentId>;
     }) => Effect.Effect<PeerClaimResult>;
+    /** The peers not confirmed to follow a claim protocol that counts the witness. */
+    readonly unconfirmedWitnessSupport: (input: {
+      readonly taskId: ScheduledTaskId;
+      readonly peers: ReadonlyArray<EnvironmentId>;
+    }) => Effect.Effect<ReadonlyArray<EnvironmentId>>;
   }
 >()("t3/scheduledTasks/SharedTaskPeerCheck") {}
 
@@ -361,7 +369,46 @@ const make = Effect.gen(function* () {
     },
   );
 
-  return SharedTaskPeerCheck.of({ linkedEnvironmentIds, linkStatus, check, claim });
+  // A machine before witnesses counts its own quorum, so with a witness both sides of a split
+  // could each hold an occurrence.
+  const unconfirmedWitnessSupport: SharedTaskPeerCheck["Service"]["unconfirmedWitnessSupport"] =
+    Effect.fn("SharedTaskPeerCheck.unconfirmedWitnessSupport")(function* (input) {
+      const confirms = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
+        if ((yield* linkProblem(environmentId)) !== null) return false;
+        return yield* client
+          .call({
+            environmentId,
+            tool: "list_scheduled_tasks",
+            arguments: { scheduledTaskId: input.taskId },
+            ignorableArguments: ["scheduledTaskId"],
+            limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+            success: Schema.Unknown,
+          })
+          .pipe(
+            Effect.timeoutOption(PeerMcpClient.PEER_READ_TIMEOUT),
+            Effect.map((answer) => {
+              const protocol = Option.flatMap(answer, decodePeerTaskList).pipe(
+                Option.map((listed) => listed.claimProtocol),
+                Option.getOrUndefined,
+              );
+              return typeof protocol === "number" && protocol >= WITNESS_CLAIM_PROTOCOL;
+            }),
+            Effect.orElseSucceed(() => false),
+          );
+      });
+      const confirmed = yield* Effect.forEach(input.peers, confirms, {
+        concurrency: "unbounded",
+      });
+      return input.peers.filter((_, index) => !confirmed[index]);
+    });
+
+  return SharedTaskPeerCheck.of({
+    linkedEnvironmentIds,
+    linkStatus,
+    check,
+    claim,
+    unconfirmedWitnessSupport,
+  });
 });
 
 export const layer = Layer.effect(SharedTaskPeerCheck, make);

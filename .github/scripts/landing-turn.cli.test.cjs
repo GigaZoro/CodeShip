@@ -328,7 +328,7 @@ test("a landing records one line with its status, commits and the time each phas
         stage: "under-turn",
         releaseConfirmed: true,
         durationMs: 6000,
-        phases: { preWaitCheck: 1000, waitForTurn: 5000, push: 0 },
+        phases: { preWaitCheck: 1000, waitForTurn: 5000, push: 0, leaseHold: 0 },
       },
     ]);
   } finally {
@@ -369,6 +369,7 @@ test("a landing records a check that failed under the turn apart from one that f
       waitForTurn: 0,
       rebase: 0,
       underTurnCheck: 3000,
+      leaseHold: 3000,
     });
     assert.equal(records[1].head, git(dir, "rev-parse", "HEAD"));
   } finally {
@@ -414,7 +415,15 @@ test("a landing that rebases before its wait and its relaunch record one line be
       [record.status, record.startedAt, record.base, record.head],
       ["landed", "2026-01-01T00:00:00.000Z", rebased.base, rebased.head],
     );
-    assert.deepEqual(Object.keys(record.phases), ["rebase", "preWaitCheck", "waitForTurn", "push"]);
+    assert.deepEqual(Object.keys(record.phases), [
+      "rebase",
+      "preWaitCheck",
+      "waitForTurn",
+      "push",
+      "leaseHold",
+    ]);
+    // The turn is held from its take until the work under it ends, the push included.
+    assert.ok(record.phases.leaseHold >= record.phases.push, JSON.stringify(record.phases));
     // The first process's rebase and its three seconds, with what the relaunch took added.
     assert.equal(record.phases.rebase, 1000);
     assert.ok(record.durationMs >= 3000, `${record.durationMs}`);

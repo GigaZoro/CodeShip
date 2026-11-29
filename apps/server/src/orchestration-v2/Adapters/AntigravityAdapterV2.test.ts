@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -3781,10 +3782,53 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
     assert.isBelow(minutes, 55);
   });
 
+  // CORTEX_STEP_TYPE_PLANNER_RESPONSE / CORTEX_STEP_STATUS_DONE rows as Antigravity writes them.
+  const PLANNER_RESPONSE_STEP = 15;
+  const STEP_DONE = 3;
+  const protoVarint = (value: number) => {
+    const bytes: Array<number> = [];
+    while (value >= 0x80) {
+      bytes.push((value & 0x7f) | 0x80);
+      value = Math.floor(value / 0x80);
+    }
+    bytes.push(value);
+    return Buffer.from(bytes);
+  };
+  const protoField = (field: number, body: Uint8Array) =>
+    Buffer.concat([protoVarint(field * 8 + 2), protoVarint(body.length), body]);
+  const plannerStep = (text: string, toolCall?: string) =>
+    protoField(
+      20,
+      Buffer.concat([
+        protoField(1, Buffer.from(text)),
+        ...(toolCall === undefined
+          ? []
+          : [
+              protoField(
+                7,
+                Buffer.concat([
+                  protoField(1, Buffer.from("call-1")),
+                  protoField(2, Buffer.from(toolCall)),
+                ]),
+              ),
+            ]),
+      ]),
+    );
+
+  // The session the mock agent opens; Antigravity names its log after it.
+  const MOCK_SESSION_ID = "mock-session-1";
+
   const runFakeStallScenario = (scenario: {
     readonly id: string;
     readonly idleTimeout: Duration.Input;
     readonly retryOutcome: "stall" | "recover";
+    /**
+     * The first prompt streams text and records it in the session log, then never returns.
+     * `answer` logs a finished reply and ignores cancel; `narration` logs a reply that still
+     * calls a tool, the way the model narrates before acting.
+     */
+    readonly firstAttemptEnd?: "answer" | "narration";
+    readonly followUpTurn?: boolean;
   }) =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -3802,6 +3846,38 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
       let promptCalls = 0;
       let cancelCalls = 0;
       let activeCancelGate: Deferred.Deferred<void> | undefined;
+      let runtimeCount = 0;
+      let runtimesClosed = 0;
+      let firstPromptInterrupted = false;
+      let firstSend: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      const profileDirectory =
+        scenario.firstAttemptEnd === undefined
+          ? undefined
+          : yield* fileSystem.makeTempDirectoryScoped({
+              prefix: `t3-antigravity-stall-profile-${scenario.id}-`,
+            });
+      const conversations =
+        profileDirectory === undefined
+          ? undefined
+          : path.join(profileDirectory, "antigravity-acp", "conversations");
+      if (conversations !== undefined) {
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+      }
+      const logStep = (sessionId: string, payload: Uint8Array) => {
+        const database = new NodeSqlite.DatabaseSync(path.join(conversations!, `${sessionId}.db`));
+        try {
+          database.exec(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+          );
+          database
+            .prepare(
+              "INSERT INTO steps (step_type, status, step_format, step_payload) VALUES (?, ?, 0, ?)",
+            )
+            .run(PLANNER_RESPONSE_STEP, STEP_DONE, payload);
+        } finally {
+          database.close();
+        }
+      };
       const instanceId = ProviderInstanceId.make(`antigravity-stall-${scenario.id}`);
       const threadId = ThreadId.make(`thread-antigravity-stall-${scenario.id}`);
 
@@ -3809,94 +3885,149 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
         instanceId,
         selfInvocation: yield* resolveSelfInvocation(),
         promptIdleTimeout: scenario.idleTimeout,
+        ...(profileDirectory === undefined ? {} : { profileDirectory }),
         makeRuntime: (input) =>
-          makeAntigravityAcpRuntime({
-            ...input,
-            childProcessSpawner,
-            spawn: {
-              command: process.execPath,
-              args: [mockAgentPath],
-              cwd: input.cwd,
-              env: { T3_ACP_ANTIGRAVITY: "1" },
-            },
+          Effect.sync(() => {
+            runtimeCount += 1;
           }).pipe(
-            Effect.provideService(SecureRandom.SecureRandom, crypto),
-            Effect.map((runtime): RuntimeService => ({
-              ...runtime,
-              handleSessionUpdate: (handler) =>
-                Effect.sync(() => {
-                  sessionUpdate = handler;
-                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-              cancel: Effect.gen(function* () {
-                cancelCalls += 1;
-                if (activeCancelGate !== undefined) {
-                  yield* Deferred.succeed(activeCancelGate, undefined).pipe(Effect.ignore);
-                }
-              }),
-              prompt: () =>
-                Effect.gen(function* () {
-                  if (sessionUpdate === undefined) {
-                    return yield* Effect.die("the adapter must handle session updates");
-                  }
-                  promptCalls += 1;
-                  const attempt = promptCalls;
-                  const send = sessionUpdate;
-                  const emit = (update: EffectAcpSchema.SessionUpdate) =>
-                    send(
-                      normalizeAntigravitySessionUpdate({ sessionId: "mock-session-1", update }),
-                    );
+            Effect.andThen(
+              makeAntigravityAcpRuntime({
+                ...input,
+                childProcessSpawner,
+                spawn: {
+                  command: process.execPath,
+                  args: [mockAgentPath],
+                  cwd: input.cwd,
+                  env: { T3_ACP_ANTIGRAVITY: "1" },
+                },
+              }).pipe(
+                Effect.provideService(SecureRandom.SecureRandom, crypto),
+                Effect.tap(() =>
+                  Effect.addFinalizer(() =>
+                    Effect.sync(() => {
+                      runtimesClosed += 1;
+                    }),
+                  ),
+                ),
+                Effect.map((runtime): RuntimeService => ({
+                  ...runtime,
+                  handleSessionUpdate: (handler) =>
+                    Effect.sync(() => {
+                      sessionUpdate = handler;
+                    }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                  cancel: Effect.gen(function* () {
+                    cancelCalls += 1;
+                    if (scenario.firstAttemptEnd === "answer") {
+                      return yield* new EffectAcpErrors.AcpTransportError({
+                        operation: "call-rpc",
+                        method: "session/cancel",
+                        detail:
+                          "The ACP agent did not finish cancellation. Its process was stopped.",
+                        cause: undefined,
+                      });
+                    }
+                    if (activeCancelGate !== undefined) {
+                      yield* Deferred.succeed(activeCancelGate, undefined).pipe(Effect.ignore);
+                    }
+                  }),
+                  prompt: () =>
+                    Effect.gen(function* () {
+                      if (sessionUpdate === undefined) {
+                        return yield* Effect.die("the adapter must handle session updates");
+                      }
+                      promptCalls += 1;
+                      const attempt = promptCalls;
+                      const send = sessionUpdate;
+                      const emit = (update: EffectAcpSchema.SessionUpdate) =>
+                        send(
+                          normalizeAntigravitySessionUpdate({
+                            sessionId: "mock-session-1",
+                            update,
+                          }),
+                        );
 
-                  if (attempt === 1) {
-                    // Emit one completed tool call, then stall until cancelled (or a late 502).
-                    yield* emit({
-                      sessionUpdate: "tool_call",
-                      toolCallId: "call-read-input",
-                      title: "Running view_file",
-                      kind: "read",
-                      status: "in_progress",
-                      rawInput: { absolute_path: path.join(workspace, "input.md") },
-                    });
-                    yield* emit({
-                      sessionUpdate: "tool_call_update",
-                      toolCallId: "call-read-input",
-                      status: "completed",
-                    });
-                  } else if (scenario.retryOutcome === "recover") {
-                    yield* emit({
-                      sessionUpdate: "agent_message_chunk",
-                      content: { type: "text", text: "Recovered after stall retry." },
-                    });
-                    return {
-                      stopReason: "end_turn" as const,
-                      usage: { inputTokens: 200, outputTokens: 45, totalTokens: 245 },
-                    };
-                  }
+                      if (attempt === 1) {
+                        firstSend = send;
+                        // Emit one completed tool call, then stall until cancelled (or a late 502).
+                        yield* emit({
+                          sessionUpdate: "tool_call",
+                          toolCallId: "call-read-input",
+                          title: "Running view_file",
+                          kind: "read",
+                          status: "in_progress",
+                          rawInput: { absolute_path: path.join(workspace, "input.md") },
+                        });
+                        yield* emit({
+                          sessionUpdate: "tool_call_update",
+                          toolCallId: "call-read-input",
+                          status: "completed",
+                        });
+                        if (scenario.firstAttemptEnd !== undefined) {
+                          const text =
+                            scenario.firstAttemptEnd === "answer"
+                              ? "Final answer before the stall."
+                              : "I will edit the file next.";
+                          yield* emit({
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text },
+                          });
+                          logStep(
+                            MOCK_SESSION_ID,
+                            plannerStep(
+                              text,
+                              scenario.firstAttemptEnd === "answer"
+                                ? undefined
+                                : "replace_file_content",
+                            ),
+                          );
+                        }
+                        if (scenario.firstAttemptEnd === "answer") {
+                          return yield* Effect.never.pipe(
+                            Effect.onInterrupt(() =>
+                              Effect.sync(() => {
+                                firstPromptInterrupted = true;
+                              }),
+                            ),
+                          );
+                        }
+                      } else if (scenario.retryOutcome === "recover") {
+                        yield* emit({
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "Recovered after stall retry." },
+                        });
+                        return {
+                          stopReason: "end_turn" as const,
+                          usage: { inputTokens: 200, outputTokens: 45, totalTokens: 245 },
+                        };
+                      }
 
-                  const cancelGate = yield* Deferred.make<void>();
-                  activeCancelGate = cancelGate;
-                  yield* Deferred.await(cancelGate);
-                  if (activeCancelGate === cancelGate) {
-                    activeCancelGate = undefined;
-                  }
-                  return {
-                    stopReason: "cancelled" as const,
-                    usage:
-                      attempt === 1
-                        ? {
-                            inputTokens: 120,
-                            outputTokens: 15,
-                            totalTokens: 135,
-                            cachedReadTokens: 30,
-                            thoughtTokens: 5,
-                          }
-                        : {
-                            inputTokens: 40,
-                            outputTokens: 10,
-                            totalTokens: 50,
-                          },
-                  };
-                }),
-            })),
+                      const cancelGate = yield* Deferred.make<void>();
+                      activeCancelGate = cancelGate;
+                      yield* Deferred.await(cancelGate);
+                      if (activeCancelGate === cancelGate) {
+                        activeCancelGate = undefined;
+                      }
+                      return {
+                        stopReason: "cancelled" as const,
+                        usage:
+                          attempt === 1
+                            ? {
+                                inputTokens: 120,
+                                outputTokens: 15,
+                                totalTokens: 135,
+                                cachedReadTokens: 30,
+                                thoughtTokens: 5,
+                              }
+                            : {
+                                inputTokens: 40,
+                                outputTokens: 10,
+                                totalTokens: 50,
+                              },
+                      };
+                    }),
+                })),
+              ),
+            ),
           ),
         withProcess: (_stop, task) => task,
         defaultModel: Effect.undefined,
@@ -3919,55 +4050,83 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
         modelSelection,
         runtimePolicy,
       });
-      const now = yield* DateTime.now;
-      yield* session.startTurn({
-        appThread: {
-          createdBy: "user",
-          creationSource: "web",
-          id: threadId,
-          projectId: ProjectId.make(`project-stall-${scenario.id}`),
-          title: "Antigravity stall test",
-          providerInstanceId: instanceId,
-          modelSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: workspace,
-          activeProviderThreadId: providerThread.id,
-          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
-          forkedFrom: null,
-          createdAt: now,
-          updatedAt: now,
-          archivedAt: null,
-          settledOverride: null,
-          settledAt: null,
-          lastVisitedAt: null,
-          deletedAt: null,
-        },
-        threadId,
-        runId: RunId.make(`run-stall-${scenario.id}`),
-        runOrdinal: 1,
-        providerTurnOrdinal: 1,
-        attemptId: RunAttemptId.make(`attempt-stall-${scenario.id}`),
-        rootNodeId: NodeId.make(`node-stall-${scenario.id}`),
-        providerThread,
-        message: {
-          createdBy: "user",
-          creationSource: "web",
-          messageId: MessageId.make(`message-stall-${scenario.id}`),
-          text: "review the input file",
-          attachments: [],
-        },
-        modelSelection,
-        runtimePolicy,
-      });
-      const events = Array.from(
-        yield* session.events.pipe(
-          Stream.takeUntil((event) => event.type === "turn.terminal"),
-          Stream.runCollect,
-        ),
-      );
-      return { events, promptCalls, cancelCalls };
+      const runTurn = (ordinal: number) =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          yield* session.startTurn({
+            appThread: {
+              createdBy: "user",
+              creationSource: "web",
+              id: threadId,
+              projectId: ProjectId.make(`project-stall-${scenario.id}`),
+              title: "Antigravity stall test",
+              providerInstanceId: instanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: workspace,
+              activeProviderThreadId: providerThread.id,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+            threadId,
+            runId: RunId.make(`run-stall-${scenario.id}-${ordinal}`),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: RunAttemptId.make(`attempt-stall-${scenario.id}-${ordinal}`),
+            rootNodeId: NodeId.make(`node-stall-${scenario.id}-${ordinal}`),
+            providerThread,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make(`message-stall-${scenario.id}-${ordinal}`),
+              text: "review the input file",
+              attachments: [],
+            },
+            modelSelection,
+            runtimePolicy,
+          });
+          return Array.from(
+            yield* session.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runCollect,
+            ),
+          );
+        });
+      const events = yield* runTurn(1);
+      const runtimesAfterFirstTurn = runtimeCount;
+      const runtimesClosedAfterFirstTurn = runtimesClosed;
+      // The first process reports more work after its turn ended.
+      if (scenario.firstAttemptEnd === "answer" && firstSend !== undefined) {
+        yield* firstSend(
+          normalizeAntigravitySessionUpdate({
+            sessionId: "mock-session-1",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Late text after the stall." },
+            },
+          }),
+        );
+      }
+      const followUpEvents = scenario.followUpTurn === true ? yield* runTurn(2) : [];
+      return {
+        events,
+        followUpEvents,
+        promptCalls,
+        cancelCalls,
+        runtimesAfterFirstTurn,
+        runtimesClosedAfterFirstTurn,
+        firstPromptInterrupted,
+        runtimeCount,
+      };
     }).pipe(Effect.provide(layerSession), Effect.scoped);
 
   it.live(
@@ -4010,6 +4169,73 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
           });
         }
       }),
+  );
+
+  it.live(
+    "completes an answered turn whose prompt never returns and replaces the busy agent for the next turn",
+    () =>
+      Effect.gen(function* () {
+        const result = yield* runFakeStallScenario({
+          id: "stall-after-answer",
+          idleTimeout: "120 millis",
+          retryOutcome: "recover",
+          firstAttemptEnd: "answer",
+          followUpTurn: true,
+        });
+        assert.equal(result.promptCalls, 2);
+        assert.equal(result.cancelCalls, 0);
+
+        const terminal = result.events.findLast((event) => event.type === "turn.terminal");
+        assert.isDefined(terminal);
+        if (terminal?.type === "turn.terminal") {
+          assert.equal(terminal.status, "completed");
+          assert.isNull(terminal.failure);
+        }
+        assert.include(JSON.stringify(result.events), "Final answer before the stall.");
+        const finalTurnUpdate = result.events.findLast(
+          (event) => event.type === "provider_turn.updated",
+        );
+        if (finalTurnUpdate?.type === "provider_turn.updated") {
+          // The answered attempt never reported its usage.
+          assert.notEqual(finalTurnUpdate.providerTurn.turnTokenUsage?.usageStatus, "complete");
+        }
+
+        // The busy process is stopped with the turn, not left until the thread's next use.
+        assert.equal(result.runtimesAfterFirstTurn, 1);
+        assert.equal(result.runtimesClosedAfterFirstTurn, 1);
+        assert.isTrue(result.firstPromptInterrupted);
+        assert.equal(result.runtimeCount, 2);
+        assert.notInclude(JSON.stringify(result.followUpEvents), "Late text after the stall.");
+        const followUpTerminal = result.followUpEvents.findLast(
+          (event) => event.type === "turn.terminal",
+        );
+        assert.isDefined(followUpTerminal);
+        if (followUpTerminal?.type === "turn.terminal") {
+          assert.equal(followUpTerminal.status, "completed");
+        }
+        assert.include(JSON.stringify(result.followUpEvents), "Recovered after stall retry.");
+      }),
+  );
+
+  it.live("still aborts and retries a stall after text that announced a tool call", () =>
+    Effect.gen(function* () {
+      const result = yield* runFakeStallScenario({
+        id: "stall-after-narration",
+        idleTimeout: "120 millis",
+        retryOutcome: "recover",
+        firstAttemptEnd: "narration",
+      });
+      assert.equal(result.promptCalls, 2);
+      assert.equal(result.cancelCalls, 1);
+      assert.equal(result.runtimeCount, 1);
+      assert.equal(result.runtimesClosedAfterFirstTurn, 0);
+      const terminal = result.events.findLast((event) => event.type === "turn.terminal");
+      assert.isDefined(terminal);
+      if (terminal?.type === "turn.terminal") {
+        assert.equal(terminal.status, "completed");
+      }
+      assert.include(JSON.stringify(result.events), "Recovered after stall retry.");
+    }),
   );
 
   it.live("completes the same turn with combined usage when the in-turn stall retry succeeds", () =>

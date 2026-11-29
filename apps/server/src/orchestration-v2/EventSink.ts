@@ -41,6 +41,7 @@ import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
+import { agentStartedSettlementBlockers } from "./agentStartedSettlement.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -237,6 +238,7 @@ export interface EventSinkV2Shape {
     /** Rechecked inside the commit transaction so concurrent writes cannot invalidate an auto-settle. */
     readonly autoSettleGuard?: ProjectionStore.AutoSettleParentExpectation & {
       readonly snapshotAt: DateTime.Utc;
+      readonly agentStarted?: true;
     };
   }) => Effect.Effect<
     {
@@ -910,6 +912,12 @@ const layerBase: Layer.Layer<
         const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
         if (!ProjectionStore.autoSettleParentHolds(candidate, guard)) {
           return `Thread ${threadId}'s parent task changed before automatic settlement.`;
+        }
+      }
+      if (guard.agentStarted === true) {
+        const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
+        if (candidate === undefined || agentStartedSettlementBlockers(candidate).length > 0) {
+          return `Thread ${threadId} no longer finished cleanly before automatic settlement.`;
         }
       }
       return null;

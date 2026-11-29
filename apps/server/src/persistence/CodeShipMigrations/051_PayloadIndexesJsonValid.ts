@@ -35,6 +35,17 @@ export default Effect.gen(function* () {
     )
   `;
 
+  // Released builds created migration 50's launchedFrom index without json_valid.
+  yield* sql`DROP INDEX IF EXISTS orchestration_v2_projection_threads_launched_from_idx`;
+  yield* sql`
+    CREATE INDEX orchestration_v2_projection_threads_launched_from_idx
+    ON orchestration_v2_projection_threads(
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.launchedFrom.threadId') END
+    )
+    WHERE deleted_at IS NULL
+      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.launchedFrom.threadId') END IS NOT NULL
+  `;
+
   yield* sql`DROP INDEX IF EXISTS orchestration_v2_projection_provider_turns_answered_attempt_idx`;
   yield* sql`
     CREATE INDEX orchestration_v2_projection_provider_turns_answered_attempt_idx
