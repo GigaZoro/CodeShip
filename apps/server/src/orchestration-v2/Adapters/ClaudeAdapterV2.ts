@@ -208,6 +208,7 @@ import { claudeConfigDirOf, runClaudeWorker } from "../../provider/Drivers/Claud
 import {
   compileClaudeModelSelection,
   type CompiledClaudeModelSelection,
+  verifyClaudeModelSelection,
   withClaudeSelectionSettings,
 } from "../../claudeModelOptions.ts";
 import * as ServerConfig from "../../config.ts";
@@ -5732,6 +5733,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           ? yield* adapterOptions.bindUsageLimits
           : undefined;
         yield* assertApiCredit;
+        yield* verifyClaudeModelSelection(input.modelSelection).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderAdapter.ProviderAdapterOpenSessionError({
+                driver: CLAUDE_PROVIDER,
+                providerSessionId: input.providerSessionId,
+                cause,
+              }),
+          ),
+        );
         const sessionScope = yield* Effect.scope;
         const now = yield* DateTime.now;
         const session = providerSession({
@@ -13324,6 +13335,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const startDeliveredTurn = Effect.fn("ClaudeAdapterV2.startTurn")(
           function* (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) {
             yield* assertApiCredit;
+            yield* verifyClaudeModelSelection(turnInput.modelSelection).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapter.ProviderAdapterTurnStartError({
+                    driver: CLAUDE_PROVIDER,
+                    threadId: turnInput.threadId,
+                    providerThreadId: turnInput.providerThread.id,
+                    runId: turnInput.runId,
+                    cause,
+                  }),
+              ),
+            );
             const startedAt = yield* DateTime.now;
             const nativeThreadId = yield* getNativeThreadId(turnInput.providerThread);
             const nativeTurnId = `turn:${turnInput.attemptId}`;

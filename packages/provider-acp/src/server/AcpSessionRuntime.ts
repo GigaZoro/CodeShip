@@ -2640,7 +2640,23 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             modelId,
             ...(meta === undefined ? {} : { _meta: meta }),
           };
-          return runLoggedRequest("session/set_model", payload, acp.agent.setSessionModel(payload));
+          return runLoggedRequest(
+            "session/set_model",
+            payload,
+            acp.agent.setSessionModel(payload),
+          ).pipe(
+            Effect.tap(() =>
+              Ref.update(configOptionsRef, (options) => {
+                const modelOption = findModelConfigOption(options);
+                if (modelOption?.type !== "select" || modelOption.currentValue === modelId) {
+                  return options;
+                }
+                return options.map((option) =>
+                  option === modelOption ? { ...option, currentValue: modelId } : option,
+                );
+              }),
+            ),
+          );
         }),
       ),
     setConfigOption,

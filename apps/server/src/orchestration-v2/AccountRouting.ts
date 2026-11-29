@@ -1452,6 +1452,8 @@ interface LaunchInput {
   readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
   readonly requestPrompt?: AutoRequestPrompt | undefined;
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  /** Instances already rejected pre-send for this fresh Auto launch and excluded from retries. */
+  readonly excludedInstanceIds?: ReadonlyArray<ProviderInstanceId> | undefined;
 }
 
 export interface LaunchRoute {
@@ -1753,6 +1755,78 @@ function planFirstMove(
 export function failoverLimitedLaunch(
   input: AccountRoutingContext & McpSignIns & LaunchInput,
 ): LaunchRoute {
+  const excludedSet =
+    input.excludedInstanceIds && input.excludedInstanceIds.length > 0
+      ? new Set<ProviderInstanceId>(input.excludedInstanceIds)
+      : undefined;
+  if (excludedSet !== undefined && input.selection.autoAccount === true) {
+    const remainingProviders = input.providers.filter(
+      (provider) => !excludedSet.has(provider.instanceId),
+    );
+    if (remainingProviders.length === 0) {
+      return { selection: input.selection, failover: null };
+    }
+    const filteredInput = {
+      ...input,
+      providers: remainingProviders,
+      excludedInstanceIds: undefined,
+    };
+    const resolved = resolveAutoModelSelection({
+      selection: input.selection,
+      settings: input.settings,
+      accounts: remainingProviders,
+      projectId: input.projectId,
+      started: false,
+      background: isBackgroundContext(input),
+    });
+    if (!excludedSet.has(resolved.instanceId)) {
+      const moved = planFirstMove(filteredInput, resolved, false, { allowWhenFailoverOff: true });
+      const chosen = moved?.selection ?? resolved;
+      return {
+        selection: { ...chosen, autoAccount: true },
+        failover: { reason: "usageLimit", crossProviderFrom: input.selection.instanceId },
+        ...(moved?.degradedReason === undefined ? {} : { degradedReason: moved.degradedReason }),
+      };
+    }
+    const primaryDriver =
+      input.providers.find((provider) => provider.instanceId === input.selection.instanceId)
+        ?.driver ?? activeAutoModeProvider(input.settings);
+    if (primaryDriver !== null) {
+      const picked = pickCrossProviderRoute(
+        filteredInput,
+        crossProviderRoutes(filteredInput, primaryDriver, { allowWhenFailoverOff: true }),
+        false,
+      );
+      if (picked !== null) {
+        return {
+          selection: { ...picked.selection, autoAccount: true },
+          failover: { reason: "usageLimit", crossProviderFrom: input.selection.instanceId },
+          ...(picked.degradedReason === undefined ? {} : { degradedReason: picked.degradedReason }),
+        };
+      }
+    }
+    for (const candidate of remainingProviders) {
+      const candidateModel = candidate.models[0]?.slug;
+      if (!candidateModel) continue;
+      const room = accountsWithRoom({
+        ...filteredInput,
+        driver: candidate.driver,
+        model: candidateModel,
+      });
+      const usable = room.find((entry) => entry.instanceId === candidate.instanceId);
+      if (usable !== undefined) {
+        return {
+          selection: {
+            instanceId: candidate.instanceId,
+            model: usable.model,
+            autoAccount: true,
+          },
+          failover: { reason: "usageLimit", crossProviderFrom: input.selection.instanceId },
+        };
+      }
+    }
+    return { selection: input.selection, failover: null };
+  }
   if (input.selection.quotaAwareAuto === true)
     return { selection: input.selection, failover: null };
   const primary = primaryLaunch(input);
@@ -3176,6 +3250,8 @@ export const layer = Layer.effect(
       failoverLaunch: Effect.fn("AccountRouting.failoverLaunch")(
         function* (input) {
           const stay: LaunchRoute = { selection: input.selection, failover: null };
+          const hasExclusions =
+            input.excludedInstanceIds !== undefined && input.excludedInstanceIds.length > 0;
           if (input.selection.quotaAwareAuto === true) {
             const freshInput = yield* buildFreshAutoInput({
               selection: input.selection,
@@ -3183,6 +3259,9 @@ export const layer = Layer.effect(
               scheduled: input.scheduled,
               background: input.background,
               routingConstraints: input.routingConstraints,
+              ...(hasExclusions
+                ? { capabilities: { excludedInstanceIds: new Set(input.excludedInstanceIds) } }
+                : {}),
               discoverMcpSignIns: input.discoverMcpSignIns,
               requesterThreadId: input.requesterThreadId,
             });
@@ -3227,6 +3306,7 @@ export const layer = Layer.effect(
               input.routingConstraints.capabilityTier !== undefined ||
               input.routingConstraints.minTier !== undefined);
           if (
+            !hasExclusions &&
             !settings.failoverLimitedThreads &&
             !backgroundDisallowed &&
             !billingPriority &&

@@ -2,6 +2,10 @@
 import * as NodeSqlite from "node:sqlite";
 import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import {
+  OPTION_NOT_SUPPORTED_FAILURE_CODE,
+  ProviderOptionSelectionError,
+} from "@t3tools/provider-core/server/failure";
 import * as AccountRouting from "./AccountRouting.ts";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -4603,6 +4607,8 @@ effectIt.effect.each([undefined, "2099-01-01T00:00:00.000Z"])(
 
 function makeUsageLimitFailoverHarness(input: {
   readonly prompt?: string;
+  readonly autoAccount?: boolean;
+  readonly failoverLaunch?: AccountRouting.AccountRouting["Service"]["failoverLaunch"];
   readonly failoverLimitedThreads?: boolean;
   readonly providerInstances?: Record<
     string,
@@ -4713,7 +4719,11 @@ function makeUsageLimitFailoverHarness(input: {
     threadId,
     ordinal: 1,
     providerInstanceId: accountA,
-    modelSelection: { instanceId: accountA, model },
+    modelSelection: {
+      instanceId: accountA,
+      model,
+      ...(input.autoAccount ? { autoAccount: true } : {}),
+    },
     providerThreadId,
     userMessageId: priorMessageId,
     rootNodeId: priorRootNodeId,
@@ -4730,7 +4740,11 @@ function makeUsageLimitFailoverHarness(input: {
     threadId,
     ordinal: runOrdinal,
     providerInstanceId: accountA,
-    modelSelection: { instanceId: accountA, model },
+    modelSelection: {
+      instanceId: accountA,
+      model,
+      ...(input.autoAccount ? { autoAccount: true } : {}),
+    },
     providerThreadId,
     userMessageId: messageId,
     rootNodeId,
@@ -4779,7 +4793,11 @@ function makeUsageLimitFailoverHarness(input: {
       projectId,
       title: "Failover test thread",
       providerInstanceId: accountA,
-      modelSelection: { instanceId: accountA, model },
+      modelSelection: {
+        instanceId: accountA,
+        model,
+        ...(input.autoAccount ? { autoAccount: true } : {}),
+      },
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
@@ -5187,6 +5205,7 @@ function makeUsageLimitFailoverHarness(input: {
         Layer.mock(AccountRouting.AccountRouting)({
           accountsWithRoom,
           creditRefusal: input.creditRefusal ?? (() => Effect.succeed(null)),
+          ...(input.failoverLaunch === undefined ? {} : { failoverLaunch: input.failoverLaunch }),
         }),
         FileSystem.layerNoop({ exists: () => Effect.succeed(true) }),
         Layer.mock(GitWorkflow.GitWorkflowService)({}),
@@ -6338,4 +6357,124 @@ effectIt.effect(
         "from local (release)\n",
       );
     }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
+effectIt.effect(
+  "AB#7416: fresh Auto retries the next eligible target on confirmed pre-send option rejection with zero prompts to the rejected target",
+  () =>
+    Effect.gen(function* () {
+      const accountA = ProviderInstanceId.make("codex-account-a");
+      const accountB = ProviderInstanceId.make("codex-account-b");
+      const failoverLaunch = vi.fn<AccountRouting.AccountRouting["Service"]["failoverLaunch"]>(
+        ({ excludedInstanceIds }) =>
+          Effect.succeed(
+            excludedInstanceIds?.includes(accountA)
+              ? {
+                  selection: {
+                    instanceId: accountB,
+                    model: "gpt-6.2-astra",
+                    options: [{ id: "reasoningEffort", value: "xhigh" }],
+                    autoAccount: true,
+                  },
+                  failover: { reason: "usageLimit", crossProviderFrom: accountA },
+                }
+              : {
+                  selection: { instanceId: accountA, model: "gpt-6.2-astra", autoAccount: true },
+                  failover: null,
+                },
+          ),
+      );
+      const harness = makeUsageLimitFailoverHarness({
+        prompt: "Deep architecture design",
+        autoAccount: true,
+        failoverLaunch,
+        openNonLimitErrors: new Map([
+          [
+            accountA,
+            new ProviderOptionSelectionError({
+              model: "gemini-4-neon",
+              optionId: "thought_level",
+              value: "xhigh",
+              reason: "unsupported_value",
+            }),
+          ],
+        ]),
+      });
+
+      yield* harness.start;
+
+      expect(failoverLaunch).toHaveBeenCalledTimes(1);
+      expect(harness.openedInstances).toEqual([accountA, accountB]);
+      expect(harness.startedTurns).toEqual([
+        { instanceId: accountB, text: "Deep architecture design" },
+      ]);
+    }),
+);
+
+effectIt.effect(
+  "AB#7416: manual named effort stays binding on confirmed pre-send option rejection and never retries or sends a prompt",
+  () =>
+    Effect.gen(function* () {
+      const accountA = ProviderInstanceId.make("codex-account-a");
+      const accountB = ProviderInstanceId.make("codex-account-b");
+      const failoverLaunch = vi.fn<AccountRouting.AccountRouting["Service"]["failoverLaunch"]>(() =>
+        Effect.succeed({
+          selection: { instanceId: accountB, model: "gpt-6.2-astra", autoAccount: true },
+          failover: { reason: "usageLimit", crossProviderFrom: accountA },
+        }),
+      );
+      const harness = makeUsageLimitFailoverHarness({
+        prompt: "Binding named effort request",
+        autoAccount: false,
+        failoverLaunch,
+        openNonLimitErrors: new Map([
+          [
+            accountA,
+            new ProviderOptionSelectionError({
+              model: "gemini-4-neon",
+              optionId: "thought_level",
+              value: "xhigh",
+              reason: "rejected",
+            }),
+          ],
+        ]),
+      });
+
+      yield* harness.start;
+
+      expect(failoverLaunch).not.toHaveBeenCalled();
+      expect(harness.openedInstances).toEqual([accountA]);
+      expect(harness.startedTurns).toEqual([]);
+      const errorItem = harness.projection().turnItems.find((item) => item.type === "error");
+      expect(errorItem?.type === "error" ? errorItem.failure.code : undefined).toBe(
+        OPTION_NOT_SUPPORTED_FAILURE_CODE,
+      );
+    }),
+);
+
+effectIt.effect(
+  "AB#7416: ambiguous non-presend error on fresh Auto never triggers duplicate target execution",
+  () =>
+    Effect.gen(function* () {
+      const accountA = ProviderInstanceId.make("codex-account-a");
+      const accountB = ProviderInstanceId.make("codex-account-b");
+      const failoverLaunch = vi.fn<AccountRouting.AccountRouting["Service"]["failoverLaunch"]>(() =>
+        Effect.succeed({
+          selection: { instanceId: accountB, model: "gpt-6.2-astra", autoAccount: true },
+          failover: { reason: "usageLimit", crossProviderFrom: accountA },
+        }),
+      );
+      const harness = makeUsageLimitFailoverHarness({
+        prompt: "Ambiguous transport failure",
+        autoAccount: true,
+        failoverLaunch,
+        openNonLimitErrors: new Map([[accountA, new Error("ECONNRESET during handshake")]]),
+      });
+
+      yield* harness.start;
+
+      expect(failoverLaunch).not.toHaveBeenCalled();
+      expect(harness.openedInstances).toEqual([accountA]);
+      expect(harness.startedTurns).toEqual([]);
+    }),
 );

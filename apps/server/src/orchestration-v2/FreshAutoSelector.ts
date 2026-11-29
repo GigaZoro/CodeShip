@@ -34,6 +34,8 @@ export interface FreshAutoCapabilityRequirements {
   readonly requiredDrivers?: ReadonlySet<string> | undefined;
   /** Exclude specific drivers (e.g. when a caller requests an independent provider). */
   readonly excludedDrivers?: ReadonlySet<string> | undefined;
+  /** Exclude specific provider instances (e.g. already rejected pre-send). */
+  readonly excludedInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
   /** Require orchestration/MCP tools capability on the selected instance. */
   readonly requireOrchestrationTools?: boolean | undefined;
   /** Set of instances supporting orchestration tools (from runtime registry). */
@@ -77,6 +79,7 @@ export type FreshAutoIneligibleReason =
   | "missing_runtime_mode"
   | "missing_required_driver"
   | "excluded_driver"
+  | "excluded_instance"
   | "missing_orchestration_tools"
   | "options_unsupported"
   | "no_model"
@@ -284,6 +287,17 @@ export function evaluateFreshAutoCandidates(input: FreshAutoSelectionInput): Fre
         instanceId: provider.instanceId,
         driver: provider.driver,
         reason: "excluded_driver",
+      });
+      continue;
+    }
+    if (
+      caps?.excludedInstanceIds !== undefined &&
+      caps.excludedInstanceIds.has(provider.instanceId)
+    ) {
+      ineligible.push({
+        instanceId: provider.instanceId,
+        driver: provider.driver,
+        reason: "excluded_instance",
       });
       continue;
     }

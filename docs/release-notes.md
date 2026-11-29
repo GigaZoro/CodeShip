@@ -34,6 +34,10 @@
 - On mobile, long-press a waiting chat in the chat list and choose Show running work to open its background work.
 - The waiting line at the end of a chat lists each subagent and task on its own row, with its own Open and, for subagents, its own Stop; Stop all still stops everything. The mobile background work sheet gets the same per-subagent Stop.
 
+## 2026-11-29 — Pre-send model and effort verification for Auto launches
+
+- ACP, Claude, and Codex adapters now verify the requested model and binding reasoning effort strictly before sending a prompt, failing with a typed pre-send option/model rejection instead of silently downgrading when an effort level is missing, unsupported, rejected, or unapplied; fresh Auto launches retry the next eligible provider with zero prompts sent to the rejected target while manual named efforts remain binding and ambiguous errors never duplicate execution.
+
 ## 2026-11-29 — A failed landing brings its worktree's dependencies up to main
 
 - Maintainers: when `landing-turn.cjs land` stops without landing after its rebase changed `pnpm-lock.yaml`, it runs `vp i --frozen-lockfile --prefer-offline` in the lander's worktree. It reports the local and gate vite-plus versions, so `vp fmt` and the commit hooks there no longer format with an older vite-plus than the gate does.
