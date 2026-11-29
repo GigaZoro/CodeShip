@@ -3739,6 +3739,76 @@ const FINAL_COMMIT_ENV = "T3_LANDING_FINAL_COMMIT";
 const FINAL_BASE_ENV = "T3_LANDING_FINAL_BASE";
 const FINAL_REBASED_ENV = "T3_LANDING_REBASED";
 const INSTALL_COMMAND = "vp i --frozen-lockfile --prefer-offline";
+const LOCKFILE = "pnpm-lock.yaml";
+const REFRESH_INSTALL_TIMEOUT_MS = 20 * 60_000;
+
+function lockfileBlob(cwd) {
+  const { ok, stdout } = git(cwd, ["rev-parse", `HEAD:${LOCKFILE}`], { allowFailure: true });
+  return ok ? stdout : null;
+}
+
+function installedVitePlus(cwd) {
+  try {
+    return JSON.parse(
+      fs.readFileSync(path.join(cwd, "node_modules/vite-plus/package.json"), "utf8"),
+    ).version;
+  } catch {
+    return null;
+  }
+}
+
+function lockedVitePlus(cwd) {
+  const locked = git(cwd, ["show", `HEAD:${LOCKFILE}`], { allowFailure: true }).stdout;
+  // Under `packages:`, not `overrides:`, whose keys are ranges.
+  const at = locked.search(/^packages:$/m);
+  const packages = at < 0 ? "" : locked.slice(at);
+  return /^ {2}'?vite-plus@([^:(']+)/m.exec(packages)?.[1] ?? null;
+}
+
+/**
+ * A landing that stops after rebasing leaves the worktree on main's lockfile with the old dependencies installed, so
+ * its own `vp fmt` and hooks no longer match the gate, which installs fresh. Brings them up to the rebased lockfile.
+ * A worktree with nothing installed has nothing stale, as a remote landing's throwaway one.
+ */
+async function refreshRebasedDependencies(
+  cwd,
+  lockBefore,
+  { installCommand = INSTALL_COMMAND, timeoutMs = REFRESH_INSTALL_TIMEOUT_MS, report },
+) {
+  const lockAfter = lockfileBlob(cwd);
+  if (!lockAfter || lockAfter === lockBefore || !fs.existsSync(path.join(cwd, "node_modules"))) {
+    return { refreshed: false };
+  }
+  const before = installedVitePlus(cwd);
+  report(
+    `landing: the rebase changed ${LOCKFILE}; installing it here so local format and hooks match the gate`,
+  );
+  const timeout = new AbortController();
+  const cancelTimer = runAfter(timeoutMs, () => timeout.abort());
+  let install;
+  try {
+    // stderr, so the CLI's last stdout line stays its JSON result.
+    install = await runTreeCommand(installCommand, {
+      cwd,
+      stdio: ["ignore", 2, 2],
+      signal: timeout.signal,
+      onSpawn: () => {},
+    });
+  } finally {
+    cancelTimer();
+  }
+  const after = installedVitePlus(cwd);
+  const versions = `vite-plus here ${after ?? "missing"}${before === after ? "" : ` (was ${before ?? "missing"})`}, gate ${lockedVitePlus(cwd) ?? "unknown"}`;
+  if (!install.ok) {
+    const how = install.stopped ? `timed out after ${timeoutMs / 60_000} minutes` : "failed";
+    report(
+      `landing: \`${installCommand}\` ${how} here (${versions}); run it before formatting or committing`,
+    );
+    return { refreshed: false, failed: true };
+  }
+  report(`landing: dependencies match the rebased ${LOCKFILE} (${versions})`);
+  return { refreshed: true };
+}
 
 async function runTreeCommand(
   command,
@@ -5079,40 +5149,46 @@ async function main(
         return 1;
       }
     }
+    // Only the first process: a relaunch after a rebase starts on the rebased lockfile.
+    const firstProcess = command === "land";
+    const lockBefore = firstProcess ? lockfileBlob(cwd) : null;
     // Taken out of the environment, so no child process inherits it.
     const carried = rebased ? process.env[RECORD_ENV] : undefined;
     delete process.env[RECORD_ENV];
     let carry;
-    const result = await land({
-      cwd,
-      remote: "origin",
-      ...(failingMs === undefined ? {} : { failingMs }),
-      rebased,
-      carried,
-      onRebased: (state) => (carry = state),
-      finalize:
-        finalize ??
-        (finalizeCommand
-          ? (details) =>
-              runFinalize(details.directory, details, {
-                command: finalizeCommand,
-                trackChild: details.trackChild,
-                isStopping: details.isStopping,
-                env,
-              })
-          : undefined),
-      check:
-        check ??
-        ((turn, base, budgetSeconds, directory, signal, checkoutContext) =>
-          runCheck(directory, turn, base, budgetSeconds, signal, {
-            ...checkoutContext,
-            env,
-            onCheckMetrics: ({ slotWaitMs }) => checkoutContext?.recordSlotWait?.(slotWaitMs),
-          })),
-    });
-    if (result.status === "rebased") {
-      return (
-        spawnSync(
+    // A landed worktree is retired, and a relaunch stopped by a signal is being cancelled; any other stays for the
+    // next fix to be formatted and committed in, a landing that threw included.
+    let staysForWork = true;
+    try {
+      const result = await land({
+        cwd,
+        remote: "origin",
+        ...(failingMs === undefined ? {} : { failingMs }),
+        rebased,
+        carried,
+        onRebased: (state) => (carry = state),
+        finalize:
+          finalize ??
+          (finalizeCommand
+            ? (details) =>
+                runFinalize(details.directory, details, {
+                  command: finalizeCommand,
+                  trackChild: details.trackChild,
+                  isStopping: details.isStopping,
+                  env,
+                })
+            : undefined),
+        check:
+          check ??
+          ((turn, base, budgetSeconds, directory, signal, checkoutContext) =>
+            runCheck(directory, turn, base, budgetSeconds, signal, {
+              ...checkoutContext,
+              env,
+              onCheckMetrics: ({ slotWaitMs }) => checkoutContext?.recordSlotWait?.(slotWaitMs),
+            })),
+      });
+      if (result.status === "rebased") {
+        const relaunch = spawnSync(
           process.execPath,
           [
             __filename,
@@ -5128,11 +5204,26 @@ async function main(
             stdio: "inherit",
             env: { ...process.env, [RECORD_ENV]: carry },
           },
-        ).status ?? 1
-      );
+        );
+        if (relaunch.status === 0 || relaunch.signal) staysForWork = false;
+        return relaunch.status ?? 1;
+      }
+      console.log(JSON.stringify(result));
+      if (result.status === "landed") staysForWork = false;
+      return result.status === "landed" && result.releaseConfirmed !== false ? 0 : 1;
+    } finally {
+      if (firstProcess && staysForWork) {
+        try {
+          await refreshRebasedDependencies(cwd, lockBefore, {
+            report: (line) => console.error(line),
+          });
+        } catch (error) {
+          console.error(
+            `landing: could not refresh this worktree's dependencies: ${error?.message ?? error}`,
+          );
+        }
+      }
     }
-    console.log(JSON.stringify(result));
-    return result.status === "landed" && result.releaseConfirmed !== false ? 0 : 1;
   }
   if (command === "check-worktree-lock") {
     if (rest.length > 1 || (rest.length === 1 && rest[0] !== "--ref-transaction")) {
@@ -5254,6 +5345,7 @@ module.exports = {
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
     rebaseOnto,
+    refreshRebasedDependencies,
     tryAcquire,
     runManagedWindowsCheck,
     acquire,

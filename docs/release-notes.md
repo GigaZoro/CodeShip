@@ -26,6 +26,10 @@
 - On mobile, long-press a waiting chat in the chat list and choose Show running work to open its background work.
 - The waiting line at the end of a chat lists each subagent and task on its own row, with its own Open and, for subagents, its own Stop; Stop all still stops everything. The mobile background work sheet gets the same per-subagent Stop.
 
+## 2026-11-29 — A failed landing brings its worktree's dependencies up to main
+
+- Maintainers: when `landing-turn.cjs land` stops without landing after its rebase changed `pnpm-lock.yaml`, it runs `vp i --frozen-lockfile --prefer-offline` in the lander's worktree. It reports the local and gate vite-plus versions, so `vp fmt` and the commit hooks there no longer format with an older vite-plus than the gate does.
+
 ## 2026-11-29 — Fit scripts tests within loaded-machine timeout budgets
 
 - Maintainers: `scripts` package tests (`cli-external-packages`, `knip-schemas`, and `cached-tests`) now run concurrently and within bounded fixtures so `cd scripts && vp run test` fits its timeout budget on loaded machines (AB#5511).

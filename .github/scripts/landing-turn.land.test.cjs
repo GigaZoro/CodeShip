@@ -13,7 +13,14 @@ const {
   keepAwake,
   land,
   pushChecked,
-  testing: { acquire, acquireCheckoutSlot, release, tryAcquire, runManagedWindowsCheck },
+  testing: {
+    acquire,
+    acquireCheckoutSlot,
+    refreshRebasedDependencies,
+    release,
+    tryAcquire,
+    runManagedWindowsCheck,
+  },
   verifyPush,
 } = require("./landing-turn.cjs");
 const {
@@ -403,6 +410,67 @@ test("the CLI continues with main's copy of the script after it rebases before t
       ],
       run.stderr,
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a landing that stops after its rebase changed the lockfile installs it, replacing a stale vite-plus", async () => {
+  const { root, git, clone } = setup();
+  try {
+    const seed = path.join(root, "seed");
+    const lock = (version) => {
+      fs.writeFileSync(path.join(seed, "pnpm-lock.yaml"), `packages:\n\n  vite-plus@${version}:\n`);
+      git(seed, "add", "pnpm-lock.yaml");
+      git(seed, "commit", "-qm", `vite-plus ${version}`);
+      git(seed, "push", "-q", "origin", "HEAD:main");
+    };
+    const pull = () => git(lander, "pull", "-q", "--rebase", "origin", "main");
+    lock("1.4.0");
+    const lander = clone("lander");
+    const vitePlus = path.join(lander, "node_modules/vite-plus/package.json");
+    const installer = path.join(root, "install.cjs");
+    fs.writeFileSync(
+      installer,
+      'require("node:fs").writeFileSync("node_modules/vite-plus/package.json", JSON.stringify({ version: "1.8.0" }));\n',
+    );
+    const installCommand = `"${process.execPath}" "${installer}"`;
+    const lockBefore = git(lander, "rev-parse", "HEAD:pnpm-lock.yaml");
+    const reports = [];
+    const report = (line) => reports.push(line);
+    const refresh = (command) =>
+      refreshRebasedDependencies(lander, lockBefore, { installCommand: command, report });
+
+    // Nothing installed, as a remote landing's throwaway worktree: nothing stale, so a failing command never runs.
+    lock("1.6.0");
+    pull();
+    assert.deepEqual(await refresh("exit 3"), { refreshed: false });
+    fs.mkdirSync(path.dirname(vitePlus), { recursive: true });
+    fs.writeFileSync(vitePlus, JSON.stringify({ version: "1.4.0" }));
+    git(lander, "reset", "-q", "--hard", "HEAD~1");
+    // The lockfile did not change.
+    assert.deepEqual(await refresh("exit 3"), { refreshed: false });
+    assert.deepEqual(reports, []);
+
+    lock("1.8.0");
+    pull();
+    assert.deepEqual(await refresh(installCommand), { refreshed: true });
+    assert.equal(JSON.parse(fs.readFileSync(vitePlus, "utf8")).version, "1.8.0");
+    assert.match(reports.at(-1), /vite-plus here 1\.8\.0 \(was 1\.4\.0\), gate 1\.8\.0/);
+
+    lock("1.9.0");
+    pull();
+    assert.deepEqual(await refresh("exit 3"), { refreshed: false, failed: true });
+    assert.match(reports.at(-1), /failed here \(vite-plus here 1\.8\.0, gate 1\.9\.0\)/);
+
+    // Main dropped its lockfile: there is nothing to install from.
+    git(seed, "rm", "-q", "pnpm-lock.yaml");
+    git(seed, "commit", "-qm", "no lockfile");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    pull();
+    reports.length = 0;
+    assert.deepEqual(await refresh("exit 3"), { refreshed: false });
+    assert.deepEqual(reports, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
