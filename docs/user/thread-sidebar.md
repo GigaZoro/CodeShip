@@ -358,6 +358,19 @@ hover card, and search results add **↳ <parent>** after its title. To open the
 `mod+alt+p` on web and desktop. On iOS and Android, use the parent button in the chat's header or
 the row's long-press menu.
 
+### Nest child chats
+
+Turn on **Settings → General → Nest child chats**, or run **Nest child chats** from the command
+palette, to list forks and launched chats under the chat they came from. A parent starts folded and
+shows how many chats it holds; click its chevron, or press Right and Left on the focused row, to
+unfold and fold it. Rows nest at most two levels deep. A child nests only when its parent is listed
+in the same section or folder, so a pinned child, or one in another folder, stays where it is.
+Unfolded parents stay unfolded until you reload. Mobile nests the same way; tap the count to unfold.
+
+To see one chat's family alone, its first chat and every chat that came from it, choose **Show only
+this chat's family** from the row's context menu or the command palette on web and desktop. A
+**Family of <title>** strip at the top of the list clears it.
+
 ### Fold working threads (beta)
 
 Threads that are working or waiting on work they will resume from move into a collapsed

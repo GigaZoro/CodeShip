@@ -50,6 +50,13 @@ import {
   type ThreadListSort,
 } from "@t3tools/client-runtime/state/thread-sort";
 import { isListedThreadLineage, type EnvironmentId, type ProjectId } from "@t3tools/contracts";
+import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
+import {
+  type ChatNestingAccessors,
+  type ChatParentOpenState,
+  type NestedChatRow,
+  nestChatRows,
+} from "@t3tools/client-runtime/chat-nesting";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 
 import type { ThreadListProvider } from "../../state/thread-list-environments";
@@ -292,7 +299,19 @@ export interface ThreadListV2Item {
   readonly later?: boolean;
   /** Listed under "Finished, not seen", and again in its own shelf below. */
   readonly finishedNotSeen?: boolean;
+  /** "Nest child chats": the row's depth in its chat tree and the rows listed under it. */
+  readonly nestDepth?: number;
+  readonly nestedChildCount?: number;
+  readonly nestedChildrenExpanded?: boolean;
 }
+
+const THREAD_LIST_CHAT_NESTING: ChatNestingAccessors<EnvironmentThreadShell> = {
+  keyOf: (thread) => `${thread.environmentId}:${thread.id}`,
+  parentKeyOf: (thread) => {
+    const parent = chatParentRef(thread);
+    return parent === null ? null : `${parent.environmentId}:${parent.threadId}`;
+  },
+};
 
 interface ThreadListV2FolderBase {
   readonly key: string;
@@ -531,6 +550,9 @@ export function threadListV2ListItemsAreEqual(
         previous.item.pinned === item.item.pinned &&
         previous.item.needsYou === item.item.needsYou &&
         previous.item.finishedNotSeen === item.item.finishedNotSeen &&
+        previous.item.nestDepth === item.item.nestDepth &&
+        previous.item.nestedChildCount === item.item.nestedChildCount &&
+        previous.item.nestedChildrenExpanded === item.item.nestedChildrenExpanded &&
         previous.item.waitingSince === item.item.waitingSince &&
         previous.item.wokeAt === item.item.wokeAt &&
         previous.snoozeWakeLabelText === item.snoozeWakeLabelText &&
@@ -931,6 +953,8 @@ export function buildThreadListV2Items(input: {
   readonly chatFolderOlder?: ReadonlyMap<string, ThreadListV2ChatFolderOlder>;
   /** Scoped keys of threads that scheduled tasks placed nowhere; they list only while they need the user. */
   readonly hiddenTaskThreadKeys?: ReadonlySet<string>;
+  /** Set while "Nest child chats" is on: lists forks and launched chats under their parent. */
+  readonly chatNesting?: { readonly openState: ChatParentOpenState } | null;
 }): ThreadListV2Layout {
   const now = input.now;
   const pending =
@@ -1170,6 +1194,32 @@ export function buildThreadListV2Items(input: {
           (thread) => `${thread.environmentId}:${thread.id}` === selectedThreadKey,
         );
 
+  // Each list nests on its own; Working shelf rows can be copies of folder rows.
+  type NestedRows = Map<EnvironmentThreadShell, NestedChatRow<EnvironmentThreadShell>>;
+  const nestedRows: NestedRows = new Map();
+  const workingNestedRows: NestedRows = new Map();
+  const nest = (
+    list: ReadonlyArray<EnvironmentThreadShell>,
+    into: NestedRows = nestedRows,
+  ): ReadonlyArray<EnvironmentThreadShell> => {
+    if (input.chatNesting == null) return list;
+    const rows = nestChatRows(list, THREAD_LIST_CHAT_NESTING, {
+      openState: input.chatNesting.openState,
+      revealKey: selectedThreadKey,
+    });
+    for (const row of rows) into.set(row.thread, row);
+    return rows.map((row) => row.thread);
+  };
+  const nestFields = (thread: EnvironmentThreadShell, from: NestedRows = nestedRows) => {
+    const row = from.get(thread);
+    return row === undefined
+      ? {}
+      : {
+          nestDepth: row.depth,
+          nestedChildCount: row.childCount,
+          nestedChildrenExpanded: row.expanded,
+        };
+  };
   const items: ThreadListV2Item[] = needsYou.map((thread) => ({
     thread,
     variant: "card",
@@ -1199,7 +1249,7 @@ export function buildThreadListV2Items(input: {
     "pinned",
     pending,
   );
-  for (const thread of orderedPinned) {
+  for (const thread of nest(orderedPinned)) {
     items.push({
       thread,
       variant: "card",
@@ -1207,6 +1257,7 @@ export function buildThreadListV2Items(input: {
       pinned: true,
       wokeAt: resolveThreadListV2WokeAt(thread, { now }),
       isLast: false,
+      ...nestFields(thread),
     });
   }
   const pushActive = (thread: EnvironmentThreadShell) =>
@@ -1217,6 +1268,7 @@ export function buildThreadListV2Items(input: {
       pinned: false,
       wokeAt: resolveThreadListV2WokeAt(thread, { now }),
       isLast: false,
+      ...nestFields(thread),
     });
   const folderHeaders: ThreadListV2FolderHeader[] = [];
   const groupThreads = (
@@ -1305,7 +1357,7 @@ export function buildThreadListV2Items(input: {
       )
         continue;
       listedFolderSettledCounts.set(folder.key, listedCount);
-      for (const thread of pushFolderHeader(folder, visible, unlistedCount)) {
+      for (const thread of nest(pushFolderHeader(folder, visible, unlistedCount))) {
         if (settledChats.has(thread)) {
           items.push({
             thread,
@@ -1314,6 +1366,7 @@ export function buildThreadListV2Items(input: {
             pinned: false,
             wokeAt: null,
             isLast: false,
+            ...nestFields(thread),
           });
         } else {
           pushFolderThread(thread);
@@ -1332,7 +1385,7 @@ export function buildThreadListV2Items(input: {
     }
   }
   if (grouping === null) {
-    for (const thread of orderedActive) pushActive(thread);
+    for (const thread of nest(orderedActive)) pushActive(thread);
   } else {
     const threadsByFolder = groupThreads(orderedActive, grouping.folderKeyOf);
     for (const folder of grouping.folders) {
@@ -1343,21 +1396,21 @@ export function buildThreadListV2Items(input: {
         ? grouping.inner?.foldersByKey.get(folder.key)
         : undefined;
       if (grouping.inner === null || innerFolders === undefined) {
-        for (const thread of visible) pushFolderThread(thread);
+        for (const thread of nest(visible)) pushFolderThread(thread);
         continue;
       }
       const threadsByInnerFolder = groupThreads(folderThreads, grouping.inner.folderKeyOf);
       for (const innerFolder of innerFolders) {
         const innerThreads = threadsByInnerFolder.get(innerFolder.key);
         if (innerThreads === undefined) continue;
-        for (const thread of pushFolderHeader(innerFolder, innerThreads)) {
+        for (const thread of nest(pushFolderHeader(innerFolder, innerThreads))) {
           pushFolderThread(thread);
         }
       }
     }
   }
   const workingShelfHeaderIndex = orderedWorking.length > 0 ? items.length : null;
-  for (const thread of visibleWorking) {
+  for (const thread of nest(visibleWorking, workingNestedRows)) {
     items.push({
       thread,
       variant: "card",
@@ -1366,10 +1419,11 @@ export function buildThreadListV2Items(input: {
       wokeAt: resolveThreadListV2WokeAt(thread, { now }),
       isLast: false,
       copy: listedInFolder.has(thread),
+      ...nestFields(thread, workingNestedRows),
     });
   }
   const snoozedShelfHeaderIndex = orderedSnoozed.length > 0 ? items.length : null;
-  for (const thread of visibleSnoozed) {
+  for (const thread of nest(visibleSnoozed)) {
     items.push({
       thread,
       variant: "slim",
@@ -1377,6 +1431,7 @@ export function buildThreadListV2Items(input: {
       pinned: false,
       wokeAt: null,
       isLast: false,
+      ...nestFields(thread),
     });
   }
   // Under a filter older pages may still hold matches, so the shelf stays open to page them.
@@ -1384,7 +1439,7 @@ export function buildThreadListV2Items(input: {
     settledTotal > 0 || olderSettled.uncounted || input.settledReadFailed === true
       ? items.length
       : null;
-  for (const thread of visibleSettled) {
+  for (const thread of nest(visibleSettled)) {
     items.push({
       thread,
       variant: "slim",
@@ -1392,6 +1447,7 @@ export function buildThreadListV2Items(input: {
       pinned: false,
       wokeAt: null,
       isLast: false,
+      ...nestFields(thread),
     });
   }
   const last = items.at(-1);
