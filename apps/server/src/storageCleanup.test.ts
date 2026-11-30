@@ -8186,6 +8186,7 @@ it.live.each(["backup deleted", "legacy plan missing saved", "backup intact"] as
           force: false,
           release: { ...request, setupReceiptHash: releaseDigest(contents) },
           execute: driver.execute,
+          awaitIndexRefresh: driver.awaitWorktreeIndexRefresh,
           run: (args) => driver.execute({ operation, cwd: fixture.repo, args }),
         }).pipe(
           Effect.provideService(HostProcess.Platform, "win32"),
@@ -8339,6 +8340,7 @@ it.live.each(["terminal", "command", "process start"] as const)(
           force: false,
           release: { ...request, setupReceiptHash: releaseDigest(contents) },
           execute: driver.execute,
+          awaitIndexRefresh: driver.awaitWorktreeIndexRefresh,
           run: (args) => driver.execute({ operation, cwd: fixture.repo, args }),
         }).pipe(
           Effect.provideService(HostProcess.Platform, "win32"),

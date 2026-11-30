@@ -128,7 +128,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
         yield* restore();
         assert.equal(yield* driver.readConfigValue(cwd, "branch.task.t3-merge-base"), "other");
         assert.isNull(yield* driver.readConfigValue(cwd, "branch.task.t3-merge-base-ref"));
-      }).pipe(Effect.scoped, Effect.provide(layerUnmergedWork())),
+      }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
   );
   it.effect(
     "restores released branches at a fresh base, retries interrupted restores consistently, and keeps moved or unpreserved tips",
@@ -233,7 +233,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
         const graftsError = yield* Effect.flip(restore(delivered));
         assert.include(graftsError.detail, "free of grafts");
         yield* fs.remove(graftsPath);
-      }).pipe(Effect.scoped, Effect.provide(layerUnmergedWork())),
+      }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
   );
 
   it.effect("finds a name among the refs of every namespace", () =>
@@ -257,7 +257,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       );
       assert.deepEqual(found, [true, true, true, true, false, false]);
     }).pipe(
-      Effect.scoped,
       Effect.provide(
         GitWorkflowService.layer.pipe(
           Layer.provide(
@@ -277,6 +276,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
           Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         ),
       ),
+      Effect.scoped,
     ),
   );
 
@@ -341,7 +341,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       const plain = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-no-repo-" });
       const plainError = yield* Effect.flip(workflow.hasRefNamed({ cwd: plain, refName: "main" }));
       assert.include(plainError.message, "No supported VCS repository was detected");
-    }).pipe(Effect.scoped, Effect.provide(layerWithRegistry(VcsDriverRegistry.layer))),
+    }).pipe(Effect.provide(layerWithRegistry(VcsDriverRegistry.layer)), Effect.scoped),
   );
 
   it.effect("counts uncommitted files and commits the default branch lacks", () =>
@@ -363,7 +363,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
         changedFileCount: 1,
         unmergedCommitCount: 2,
       });
-    }).pipe(Effect.scoped, Effect.provide(layerUnmergedWork())),
+    }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
   );
 
   it.effect("counts each change that config hides from status", () =>
@@ -384,7 +384,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       yield* fileSystem.writeFileString(`${cwd}/drafts/one.txt`, "draft");
       yield* fileSystem.writeFileString(`${cwd}/drafts/two.txt`, "draft");
       assert.equal((yield* workflow.unmergedWork({ cwd })).changedFileCount, 3);
-    }).pipe(Effect.scoped, Effect.provide(layerUnmergedWork())),
+    }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
   );
 
   it.effect("clears the commits of a merged pull request only up to its head", () => {
@@ -418,7 +418,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       // Without the merged head, the merge cannot vouch for the commits checked out.
       pullRequest = { ...merged, headSha: null };
       assert.equal((yield* workflow.unmergedWork({ cwd })).unmergedCommitCount, 2);
-    }).pipe(Effect.scoped, Effect.provide(layerUnmergedWork(() => pullRequest)));
+    }).pipe(Effect.provide(layerUnmergedWork(() => pullRequest)), Effect.scoped);
   });
 
   it.effect("fetches the default branch before counting work shipped from another checkout", () =>
@@ -438,7 +438,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       // The local default ref lags behind the remote until the check fetches it.
       yield* git(cwd, ["update-ref", "refs/remotes/origin/main", "refs/heads/main"]);
       assert.equal((yield* workflow.unmergedWork({ cwd })).unmergedCommitCount, 0);
-    }).pipe(Effect.scoped, Effect.provide(layerUnmergedWork())),
+    }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
   );
 
   it.effect("counts a commit the remote default branch no longer holds after it was rewound", () =>
@@ -461,7 +461,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       yield* git(cwd, ["push", "--force", "origin", "HEAD~1:refs/heads/main"]);
       yield* git(cwd, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
       assert.equal((yield* workflow.unmergedWork({ cwd })).unmergedCommitCount, 1);
-    }).pipe(Effect.scoped, Effect.provide(layerUnmergedWork())),
+    }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
   );
 
   it.effect("finds no work in a missing folder but fails on a .git Git rejects", () =>
@@ -486,7 +486,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       yield* fileSystem.writeFileString(`${cwd}/.git/HEAD`, "not a ref\n");
       const damaged = yield* Effect.flip(workflow.unmergedWork({ cwd }));
       assert.include(damaged.message, "does not recognize");
-    }).pipe(Effect.scoped, Effect.provide(layerUnmergedWork())),
+    }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
   );
 
   it.effect("fails instead of counting zero when Git cannot count the commits", () =>
@@ -510,7 +510,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       yield* fileSystem.writeFileString(`${cwd}/.git/refs/remotes/origin/main`, bogus.stdout);
       const failure = yield* Effect.flip(workflow.unmergedWork({ cwd }));
       assert.include(failure.message, "GitVcsDriver.countUnmergedCommits.rangeCount");
-    }).pipe(Effect.scoped, Effect.provide(layerUnmergedWork())),
+    }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
   );
 
   it.effect(
@@ -592,7 +592,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
         assert.deepEqual(created, ["rebased", "archived", "forgotten", "moved"]);
         assert.include(refused.message, "another worktree");
       }).pipe(
-        Effect.scoped,
         Effect.provide(
           GitWorkflowService.layer.pipe(
             Layer.provide(layerActiveTurns()),
@@ -616,6 +615,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
             Layer.provideMerge(NodeServices.layer),
           ),
         ),
+        Effect.scoped,
       );
     },
   );
@@ -679,7 +679,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
         refName: "feature",
       });
     }).pipe(
-      Effect.scoped,
       Effect.provide(
         GitWorkflowService.layer.pipe(
           Layer.provide(
@@ -700,6 +699,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
           Layer.provideMerge(NodeServices.layer),
         ),
       ),
+      Effect.scoped,
     );
   });
 
@@ -711,7 +711,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       const workflow = yield* GitWorkflowService.GitWorkflowService;
       assert.strictEqual(yield* workflow.headPath(removed), null);
     }).pipe(
-      Effect.scoped,
       Effect.provide(
         GitWorkflowService.layer.pipe(
           Layer.provide(Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({})),
@@ -729,6 +728,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
           ),
         ),
       ),
+      Effect.scoped,
     ),
   );
 });

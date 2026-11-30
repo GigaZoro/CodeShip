@@ -23,6 +23,7 @@ import {
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import { layerRealGit } from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { makeDriverHoldingIndexRefresh } from "../vcs/GitVcsDriverCore.testkit.ts";
 import { workspacePathOverlaps } from "./workspaceLease.ts";
 import {
   decodeReleaseRequest,
@@ -193,7 +194,7 @@ it.effect("holds a valid case-variant receipt without spreading damage to other 
     if (aliasesExisting) expect(result._tag).toBe("Failure");
     else expect(result).toMatchObject({ _tag: "Success", success: null });
     expect(yield* fs.readFileString(marker(original))).toBe(JSON.stringify(request));
-  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.effect("tests case folding only with names whose case change converts back", () =>
@@ -215,7 +216,7 @@ it.effect("tests case folding only with names whose case change converts back", 
     expect(yield* releaseReservesWorktree(fs, root, path.join(checkouts, "checkout"))).toBe(
       yield* volumeFolds(root),
     );
-  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.live(
@@ -286,7 +287,7 @@ it.live(
       expect(accepted?.receipt).toBe(setup);
       expect(accepted?.request).toEqual(request);
       expect(accepted?.contents).toBe(contents);
-    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it("keeps the error code and the named file when a failure line is cut", () => {
@@ -304,7 +305,13 @@ it("keeps the error code and the named file when a failure line is cut", () => {
   expect(text).toHaveLength("read failed".length + 2 * (": ".length + 1024));
 });
 
-const sealedCheckout = (options: { inPlace?: true; longRoot?: true } = {}) =>
+const sealedCheckout = (
+  options: {
+    inPlace?: true;
+    longRoot?: true;
+    createdBy?: GitVcsDriver.GitVcsDriver["Service"];
+  } = {},
+) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -339,7 +346,14 @@ const sealedCheckout = (options: { inPlace?: true; longRoot?: true } = {}) =>
       "-m",
       "base",
     );
-    yield* git(project, "worktree", "add", "-b", "feature", checkout);
+    if (options.createdBy) {
+      yield* options.createdBy.createWorktree({
+        cwd: project,
+        path: checkout,
+        refName: "main",
+        newRefName: "feature",
+      });
+    } else yield* git(project, "worktree", "add", "-b", "feature", checkout);
     const modules = path.join(checkout, "node_modules");
     yield* fs.makeDirectory(modules);
     yield* fs.writeFileString(path.join(modules, "installed.js"), "package contents");
@@ -425,7 +439,7 @@ it.live.skipIf(isWindowsHost)(
           ]),
         );
       expect(yield* releaseHold(request, project)).toBeNull();
-    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.live.each([
@@ -479,7 +493,7 @@ it.live.each([
       expect(exact.branch).toBe("feature\u00a0");
       expect(yield* releaseHold(exact, project)).toBeNull();
     }
-  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.live("holds a newly set pull request base after an absent base was queued", () =>
@@ -500,7 +514,7 @@ it.live("holds a newly set pull request base after an absent base was queued", (
     expect(yield* releaseHold(unrecorded, fixture.project)).toBe(
       "the release receipt predates base recording; queue the release again",
     );
-  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.live.each(["refs/heads/main", "refs/remotes/origin/main"] as const)(
@@ -518,7 +532,7 @@ it.live.each(["refs/heads/main", "refs/remotes/origin/main"] as const)(
       const request = yield* decodeReleaseRequest(yield* fixture.fs.readFileString(release.file));
       expect(request.branchBase?.ref).toBe(ref);
       expect(yield* releaseHold(request, fixture.project)).toBeNull();
-    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.live.each([
@@ -538,7 +552,7 @@ it.live.each([
     });
     const error = yield* Effect.flip(queueRelease(fixture));
     expect(error).toMatchObject({ _tag: "GitCommandError", detail: expect.stringContaining(key) });
-  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.live.each(["empty", "multiple"] as const)("rejects %s branch base configuration", (mode) =>
@@ -558,7 +572,7 @@ it.live.each(["empty", "multiple"] as const)("rejects %s branch base configurati
       _tag: "GitCommandError",
       detail: expect.stringContaining("exactly one nonempty value"),
     });
-  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.live.each(["saved cache", "installed dependency", "setup proof"] as const)(
@@ -592,7 +606,7 @@ it.live.each(["saved cache", "installed dependency", "setup proof"] as const)(
           ),
         ).toBe("local build contents");
       }
-    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.live.each(["index.lock", "index.t3-refresh.lock", "locked"] as const)(
@@ -613,7 +627,72 @@ it.live.each(["index.lock", "index.t3-refresh.lock", "locked"] as const)(
       expect(yield* Effect.flip(verify)).toMatchObject({
         detail: "The restored checkout is locked.",
       });
-    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
+// The driver holds the checkout's background index refresh with its copy in the admin folder.
+// Both checks must wait it out: inspecting first, they would find the copy and end before it.
+it.live.each(["no other lock", "index.lock"] as const)(
+  "inspects a new checkout only after its background index refresh ends (%s)",
+  (lock) =>
+    Effect.gen(function* () {
+      const held = yield* makeDriverHoldingIndexRefresh;
+      const fixture = yield* sealedCheckout({ createdBy: held.driver });
+      const { fs, path, project, checkout, admin } = fixture;
+      const { file } = yield* queueRelease(fixture);
+      const request = yield* decodeReleaseRequest(yield* fs.readFileString(file));
+      yield* fs.rename(file, file + ".releasing");
+      yield* Deferred.await(held.atCopy);
+      yield* Deferred.succeed(held.copyAllowed, undefined);
+      yield* Deferred.await(held.copied);
+      if (lock === "index.lock") yield* fs.writeFileString(path.join(admin, lock), "");
+      const check = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        Effect.gen(function* () {
+          const waiting = yield* Deferred.make<void>();
+          const fiber = yield* Effect.forkChild(
+            effect.pipe(
+              Effect.provideService(GitVcsDriver.GitVcsDriver, {
+                ...held.driver,
+                awaitWorktreeIndexRefresh: (gitDir) =>
+                  Deferred.succeed(waiting, undefined).pipe(
+                    Effect.andThen(held.driver.awaitWorktreeIndexRefresh(gitDir)),
+                  ),
+              }),
+            ),
+          );
+          const waited = yield* Effect.raceFirst(
+            Deferred.await(waiting).pipe(Effect.as(true)),
+            Fiber.await(fiber).pipe(Effect.as(false)),
+          );
+          return { fiber, waited };
+        });
+      const recovery = yield* check(
+        Effect.result(
+          recoverInterruptedWorktree(checkout, project, "feature", {
+            original: { ...request, backupDirectory: path.dirname(file) },
+          }),
+        ),
+      );
+      const holding = yield* check(releaseHold(request, project));
+      expect([recovery.waited, holding.waited]).toEqual([true, true]);
+      yield* Deferred.succeed(held.finish, undefined);
+      const recovered = yield* Fiber.join(recovery.fiber);
+      const hold = yield* Fiber.join(holding.fiber);
+      if (lock === "index.lock") {
+        expect(recovered).toMatchObject({
+          failure: { detail: "The restored checkout is locked." },
+        });
+        expect(hold).toContain("index.lock");
+        // The refresh never takes over or removes a lock another process holds.
+        expect(yield* fs.exists(path.join(admin, lock))).toBe(true);
+      } else {
+        expect(recovered).toMatchObject({ _tag: "Success" });
+        expect(hold).toBeNull();
+      }
+      expect(
+        (yield* fs.readDirectory(admin)).filter((name) => name.includes("t3-refresh")),
+      ).toEqual([]);
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.live("retains unknown ignored build files without relinking installed dependencies", () =>
@@ -746,7 +825,7 @@ it.live("retains unknown ignored build files without relinking installed depende
       runId: null,
       savedAllocatedBytes: null,
     });
-  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.live("holds an original installed file that the owner changed after setup", () =>
@@ -762,7 +841,7 @@ it.live("holds an original installed file that the owner changed after setup", (
     expect(yield* fs.readFileString(path.join(modules, "installed.js"))).toBe(
       "edited by the owner",
     );
-  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.live("holds a checkout whose dependencies were installed in place", () =>
@@ -776,7 +855,7 @@ it.live("holds a checkout whose dependencies were installed in place", () =>
       "worktree contains tracked, untracked or ignored local data",
     );
     expect(yield* fs.readFileString(path.join(modules, "installed.js"))).toBe("package contents");
-  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 it.live(
@@ -810,5 +889,5 @@ it.live(
       expect(yield* workspacePathOverlaps(stage, path.join(danglingAlias, "child"))).toBe(true);
       expect(yield* workspacePathOverlaps(stage, "relative/path")).toBe(true);
       expect(yield* workspacePathOverlaps(stage, "")).toBe(true);
-    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );

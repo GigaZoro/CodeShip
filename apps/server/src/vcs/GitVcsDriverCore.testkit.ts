@@ -3,10 +3,14 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
@@ -42,6 +46,58 @@ export const makeFailedGitHandle = (stderr: string) =>
     getInputFd: () => Sink.drain,
     getOutputFd: () => Stream.empty,
   });
+
+// A driver whose new checkouts always leave their index refresh to the background: it reports
+// each checkout index stamped in a second the first refresh cannot outlast. That refresh stops
+// before its copy until `copyAllowed`, then holds the copy in the admin folder until `finish`.
+export const makeDriverHoldingIndexRefresh = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const pathService = yield* Path.Path;
+  const atCopy = yield* Deferred.make<void>();
+  const copyAllowed = yield* Deferred.make<void>();
+  const copied = yield* Deferred.make<void>();
+  const finish = yield* Deferred.make<void>();
+  const stamps = new Map<string, Date>();
+  const isCheckoutIndex = (file: string) =>
+    pathService.basename(file) === "index" &&
+    pathService.basename(pathService.dirname(pathService.dirname(file))) === "worktrees";
+  // The driver refreshes in the background only when its wait for the next second is under two.
+  const stamp = (file: string) =>
+    Effect.map(Clock.currentTimeMillis, (now) => {
+      let mtime = stamps.get(file);
+      if (!mtime)
+        stamps.set(
+          file,
+          (mtime = DateTime.toDateUtc(
+            DateTime.makeUnsafe((Math.floor((now + 1_900) / 1_000) - 1) * 1_000),
+          )),
+        );
+      return mtime;
+    });
+  const held: FileSystem.FileSystem = {
+    ...fileSystem,
+    stat: (file) =>
+      isCheckoutIndex(file)
+        ? Effect.gen(function* () {
+            const info = yield* fileSystem.stat(file);
+            return { ...info, mtime: Option.some(yield* stamp(file)) };
+          })
+        : fileSystem.stat(file),
+    copyFile: (from, to) =>
+      to.endsWith(".t3-refresh")
+        ? Deferred.succeed(atCopy, undefined).pipe(
+            Effect.andThen(Deferred.await(copyAllowed)),
+            Effect.andThen(fileSystem.copyFile(from, to)),
+            Effect.andThen(Deferred.succeed(copied, undefined)),
+            Effect.andThen(Deferred.await(finish)),
+          )
+        : fileSystem.copyFile(from, to),
+  };
+  const driver = yield* makeGitVcsDriverCore().pipe(
+    Effect.provideService(FileSystem.FileSystem, held),
+  );
+  return { driver: GitVcsDriver.GitVcsDriver.of(driver), atCopy, copyAllowed, copied, finish };
+});
 
 export const makeNonRepositoryHandle = () => makeFailedGitHandle("fatal: not a git repository");
 
@@ -106,12 +162,28 @@ export const makeDriverReleasingLock = (
     return { driver, failures };
   });
 
+// Call right after creating a temp dir in a suite whose driver outlives the test. Scopes close
+// newest first, so this runs before the dir is removed, which a checkout's background index
+// refresh writing into its admin folder below would otherwise race.
+export const awaitIndexRefreshesBeforeRemoval = (directory: string) =>
+  Effect.flatMap(Effect.serviceOption(GitVcsDriver.GitVcsDriver), (driver) =>
+    Option.isSome(driver)
+      ? Effect.addFinalizer(() =>
+          driver.value.awaitWorktreeIndexRefresh(directory).pipe(Effect.asVoid, Effect.orDie),
+        )
+      : Effect.void,
+  );
+
 export const makeTmpDir = (
   prefix = "git-vcs-driver-test-",
 ): Effect.Effect<string, PlatformError.PlatformError, FileSystem.FileSystem | Scope.Scope> =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
-    return yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped({ prefix }));
+    const directory = yield* fileSystem.realPath(
+      yield* fileSystem.makeTempDirectoryScoped({ prefix }),
+    );
+    yield* awaitIndexRefreshesBeforeRemoval(directory);
+    return directory;
   });
 
 export const writeTextFile = (

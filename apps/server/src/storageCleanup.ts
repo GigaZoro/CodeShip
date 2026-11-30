@@ -2757,6 +2757,7 @@ const make = Effect.gen(function* () {
               // Git requires force for submodules; recursive checks above cannot make removal atomic.
               force: submodules.force,
               execute: git.execute,
+              awaitIndexRefresh: git.awaitWorktreeIndexRefresh,
               run: (args) => cleanupGit(repository, [...args], "git worktree remove"),
             });
             if (release) {

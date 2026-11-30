@@ -170,7 +170,7 @@ describe.skipIf(!symlinksSupported || !gitSupportsCache)("worktree checkout cach
       // The clone has its own files: editing one leaves the cache and the other worktree alone.
       NodeFS.writeFileSync(NodePath.join(fast, "README.md"), "changed\n");
       assert.equal(sh(stock, ["status", "--porcelain"]), "");
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   it.effect("moves an older cached checkout to the requested commit", () =>
@@ -188,7 +188,7 @@ describe.skipIf(!symlinksSupported || !gitSupportsCache)("worktree checkout cach
       const stock = yield* fixture.create("stock", "main", false);
       assert.deepStrictEqual(snapshot(fast), snapshot(stock));
       assert.equal(sh(fast, ["status", "--porcelain"]), "");
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   it.effect("caches a far newer commit by moving the older cached checkout", () =>
@@ -210,7 +210,7 @@ describe.skipIf(!symlinksSupported || !gitSupportsCache)("worktree checkout cach
       assert.deepStrictEqual(snapshot(fast), snapshot(stock));
       assert.equal(sh(fast, ["status", "--porcelain"]), "");
       assert.isTrue(indexMatchesFiles(fast));
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   it.effect("runs the post-checkout hook as git worktree add would", () =>
@@ -225,7 +225,7 @@ describe.skipIf(!symlinksSupported || !gitSupportsCache)("worktree checkout cach
       assert.isFalse(fixture.checkedOutWithGit("fast"));
       const commit = sh(fixture.repo, ["rev-parse", "main"]);
       assert.equal(NodeFS.readFileSync(marker, "utf8").trim(), `${"0".repeat(40)} ${commit} 1`);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   it.effect("checks out with Git when the checkout adds a post-index-change hook", () =>
@@ -244,7 +244,7 @@ describe.skipIf(!symlinksSupported || !gitSupportsCache)("worktree checkout cach
       yield* fixture.create("fallback");
       assert.isTrue(fixture.checkedOutWithGit("fallback"));
       assert.isTrue(NodeFS.existsSync(marker));
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   it.effect("clones the branch Git checks out when a tag has the same name", () =>
@@ -260,7 +260,7 @@ describe.skipIf(!symlinksSupported || !gitSupportsCache)("worktree checkout cach
       assert.isFalse(fixture.checkedOutWithGit("fast"));
       assert.deepStrictEqual(snapshot(fast), snapshot(stock));
       assert.equal(sh(fast, ["status", "--porcelain"]), "");
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   it.effect("does not cache checkouts whose attributes name a filter", () =>
@@ -273,7 +273,7 @@ describe.skipIf(!symlinksSupported || !gitSupportsCache)("worktree checkout cach
       yield* fixture.build(yield* fixture.create("stock", "main", false));
       yield* fixture.create("next");
       assert.isTrue(fixture.checkedOutWithGit("next"));
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   const cacheEntry = (fixture: { cacheDir: string }) => {
@@ -352,6 +352,6 @@ describe.skipIf(!symlinksSupported || !gitSupportsCache)("worktree checkout cach
       const stock = yield* fixture.create("stock", "main", false);
       assert.deepStrictEqual(snapshot(created), snapshot(stock));
       assert.equal(sh(created, ["status", "--porcelain"]), "");
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 });

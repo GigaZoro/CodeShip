@@ -528,6 +528,8 @@ const stagedWindowsCheckout = Effect.fn("WorktreeRelease.stagedWindowsCheckout")
     const back = gitOutputLine(yield* fs.readFileString(NodePath.join(admin, "gitdir")));
     if (NodePath.relative(NodePath.resolve(admin, back), NodePath.join(cwd, ".git")) !== "")
       continue;
+    // As in worktreeRegistration: callers read this admin folder for locks and the removal plan.
+    yield* (yield* GitVcsDriver.GitVcsDriver).awaitWorktreeIndexRefresh(admin);
     return { stage, pointer, admin, common };
   }
   return null;
@@ -572,6 +574,7 @@ export const finishWindowsSetupRemoval = Effect.fn("WorktreeRelease.finishWindow
       resume: true,
       verifyReleaseHistory,
       execute: git.execute,
+      awaitIndexRefresh: git.awaitWorktreeIndexRefresh,
       run: (args) => git.execute({ operation, cwd: projectRoot, args, timeoutMs: 300_000 }),
     });
     yield* remove;
@@ -1423,15 +1426,16 @@ const worktreeRegistration = Effect.fn("WorktreeRelease.registration")(function*
       yield* readGit(projectRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
     ),
   );
-  // A checkout created moments ago may still be swapping in its refreshed index. Any lock or
-  // refresh file left after that belongs to another process or a crash, so callers still refuse it.
-  yield* (yield* GitVcsDriver.GitVcsDriver).awaitWorktreeIndexRefresh(admin);
   const backPointer = gitOutputLine(yield* fs.readFileString(path.join(admin, "gitdir")));
   if (
     path.dirname(admin) !== path.join(common, "worktrees") ||
     (yield* existingWorkspacePath(path.resolve(admin, backPointer))) !== path.join(cwd, ".git")
   )
     return null;
+  // A checkout created moments ago may still be swapping in its refreshed index. Any lock or
+  // refresh file left after that belongs to another process or a crash, so callers still refuse it.
+  // Only a new registration starts a refresh, so none can begin in this admin folder after the wait.
+  yield* (yield* GitVcsDriver.GitVcsDriver).awaitWorktreeIndexRefresh(admin);
   return { admin, common };
 });
 

@@ -154,7 +154,7 @@ it.effect.each([
           isPrimary: true,
         },
       ]);
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("filterIgnoredPaths treats leading-colon paths literally and preserves ./ prefixes", () =>
@@ -180,7 +180,7 @@ it.effect("filterIgnoredPaths treats leading-colon paths literally and preserves
       "./plain.log",
     ]);
     assert.deepEqual(kept, [":shadow", ":(foo)", "keep.ts"]);
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 // Forking the server for every git call stalls its event loop in proportion to its RSS.
@@ -400,7 +400,7 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
       );
       yield* fs.remove(sharedPack);
       yield* git(["fsck", "--full"]);
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each(["interrupt", "timeout"] as const)(
@@ -487,7 +487,7 @@ it.effect.each(["interrupt", "timeout"] as const)(
         yield* fs.readFileString(otherOperation),
         "another git-lfs process is hashing this",
       );
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 const checkpointLfsStorageCases = [
@@ -544,7 +544,7 @@ it.effect.each(checkpointLfsStorageCases)(
         "large untracked data\n",
       );
       assert.isFalse(yield* fs.exists(path.join(storage, "tmp")));
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -585,7 +585,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         yield* fs.readFileString(path.join(cwd, "weights.npz")),
         "large untracked data\n",
       );
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint capture fails instead of dropping Git LFS objects it cannot list", () =>
@@ -633,7 +633,7 @@ it.effect("checkpoint capture fails instead of dropping Git LFS objects it canno
       allowNonZeroExit: true,
     });
     assert.strictEqual(ref.exitCode, 1);
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each(["failure", "interrupt"] as const)(
@@ -701,7 +701,7 @@ it.effect.each(["failure", "interrupt"] as const)(
         "new checkpoint content\n",
       );
       yield* git(["fsck", "--full"]);
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each([
@@ -744,7 +744,7 @@ it.effect.each([
         index === "head" ? (yield* git(["rev-parse", "HEAD^{tree}"])).stdout : stagedTree,
       );
       assert.strictEqual(yield* fs.readFileString(path.join(cwd, "file.txt")), file);
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint publication falls back to rename where hardlinks are unavailable", () =>
@@ -776,7 +776,7 @@ it.effect("checkpoint publication falls back to rename where hardlinks are unava
     assert.isTrue(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef }));
     assert.match((yield* git(["count-objects", "-v"])).stdout, /^garbage: 0$/m);
     yield* git(["fsck", "--full"]);
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -800,7 +800,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
       assert.strictEqual((yield* fs.stat(directory)).mode & 0o7777, expectedMode);
       yield* git(["fsck", "--full"]);
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint capture ignores an inherited object directory", () =>
@@ -830,7 +830,7 @@ it.effect("checkpoint capture ignores an inherited object directory", () =>
       [],
     );
     yield* git(["fsck", "--full"]);
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 // A file no older than the index that recorded it is racy: Git must read it, not trust its stat.
@@ -1201,7 +1201,7 @@ it.effect.each([
       );
       assert.strictEqual(rebuilt === 0, reuses);
       yield* git(["fsck", "--connectivity-only"]);
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each([
@@ -1244,7 +1244,7 @@ it.effect.each([
     );
     yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
     assert.deepEqual(sparseAdds, [sparse]);
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("a capture through a kept index skips the index rebuild and its scan", () =>
@@ -1297,7 +1297,7 @@ it.effect("a capture through a kept index skips the index rebuild and its scan",
       "diff-tree",
       ...end,
     ]);
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each(["sha1", "sha256"] as const)(
@@ -1329,7 +1329,7 @@ it.effect.each(["sha1", "sha256"] as const)(
       );
       assert.deepEqual(yield* fs.readFile(path.join(cwd, ".git/index")), originalIndex);
       yield* git(["fsck", "--full"]);
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint capture skips untracked nested repositories without a commit", () =>
@@ -1376,7 +1376,7 @@ it.effect("checkpoint capture skips untracked nested repositories without a comm
       yield* fileSystem.readFileString(path.join(cwd, nested, "private.txt")),
       "nested\n",
     );
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 // Root reads mode-000 files, so the permission failure only exists for other users.
@@ -1418,7 +1418,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getu
         "committed\n",
       );
       assert.strictEqual((yield* git(["ls-tree", checkpointRef, "--", "secret.txt"])).stdout, "");
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.skipIf(!symlinksSupported)(
@@ -1466,7 +1466,7 @@ it.effect.skipIf(!symlinksSupported)(
         (yield* git(["show", `${checkpointRef}:sub/dir/nested.txt`])).stdout,
         "from-link\n",
       );
-    }).pipe(Effect.scoped, Effect.provide(layerGitCaptureContract)),
+    }).pipe(Effect.provide(layerGitCaptureContract), Effect.scoped),
 );
 
 it.effect("checkpoint capture keeps the shared index a split index still uses", () =>
@@ -1486,7 +1486,7 @@ it.effect("checkpoint capture keeps the shared index a split index still uses", 
     assert.strictEqual((yield* git(["show", `${checkpointRef}:untracked.txt`])).stdout, "new\n");
     assert.strictEqual((yield* git(["ls-files", "--cached"])).stdout, "file.txt\n");
     assert.strictEqual((yield* git(["diff", "--cached", "--name-only"])).stdout, "file.txt\n");
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint recovery discovers nested HEAD independently of inherited GIT_DIR", () =>
@@ -1507,7 +1507,7 @@ it.effect("checkpoint recovery discovers nested HEAD independently of inherited 
     assert.strictEqual((yield* git(["show", `${checkpointRef}:file.txt`])).stdout, "unstaged\n");
     assert.strictEqual((yield* git(["ls-tree", "-r", checkpointRef, "--", "empty"])).stdout, "");
     assert.deepEqual(yield* fs.readFile(path.join(cwd, ".git", "index")), originalIndex);
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint capture still fails when a clean filter rejects a file", () =>
@@ -1534,7 +1534,7 @@ it.effect("checkpoint capture still fails when a clean filter rejects a file", (
     }
     assert.deepEqual(yield* fileSystem.readFile(path.join(cwd, ".git", "index")), originalIndex);
     assert.isFalse(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef }));
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint capture keeps LF files that core.safecrlf would refuse to commit", () =>
@@ -1554,7 +1554,7 @@ it.effect("checkpoint capture keeps LF files that core.safecrlf would refuse to 
     assert.strictEqual((yield* git(["show", `${checkpointRef}:file.txt`])).stdout, "unstaged\n");
     assert.strictEqual((yield* git(["show", `${checkpointRef}:untracked.txt`])).stdout, "new\n");
     assert.deepEqual(yield* fileSystem.readFile(path.join(cwd, ".git", "index")), originalIndex);
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint capture refuses a truncated nested repository listing", () =>
@@ -1584,7 +1584,7 @@ it.effect("checkpoint capture refuses a truncated nested repository listing", ()
 
     assert.strictEqual(result._tag, "Failure");
     assert.isFalse(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef }));
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint capture skips an ignored project while keeping its allowed sibling", () =>
@@ -1623,7 +1623,7 @@ it.effect("checkpoint capture skips an ignored project while keeping its allowed
     if (ignored._tag === "Failure") {
       assert.strictEqual(ignored.failure._tag, "VcsUnsupportedOperationError");
     }
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each([
@@ -1650,7 +1650,7 @@ it.effect.each([
         (yield* git(["ls-tree", "-r", "--name-only", checkpointRef])).stdout.split("\n"),
         notesPath,
       );
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each([
@@ -1703,7 +1703,7 @@ it.effect.each([
           `${file} working\n`,
         );
       }
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each([
@@ -1809,7 +1809,7 @@ it.effect.each([
         assert.isFalse(yield* fs.exists(`${index}.lock`));
       }
       assert.deepEqual(yield* fs.readFile(path.join(cwd, ".git", "index")), originalIndex);
-    }).pipe(Effect.scoped, Effect.provide(layerGitCaptureContract)),
+    }).pipe(Effect.provide(layerGitCaptureContract), Effect.scoped),
 );
 
 it.effect("checkpoint recovery preserves interruption and removes the private index", () =>
@@ -1843,7 +1843,7 @@ it.effect("checkpoint recovery preserves interruption and removes the private in
     assert.isDefined(privateIndex);
     assert.isFalse(yield* fs.exists(privateIndex!));
     assert.isFalse(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef }));
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each(
@@ -1952,7 +1952,7 @@ it.effect.each(
         );
       }
       assert.strictEqual(freshReadTrees, indexState === "missing" ? 2 : 0);
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each(
@@ -2029,7 +2029,7 @@ it.effect.each(
       assert.strictEqual(freshReadTrees, 0);
       assert.strictEqual(yield* fs.readFileString(path.join(cwd, ".git/reads")), "");
       assert.deepEqual(yield* fs.readFile(path.join(cwd, ".git/index")), originalIndex);
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each([1_700_000_000, 1_700_000_000.9999])(
@@ -2059,7 +2059,7 @@ it.effect.each([1_700_000_000, 1_700_000_000.9999])(
       assert.strictEqual((yield* git(["show", `${checkpointRef}:file.txt`])).stdout, "after!\n");
       assert.deepEqual(yield* fileSystem.readFile(indexPath), originalIndex);
       assert.deepEqual((yield* fileSystem.stat(indexPath)).mtime, originalIndexMtime);
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each(["local", "mixed", "exit", "non-UTF-8 refs", "pruned ref"] as const)(
@@ -2166,7 +2166,7 @@ it.effect.each(["local", "mixed", "exit", "non-UTF-8 refs", "pruned ref"] as con
           "pruned ref": ["HEAD", "refs", "worktree HEADs"],
         }[mode],
       );
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint authorship reads only reflogs of refs holding the turn's commits", () =>
@@ -2261,7 +2261,7 @@ it.effect("checkpoint authorship reads only reflogs of refs holding the turn's c
       if (args.includes("--all")) assert.include(args, "--exclude=refs/*");
       for (const ref of refs) assert.notInclude(ref, "unrelated");
     }
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint authorship works with git that rejects --diff-merges=remerge", () =>
@@ -2315,7 +2315,7 @@ it.effect("checkpoint authorship works with git that rejects --diff-merges=remer
       }),
       new Set(["local.txt"]),
     );
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("a branch switch landing after the snapshot belongs to the next checkpoint", () =>
@@ -2372,7 +2372,7 @@ it.effect("a branch switch landing after the snapshot belongs to the next checkp
 
     assert.deepEqual(yield* changedSince(first, second), { patch: "", authored: null });
     assert.deepEqual(yield* changedSince(second, third), { patch: "", authored: null });
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each([{ snapshot: "before the switch" }, { snapshot: "after the switch" }])(
@@ -2432,7 +2432,7 @@ it.effect.each([{ snapshot: "before the switch" }, { snapshot: "after the switch
       assert.notInclude(patch, "a.txt");
       assert.include(patch, "b/b.txt");
       assert.isNull(yield* driver.checkpoints.listAuthoredPaths(refs));
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint capture preserves racy edits made after resetting the index", () =>
@@ -2475,7 +2475,7 @@ it.effect("checkpoint capture preserves racy edits made after resetting the inde
     assert.strictEqual((yield* git(["show", `${checkpointRef}:file.txt`])).stdout, "staged\n");
     assert.deepEqual(yield* fileSystem.readFile(indexPath), originalIndex);
     assert.deepEqual((yield* fileSystem.stat(indexPath)).mtime, originalIndexMtime);
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each(
@@ -2553,7 +2553,7 @@ it.effect.each(
         "added in second turn\n",
       );
       assert.deepEqual(yield* fileSystem.readFile(path.join(cwd, ".git", "index")), originalIndex);
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.each(["missing", "invalid"] as const)(
@@ -2580,7 +2580,7 @@ it.effect.each(["missing", "invalid"] as const)(
       } else {
         assert.strictEqual(yield* fileSystem.readFileString(indexPath), "invalid index");
       }
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 const captureRecordingGitCommands = Effect.fn("test.captureRecordingGitCommands")(function* (
@@ -2647,7 +2647,7 @@ it.effect.each(["committed", "unborn"] as const)(
         parents,
         head === "committed" ? [(yield* git(["rev-parse", "HEAD"])).stdout.trim()] : [],
       );
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("checkpoint capture outside a repository fails with the common dir lookup error", () =>
@@ -2663,7 +2663,7 @@ it.effect("checkpoint capture outside a repository fails with the common dir loo
     assert.instanceOf(error, VcsProcessExitError);
     assert.strictEqual(error.operation, "GitVcsDriver.checkpoints.resolveGitCommonDir");
     assert.strictEqual(error.exitCode, 128);
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -2702,7 +2702,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         ),
         [],
       );
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -2747,7 +2747,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           "nested\n",
         );
       }
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("restores empty checkpoints without changing paths outside the workspace", () =>
@@ -2851,7 +2851,7 @@ it.effect("restores empty checkpoints without changing paths outside the workspa
         );
       }
     }
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("restores a checkpoint before the first commit without staging its files", () =>
@@ -2892,7 +2892,7 @@ it.effect("restores a checkpoint before the first commit without staging its fil
       });
       assert.strictEqual(staged.stdout.trim(), nested ? "outside.txt" : "");
     }
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("restores edits to skip-worktree files whose checkpoint content matches HEAD", () =>
@@ -2915,7 +2915,7 @@ it.effect("restores edits to skip-worktree files whose checkpoint content matche
     );
 
     assert.strictEqual(yield* fileSystem.readFileString(skippedPath), "original\n");
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("sparse restore rewrites manual skip-worktree files and keeps exclusions absent", () =>
@@ -2973,7 +2973,7 @@ it.effect("sparse restore rewrites manual skip-worktree files and keeps exclusio
       assert.strictEqual(yield* fs.readFileString(path.join(cwd, "in/normal")), "original\n");
       assert.isFalse(yield* fs.exists(path.join(cwd, "out")));
     }
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("restores and deletes checkpoints inside populated submodules", () =>
@@ -3040,7 +3040,7 @@ it.effect("restores and deletes checkpoints inside populated submodules", () =>
       const ref = yield* git(cwd, ["for-each-ref", "refs/t3"]);
       assert.strictEqual(ref.stdout, "");
     }
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 // The real VCS process, spawning `command` wherever the driver runs git.
@@ -3066,7 +3066,7 @@ it.effect("GitVcsDriver treats a missing git executable as outside any repositor
 
     assert.strictEqual(yield* driver.isInsideWorkTree(cwd), false);
     assert.strictEqual(yield* driver.detectRepository(cwd), null);
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -3084,7 +3084,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       const repository = yield* driver.detectRepository(cwd);
       assert.strictEqual(repository?.rootPath, yield* fileSystem.realPath(cwd));
       assert.strictEqual(repository?.metadataPath, ".git");
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -3106,7 +3106,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         assert.strictEqual(repository?.rootPath, yield* fileSystem.realPath(cwd));
         assert.strictEqual(repository?.metadataPath, yield* fileSystem.realPath(gitDir));
       }
-    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -3124,7 +3124,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       assert.strictEqual(error._tag, "VcsProcessSpawnError");
       const detectionError = yield* driver.detectRepository(process.cwd()).pipe(Effect.flip);
       assert.strictEqual(detectionError._tag, "VcsProcessSpawnError");
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );
 
 it.effect("GitVcsDriver fails repository probes when git cannot read the repository config", () =>
@@ -3161,7 +3161,7 @@ it.effect("GitVcsDriver fails repository probes when git cannot read the reposit
         `a bad ${name} config is an operational failure, not an absent repository or ref`,
       );
     }
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("GitVcsDriver reports no repository for a deleted cwd or a bare repository", () =>
@@ -3178,7 +3178,7 @@ it.effect("GitVcsDriver reports no repository for a deleted cwd or a bare reposi
       assert.equal(yield* driver.isInsideWorkTree(cwd), false, cwd);
       assert.equal(yield* driver.detectRepository(cwd), null, cwd);
     }
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 // Git outputs CI's Git version cannot produce with a real repository.
@@ -3246,7 +3246,7 @@ it.effect("GitVcsDriver reads an absent checkpoint ref as absent despite a Git w
     const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/absent/0");
 
     assert.isFalse(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef }));
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("GitVcsDriver keeps Git's exit code and error lines when detection fails", () =>
@@ -3304,8 +3304,8 @@ it.effect.each([
     assert.notInclude(error.message, email);
     assert.notInclude(JSON.stringify(error), email);
   }).pipe(
-    Effect.scoped,
     Effect.provide(NodeServices.layer.pipe(Layer.provideMerge(NodeCrypto.layer))),
+    Effect.scoped,
   ),
 );
 
@@ -3438,8 +3438,8 @@ it.effect("checkpoint capture meters every git process it starts, including stre
     assert.strictEqual(yield* gitCommandCount(operation, "failure"), 0);
     assert.strictEqual((yield* gitCommandTiming(operation)).count, started);
   }).pipe(
-    Effect.scoped,
     Effect.provide(layerGitContract),
+    Effect.scoped,
     Effect.provideService(Metric.MetricRegistry, new Map()),
   ),
 );

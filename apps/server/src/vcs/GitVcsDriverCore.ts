@@ -99,6 +99,8 @@ const backgroundGitProcesses = Semaphore.makeUnsafe(2);
 // the last fetch; on busy repositories that alone outlasts the 30s default.
 const FETCH_REMOTE_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
 const WORKTREE_INDEX_REFRESH_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
+// A background refresh also sleeps out the checkout's second and copies and swaps the index.
+const WORKTREE_INDEX_REFRESH_WAIT = Duration.millis(WORKTREE_INDEX_REFRESH_TIMEOUT_MS + 60_000);
 const WORKTREE_REMOVE_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
 const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 const REF_SNAPSHOT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -1437,7 +1439,24 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const random = yield* SecureRandom.SecureRandom;
   const hostPlatform = yield* HostProcess.Platform;
   const serviceScope = yield* Effect.scope;
-  const pendingIndexRefreshes = new Map<string, { fiber?: Fiber.Fiber<void> }>();
+  // Background index refreshes by native git dir path, oldest first. An entry completes once its
+  // fiber exits, even when the fiber was interrupted before it ran, so no waiter misses or hangs on one.
+  const pendingIndexRefreshes = new Map<string, Set<Deferred.Deferred<void>>>();
+  // Native realpath of the nearest existing ancestor: the writer and every waiter must agree on
+  // case and 8.3 names, and a waiter may name a folder that is already gone.
+  const indexRefreshKey = (gitDir: string) =>
+    resolveWorkspacePath(gitDir).pipe(
+      Effect.mapError(
+        (cause) =>
+          new GitCommandError({
+            operation: "GitVcsDriver.awaitWorktreeIndexRefresh",
+            command: "realpath",
+            cwd: gitDir,
+            detail: "Could not resolve the worktree's Git directory.",
+            cause,
+          }),
+      ),
+    );
   const automaticFetchInterval = yield* VcsAutomaticFetchInterval;
   type StatusFetchState = {
     phase: "queued" | "running" | "claimed";
@@ -7018,12 +7037,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const lockPath = `${indexPath}.lock`;
     const stamp = (info: FileSystem.File.Info) =>
       `${info.size}:${Option.getOrUndefined(info.ino)}:${Option.getOrUndefined(info.mtime)?.getTime()}`;
-    const gitDir = yield* fileSystem.realPath(path.dirname(indexPath));
-    const previous = pendingIndexRefreshes.get(gitDir);
-    const pending: { fiber?: Fiber.Fiber<void> } = {};
-    pendingIndexRefreshes.set(gitDir, pending);
-    pending.fiber = yield* Effect.gen(function* () {
-      if (previous?.fiber) yield* Fiber.await(previous.fiber);
+    const gitDir = yield* indexRefreshKey(path.dirname(indexPath));
+    const refreshCopy = Effect.gen(function* () {
       yield* Effect.sleep(Duration.millis(delay));
       const copied = stamp(yield* fileSystem.stat(indexPath));
       yield* fileSystem.copyFile(indexPath, copyPath);
@@ -7045,23 +7060,73 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ),
         ),
       );
-    }).pipe(
-      Effect.ensuring(fileSystem.remove(copyPath).pipe(Effect.ignore)),
-      Effect.ignore({ log: "Debug" }),
-      Effect.ensuring(
-        Effect.sync(() => {
-          if (pendingIndexRefreshes.get(gitDir) === pending) pendingIndexRefreshes.delete(gitDir);
-        }),
-      ),
-      Effect.forkIn(serviceScope),
+    }).pipe(Effect.ensuring(fileSystem.remove(copyPath).pipe(Effect.ignore)));
+    const done = yield* Deferred.make<void>();
+    // Registering, forking and observing the fiber must not be split by an interrupt.
+    yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        let entries = pendingIndexRefreshes.get(gitDir);
+        if (!entries) pendingIndexRefreshes.set(gitDir, (entries = new Set()));
+        const earlier = [...entries];
+        entries.add(done);
+        const fiber = yield* Effect.gen(function* () {
+          // A refresh of the checkout removed and recreated at this path owns the copy until it ends.
+          for (const previous of earlier) yield* Deferred.await(previous);
+          yield* refreshCopy;
+        }).pipe(
+          Effect.tapDefect((defect) =>
+            Effect.logError("worktree index refresh failed with a defect", { gitDir, defect }),
+          ),
+          // Git holding the lock or the index changing only leaves the files to re-read.
+          Effect.ignore({ log: "Debug" }),
+          Effect.forkIn(serviceScope),
+        );
+        fiber.addObserver(() => {
+          entries.delete(done);
+          if (entries.size === 0 && pendingIndexRefreshes.get(gitDir) === entries)
+            pendingIndexRefreshes.delete(gitDir);
+          Deferred.doneUnsafe(done, Exit.void);
+        });
+      }),
     );
   });
 
   const awaitWorktreeIndexRefresh = Effect.fn("awaitWorktreeIndexRefresh")(function* (
     gitDir: string,
   ) {
-    const fiber = pendingIndexRefreshes.get(gitDir)?.fiber;
-    if (fiber) yield* Fiber.await(fiber);
+    if (pendingIndexRefreshes.size === 0) return false;
+    const root = yield* indexRefreshKey(gitDir);
+    const within = (key: string) => {
+      const relative = path.relative(root, key);
+      return (
+        relative === "" ||
+        (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+      );
+    };
+    let waited = false;
+    // Each entry leaves the map before it completes, so every pass waits out a different refresh.
+    for (;;) {
+      const oldest = [...pendingIndexRefreshes]
+        .find(([key]) => within(key))?.[1]
+        .values()
+        .next();
+      if (!oldest || oldest.done) return waited;
+      waited = true;
+      yield* Deferred.await(oldest.value).pipe(
+        Effect.timeoutOrElse({
+          duration: WORKTREE_INDEX_REFRESH_WAIT,
+          orElse: () =>
+            Effect.fail(
+              new GitCommandError({
+                operation: "GitVcsDriver.awaitWorktreeIndexRefresh",
+                command: "git update-index",
+                cwd: gitDir,
+                detail: `The new checkout's index refresh did not finish within ${Duration.format(WORKTREE_INDEX_REFRESH_WAIT)}.`,
+              }),
+            ),
+        }),
+      );
+    }
   });
 
   // Git writes the lock reason during registration, before checkout or user hooks can run.
@@ -8366,6 +8431,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       worktreePath: target,
       force: input.force === true,
       execute,
+      awaitIndexRefresh: awaitWorktreeIndexRefresh,
       run: (args) =>
         executeGitWithStableDiagnostics("GitVcsDriver.removeWorktree", input.cwd, args, {
           timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,

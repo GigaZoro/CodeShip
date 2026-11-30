@@ -482,6 +482,7 @@ interface PrepareLinkedWorktreeRemovalInput<A, E, R, VE = never> {
   readonly resume?: boolean;
   readonly verifyReleaseHistory?: Effect.Effect<void, VE>;
   readonly execute: GitVcsDriver.GitVcsDriver["Service"]["execute"];
+  readonly awaitIndexRefresh: GitVcsDriver.GitVcsDriver["Service"]["awaitWorktreeIndexRefresh"];
   readonly run: (args: ReadonlyArray<string>) => Effect.Effect<A, E, R>;
 }
 
@@ -555,6 +556,17 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
   // Git refuses to remove a worktree with untracked files unless forced, but
   // its check honors `status.showUntrackedFiles=no` and would delete them.
   const statusConfig = ["-c", "status.showUntrackedFiles=normal"];
+  // A checkout created moments ago may still be swapping in its refreshed index. Removing it or
+  // snapshotting its admin folder first would race that. Without a Git dir, Git's removal refuses.
+  const refreshedGitDir = yield* input
+    .execute({
+      operation: input.operation,
+      cwd: checkout,
+      args: ["rev-parse", "--absolute-git-dir"],
+    })
+    .pipe(Effect.option);
+  if (Option.isSome(refreshedGitDir))
+    yield* input.awaitIndexRefresh(gitOutputLine(refreshedGitDir.value.stdout));
   const linked =
     windows &&
     (yield* fileSystem.stat(pointer).pipe(

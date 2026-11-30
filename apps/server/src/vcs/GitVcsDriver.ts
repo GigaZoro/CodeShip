@@ -545,10 +545,11 @@ export class GitVcsDriver extends Context.Service<
     /** Deletes the macOS worktree checkout cache in the background. */
     readonly clearWorktreeCheckoutCache: Effect.Effect<void>;
     /**
-     * Waits for the index refresh a new checkout finishes in the background. It holds Git's
-     * index locks in `gitDir` (a real path), which lock checks must not mistake for another process.
+     * Waits for every index refresh a new checkout finishes in the background in `gitDir` or a Git
+     * dir below it. They hold Git's index locks there, which lock checks must not mistake for another
+     * process. Succeeds with whether one was in flight, and fails when one outlasts its own timeouts.
      */
-    readonly awaitWorktreeIndexRefresh: (gitDir: string) => Effect.Effect<void>;
+    readonly awaitWorktreeIndexRefresh: (gitDir: string) => Effect.Effect<boolean, GitCommandError>;
     /** Force-updates local `branch` to the primary remote's `ref`. */
     readonly fetchRefIntoBranch: (
       input: GitFetchRefInput & { readonly branch: string },

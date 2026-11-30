@@ -2679,7 +2679,7 @@ effectIt.live(
         );
         expect(harness.projection().runs.at(-1)?.status).toBe("running");
       }
-    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 effectIt.effect("leaves a managed worktree folder without .git that holds user files", () =>
@@ -2700,7 +2700,7 @@ effectIt.effect("leaves a managed worktree folder without .git that holds user f
     yield* harness.start;
     expect(harness.createWorktree).not.toHaveBeenCalled();
     expect(yield* fileSystem.readFileString(path.join(worktreePath, "notes.md"))).toBe("keep me");
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
 effectIt.effect.each([
@@ -2767,7 +2767,7 @@ effectIt.effect.each([
         },
       ]);
     }
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );
 
 effectIt.effect("runs setup for a worktree a send recreated before dispatch", () =>
@@ -2791,7 +2791,7 @@ effectIt.effect("runs setup for a worktree a send recreated before dispatch", ()
     expect(harness.createWorktree).not.toHaveBeenCalled();
     expect(runSetup).toHaveBeenCalledWith(expect.objectContaining({ worktreePath }));
     expect(harness.open).toHaveBeenCalledTimes(1);
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );
 
 effectIt.live.each([
@@ -3027,7 +3027,7 @@ effectIt.live.each([
       expect(yield* driver.readConfigValue(workspaceRoot, config("gh-merge-base"))).toBe(
         legacy ? base : null,
       );
-    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 for (const scenario of [
@@ -3347,7 +3347,7 @@ for (const scenario of [
         }
         expect(harness.open).toHaveBeenCalledOnce();
       }
-    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
   );
 }
 
@@ -3513,7 +3513,7 @@ effectIt.effect(
       expect(yield* start(project, "feature/restore", "original family")).toBe(0);
       expect(yield* fs.readFileString(file + ".released")).toBe(contents);
       expect(runSetup).not.toHaveBeenCalled();
-    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 effectIt.effect.each([
@@ -3739,6 +3739,7 @@ effectIt.effect.each([
           force: false,
           release: { ...release, setupReceiptHash: releaseDigest(contents) },
           execute: driver.execute,
+          awaitIndexRefresh: driver.awaitWorktreeIndexRefresh,
           run: (args) => driver.execute({ operation, cwd: workspaceRoot, args }),
         }).pipe(
           Effect.provideService(HostProcess.Platform, "win32"),
@@ -3886,7 +3887,7 @@ effectIt.effect.each([
       if (state === "setup retry")
         expect(yield* fs.readFileString(tracked)).toBe("tracked setup edit");
     }
-  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 effectIt.effect.each([
@@ -4018,7 +4019,7 @@ effectIt.effect.each([
       } else {
         expect(harness.startTurn).toHaveBeenCalledOnce();
       }
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
 effectIt.effect.each([
@@ -4112,7 +4113,7 @@ effectIt.effect.each([
       expect(runSetup).toHaveBeenCalledTimes(retry ? 1 : 0);
       expect(harness.startTurn).toHaveBeenCalledTimes(retry ? 1 : 0);
       expect(yield* fs.exists(receipt)).toBe(!retry);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
 effectIt.effect(
@@ -4158,7 +4159,7 @@ effectIt.effect(
       expect(harness.createWorktree).not.toHaveBeenCalled();
       expect(yield* fs.readFileString(marker)).toBe(invalid);
       expect(yield* fs.readFileString(file + ".setup")).toBe(setup);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
 effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting run", () =>
@@ -4242,7 +4243,7 @@ effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting r
         expect(yield* fs.exists(worktreePath)).toBe(true);
       }),
     );
-  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 effectIt.effect(
@@ -4304,7 +4305,7 @@ effectIt.effect(
         },
       ]);
       expect(JSON.stringify(harness.events)).not.toContain("private git diagnostic");
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );
 
 effectIt.effect("recovers an abandoned failed turn before continuing its native conversation", () =>
@@ -5273,7 +5274,7 @@ effectIt.effect.each(["cleanup-first", "startup-first"])(
           runtimePolicy: expect.objectContaining({ cwd: worktreePath }),
         }),
       );
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );
 
 // regression: #12341 a turn start overlapping a checkpoint restore wrote into the checkout
@@ -8017,6 +8018,7 @@ effectIt.effect.each(["terminal", "command", "process start"] as const)(
         force: false,
         release: { ...release, setupReceiptHash: releaseDigest(contents) },
         execute: driver.execute,
+        awaitIndexRefresh: driver.awaitWorktreeIndexRefresh,
         run: (args) => driver.execute({ operation, cwd: workspaceRoot, args }),
       }).pipe(
         Effect.provideService(HostProcess.Platform, "win32"),
@@ -8081,8 +8083,8 @@ effectIt.effect.each(["terminal", "command", "process start"] as const)(
       expect(yield* fs.exists(stage)).toBe(false);
     }).pipe(
       Effect.provideService(HostProcess.Platform, "win32"),
-      Effect.scoped,
       Effect.provide(layerRealGit),
+      Effect.scoped,
     ),
 );
 
@@ -8134,8 +8136,8 @@ effectIt.effect(
       expect(registered).toContain("branch refs/heads/sibling");
     }).pipe(
       Effect.provideService(HostProcess.Platform, "win32"),
-      Effect.scoped,
       Effect.provide(layerRealGit),
+      Effect.scoped,
     ),
 );
 
@@ -8217,5 +8219,5 @@ effectIt.effect(
       expect(yield* fs.readFileString(path.join(worktreePath, "tip.txt"))).toBe(
         "from local (release)\n",
       );
-    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );

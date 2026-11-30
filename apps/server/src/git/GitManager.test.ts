@@ -59,6 +59,7 @@ import {
 } from "@t3tools/provider-core/server/textGenerationOperations";
 import * as WorkerProcessSpawner from "../process/WorkerProcessSpawner.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { awaitIndexRefreshesBeforeRemoval } from "../vcs/GitVcsDriverCore.testkit.ts";
 import * as CheckoutCloner from "../vcs/CheckoutCloner.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -184,7 +185,9 @@ function makeTempDir(
 ): Effect.Effect<string, PlatformError.PlatformError, FileSystem.FileSystem | Scope.Scope> {
   return Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
-    return yield* fileSystem.makeTempDirectoryScoped({ prefix });
+    const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix });
+    yield* awaitIndexRefreshesBeforeRemoval(directory);
+    return directory;
   });
 }
 
