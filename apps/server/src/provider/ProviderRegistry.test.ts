@@ -1,4 +1,5 @@
 import * as ApiCreditBalance from "./ApiCreditBalance.ts";
+import { layerNoSpend } from "./ApiCreditBalance.testkit.ts";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import { vi } from "vite-plus/test";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -948,7 +949,7 @@ it.layer(
             }),
           ),
         );
-        const balance = yield* ApiCreditBalance.make;
+        const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
         yield* Effect.gen(function* () {
           const registry = yield* ProviderRegistry.ProviderRegistry;
           assert.equal(

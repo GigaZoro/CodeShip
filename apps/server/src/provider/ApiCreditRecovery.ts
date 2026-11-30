@@ -49,12 +49,20 @@ export const layer = Layer.effect(
           const providers = yield* registry.getProviders;
           const provider = providers.find((entry) => entry.instanceId === instanceId);
           if (provider?.driver !== "claudeAgent" || provider.billingKind !== "payPerUse") return;
+          // Spend may have crossed the cap since the last meter, and this check is a paid call.
+          yield* balances.meter;
           const balance = yield* balances.snapshot(instanceId);
           if (balance?.balanceState === "available") return;
           if (balance === undefined)
             return yield* new ApiCreditRecoveryError({
               instanceId,
               detail: "Configure this account's linked plan, grant and cycle end first.",
+            });
+          // A credit check is itself a paid call, and Anthropic accepting it would not lift the cap.
+          if (balance.grantStopped)
+            return yield* new ApiCreditRecoveryError({
+              instanceId,
+              detail: ApiCreditBalance.API_CREDIT_GRANT_USED_REASON,
             });
           const now = DateTime.toEpochMillis(yield* DateTime.now);
           const linkedPlan = providers.find(
@@ -123,6 +131,8 @@ export const layer = Layer.effect(
             Effect.tapError((error) => balances.recordFailure(instanceId, provider.driver, error)),
           );
           yield* balances.recordCheckSpend(instanceId, result.costUsd);
+          // The check needs the account enabled, which after a charge only the user does.
+          yield* balances.liftChargeStop(instanceId);
           yield* balances.recordSuccess(instanceId);
         }).pipe(
           Effect.provide(context),

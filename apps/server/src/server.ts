@@ -885,7 +885,20 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
 
 const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   Layer.provideMerge(ApiCreditUsage.layer),
-  Layer.provideMerge(ApiCreditBalance.layer.pipe(Layer.provide(layerPersistence))),
+  Layer.provideMerge(
+    ApiCreditBalance.layer.pipe(
+      Layer.provide(layerPersistence),
+      Layer.provide(
+        Layer.effect(
+          ApiCreditBalance.ApiCreditSpend,
+          Effect.gen(function* () {
+            const usage = yield* UsageService.UsageService;
+            return { readAccountSpend: usage.readAccountSpend };
+          }),
+        ),
+      ),
+    ),
+  ),
   Layer.provideMerge(ProjectionStoreV2.layer.pipe(Layer.provide(layerPersistence))),
   Layer.provideMerge(layerPtyAdapter),
   Layer.provideMerge(AcpRegistrySupport.layerFromHost.pipe(Layer.provide(ProviderHostLive.layer))),

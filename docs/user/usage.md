@@ -137,8 +137,8 @@ including any partial first-cycle grant.
 
 On claude.ai, open **Settings → Billing → API credits** (Team owners use **Organization settings
 → Billing**) and link a Console organization. Keep auto-reload off and use an organization with
-only granted credit if you want the provider's balance to be the hard spending limit. Each plan
-links to one organization, and each organization receives credits from one plan.
+only granted credit, so a missed estimate still cannot reach a card. Each plan links to one
+organization, and each organization receives credits from one plan.
 
 In **Settings → Providers & models** on web or desktop, add a separate Claude account with
 **Billing → Pay per use**. Enter that organization's **API key**, the **Linked plan account**,
@@ -149,6 +149,8 @@ its linked organization; CodeShip never claims credits, creates keys or enables 
 CodeShip's Claude Agent SDK runs can spend these credits with an API key. The credits also cover
 `claude -p` with that key, but do not cover interactive Claude Code or extra usage. Codex stays
 plan-only because ChatGPT subscriber API credits do not cover Codex, including API-key runs.
+Codex and Antigravity have no pay-per-use billing, so CodeShip never uses their subscriber
+credits beyond the plan.
 See [Claude's credit coverage](https://support.claude.com/en/articles/17154008) and
 [OpenAI's credit coverage](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions).
 
@@ -157,10 +159,18 @@ it resets first; API credit comes first when its billing cycle ends sooner. Ties
 plan reset times favor the plan. Banked resets and extra usage come after both. The account must
 support the requested model and be enabled for the project. This also applies to scheduled work.
 
-There is no CodeShip spending cap. When Anthropic reports that the credit balance is too low,
-the account stays unavailable until its next monthly cycle or a successful call. After credits
-arrive early, **Check API credit** runs a tiny billable request when that credit is next in
-expiry order. Restarting CodeShip or signing in again does not clear a spent balance.
+CodeShip stops a pay-per-use account once its estimated spend this cycle reaches the grant less
+a 10% safety margin, even while Anthropic still accepts calls, and routes nothing more to it
+until the next cycle. The account shows **Grant used: stopped by CodeShip**. Spend that cannot be
+fully estimated, such as a model without a price or incomplete history, counts as spent. Raising
+the grant lifts the stop when the estimate is back under the new cap.
+
+When Anthropic reports that the credit balance is too low, the account stays unavailable until its
+next monthly cycle or a successful call. After credits arrive early, **Check API credit** runs a
+tiny billable request when that credit is next in expiry order; it does not run for an account
+CodeShip stopped at its grant. When a failed call reports a payment or charge instead, CodeShip
+disables the account and shows why. Turn off auto-reload in Console billing, enable the account
+again, then use **Check API credit** to lift the stop. Restarting CodeShip or signing in again does not clear a spent balance.
 
 ## API credits on Usage
 
@@ -169,11 +179,11 @@ estimated remaining credit, expiry and state: **Not linked**, **Has balance** or
 An unlinked row includes the claim and setup steps. Each connected environment reports its own
 configured accounts.
 
-The page and agent capabilities use the same figures. Spend is estimated from available local
+The page and agent capabilities use the same figures. Spend is estimated from the account's local
 token history in the current cycle, plus auxiliary generation and explicit credit checks, using
-model prices. Older plan history is excluded. Missing prices or incomplete history are marked;
-accounts sharing a history home are not counted twice. These estimates cannot see other apps
-spending the org's credit, so the provider's refusal determines when an account is spent.
+model prices. Missing prices or incomplete history are marked and stop the account; of accounts
+sharing a history home, one is counted and the others stop. These estimates cannot see other apps
+or machines spending the org's credit, so give each organization's key to one CodeShip machine.
 
 ## Track subscription limits
 

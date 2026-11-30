@@ -94,7 +94,7 @@ export function ApiCredits({
         {summary && summary.accounts.length > 0 ? (
           <Text textRole="footnote" className="text-foreground-muted">
             {t(
-              "Spend is estimated from this environment’s recorded usage. Check Anthropic Console for the authoritative balance. CodeShip does not impose a spending cap; keep automatic reload off.",
+              "Spend is estimated from this environment’s recorded usage. Check Anthropic Console for the authoritative balance. CodeShip stops each account at its grant less a 10% safety margin; keep automatic reload off.",
             )}
           </Text>
         ) : null}

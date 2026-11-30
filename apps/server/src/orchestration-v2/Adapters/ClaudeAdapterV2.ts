@@ -5726,6 +5726,18 @@ export interface ClaudeAdapterV2Options {
   };
 }
 
+/** Anthropic's error text in a failed frame; tool inputs and agent output are left out. */
+export function claudeApiFailureText(
+  message: SDKAssistantMessage | SDKResultMessage,
+): ReadonlyArray<string> {
+  if (message.type === "assistant")
+    return [
+      ...(message.error ? [message.error] : []),
+      ...message.message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])),
+    ];
+  return message.subtype === "success" ? [message.result] : message.errors;
+}
+
 export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   adapterOptions: ClaudeAdapterV2Options,
 ) {
@@ -10199,7 +10211,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               (message.type === "assistant" && message.error) ||
               (message.type === "result" && message.is_error)
             )
-              yield* recordApiFailure(message);
+              yield* recordApiFailure(claudeApiFailureText(message));
             if (
               message.type === "result" &&
               message.subtype === "success" &&

@@ -896,7 +896,7 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Billing",
         description:
-          "Use plan windows and monthly API credits in expiry order, then banked resets and extra usage. API credits cover Agent SDK usage and expire each cycle without rollover. Keep automatic reload off in Anthropic Console; CodeShip does not impose a spending cap.",
+          "Use plan windows and monthly API credits in expiry order, then banked resets and extra usage. API credits cover Agent SDK usage and expire each cycle without rollover. CodeShip stops a pay-per-use account at its grant less a 10% safety margin; keep automatic reload off in Anthropic Console.",
         providerSettingsForm: {
           control: "select",
           options: [
@@ -931,7 +931,7 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Monthly API credit grant (USD)",
         description:
-          "Positive monthly credit grant for Agent SDK usage. Unused credit does not roll over; this is not a spending cap.",
+          "Positive monthly credit grant for Agent SDK usage. CodeShip stops the account at this grant less a 10% safety margin. Unused credit does not roll over.",
         providerSettingsForm: { control: "number" },
       }),
     ),

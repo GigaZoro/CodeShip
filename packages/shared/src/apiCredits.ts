@@ -5,8 +5,8 @@ import { formatUsd } from "./usageFormat.ts";
 import { formatDuration } from "./usageLimits.ts";
 
 /**
- * `spent` and `expired` mirror `accountUsageTier`: routing stops only on Anthropic's refusal or the
- * cycle end, never on our metered estimate. `unknown` is usable but its spend could not be priced.
+ * `spent` and `expired` mirror `accountUsageTier`: routing stops on Anthropic's refusal, CodeShip's
+ * grant stop or the cycle end. `unknown` is a balance not yet metered.
  */
 export type ApiCreditAccountState = "available" | "unknown" | "spent" | "expired";
 
