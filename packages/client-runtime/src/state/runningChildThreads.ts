@@ -9,11 +9,12 @@ import {
   backgroundWorkHoldsCompletion,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
-import { tn } from "@t3tools/shared/i18n";
+import { t, tn } from "@t3tools/shared/i18n";
 
 import { chatParentRef } from "../chatOrigin.ts";
 
 import { threadKey } from "./entities.ts";
+import { formatSubagentDisplayTitle } from "./subagentDisplay.ts";
 
 /** A child chat that still has work going, as its parent's row lists it. */
 export interface RunningChildThread {
@@ -49,14 +50,28 @@ function childThreadParentRef(
   >,
 ): ScopedThreadRef | null {
   const origin = chatParentRef({
-    ...thread,
     environmentId,
+    id: thread.id,
     delegatedFrom: thread.delegatedFrom ?? null,
     launchedFrom: thread.launchedFrom ?? null,
+    forkedFrom: thread.forkedFrom,
   });
   if (origin !== null) return origin;
   const lineageParent = thread.lineage.parentThreadId ?? thread.lineage.rootThreadId;
   return lineageParent === thread.id ? null : { environmentId, threadId: lineageParent };
+}
+
+/** A request the run stops for; auth refreshes resolve themselves and async questions do not block. */
+function blocksOnRequest(
+  thread: Pick<OrchestrationV2ThreadShell, "status" | "pendingRuntimeRequest">,
+): boolean {
+  const request = thread.pendingRuntimeRequest;
+  return (
+    request !== null &&
+    thread.status !== "failed" &&
+    request.kind !== "auth_refresh" &&
+    request.blocking !== false
+  );
 }
 
 /**
@@ -78,7 +93,7 @@ function isRunningChildThread(
   return (
     (thread.activityRunStatus ?? null) !== null ||
     ACTIVE_RUN_STATUSES.has(thread.status) ||
-    thread.pendingRuntimeRequest !== null ||
+    blocksOnRequest(thread) ||
     (thread.status !== "failed" &&
       backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []))
   );
@@ -95,7 +110,11 @@ export function collectRunningChildThreads(
     const parent = childThreadParentRef(environmentId, thread);
     if (parent === null) continue;
     byParent ??= new Map();
-    const child = { environmentId, threadId: thread.id, title: thread.title };
+    const title =
+      thread.lineage.relationshipToParent === "subagent"
+        ? formatSubagentDisplayTitle(thread.title)
+        : thread.title;
+    const child = { environmentId, threadId: thread.id, title };
     const key = threadKey(parent);
     const siblings = byParent.get(key);
     if (siblings) siblings.push(child);
@@ -114,6 +133,7 @@ export function collectHeldChildKeys(
 ): ReadonlySet<string> {
   let held: Set<string> | undefined;
   for (const thread of threads) {
+    if (thread.archivedAt !== null || thread.deletedAt !== null) continue;
     for (const task of thread.pendingBackgroundTasks ?? []) {
       if (task.kind !== "subagent" || !backgroundTaskHoldsCompletion(task)) continue;
       const child =
@@ -183,7 +203,7 @@ export function heldChildKeysEqual(left: ReadonlySet<string>, right: ReadonlySet
 
 /** The row chip's words, after its "↳" glyph. */
 export function runningChildrenChipLabel(count: number): string {
-  return tn(count, "{count} running", "{count} running");
+  return t("{count} running", { count });
 }
 
 /** What screen readers and the hover card say about the chip. */

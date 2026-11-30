@@ -24,6 +24,7 @@ import {
   selectThreadCreationDetail,
 } from "./pending-thread-creation";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
+import { environmentPresentations } from "./presentation";
 import { environmentShell } from "./shell";
 import { threadOutboxManager } from "./thread-outbox";
 
@@ -66,6 +67,7 @@ export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   snapshotAtom: threadEnvironment.snapshotAtom,
   hiddenThreadTagsAtom: serverEnvironment.hiddenThreadTagsAtom,
   stalledAfterMsAtom: serverEnvironment.stalledAfterMsAtom,
+  showsLastKnownStateAtom: environmentPresentations.showsLastKnownStateAtom,
 });
 export const threadFilterTagsAtom = Atom.make((get) => {
   const environmentIdsKey = JSON.stringify([...get(environmentServerConfigsAtom).keys()]);

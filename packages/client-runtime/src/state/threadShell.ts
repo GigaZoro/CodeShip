@@ -281,6 +281,8 @@ export function createEnvironmentThreadShellAtoms(input: {
   ) => Atom.Atom<ReadonlyArray<string> | null>;
   /** How long a working thread may go quiet before it reads as Stalled; null is off. */
   readonly stalledAfterMsAtom: (environmentId: EnvironmentId) => Atom.Atom<number | null>;
+  /** True while a machine's threads are only what was last seen; absent treats every machine as live. */
+  readonly showsLastKnownStateAtom?: (environmentId: EnvironmentId) => Atom.Atom<boolean>;
 }) {
   // Point reads and aggregate lists share values without keeping an atom alive
   // for every listed thread. Replaced source objects can be collected.
@@ -636,10 +638,15 @@ export function createEnvironmentThreadShellAtoms(input: {
     }).pipe(Atom.withLabel(`environment-held-child-keys:${environmentId}`));
   });
 
-  // Across environments, since a delegated child runs in another one than its parent.
+  // Across environments, since a delegated child runs in another one than its parent. A machine
+  // that cannot be reached only shows its last-known runs, so its children do not count.
   let previousRunningChildIndex = EMPTY_RUNNING_CHILD_INDEX;
   const runningChildIndexAtom = Atom.make((get) => {
-    const environmentIds = [...enabledEnvironmentIds(get(input.catalogValueAtom))];
+    const showsLastKnownState = input.showsLastKnownStateAtom;
+    const environmentIds = [...enabledEnvironmentIds(get(input.catalogValueAtom))].filter(
+      (environmentId) =>
+        showsLastKnownState === undefined || !get(showsLastKnownState(environmentId)),
+    );
     const next = mergeRunningChildIndexes(
       environmentIds.map((environmentId) => get(environmentRunningChildrenAtom(environmentId))),
       environmentIds.map((environmentId) => get(environmentHeldChildKeysAtom(environmentId))),

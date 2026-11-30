@@ -101,7 +101,10 @@ import {
 import { formatRelativeElapsed, formatRelativeTimeLabel } from "../../timestampFormat";
 import type { SidebarThreadSummary } from "../../types";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { RunningChildThread } from "@t3tools/client-runtime/state/threads";
+import {
+  runningChildrenSummary,
+  type RunningChildThread,
+} from "@t3tools/client-runtime/state/threads";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
@@ -1365,6 +1368,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     onSnooze(threadRef, preset);
   };
   const [snoozeMenuOpenRaw, setSnoozeMenuOpen] = useState(false);
+  const [runningChildrenMenuOpenRaw, setRunningChildrenMenuOpen] = useState(false);
+  const runningChildrenMenuOpen = runningChildrenMenuOpenRaw && runningChildThreads.length > 0;
+  const runningChildrenLabel =
+    runningChildThreads.length > 0 ? runningChildrenSummary(runningChildThreads.length) : null;
   // The React Compiler caches render results on their inputs, so a clock read
   // here would stay frozen until `thread` changes and a queued-turn gate would
   // never reopen. The gate's clock is state, reset with the thread.
@@ -1688,7 +1695,13 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
           </span>
         );
       case "runningChildren":
-        return <RunningChildrenChip count={runningChildThreads.length} />;
+        return (
+          <RunningChildrenChip
+            threads={runningChildThreads}
+            open={runningChildrenMenuOpen}
+            onOpenChange={setRunningChildrenMenuOpen}
+          />
+        );
       case "pr":
         return prBadge ? (
           <span data-row-marker="pr" className="inline-flex shrink-0 items-center">
@@ -1857,7 +1870,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
           sortable?.isDragging && "relative z-20",
         )}
       >
-        <Tooltip disabled={sortable?.isDragging}>
+        <Tooltip disabled={runningChildrenMenuOpen || sortable?.isDragging}>
           <TooltipTrigger
             render={
               <div
@@ -1868,6 +1881,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                 data-sidebar-parent={props.navigationParent}
                 aria-label={[
                   accessibility.label,
+                  runningChildrenLabel,
                   preferenceLabels.color,
                   preferenceLabels.notifications,
                 ]
@@ -2078,7 +2092,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
         sortable?.isDragging && "relative z-20",
       )}
     >
-      <Tooltip disabled={snoozeMenuOpen || sortable?.isDragging}>
+      <Tooltip disabled={snoozeMenuOpen || runningChildrenMenuOpen || sortable?.isDragging}>
         <TooltipTrigger
           render={
             <div
@@ -2089,6 +2103,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               data-sidebar-parent={props.navigationParent}
               aria-label={[
                 accessibility.label,
+                runningChildrenLabel,
                 preferenceLabels.color,
                 preferenceLabels.notifications,
               ]

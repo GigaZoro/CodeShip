@@ -12,6 +12,7 @@ import { machineAccents, type MachineAccent } from "../connection/machineAccent.
 import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../connection/model.ts";
 import {
   connectionCatalogDisplayUrl,
+  connectionShowsLastKnownState,
   presentConnectionState,
   type EnvironmentConnectionPhase,
   type EnvironmentConnectionPresentation,
@@ -209,9 +210,23 @@ export function createEnvironmentPresentationAtoms<E>(input: {
     return same ? previous : next;
   }).pipe(Atom.withLabel("environment-machine-accents"));
 
+  /** A switched-on machine that cannot be reached, whose threads are only what was last seen. */
+  const showsLastKnownStateAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const presentation = get(presentationAtom(environmentId));
+      return (
+        presentation !== null &&
+        connectionShowsLastKnownState({
+          isEnabled: presentation.entry.enabled,
+          connectionState: presentation.connection.phase,
+        })
+      );
+    }),
+  );
   return {
     presentationAtom,
     presentationsAtom,
+    showsLastKnownStateAtom,
     machineAccentsAtom,
     serverConfigsAtom,
     providersByEnvironmentAtom,

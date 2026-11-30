@@ -1,7 +1,7 @@
 ## 2026-11-30 — A parent chat shows its running child chats
 
 - A chat whose child chats still work (subagents, chats it launched, run forks and work delegated to a linked machine) now shows **↳ N running** in its sidebar row on web and desktop and in the mobile thread list, so a quiet parent no longer looks finished while its children work.
-- On web and desktop, hovering the row lists those children by title, and clicking a title opens that chat. Children the parent already waits on keep counting under **Waiting on N**, so no child is counted twice.
+- On web and desktop, hovering the row lists those children by title, and clicking **↳ N running** opens a menu of them to jump to. Children the parent already waits on keep counting under **Waiting on N**, and a machine that cannot be reached adds none, so no child is counted twice or shown running from stale state.
 
 ## 2026-11-30 — Bind Auto launches at dispatch with lifecycle reconciliation
 

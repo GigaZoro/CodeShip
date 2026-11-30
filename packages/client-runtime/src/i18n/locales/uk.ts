@@ -259,8 +259,8 @@ const catalog: MessageCatalog = {
   "{count} child chats running": {
     one: "{count} дочірній чат працює",
     few: "{count} дочірні чати працюють",
-    many: "{count} дочірніх чатів працюють",
-    other: "{count} дочірнього чату працюють",
+    many: "{count} дочірніх чатів працює",
+    other: "{count} дочірнього чату працює",
   },
   "{count} clients": {
     one: "{count} клієнт",

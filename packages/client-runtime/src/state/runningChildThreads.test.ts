@@ -11,6 +11,7 @@ import {
   collectRunningChildThreads,
   mergeRunningChildIndexes,
 } from "./runningChildThreads.ts";
+import { threadKey } from "./entities.ts";
 
 const LOCAL = EnvironmentId.make("local");
 const REMOTE = EnvironmentId.make("remote");
@@ -26,6 +27,7 @@ type ShellInput = Partial<
     | "launchedFrom"
     | "forkedFrom"
     | "archivedAt"
+    | "deletedAt"
   >
 > & { readonly parentThreadId?: string; readonly rootThreadId?: string };
 
@@ -212,10 +214,57 @@ describe("running child threads", () => {
               parentThreadId: "parent",
               archivedAt: "2026-11-30T00:00:00.000Z",
             } as unknown as ShellInput),
+            shell("deleted", {
+              parentThreadId: "parent",
+              deletedAt: "2026-11-30T00:00:00.000Z",
+            } as unknown as ShellInput),
+            shell("broke-holding", {
+              parentThreadId: "parent",
+              ...settled("failed"),
+              pendingBackgroundTasks: [subagentTask({})],
+              pendingRuntimeRequest: { kind: "command" },
+            } as unknown as ShellInput),
           ],
         ],
       ],
       expected: {},
+    },
+    {
+      name: "a request the run does not stop for is not running work",
+      threads: [
+        [
+          LOCAL,
+          [
+            shell("refreshing", {
+              parentThreadId: "parent",
+              ...idle,
+              pendingRuntimeRequest: { kind: "auth_refresh" },
+            } as ShellInput),
+            shell("async-question", {
+              parentThreadId: "parent",
+              ...idle,
+              pendingRuntimeRequest: { kind: "user_input", blocking: false },
+            } as ShellInput),
+          ],
+        ],
+      ],
+      expected: {},
+    },
+    {
+      name: "an archived parent's held tasks no longer hide its children",
+      threads: [
+        [
+          LOCAL,
+          [
+            shell("parent", {
+              archivedAt: "2026-11-30T00:00:00.000Z",
+              pendingBackgroundTasks: [subagentTask({ childThreadId: ThreadId.make("child") })],
+            } as unknown as ShellInput),
+            shell("child", { parentThreadId: "parent" }),
+          ],
+        ],
+      ],
+      expected: { "local:parent": ["local:child"] },
     },
     {
       name: "a child asking for input or waiting on its own background work still counts",
@@ -240,5 +289,17 @@ describe("running child threads", () => {
     },
   ])("$name", ({ threads, expected }) => {
     expect(derive(threads)).toEqual(expected);
+  });
+
+  it("names a subagent child by its display title", () => {
+    const index = collectRunningChildThreads(LOCAL, [
+      { ...shell("helper", { parentThreadId: "parent" }), title: "Subagent: /root/code_review" },
+      { ...shell("launched", { launchedFrom: { threadId: ThreadId.make("parent") } }) },
+    ]);
+    expect(
+      index
+        .get(threadKey({ environmentId: LOCAL, threadId: ThreadId.make("parent") }))
+        ?.map((child) => child.title),
+    ).toEqual(["Code Review", "Title launched"]);
   });
 });

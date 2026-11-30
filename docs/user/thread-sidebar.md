@@ -340,9 +340,10 @@ open.
 ### See a chat's running children
 
 When chats a chat started, launched, forked or delegated still work, its row shows
-**↳ N running** on web, desktop and mobile, even after its own run has ended. Hover the row on web and desktop to
-see those chats by title, and click one to open it. Chats the parent is waiting on count under
-**Waiting on N** instead, so each child is counted once.
+**↳ N running** on web, desktop and mobile, even after its own run has ended. On web and desktop,
+hover the row to see those chats by title, or click **↳ N running** to pick one and open it. Chats
+the parent is waiting on count under **Waiting on N** instead, so each child is counted once. Only
+direct children count, and a machine you cannot reach right now adds none.
 
 ### Fold working threads (beta)
 
