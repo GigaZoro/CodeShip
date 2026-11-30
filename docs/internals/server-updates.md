@@ -92,10 +92,13 @@ Going back to the previous release without a snapshot needs that release to read
 database the new one migrated, so migrations expand, then contract: a release only adds
 tables, nullable columns, and NOT NULL columns with a default. To drop or rename a table or
 column, first ship a release that no longer reads it and lists it in
-`apps/server/src/persistence/retiredSchema.json`; a later release may then drop it.
+`apps/server/src/persistence/retiredSchema.json`; a later release may then drop it. Primary
+keys and unique keys stay as they are, since the previous release's upserts name them.
 `Migrations.previousRelease.test.ts` enforces this against the newest `vYYYY.MMDD.N` release
-tag HEAD descends from. It covers schema only: a migration that rewrites data the previous
-release reads needs the same care by hand.
+tag HEAD descends from, so only that release is guaranteed to run on HEAD's database; an
+older one needs a snapshot. The test sees only the schema migrations create. A new unique key
+that the previous release's writes could violate, a table created at runtime, and a migration
+that rewrites data the previous release reads need the same care by hand.
 
 ## Client acknowledgement
 
