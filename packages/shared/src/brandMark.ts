@@ -9,7 +9,7 @@ export const BRAND_MARK_CUTS = {
 
 export type BrandMarkCut = keyof typeof BRAND_MARK_CUTS;
 
-interface Point {
+export interface BrandMarkPoint {
   readonly x: number;
   readonly y: number;
 }
@@ -21,20 +21,21 @@ export interface BrandMarkGeometry {
     readonly width: number;
     readonly height: number;
   };
-  readonly centroid: Point;
+  readonly centroid: BrandMarkPoint;
   readonly area: number;
 }
 
 const PATH_TOKEN = /[MmLlHhVvZz]|-?(?:\d+\.?\d*|\.\d+)/g;
 
-function parsePolygons(path: string): ReadonlyArray<ReadonlyArray<Point>> {
+/** Absolute pieces of a path drawn only with straight segments. */
+export function parseBrandMarkPolygons(path: string): ReadonlyArray<ReadonlyArray<BrandMarkPoint>> {
   const tokens = path.match(PATH_TOKEN) ?? [];
   if (tokens.join("").length !== path.replace(/[\s,]/g, "").length) {
     throw new Error("A brand mark path may only use the M, L, H, V and Z commands.");
   }
-  const polygons: Point[][] = [];
-  let current: Point[] = [];
-  let cursor: Point = { x: 0, y: 0 };
+  const polygons: BrandMarkPoint[][] = [];
+  let current: BrandMarkPoint[] = [];
+  let cursor: BrandMarkPoint = { x: 0, y: 0 };
   let start = cursor;
   let command = "";
   let index = 0;
@@ -108,7 +109,7 @@ function parsePolygons(path: string): ReadonlyArray<ReadonlyArray<Point>> {
 
 // Pieces are disjoint, so each one counts by its absolute area; holes are not supported.
 export function measureBrandMark(path: string): BrandMarkGeometry {
-  const polygons = parsePolygons(path);
+  const polygons = parseBrandMarkPolygons(path);
   if (polygons.length === 0) throw new Error("A brand mark path must draw at least one piece.");
   let minX = Infinity;
   let minY = Infinity;
