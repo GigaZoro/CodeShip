@@ -19,6 +19,7 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
+import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -28,6 +29,7 @@ import * as Fiber from "effect/Fiber";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
@@ -2185,6 +2187,280 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
         assert.isNull(terminal.failure);
       }
     }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
+  // Antigravity's native `schedule` tool: a GENERIC step left RUNNING until its timer fires.
+  const SCHEDULE_STEP = 132;
+  const STEP_RUNNING = 6;
+  const protoVarintField = (field: number, value: number) =>
+    Buffer.concat([protoVarint(field * 8), protoVarint(value)]);
+  const scheduleStep = (createdAtMs: number, durationSeconds: number) =>
+    protoField(
+      5,
+      Buffer.concat([
+        protoField(
+          1,
+          Buffer.concat([
+            protoVarintField(1, Math.floor(createdAtMs / 1_000)),
+            protoVarintField(2, (createdAtMs % 1_000) * 1_000_000),
+          ]),
+        ),
+        protoField(
+          4,
+          Buffer.concat([
+            protoField(1, Buffer.from("call-schedule")),
+            protoField(2, Buffer.from("schedule")),
+            protoField(
+              3,
+              Buffer.from(
+                JSON.stringify({ DurationSeconds: durationSeconds, Prompt: "check the build" }),
+              ),
+            ),
+          ]),
+        ),
+      ]),
+    );
+  const WAITING_ON_TIMER_LOG = "orchestration-v2.antigravity-prompt-waiting-on-timer";
+
+  /**
+   * The prompt streams one chunk, logs a pending 15-minute `schedule` step, and then sends
+   * nothing until `fireTimer` is completed. `milestone` completes when the watchdog reports
+   * the wait or when anything cancels the prompt.
+   */
+  const runScheduledTimerScenario = (
+    id: string,
+    drive: (context: {
+      readonly milestone: Deferred.Deferred<void>;
+      readonly fireTimer: Deferred.Deferred<void>;
+      readonly cancelled: Deferred.Deferred<void>;
+      readonly counts: () => { readonly promptCalls: number; readonly cancelCalls: number };
+    }) => Effect.Effect<void>,
+  ) => {
+    const milestone = Deferred.makeUnsafe<void>();
+    const logger = Logger.make(({ message }) => {
+      const [name] = Array.isArray(message) ? message : [message];
+      if (name === WAITING_ON_TIMER_LOG) Deferred.doneUnsafe(milestone, Effect.void);
+    });
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-30T13:38:12.500Z"));
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const crypto = yield* Crypto.Crypto;
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const workspace = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: `t3-antigravity-timer-${id}-`,
+      });
+      const profileDirectory = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: `t3-antigravity-timer-profile-${id}-`,
+      });
+      const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fileSystem.makeDirectory(conversations, { recursive: true });
+      const logScheduleStep = (createdAtMs: number) => {
+        const database = new NodeSqlite.DatabaseSync(
+          path.join(conversations, `${MOCK_SESSION_ID}.db`),
+        );
+        try {
+          database.exec(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+          );
+          database
+            .prepare(
+              "INSERT INTO steps (step_type, status, step_format, step_payload) VALUES (?, ?, 0, ?)",
+            )
+            .run(SCHEDULE_STEP, STEP_RUNNING, scheduleStep(createdAtMs, 15 * 60));
+        } finally {
+          database.close();
+        }
+      };
+      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+      let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      let promptCalls = 0;
+      let cancelCalls = 0;
+      const scheduled = yield* Deferred.make<void>();
+      const fireTimer = yield* Deferred.make<void>();
+      const cancelled = yield* Deferred.make<void>();
+      const instanceId = ProviderInstanceId.make(`antigravity-timer-${id}`);
+      const threadId = ThreadId.make(`thread-antigravity-timer-${id}`);
+      const sendText = (text: string) =>
+        sessionUpdate!(
+          normalizeAntigravitySessionUpdate({
+            sessionId: MOCK_SESSION_ID,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+          }),
+        );
+
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        promptIdleTimeout: ANTIGRAVITY_PROMPT_STALL_TIMEOUT,
+        profileDirectory,
+        makeRuntime: (input) =>
+          makeAntigravityAcpRuntime({
+            ...input,
+            childProcessSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [mockAgentPath],
+              cwd: input.cwd,
+              env: { T3_ACP_ANTIGRAVITY: "1" },
+            },
+          }).pipe(
+            Effect.provideService(Crypto.Crypto, crypto),
+            Effect.map((runtime): RuntimeService => ({
+              ...runtime,
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  sessionUpdate = handler;
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              cancel: Effect.sync(() => {
+                cancelCalls += 1;
+                Deferred.doneUnsafe(cancelled, Effect.void);
+                Deferred.doneUnsafe(milestone, Effect.void);
+              }),
+              prompt: () =>
+                Effect.gen(function* () {
+                  promptCalls += 1;
+                  if (promptCalls > 1) {
+                    yield* sendText("retried");
+                    return { stopReason: "end_turn" as const };
+                  }
+                  yield* sendText("Timer set; waiting for it.");
+                  logScheduleStep(yield* Clock.currentTimeMillis);
+                  yield* Deferred.succeed(scheduled, undefined);
+                  const woke = yield* Effect.raceFirst(
+                    Deferred.await(fireTimer).pipe(Effect.as("fired" as const)),
+                    Deferred.await(cancelled).pipe(Effect.as("cancelled" as const)),
+                  );
+                  if (woke === "cancelled") return { stopReason: "cancelled" as const };
+                  yield* sendText("TIMER-FIRED");
+                  return { stopReason: "end_turn" as const };
+                }),
+            })),
+          ),
+        withProcess: (_stop, task) => task,
+        // @effect-diagnostics-next-line effectSucceedWithVoid:off - This optional result requires undefined, not the wider void type.
+        defaultModel: Effect.succeed(undefined),
+      });
+
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: workspace,
+      });
+      const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make(`provider-session-timer-${id}`),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* session.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const now = yield* DateTime.now;
+      yield* session.startTurn({
+        appThread: {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId: ProjectId.make(`project-timer-${id}`),
+          title: "Antigravity timer test",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: workspace,
+          activeProviderThreadId: providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+        threadId,
+        runId: RunId.make(`run-timer-${id}`),
+        runOrdinal: 1,
+        providerTurnOrdinal: 1,
+        attemptId: RunAttemptId.make(`attempt-timer-${id}`),
+        rootNodeId: NodeId.make(`node-timer-${id}`),
+        providerThread,
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make(`message-timer-${id}`),
+          text: "check the build again in 15 minutes",
+          attachments: [],
+        },
+        modelSelection,
+        runtimePolicy,
+      });
+      const eventsFiber = yield* session.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(scheduled);
+      yield* drive({
+        milestone,
+        fireTimer,
+        cancelled,
+        counts: () => ({ promptCalls, cancelCalls }),
+      });
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      const terminal = events.findLast((event) => event.type === "turn.terminal");
+      assert.isDefined(terminal);
+      if (terminal?.type === "turn.terminal") {
+        assert.equal(terminal.status, "completed");
+        assert.isNull(terminal.failure);
+      }
+      return { promptCalls, cancelCalls };
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerSession, Logger.layer([logger], { mergeWithExisting: false })),
+      ),
+      Effect.scoped,
+    );
+  };
+
+  it.effect("does not count a pending native schedule timer as a stalled prompt", () =>
+    runScheduledTimerScenario("pending", ({ milestone, fireTimer, counts }) =>
+      Effect.gen(function* () {
+        // Past the 10-minute idle limit, inside the 15-minute timer.
+        yield* TestClock.adjust("11 minutes");
+        yield* Deferred.await(milestone);
+        assert.equal(counts().cancelCalls, 0);
+        yield* TestClock.adjust("4 minutes");
+        yield* Deferred.succeed(fireTimer, undefined);
+      }),
+    ).pipe(Effect.map((counts) => assert.deepEqual(counts, { promptCalls: 1, cancelCalls: 0 }))),
+  );
+
+  it.effect("still stalls a prompt that stays silent past its timer plus the idle limit", () =>
+    runScheduledTimerScenario("expired", ({ milestone, cancelled, counts }) =>
+      Effect.gen(function* () {
+        yield* TestClock.adjust("11 minutes");
+        yield* Deferred.await(milestone);
+        assert.equal(counts().cancelCalls, 0);
+        // The 15-minute timer plus the 10-minute idle limit ends 25 minutes in.
+        yield* TestClock.adjust("13 minutes");
+        assert.equal(counts().cancelCalls, 0);
+        yield* TestClock.adjust("2 minutes");
+        yield* Deferred.await(cancelled);
+      }),
+    ).pipe(
+      // The retry, told to continue, finishes the turn.
+      Effect.map((counts) => assert.deepEqual(counts, { promptCalls: 2, cancelCalls: 1 })),
+    ),
   );
 
   it.effect(

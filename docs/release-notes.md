@@ -1,3 +1,8 @@
+## 2026-11-30 — Antigravity turns that wait on a timer no longer fail as stalled
+
+- When an Antigravity model sets one of its own timers (its `schedule` tool) and waits in the turn, T3.CodeShip now waits for the timer instead of aborting the turn after 10 silent minutes with "Antigravity model request stalled with no stream progress". A turn that stays silent for 10 minutes after its timer was due still counts as stalled and is retried once.
+- A timer left behind by a cancelled turn no longer stops later turns that have already answered from finishing when the agent holds them open.
+
 ## 2026-11-30 — Preserve cross-provider combinations for brainstorms and reviews
 
 - Fresh Auto launches now softly steer unrelated flexible work away from scarce cross-provider participants while another included provider has proven room, and replace prospective preservation with exact remaining obligations once a brainstorm or review workflow is declared.

@@ -6,10 +6,12 @@ import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { TestClock } from "effect/testing";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import {
+  watchAntigravityPendingTimer,
   watchAntigravityPromptAnswer,
   watchAntigravityPromptOutcome,
 } from "./AntigravityTurnOutcome.ts";
@@ -284,6 +286,25 @@ describe("watchAntigravityPromptAnswer", () => {
   const RUNNING = 2;
   const FAILED = 7;
   const INVOKE_SUBAGENT = 127;
+  // A native `schedule` call: GENERIC step metadata (5) with created_at (1) and the call (4).
+  const SCHEDULE = 132;
+  const TIMER_RUNNING = 6;
+  const scheduleStep = (createdAtSeconds: number, args: unknown, name = "schedule") =>
+    field(
+      5,
+      Buffer.concat([
+        field(1, Buffer.concat([varint(1 * 8), varint(createdAtSeconds)])),
+        field(
+          4,
+          Buffer.concat([
+            field(1, Buffer.from("call-1")),
+            field(2, Buffer.from(name)),
+            field(3, Buffer.from(JSON.stringify(args))),
+          ]),
+        ),
+      ]),
+    );
+  const CREATED_AT = Date.parse("2026-11-30T13:38:12Z") / 1_000;
 
   it.effect(
     "reports an answer only when the prompt's last step is a finished reply with no tool call",
@@ -395,5 +416,91 @@ describe("watchAntigravityPromptAnswer", () => {
           ),
         );
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  const timerLog = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const profileDirectory = yield* fs.makeTempDirectoryScoped();
+    const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+    yield* fs.makeDirectory(conversations, { recursive: true });
+    const append = (session: string, type: number, status: number, payload: Uint8Array) => {
+      const database = new NodeSqlite.DatabaseSync(path.join(conversations, `${session}.db`));
+      try {
+        database.exec(
+          "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+        );
+        database
+          .prepare(
+            "INSERT INTO steps (step_type, status, step_format, step_payload) VALUES (?, ?, 0, ?)",
+          )
+          .run(type, status, payload);
+      } finally {
+        database.close();
+      }
+    };
+    return { profileDirectory, append };
+  });
+
+  const timerOf = (profileDirectory: string, sessionId: string) =>
+    watchAntigravityPendingTimer(profileDirectory, sessionId).pipe(
+      Effect.map((read) => read ?? Effect.die("The session log was not readable.")),
+    );
+
+  it.effect("does not let a timer left unfinished after it was due hold an answered prompt", () =>
+    Effect.gen(function* () {
+      const { profileDirectory, append } = yield* timerLog;
+      const sessionId = "9b4a5d6e-7f80-4192-8dae-3f4a5b6c7d8e";
+      // A cancelled prompt left its 15-minute timer unfinished in the log.
+      append(
+        sessionId,
+        SCHEDULE,
+        TIMER_RUNNING,
+        scheduleStep(CREATED_AT, { DurationSeconds: 900 }),
+      );
+      const answered = yield* watchAntigravityPromptAnswer(profileDirectory, sessionId);
+      append(sessionId, PLANNER_RESPONSE, DONE, reply("All done."));
+      yield* TestClock.setTime((CREATED_AT + 600) * 1_000);
+      assert.isFalse(yield* answered, "a timer still due keeps the prompt open");
+      yield* TestClock.setTime((CREATED_AT + 901) * 1_000);
+      assert.isTrue(yield* answered, "a timer past due holds nothing");
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect("reads when the prompt's latest unfinished native timer is due", () =>
+    Effect.gen(function* () {
+      const { profileDirectory, append } = yield* timerLog;
+      const sessionId = "ac5b6e7f-8091-42a3-9ebf-4a5b6c7d8e9f";
+      // A timer from before the prompt is not the prompt's own.
+      append(sessionId, SCHEDULE, TIMER_RUNNING, scheduleStep(CREATED_AT, { DurationSeconds: 60 }));
+      const pendingTimer = yield* timerOf(profileDirectory, sessionId);
+      assert.isUndefined(yield* pendingTimer);
+      append(
+        sessionId,
+        SCHEDULE,
+        TIMER_RUNNING,
+        scheduleStep(CREATED_AT, { DurationSeconds: 900 }),
+      );
+      append(
+        sessionId,
+        SCHEDULE,
+        TIMER_RUNNING,
+        scheduleStep(CREATED_AT, { DurationSeconds: 300 }),
+      );
+      assert.equal(yield* pendingTimer, (CREATED_AT + 900) * 1_000);
+
+      const other = "bd6c7f80-91a2-43b4-8fc0-5b6c7d8e9fa0";
+      const otherTimer = yield* timerOf(profileDirectory, other);
+      // A fired timer, another tool, and unreadable arguments are no pending timer.
+      append(other, SCHEDULE, DONE, scheduleStep(CREATED_AT, { DurationSeconds: 900 }));
+      append(
+        other,
+        SCHEDULE,
+        TIMER_RUNNING,
+        scheduleStep(CREATED_AT, { DurationSeconds: 900 }, "run_command"),
+      );
+      append(other, SCHEDULE, TIMER_RUNNING, scheduleStep(CREATED_AT, { DurationSeconds: "soon" }));
+      assert.isUndefined(yield* otherTimer);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });
