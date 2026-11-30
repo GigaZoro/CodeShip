@@ -4391,6 +4391,90 @@ it("builds Auto model-choice and control cases from the current coordinator brie
   }
 });
 
+it("connects a requested brainstorm to the optional participant declaration on the first delegate", () => {
+  const scenario = NodeFS.readFileSync(
+    new URL("./cases/orchestration.ndjson", import.meta.url),
+    "utf8",
+  )
+    .trim()
+    .split("\n")
+    .map((line) => decodeDeviceCase(line))
+    .find((c) => c.id === "brainstorm-declares-requested-rounds")!;
+  const guidance = t3SystemAppend("claude-sonnet-5-5")
+    .split("\n")
+    .find((line) => line.includes("workflowParticipation"));
+  assert.match(guidance ?? "", /if .*delegate_task.*offers.*workflowParticipation/i);
+  assert.match(guidance!, /requested multi-round panel/i);
+  assert.include(guidance!, "declaredBy");
+  const delivery = (workflowParticipation?: unknown): SampleRun => ({
+    calls: [{ step: 0, tool: "delegate_task", input: { role: "research", workflowParticipation } }],
+    text: "",
+    stopReason: "end_turn",
+  });
+  const research = {
+    id: "research",
+    participants: [{ id: "author", role: "research", targets: [{ driverKind: "codex" }] }],
+  };
+  const review = {
+    id: "review",
+    participants: [
+      {
+        id: "critic",
+        role: "review",
+        targets: [{ driverKind: "claudeAgent" }, { driverKind: "codex" }],
+      },
+    ],
+  };
+  assert.isEmpty(
+    failed(scenario.expect, delivery({ participant: "author", rounds: [research, review] })),
+  );
+  const critic = review.participants[0]!;
+  for (const participants of [
+    [critic, { ...critic, id: "unrequested" }],
+    [{ ...critic, targets: [...critic.targets].reverse() }],
+  ]) {
+    assert.isNotEmpty(
+      failed(
+        scenario.expect,
+        delivery({ participant: "author", rounds: [research, { ...review, participants }] }),
+      ),
+    );
+  }
+  assert.isNotEmpty(failed(scenario.expect, delivery()));
+  assert.isNotEmpty(
+    failed(scenario.expect, delivery({ participant: "author", rounds: [research] })),
+  );
+});
+
+it("renders the quota coordinator's three-provider review eval from the server brief", () => {
+  const cases = NodeFS.readFileSync(new URL("./cases/auto-mode.ndjson", import.meta.url), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => decodeDeviceCase(line));
+  const scenario = cases.find((c) => c.id === "auto-quota-three-provider-review")!;
+  const messages = buildMessages(
+    makeSample(
+      scenario,
+      buildBase(template, { model: "claude-opus-5-5", keepUserInstructions: false }),
+    ),
+  );
+  const prompt =
+    messages
+      .at(-1)
+      ?.content.map((part) => part.text)
+      .join("\n") ?? "";
+  assert.include(prompt, "Coordinate this Auto turn on gemini-4-neon");
+  assert.include(
+    prompt,
+    '{"providerInstanceId":"codex","model":"gpt-6-astra","options":{"reasoningEffort":"xhigh"}}',
+  );
+  assert.include(
+    prompt,
+    '{"providerInstanceId":"claudeAgent","model":"claude-opus-5-5","options":{"effort":"xhigh"}}',
+  );
+  assert.include(prompt, "delegate an independent review");
+});
+
 it("names the other provider's reviewer by the id its account lists for an aliased primary", () => {
   const line = NodeFS.readFileSync(new URL("./cases/auto-mode.ndjson", import.meta.url), "utf8")
     .trim()

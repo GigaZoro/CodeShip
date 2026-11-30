@@ -2837,6 +2837,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         yield* projectionStore.getTurnItem({ threadId: ThreadId.make("thread:other"), itemId }),
       );
 
+      const autoOwner = RunId.make("run:bounded-sql-history:1");
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json =
+        json_set(payload_json, '$.autoRouteOwnerRunId', ${autoOwner}) WHERE thread_id = ${threadId}`;
+      const withOwner = yield* projectionStore.getThreadSnapshotWindow(threadId, { rowLimit: 2 });
+      assert.deepEqual(
+        withOwner.projection.runs.map((run) => run.ordinal),
+        [1, 999, 1000],
+      );
+      assert.deepEqual(
+        withOwner.projection.turnItems.map((item) => item.ordinal),
+        [999, 1000],
+      );
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json =
+        json_remove(payload_json, '$.autoRouteOwnerRunId') WHERE thread_id = ${threadId}`;
+
       const sqlPageLimit = THREAD_HISTORY_PAGE_POLICY.maxItems + 2;
       const initialSnapshot = yield* projectionStore.getThreadSnapshotWindow(threadId, {
         rowLimit: sqlPageLimit,

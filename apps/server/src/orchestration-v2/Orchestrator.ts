@@ -370,6 +370,15 @@ export class OrchestratorProviderAdapterError extends Schema.TaggedError<Orchest
   }
 }
 
+export class OrchestratorAutoRouteUnavailableError extends Schema.TaggedError<OrchestratorAutoRouteUnavailableError>()(
+  "OrchestratorAutoRouteUnavailableError",
+  { commandId: CommandId, detail: Schema.String },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
 export class OrchestratorSendTargetUnavailableError extends Schema.TaggedError<OrchestratorSendTargetUnavailableError>()(
   "OrchestratorSendTargetUnavailableError",
   { threadId: ThreadId, reason: Schema.Literals(["not_found", "archived"]) },
@@ -519,6 +528,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorCommandPreviouslyRejectedError,
   OrchestratorCommandIdConflictError,
   OrchestratorSubagentThreadReadOnlyError,
+  OrchestratorAutoRouteUnavailableError,
   OrchestratorSendTargetUnavailableError,
   OrchestratorThreadAboveModeLimitError,
   OrchestratorRuntimeModeAboveCeilingError,
@@ -680,6 +690,19 @@ function wakeWorkStartedAt(
         DateTime.Order(right.startedAt, left.startedAt) || right.run.ordinal - left.run.ordinal,
     )[0]?.run;
   return previous === undefined ? {} : { workStartedAt: orchestrationV2RunWorkStartedAt(previous) };
+}
+
+function withThreadModelSelection(
+  { autoRouteOwnerRunId: _previousOwner, ...thread }: OrchestrationV2AppThread,
+  modelSelection: ModelSelection,
+  autoRouteOwnerRunId?: RunId,
+): OrchestrationV2AppThread {
+  return {
+    ...thread,
+    providerInstanceId: modelSelection.instanceId,
+    modelSelection,
+    ...(autoRouteOwnerRunId === undefined ? {} : { autoRouteOwnerRunId }),
+  };
 }
 
 const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLinkedPullRequest));
@@ -3012,9 +3035,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   providerInstanceId: queuedRun.providerInstanceId,
                   occurredAt: now,
                   payload: {
-                    ...projection.thread,
-                    providerInstanceId: queuedRun.providerInstanceId,
-                    modelSelection: queuedRun.modelSelection,
+                    ...withThreadModelSelection(projection.thread, queuedRun.modelSelection),
                     updatedAt: now,
                   },
                 },
@@ -5172,9 +5193,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         case "thread.model-selection.set":
         case "provider.switch":
           return {
-            ...thread,
-            providerInstanceId: command.modelSelection.instanceId,
-            modelSelection: command.modelSelection,
+            ...withThreadModelSelection(thread, command.modelSelection),
             updatedAt: now,
           };
       }
@@ -6234,9 +6253,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           providerInstanceId: input.modelSelection.instanceId,
           occurredAt: now,
           payload: {
-            ...input.projection.thread,
-            providerInstanceId: input.modelSelection.instanceId,
-            modelSelection: input.modelSelection,
+            ...withThreadModelSelection(input.projection.thread, input.modelSelection),
             updatedAt: now,
           },
         });
@@ -6563,9 +6580,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: input.modelSelection.instanceId,
         occurredAt: now,
         payload: {
-          ...input.projection.thread,
-          providerInstanceId: input.modelSelection.instanceId,
-          modelSelection: input.modelSelection,
+          ...withThreadModelSelection(input.projection.thread, input.modelSelection),
           updatedAt: now,
         },
       });
@@ -7151,6 +7166,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const staleLaunchRoute =
       command.crossProviderFailoverFrom !== undefined && projection.runs.length > 0;
+    // A concurrent first message may already have bound this thread since Auto read its shell.
+    const boundRun = command.autoRoute === undefined ? undefined : projection.runs.at(-1);
+    const autoRoute = boundRun === undefined ? command.autoRoute : undefined;
     const crossProviderFailoverFrom = staleLaunchRoute
       ? undefined
       : (command.crossProviderFailoverFrom ?? command.usageLimitMove?.from);
@@ -7159,9 +7177,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? undefined
         : command.requestedModelSelection;
     const modelSelection =
+      boundRun?.modelSelection ??
       (staleLaunchRoute ? explicitRequest : command.modelSelection) ??
       projection.thread.modelSelection;
-    if (staleLaunchRoute) {
+    if (staleLaunchRoute || boundRun !== undefined) {
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       if (
         !resolveProjectProviderInstanceEnabled(
@@ -7695,6 +7714,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ordinal,
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
+        ...(autoRoute === undefined ? {} : { autoRoute }),
         ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
         providerThreadId: queuedProviderThread.id,
         userMessageId: command.messageId,
@@ -7910,7 +7930,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (transfer) => transfer.id !== pendingMergeBackTransfer?.id,
     );
     const now = yield* DateTime.now;
+    const ordinal = nextRunOrdinal(projection);
+    const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
     if (
+      autoRoute !== undefined ||
       !modelPicksEqual(projection.thread.modelSelection, modelSelection) ||
       projection.thread.providerInstanceId !== modelSelection.instanceId
     ) {
@@ -7926,15 +7949,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: modelSelection.instanceId,
         occurredAt: now,
         payload: {
-          ...projection.thread,
-          providerInstanceId: modelSelection.instanceId,
-          modelSelection,
+          ...withThreadModelSelection(
+            projection.thread,
+            modelSelection,
+            autoRoute ? runId : undefined,
+          ),
           updatedAt: now,
         },
       });
     }
-    const ordinal = nextRunOrdinal(projection);
-    const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
     const latestCompletedRun = projection.runs.findLast((run) => run.status === "completed");
     const latestHandoffRun = projection.runs.findLast(isHandoffSourceRun);
     const legacyImportItems =
@@ -8072,6 +8095,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ordinal,
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
+        ...(autoRoute === undefined ? {} : { autoRoute }),
         ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
         providerThreadId,
         userMessageId: command.messageId,
@@ -8827,6 +8851,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerInstanceId: modelSelection.instanceId,
       modelSelection,
       ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
+      ...(autoRoute === undefined ? {} : { autoRoute }),
       providerThreadId: providerThread.id,
       userMessageId: command.messageId,
       demandId,
@@ -9447,6 +9472,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const childDemand = parentRun.demandId ?? null;
       const task: OrchestrationV2Subagent = {
         demandId: childDemand,
+        workflowRole: command.role ?? "general",
+        modelSelection: command.modelSelection,
+        ...(command.workflowParticipation
+          ? { workflowParticipation: command.workflowParticipation }
+          : {}),
         id: taskNodeId,
         threadId: command.parentThreadId,
         runId: parentRun.id,
@@ -9565,6 +9595,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         text: command.task,
         attachments: [],
         modelSelection: command.modelSelection,
+        ...(command.autoRoute === undefined ? {} : { autoRoute: command.autoRoute }),
         ...(command.crossProviderFailoverFrom === undefined
           ? {}
           : { crossProviderFailoverFrom: command.crossProviderFailoverFrom }),
@@ -9886,6 +9917,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: command.modelSelection.instanceId,
         providerThreadId: null,
         childThreadId: null,
+        ...(command.workflowParticipation
+          ? {
+              workflowParticipation: command.workflowParticipation,
+              workflowRole: command.role ?? "general",
+            }
+          : {}),
         remoteChild: command.remoteChild,
         nativeTaskRef: null,
         prompt: command.task,
@@ -16538,6 +16575,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause:
               committed.receipt.error ??
               `Thread ${commandThreadId(command)} changed before automatic settlement.`,
+          });
+        }
+        if (committed.committed && committed.receipt.status === "rejected") {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: committed.receipt.error,
           });
         }
         if (!committed.committed) {

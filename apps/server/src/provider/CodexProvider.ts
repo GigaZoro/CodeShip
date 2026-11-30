@@ -904,7 +904,7 @@ function nativeCodexBackend(
 
 export const codexWorkspaceFunding = Effect.fn("CodexProvider.workspaceFunding")(
   function* (
-    client: CodexClient.CodexAppServerClient["Service"],
+    client: Pick<CodexClient.CodexAppServerClient["Service"], "request">,
     input: {
       readonly cwd: string;
       readonly provider: Pick<ServerProvider, "auth" | "usageLimits" | "checkedAt">;

@@ -5,10 +5,12 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { migrationManifest, runMigrations } from "./Migrations.ts";
 import ScheduledTaskRunHistory from "./Migrations/081_ScheduledTaskRunHistory.ts";
+import IncrementalEventStoreCompaction from "./Migrations/113_IncrementalEventStoreCompaction.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
@@ -123,6 +125,78 @@ describe("runMigrations", () => {
       assert.deepEqual(yield* sql`SELECT * FROM scheduled_task_run_conditions`, []);
       assert.deepEqual(yield* runMigrations(), []);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "preserves incremental compaction progress when upgrading to Auto quota reporting",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 112 });
+        yield* Migrator.make({})({
+          loader: Migrator.fromRecord({
+            "113_IncrementalEventStoreCompaction": IncrementalEventStoreCompaction,
+          }),
+        });
+        yield* sql`INSERT INTO orchestration_v2_event_store_compaction (id, compacted_through_sequence)
+        VALUES (1, 41)`;
+        assert.deepEqual(yield* runMigrations({ toMigrationInclusive: 132 }), [
+          [114, "UsageStopReplay"],
+          [115, "UsageStopSteerTargets"],
+          [116, "CommandRunLaterPidHolder"],
+          [117, "UsageLimitRefusals"],
+          [118, "CommandLaunchError"],
+          [119, "CommandResultReported"],
+          [120, "CommandWindowsIdentity"],
+          [121, "CommandExitStatusError"],
+          [122, "CommandStopLeftovers"],
+          [123, "TextGenerationUsage"],
+          [124, "ProviderThreadPinnedSystemInstructions"],
+          [125, "DetachedSessionHosts"],
+          [126, "ApiCreditBalances"],
+          [127, "LaunchedThreadIndex"],
+          [128, "SubagentsDropLaunchedFrom"],
+          [129, "OpeningUserMessageIndex"],
+          [130, "AutoQuotaObservations"],
+          [131, "WorkflowParticipantIndex"],
+          [132, "AutoQuotaShadow"],
+        ]);
+        yield* sql`INSERT INTO auto_quota_shadow
+        (request_key, project_key, work_class, mode, observed_ms, event_cursor, funding_evidence)
+        VALUES ('existing', 'project', 'interactive', 'shadow', 5, 41, 'unknown')`;
+        assert.deepEqual(yield* runMigrations(), [[133, "AutoQuotaRequestTime"]]);
+        assert.deepEqual((yield* history).slice(-21), [
+          [113, "IncrementalEventStoreCompaction"],
+          [114, "UsageStopReplay"],
+          [115, "UsageStopSteerTargets"],
+          [116, "CommandRunLaterPidHolder"],
+          [117, "UsageLimitRefusals"],
+          [118, "CommandLaunchError"],
+          [119, "CommandResultReported"],
+          [120, "CommandWindowsIdentity"],
+          [121, "CommandExitStatusError"],
+          [122, "CommandStopLeftovers"],
+          [123, "TextGenerationUsage"],
+          [124, "ProviderThreadPinnedSystemInstructions"],
+          [125, "DetachedSessionHosts"],
+          [126, "ApiCreditBalances"],
+          [127, "LaunchedThreadIndex"],
+          [128, "SubagentsDropLaunchedFrom"],
+          [129, "OpeningUserMessageIndex"],
+          [130, "AutoQuotaObservations"],
+          [131, "WorkflowParticipantIndex"],
+          [132, "AutoQuotaShadow"],
+          [133, "AutoQuotaRequestTime"],
+        ]);
+        assert.deepEqual(
+          yield* sql`SELECT compacted_through_sequence FROM orchestration_v2_event_store_compaction`,
+          [{ compacted_through_sequence: 41 }],
+        );
+        assert.deepEqual(yield* sql`SELECT request_key, requested_ms FROM auto_quota_shadow`, [
+          { request_key: "existing", requested_ms: null },
+        ]);
+        assert.deepEqual(yield* runMigrations(), []);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
   it.effect("refuses to start when another migration took a V2 id", () =>

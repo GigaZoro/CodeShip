@@ -1293,16 +1293,58 @@ it.effect.each([
           }
         : selection,
     ]);
-    const refusal = yield* Effect.flip(
-      service.generateThreadTitle({
-        cwd: "/tmp",
-        message: "Fresh Auto title",
-        linkedContext: "",
-        modelSelection: { ...selection, quotaAwareAuto: true },
-      }),
-    );
-    expect(refusal.operation).toBe("generateThreadTitle");
-    expect(refusal.retryable).toBe(false);
+    const auto = { cwd: "/tmp", modelSelection: { ...selection, quotaAwareAuto: true } };
+    const refusals = yield* Effect.all([
+      Effect.flip(service.generateThreadTitle({ ...auto, message: "title" })),
+      Effect.flip(service.generateBranchName({ ...auto, message: "feature" })),
+      Effect.flip(
+        service.generateCommitMessage({
+          ...auto,
+          branch: "main",
+          stagedSummary: "changed",
+          stagedPatch: "patch",
+        }),
+      ),
+      Effect.flip(
+        service.generatePrContent({
+          ...auto,
+          baseBranch: "main",
+          headBranch: "topic",
+          commitSummary: "changed",
+          diffSummary: "diff",
+          diffPatch: "patch",
+        }),
+      ),
+      Effect.flip(
+        service.generateReviewGuide({
+          ...auto,
+          number: 1,
+          title: "Example",
+          description: "Change",
+          baseBranch: "main",
+          baseCommit: "abc",
+          settledReview: "ready",
+          language: "en",
+        }),
+      ),
+      Effect.flip(
+        service.generateManualStepReview({
+          ...auto,
+          step: { title: "Example", step: "Review", kind: "hands-on", machine: "test" },
+          notes: [],
+          language: "en",
+        }),
+      ),
+    ]);
+    expect(refusals.map((error) => error.operation)).toEqual([
+      "generateThreadTitle",
+      "generateBranchName",
+      "generateCommitMessage",
+      "generatePrContent",
+      "generateReviewGuide",
+      "generateManualStepReview",
+    ]);
+    expect(refusals.every((error) => error.retryable === false)).toBe(true);
     expect(calls).toHaveLength(1);
   }),
 );

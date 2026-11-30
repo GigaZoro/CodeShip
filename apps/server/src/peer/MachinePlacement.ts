@@ -608,6 +608,7 @@ export const resolveAutomaticPlacement = Effect.fn("MachinePlacement.resolveAuto
     if (input.isolation !== "worktree") return undefined;
     if (input.role !== "implementation") return undefined;
     if (input.routing !== undefined) return undefined;
+    if (input.workflowParticipation !== undefined) return undefined;
     if (hasRoleSelection === true) return undefined;
     if (input.target?.options !== undefined) return undefined;
     if (input.auto === true) return undefined;

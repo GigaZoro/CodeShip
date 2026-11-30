@@ -1542,13 +1542,15 @@ describe("check:changed", () => {
         const warnings: Array<string> = [];
         const origExec = NodeSqlite.DatabaseSync.prototype.exec;
         const origClose = NodeSqlite.DatabaseSync.prototype.close;
+        // location() reports the resolved path, which differs from the temp dir's own on macOS (/var -> /private/var).
+        const slot0Location = NodeFS.realpathSync(slot0);
         using execSpy = vi
           .spyOn(NodeSqlite.DatabaseSync.prototype, "exec")
           .mockImplementation(function (this: NodeSqlite.DatabaseSync, sql: string) {
             if (
               remainingNotADb > 0 &&
               sql.includes("BEGIN EXCLUSIVE") &&
-              this.location() === slot0
+              this.location() === slot0Location
             ) {
               remainingNotADb -= 1;
               throw notADbError();

@@ -35,6 +35,7 @@ import type { ThreadFolder } from "@t3tools/contracts/threadFolders";
 import type { ThreadTag } from "@t3tools/contracts/threadTags";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -78,6 +79,7 @@ export interface ThreadLaunchInitialMessage {
   readonly crossProviderFailoverFrom?: ProviderInstanceId;
   readonly routingConstraints?: AutoRoutingConstraints;
   readonly degradedReason?: AutoRoutingDegradationReason;
+  readonly requestedModelSelection?: ModelSelection;
   readonly senderThreadId?: ThreadId;
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -92,6 +94,7 @@ export interface ThreadLaunchInput {
     threadId: ThreadId,
   ) => Effect.Effect<void>;
   readonly commandId: CommandId;
+  readonly requestedAtMs?: number;
   readonly threadId?: ThreadId;
   readonly reuseExistingThread?: boolean;
   readonly projectId: ProjectId;
@@ -958,6 +961,7 @@ const make = Effect.gen(function* () {
 
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
+      const requestedAtMs = request.requestedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =
@@ -986,15 +990,16 @@ const make = Effect.gen(function* () {
       }
 
       const launchReceipt = yield* readReceipt(input, input.commandId);
-      yield* threads.assertProviderInstanceEnabled({
-        projectId: input.projectId,
-        commandId: input.commandId,
-        instanceId: input.modelSelection.instanceId,
-        background:
-          input.createdBy === "agent" ||
-          input.initialMessage?.scheduledTaskId !== undefined ||
-          input.delegatedFrom !== undefined,
-      });
+      if (input.modelSelection.quotaAwareAuto !== true)
+        yield* threads.assertProviderInstanceEnabled({
+          projectId: input.projectId,
+          commandId: input.commandId,
+          instanceId: input.modelSelection.instanceId,
+          background:
+            input.createdBy === "agent" ||
+            input.initialMessage?.scheduledTaskId !== undefined ||
+            input.delegatedFrom !== undefined,
+        });
       return yield* Effect.gen(function* () {
         // Recover ids from accepted launch receipts before allocating; retries have no client id and new ids collide with receipts.
         const reusableLaunchReceipt =
@@ -1116,41 +1121,48 @@ const make = Effect.gen(function* () {
               .message({ threadId, ordinal: 1 })
               .pipe(Effect.mapError(mapError(input, "dispatch-message", threadId))));
           const dispatched = yield* threads
-            .dispatch({
-              type: "message.dispatch",
-              commandId: messageCommandId,
-              threadId,
-              messageId,
-              text: input.initialMessage.text,
-              ...(input.initialMessage.demandId === undefined
-                ? {}
-                : { demandId: input.initialMessage.demandId }),
-              ...(input.initialMessage.scheduledTaskId === undefined
-                ? {}
-                : {
-                    scheduledTaskId: input.initialMessage.scheduledTaskId,
-                    launchAlreadyRouted: true as const,
-                  }),
-              ...(input.initialMessage.crossProviderFailoverFrom === undefined
-                ? {}
-                : { crossProviderFailoverFrom: input.initialMessage.crossProviderFailoverFrom }),
-              ...(input.initialMessage.senderThreadId === undefined
-                ? {}
-                : { senderThreadId: input.initialMessage.senderThreadId }),
-              ...(input.initialMessage.routingConstraints === undefined
-                ? {}
-                : { routingConstraints: input.initialMessage.routingConstraints }),
-              ...(input.initialMessage.degradedReason === undefined
-                ? {}
-                : { degradedReason: input.initialMessage.degradedReason }),
-              attachments: input.initialMessage.attachments,
-              ...(input.initialMessage.context ? { context: input.initialMessage.context } : {}),
-              ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
-              modelSelection: input.modelSelection,
-              dispatchMode: { type: "defer_start", workspaceStrategy },
-              createdBy: input.createdBy,
-              creationSource: input.creationSource,
-            })
+            .dispatch(
+              {
+                type: "message.dispatch",
+                commandId: messageCommandId,
+                threadId,
+                messageId,
+                text: input.initialMessage.text,
+                ...(input.initialMessage.demandId === undefined
+                  ? {}
+                  : { demandId: input.initialMessage.demandId }),
+                ...(input.initialMessage.scheduledTaskId === undefined
+                  ? {}
+                  : {
+                      scheduledTaskId: input.initialMessage.scheduledTaskId,
+                      launchAlreadyRouted: true as const,
+                    }),
+                ...(input.initialMessage.crossProviderFailoverFrom === undefined
+                  ? {}
+                  : { crossProviderFailoverFrom: input.initialMessage.crossProviderFailoverFrom }),
+                ...(input.initialMessage.requestedModelSelection === undefined
+                  ? {}
+                  : { requestedModelSelection: input.initialMessage.requestedModelSelection }),
+                ...(input.initialMessage.senderThreadId === undefined
+                  ? {}
+                  : { senderThreadId: input.initialMessage.senderThreadId }),
+                ...(input.initialMessage.routingConstraints === undefined
+                  ? {}
+                  : { routingConstraints: input.initialMessage.routingConstraints }),
+                ...(input.initialMessage.degradedReason === undefined
+                  ? {}
+                  : { degradedReason: input.initialMessage.degradedReason }),
+                attachments: input.initialMessage.attachments,
+                ...(input.initialMessage.context ? { context: input.initialMessage.context } : {}),
+                ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
+                modelSelection: input.modelSelection,
+                dispatchMode: { type: "defer_start", workspaceStrategy },
+                createdBy: input.createdBy,
+                creationSource: input.creationSource,
+              },
+              undefined,
+              requestedAtMs,
+            )
             .pipe(
               // An agent's launch can land on a thread that a replay, or a concurrent
               // launch with the same key, created with broader modes. The orchestrator

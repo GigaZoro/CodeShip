@@ -13,10 +13,17 @@ import type {
   ProviderRetryUsageLimitResult,
   ServerProviderResetCreditsError,
   ServerProviderResetKindUnknownReason,
+  ServerProviderUsageLimits,
   ServerProviderUsageWindow,
 } from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { usageWindowScope } from "@t3tools/shared/usageLimits";
+
+import {
+  fullReadAt,
+  usageObservationFresh,
+  usageWindowCapacity,
+} from "@t3tools/provider-core/server/usageLimits";
 
 import {
   isRateLimit,
@@ -24,21 +31,18 @@ import {
   type UsageResetDecision,
 } from "../usage/usageResetRule.ts";
 
-/** How old a usage reading may be before `orchestrator_capabilities` with `usage` reads it again. */
-const USAGE_READING_MAX_AGE_MS = 10 * 60_000;
-
 export function publishesUsage(provider: ServerProvider): boolean {
   return provider.enabled;
 }
 
 export function staleUsageObservations(provider: ServerProvider, now: number): string[] {
   const limits = provider.usageLimits;
-  const old = (at: string | undefined) =>
-    at === undefined || now - Date.parse(at) > USAGE_READING_MAX_AGE_MS;
-  const accountRead = limits?.accountReadAt ?? limits?.checkedAt;
-  const stale = limits?.streamOnly || old(accountRead) ? ["account"] : [];
-  for (const window of limits?.windows ?? []) {
-    if (old(window.observedAt ?? accountRead)) stale.push(`window:${window.id}`);
+  const stale = usageObservationFresh(fullReadAt(limits), now) ? [] : ["account"];
+  if (limits) {
+    for (const window of limits.windows) {
+      if (usageWindowCapacity(limits, window, now).evidence === "unknown")
+        stale.push(`window:${window.id}`);
+    }
   }
   return stale;
 }
@@ -54,15 +58,19 @@ function meterId(driver: ServerProvider["driver"], window: ServerProviderUsageWi
 function meter(
   driver: ServerProvider["driver"],
   window: ServerProviderUsageWindow,
-  lastFullRead: string,
+  limits: ServerProviderUsageLimits,
+  nowMs: number,
 ): OrchestratorMcpUsageMeter {
   const id = meterId(driver, window);
+  const capacity = usageWindowCapacity(limits, window, nowMs);
   return {
     id,
     ...(id === window.id ? {} : { nativeId: window.id }),
     model: window.model ?? null,
     scope: usageWindowScope(driver, window),
-    observedAt: window.observedAt ?? lastFullRead,
+    ...(capacity.observedAt ? { observedAt: capacity.observedAt } : {}),
+    remainingPercent: capacity.remainingPercent,
+    timeToResetMs: capacity.timeToResetMs,
     usedPercent: window.usedPercent,
     windowMinutes: window.windowDurationMins ?? null,
     resetsAt: window.resetsAt ?? null,
@@ -254,9 +262,7 @@ export function providerUsageFields(
       accountKey: limits.accountKey ?? null,
       plan: limits.plan ?? null,
       measuredAt: limits.checkedAt,
-      meters: limits.windows.map((window) =>
-        meter(provider.driver, window, limits.accountReadAt ?? limits.checkedAt),
-      ),
+      meters: limits.windows.map((window) => meter(provider.driver, window, limits, nowMs)),
       credits:
         limits.credits === undefined
           ? null

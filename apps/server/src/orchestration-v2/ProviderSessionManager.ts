@@ -2430,11 +2430,8 @@ export const layerWithOptions = (
                   busyTurnKey(input.providerThread.id, input.runOrdinal),
                   runtime,
                 ).pipe(
-                  Effect.catchCause((cause) =>
-                    Effect.logWarning("orchestration-v2.driver-session.activity-failed", {
-                      providerSessionId,
-                      cause,
-                    }).pipe(Effect.as(true)),
+                  Effect.mapError((cause) =>
+                    ProviderAdapter.executionProfileRefusal(runtime.driver, input, cause),
                   ),
                   // A release between attach and markBusy leaves nothing to mark: fail the
                   // start instead of running it on a runtime being torn down.
@@ -2585,7 +2582,9 @@ export const layerWithOptions = (
           startTurn: (input) =>
             runAsBusyTurn(
               input,
-              runtime.startTurn(input).pipe(turnMetrics("send", input.modelSelection.model)),
+              ProviderAdapter.dispatchProviderTurn(runtime, input, "start").pipe(
+                turnMetrics("send", input.modelSelection.model),
+              ),
             ),
           ...(compactThread === undefined
             ? {}
@@ -2593,7 +2592,9 @@ export const layerWithOptions = (
                 compactThread: (input) =>
                   runAsBusyTurn(
                     input,
-                    compactThread(input).pipe(turnMetrics("compact", input.modelSelection.model)),
+                    ProviderAdapter.dispatchProviderTurn(runtime, input, "compact").pipe(
+                      turnMetrics("compact", input.modelSelection.model),
+                    ),
                   ),
               }),
           ...(adoptTurn === undefined

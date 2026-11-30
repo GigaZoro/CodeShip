@@ -969,6 +969,14 @@ it.layer(
               ?.balanceState,
             "available",
           );
+          assert.equal(
+            (yield* registry.refreshUsageIfStale({
+              instanceIds: [],
+              staleObservations: () => [],
+              waitMs: 0,
+            })).find((p) => p.instanceId === apiId)?.payPerUse?.balanceState,
+            "available",
+          );
           yield* balance.recordFailure(apiId, "claudeAgent", "Credit balance is too low");
           yield* registry.refreshInstance(apiId);
           assert.equal(
@@ -1947,13 +1955,18 @@ it.layer(
             auth: { status: "authenticated" },
             checkedAt: "2026-06-10T00:00:00.000Z",
             version: "1.0.0",
-            models: [],
+            models: [
+              { slug: "workspace-model", name: "Workspace", isCustom: false, capabilities: null },
+            ],
             slashCommands: [],
             skills: [],
           } as const satisfies ServerProvider;
           const scanStarted = yield* Deferred.make<void>();
           const releaseScan = yield* Deferred.make<void>();
           const scans = yield* Ref.make(0);
+          const catalogStarted = yield* Deferred.make<void>();
+          const releaseCatalog = yield* Deferred.make<void>();
+          const catalogReads = yield* Ref.make(0);
           const instance: ProviderInstance = {
             instanceId,
             driverKind: driver,
@@ -1974,6 +1987,27 @@ it.layer(
               bindUsageLimits: Effect.succeed(() => Effect.void),
               refreshAfterRedemption: Effect.die("unused"),
             },
+            fundingForWorkspace: () => Effect.succeed("included"),
+            autoCatalogForCwd: (cwd) =>
+              Effect.gen(function* () {
+                yield* Ref.update(catalogReads, (count) => count + 1);
+                yield* Deferred.succeed(catalogStarted, undefined);
+                yield* Deferred.await(releaseCatalog);
+                return {
+                  ...provider,
+                  auth:
+                    cwd === "/different-login"
+                      ? { ...provider.auth, workspaceId: "other" }
+                      : provider.auth,
+                  models: [
+                    {
+                      ...provider.models[0],
+                      slug: cwd === "/workspace" ? "showcase" : "other",
+                      funding: "included" as const,
+                    },
+                  ],
+                };
+              }),
             snapshotForCwd: () =>
               Ref.update(scans, (count) => count + 1).pipe(
                 Effect.andThen(Deferred.succeed(scanStarted, undefined)),
@@ -2022,6 +2056,46 @@ it.layer(
               ["/workspace"],
             );
             assert.strictEqual(yield* Ref.get(scans), 1);
+            const current = (yield* registry.getProviders)[0]!;
+            const lookup = (cwd: string, cachedOnly: boolean) =>
+              registry.autoWorkspaceModels!({ provider: current, cwd, cachedOnly });
+            assert.isNull(yield* lookup("/workspace", true));
+            const abandoned = yield* Effect.forkChild(lookup("/workspace", false));
+            yield* Deferred.await(catalogStarted);
+            const waiting = yield* Effect.forkChild(lookup("/workspace", false), {
+              startImmediately: true,
+            });
+            const alsoWaiting = yield* Effect.forkChild(lookup("/workspace", false), {
+              startImmediately: true,
+            });
+            assert.isNull(yield* lookup("/workspace", true));
+            yield* Fiber.interrupt(abandoned);
+            yield* Deferred.succeed(releaseCatalog, undefined);
+            assert.equal((yield* Fiber.join(waiting))?.[0]?.slug, "showcase");
+            assert.equal((yield* Fiber.join(alsoWaiting))?.[0]?.slug, "showcase");
+            assert.equal(yield* Ref.get(catalogReads), 1);
+            assert.equal((yield* lookup("/workspace", false))?.[0]?.slug, "showcase");
+            assert.equal(yield* Ref.get(catalogReads), 2);
+            assert.equal((yield* lookup("/workspace", true))?.[0]?.funding, "included");
+            assert.isNull(yield* lookup("/other", true));
+            assert.isNull(yield* lookup("/different-login", false));
+            assert.isNull(yield* lookup("/different-login", true));
+            assert.equal((yield* registry.getProviders)[0]?.models[0]?.slug, "workspace-model");
+            const input = { provider: current, cwd: "/workspace", model: "workspace-model" };
+            assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "unknown");
+            assert.strictEqual(yield* registry.fundingForWorkspace!(input), "included");
+            assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "included");
+            assert.strictEqual(
+              yield* registry.observedWorkspaceFunding!({ ...input, cwd: "/other" }),
+              "unknown",
+            );
+            assert.strictEqual(
+              yield* registry.observedWorkspaceFunding!({ ...input, model: "other" }),
+              "unknown",
+            );
+            yield* TestClock.adjust(60_001);
+            assert.isNull(yield* lookup("/workspace", true));
+            assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "unknown");
           }).pipe(Effect.provide(runtimeServices));
         }),
     );
@@ -2890,6 +2964,7 @@ it.layer(
           assert.deepStrictEqual(yield* registry.refreshInstance(codexInstanceId), [
             withBundledCompatibility(cachedProvider),
           ]);
+          assert.isNull(yield* registry.observeAutoStartAccount!(codexInstanceId));
         }).pipe(Effect.provide(runtimeServices));
       }),
     );

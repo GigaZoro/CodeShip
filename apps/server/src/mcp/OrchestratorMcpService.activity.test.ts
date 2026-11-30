@@ -125,6 +125,28 @@ function makeRun(input: {
   };
 }
 
+const autoDecision = {
+  version: 1,
+  driver: codexDriver,
+  reason: "upcoming_reset",
+  alternative: ProviderDriverKind.make("another"),
+  selection: {
+    instanceId: parentInstanceId,
+    model: "gpt-5.4",
+    options: [{ id: "extra", value: "private prompt" }],
+  },
+  entitlement: "private-account",
+  accountBinding: "private-execution-binding",
+  pool: "private-window",
+  poolScope: "account",
+  poolMinutes: 300,
+  decidedAt: DateTime.formatIso(now),
+  observedAt: DateTime.formatIso(now),
+  resetsAt: null,
+  workClass: "interactive",
+  inventory: "measured",
+} as const;
+
 it("readThread preserves caller access errors and prefers activity-run status over a newer cancelled queued run", async () => {
   let callerUnavailable = false;
   const launcher = { threadId: ThreadId.make("thread:launcher") };
@@ -139,7 +161,7 @@ it("readThread preserves caller access errors and prefers activity-run status ov
       launchedFrom: launcher,
     },
     runs: [
-      makeRun({ id: activeRunId, ordinal: 1, status: "running" }),
+      { ...makeRun({ id: activeRunId, ordinal: 1, status: "running" }), autoRoute: autoDecision },
       makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" }),
     ],
     visibleTurnItems: [],
@@ -205,6 +227,18 @@ it("readThread preserves caller access errors and prefers activity-run status ov
     expect(result.thread.latestRunId).toBe(cancelledRunId);
     expect(result.thread.activeRunId).toBe(activeRunId);
     expect(result.thread.launchedFrom).toEqual(launcher);
+    const routed = result.recentRuns?.find((run) => run.runId === activeRunId)?.autoRoute;
+    expect(routed).toMatchObject({
+      reason: "upcoming_reset",
+      model: "gpt-5.4",
+      alternative: "another",
+      poolScope: "account",
+      poolMinutes: 300,
+    });
+    expect(JSON.stringify(routed)).not.toContain("private");
+    expect(result.recentRuns?.find((run) => run.runId === cancelledRunId)).not.toHaveProperty(
+      "autoRoute",
+    );
 
     callerUnavailable = true;
     const denied = yield* service
@@ -367,12 +401,18 @@ it("taskStatus returns task.providerInstanceId rather than the driver kind", asy
       createdBy: "agent",
     },
     runs: [
-      makeRun({
-        id: childRunId,
-        ordinal: 1,
-        status: "running",
-        instanceId: customCodexInstanceId,
-      }),
+      {
+        ...makeRun({
+          id: childRunId,
+          ordinal: 1,
+          status: "running",
+          instanceId: customCodexInstanceId,
+        }),
+        autoRoute: {
+          ...autoDecision,
+          selection: { ...autoDecision.selection, instanceId: customCodexInstanceId },
+        },
+      },
     ],
     visibleTurnItems: [],
     runtimeRequests: [],
@@ -423,6 +463,12 @@ it("taskStatus returns task.providerInstanceId rather than the driver kind", asy
   await Effect.gen(function* () {
     const service = yield* OrchestratorMcpService.OrchestratorMcpService;
     const result = yield* service.taskStatus(makeScope(), taskId);
+    expect(result.autoRoute).toMatchObject({
+      driver: codexDriver,
+      reason: "upcoming_reset",
+      poolMinutes: 300,
+    });
+    expect(JSON.stringify(result.autoRoute)).not.toContain("private");
     expect(result.providerInstanceId).toBe(customCodexInstanceId);
     expect(result.providerInstanceId).not.toBe(ProviderInstanceId.make(String(codexDriver)));
     expect(result.status).toBe("running");

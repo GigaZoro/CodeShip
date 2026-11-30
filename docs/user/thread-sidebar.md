@@ -722,49 +722,73 @@ restart. It sends the message again when the agent did no work, and asks it to c
 otherwise. By hand, press **Resume** in an empty composer when the agent had started working,
 or send the message again when it had not.
 
-**Auto** picks the model and the account for you. Set it up in **Settings →
-Providers & models → Models** on web or desktop: pick a primary provider under **Auto mode**, and
-choose the coordinator model and effort for each provider. The list offers the models of every
-account of that provider that can run on this machine. Auto uses these choices as the ceiling for the
-coordinator, starting light requests (short lookups, utility slash commands, and tiny mechanical edits) on a faster model at low effort and tuning effort per turn without downgrading a thread's model once it upgrades. Then pick **Auto** at the top of the model picker, or turn on **Auto** under
-the default model in settings for new threads. A scheduled task's model can be Auto
-too, and an agent you ask to start a thread in Auto, or `t3 thread start --auto`,
-starts it there. A new thread starts on the first account in the primary provider's account
-order that can run in its project and has its coordinator model. With account switching enabled in **Settings → Threads**, a new Auto thread avoids soft-draining accounts and starts on the healthy
-signed-in account with the most remaining quota headroom (preferring accounts with a live usage
-reading over unread ones, and breaking ties by soonest weekly reset and then the saved account
-order), or, when none has room, on the signed-in one whose limit ends
-first, and switches accounts at usage limits. Once started, an Auto thread stays on its current
-account to preserve prompt caches unless it hits a hard limit, would spend prepaid credits, or
-needs an MCP sign-in. A Claude thread with
-[saved thinking](./providers-claude.md#usage-limits) does not move for an MCP sign-in or a higher
-account in your order while its account has plan usage left. A scheduled task on Auto avoids
-soft-draining accounts and starts its new thread on the healthy account whose weekly limit resets soonest (breaking ties by remaining
-headroom and then the saved account order), so usage that would reset unused
-is spent first. A thread whose account signed out moves the
-same way on its next message. The turn a
-finished background command starts stays on the account that ran the command,
-because only that session has its result; if that account is out of usage, the
-thread moves on at that limit as described above. A thread that
-already ran stays with its provider and runs that provider's coordinator. Changing
-a coordinator model moves Auto threads to it on their next message. Picking a model
-in the picker turns Auto off for that thread.
+Choose **Auto** in the model picker to let the machine running a new thread choose its
+provider, account, model and effort. You can also choose Auto as the default for new
+threads, for a scheduled task or for a delegated role. An agent can start a thread in
+Auto, as can `t3 thread start --auto`.
 
-On Claude and Codex, the coordinator does small requests itself. For larger requests,
-it sees usable models from both providers and chooses the best model for each task,
-using cheaper capable models for straightforward work. It uses subscription accounts enabled for the project, skipping
-accounts at their usage limit, including exhausted usage windows even before a turn
-fails. A limit on one model family excludes only that family. Each model uses the first
-account in failover order that can run it; native subagents use the coordinator's
-own account. The short model list points the agent to the full catalog when needed.
-For non-trivial code changes, the coordinator reviews the diff itself and requests an independent
-review in a fresh chat (skipping independent review only for trivial, low-risk edits such as typos, docs, or comments; never auth, data, money, or concurrency changes). Each review uses its provider's Auto model and effort from Settings,
-with the options that model still offers. The independent review runs on the other provider
-while one of its accounts can run that provider's Auto model, and on the coordinator's own
-provider when none can, or when the other's reviewer fails to start. When no account can run a
-reviewer, the coordinator's own review is the only one, and its report says so.
-When the other provider cannot run, it delegates routine work to cheaper models of
-its own provider.
+On machines with quota-aware Auto enabled, there is no primary provider to configure.
+Auto checks which accounts can run the request in this project. For Antigravity, Claude
+and Codex, its default coordinator profiles are Neon, Opus and Astra at xhigh when the
+account supports them. Other providers can participate with an eligible model from their
+own catalog. Naming a model or effort keeps that requirement.
+
+Auto keeps room for required workflow participants, then prefers allowance the work can
+use before it resets. When it can estimate how much comparable work each provider can
+handle, it balances new starts across them. With too little quota data it rotates through
+eligible providers. The conversation shows the chosen model and the reason for the choice.
+When a reset affected the decision, it also shows the reset time. The thread keeps its
+provider for follow-ups. Pick a specific model to pin it.
+
+For work across providers, the coordinator can delegate to eligible peers. Independent
+review prefers a different provider when the workflow allows. A workflow that names
+particular providers keeps those requirements. Native subagents use the coordinator's
+own account.
+
+On machines using the earlier Auto mode, configure the primary provider and each
+provider's coordinator model and effort under **Settings → Providers & models → Models
+→ Auto mode**. The list offers the models of every account of that provider that can run
+on this machine. Auto uses these choices as the ceiling for the coordinator, starting
+light requests (short lookups, utility slash commands, and tiny mechanical edits) on a
+faster model at low effort and tuning effort per turn without downgrading a thread's
+model once it upgrades. A new thread starts on the first account in the primary
+provider's account order that can run in its project and has its coordinator model. With
+account switching enabled in **Settings → Threads**, a new Auto thread avoids
+soft-draining accounts and starts on the healthy signed-in account with the most
+remaining quota headroom (preferring accounts with a live usage reading over unread ones,
+and breaking ties by soonest weekly reset and then the saved account order), or, when
+none has room, on the signed-in one whose limit ends first, and switches accounts at
+usage limits. Once started, an Auto thread stays on its current account to preserve
+prompt caches unless it hits a hard limit, would spend prepaid credits, or needs an MCP
+sign-in. A Claude thread with [saved thinking](./providers-claude.md#usage-limits) does not
+move for an MCP sign-in or a higher account in your order while its account has plan usage
+left. A scheduled task on Auto avoids soft-draining accounts and starts its new thread
+on the healthy account whose weekly limit resets soonest (breaking ties by remaining
+headroom and then the saved account order), so usage that would reset unused is spent
+first. A thread whose account signed out moves the same way on its next message. The turn
+a finished background command starts stays on the account that ran the command, because
+only that session has its result; if that account is out of usage, the thread moves on at
+that limit as described above. A thread that already ran stays with its provider and runs
+that provider's coordinator. Changing a coordinator model moves Auto threads to it on
+their next message. Picking a model in the picker turns Auto off for that thread.
+
+On Claude and Codex in earlier Auto mode, the coordinator does small requests itself. For
+larger requests, it sees usable models from both providers and chooses the best model for
+each task, using cheaper capable models for straightforward work. It uses subscription
+accounts enabled for the project, skipping accounts at their usage limit, including
+exhausted usage windows even before a turn fails. A limit on one model family excludes
+only that family. Each model uses the first account in failover order that can run it;
+native subagents use the coordinator's own account. The short model list points the agent
+to the full catalog when needed. For non-trivial code changes, the coordinator reviews
+the diff itself and requests an independent review in a fresh chat (skipping independent
+review only for trivial, low-risk edits such as typos, docs, or comments; never auth,
+data, money, or concurrency changes). Each review uses its provider's Auto model and
+effort from Settings, with the options that model still offers. The independent review
+runs on the other provider while one of its accounts can run that provider's Auto model,
+and on the coordinator's own provider when none can, or when the other's reviewer fails
+to start. When no account can run a reviewer, the coordinator's own review is the only
+one, and its report says so. When the other provider cannot run, it delegates routine
+work to cheaper models of its own provider.
 
 To run delegated work on other models, set **Delegated tasks** in **Settings →
 Providers & models → Models** on web or desktop. Each role, such as implementation or review, can

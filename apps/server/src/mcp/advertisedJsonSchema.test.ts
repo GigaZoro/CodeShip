@@ -3,8 +3,12 @@ import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
 import { Tool } from "effect/ai";
 
-import { OrchestratorMcpSaveScheduledTaskInput } from "@t3tools/contracts/orchestratorMcp";
+import {
+  OrchestratorMcpDelegateTaskInput,
+  OrchestratorMcpSaveScheduledTaskInput,
+} from "@t3tools/contracts/orchestratorMcp";
 
+import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { advertisedJsonSchema, unknownArguments } from "./advertisedJsonSchema.ts";
 import { MCP_TOOLKITS } from "./toolkits.testkit.ts";
 
@@ -91,7 +95,7 @@ it("drops JSON noise, merges tagged unions, and keeps null and per-tag requireme
     type: "object",
     properties: {
       threadId: { type: "string" },
-      beforeRunId: { anyOf: [{ type: "string" }, { type: "null" }] },
+      beforeRunId: { type: ["string", "null"] },
       limit: { type: "integer" },
       every: { type: "object", properties: { ms: { type: "integer" } }, required: ["ms"] },
       target: {
@@ -118,6 +122,7 @@ it("advertises the model selection the scheduled-task decoder requires", () => {
     properties: { modelSelection: Record<string, unknown> };
   };
 
+  expect(advertised.properties.modelSelection.properties).not.toHaveProperty("quotaBinding");
   expect(advertised.properties.modelSelection).toMatchObject({
     type: "object",
     required: ["instanceId", "model"],
@@ -128,6 +133,42 @@ it("advertises the model selection the scheduled-task decoder requires", () => {
       autoAccount: { type: "boolean" },
     },
   });
+});
+
+it("advertises the public workflow and Auto options while keeping linked-peer proof private", () => {
+  const delegate = Tool.make("delegate_task", { parameters: OrchestratorMcpDelegateTaskInput });
+  const workflow = {
+    participant: "research",
+    rounds: [
+      {
+        id: "first",
+        minimumDistinctDrivers: 2,
+        participants: [
+          { id: "research", targets: [{ anyCompatible: true }] },
+          {
+            id: "review",
+            targets: [
+              { differentDriverFrom: ["research"], options: [{ id: "effort", value: "high" }] },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const schema = advertisedJsonSchema(delegate);
+  expect(unknownArguments(schema, { workflowParticipation: workflow })).toEqual([]);
+  expect(
+    unknownArguments(schema, {
+      workflowParticipation: { ...workflow, rounds: [{ ...workflow.rounds[0], secret: true }] },
+    }),
+  ).toEqual(["workflowParticipation.rounds[0].secret"]);
+  expect(JSON.stringify(schema).match(/"differentDriverFrom"/g)).toHaveLength(1);
+  const launch = advertisedJsonSchema(ProjectToolkit.tools.t3_thread_launch);
+  expect(unknownArguments(launch, { auto: { quotaAware: true, options: [] } })).toEqual([]);
+  expect(unknownArguments(launch, { auto: { quotaAware: "confirm", binding: {} } })).toEqual([
+    "auto.binding",
+  ]);
+  expect(JSON.stringify(launch)).not.toContain('"quotaBinding"');
 });
 
 it("finds the arguments a schema does not take, but none under a shape that keeps other keys", () => {

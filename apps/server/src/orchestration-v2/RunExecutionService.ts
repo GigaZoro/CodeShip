@@ -642,6 +642,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   /** How a provider turn that failed to start is recorded: the starter knows what it waited through. */
   readonly startFailure: (error: unknown) => Effect.Effect<OrchestrationV2ProviderFailure>;
+  readonly retryRefusedAutoStart?: () => Effect.Effect<boolean>;
   /** Builds the turn the provider gets, such as context handoffs; a Stop meanwhile ends the start. */
   readonly prepareTurn?: (
     turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
@@ -2150,6 +2151,15 @@ export const layer: Layer.Layer<
             rootNodeId: input.rootNode.id,
             providerThread: input.providerThread,
             message: input.message,
+            ...(input.run.autoRoute === undefined
+              ? {}
+              : {
+                  expectedExecutionProfile: {
+                    instanceId: input.run.autoRoute.selection.instanceId,
+                    model: input.run.autoRoute.selection.model,
+                    options: input.run.autoRoute.selection.options ?? [],
+                  },
+                }),
             modelSelection: input.modelSelection,
             runtimePolicy: input.runtimePolicy,
             ...(appContext.length === 0 ? {} : { appContext }),
@@ -2233,36 +2243,52 @@ export const layer: Layer.Layer<
                 }).pipe(
                   Effect.andThen(Fiber.interrupt(providerEventFiber)),
                   Effect.andThen(
-                    start.ownershipFailed
-                      ? Effect.succeed(
-                          makeProviderFailure({ cause: Cause.squash(cause), class: "unknown" }),
-                        )
-                      : input.startFailure(Cause.squash(cause)),
-                  ),
-                  Effect.flatMap((failure) =>
-                    Effect.all([
-                      Ref.get(latestProviderThread),
-                      Ref.get(latestTurnItemOrdinal),
-                      Ref.get(openRunOwnedSubagents),
-                    ]).pipe(
-                      Effect.flatMap(([providerThread, latestItemOrdinal, openSubagents]) =>
-                        writeFinalRunEvents({
-                          run: input.run,
-                          rootNode: input.rootNode,
-                          checkpointScope: input.checkpointScope,
-                          providerThread,
-                          attempt: input.attempt,
-                          writeIfRunCurrent: {
-                            activeAttemptId: input.attempt.id,
-                            expectedStatus: "running",
-                          },
-                          openRunOwnedSubagents: openSubagents,
-                          terminal: makeFailedTerminalEvent(failure, latestItemOrdinal + 1),
-                          failureItemPersisted: false,
-                          refreshAfterTurn,
-                        }),
-                      ),
-                    ),
+                    Effect.gen(function* () {
+                      const error = Cause.squash(cause);
+                      const retry = input.retryRefusedAutoStart;
+                      const decision = input.run.autoRoute;
+                      const canReroute =
+                        decision !== undefined &&
+                        !start.ownershipFailed &&
+                        input.nativeThreadHasTurns !== true &&
+                        retry !== undefined &&
+                        ProviderAdapter.isTurnStartError(error) &&
+                        error.beforePrompt === true &&
+                        error.runId === input.run.id &&
+                        error.threadId === input.appThread.id &&
+                        error.providerThreadId === input.providerThread.id &&
+                        error.driver === input.providerThread.driver;
+                      if (canReroute && (yield* retry())) return;
+                      const run = canReroute
+                        ? {
+                            ...input.run,
+                            autoRouteRefusals: [...(input.run.autoRouteRefusals ?? []), decision],
+                          }
+                        : input.run;
+                      const failure = start.ownershipFailed
+                        ? makeProviderFailure({ cause: error, class: "unknown" })
+                        : yield* input.startFailure(error);
+                      const [providerThread, latestItemOrdinal, openSubagents] = yield* Effect.all([
+                        Ref.get(latestProviderThread),
+                        Ref.get(latestTurnItemOrdinal),
+                        Ref.get(openRunOwnedSubagents),
+                      ]);
+                      yield* writeFinalRunEvents({
+                        run,
+                        rootNode: input.rootNode,
+                        checkpointScope: input.checkpointScope,
+                        providerThread,
+                        attempt: input.attempt,
+                        writeIfRunCurrent: {
+                          activeAttemptId: input.attempt.id,
+                          expectedStatus: "running",
+                        },
+                        openRunOwnedSubagents: openSubagents,
+                        terminal: makeFailedTerminalEvent(failure, latestItemOrdinal + 1),
+                        failureItemPersisted: false,
+                        refreshAfterTurn,
+                      });
+                    }),
                   ),
                   Effect.mapError(
                     (writeCause) =>

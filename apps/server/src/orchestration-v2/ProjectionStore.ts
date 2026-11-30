@@ -439,6 +439,7 @@ export interface ProjectionRecordFilter {
   readonly turnItemNodeIds?: ReadonlyArray<NodeId>;
   readonly runIds?: ReadonlyArray<RunId>;
   readonly subagentIds?: ReadonlyArray<NodeId>;
+  readonly workflowDeclarationId?: NodeId;
   readonly subagentRunIds?: ReadonlyArray<RunId>;
   readonly nodeIds?: ReadonlyArray<NodeId>;
   readonly turnItemTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
@@ -1937,6 +1938,9 @@ export function threadShellFromProjection(
     title: projection.thread.title,
     providerInstanceId: projection.thread.providerInstanceId,
     modelSelection: projection.thread.modelSelection,
+    ...(projection.thread.autoRouteOwnerRunId
+      ? { autoRouteOwnerRunId: projection.thread.autoRouteOwnerRunId }
+      : {}),
     runtimeMode: projection.thread.runtimeMode,
     interactionMode: projection.thread.interactionMode,
     branch: projection.thread.branch,
@@ -2241,6 +2245,9 @@ function shellFromState(input: {
     title: input.state.thread.title,
     providerInstanceId: input.state.thread.providerInstanceId,
     modelSelection: input.state.thread.modelSelection,
+    ...(input.state.thread.autoRouteOwnerRunId
+      ? { autoRouteOwnerRunId: input.state.thread.autoRouteOwnerRunId }
+      : {}),
     runtimeMode: input.state.thread.runtimeMode,
     interactionMode: input.state.thread.interactionMode,
     branch: input.state.thread.branch,
@@ -3830,8 +3837,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 FROM latest_owner AS owner
               `;
 
+        const thread = yield* decodeThreadPayload(threadRow.payload_json);
         const [
-          thread,
           runRows,
           attemptRows,
           nodeRows,
@@ -3847,7 +3854,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           contextHandoffRows,
           contextTransferRows,
         ] = yield* Effect.all([
-          decodeThreadPayload(threadRow.payload_json),
           (fields !== undefined && !fields.includes("runs")) ||
           (window === undefined && matchesNothing(filter?.runIds))
             ? Effect.succeed([])
@@ -3865,6 +3871,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               AND (status IN ('queued','preparing','starting','running','waiting')
                 OR run_id IN (SELECT value FROM json_each(${cohortRunIds}))
                 OR run_id = ${window.requiredRunId ?? null}
+                OR run_id = ${fields === undefined && window.requiredRunId === undefined ? (thread.autoRouteOwnerRunId ?? null) : null}
                 -- Queued or cancelled turns must not hide the latest actual session.
                 OR run_id = ${latestTodoList?.run_id ?? null}
                 OR run_id = (
@@ -3942,6 +3949,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             FROM orchestration_v2_projection_subagents AS subagent
             WHERE thread_id = ${threadId}
               ${filter?.subagentIds === undefined ? sql`` : sql`AND subagent_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentIds)}))`}
+              ${filter?.workflowDeclarationId === undefined ? sql`` : sql`AND (subagent_id = ${filter.workflowDeclarationId} OR json_extract(payload_json, '$.workflowParticipation.declaredBy') = ${filter.workflowDeclarationId})`}
               ${filter?.subagentRunIds === undefined ? sql`` : sql`AND run_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentRunIds)}))`}
               ${
                 filter?.omitSettledSubagents !== undefined
@@ -4878,6 +4886,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 > julianday(${since})
               AND EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_provider_turns answered
+                INDEXED BY orchestration_v2_projection_provider_turns_answered_attempt_idx
                 WHERE answered.run_attempt_id = answered_attempt.attempt_id
                   AND json_extract(answered.payload_json, '$.tokenUsage') IS NOT NULL
               )
@@ -5076,6 +5085,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     > julianday(limited.refused_at)
                   AND EXISTS (
                     SELECT 1 FROM orchestration_v2_projection_provider_turns answered
+                    INDEXED BY orchestration_v2_projection_provider_turns_answered_attempt_idx
                     WHERE answered.run_attempt_id = answered_attempt.attempt_id
                       AND json_extract(answered.payload_json, '$.tokenUsage') IS NOT NULL
                   )

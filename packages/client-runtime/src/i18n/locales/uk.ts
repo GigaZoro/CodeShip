@@ -2151,6 +2151,7 @@ const catalog: MessageCatalog = {
   Account: "Обліковий запис",
   "Account {initials}": "Обліковий запис {initials}",
   "Account {number}": "Обліковий запис {number}",
+  "Account allowance": "Квота облікового запису",
   "Account name": "Назва облікового запису",
   "Account order": "Порядок облікових записів",
   "Account released": "Обліковий запис розблоковано",
@@ -2502,6 +2503,7 @@ const catalog: MessageCatalog = {
     "Уже пов’язано. Повторне зв’язування оновить його з вибраним вами доступом.",
   "Already up to date": "Уже актуально",
   "already updating": "уже оновлюється",
+  "Also considered {provider}": "Також розглянуто {provider}",
   "Also in this stop": "Також на цьому етапі",
   "Also include skills in the / command menu. Skills always appear when you type $.":
     "Також додавати навички в меню команд «/». Навички завжди з’являються, коли ви вводите $.",
@@ -2846,6 +2848,8 @@ const catalog: MessageCatalog = {
   "Auto · {model}": "Auto · {model}",
   "Auto balance": "Автобаланс",
   "Auto balance unavailable": "Автобалансування недоступне",
+  "Auto chooses a provider when work starts, using available allowance and reset times.":
+    "На початку роботи автоматичний режим вибирає провайдера з урахуванням залишку квоти й часу її поновлення.",
   "Auto mode": "Режим Auto",
   "Auto mode is off": "Режим «Авто» вимкнено",
   "Auto mode primary provider": "Основний провайдер режиму Auto",
@@ -2855,6 +2859,7 @@ const catalog: MessageCatalog = {
   "Auto runs the model and effort set for each provider in Settings › Providers.":
     "Авто запускає модель і зусилля, задані для кожного провайдера в Налаштування › Провайдери.",
   "Auto runs this model.": "Auto використовує цю модель.",
+  "Auto selected {route}": "Автоматично вибрано {route}",
   "Auto-accept edits": "Автоприйняття змін",
   "Auto-approve edits, ask before other actions.":
     "Автоматично схвалювати зміни, питати перед іншими діями.",
@@ -2976,6 +2981,8 @@ const catalog: MessageCatalog = {
   "Backup: {path}": "Резервна копія: {path}",
   "Bad signature": "Хибний підпис",
   Balanced: "Збалансований",
+  "Balances allowance across providers":
+    "Рівномірно розподіляє використання квоти між провайдерами",
   Bars: "Смуги",
   Base: "База",
   "Base branch": "Базова гілка",
@@ -3514,6 +3521,7 @@ const catalog: MessageCatalog = {
     "Виберіть проєкт, щоб керувати його назвою, значком, робочими копіями та діями.",
   "Choose a project with the filter above to manage its name, actions, checkouts and removal.":
     "Виберіть проєкт у фільтрі вище, щоб керувати його назвою, діями, робочими копіями та видаленням.",
+  "Choose a provider automatically": "Вибрати провайдера автоматично",
   "Choose a pull request from the sidebar to review it.":
     "Виберіть пул-реквест на бічній панелі, щоб переглянути його.",
   "Choose a text config file.": "Виберіть текстовий файл конфігурації.",
@@ -3603,6 +3611,8 @@ const catalog: MessageCatalog = {
     "Виберіть власну конфігурацію, а не системну чи типову для Omarchy.",
   "Choose your shortcut": "Виберіть скорочення",
   "Choose: {solution}": "Вибрати: {solution}",
+  "Chooses a different provider for independent review":
+    "Обирає іншого провайдера для незалежного рецензування",
   Cite: "Цитувати",
   "Cite selection in composer": "Цитувати виділене в полі повідомлення",
   claude: "claude",
@@ -6528,6 +6538,7 @@ const catalog: MessageCatalog = {
   "Hard reload": "Жорстке перезавантаження",
   "hardware keyboard": "апаратна клавіатура",
   "Has conflicts": "Має конфлікти",
+  "Has room for this turn": "Вистачає квоти на цей хід",
   "Having trouble signing in?": "Проблеми з входом?",
   Header: "Заголовок",
   Headers: "Заголовки",
@@ -7835,6 +7846,7 @@ const catalog: MessageCatalog = {
   Mocks: "Моки",
   Model: "Модель",
   "Model {model}": "Модель {model}",
+  "Model allowance": "Квота моделі",
   "Model and reasoning settings": "Налаштування моделі та міркування",
   "Model filters": "Фільтри моделей",
   "Model for new threads in this project.": "Модель для нових чатів у цьому проєкті.",
@@ -8665,6 +8677,7 @@ const catalog: MessageCatalog = {
   "Only actions that commit can move to a new feature branch. Create a branch yourself or continue on {branch}.":
     "Перейти на нову гілку функції можуть лише дії з комітом. Створіть гілку самі або продовжте в {branch}.",
   "Only available in the desktop app.": "Доступно лише в десктопному застосунку.",
+  "Only available route": "Єдиний доступний варіант",
   "Only built-in themes show artwork, so this theme shows the version pill.":
     "Ілюстрацію показують лише вбудовані теми, тому ця тема показує мітку версії.",
   "Only built-in themes show artwork.": "Ілюстрацію показують лише вбудовані теми.",
@@ -9129,6 +9142,7 @@ const catalog: MessageCatalog = {
   "Partial diff": "Часткові зміни",
   "Partial diff preview": "Частковий перегляд змін",
   "Partial file": "Частина файлу",
+  "Partial quota reading": "Неповні дані про квоту",
   Passed: "Пройдено",
   "Passed for today": "Сьогодні вже минуло",
   Passing: "Пройдено",
@@ -9337,6 +9351,10 @@ const catalog: MessageCatalog = {
   "Preparing worktree...": "Підготовка worktree...",
   "Preparing...": "Підготовка...",
   "Presentation template": "Шаблон презентації",
+  "Preserves allowance for cross-provider work":
+    "Зберігає квоту для спільної роботи кількох провайдерів",
+  "Preserves allowance for required workflow rounds":
+    "Зберігає квоту для обов’язкових етапів завдання",
   "Preset…": "Набір…",
   Presets: "Набори",
   "Press {modifier} + Enter for single-line prompts or {modifier} + Shift + Enter for multiline prompts to {alternate} instead for one message.":
@@ -9676,6 +9694,7 @@ const catalog: MessageCatalog = {
   "Quit shortcut behavior": "Поведінка скорочення для виходу",
   "Quit the browser first so its cookie database can be read.":
     "Спершу закрийте браузер, щоб можна було прочитати його базу cookie.",
+  "Quota unknown": "Квота невідома",
   Quote: "Цитата",
   "Quote is too long": "Цитата надто довга",
   "Quoted assistant text: {label}": "Цитований текст асистента: {label}",
@@ -9776,6 +9795,7 @@ const catalog: MessageCatalog = {
   "Reading existing terminal sessions.": "Читання наявних сеансів термінала.",
   "Reading its settings…": "Читання налаштувань…",
   "Reading the change...": "Читання змін...",
+  "Reading was {duration} old at selection": "На момент вибору даним було {duration}",
   "Reading…": "Читання…",
   "Reads a pull request over many steps to write its review guide, so a stronger model helps.":
     "Читає пул-реквест за багато кроків, щоб написати посібник з рев’ю, тож сильніша модель допомагає.",
@@ -10298,6 +10318,7 @@ const catalog: MessageCatalog = {
     "Вимагати другого натискання вбудованої дії архівування, перш ніж чат буде архівовано.",
   "Require signature": "Вимагати підпис",
   Required: "Обов’язково",
+  "Required tools are available": "Потрібні інструменти доступні",
   "Required tools are installed automatically when needed. Checking versions does not install or start anything.":
     "Потрібні інструменти встановлюються автоматично, коли вони знадобляться. Перевірка версій нічого не встановлює й не запускає.",
   "Requires access to your Cursor login in macOS Keychain.":
@@ -10307,6 +10328,9 @@ const catalog: MessageCatalog = {
   Research: "Дослідження",
   Reset: "Скинути",
   "Reset {label} to default": "Скинути {label} до значення за замовчуванням",
+  "Reset {reset}": "Поновлення {reset}",
+  "Reset {reset} ({duration} after selection)":
+    "Поновлення {reset} (через {duration} після вибору)",
   "Reset all": "Скинути все",
   "Reset all settings": "Скинути всі налаштування",
   "Reset applied. Your windows have cleared.": "Скидання застосовано. Ваші вікна очищено.",
@@ -10615,6 +10639,9 @@ const catalog: MessageCatalog = {
   "Rotate URL?": "Змінити URL?",
   "Rotate viewport": "Повернути область перегляду",
   "Rotated logs": "Ротовані журнали",
+  "Rotates across available providers": "Використовує доступних провайдерів по черзі",
+  "Rotates because available usage cannot yet be compared":
+    "Чергує провайдерів, оскільки їхні доступні квоти поки що неможливо порівняти",
   "Rotating…": "Змінення…",
   Route: "Маршрут",
   "Route {position} of {count}": "Маршрут {position} з {count}",
@@ -11274,6 +11301,7 @@ const catalog: MessageCatalog = {
   "Share…": "Поділитися…",
   Shared: "Спільний",
   "Shared across models": "Спільні для всіх моделей",
+  "Shared allowance": "Спільна квота",
   "Shared background policy": "Спільна фонова політика",
   "Shared Codex config, sessions, and state.": "Спільна конфігурація, сеанси та стан Codex.",
   "Shared policy": "Спільна політика",
@@ -11694,6 +11722,8 @@ const catalog: MessageCatalog = {
   "Some attachments could not be copied. Reconnect to the source environment and copy them again.":
     "Деякі вкладення не вдалося скопіювати. Підключіться до вихідного середовища й скопіюйте їх знову.",
   "Some attachments were not restored": "Деякі вкладення не відновлено",
+  "Some capacity is reserved for upcoming work":
+    "Частину квоти зарезервовано для запланованої роботи",
   "Some checks haven't completed yet": "Деякі перевірки ще не завершилися",
   "Some checks were not successful": "Деякі перевірки не пройдено",
   "Some context is unavailable": "Частина контексту недоступна",
@@ -14606,8 +14636,11 @@ const catalog: MessageCatalog = {
     "HTTPS-адреса бекенда цього комп’ютера, указана користувачем.",
   "user@host or SSH alias": "user@host або псевдонім SSH",
   Username: "Ім’я користувача",
+  "Uses allowance before it resets": "Використовує квоту до її поновлення",
+  "Uses authorized credits": "Використовує дозволені кредити",
   "Uses custom intervals. Shared policy: {policy}.":
     "Використовує власні інтервали. Спільна політика: {policy}.",
+  "Uses included allowance": "Використовує квоту тарифного плану",
   "Uses the clock on {name}.": "Використовує годинник на {name}.",
   "Uses the custom binary path below. Installation keeps that path.":
     "Використовує власний шлях до бінарного файлу нижче. Встановлення зберігає цей шлях.",
