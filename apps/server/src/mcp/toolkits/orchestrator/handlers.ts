@@ -11,7 +11,7 @@ import * as PeerLinkBack from "../../../peer/PeerLinkBack.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as SharedSettings from "../../../sharedSettings/SharedSettings.ts";
-import { assertFullAccess, readCaller } from "../../threadAccess.ts";
+import { assertFullAccess, readableThread, readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
@@ -91,16 +91,9 @@ const handlers = {
   ),
   t3_command_receipts: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const threadId = input.threadId ?? scope.thread?.threadId;
-      if (threadId === undefined) {
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message: "Pass `threadId`: this call comes from no thread.",
-        });
-      }
+      const { targetId } = yield* readableThread(input.threadId);
       const runner = yield* CommandRunner.CommandRunner;
-      return { receipts: yield* runner.receipts(threadId, input.limit ?? 20) };
+      return { receipts: yield* runner.receipts(targetId, input.limit ?? 20) };
     }),
   ),
   t3_review_assignment: McpToolAccess.either(

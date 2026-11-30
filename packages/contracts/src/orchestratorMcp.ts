@@ -536,8 +536,7 @@ export type OrchestratorMcpCommandReceiptsInput = typeof OrchestratorMcpCommandR
 export const OrchestratorMcpCommandReceiptsResult = Schema.Struct({
   receipts: Schema.Array(OrchestratorMcpCommandReceipt),
 });
-export type OrchestratorMcpCommandReceiptsResult =
-  typeof OrchestratorMcpCommandReceiptsResult.Type;
+export type OrchestratorMcpCommandReceiptsResult = typeof OrchestratorMcpCommandReceiptsResult.Type;
 
 export const OrchestratorMcpThreadIntent = ThreadIntent.annotate({
   description:
