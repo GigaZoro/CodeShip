@@ -21,6 +21,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Tracer from "effect/Tracer";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -714,5 +715,105 @@ it.effect("sql: a scheduled follow-up or a launched chat still active holds its 
     assert.isFalse((yield* candidate).hasScheduledFollowUp);
     yield* addTask("due", 1, DateTime.formatIso(now));
     assert.isTrue((yield* candidate).hasScheduledFollowUp);
+  }).pipe(Effect.provide(layerSql)),
+);
+
+it.effect("sql: only another live chat that looks after a worktree shares it", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const worktreePath = "/worktrees/shared";
+    const launcherId = yield* createThread("worktree-launcher", { worktreePath });
+    const shares = (threadId: ThreadId) =>
+      store.hasOtherLiveWorktreeOwner({ threadId, worktreePath });
+    assert.isFalse(yield* shares(launcherId));
+
+    // A subagent or side chat in its launcher's worktree leaves the worktree to the launcher.
+    yield* createThread("worktree-subagent", {
+      worktreePath,
+      lineage: {
+        parentThreadId: launcherId,
+        relationshipToParent: "subagent",
+        rootThreadId: launcherId,
+      },
+    });
+    yield* createThread("worktree-side-chat", {
+      worktreePath,
+      lineage: {
+        parentThreadId: launcherId,
+        relationshipToParent: "fork",
+        rootThreadId: launcherId,
+        sideChat: true,
+      },
+    });
+    yield* createThread("worktree-settled", {
+      worktreePath,
+      settledOverride: "settled",
+      settledAt: old,
+    });
+    yield* createThread("worktree-archived", { worktreePath, archivedAt: old });
+    yield* createThread("worktree-deleted", { worktreePath, deletedAt: old });
+    yield* createThread("other-worktree", { worktreePath: "/worktrees/other" });
+    assert.isFalse(yield* shares(launcherId));
+
+    const launchedId = yield* createThread("worktree-launched", {
+      worktreePath,
+      launchedFrom: { threadId: launcherId },
+    });
+    assert.isTrue(yield* shares(launcherId));
+    assert.isTrue(yield* shares(launchedId));
+
+    // A settle that would open a pull request defers only to a chat a person wrote in.
+    const sharesWithPersonWritten = store.hasOtherLiveWorktreeOwner({
+      threadId: launcherId,
+      worktreePath,
+      requiresPersonWritten: true,
+    });
+    assert.isFalse(yield* sharesWithPersonWritten);
+    yield* store.apply({
+      id: EventId.make("event:settlement:launched-message"),
+      type: "message.updated",
+      threadId: launchedId,
+      occurredAt: now,
+      payload: {
+        createdBy: "user",
+        creationSource: "web",
+        id: MessageId.make("message:settlement:launched"),
+        threadId: launchedId,
+        runId: null,
+        nodeId: null,
+        role: "user",
+        text: "Keep going",
+        attachments: [],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    assert.isTrue(yield* sharesWithPersonWritten);
+
+    const statements: Array<string> = [];
+    const tracer = Tracer.make({
+      span(options) {
+        const span = new Tracer.NativeSpan(options);
+        const end = span.end.bind(span);
+        span.end = (endTime, exit) => {
+          end(endTime, exit);
+          const query = span.attributes.get("db.query.text");
+          if (typeof query === "string") statements.push(query);
+        };
+        return span;
+      },
+    });
+    yield* shares(launcherId).pipe(Effect.withTracer(tracer));
+    const statement = statements.find((query) => query.includes("AS shared"));
+    const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+      `EXPLAIN QUERY PLAN ${statement!}`,
+      [worktreePath, launcherId, worktreePath],
+    )).map((row) => row.detail);
+    assert.include(
+      plan,
+      "SEARCH t USING INDEX orchestration_v2_projection_threads_live_worktree_idx (<expr>=?)",
+    );
   }).pipe(Effect.provide(layerSql)),
 );

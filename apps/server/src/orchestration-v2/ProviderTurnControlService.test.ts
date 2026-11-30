@@ -244,6 +244,7 @@ it.effect(
           getSettlementCandidates: () => Effect.die("unused getSettlementCandidates"),
           getScheduledFollowUpThreadIds: () => Effect.die("unused getScheduledFollowUpThreadIds"),
           getThreadsWithPullRequests: () => Effect.die("unused getThreadsWithPullRequests"),
+          hasOtherLiveWorktreeOwner: () => Effect.die("unused hasOtherLiveWorktreeOwner"),
           getThreadWorktreePaths: () => Effect.die("unused getThreadWorktreePaths"),
           getActiveTurnWorkspaces: () => Effect.die("unused getActiveTurnWorkspaces"),
           getThreadProjection: () => Effect.die("control effects must not load transcript"),

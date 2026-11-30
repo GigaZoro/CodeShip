@@ -3447,6 +3447,14 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
 ]);
 export type OrchestrationV2DomainEventJson = typeof OrchestrationV2DomainEventJson.Type;
 
+export const OrchestrationV2SharedWorktreeSettlement = Schema.Struct({
+  worktreePath: Schema.String,
+  /** Counts only a chat a person wrote in, for a settle that would otherwise open a pull request. */
+  requiresPersonWritten: Schema.Boolean,
+});
+export type OrchestrationV2SharedWorktreeSettlement =
+  typeof OrchestrationV2SharedWorktreeSettlement.Type;
+
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.stop"),
@@ -3541,6 +3549,8 @@ export const OrchestrationV2Command = Schema.Union([
     parentResultKey: Schema.optional(Schema.String),
     /** `agent_started_complete` also rejects once the chat an agent started no longer finished cleanly. */
     settledReason: ThreadAutoSettledReason,
+    /** Leaves this worktree's unmerged work to another live chat there, so it rejects once none is. */
+    sharedWorktree: Schema.optional(OrchestrationV2SharedWorktreeSettlement),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unsettle"),

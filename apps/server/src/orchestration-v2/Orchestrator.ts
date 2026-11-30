@@ -16610,6 +16610,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     ...(command.settledReason === "agent_started_complete"
                       ? { agentStarted: true as const }
                       : {}),
+                    ...(command.sharedWorktree === undefined
+                      ? {}
+                      : { sharedWorktree: command.sharedWorktree }),
                   },
                 }
               : {}),

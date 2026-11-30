@@ -10,6 +10,7 @@ import {
   OrchestrationV2AppThreadJson,
   type OrchestrationV2Run,
   OrchestrationV2RunStatus,
+  type OrchestrationV2SharedWorktreeSettlement,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   CommandId,
@@ -358,6 +359,7 @@ export interface EventSinkV2Shape {
       readonly snapshotAt: DateTime.Utc;
       readonly parentResultKey?: string;
       readonly agentStarted?: true;
+      readonly sharedWorktree?: OrchestrationV2SharedWorktreeSettlement;
     };
   }) => Effect.Effect<
     {
@@ -1003,6 +1005,12 @@ const layerBase: Layer.Layer<
         if (candidate === undefined || agentStartedSettlementBlockers(candidate).length > 0) {
           return `Thread ${threadId} no longer finished cleanly before automatic settlement.`;
         }
+      }
+      if (
+        guard.sharedWorktree !== undefined &&
+        !(yield* projectionStore.hasOtherLiveWorktreeOwner({ threadId, ...guard.sharedWorktree }))
+      ) {
+        return `Thread ${threadId} became the last live chat in its worktree before automatic settlement.`;
       }
       return null;
     });
