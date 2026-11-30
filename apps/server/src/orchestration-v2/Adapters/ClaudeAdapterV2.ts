@@ -5088,7 +5088,7 @@ interface ActiveClaudeSubagent {
   readonly turnItemId: OrchestrationV2TurnItem["id"];
   readonly turnItemOrdinal: number;
   readonly runToolUseId: string | null;
-  /** Model step that issued runToolUseId; kept because background work can fail in a later turn. */
+  /** Model step of the call that started the current attempt; kept because background work can fail in a later turn. */
   readonly providerStepId: string | undefined;
   readonly effort: string | undefined;
   nextChildItemOrdinal: number;
@@ -7708,18 +7708,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existingSubagent === undefined
               ? (input.toolUseId ?? null)
               : (resumeToolUseId ?? existingSubagent.runToolUseId);
-          const stepOf = (toolUseId: string | null | undefined) =>
-            toolUseId === null || toolUseId === undefined
-              ? undefined
-              : input.context.toolStepIds.get(toolUseId);
-          // A reopen is a new attempt from the resuming call's step, even when the run keeps its
-          // launch tool_use_id; carrying the launch step over would hide a genuine retry.
+          const stepOf = (toolUseId: string | undefined) =>
+            toolUseId === undefined ? undefined : input.context.toolStepIds.get(toolUseId);
+          const startsFromNewCall =
+            input.reopen === true &&
+            existingSubagent !== undefined &&
+            input.toolUseId !== undefined &&
+            input.toolUseId !== existingSubagent.runToolUseId;
+          // Only the call that starts an attempt binds its step; later updates keep it as stored.
+          // A reopen that names no new call is a new attempt with no known step: carrying the
+          // launch step into it would let the run loop guard skip a genuine retry.
           const providerStepId =
-            (!isReopen && runToolUseId === existingSubagent?.runToolUseId
-              ? existingSubagent.providerStepId
-              : undefined) ??
-            stepOf(input.toolUseId) ??
-            (isReopen ? undefined : stepOf(runToolUseId));
+            existingSubagent === undefined || startsFromNewCall
+              ? stepOf(input.toolUseId)
+              : isReopen
+                ? undefined
+                : existingSubagent.providerStepId;
           const subagent = {
             task,
             nativeTaskType: input.nativeTaskType ?? existingSubagent?.nativeTaskType,
