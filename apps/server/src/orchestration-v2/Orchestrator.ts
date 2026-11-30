@@ -4,6 +4,7 @@ import {
   type GuestMessageId,
   MessageId,
   NodeId,
+  type ProjectId,
   type ProviderSessionId,
   type RunAttemptId,
   RunId,
@@ -34,6 +35,7 @@ import {
   type OrchestrationV2LimitRecoveryUpdate,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2AppThread,
+  type OrchestrationV2OrganizeAfterRun,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ContextSourcePoint,
   type OrchestrationV2ContextTransfer,
@@ -612,6 +614,14 @@ export interface OrchestratorV2Shape {
     ReadonlyArray<ThreadId>,
     OrchestratorV2Error
   >;
+  readonly listThreadsOrganizingAfterRun: () => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: ThreadId;
+      readonly projectId: ProjectId;
+      readonly organizeAfterRun: OrchestrationV2OrganizeAfterRun;
+    }>,
+    OrchestratorV2Error
+  >;
   readonly countThreads: () => Effect.Effect<number, OrchestratorV2Error>;
   readonly listActiveShellIndex: () => Effect.Effect<
     ReadonlyArray<ActiveShellIndexEntry>,
@@ -783,6 +793,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.mark-unread":
     case "thread.metadata.update":
     case "thread.limit-recovery.arm":
+    case "thread.organize-after-run.set":
     case "thread.pull-request.link":
     case "thread.pull-request.unlink":
     case "thread.pull-request-link.sync":
@@ -4267,6 +4278,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.mark-unread"
           | "thread.metadata.update"
           | "thread.limit-recovery.arm"
+          | "thread.organize-after-run.set"
           | "thread.pull-request.link"
           | "thread.pull-request.unlink"
           | "thread.pull-request-link.sync"
@@ -4739,6 +4751,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             archivedAt: now,
             titleRegeneration: null,
+            organizeAfterRun: null,
             guestShare: null,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
             updatedAt: now,
@@ -4753,6 +4766,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             settledOverride: "settled",
             settledAt: alreadySettled ? thread.settledAt : (command.settledAt ?? now),
+            // Auto-settles land here too, and must not drop an archive the agent asked for.
+            organizeAfterRun:
+              thread.organizeAfterRun?.action === "settle" ? null : thread.organizeAfterRun,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
             unsettledAt: null,
             pinnedAt: null,
@@ -4772,13 +4788,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             settledOverride: "active",
             settledAt: null,
+            // Keeping the thread active outranks a settle its agent asked for earlier.
+            organizeAfterRun: null,
             unsettledAt: alreadyPinnedActive ? (thread.unsettledAt ?? null) : now,
             updatedAt: alreadyPinnedActive ? thread.updatedAt : now,
           };
         }
         case "thread.snooze": {
           // Re-snoozing acknowledges the latest wake even at the same time; commandId deduplicates retries.
-          const snoozed = { ...thread, snoozedUntil, snoozedAt: now, updatedAt: now };
+          // A snooze hides the thread until later, which outranks its agent's turn-end request.
+          const snoozed = {
+            ...thread,
+            snoozedUntil,
+            snoozedAt: now,
+            organizeAfterRun: null,
+            updatedAt: now,
+          };
           if (!thread.limitRecovery) return { ...snoozed, limitRecovery: null };
           // The person's snooze replaces a limit stop's hide.
           const { snoozeBySettings: _replacedHide, ...recovery } = thread.limitRecovery;
@@ -4822,6 +4847,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             snoozedUntil: null,
             snoozedAt: null,
             lastSnoozeWakeAt: thread.snoozedUntil == null ? thread.lastSnoozeWakeAt : now,
+            // Pinning keeps the thread in view, which outranks its agent's turn-end request.
+            organizeAfterRun: null,
             updatedAt: alreadyPinned && !promotes ? thread.updatedAt : now,
           };
         }
@@ -4892,6 +4919,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : {}),
           };
         }
+        case "thread.organize-after-run.set":
+          return command.onlyIfCurrent === undefined ||
+            (thread.organizeAfterRun?.runId === command.onlyIfCurrent.runId &&
+              thread.organizeAfterRun.action === command.onlyIfCurrent.action)
+            ? { ...thread, organizeAfterRun: command.organizeAfterRun }
+            : thread;
         case "thread.limit-recovery.arm":
           return {
             ...withLimitRecovery(thread, command.limitRecovery, command.commandId, now, true),
@@ -5179,6 +5212,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           };
       }
     })();
+    // A request that is no longer the stored one changes nothing, so it tells no client.
+    if (command.type === "thread.organize-after-run.set" && updatedThread === thread) return;
     if (
       command.type === "thread.pull-request-link.sync" ||
       command.type === "thread.pull-request-watch.sync"
@@ -5240,6 +5275,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.marked-unread" as const;
         case "thread.metadata.update":
         case "thread.limit-recovery.arm":
+        case "thread.organize-after-run.set":
         case "thread.title.regeneration.complete":
           return "thread.metadata-updated" as const;
         case "thread.pull-request.link":
@@ -15917,6 +15953,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.mark-unread":
       case "thread.metadata.update":
       case "thread.limit-recovery.arm":
+      case "thread.organize-after-run.set":
       case "thread.pull-request.link":
       case "thread.pull-request.unlink":
       case "thread.pull-request-link.sync":
@@ -17094,6 +17131,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       function () {
         return projectionStore
           .listActiveSubagentThreadIds()
+          .pipe(Effect.mapError(shellProjectionError));
+      },
+    ),
+    listThreadsOrganizingAfterRun: Effect.fn("OrchestratorV2.listThreadsOrganizingAfterRun")(
+      function () {
+        return projectionStore
+          .listThreadsOrganizingAfterRun()
           .pipe(Effect.mapError(shellProjectionError));
       },
     ),
