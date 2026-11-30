@@ -7082,7 +7082,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               `task:${resume.taskId}:subagent`,
             ),
             runToolUseId: launchToolUseId,
-            providerStepId: resume.context.toolStepIds.get(launchToolUseId),
+            // The reopen that follows takes the step of the resuming call.
+            providerStepId: undefined,
             effort: undefined,
             nextChildItemOrdinal: 100,
             resultItemOrdinal: null,
@@ -7707,11 +7708,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existingSubagent === undefined
               ? (input.toolUseId ?? null)
               : (resumeToolUseId ?? existingSubagent.runToolUseId);
+          const stepOf = (toolUseId: string | null | undefined) =>
+            toolUseId === null || toolUseId === undefined
+              ? undefined
+              : input.context.toolStepIds.get(toolUseId);
+          // A reopen is a new attempt from the resuming call's step, even when the run keeps its
+          // launch tool_use_id; carrying the launch step over would hide a genuine retry.
           const providerStepId =
-            (runToolUseId === existingSubagent?.runToolUseId
+            (!isReopen && runToolUseId === existingSubagent?.runToolUseId
               ? existingSubagent.providerStepId
               : undefined) ??
-            (runToolUseId === null ? undefined : input.context.toolStepIds.get(runToolUseId));
+            stepOf(input.toolUseId) ??
+            (isReopen ? undefined : stepOf(runToolUseId));
           const subagent = {
             task,
             nativeTaskType: input.nativeTaskType ?? existingSubagent?.nativeTaskType,
@@ -9375,6 +9383,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               return new Map(current).set(message.task_id, {
                 ...registered,
                 confirmedOutcome: undefined,
+                // The prior run's step is stale; the replayed task_started sets the new one.
+                providerStepId: undefined,
                 task: {
                   ...priorTask,
                   status: "running",
