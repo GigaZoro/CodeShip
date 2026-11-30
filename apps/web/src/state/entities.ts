@@ -199,6 +199,11 @@ export function useChildThreadInputs(ref: ScopedThreadRef | null) {
   );
 }
 
+/** Child chats still working that the thread does not already hold as background work. */
+export function useRunningChildThreads(ref: ScopedThreadRef) {
+  return useAtomValue(environmentThreadShells.runningChildThreadsAtom(ref));
+}
+
 export function useThreadProjection(ref: ScopedThreadRef | null): EnvironmentThread | null {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_PROJECTION_ATOM : environmentThreadDetails.threadAtom(ref),

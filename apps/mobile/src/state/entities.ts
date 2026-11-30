@@ -223,6 +223,11 @@ export function useChildThreadInputs(ref: ScopedThreadRef) {
   return useAtomValue(environmentThreadShells.childThreadInputsAtom(ref));
 }
 
+/** Child chats still working that the thread does not already hold as background work. */
+export function useRunningChildThreads(ref: ScopedThreadRef) {
+  return useAtomValue(environmentThreadShells.runningChildThreadsAtom(ref));
+}
+
 export function useSideChats(ref: ScopedThreadRef) {
   return useAtomValue(environmentThreadShells.sideChatsAtom(ref));
 }

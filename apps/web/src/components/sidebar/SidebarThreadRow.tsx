@@ -101,6 +101,7 @@ import {
 import { formatRelativeElapsed, formatRelativeTimeLabel } from "../../timestampFormat";
 import type { SidebarThreadSummary } from "../../types";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { RunningChildThread } from "@t3tools/client-runtime/state/threads";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
@@ -138,9 +139,10 @@ import {
   type RowMarkerKind,
 } from "./SidebarThreadRow.logic";
 import { pickSnoozePreset, resolveSnoozePresets, type SnoozePreset } from "../Sidebar.snooze";
-import { useThreadShell, useThreadTitle } from "../../state/entities";
+import { useRunningChildThreads, useThreadShell, useThreadTitle } from "../../state/entities";
 import { useChatOrigin } from "../../state/chatOrigin";
 import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
+import { RunningChildrenChip, SidebarThreadRunningChildren } from "./SidebarRunningChildren";
 import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
 import { ThreadSearchMatchExcerpt } from "../ThreadSearchMatch";
 import { makeWorkspaceFileDropHandlers } from "../chat/workspaceFileDrop";
@@ -387,6 +389,7 @@ function SidebarThreadTooltip({
   prStatus = null,
   prNumber = null,
   scheduledTasks = EMPTY_SCHEDULED_TASKS,
+  runningChildThreads = EMPTY_RUNNING_CHILDREN,
   preferenceLabels,
 }: {
   thread: SidebarThreadSummary;
@@ -415,6 +418,7 @@ function SidebarThreadTooltip({
   prStatus?: PrStatusIndicator | null;
   prNumber?: number | null;
   scheduledTasks?: ReadonlyArray<ScheduledTask>;
+  runningChildThreads?: ReadonlyArray<RunningChildThread>;
   preferenceLabels: ReturnType<typeof threadPreferenceLabels>;
 }) {
   const driverKind = providerEntry?.driverKind ?? null;
@@ -562,6 +566,14 @@ function SidebarThreadTooltip({
         );
       case "failed":
         return renderErrorRow(kind);
+      case "runningChildren":
+        return (
+          <SidebarThreadRunningChildren
+            key={kind}
+            threads={runningChildThreads}
+            hoverMarker={kind}
+          />
+        );
       case "pr": {
         const PrIcon = prStatus?.Icon ?? PullRequestGlyph.pullRequest;
         const label =
@@ -706,12 +718,16 @@ function SidebarThreadTooltip({
         {!overflowMarkers.includes("scheduled") ? renderScheduledRow() : null}
         {!overflowMarkers.includes("failed") && thread.runtime?.lastError ? renderErrorRow() : null}
         <SidebarThreadHeldWork thread={thread} />
+        {!overflowMarkers.includes("runningChildren") ? (
+          <SidebarThreadRunningChildren threads={runningChildThreads} />
+        ) : null}
       </ThreadHoverCard>
     </ThreadHoverCardPopup>
   );
 }
 
 const EMPTY_SCHEDULED_TASKS: ReadonlyArray<ScheduledTask> = [];
+const EMPTY_RUNNING_CHILDREN: ReadonlyArray<RunningChildThread> = [];
 
 function SnoozeMenuButton(props: {
   open: boolean;
@@ -1164,6 +1180,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     : thread.modelSelection.model;
 
   const scheduledTasks = useThreadScheduledTasks(thread.environmentId, thread.id);
+  const runningChildThreads = useRunningChildThreads(threadRef);
   const prBadgeShape = supportsMultiplePullRequests
     ? resolveThreadPullRequestBadge(thread.pullRequests)
     : null;
@@ -1190,6 +1207,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   const pickedMarkers = resolveSidebarRowMarkers(
     {
       status,
+      hasRunningChildren: runningChildThreads.length > 0,
       hasPr,
       machineUnreachable,
       hasUnsentDraft,
@@ -1254,6 +1272,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       prStatus={prStatus}
       prNumber={pr?.number ?? currentLinkedPr?.number ?? null}
       scheduledTasks={scheduledTasks}
+      runningChildThreads={runningChildThreads}
       preferenceLabels={preferenceLabels}
     />
   );
@@ -1668,6 +1687,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             )}
           </span>
         );
+      case "runningChildren":
+        return <RunningChildrenChip count={runningChildThreads.length} />;
       case "pr":
         return prBadge ? (
           <span data-row-marker="pr" className="inline-flex shrink-0 items-center">
@@ -2340,6 +2361,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
   const pickedMarkers = resolveSidebarRowMarkers(
     {
       status,
+      hasRunningChildren: false,
       hasPr: false,
       machineUnreachable: false,
       hasUnsentDraft: false,
@@ -2457,6 +2479,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
             />
           </span>
         );
+      case "runningChildren":
       case "pr":
       case "machineOffline":
       case "draft":

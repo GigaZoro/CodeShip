@@ -337,6 +337,13 @@ rename a thread, regenerate its title, or link and unlink a pull request. These 
 appear on web, desktop, and mobile without requiring the originating browser to remain
 open.
 
+### See a chat's running children
+
+When chats a chat started, launched, forked or delegated still work, its row shows
+**↳ N running** on web, desktop and mobile, even after its own run has ended. Hover the row on web and desktop to
+see those chats by title, and click one to open it. Chats the parent is waiting on count under
+**Waiting on N** instead, so each child is counted once.
+
 ### Fold working threads (beta)
 
 Threads that are working or waiting on work they will resume from move into a collapsed

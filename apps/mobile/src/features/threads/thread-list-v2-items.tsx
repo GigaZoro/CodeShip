@@ -15,6 +15,10 @@ import {
   type ThreadStatusSalience,
   type ThreadStatusTone,
 } from "@t3tools/client-runtime/state/thread-status";
+import {
+  runningChildrenChipLabel,
+  runningChildrenSummary,
+} from "@t3tools/client-runtime/state/threads";
 import { useAtomValue } from "@effect/atom-react";
 import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -86,7 +90,12 @@ import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { copyThreadReference } from "../../lib/copyThreadReference";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { useEnvironmentScope } from "../../state/session";
-import { readThreadShell, useThreadShell, useThreadTitle } from "../../state/entities";
+import {
+  readThreadShell,
+  useRunningChildThreads,
+  useThreadShell,
+  useThreadTitle,
+} from "../../state/entities";
 import { useThreadFolderNames } from "../../state/thread-folders";
 import {
   environmentSupportsThreadFolders,
@@ -1118,8 +1127,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     onSetThreadAutoSettle,
     onMoveThread,
   } = props;
-  const thread =
-    useThreadShell(scopeThreadRef(props.thread.environmentId, props.thread.id)) ?? props.thread;
+  const threadRef = scopeThreadRef(props.thread.environmentId, props.thread.id);
+  const thread = useThreadShell(threadRef) ?? props.thread;
+  const runningChildThreads = useRunningChildThreads(threadRef);
   const snoozedRow = props.snoozed === true;
   const pinnedRow = props.pinned === true;
   const dormant = useSwipeRowDormant(props.activationKey);
@@ -1241,6 +1251,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             pullRequest: null,
           },
     ),
+    runningChildThreads.length > 0 ? runningChildrenSummary(runningChildThreads.length) : null,
     labels.color,
     labels.notifications,
   ]
@@ -1802,6 +1813,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     {
       needsYou: status === "approval" || status === "input" || status === "request",
       failed: status === "failed" || status === "limited",
+      runningChildren: runningChildThreads.length > 0,
       pr: variant === "card" && pr !== null,
       machineOffline: machineUnreachable,
       draft: false,
@@ -1830,6 +1842,33 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const renderedMarkerKind: RowMarkerKind | null = statusCoversPrimary
     ? null
     : pickedMarkers.primary;
+
+  const runningChildrenMarker =
+    renderedMarkerKind === "runningChildren" ? (
+      <View className="flex-row items-center gap-0.5">
+        <SymbolView
+          name="arrow.turn.down.right"
+          size={11}
+          tintColorClassName={
+            selected
+              ? selectedThreadRowColors.iconTintClassName
+              : rowAppearance.mutedIconTintClassName
+          }
+          type="monochrome"
+        />
+        <Text
+          className={cn(
+            "text-xs",
+            selected
+              ? selectedThreadRowColors.mutedForegroundClassName
+              : rowAppearance.mutedForegroundClassName,
+          )}
+          numberOfLines={1}
+        >
+          {runningChildrenChipLabel(runningChildThreads.length)}
+        </Text>
+      </View>
+    ) : null;
 
   const offlineMarker =
     renderedMarkerKind === "machineOffline" && props.machineAvailability !== undefined ? (
@@ -1942,6 +1981,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           style={{ minHeight: titleLineHeight }}
         >
           {offlineMarker}
+          {runningChildrenMarker}
           {renderedMarkerKind === "queued" ? <QueuedMessageIcon selected={selected} /> : null}
           {renderedMarkerKind === "scheduled" ? (
             <SymbolView
@@ -2284,6 +2324,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           </View>
           {slimStatusMarker}
           {offlineMarker}
+          {runningChildrenMarker}
           {renderedMarkerKind === "tags" ? tagChips : null}
           {renderedMarkerKind === "queued" ? <QueuedMessageIcon selected={selected} /> : null}
           <Text
