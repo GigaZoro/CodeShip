@@ -51,7 +51,7 @@ export interface SidebarChatFamilyFocus extends ChatFamily {
 }
 
 /** The family the sidebar alone lists, or null while no family filter is shown. */
-export const sidebarChatFamilyFocusAtom = Atom.make((get): SidebarChatFamilyFocus | null => {
+const sidebarChatFamilyFocusAtom = Atom.make((get): SidebarChatFamilyFocus | null => {
   const resolved = get(resolvedFamilyFocusAtom);
   return resolved?.family ? { ...resolved.family, focusKey: resolved.request.focusKey } : null;
 });
