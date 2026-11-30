@@ -1379,6 +1379,7 @@ const catalog: MessageCatalog = {
   "{files} · {size}": "{files} · {size}",
   "{filtered} of {total}": "{filtered} з {total}",
   "{first} and {second}": "{first} і {second}",
+  "{foreground} on {background}": "{foreground} на {background}",
   "{free} free of {total}": "Вільно {free} з {total}",
   "{from} to {to}": "{from} – {to}",
   "{from}–{to} of {total}": "{from}–{to} з {total}",
@@ -1740,6 +1741,7 @@ const catalog: MessageCatalog = {
   "{publisher} · {count} downloads": "{publisher} · завантажень: {count}",
   "{rate} failed": "невдач: {rate}",
   "{rate} fps": "{rate} кадр/с",
+  "{ratio}, needs {minimum}": "{ratio}, потрібно {minimum}",
   "{ratio}x the raw cost": "{ratio}x від сирої вартості",
   "{reason}\n\nFalling back to the Windows backend so T3.CodeShip can open. Re-enable the WSL backend from Settings > Machines & access once the WSL distro is fixed.":
     "{reason}\n\nПерехід на бекенд Windows, щоб T3.CodeShip міг відкритися. Увімкніть бекенд WSL знову в розділі «Налаштування > Комп’ютери й доступ», коли дистрибутив WSL буде виправлено.",
@@ -2447,6 +2449,7 @@ const catalog: MessageCatalog = {
   "All servers": "Усі сервери",
   "All states": "Усі стани",
   "All tags": "Усі теги",
+  "All text and controls meet WCAG AA.": "Увесь текст і елементи керування відповідають WCAG AA.",
   Allow: "Дозволити",
   "Allow {server} to run {tool}?": "Дозволити {server} запускати {tool}?",
   "Allow {server} to run {tool}?\n{args}": "Дозволити {server} запустити {tool}?\n{args}",
@@ -6295,6 +6298,8 @@ const catalog: MessageCatalog = {
   "Fit to width": "За шириною",
   "Fit width": "За шириною",
   Fix: "Виправити",
+  "Fix all": "Виправити все",
+  "Fix contrast of {pair}": "Виправити контраст: {pair}",
   "Fix failing checks": "Виправити перевірки, що не пройдені",
   "Fix findings in a thread": "Виправити знахідки в чаті",
   "Fix findings in this thread": "Виправити знахідки в цьому чаті",
@@ -6504,6 +6509,7 @@ const catalog: MessageCatalog = {
   Grayscale: "Відтінки сірого",
   Green: "Зелений",
   "Green / red (deuteranopia)": "Зелений / червоний (дейтеранопія)",
+  "Greyscale preview": "Попередній перегляд у відтінках сірого",
   "Grok and Composer use this first. Auto can use either pool.":
     "Grok і Composer спочатку використовують цей пул. Auto може використовувати будь-який.",
   Group: "Група",
@@ -11725,6 +11731,8 @@ const catalog: MessageCatalog = {
   "Some settings are managed by {organizations} and cannot be changed here.":
     "Деякі налаштування керуються організаціями {organizations} і не можуть бути змінені тут.",
   "Some shared content was skipped": "Частину спільного вмісту пропущено",
+  "Some text or controls fall below WCAG AA.":
+    "Деякий текст або елементи керування не відповідають WCAG AA.",
   "Some thread history could not be imported.": "Не вдалося імпортувати частину історії чатів.",
   "Some totals may be out of date": "Деякі підсумки можуть бути застарілими",
   "Some trace files could not be read, so diagnostics may be incomplete. {message}":
@@ -14102,6 +14110,7 @@ const catalog: MessageCatalog = {
   "Under pace: headroom left for the rest of the window": "Нижче темпу: до кінця вікна є запас",
   Undo: "Скасувати",
   "Undo Calm preset": "Скасувати спокійний набір",
+  "Undo contrast fix": "Скасувати виправлення контрасту",
   "Undo reset": "Скасувати скидання",
   "Undo reset for {model}": "Скасувати скидання для {model}",
   "Unexpected Android fold response.": "Неочікувана відповідь складання Android.",

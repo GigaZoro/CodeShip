@@ -95,7 +95,11 @@ without replaying its transitions.
 
 On web and desktop, choose **Create theme** to adjust a palette, or import a T3.CodeShip or VS Code
 theme. The theme editor's color picker lets you select an area of the app to find the color to
-change. Export your theme as JSON to share it.
+change. Its **Contrast** list names each text or control color that falls below WCAG AA on its
+background; **Fix** changes only that color's lightness until it passes, **Fix all** fixes every
+listed pair at once, and **Undo contrast fix** puts the colors back. A fix turns on **Advanced**
+so the fixed color is saved as it is. **Greyscale preview** shows the app without color, to check that nothing relies on hue
+alone. Export your theme as JSON to share it.
 
 ## Environment themes
 

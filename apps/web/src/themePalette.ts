@@ -663,19 +663,33 @@ function solveOklchLightness(
 }
 
 /**
- * Moves only the lightness, so a color that is too dim on `surface` keeps its
- * hue instead of collapsing to black or white.
+ * Moves only the lightness, so a color that is too dim on its surfaces keeps its
+ * hue instead of collapsing to black or white. With several surfaces it moves
+ * toward whichever of white or black reads better on all of them.
  */
-export function readableThemeColorOn(color: string, surface: string, minContrast: number): string {
+export function readableThemeColorOn(
+  color: string,
+  surfaces: string | ReadonlyArray<string>,
+  minContrast: number,
+): string {
   const parsedColor = parseThemeColor(color);
-  const parsedSurface = parseThemeColor(surface);
-  if (!parsedColor || !parsedSurface) return color;
-  const surfaceRgb = themeOklchToRgb(parsedSurface.color);
-  if (themeContrastRatio(themeOklchToRgb(parsedColor.color), surfaceRgb) >= minContrast) {
-    return color;
+  const parsedSurfaces = (typeof surfaces === "string" ? [surfaces] : surfaces).map(
+    parseThemeColor,
+  );
+  if (!parsedColor || parsedSurfaces.length === 0) return color;
+  const surfaceRgbs: ThemeRgbColor[] = [];
+  for (const parsed of parsedSurfaces) {
+    if (!parsed) return color;
+    surfaceRgbs.push(themeOklchToRgb(parsed.color));
   }
-  const direction = themeRelativeLuminance(surfaceRgb) < 0.179 ? "lighter" : "darker";
-  const solved = solveOklchLightness(parsedColor.color, [surfaceRgb], minContrast, direction);
+  const worstContrast = (rgb: ThemeRgbColor) =>
+    Math.min(...surfaceRgbs.map((surface) => themeContrastRatio(rgb, surface)));
+  if (worstContrast(themeOklchToRgb(parsedColor.color)) >= minContrast) return color;
+  const direction =
+    worstContrast(THEME_WHITE_FOREGROUND) >= worstContrast(THEME_BLACK_FOREGROUND)
+      ? "lighter"
+      : "darker";
+  const solved = solveOklchLightness(parsedColor.color, surfaceRgbs, minContrast, direction);
   // Return the 8-bit color the solver measured: the unrounded OKLCH can round
   // to a neighbor just under the target once it is stored and read back.
   return themeRgbToHexColor(themeOklchToRgb(solved));
