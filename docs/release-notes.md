@@ -1,3 +1,7 @@
+## 2026-11-30 — Windows landings survive a briefly held lock file and git 2.43
+
+- For people who work on T3.CodeShip: on Windows, a landing crashed with `EPERM` when something such as a virus scan held its lock file open at the moment it replaced it. It now retries that replacement for up to 2 seconds. The hook tests no longer expect `git checkout -b` to be refused on a git, such as 2.43, that never tells the hook about a branch switch; the landing still notices the switch.
+
 ## 2026-11-30 — Preserve cross-provider combinations for brainstorms and reviews
 
 - Fresh Auto launches now softly steer unrelated flexible work away from scarce cross-provider participants while another included provider has proven room, and replace prospective preservation with exact remaining obligations once a brainstorm or review workflow is declared.

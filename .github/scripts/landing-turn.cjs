@@ -370,7 +370,7 @@ function recordHolder(cwd, turn, { pushing = false } = {}) {
   const record = { pid: process.pid, host: processHost() ?? os.hostname(), checkout: cwd, pushing };
   // Renamed into place, so a waiter never reads half a record.
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(record));
-  fs.renameSync(`${file}.tmp`, file);
+  renameReplacing(`${file}.tmp`, file);
 }
 
 /** Recursive, so whatever stands at the record's path, a folder included, cannot keep a lease from being taken. */
@@ -2153,7 +2153,7 @@ function readDirtyMarker(dirtyPath) {
 function writeDirtyMarker(dirtyPath, data) {
   const tmpPath = `${dirtyPath}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(data));
-  fs.renameSync(tmpPath, dirtyPath);
+  renameReplacing(tmpPath, dirtyPath);
 }
 
 function removeDirtyMarker(dirtyPath) {
@@ -2784,11 +2784,32 @@ function worktreeLockPath(cwd, env = process.env) {
   return gitDir ? path.join(gitDir, WORKTREE_LOCK_FILE) : null;
 }
 
+// Windows refuses to replace a file another process holds open without delete sharing, such as a virus scan
+// of the lock just written; that ends within moments, and a landing failing on it loses its whole check.
+const RENAME_BUSY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RENAME_RETRY_MS = 2_000;
+const RENAME_PAUSE_MS = 50;
+
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
+function renameReplacing(from, to, platform = process.platform) {
+  const deadline = performance.now() + RENAME_RETRY_MS;
+  for (;;) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const busy = platform === "win32" && RENAME_BUSY_CODES.has(error?.code);
+      if (!busy || performance.now() >= deadline) throw error;
+      sleepSync(RENAME_PAUSE_MS);
+    }
+  }
+}
+
 function writeJsonAtomic(filePath, data) {
   const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
     fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`);
-    fs.renameSync(tmp, filePath);
+    renameReplacing(tmp, filePath);
   } catch (error) {
     try {
       fs.unlinkSync(tmp);
@@ -3013,6 +3034,8 @@ function parseRefTransactionEntries(stdin) {
   return entries;
 }
 
+// An older git, such as 2.43, never passes a symbolic HEAD change to this hook, so `git checkout -b` gets through;
+// the landing still pushes the commit it fixed before its wait and notices the HEAD drift.
 function refTransactionTargetsLockedWorktree(entries, marker, context = {}) {
   const { gitDir = null, commonDir = null } = context;
   const filesBackend = isFilesRefBackend(gitDir, commonDir);
@@ -5629,6 +5652,7 @@ module.exports = {
     runFinalize,
     worktreeGitDir,
     worktreeLockPath,
+    writeJsonAtomic,
     inspectWorktreeLock,
     checkWorktreeLock,
     acquireWorktreeLock,
