@@ -1,8 +1,5 @@
 import { Atom } from "effect/reactivity";
 
-/** Rows deeper than this list at this depth, after their depth-2 ancestor. */
-export const CHAT_NESTING_MAX_DEPTH = 2;
-
 export interface ChatNestingAccessors<T> {
   readonly keyOf: (thread: T) => string;
   /** The key of the chat this one came from (`chatParentRef`), or null. */
@@ -12,7 +9,7 @@ export interface ChatNestingAccessors<T> {
 export interface NestedChatRow<T> {
   readonly thread: T;
   readonly key: string;
-  /** 0 for a top-level row, at most `CHAT_NESTING_MAX_DEPTH`. */
+  /** 0 for a top-level row, at most 2; deeper chats list at 2 after their depth-2 ancestor. */
   readonly depth: number;
   /** The row this one lists under, or null at the top level. */
   readonly parentKey: string | null;
