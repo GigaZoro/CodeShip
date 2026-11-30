@@ -62,6 +62,8 @@ function parsePolygons(path: string): ReadonlyArray<ReadonlyArray<Point>> {
       throw new Error("A brand mark path has a coordinate after closepath.");
     }
     const relative = command === command.toLowerCase();
+    // A drawing command right after closepath starts a new piece at the closed piece's start.
+    if (current.length === 0 && "LHV".includes(command.toUpperCase())) current.push(cursor);
     switch (command.toUpperCase()) {
       case "M": {
         closePolygon();
@@ -137,6 +139,7 @@ export function measureBrandMark(path: string): BrandMarkGeometry {
     momentX += (cx / (6 * signedArea)) * pieceArea;
     momentY += (cy / (6 * signedArea)) * pieceArea;
   }
+  if (area === 0) throw new Error("A brand mark path must enclose some area.");
   return {
     bounds: { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
     centroid: { x: momentX / area, y: momentY / area },

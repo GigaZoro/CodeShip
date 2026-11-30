@@ -18,9 +18,14 @@ describe("measureBrandMark", () => {
     expect(geometry.centroid).toEqual({ x: 25 / 3, y: 1 });
   });
 
+  it("starts a piece drawn after closepath at the closed piece's start", () => {
+    expect(measureBrandMark("M0 0h2v2zl2 0 0 2z").area).toBe(4);
+  });
+
   it("rejects commands the measurement cannot follow", () => {
     expect(() => measureBrandMark("M0 0c1 1 2 2 3 3z")).toThrow(/M, L, H, V and Z/);
     expect(() => measureBrandMark("M0 0h2v2z 4 4")).toThrow(/after closepath/);
     expect(() => measureBrandMark("")).toThrow(/at least one piece/);
+    expect(() => measureBrandMark("M0 0L4 0L0 4L4 4z")).toThrow(/enclose some area/);
   });
 });
