@@ -88,6 +88,15 @@ schema, and little else written, because the trial accepts no commands and runs 
 background work before commit. Attachments and other files outside SQLite are outside this
 rollback boundary.
 
+Going back to the previous release without a snapshot needs that release to read the
+database the new one migrated, so migrations expand, then contract: a release only adds
+tables, nullable columns, and NOT NULL columns with a default. To drop or rename a table or
+column, first ship a release that no longer reads it and lists it in
+`apps/server/src/persistence/retiredSchema.json`; a later release may then drop it.
+`Migrations.previousRelease.test.ts` enforces this against the newest `vYYYY.MMDD.N` release
+tag HEAD descends from. It covers schema only: a migration that rewrites data the previous
+release reads needs the same care by hand.
+
 ## Client acknowledgement
 
 An accepted update is still pending. Clients correlate the launcher's update ID
