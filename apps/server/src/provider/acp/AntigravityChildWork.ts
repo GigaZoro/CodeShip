@@ -177,6 +177,9 @@ const plannerInvokeCallIds = safely((payload): ReadonlyArray<string> => {
   });
 });
 
+// Longer timers than this get no stall exemption: real ones ran 1 to 25 minutes, and the
+// model, or text it read, picks the duration.
+const MAX_TIMER_SECONDS = 2 * 60 * 60;
 const decodeScheduleArgs = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ DurationSeconds: Schema.Finite })),
 );
@@ -193,8 +196,10 @@ export const antigravityTimerDeadline = safely((payload): number | undefined => 
   const seconds = protoVarint(created, TIMESTAMP_SECONDS);
   const timer = decodeScheduleArgs(args);
   if (seconds === undefined || Option.isNone(timer)) return undefined;
+  const duration = timer.value.DurationSeconds;
+  if (duration <= 0 || duration > MAX_TIMER_SECONDS) return undefined;
   const nanos = protoVarint(created, TIMESTAMP_NANOS) ?? 0;
-  return seconds * 1_000 + Math.floor(nanos / 1_000_000) + timer.value.DurationSeconds * 1_000;
+  return seconds * 1_000 + Math.floor(nanos / 1_000_000) + duration * 1_000;
 });
 
 const payloadOf = (row: unknown) =>

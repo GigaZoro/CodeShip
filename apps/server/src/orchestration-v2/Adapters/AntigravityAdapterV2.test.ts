@@ -2223,9 +2223,10 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
   const WAITING_ON_TIMER_LOG = "orchestration-v2.antigravity-prompt-waiting-on-timer";
 
   /**
-   * The prompt streams one chunk, logs a pending 15-minute `schedule` step, and then sends
-   * nothing until `fireTimer` is completed. `milestone` completes when the watchdog reports
-   * the wait or when anything cancels the prompt.
+   * The prompt streams one chunk, logs a pending 15-minute `schedule` step and the finished
+   * reply that follows it in real logs, and then sends nothing until `fireTimer` is completed.
+   * `milestone` completes when the watchdog reports the wait or when anything cancels the
+   * prompt; `waits` lists the waits it reported.
    */
   const runScheduledTimerScenario = (
     id: string,
@@ -2234,12 +2235,16 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
       readonly fireTimer: Deferred.Deferred<void>;
       readonly cancelled: Deferred.Deferred<void>;
       readonly counts: () => { readonly promptCalls: number; readonly cancelCalls: number };
+      readonly waits: ReadonlyArray<unknown>;
     }) => Effect.Effect<void>,
   ) => {
     const milestone = Deferred.makeUnsafe<void>();
+    const waits: Array<unknown> = [];
     const logger = Logger.make(({ message }) => {
-      const [name] = Array.isArray(message) ? message : [message];
-      if (name === WAITING_ON_TIMER_LOG) Deferred.doneUnsafe(milestone, Effect.void);
+      const [name, fields] = Array.isArray(message) ? message : [message];
+      if (name !== WAITING_ON_TIMER_LOG) return;
+      waits.push((fields as { readonly remainingMs?: unknown } | undefined)?.remainingMs);
+      Deferred.doneUnsafe(milestone, Effect.void);
     });
     return Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-30T13:38:12.500Z"));
@@ -2258,7 +2263,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
       });
       const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
       yield* fileSystem.makeDirectory(conversations, { recursive: true });
-      const logScheduleStep = (createdAtMs: number) => {
+      const logStep = (type: number, status: number, payload: Uint8Array) => {
         const database = new NodeSqlite.DatabaseSync(
           path.join(conversations, `${MOCK_SESSION_ID}.db`),
         );
@@ -2270,7 +2275,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
             .prepare(
               "INSERT INTO steps (step_type, status, step_format, step_payload) VALUES (?, ?, 0, ?)",
             )
-            .run(SCHEDULE_STEP, STEP_RUNNING, scheduleStep(createdAtMs, 15 * 60));
+            .run(type, status, payload);
         } finally {
           database.close();
         }
@@ -2328,7 +2333,13 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                     return { stopReason: "end_turn" as const };
                   }
                   yield* sendText("Timer set; waiting for it.");
-                  logScheduleStep(yield* Clock.currentTimeMillis);
+                  const now = yield* Clock.currentTimeMillis;
+                  logStep(SCHEDULE_STEP, STEP_RUNNING, scheduleStep(now, 15 * 60));
+                  logStep(
+                    PLANNER_RESPONSE_STEP,
+                    STEP_DONE,
+                    plannerStep("I'll check the build again in 15 minutes."),
+                  );
                   yield* Deferred.succeed(scheduled, undefined);
                   const woke = yield* Effect.raceFirst(
                     Deferred.await(fireTimer).pipe(Effect.as("fired" as const)),
@@ -2415,6 +2426,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
         fireTimer,
         cancelled,
         counts: () => ({ promptCalls, cancelCalls }),
+        waits,
       });
       const events = Array.from(yield* Fiber.join(eventsFiber));
       const terminal = events.findLast((event) => event.type === "turn.terminal");
@@ -2433,32 +2445,36 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
   };
 
   it.effect("does not count a pending native schedule timer as a stalled prompt", () =>
-    runScheduledTimerScenario("pending", ({ milestone, fireTimer, counts }) =>
+    runScheduledTimerScenario("pending", ({ milestone, fireTimer, counts, waits }) =>
       Effect.gen(function* () {
-        // Past the 10-minute idle limit, inside the 15-minute timer.
-        yield* TestClock.adjust("11 minutes");
+        // At the 10-minute idle limit, inside the 15-minute timer: wait out its last 5
+        // minutes plus one more idle limit.
+        yield* TestClock.adjust("10 minutes");
         yield* Deferred.await(milestone);
         assert.equal(counts().cancelCalls, 0);
-        yield* TestClock.adjust("4 minutes");
+        assert.deepEqual(waits, [15 * 60_000]);
+        yield* TestClock.adjust("5 minutes");
         yield* Deferred.succeed(fireTimer, undefined);
       }),
     ).pipe(Effect.map((counts) => assert.deepEqual(counts, { promptCalls: 1, cancelCalls: 0 }))),
   );
 
   it.effect("still stalls a prompt that stays silent past its timer plus the idle limit", () =>
-    runScheduledTimerScenario("expired", ({ milestone, cancelled, counts }) =>
+    runScheduledTimerScenario("expired", ({ milestone, cancelled, counts, waits }) =>
       Effect.gen(function* () {
-        yield* TestClock.adjust("11 minutes");
+        yield* TestClock.adjust("10 minutes");
         yield* Deferred.await(milestone);
         assert.equal(counts().cancelCalls, 0);
+        assert.deepEqual(waits, [15 * 60_000]);
         // The 15-minute timer plus the 10-minute idle limit ends 25 minutes in.
-        yield* TestClock.adjust("13 minutes");
+        yield* TestClock.adjust("14 minutes");
         assert.equal(counts().cancelCalls, 0);
-        yield* TestClock.adjust("2 minutes");
+        yield* TestClock.adjust("1 minute");
         yield* Deferred.await(cancelled);
       }),
     ).pipe(
-      // The retry, told to continue, finishes the turn.
+      // A timer that never fired is a stall even after a finished reply, so the prompt is
+      // retried, and the retry, told to continue, finishes the turn.
       Effect.map((counts) => assert.deepEqual(counts, { promptCalls: 2, cancelCalls: 1 })),
     ),
   );

@@ -11,8 +11,7 @@ import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import {
-  watchAntigravityPendingTimer,
-  watchAntigravityPromptAnswer,
+  watchAntigravityPromptLog,
   watchAntigravityPromptOutcome,
 } from "./AntigravityTurnOutcome.ts";
 
@@ -261,7 +260,7 @@ describe("watchAntigravityPromptOutcome", () => {
   );
 });
 
-describe("watchAntigravityPromptAnswer", () => {
+describe("watchAntigravityPromptLog", () => {
   const varint = (value: number) => {
     const bytes: Array<number> = [];
     while (value >= 0x80) {
@@ -336,7 +335,7 @@ describe("watchAntigravityPromptAnswer", () => {
           session = sessionId,
         ) =>
           Effect.gen(function* () {
-            const answered = yield* watchAntigravityPromptAnswer(profileDirectory, session);
+            const { answered } = yield* watchAntigravityPromptLog(profileDirectory, session);
             for (const [type, status, payload] of steps) append(session, type, status, payload);
             return yield* answered;
           });
@@ -409,12 +408,10 @@ describe("watchAntigravityPromptAnswer", () => {
         );
         // A prompt that added no steps has no answer, even after an earlier answered turn.
         assert.isFalse(yield* answeredAfter([]));
-        // Another session's answer is not this session's.
-        assert.isFalse(
-          yield* watchAntigravityPromptAnswer(profileDirectory, "not/a-session").pipe(
-            Effect.flatten,
-          ),
-        );
+        // Another session's answer, or timer, is not this session's.
+        const unreadable = yield* watchAntigravityPromptLog(profileDirectory, "not/a-session");
+        assert.isFalse(yield* unreadable.answered);
+        assert.isUndefined(unreadable.pendingTimer);
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 
@@ -443,8 +440,8 @@ describe("watchAntigravityPromptAnswer", () => {
   });
 
   const timerOf = (profileDirectory: string, sessionId: string) =>
-    watchAntigravityPendingTimer(profileDirectory, sessionId).pipe(
-      Effect.map((read) => read ?? Effect.die("The session log was not readable.")),
+    watchAntigravityPromptLog(profileDirectory, sessionId).pipe(
+      Effect.map(({ pendingTimer }) => pendingTimer ?? Effect.die("The log was not readable.")),
     );
 
   it.effect("does not let a timer left unfinished after it was due hold an answered prompt", () =>
@@ -458,12 +455,19 @@ describe("watchAntigravityPromptAnswer", () => {
         TIMER_RUNNING,
         scheduleStep(CREATED_AT, { DurationSeconds: 900 }),
       );
-      const answered = yield* watchAntigravityPromptAnswer(profileDirectory, sessionId);
+      const { answered } = yield* watchAntigravityPromptLog(profileDirectory, sessionId);
       append(sessionId, PLANNER_RESPONSE, DONE, reply("All done."));
       yield* TestClock.setTime((CREATED_AT + 600) * 1_000);
       assert.isFalse(yield* answered, "a timer still due keeps the prompt open");
       yield* TestClock.setTime((CREATED_AT + 901) * 1_000);
       assert.isTrue(yield* answered, "a timer past due holds nothing");
+
+      // The prompt's own timer that never fired is a stall, not an answer, even after the
+      // finished reply that follows it.
+      const own = yield* watchAntigravityPromptLog(profileDirectory, sessionId);
+      append(sessionId, SCHEDULE, TIMER_RUNNING, scheduleStep(CREATED_AT, { DurationSeconds: 60 }));
+      append(sessionId, PLANNER_RESPONSE, DONE, reply("I'll check back in a minute."));
+      assert.isFalse(yield* own.answered, "the prompt's own overdue timer holds it open");
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 
@@ -500,7 +504,13 @@ describe("watchAntigravityPromptAnswer", () => {
         scheduleStep(CREATED_AT, { DurationSeconds: 900 }, "run_command"),
       );
       append(other, SCHEDULE, TIMER_RUNNING, scheduleStep(CREATED_AT, { DurationSeconds: "soon" }));
+      // So are durations no real timer has: none, negative, or past the two-hour cap.
+      for (const DurationSeconds of [0, -60, 2 * 60 * 60 + 1, 1e308]) {
+        append(other, SCHEDULE, TIMER_RUNNING, scheduleStep(CREATED_AT, { DurationSeconds }));
+      }
       assert.isUndefined(yield* otherTimer);
+      append(other, SCHEDULE, TIMER_RUNNING, scheduleStep(CREATED_AT, { DurationSeconds: 7_200 }));
+      assert.equal(yield* otherTimer, (CREATED_AT + 7_200) * 1_000, "the cap itself is a timer");
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });
