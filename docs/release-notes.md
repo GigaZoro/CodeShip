@@ -1,3 +1,7 @@
+## 2026-11-30 — Landings renumber a branch's new migration when main took its number
+
+- Maintainers: when two branches each add the next server migration, the one that lands second no longer fails its landing on the conflict in `Migrations.ts`. The landing renumbers its new migrations after main's last one, renaming their files and updating the imports, registry entries and their tests' `toMigrationInclusive`, then reports `renumbered migration 127 -> 128` and goes on. Any other conflict in that file still stops the landing.
+
 ## 2026-11-30 — Chats show where they came from
 
 - A chat that another chat launched or forked shows "from <parent title>" in its sidebar hover card (and under its title in search results as "↳ <parent title>"). A scheduled run shows "scheduled: <task name>". Mobile shows the same line in the chat header.

@@ -373,6 +373,8 @@ A landing refuses to start while the volume of the clone's Git folder or of its 
 A landing that stops after its rebase changed `pnpm-lock.yaml` runs the frozen install in the lander's worktree, so the formatter and hooks there match the gate's before the next fix is committed.
 A lander pushes the commit its checks passed for, stops if its checkout moved to another commit while it ran, and gives up on a fetch or push of main that does not finish within ten minutes awake; one the machine slept under runs again.
 
+When a rebase stops only because main and the branch both appended migrations to `apps/server/src/persistence/Migrations.ts`, the lander renumbers the branch's new ones after main's last (files, imports, registry entries and their tests' `toMigrationInclusive`) and goes on; any other conflict still stops the landing.
+
 The lander renews the lease every few minutes, so a lander that dies or sleeps frees main within ten minutes, and a turn ends three hours after its take.
 Before its push the lander renews the lease once more, and it stops a push that would outlast that lease.
 A push whose answer was lost counts as landed when main is at its commit or descends from it.

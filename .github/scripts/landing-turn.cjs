@@ -1455,28 +1455,219 @@ async function prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild }) {
   }
 }
 
+const MIGRATIONS_FILE = "apps/server/src/persistence/Migrations.ts";
+const MIGRATIONS_DIR = "apps/server/src/persistence/Migrations";
+// Kept apart from the template below so fixture copying does not read it as a module this script imports.
+const MIGRATION_SPECIFIER = "./Migrations";
+const MIGRATION_IMPORT = /^import Migration\d+ from "\.\/Migrations\/(\d+)_(\w+)\.ts";$/;
+const MIGRATION_ENTRY = /^ {2}\[(\d+), "(\w+)", Migration\d+\],$/;
+
+const migrationName = (id, name) => `${String(id).padStart(3, "0")}_${name}`;
+
+/**
+ * Migrations.ts's migrations, or null unless its imports and then its registry list the same ones, with rising ids and
+ * distinct names.
+ */
+function parseMigrations(text) {
+  const lines = text.split("\n");
+  const found = (pattern) =>
+    lines.flatMap((line, index) => {
+      const match = pattern.exec(line);
+      return match ? [{ index, id: Number(match[1]), name: match[2] }] : [];
+    });
+  const [imports, entries] = [found(MIGRATION_IMPORT), found(MIGRATION_ENTRY)];
+  const same =
+    entries.length > 0 &&
+    imports.length === entries.length &&
+    imports.at(-1).index < entries[0].index &&
+    entries.every(
+      ({ id, name }, i) =>
+        imports[i].id === id && imports[i].name === name && (i === 0 || id > entries[i - 1].id),
+    ) &&
+    new Set(entries.map(({ name }) => name)).size === entries.length;
+  return same ? { lines, imports, entries } : null;
+}
+
+/** `text` with `added` appended to its imports and its registry, as the server writes them. */
+function appendMigrations(text, added) {
+  const { lines, imports, entries } = parseMigrations(text);
+  const variable = (id) => `Migration${String(id).padStart(4, "0")}`;
+  lines.splice(
+    entries.at(-1).index + 1,
+    0,
+    ...added.map(({ id, name }) => `  [${id}, "${name}", ${variable(id)}],`),
+  );
+  lines.splice(
+    imports.at(-1).index + 1,
+    0,
+    ...added.map(
+      ({ id, name }) =>
+        `import ${variable(id)} from "${MIGRATION_SPECIFIER}/${migrationName(id, name)}.ts";`,
+    ),
+  );
+  return lines.join("\n");
+}
+
+/**
+ * Resolves a rebase stop where main and the picked commit only appended migrations: the commit's new ones move after
+ * main's last, with their files, and their tests' `toMigrationInclusive`. Across the rebase's picks, `state.ids` maps a
+ * branch's migration id to its new one, `state.final` each moved name to its id, and `state.tests` each rewritten test
+ * to the blob staged for it. Returns what it renumbered, or null for any other conflict.
+ */
+function renumberMigrations(cwd, state) {
+  if (git(cwd, ["diff", "--name-only", "--diff-filter=U"]).stdout !== MIGRATIONS_FILE) return null;
+  const stages = [1, 2, 3].map((stage) =>
+    git(cwd, ["show", `:${stage}:${MIGRATIONS_FILE}`], { allowFailure: true }),
+  );
+  if (!stages.every(({ ok }) => ok)) return null;
+  const [base, ours, theirs] = stages.map(({ stdout }) => parseMigrations(stdout));
+  if (!base || !ours || !theirs) return null;
+  const key = (id, name) => `${id}_${name}`;
+  const inBase = new Set(base.entries.map(({ id, name }) => key(id, name)));
+  const added = theirs.entries.filter(({ id, name }) => !inBase.has(key(id, name)));
+  if (added.length === 0 || appendMigrations(stages[0].stdout, added) !== stages[2].stdout) {
+    return null;
+  }
+  const inOurs = new Set(ours.entries.map(({ id, name }) => key(id, name)));
+  const kept = base.entries.every(({ id, name }) => inOurs.has(key(state.ids.get(id) ?? id, name)));
+  // A migration main already has under the same name, such as one a stacked branch landed, is not the branch's to move.
+  const oursNames = new Set(ours.entries.map(({ name }) => name));
+  if (!kept || added.some(({ name }) => oursNames.has(name))) return null;
+  let next = ours.entries.at(-1).id + 1;
+  const moved = added.map(({ id, name }) => {
+    const to = Math.max(id, next);
+    next = to + 1;
+    return { from: id, id: to, name };
+  });
+  // Tracked files only: an ignored or untracked file beside them is not the branch's to move.
+  const files = git(cwd, ["ls-files", "--", `${MIGRATIONS_DIR}/`])
+    .stdout.split("\n")
+    .filter((file) => path.posix.dirname(file) === MIGRATIONS_DIR)
+    .map((file) => path.posix.basename(file));
+  // A migration's files share its `NNN_Name` stem: `.ts`, `.test.ts`, and suffixed tests such as `.events.test.ts`.
+  const filesOf = (id, name) =>
+    files
+      .filter((file) => file.startsWith(`${migrationName(id, name)}.`))
+      .map((file) => file.slice(migrationName(id, name).length));
+  const renames = moved
+    .filter(({ from, id }) => from !== id)
+    .flatMap(({ from, id, name }) =>
+      filesOf(from, name).map((extension) =>
+        [from, id].map((n) => `${MIGRATIONS_DIR}/${migrationName(n, name)}${extension}`),
+      ),
+    );
+  if (renames.some(([, to]) => fs.existsSync(path.join(cwd, to)))) return null;
+  for (const { from, id, name } of moved) {
+    if (from !== id) state.ids.set(from, id);
+    state.final.set(name, id);
+  }
+  for (const [from, to] of renames) git(cwd, ["mv", from, to]);
+  const tests = moved.flatMap(({ from, id, name }) =>
+    filesOf(from, name)
+      .filter((extension) => extension.endsWith(".test.ts"))
+      .map((extension) => `${MIGRATIONS_DIR}/${migrationName(id, name)}${extension}`),
+  );
+  for (const test of tests) {
+    const text = fs.readFileSync(path.join(cwd, test), "utf8");
+    fs.writeFileSync(
+      path.join(cwd, test),
+      text.replace(
+        /toMigrationInclusive: (\d+)/g,
+        (_, id) => `toMigrationInclusive: ${state.ids.get(Number(id)) ?? id}`,
+      ),
+    );
+  }
+  fs.writeFileSync(
+    path.join(cwd, MIGRATIONS_FILE),
+    `${appendMigrations(stages[1].stdout, moved)}\n`,
+  );
+  git(cwd, ["add", "--", MIGRATIONS_FILE, ...renames.map(([, to]) => to), ...tests]);
+  for (const test of tests) state.tests.set(test, git(cwd, ["rev-parse", `:${test}`]).stdout);
+  return moved.filter(({ from, id }) => from !== id);
+}
+
+/**
+ * What a finished rebase that renumbered got wrong. Git follows a renamed migration's file by its content, so a later
+ * commit's change can land in a look-alike main file, or keep the old number: the branch then changes a path it never
+ * changed. A later commit can also change a test after its numbers were rewritten, and may name the old ones again.
+ */
+function staleMigrations(cwd, state, { forkPoint, tip, base }) {
+  const paths = (from, to) =>
+    git(cwd, ["diff", "--name-only", "--no-renames", from, to]).stdout.split("\n").filter(Boolean);
+  const renamed = (file) =>
+    file.replace(/^(.*\/)(\d+)_(\w+)(\..+)$/, (whole, dir, id, name, extension) =>
+      dir === `${MIGRATIONS_DIR}/` && state.final.has(name)
+        ? `${dir}${migrationName(state.final.get(name), name)}${extension}`
+        : whole,
+    );
+  const own = new Set(paths(forkPoint, tip).map(renamed));
+  const strays = paths(base, "HEAD").filter((file) => !own.has(file));
+  const changed = [...state.tests].filter(
+    ([test, blob]) =>
+      git(cwd, ["rev-parse", `HEAD:${test}`], { allowFailure: true }).stdout !== blob,
+  );
+  return [...strays, ...changed.map(([test]) => test)];
+}
+
 /**
  * Rebases HEAD onto `base` unless HEAD holds it already. A conflict must not leave the worktree in the middle of the
- * rebase: the next landing would refuse it.
+ * rebase: the next landing would refuse it. Two branches that each appended a migration conflict in Migrations.ts
+ * alone; the later one's migrations are renumbered after main's and the rebase goes on.
  */
-async function rebaseOnto(cwd, base, { remote = "origin", signal, trackChild } = {}) {
+async function rebaseOnto(
+  cwd,
+  base,
+  { remote = "origin", signal, trackChild, report = () => {} } = {},
+) {
   throwIfAborted(signal);
   if (holds(cwd, base)) return;
   await prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild });
-  try {
-    // Main gains release notes and tool text while a lander waits; the drivers merge them, whatever git config says.
-    await gitAsync(cwd, ["rebase", base], {
-      config: [...MERGE_DRIVER_CONFIG, ...BUDGET_MERGE_CONFIG],
-      signal,
-      trackChild,
-    });
-  } catch (error) {
-    if (stoppedRebase(cwd)) {
+  const tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
+  const state = { ids: new Map(), final: new Map(), tests: new Map() };
+  const moves = [];
+  let args = ["rebase", base];
+  for (;;) {
+    try {
+      // Main gains release notes and tool text while a lander waits; the drivers merge them, whatever git config says.
+      await gitAsync(cwd, args, {
+        // Without autostash the rebase refuses a dirty worktree, so undoing it below cannot lose an edit.
+        config: [...MERGE_DRIVER_CONFIG, ...BUDGET_MERGE_CONFIG, ["rebase.autoStash", "false"]],
+        env: { GIT_EDITOR: "true" },
+        signal,
+        trackChild,
+      });
+      break;
+    } catch (error) {
+      if (!stoppedRebase(cwd)) throw error;
+      let moved = null;
+      try {
+        if (!signal?.aborted) moved = renumberMigrations(cwd, state);
+      } catch (renumberError) {
+        await gitAsync(cwd, ["rebase", "--abort"], { allowFailure: true, trackChild });
+        throw renumberError;
+      }
+      if (moved) {
+        moves.push(...moved);
+        args = ["rebase", "--continue"];
+        continue;
+      }
       if (!signal?.aborted) error.landingStatus = "conflict";
       await gitAsync(cwd, ["rebase", "--abort"], { allowFailure: true, trackChild });
+      throw error;
     }
+  }
+  if (state.ids.size === 0) return;
+  const forkPoint = git(cwd, ["merge-base", tip, base]).stdout;
+  const stale = staleMigrations(cwd, state, { forkPoint, tip, base });
+  if (stale.length > 0) {
+    git(cwd, ["reset", "-q", "--keep", tip]);
+    const error = new Error(
+      `git rebase stopped: renumbering migrations would leave old numbers in ${stale.join(", ")}`,
+    );
+    error.landingStatus = "conflict";
     throw error;
   }
+  for (const { from, id } of moves) report(`renumbered migration ${from} -> ${id}`);
 }
 
 /**
@@ -3157,7 +3348,7 @@ async function runLanding(
     if (git(cwd, ["rev-parse", "HEAD"]).stdout !== tip) return { status: "head-moved" };
     if (!holds(cwd, checked)) {
       if (rebased) return { status: "head-moved" };
-      await record.time("rebase", () => rebaseOnto(cwd, checked, { remote }));
+      await record.time("rebase", () => rebaseOnto(cwd, checked, { remote, report }));
       const rebasedHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
       worktreeLock.updateHead(rebasedHead);
       return { status: "rebased", base: checked, head: rebasedHead };
@@ -3197,7 +3388,7 @@ async function runLanding(
         if (latestBase !== checked) {
           record.note({ base: latestBase });
           if (!holds(cwd, latestBase)) {
-            await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote }));
+            await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
             tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
             worktreeLock.updateHead(tip);
             record.note({ head: tip });
@@ -3518,7 +3709,7 @@ async function runLanding(
               await stopSpeculative("base does not match speculative candidate");
             }
             if (rebasedUnderTurn) {
-              await record.time("rebase", () => rebaseOnto(cwd, base, { remote }));
+              await record.time("rebase", () => rebaseOnto(cwd, base, { remote, report }));
               tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
               worktreeLock.updateHead(tip);
               record.note({ head: tip });
