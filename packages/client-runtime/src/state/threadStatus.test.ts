@@ -287,7 +287,6 @@ describe("work a parent waits on", () => {
 
 describe("what a held child needs", () => {
   const updatedAt = "2026-03-09T10:00:00.000Z";
-  const now = Date.parse(updatedAt) + 10 * 60_000;
   const runtime = {
     activeRunId: null,
     providerInstanceId: ProviderInstanceId.make("codex"),
@@ -309,37 +308,54 @@ describe("what a held child needs", () => {
     const cases = {
       reachableAndHealthy: heldWorkItemState({
         remoteOffline: false,
-        child: { ...child, stalledAfterMs: 20 * 60_000 },
-        now,
+        child,
+        stalled: false,
       }),
-      noShellKnown: heldWorkItemState({ remoteOffline: false, child: null, now }),
-      offlineMachine: heldWorkItemState({ remoteOffline: true, child: null, now }),
+      noShellKnown: heldWorkItemState({ remoteOffline: false, child: null, stalled: false }),
+      offlineMachine: heldWorkItemState({ remoteOffline: true, child: null, stalled: false }),
       offlineBeatsApproval: heldWorkItemState({
         remoteOffline: true,
         child: { ...child, hasPendingApprovals: true },
-        now,
+        stalled: false,
       }),
       approval: heldWorkItemState({
         remoteOffline: false,
         child: { ...child, hasPendingApprovals: true, hasPendingUserInput: true },
-        now,
+        stalled: false,
       }),
       subagentApprovalRequest: heldWorkItemState({
         remoteOffline: false,
         child: { ...child, pendingSubagentRequest: "approval" },
-        now,
+        stalled: false,
       }),
       input: heldWorkItemState({
         remoteOffline: false,
         child: { ...child, hasPendingUserInput: true },
-        now,
+        stalled: false,
       }),
       failed: heldWorkItemState({
         remoteOffline: false,
         child: { ...child, runtime: { ...runtime, status: "failed" as const } },
-        now,
+        stalled: false,
       }),
-      stalled: heldWorkItemState({ remoteOffline: false, child, now }),
+      stalled: heldWorkItemState({ remoteOffline: false, child, stalled: true }),
+      usageLimited: heldWorkItemState({
+        remoteOffline: false,
+        child: {
+          ...child,
+          runtime: {
+            ...runtime,
+            status: "failed" as const,
+            lastErrorClass: "usage_limit" as const,
+          },
+        },
+        stalled: false,
+      }),
+      idleNotStalled: heldWorkItemState({
+        remoteOffline: false,
+        child: { ...child, runtime: { ...runtime, status: "idle" as const } },
+        stalled: false,
+      }),
     };
     expect(cases).toEqual({
       reachableAndHealthy: null,
@@ -351,6 +367,8 @@ describe("what a held child needs", () => {
       input: "needs_input",
       failed: "failed",
       stalled: "stalled",
+      usageLimited: null,
+      idleNotStalled: null,
     });
   });
 
@@ -374,5 +392,8 @@ describe("what a held child needs", () => {
     expect(offlineWorkHeadline([mac, local], macOffline)).toBeNull();
     expect(offlineWorkHeadline([vps], macOffline)).toBeNull();
     expect(offlineWorkHeadline([], macOffline)).toBeNull();
+    expect(
+      offlineWorkHeadline([{ remote: { environmentId: "env-mac", label: "" } }], macOffline),
+    ).toBe("Waiting on a machine · offline");
   });
 });

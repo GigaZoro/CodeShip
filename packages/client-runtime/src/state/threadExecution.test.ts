@@ -669,8 +669,9 @@ describe("presentPendingBackgroundWork", () => {
 
     expect({
       taskIds: preview.items.map((item) => item.taskId),
+      held: preview.held.length,
       overflow: preview.overflow,
       kind: backgroundWorkKindLabel(preview.items[0]!.kind),
-    }).toEqual({ taskIds: ["a", "b"], overflow: 1, kind: "Subagent" });
+    }).toEqual({ taskIds: ["a", "b"], held: 3, overflow: 1, kind: "Subagent" });
   });
 });

@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import {
+  connectionShowsLastKnownState,
   machineAvailability,
   machineShowsLastKnownState,
 } from "@t3tools/client-runtime/connection";
@@ -9,11 +10,13 @@ import { pendingTaskSubagent } from "@t3tools/client-runtime/state/subagentRunti
 import {
   backgroundWorkKindLabel,
   presentPendingBackgroundWork,
+  previewHeldBackgroundWork,
   type PendingBackgroundWorkItem,
 } from "@t3tools/client-runtime/state/thread-execution";
 import {
   heldWorkItemState,
   heldWorkItemStateLabel,
+  offlineWorkHeadline,
 } from "@t3tools/client-runtime/state/thread-status";
 import type { EnvironmentId, OrchestrationV2Subagent, ThreadId } from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
@@ -29,12 +32,13 @@ import { ScreenContent } from "../../components/ui/ScreenContent";
 import { NativeStackScreenOptions, nativeHeaderScrollEdgeEffects } from "../../native/StackHeader";
 import { NativeHeader, NativeScreen } from "../../native/ThemedScreenStack";
 import { useThreadShell } from "../../state/entities";
-import { useWorkspaceEnvironments } from "../../state/workspace";
+import { useWorkspaceEnvironment } from "../../state/workspace";
 import { environmentThreadShells } from "../../state/threads";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { t } from "../../lib/i18n";
 import { SubagentStopButton } from "./SubagentStopButton";
 import { useThreadTurnSubagents } from "./ThreadAgentsSheet";
+import { useThreadStall } from "./useThreadStall";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
 
 const HEADER_SCROLL_EDGE_EFFECTS = nativeHeaderScrollEdgeEffects(Platform.OS, Platform.Version);
@@ -51,16 +55,19 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
   );
   const presentation = presentPendingBackgroundWork(thread?.pendingBackgroundTasks ?? []);
   const subagents = useThreadTurnSubagents(target)?.subagents ?? [];
-  const workspaceEnvironments = useWorkspaceEnvironments();
-  const isEnvironmentOffline = (environmentId: EnvironmentId) => {
-    const environment = workspaceEnvironments.find(
-      (candidate) => candidate.environmentId === environmentId,
-    );
-    return (
-      environment !== undefined &&
-      machineShowsLastKnownState(machineAvailability(environment.connectionState))
-    );
-  };
+  // Older servers name the remote child on the subagent record only.
+  const remoteOf = (item: PendingBackgroundWorkItem) =>
+    itemRemote(item, pendingTaskSubagent(item, subagents));
+  const heldItems = previewHeldBackgroundWork(thread?.pendingBackgroundTasks ?? [], Infinity).held;
+  const heldRemotes = heldItems.map((item) => ({ remote: remoteOf(item) }));
+  const headlineEnvironmentId = heldRemotes[0]?.remote?.environmentId ?? null;
+  const headlineMachine = useWorkspaceEnvironment(headlineEnvironmentId);
+  const title =
+    offlineWorkHeadline(heldRemotes, (environmentId) =>
+      environmentId === headlineEnvironmentId
+        ? connectionShowsLastKnownState(headlineMachine)
+        : false,
+    ) ?? t("Background work");
   const openThread = (threadId: ThreadId) => {
     void Haptics.selectionAsync();
     // A thread replaces the leaf sheet so workspace back navigation still works.
@@ -87,7 +94,7 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
             item={item}
             environmentId={target.environmentId}
             subagent={pendingTaskSubagent(item, subagents)}
-            isEnvironmentOffline={isEnvironmentOffline}
+            remote={remoteOf(item)}
             onOpen={openThread}
           />
         ))
@@ -112,7 +119,7 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
               tintColorClassName="accent-foreground"
               hideBackButton
               hideShadow={false}
-              title={t("Background work")}
+              title={title}
               titleColorClassName="accent-foreground"
               titleFontSize={18}
               titleFontWeight="800"
@@ -126,7 +133,7 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
   return (
     <View collapsable={false} className="flex-1 bg-sheet">
       <NativeStackScreenOptions options={{ sheetCornerRadius: 28 }} />
-      <AndroidSheetHeader title={t("Background work")} onBack={() => navigation.goBack()} />
+      <AndroidSheetHeader title={title} onBack={() => navigation.goBack()} />
       <ScreenContent insetHorizontal={layout.usesSplitView}>{content}</ScreenContent>
     </View>
   );
@@ -141,29 +148,67 @@ function BackgroundWorkElapsed(props: { readonly startedAtMs: number }) {
   );
 }
 
+type BackgroundWorkRemote = NonNullable<PendingBackgroundWorkItem["remote"]>;
+
+function itemRemote(
+  item: PendingBackgroundWorkItem,
+  subagent: OrchestrationV2Subagent | undefined,
+): BackgroundWorkRemote | undefined {
+  if (item.remote !== undefined) return item.remote;
+  const remoteChild = subagent?.remoteChild;
+  return remoteChild === undefined
+    ? undefined
+    : {
+        environmentId: remoteChild.environmentId,
+        threadId: remoteChild.threadId,
+        label: remoteChild.label,
+      };
+}
+
+/** The row's subtitle: its kind and what the child needs; a streaming child re-renders only this. */
+function BackgroundWorkSubtitle(props: {
+  readonly item: PendingBackgroundWorkItem;
+  readonly remote: BackgroundWorkRemote | undefined;
+  readonly environmentId: EnvironmentId;
+  readonly childThreadId: ThreadId | undefined;
+}) {
+  const { remote } = props;
+  const childRef =
+    remote !== undefined
+      ? scopeThreadRef(remote.environmentId, remote.threadId)
+      : props.childThreadId !== undefined
+        ? scopeThreadRef(props.environmentId, props.childThreadId)
+        : null;
+  const child = useThreadShell(childRef);
+  const remoteMachine = useWorkspaceEnvironment(remote?.environmentId ?? null);
+  const parentMachine = useWorkspaceEnvironment(remote === undefined ? props.environmentId : null);
+  // A local child read from an unreachable machine is last-known, so its quiet is not a stall.
+  const parentUnreachable =
+    parentMachine !== null &&
+    machineShowsLastKnownState(machineAvailability(parentMachine.connectionState));
+  const stalled = useThreadStall(parentUnreachable ? null : child) !== null;
+  const state = heldWorkItemState({
+    remoteOffline: connectionShowsLastKnownState(remoteMachine),
+    child,
+    stalled,
+  });
+  return (
+    <Text className="text-xs text-foreground-muted">
+      {backgroundWorkKindLabel(props.item.kind)}
+      {state === null ? "" : ` · ${heldWorkItemStateLabel(state, remote?.label)}`}
+    </Text>
+  );
+}
+
 function BackgroundWorkRow(props: {
   readonly item: PendingBackgroundWorkItem;
   readonly environmentId: EnvironmentId;
   readonly subagent: OrchestrationV2Subagent | undefined;
-  readonly isEnvironmentOffline: (environmentId: EnvironmentId) => boolean;
+  readonly remote: BackgroundWorkRemote | undefined;
   readonly onOpen: (threadId: ThreadId) => void;
 }) {
   const { item } = props;
   const childThreadId = item.childThreadId ?? props.subagent?.childThreadId ?? undefined;
-  const nowMs = useVisibleSecondClock(true);
-  const childShell = useThreadShell(
-    item.remote !== undefined
-      ? scopeThreadRef(item.remote.environmentId, item.remote.threadId)
-      : childThreadId !== undefined
-        ? scopeThreadRef(props.environmentId, childThreadId)
-        : null,
-  );
-  const state = heldWorkItemState({
-    remoteOffline:
-      item.remote !== undefined && props.isEnvironmentOffline(item.remote.environmentId),
-    child: childShell,
-    now: nowMs,
-  });
   const summary = (
     <View className="min-w-0 flex-1 flex-row items-center gap-3 py-3.5">
       <SymbolView
@@ -176,10 +221,12 @@ function BackgroundWorkRow(props: {
       />
       <View className="min-w-0 flex-1">
         <Text className="font-t3-medium text-sm text-foreground">{item.label}</Text>
-        <Text className="text-xs text-foreground-muted">
-          {backgroundWorkKindLabel(item.kind)}
-          {state === null ? "" : ` · ${heldWorkItemStateLabel(state, item.remote?.label)}`}
-        </Text>
+        <BackgroundWorkSubtitle
+          item={item}
+          remote={props.remote}
+          environmentId={props.environmentId}
+          childThreadId={childThreadId}
+        />
       </View>
       {item.startedAtMs === null ? null : <BackgroundWorkElapsed startedAtMs={item.startedAtMs} />}
       {childThreadId === undefined ? null : (

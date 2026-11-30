@@ -155,8 +155,9 @@ export type HeldWorkItemState = "offline" | "needs_approval" | "needs_input" | "
  */
 export function heldWorkItemState(input: {
   readonly remoteOffline: boolean;
-  readonly child: ThreadStallInput | null;
-  readonly now: number;
+  readonly child: ThreadStatusInput | null;
+  /** `useThreadStall` for the child: it has been quiet past its limit. */
+  readonly stalled: boolean;
 }): HeldWorkItemState | null {
   if (input.remoteOffline) return "offline";
   if (input.child === null) return null;
@@ -168,7 +169,7 @@ export function heldWorkItemState(input: {
     case "failed":
       return "failed";
     default:
-      return isThreadStalled(input.child, input.now) ? "stalled" : null;
+      return input.stalled ? "stalled" : null;
   }
 }
 

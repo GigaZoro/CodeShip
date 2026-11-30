@@ -523,10 +523,15 @@ const HELD_BACKGROUND_WORK_PREVIEW_LIMIT = 5;
 export function previewHeldBackgroundWork(
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
   limit = HELD_BACKGROUND_WORK_PREVIEW_LIMIT,
-): { readonly items: ReadonlyArray<PendingBackgroundWorkItem>; readonly overflow: number } {
-  const items =
+): {
+  readonly items: ReadonlyArray<PendingBackgroundWorkItem>;
+  /** Every held item, past the limit, for what a headline says about all of them. */
+  readonly held: ReadonlyArray<PendingBackgroundWorkItem>;
+  readonly overflow: number;
+} {
+  const held =
     presentPendingBackgroundWork(tasks.filter(backgroundTaskHoldsCompletion))?.items ?? [];
-  return { items: items.slice(0, limit), overflow: Math.max(0, items.length - limit) };
+  return { items: held.slice(0, limit), held, overflow: Math.max(0, held.length - limit) };
 }
 
 export interface ProviderGoalPresentation {

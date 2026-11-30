@@ -301,11 +301,7 @@ function SidebarThreadHeldWork({ thread }: { thread: SidebarThreadSummary }) {
           {isFailedThreadHoldingWork(thread) ? (
             failedHoldingWorkLabel(count)
           ) : (
-            <HeldWorkHeadline
-              // The hidden overflow may run elsewhere, so only a complete list names one machine.
-              items={preview.overflow === 0 ? preview.items : []}
-              fallback={threadWaitingLabel(count)}
-            />
+            <HeldWorkHeadline items={preview.held} fallback={threadWaitingLabel(count)} />
           )}
         </div>
         <ul className="space-y-0.5">

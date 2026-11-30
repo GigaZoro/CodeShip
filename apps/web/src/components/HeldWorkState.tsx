@@ -1,4 +1,5 @@
 import {
+  connectionShowsLastKnownState,
   machineAvailability,
   machineShowsLastKnownState,
 } from "@t3tools/client-runtime/connection";
@@ -10,55 +11,101 @@ import {
   offlineWorkHeadline,
 } from "@t3tools/client-runtime/state/thread-status";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { ReactNode } from "react";
 
-import { useNowMinute } from "../hooks/useNowMinute";
+import { useThreadStall } from "../hooks/useThreadStall";
 import { useThreadShell } from "../state/entities";
-import { useEnvironmentConnectionSummaries } from "../state/environments";
+import { useEnvironmentConnectionSummary } from "../state/environments";
 
-/** Reads whether a linked machine shows last-known state, as a thread row does for its own. */
-function useIsEnvironmentOffline(): (environmentId: string) => boolean {
-  const summaries = useEnvironmentConnectionSummaries();
-  return (environmentId) => {
-    const summary = summaries.find((candidate) => candidate.environmentId === environmentId);
-    return summary !== undefined
-      ? machineShowsLastKnownState(machineAvailability(summary.connectionState))
-      : false;
-  };
+type HeldWorkRemote = NonNullable<PendingBackgroundWorkItem["remote"]>;
+
+interface StateTextProps {
+  readonly className?: string | undefined;
+  /** Closes the text with a "·" when it shows, for a slot that follows it. */
+  readonly trailingSeparator?: boolean | undefined;
+}
+
+function StateLabel(props: StateTextProps & { readonly label: string | null }) {
+  if (props.label === null) return null;
+  return (
+    <>
+      <span className={props.className ?? "shrink-0"}>{props.label}</span>
+      {props.trailingSeparator ? <span aria-hidden>·</span> : null}
+    </>
+  );
+}
+
+function RemoteHeldWorkState(props: StateTextProps & { readonly remote: HeldWorkRemote }) {
+  const { remote } = props;
+  const machine = useEnvironmentConnectionSummary(remote.environmentId);
+  const child = useThreadShell(scopeThreadRef(remote.environmentId, remote.threadId));
+  const stalled = useThreadStall(child) !== null;
+  const state = heldWorkItemState({
+    remoteOffline: connectionShowsLastKnownState(machine),
+    child,
+    stalled,
+  });
+  return (
+    <StateLabel
+      {...props}
+      label={state === null ? null : heldWorkItemStateLabel(state, remote.label)}
+    />
+  );
+}
+
+function LocalHeldWorkState(
+  props: StateTextProps & {
+    readonly environmentId: EnvironmentId;
+    readonly childThreadId: ThreadId;
+  },
+) {
+  const parentMachine = useEnvironmentConnectionSummary(props.environmentId);
+  const child = useThreadShell(scopeThreadRef(props.environmentId, props.childThreadId));
+  // A child shell read from an unreachable machine is last-known, so its quiet is not a stall.
+  const parentUnreachable =
+    parentMachine !== null &&
+    machineShowsLastKnownState(machineAvailability(parentMachine.connectionState));
+  const stalled = useThreadStall(parentUnreachable ? null : child) !== null;
+  const state = heldWorkItemState({ remoteOffline: false, child, stalled });
+  return <StateLabel {...props} label={state === null ? null : heldWorkItemStateLabel(state)} />;
 }
 
 /** The need of one held child, as text: its machine offline, an approval, an answer, a failure or a stall. */
-export function HeldWorkStateText(props: {
-  readonly item: Pick<PendingBackgroundWorkItem, "remote">;
+export function HeldWorkStateText(
+  props: StateTextProps & {
+    readonly item: Pick<PendingBackgroundWorkItem, "remote">;
+    readonly environmentId: EnvironmentId;
+    readonly childThreadId: ThreadId | undefined;
+  },
+) {
+  if (props.item.remote !== undefined) {
+    return <RemoteHeldWorkState {...props} remote={props.item.remote} />;
+  }
+  if (props.childThreadId === undefined) return null;
+  return <LocalHeldWorkState {...props} childThreadId={props.childThreadId} />;
+}
+
+function OfflineHeadline(props: {
   readonly environmentId: EnvironmentId;
-  readonly childThreadId: ThreadId | undefined;
-  readonly className?: string;
+  readonly items: ReadonlyArray<Pick<PendingBackgroundWorkItem, "remote">>;
+  readonly fallback: ReactNode;
 }) {
-  const { item } = props;
-  const isOffline = useIsEnvironmentOffline();
-  const nowMinute = useNowMinute();
-  const child = useThreadShell(
-    item.remote !== undefined
-      ? scopeThreadRef(item.remote.environmentId, item.remote.threadId)
-      : props.childThreadId !== undefined
-        ? scopeThreadRef(props.environmentId, props.childThreadId)
-        : null,
-  );
-  const state = heldWorkItemState({
-    remoteOffline: item.remote !== undefined && isOffline(item.remote.environmentId),
-    child,
-    now: Date.parse(`${nowMinute}:00.000Z`),
-  });
-  if (state === null) return null;
-  return (
-    <span className={props.className}>{heldWorkItemStateLabel(state, item.remote?.label)}</span>
-  );
+  const machine = useEnvironmentConnectionSummary(props.environmentId);
+  const offline = connectionShowsLastKnownState(machine);
+  return <>{offlineWorkHeadline(props.items, () => offline) ?? props.fallback}</>;
 }
 
 /** "Waiting on <machine> · offline" when all the held work is stuck on one machine, else the count line. */
 export function HeldWorkHeadline(props: {
   readonly items: ReadonlyArray<Pick<PendingBackgroundWorkItem, "remote">>;
-  readonly fallback: string;
+  readonly fallback: ReactNode;
 }) {
-  const isOffline = useIsEnvironmentOffline();
-  return <>{offlineWorkHeadline(props.items, isOffline) ?? props.fallback}</>;
+  const environmentId = props.items[0]?.remote?.environmentId;
+  if (
+    environmentId === undefined ||
+    !props.items.every((item) => item.remote?.environmentId === environmentId)
+  ) {
+    return <>{props.fallback}</>;
+  }
+  return <OfflineHeadline {...props} environmentId={environmentId} />;
 }

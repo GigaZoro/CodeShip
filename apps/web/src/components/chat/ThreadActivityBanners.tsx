@@ -239,13 +239,13 @@ export function backgroundWorkNowItem(input: {
   const heldTaskIds = new Set(
     input.tasks.filter((task) => backgroundTaskHoldsCompletion(task)).map((task) => task.taskId),
   );
-  const stateText = (row: (typeof rows)[number], className = "ms-1.5 text-muted-foreground") =>
+  const stateText = (row: (typeof rows)[number], trailingSeparator = false) =>
     heldTaskIds.has(row.task.taskId) ? (
       <HeldWorkStateText
         item={row.task}
         environmentId={input.environmentId}
         childThreadId={row.childThreadId}
-        className={className}
+        trailingSeparator={trailingSeparator}
       />
     ) : null;
   const [only] = rows.length === 1 ? rows : [];
@@ -261,12 +261,6 @@ export function backgroundWorkNowItem(input: {
           {presentation.waiting
             ? tx("Waiting · {task}", { task: only.label })
             : tx("Running · {task}", { task: only.label })}
-          {stateText(only)}
-        </>
-      ) : only ? (
-        <>
-          {presentation.title}
-          {stateText(only)}
         </>
       ) : presentation.waiting ? (
         <HeldWorkHeadline
@@ -291,8 +285,8 @@ export function backgroundWorkNowItem(input: {
                     {row.activity}
                   </span>
                 ) : null}
-                {stateText(row)}
               </span>
+              {stateText(row)}
               {childThreadId === undefined ? null : (
                 <InlineButton
                   tone="muted"
@@ -317,6 +311,7 @@ export function backgroundWorkNowItem(input: {
         }),
     actions: (
       <>
+        {only ? stateText(only, true) : null}
         {startedAtMs === null ? null : (
           <>
             <span
