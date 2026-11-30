@@ -2,7 +2,6 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
-import * as NodeURL from "node:url";
 import { flow } from "effect/Function";
 import { admitWorkspaceProcess } from "../workspace/workspaceLease.ts";
 
@@ -67,7 +66,6 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import * as CpuAdmission from "../resourceTelemetry/CpuAdmission.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import { forkParked } from "../serverActivation.ts";
-import { LOG_KEEP_BYTES, LOG_TRIM_AT_BYTES, TRIMMED_MARKER } from "./posixLogWriter.ts";
 import {
   readProcessStartedAt,
   readWindowsProcessIdentity,
@@ -105,6 +103,9 @@ const LAUNCH_CANCELLED = "launch-cancelled";
 // PowerShell startup and WMI can each be slow on a loaded Windows host.
 const WINDOWS_LAUNCH_TIMEOUT = Duration.minutes(2);
 const HOLDER_FILE = "group-holder";
+const LOG_TRIM_AT_BYTES = 8 * 1024 * 1024;
+const LOG_KEEP_BYTES = 4 * 1024 * 1024;
+const TRIMMED_MARKER = "[CodeShip removed earlier output to keep this log small]\n";
 const LOG_COPY_CHUNK_BYTES = 1024 * 1024;
 // Read double the diagnostic tail so dense ANSI sequences do not crowd out final lines.
 const RESULT_TAIL_READ_BYTES = 8 * 1024;
@@ -113,7 +114,11 @@ export const RESULT_FAILURE_TAIL_CHARS = 4 * 1024;
 const KILL_GRACE = Duration.seconds(5);
 /** How long a cancel waits for its command to stop before it reports that cleanup is pending. */
 const CANCEL_REPORT_WAIT = Duration.seconds(15);
-const RETENTION = Duration.days(14);
+const RETENTION = Duration.days(7);
+/** Delivered logs past this total go, oldest first, even before RETENTION; tests set their own. */
+export const RetainedLogBytes = Context.Reference<number>("t3/commandRunner/RetainedLogBytes", {
+  defaultValue: () => 2 * 1024 * 1024 * 1024,
+});
 const RETENTION_INTERVAL = Duration.hours(1);
 /**
  * More than half the commands that ran within this window lost is a wave. It goes on while each
@@ -178,10 +183,9 @@ const windowsWrapper = (cwd: string) =>
     "",
   ].join("\r\n");
 
-// The registered wrapper stays the command's parent. It names itself and takes the start gate,
-// then hands output to a detached reader that owns the log across server restarts and acknowledges
-// completion even when descendants inherit the output pipe. Arguments: log, status file, pid file,
-// runtime, cliEntry, then the command's argv.
+// The wrapper outlives the command to write its status; the command appends to the log itself,
+// so no reader outlives what it starts. On Linux `>/dev/stderr` reopens and truncates that log.
+// Arguments: log, status file, pid file, then the command's argv.
 const POSIX_WRAPPER = [
   // Linux publishes kernel start ticks; macOS publishes ps's own rounded creation time.
   "if [ -r /proc/$$/stat ]; then",
@@ -200,25 +204,9 @@ const POSIX_WRAPPER = [
   '  printf "1\\n" >"$2.tmp" && mv -f "$2.tmp" "$2"',
   "  exit 0",
   "fi",
-  'fail() { printf "%s\\n" "CodeShip could not capture command output." >>"$1"; printf "1\\n" >"$2.tmp" && mv -f "$2.tmp" "$2"; exit 1; }',
-  'mkfifo -m 600 "$1.pipe" "$1.ack" || fail "$1" "$2"',
-  "writer() {",
-  '  if [ -n "$5" ]; then set -- "$4" "$5" __command-log "$1" "$2" --input-fd 3;',
-  '  else set -- "$4" __command-log "$1" "$2" --input-fd 3; fi',
-  '  exec /usr/bin/env -i ELECTRON_RUN_AS_NODE=1 "$@"',
-  "}",
-  'writer "$@" </dev/null 3<"$1.pipe" >"$1.ack" &',
-  'exec 4>"$1.pipe" 3<"$1.ack"',
-  'rm -f "$1.pipe" "$1.ack"',
-  'set -- "$(IFS= read -r token <&3 && printf %s "$token")" "$@"',
-  '[ -n "$1" ] || fail "$2" "$3"',
-  'run() { shift 6; "$@"; }',
-  'run "$@" </dev/null >&4 2>&1 3<&- 4>&-',
-  'printf "%s\\n" "$?" >"$3.tmp" || exit 1',
-  "trap '' PIPE",
-  'printf "\\000%s\\000" "$1" >&4 || fail "$2" "$3"',
-  "exec 4>&-",
-  'IFS= read -r ack <&3 || fail "$2" "$3"',
+  'run() { shift 3; "$@"; }',
+  'run "$@" </dev/null >>"$1" 2>&1',
+  'printf "%s\\n" "$?" >"$2.tmp" && mv -f "$2.tmp" "$2"',
 ].join("\n");
 
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
@@ -701,15 +689,10 @@ const make = Effect.gen(function* () {
   const { logsDir } = yield* ServerConfig.ServerConfig;
   const platform = yield* HostProcess.Platform;
   const windowsJobHost = yield* WindowsJobHost;
-  const runtime = yield* HostProcess.ExecutablePath;
-  const cliEntry = (yield* HostProcess.IsExecutable)
-    ? ""
-    : NodeURL.fileURLToPath(
-        new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "./bin.mjs", import.meta.url),
-      );
   const windows = platform === "win32";
   const hostEnv = yield* HostProcess.Environment;
   const watchInterval = yield* WatchInterval;
+  const retainedLogBytes = yield* RetainedLogBytes;
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
   const cpuAdmission = yield* CpuAdmission.CpuAdmission;
   const heldShortage = MemoryAdmission.holdShortage(
@@ -754,7 +737,7 @@ const make = Effect.gen(function* () {
   const queue: Array<CommandRunRow> = [];
   /** Every change to a watched command, so its process is stopped or delivered once. */
   const lock = yield* Semaphore.make(1);
-  /** Serializes direct-log trims and tail reads per task; never acquires `lock`. */
+  /** Serializes log trims and tail reads per task; never acquires `lock`. */
   const logLocks = new Map<string, { readonly lock: Semaphore.Semaphore; refs: number }>();
   const withLogLock = <A, E, R>(taskId: string, effect: Effect.Effect<A, E, R>) =>
     Effect.acquireUseRelease(
@@ -1491,9 +1474,12 @@ const make = Effect.gen(function* () {
     }
   });
 
-  // Pre-upgrade POSIX wrappers and Windows redirect directly to this inode. The new writer
-  // rotates before the limit, so its log never enters this compatibility path.
-  const trimDirectLog = Effect.fn("CommandRunner.trimLog")(function* (row: CommandRunRow) {
+  // Commands append to their log themselves, so its last part moves to the front in place,
+  // following what lands meanwhile. Output landing between the last copy and the cut is lost,
+  // never reordered. Nothing cuts a log while no server runs; the next check or prune does.
+  const trimLog = Effect.fn("CommandRunner.trimLog")(function* (
+    row: Pick<CommandRunRow, "task_id" | "directory">,
+  ) {
     yield* withLogLock(
       row.task_id,
       Effect.gen(function* () {
@@ -2002,7 +1988,7 @@ const make = Effect.gen(function* () {
           return;
         }
       }
-      yield* trimDirectLog(next);
+      yield* trimLog(next);
       yield* lock.withPermits(1)(
         Effect.gen(function* () {
           if (watched.get(next.task_id) !== next) return;
@@ -2033,7 +2019,7 @@ const make = Effect.gen(function* () {
         windows || !active
           ? Effect.void
           : Effect.suspend(() =>
-              watched.get(taskId)?.status === "running" ? trimDirectLog(row) : Effect.void,
+              watched.get(taskId)?.status === "running" ? trimLog(row) : Effect.void,
             ),
       ),
       Effect.tap(() => Effect.sync(() => checkFailures.delete(taskId))),
@@ -2315,8 +2301,6 @@ const make = Effect.gen(function* () {
           logPath,
           statusPath,
           path.join(directory, PID_FILE),
-          runtime,
-          cliEntry,
           ...prefix,
           resolveCommandShell(platform, env, shell ?? undefined).path,
           "-c",
@@ -3219,18 +3203,47 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * Removes delivered commands, the waves left without one, and folders left without a record,
-   * after RETENTION.
+   * Removes delivered commands after RETENTION or once their logs pass RetainedLogBytes, the
+   * waves left without one, and folders left without a record after RETENTION.
    */
   const prune = Effect.gen(function* () {
     const cutoff = DateTime.formatIso(DateTime.subtractDuration(yield* DateTime.now, RETENTION));
-    const old = yield* sql<{ readonly task_id: string; readonly directory: string }>`
-      SELECT task_id, directory FROM command_runs
-      WHERE delivered_at IS NOT NULL AND delivered_at < ${cutoff}
+    const delivered = yield* sql<{
+      readonly task_id: string;
+      readonly directory: string;
+      readonly delivered_at: string;
+      readonly loss_wave_id: string | null;
+    }>`
+      SELECT task_id, directory, delivered_at, loss_wave_id FROM command_runs
+      WHERE delivered_at IS NOT NULL ORDER BY delivered_at DESC, task_id
     `;
+    // Processes a finished command left running still append to its log, so kept logs are cut too.
+    const logSize = (row: (typeof delivered)[number]) =>
+      fs.stat(logPathOf(row)).pipe(Effect.map((info) => Number(info.size)));
+    let retainedBytes = 0;
+    const old = yield* Effect.filter(delivered, (row) =>
+      row.delivered_at < cutoff
+        ? Effect.succeed(true)
+        : Effect.gen(function* () {
+            // A lost command's small record is the evidence its loss wave keeps for RETENTION.
+            if (row.loss_wave_id === null && retainedBytes > retainedLogBytes) return true;
+            let size = yield* logSize(row);
+            if (size > LOG_TRIM_AT_BYTES) {
+              yield* trimLog(row);
+              size = yield* logSize(row);
+            }
+            retainedBytes += size;
+            return row.loss_wave_id === null && retainedBytes > retainedLogBytes;
+          }).pipe(Effect.orElseSucceed(() => false)),
+    );
+    // Truncated first, so a process still appending to a removed log frees its space.
+    const removeFolder = (folder: string) =>
+      fs
+        .truncate(path.join(folder, LOG_FILE), 0)
+        .pipe(Effect.ignore, Effect.andThen(fs.remove(folder, { recursive: true, force: true })));
     yield* Effect.forEach(old, (row) =>
       releaseHolder(row.directory).pipe(
-        Effect.andThen(fs.remove(row.directory, { recursive: true, force: true })),
+        Effect.andThen(removeFolder(row.directory)),
         Effect.andThen(sql`DELETE FROM command_runs WHERE task_id = ${row.task_id}`),
         Effect.ignore({ log: true }),
       ),
@@ -3264,7 +3277,7 @@ const make = Effect.gen(function* () {
           const modified = Option.getOrUndefined(info.mtime)?.getTime();
           if (modified !== undefined && modified < cutoffMs) {
             yield* releaseHolder(folder);
-            yield* fs.remove(folder, { recursive: true, force: true });
+            yield* removeFolder(folder);
           }
         }).pipe(Effect.ignore({ log: true })),
     );

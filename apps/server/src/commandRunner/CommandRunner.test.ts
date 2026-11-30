@@ -1011,7 +1011,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
   );
 
   it.effect.skipIf(isWindowsHost)(
-    "keeps the exact tail of a large command log while the server is down",
+    "cuts a log that grew while no server ran to its exact tail before delivering its end",
     () =>
       Effect.gen(function* () {
         const chat = yield* liveChat("command-log-trimmed");
@@ -1029,6 +1029,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         ).join("");
         yield* Effect.promise(() => NodeFS.promises.writeFile(input, output));
         yield* awaitFile(NodePath.join(NodePath.dirname(started.logPath), "exit-status"));
+        yield* withServer(() => nextWake(chat.threadId));
         const log = NodeFS.readFileSync(started.logPath, "utf8");
         assert.isBelow(log.length, 8 * 1024 * 1024);
         const marker = "[CodeShip removed earlier output to keep this log small]\n";
@@ -1036,8 +1037,6 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         const tail = log.slice(marker.length);
         assert.isAtLeast(tail.length, 4 * 1024 * 1024);
         assert.isTrue(`${output}last-line\n`.endsWith(tail));
-
-        yield* withServer(() => nextWake(chat.threadId));
         const task = yield* taskOf(chat.threadId, started.taskId);
         assert.equal(task?.status, "completed");
         assert.include(task?.result ?? "", `last-line\nFull output: ${started.logPath}`);
@@ -1598,8 +1597,9 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
               yield* Effect.addFinalizer(() => Effect.sync(() => probe.mockRestore()));
               NodeFS.writeFileSync(NodePath.join(chat.workspace, "go"), "");
               yield* orphaned;
-              // Its wrapper is gone, and the check that made the first later probe has finished.
+              // A check probes twice, so three later probes span a whole check and the trim after it.
               yield* Queue.clear(probes);
+              yield* Queue.take(probes);
               yield* Queue.take(probes);
               yield* Queue.take(probes);
               const waiting = yield* commandRow(started.taskId);
@@ -2660,13 +2660,13 @@ describe.skipIf(isWindowsHost)("a wave of lost commands", () => {
   });
 
   it.layer(layerTest, { excludeTestServices: true })("lost long ago", (it) => {
-    it.effect("goes once the records it holds go, 14 days after their ends were delivered", () =>
+    it.effect("goes once the records it holds go, 7 days after their ends were delivered", () =>
       Effect.gen(function* () {
         const chat = yield* liveChat("command-wave-kept");
         const now = yield* DateTime.now;
         for (const [waveId, days] of [
-          ["wave-old", 15],
-          ["wave-recent", 13],
+          ["wave-old", 8],
+          ["wave-recent", 6],
         ] as const) {
           const endedAt = DateTime.formatIso(DateTime.subtractDuration(now, Duration.days(days)));
           yield* seedWave(waveId, endedAt);
@@ -2687,6 +2687,57 @@ describe.skipIf(isWindowsHost)("a wave of lost commands", () => {
         );
         assert.deepEqual(yield* waveIds, ["wave-recent"]);
       }),
+    );
+  });
+
+  it.layer(layerTest, { excludeTestServices: true })("kept within the retained total", (it) => {
+    it.effect(
+      "cuts large delivered logs, then removes the oldest commands past the total but keeps lost ones",
+      () =>
+        Effect.gen(function* () {
+          const chat = yield* liveChat("command-log-cap");
+          const now = yield* DateTime.now;
+          const at = (hours: number) =>
+            DateTime.formatIso(DateTime.subtractDuration(now, Duration.hours(hours)));
+          const seedLog = (taskId: string, bytes: number) => {
+            const directory = NodePath.join(chat.workspace, taskId);
+            NodeFS.mkdirSync(directory);
+            NodeFS.writeFileSync(NodePath.join(directory, "output.log"), "x".repeat(bytes));
+            return directory;
+          };
+          // Cut to its last 4 MB it fits the total; whole it would be removed itself.
+          const noisy = seedLog("task-noisy", 9_000_000);
+          yield* seedExited({
+            taskId: "task-noisy",
+            directory: noisy,
+            startedAt: at(1),
+            endedAt: at(1),
+          });
+          const older = seedLog("task-older", 600_000);
+          yield* seedExited({
+            taskId: "task-older",
+            directory: older,
+            startedAt: at(2),
+            endedAt: at(2),
+          });
+          yield* seedWave("wave-capped", at(3));
+          yield* seedLoss({
+            taskId: "task-lost",
+            directory: seedLog("task-lost", 600),
+            endedAt: at(3),
+            waveId: "wave-capped",
+          });
+          yield* withServer((runner) =>
+            nextPass(runner, chat.threadId).pipe(Effect.andThen(nextPass(runner, chat.threadId))),
+          ).pipe(Effect.provideService(CommandRunner.RetainedLogBytes, 4_500_000));
+          const log = NodeFS.readFileSync(NodePath.join(noisy, "output.log"), "utf8");
+          assert.match(log, /^\[CodeShip removed earlier output to keep this log small\]\n/);
+          assert.isBelow(log.length, 4_500_000);
+          assert.isUndefined(yield* commandRow("task-older"));
+          assert.isFalse(NodeFS.existsSync(older));
+          assert.isDefined(yield* commandRow("task-lost"));
+          assert.deepEqual(yield* waveIds, ["wave-capped"]);
+        }),
     );
   });
 });
