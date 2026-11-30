@@ -249,6 +249,8 @@ describe("upstream sync", () => {
       "Show the model beside each turn (#14)",
       "feat(mobile): swipe to settle a thread (#15) (#16)",
       "test: cover settling",
+      // A title that is only its pull request number says nothing.
+      "fix: (#17)",
     );
     begin(repo.sync, START);
     const read = (file: string) => NodeFS.readFileSync(NodePath.join(repo.sync, file), "utf8");

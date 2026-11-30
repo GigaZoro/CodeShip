@@ -215,7 +215,9 @@ function noteBullets(titles: ReadonlyArray<string>): ReadonlyArray<string> {
       .replace(/(?:\s*\(#\d+\))+$/, "")
       .replace(/\bT3 Code\b/g, "T3.CodeShip")
       // GitHub notifies whoever a commit message or pull request body names.
-      .replace(/(?<![`\w])@[\w-]+(?:\/[\w-]+)?/g, "`$&`");
+      .replace(/(?<![`\w])@[\w-]+(?:\/[\w-]+)?/g, "`$&`")
+      .trim();
+    if (!text) continue;
     const sentence = `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
     (type === "feat" ? features : others).push(
       /[.!?]$/.test(sentence) ? `- ${sentence}` : `- ${sentence}.`,

@@ -195,6 +195,12 @@ test("a shipment cannot edit the shared file, with or without a fragment of its 
     fails(repo, /add a fragment .* instead of editing this file/, "HEAD");
     repo.fragment("2026-11-19-theirs", theirs);
     fails(repo, /instead of editing this file/, "HEAD");
+    // Moving an entry out of the file into a fragment edits the file too.
+    repo.write("docs/release-notes.md", "");
+    repo.remove("docs/release-notes.d/2026-11-19-theirs.md");
+    repo.fragment("2026-11-18-shipped", shipped);
+    repo.fragment("2026-11-19-mine", mine);
+    fails(repo, /instead of editing this file/, "HEAD");
   });
 });
 

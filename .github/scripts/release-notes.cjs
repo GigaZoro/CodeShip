@@ -59,9 +59,11 @@ function fragmentEntry({ name, text }) {
 /** The file's entries and the fragments', newest first; of one date, fragments come first, in name order. */
 function compileEntries({ notes, fragments }) {
   const entries = [
-    ...fragments.toSorted((a, b) => (a.name < b.name ? -1 : 1)).map(fragmentEntry),
+    ...fragments
+      .toSorted((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      .map(fragmentEntry),
     ...parseReleaseNotes(notes ?? ""),
-  ].toSorted((a, b) => entryDate(b).localeCompare(entryDate(a)));
+  ].toSorted((a, b) => (entryDate(a) < entryDate(b) ? 1 : entryDate(a) > entryDate(b) ? -1 : 0));
   // Of what is left to refuse, only a title two sources share.
   return parseReleaseNotes(formatEntries(entries), `${NOTES_PATH} with ${FRAGMENTS_DIR}/`);
 }
@@ -88,11 +90,12 @@ function checkReleaseNotes(head, base) {
   if (base === null) return;
   const added = new Set(addedEntries(entries, heldEntries(base)));
   const baseFragments = new Set(base.fragments.flatMap((fragment) => splitEntries(fragment.text)));
-  const baseFile = new Set(splitEntries(base.notes ?? ""));
+  const baseFile = splitEntries(base.notes ?? "");
+  const headFile = new Set(splitEntries(head.notes ?? ""));
+  const inBaseFile = new Set(baseFile);
   if (
-    splitEntries(head.notes ?? "").some(
-      (entry) => !baseFile.has(entry) && !baseFragments.has(entry),
-    )
+    baseFile.some((entry) => !headFile.has(entry)) ||
+    [...headFile].some((entry) => !inBaseFile.has(entry) && !baseFragments.has(entry))
   ) {
     throw new Error(
       `${NOTES_PATH}: add a fragment ${FRAGMENTS_DIR}/<YYYY-MM-DD>-<slug>.md instead of editing this file; only \`release-notes.cjs compile\` moves fragments into it.`,
@@ -107,14 +110,25 @@ function checkReleaseNotes(head, base) {
 
 const isNotesFragment = (name) => !name.startsWith(".");
 
+/** The fragment files in the checkout's FRAGMENTS_DIR, so a stray folder or dotfile is never read as one. */
+function fragmentNames(root) {
+  const directory = path.join(root, FRAGMENTS_DIR);
+  if (!fs.existsSync(directory)) return [];
+  return fs
+    .readdirSync(directory, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && isNotesFragment(entry.name))
+    .map((entry) => entry.name);
+}
+
 function readWorkingNotes(root) {
   const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
   const exists = (file) => fs.existsSync(path.join(root, file));
   return {
     notes: exists(NOTES_PATH) ? read(NOTES_PATH) : null,
-    fragments: (exists(FRAGMENTS_DIR) ? fs.readdirSync(path.join(root, FRAGMENTS_DIR)) : [])
-      .filter(isNotesFragment)
-      .map((name) => ({ name, text: read(`${FRAGMENTS_DIR}/${name}`) })),
+    fragments: fragmentNames(root).map((name) => ({
+      name,
+      text: read(`${FRAGMENTS_DIR}/${name}`),
+    })),
   };
 }
 
@@ -218,4 +232,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { FRAGMENTS_DIR, compileReleaseNotes, foldReleaseNotes };
+module.exports = { FRAGMENTS_DIR, compileReleaseNotes, foldReleaseNotes, fragmentNames };

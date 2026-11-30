@@ -28,7 +28,7 @@ function rerunAfterTimeout(read) {
 }
 
 // Past spawnSync's and execFileSync's 1 MiB default: Git prints a line per path for `ls-files`, `status` and a merge's
-// conflicts, where this repository's paths alone take 2 MB, and `show` prints the release notes, which grow each day.
+// conflicts, where this repository's paths alone take 2 MB, and `cat-file --batch` prints the release notes, which grow each day.
 const GIT_OUTPUT_MAX_BYTES = 256 * 1024 * 1024;
 
 /**

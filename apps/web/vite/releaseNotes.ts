@@ -1,10 +1,12 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Vite config runs before any Effect runtime.
-import * as NodeFS from "node:fs";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Vite config runs before any Effect runtime.
 import * as NodePath from "node:path";
 import type { Plugin } from "vite-plus";
 
-import { compileReleaseNotes, FRAGMENTS_DIR } from "../../../.github/scripts/release-notes.cjs";
+import {
+  compileReleaseNotes,
+  FRAGMENTS_DIR,
+  fragmentNames,
+} from "../../../.github/scripts/release-notes.cjs";
 
 const MODULE_ID = "virtual:release-notes";
 const RESOLVED_ID = `\0${MODULE_ID}`;
@@ -20,9 +22,8 @@ export function releaseNotesPlugin(): Plugin {
       const notes = compileReleaseNotes(root);
       this.addWatchFile(NodePath.join(root, "docs/release-notes.md"));
       // Files only: Vite resolves each watched path as an import, which a directory is not.
-      const fragments = NodePath.join(root, FRAGMENTS_DIR);
-      for (const name of NodeFS.existsSync(fragments) ? NodeFS.readdirSync(fragments) : []) {
-        this.addWatchFile(NodePath.join(fragments, name));
+      for (const name of fragmentNames(root)) {
+        this.addWatchFile(NodePath.join(root, FRAGMENTS_DIR, name));
       }
       return `export default ${JSON.stringify(notes)};`;
     },

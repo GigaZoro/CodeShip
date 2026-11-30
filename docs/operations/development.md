@@ -304,7 +304,7 @@ directory, so every worktree shares it. The tracked pre-push hook
 and no scratch files: the landing (below) runs the checks after its rebase, against that commit. Git runs these
 hooks itself because `core.hooksPath` is `.vite-hooks`: `machine-config.json` declares that, and
 `node ~/.agents/tools/machine-config.mjs check <checkout> --fix` applies it. A checkout with no
-install still runs the push gate. `prepare` does not run `vp config`: it would point `core.hooksPath` at its
+install still runs the push gate. Nothing runs `vp config`: it would point `core.hooksPath` at its
 generated `.vite-hooks/_` shims, which exist only after an install.
 
 While you iterate, run single checks:
