@@ -1,3 +1,7 @@
+## 2026-11-30 — Landing docs put one sentence on each line
+
+- Maintainers: the "Landing on main" section of the development guide keeps one sentence per line, so parallel landings that each change a sentence there stop conflicting on the same giant paragraph. The rendered text is unchanged.
+
 ## 2026-11-30 — Background subagents that fail later keep their launch step
 
 - A background Claude subagent that fails in a later turn keeps `providerStepId` from the message that launched it, so the thrash breaker still counts its failure with the rest of that parallel launch instead of as a new retry.
