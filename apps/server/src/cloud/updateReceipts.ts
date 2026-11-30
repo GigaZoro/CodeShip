@@ -32,6 +32,7 @@ import * as UpdateDrain from "./updateDrain.ts";
 const WARM_THREAD_WINDOW = Duration.hours(1);
 const MAX_WARM_THREADS = 200;
 const MAX_CUT_RUNS = 10_000;
+const SERVER_RECOVERY_NOTICE_SUFFIX = ":signal:server-recovery";
 const DESKTOP_UPDATER_LOG_FILE = "desktop.trace.ndjson";
 
 /**
@@ -46,7 +47,12 @@ const PendingAttempt = Schema.fromJsonString(
     targetVersion: Schema.String,
     updateId: Schema.NullOr(Schema.String),
     handedOffAt: Schema.String,
-    drainMs: Schema.NullOr(Schema.Int),
+    drainMs: Schema.Int,
+    /**
+     * Set once the installer reported a failure while this server lived on. Its receipt is
+     * written then; the next start replaces it only if that start runs another version.
+     */
+    failure: Schema.optional(Schema.String),
   }),
 );
 type PendingAttempt = typeof PendingAttempt.Type;
@@ -82,7 +88,10 @@ export class UpdateReceipts extends Context.Service<
       readonly targetVersion: string;
       readonly updateId?: string | undefined;
     }) => Effect.Effect<void>;
-    /** Settles the handed-off attempt at once when its installer failed and this server lives on. */
+    /**
+     * Settles the handed-off attempt at once as failed when its installer failed or the handoff
+     * never stopped this server.
+     */
     readonly recordInstallFailure: (reason: string) => Effect.Effect<void>;
     /**
      * Writes the receipt of the attempt an earlier server handed off, once its cut runs and lost
@@ -135,6 +144,12 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
     Effect.forkScoped({ startImmediately: true }),
   );
 
+  const writePending = (contents: string) =>
+    writeFileStringAtomically({ filePath: pendingPath, contents }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+    );
+
   const readPending = fs.readFileString(pendingPath).pipe(
     Effect.flatMap(decodePendingAttempt),
     Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
@@ -162,13 +177,10 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
         handedOffAt: isoAt(nowMillis),
         drainMs:
           drainStartedAtNanos === undefined
-            ? null
+            ? 0
             : Number((nowNanos - drainStartedAtNanos) / 1_000_000n),
       });
-      yield* writeFileStringAtomically({ filePath: pendingPath, contents }).pipe(
-        Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.provideService(Path.Path, path),
-      );
+      yield* writePending(contents);
     },
     Effect.catchCause((cause) =>
       Effect.logWarning("Could not record the update handoff for its receipt.", { cause }),
@@ -209,6 +221,7 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
     attempt: PendingAttempt,
     failure: string | undefined,
   ) {
+    const replacesFailure = failure === undefined && attempt.failure !== undefined;
     const settledAt = isoAt(yield* Clock.currentTimeMillis);
     const handedOffMillis = DateTime.toEpochMillis(DateTime.makeUnsafe(attempt.handedOffAt));
     const warmSince = isoAt(handedOffMillis - Duration.toMillis(WARM_THREAD_WINDOW));
@@ -218,14 +231,16 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
       readonly providerInstanceId: string;
       readonly noticeId: string;
     }>`
-      SELECT r.run_id AS "runId", r.provider_instance_id AS "providerInstanceId", t.turn_item_id AS "noticeId"
+      SELECT r.run_id AS "runId", COALESCE(r.provider_instance_id, r.provider) AS "providerInstanceId",
+        t.turn_item_id AS "noticeId"
       FROM orchestration_v2_projection_turn_items t
       JOIN orchestration_v2_projection_runs r ON r.run_id = t.run_id
       WHERE t.type = 'system_notice'
         AND t.updated_at >= ${attempt.handedOffAt}
         AND t.updated_at <= ${settledAt}
+        AND t.turn_item_id LIKE ${`%${SERVER_RECOVERY_NOTICE_SUFFIX}`}
       LIMIT ${MAX_CUT_RUNS}
-    `;
+    `.pipe(NodeSqliteClient.readOnly);
     const turnsCut: Record<string, number> = {};
     for (const notice of notices) {
       const serverRecovery = derive.runSignalTurnItem({
@@ -241,7 +256,7 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
       WHERE status = 'lost'
         AND started_at < ${attempt.handedOffAt}
         AND ended_at >= ${attempt.handedOffAt}
-    `;
+    `.pipe(NodeSqliteClient.readOnly);
 
     // SQLite takes the provider from the row that holds MAX(completed_at).
     const warmThreads = yield* sql<WarmThread>`
@@ -253,7 +268,7 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
       GROUP BY pt.thread_id
       ORDER BY "lastCompletedAt" DESC
       LIMIT ${MAX_WARM_THREADS}
-    `;
+    `.pipe(NodeSqliteClient.readOnly);
 
     const installer = installerOutcome(attempt);
     const receipt: StoredReceipt = {
@@ -281,12 +296,22 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
     }));
     const receiptJson = yield* encodeStoredReceipt(receipt);
     const warmJson = yield* encodeWarmThreads(warm);
-    yield* sql`
-      INSERT OR IGNORE INTO server_update_receipts
-        (receipt_id, settled_at, receipt_json, warm_thread_ids_json)
-      VALUES (${receipt.id}, ${settledAt}, ${receiptJson}, ${warmJson})
-    `;
-    yield* fs.remove(pendingPath, { force: true });
+    // A re-settle after a crash keeps the first row; a start on a new version after a reported
+    // failure replaces it, since the install went ahead after all.
+    yield* replacesFailure
+      ? sql`
+          INSERT OR REPLACE INTO server_update_receipts
+            (receipt_id, settled_at, receipt_json, warm_thread_ids_json)
+          VALUES (${receipt.id}, ${settledAt}, ${receiptJson}, ${warmJson})
+        `
+      : sql`
+          INSERT OR IGNORE INTO server_update_receipts
+            (receipt_id, settled_at, receipt_json, warm_thread_ids_json)
+          VALUES (${receipt.id}, ${settledAt}, ${receiptJson}, ${warmJson})
+        `;
+    yield* failure === undefined
+      ? fs.remove(pendingPath, { force: true })
+      : encodePendingAttempt({ ...attempt, failure }).pipe(Effect.flatMap(writePending));
     yield* Effect.logInfo("Recorded the server update receipt.", {
       receiptId: receipt.id,
       fromVersion: receipt.fromVersion,
@@ -300,7 +325,11 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
 
   const settleAfterRestart: UpdateReceipts["Service"]["settleAfterRestart"] = readPending.pipe(
     Effect.flatMap((attempt) =>
-      attempt === undefined ? Effect.undefined : settle(attempt, undefined),
+      attempt === undefined
+        ? Effect.undefined
+        : attempt.failure !== undefined && attempt.fromVersion === version
+          ? fs.remove(pendingPath, { force: true }).pipe(Effect.as(undefined))
+          : settle(attempt, undefined),
     ),
     Effect.mapError(receiptsError("settleUpdateReceipt")),
     Effect.withSpan("UpdateReceipts.settleAfterRestart"),
@@ -311,7 +340,13 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
   )(
     function* (reason) {
       const attempt = yield* readPending;
-      if (attempt === undefined || attempt.fromVersion !== version) return;
+      if (
+        attempt === undefined ||
+        attempt.fromVersion !== version ||
+        attempt.failure !== undefined
+      ) {
+        return;
+      }
       yield* settle(attempt, reason);
     },
     Effect.catchCause((cause) =>
@@ -319,8 +354,10 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
     ),
   );
 
+  // The old server holds every start from the handoff on, so the first turn after it ran on the
+  // new server, even one recovery resumed before the receipt settled.
   const firstTurnCache = Effect.fn("UpdateReceipts.firstTurnCache")(function* (
-    settledAt: string,
+    handedOffAt: string,
     warmThreads: ReadonlyArray<WarmThread>,
   ) {
     if (warmThreads.length === 0) return [];
@@ -340,7 +377,7 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
         JOIN orchestration_v2_projection_provider_turns pt
           ON pt.thread_id = json_extract(warm.value, '$.threadId')
         LEFT JOIN orchestration_v2_projection_run_attempts ra ON ra.attempt_id = pt.run_attempt_id
-        WHERE pt.started_at >= ${settledAt}
+        WHERE pt.started_at >= ${handedOffAt}
           AND pt.status IN ('completed', 'interrupted', 'failed', 'cancelled')
           AND COALESCE(json_extract(pt.payload_json, '$.turnTokenUsage.localCommand'), 0) = 0
       )
@@ -370,7 +407,7 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
         LIMIT ${Math.min(Math.max(limit, 1), SERVER_UPDATE_RECEIPTS_MAX)}
       `.pipe(Effect.flatMap(decodeReceiptRows));
       return yield* Effect.forEach(rows, ({ receipt, warmThreads }) =>
-        firstTurnCache(receipt.settledAt, warmThreads).pipe(
+        firstTurnCache(receipt.handedOffAt, warmThreads).pipe(
           Effect.map((cache): ServerUpdateReceipt => ({ ...receipt, firstTurnCache: cache })),
         ),
       );

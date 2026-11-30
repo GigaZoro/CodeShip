@@ -170,15 +170,26 @@ it.layer(NodeServices.layer)("update receipts", (it) => {
             });
             const settled = yield* after.settleAfterRestart;
             const again = yield* after.settleAfterRestart;
+            // Recovery resumed thread A's run before the receipt settled; that turn is its first.
             yield* rows.turn({
               id: "turn-after-a",
               threadId: "thread-a",
               attemptId: "attempt-a2",
               providerInstanceId: "claude",
-              startedAt: at("10:05:00"),
-              completedAt: at("10:06:00"),
+              startedAt: at("10:02:40"),
+              completedAt: at("10:02:55"),
               ordinal: 2,
               usage: { inputTokens: 1000, cachedInputTokens: 250 },
+            });
+            yield* rows.turn({
+              id: "turn-later-a",
+              threadId: "thread-a",
+              attemptId: "attempt-a3",
+              providerInstanceId: "claude",
+              startedAt: at("10:05:00"),
+              completedAt: at("10:06:00"),
+              ordinal: 3,
+              usage: { inputTokens: 1000, cachedInputTokens: 900 },
             });
             const receipts = yield* after.list({ limit: 10 });
 
@@ -232,6 +243,27 @@ it.layer(NodeServices.layer)("update receipts", (it) => {
               logPath: null,
               reason: "The desktop updater reported an error.",
             },
+          ]);
+        }),
+      ),
+    );
+
+    it.effect("replaces a reported failure when the next start runs the new version", () =>
+      withDatabase(
+        Effect.gen(function* () {
+          const baseDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+          yield* TestClock.setTime(Date.parse(at("10:00:00")));
+          const server = yield* boot(baseDir, "1.0.0");
+          yield* server.recordHandoff({ method: "desktop-app", targetVersion: "1.1.0" });
+          yield* server.recordInstallFailure("The desktop app did not report an install result.");
+
+          yield* TestClock.setTime(Date.parse(at("10:04:00")));
+          const restarted = yield* boot(baseDir, "1.1.0");
+          const settled = yield* restarted.settleAfterRestart;
+          const receipts = yield* restarted.list({ limit: 10 });
+
+          expect(receipts.map((receipt) => [receipt.id, receipt.installer])).toEqual([
+            [settled?.id, { outcome: "applied", exitCode: null, logPath: null, reason: null }],
           ]);
         }),
       ),

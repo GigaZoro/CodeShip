@@ -232,6 +232,8 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       Effect.logWarning(
         "Server update handoff did not stop this server.",
         targetVersion === undefined ? {} : { targetVersion },
+      ).pipe(
+        Effect.andThen(receipts.recordInstallFailure("The handoff did not stop this server.")),
       ),
     );
 
@@ -249,11 +251,12 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
           : Effect.uninterruptible(
               Effect.gen(function* () {
                 held = true;
-                releaseHold = yield* holdDrainAfterHandoff(targetVersion);
+                // Before the hold, so the drain it times ends at the handoff.
                 yield* receipts.recordHandoff({
                   method: "desktop-app",
                   targetVersion: targetVersion ?? "unknown",
                 });
+                releaseHold = yield* holdDrainAfterHandoff(targetVersion);
               }),
             );
       const releaseIfHeld = () => (releaseHold === undefined ? Effect.void : releaseHold);
@@ -271,6 +274,11 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
             held
               ? releaseIfHeld().pipe(Effect.andThen(receipts.recordInstallFailure(error.reason)))
               : Effect.void,
+          ),
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (held) desktopTargets.delete(requestId);
+            }),
           ),
         );
     });
@@ -437,16 +445,16 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
               ),
             ),
             Effect.tap((updateId) =>
-              holdDrainAfterHandoff(prepared.targetVersion).pipe(
-                Effect.andThen(
-                  receipts.recordHandoff({
-                    method: "boot-service",
-                    targetVersion: prepared.targetVersion,
-                    updateId,
-                  }),
+              receipts
+                .recordHandoff({
+                  method: "boot-service",
+                  targetVersion: prepared.targetVersion,
+                  updateId,
+                })
+                .pipe(
+                  Effect.andThen(holdDrainAfterHandoff(prepared.targetVersion)),
+                  Effect.andThen(onHandoffAccepted()),
                 ),
-                Effect.andThen(onHandoffAccepted()),
-              ),
             ),
           ),
       );
