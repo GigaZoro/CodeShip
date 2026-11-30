@@ -7958,6 +7958,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
+            ...(turnInput.autoModeInstructions === undefined
+              ? {}
+              : { autoModeInstructions: turnInput.autoModeInstructions }),
           } satisfies T3AcpInstructionState;
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
           const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
@@ -8077,7 +8080,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           return {
             prompt,
-            instructionState: text === messageText ? undefined : instructionState,
+            instructionState: isNativeSlashCommand
+              ? undefined
+              : text !== messageText ||
+                  previousInstructionState?.autoModeInstructions !==
+                    instructionState.autoModeInstructions
+                ? instructionState
+                : undefined,
             compactionMarker,
           };
         });
@@ -8093,6 +8102,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(activeSessionSetup, null);
           yield* Ref.set(activeSelection, null);
           yield* Ref.set(activeInteractionMode, null);
+          yield* Ref.set(promptInstructionStates, new Map());
+          yield* Ref.set(compactionMarkers, new Map());
           yield* Ref.set(snapshot, {
             order: [],
             messages: new Map(),

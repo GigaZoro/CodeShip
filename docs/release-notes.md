@@ -1,3 +1,7 @@
+## 2026-11-30 — Auto cross-provider coordination across all eligible providers
+
+- Auto mode now delivers its coordination brief to Antigravity and any orchestration-capable provider (not only Claude and Codex), trims long model catalogs fairly across providers under the 4000-byte budget, prefers another eligible provider for generic `role: "review"` delegations with same-provider fallback while preserving explicit, role-configured and skill-effort targets, and prevents review subagents from recursively delegating another review.
+
 ## 2026-11-30 — A waiting chat says why its children are stuck
 
 - Each subagent a waiting chat lists, in the sidebar hover card, the waiting line at the end of the chat and the mobile background work sheet, now says what it needs: Needs approval, Needs input, Failed or Stalled.

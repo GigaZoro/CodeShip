@@ -3986,6 +3986,29 @@ const make = Effect.gen(function* () {
         .getThreadRecords(scope.thread.threadId, ["runs", "subagents"], { subagentIds: taskIds })
         .pipe(Effect.mapError(threadManagementFailure));
       if (
+        input.role === "review" &&
+        parent.thread.lineage?.relationshipToParent === "subagent" &&
+        parent.thread.lineage.parentThreadId !== null
+      ) {
+        const isReviewTagged =
+          parent.thread.reviewAssignment !== undefined ||
+          (parent.thread.tags ?? []).includes("review");
+        const grandparent = isReviewTagged
+          ? null
+          : yield* threadManagement
+              .getThreadRecords(parent.thread.lineage.parentThreadId, ["subagents"])
+              .pipe(Effect.orElseSucceed(() => null));
+        const callerSubagent = grandparent?.subagents.find(
+          (candidate) => candidate.childThreadId === parent.thread.id,
+        );
+        if (isReviewTagged || callerSubagent?.review !== undefined) {
+          return yield* failure(
+            "invalid_request",
+            "A delegated review returns its critique once and cannot recursively delegate another review.",
+          );
+        }
+      }
+      if (
         reviewAssignment !== undefined &&
         input.target?.projectId !== undefined &&
         input.target.projectId !== parent.thread.projectId
@@ -4173,9 +4196,16 @@ const make = Effect.gen(function* () {
           input.target?.model !== undefined;
         const optionsOnlyRequired =
           !targetPinsProviderOrModel && input.target?.options !== undefined
-            ? Object.entries(input.target.options).flatMap(([id, value]) =>
-                typeof value === "string" || typeof value === "boolean" ? [{ id, value }] : [],
-              )
+            ? Array.isArray(input.target.options)
+              ? input.target.options.flatMap((entry) =>
+                  typeof entry?.id === "string" &&
+                  (typeof entry.value === "string" || typeof entry.value === "boolean")
+                    ? [{ id: entry.id, value: entry.value }]
+                    : [],
+                )
+              : Object.entries(input.target.options).flatMap(([id, value]) =>
+                  typeof value === "string" || typeof value === "boolean" ? [{ id, value }] : [],
+                )
             : undefined;
         const usesQuotaAwareFreshAuto =
           committedThread === null &&
@@ -4187,27 +4217,57 @@ const make = Effect.gen(function* () {
           (roleSelection?.quotaAwareAuto === true ||
             (input.auto === true &&
               (currentSettings.defaultModelSelection?.quotaAwareAuto === true ||
-                parent.thread.modelSelection.quotaAwareAuto === true)));
+                parent.thread.modelSelection.quotaAwareAuto === true)) ||
+            (input.auto === undefined &&
+              roleSelection === undefined &&
+              input.role === "review" &&
+              reviewAssignment === undefined &&
+              parent.thread.modelSelection.autoAccount === true &&
+              currentSettings.defaultModelSelection?.quotaAwareAuto === true));
         const freshAutoResult = usesQuotaAwareFreshAuto
-          ? yield* accountRouting.value.selectFreshAuto!({
-              ...(roleSelection?.quotaAwareAuto === true ? { selection: roleSelection } : {}),
-              projectId,
-              background: true,
-              discoverMcpSignIns: false,
-              requesterThreadId: parent.thread.id,
-              ...(input.routing !== undefined ? { routingConstraints: input.routing } : {}),
-              ...(optionsOnlyRequired !== undefined || reviewAssignment !== undefined
-                ? {
-                    capabilities: {
-                      ...(optionsOnlyRequired !== undefined && optionsOnlyRequired.length > 0
-                        ? { requiredOptions: optionsOnlyRequired }
-                        : {}),
-                      ...(reviewAssignment !== undefined
-                        ? { requiredDrivers: RESTRICTED_REVIEW_DRIVERS }
-                        : {}),
-                    },
-                  }
-                : {}),
+          ? yield* Effect.gen(function* () {
+              const baseCapabilities = {
+                ...(optionsOnlyRequired !== undefined && optionsOnlyRequired.length > 0
+                  ? { requiredOptions: optionsOnlyRequired }
+                  : {}),
+                ...(reviewAssignment !== undefined
+                  ? { requiredDrivers: RESTRICTED_REVIEW_DRIVERS }
+                  : {}),
+              };
+              const baseRequest = {
+                ...(roleSelection?.quotaAwareAuto === true ? { selection: roleSelection } : {}),
+                projectId,
+                background: true,
+                discoverMcpSignIns: false,
+                requesterThreadId: parent.thread.id,
+                ...(input.routing !== undefined ? { routingConstraints: input.routing } : {}),
+              };
+              const parentDriver = providers.find(
+                (provider) => provider.instanceId === parent.thread.modelSelection.instanceId,
+              )?.driver;
+              const preferOtherProviderForReview =
+                input.role === "review" &&
+                reviewAssignment === undefined &&
+                parentDriver !== undefined &&
+                input.routing?.excludeVendorFamily === undefined;
+              if (preferOtherProviderForReview) {
+                const crossProvider = yield* accountRouting.value.selectFreshAuto!({
+                  ...baseRequest,
+                  capabilities: {
+                    ...baseCapabilities,
+                    excludedDrivers: new Set([parentDriver]),
+                  },
+                });
+                if (crossProvider.status === "selected") {
+                  return crossProvider;
+                }
+              }
+              return yield* accountRouting.value.selectFreshAuto!({
+                ...baseRequest,
+                ...(Object.keys(baseCapabilities).length > 0
+                  ? { capabilities: baseCapabilities }
+                  : {}),
+              });
             })
           : undefined;
         if (freshAutoResult?.status === "no_eligible") {

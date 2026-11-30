@@ -129,8 +129,12 @@ const accountFailoverDrivers: ReadonlySet<string> = new Set(ACCOUNT_FAILOVER_DRI
 export const supportsAccountFailover = (driver: ProviderDriverKind): boolean =>
   accountFailoverDrivers.has(driver);
 
-// Their native subagent tools take a model, so Auto's coordinator can hand work to a cheaper one.
-const AUTO_COORDINATOR_DRIVERS: ReadonlySet<string> = new Set(["codex", "claudeAgent"]);
+// Their native subagent tools or orchestration capabilities let Auto's coordinator delegate work.
+const AUTO_COORDINATOR_DRIVERS: ReadonlySet<string> = new Set([
+  "codex",
+  "claudeAgent",
+  "antigravity",
+]);
 
 export const supportsAutoCoordinator = (driver: ProviderDriverKind): boolean =>
   AUTO_COORDINATOR_DRIVERS.has(driver);
@@ -282,7 +286,7 @@ interface AutoProfileAccount {
 }
 
 /** A driver without a native profile: its default, else a current model, else a legacy one. */
-function fallbackAutoProfile(
+export function fallbackAutoProfile(
   account: AutoProfileAccount,
   acceptsModel: (slug: string) => boolean,
 ): ModelSelection | null {

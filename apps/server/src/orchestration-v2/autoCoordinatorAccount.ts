@@ -16,6 +16,7 @@ import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import {
   autoModeModelFor,
   effectiveAutoModeModelFor,
+  fallbackAutoProfile,
   firstByRank,
   orderProviderInstancesForFailover,
   quotaAwareAutoProfiles,
@@ -110,10 +111,17 @@ function reviewerOn(input: AutoCoordinatorContext, driver: ProviderDriverKind) {
                   );
             },
           ]
-        : quotaAwareAutoProfiles(
-            account,
-            (slug) => modelWithRoom(account, { ...input, model: slug }) !== null,
-          ),
+        : [
+            ...quotaAwareAutoProfiles(
+              account,
+              (slug) => modelWithRoom(account, { ...input, model: slug }) !== null,
+            ),
+            () =>
+              fallbackAutoProfile(
+                account,
+                (slug) => modelWithRoom(account, { ...input, model: slug }) !== null,
+              ),
+          ],
     ),
   );
   return choice === null
@@ -143,10 +151,19 @@ export function autoCoordinatorBriefInput(
     .find((reviewer) => reviewer !== undefined);
   const ownReviewer = reviewerOn(input, input.driver);
   const version = own?.version;
+  const resolvedPrimary = effectiveAutoModeModelFor(
+    input.settings,
+    input.driver,
+    own ? [own] : input.providers,
+  ) ?? {
+    model: input.selection.model,
+    ...(input.selection.options === undefined ? {} : { options: input.selection.options }),
+  };
   return {
     driver: input.driver,
     model: input.selection.model,
-    primary: effectiveAutoModeModelFor(input.settings, input.driver, own ? [own] : input.providers),
+    primary: resolvedPrimary,
+    canDelegate: input.orchestrationCapableInstanceIds.has(input.selection.instanceId),
     configuredWorkerRoles: DelegatedTaskRole.literals.filter(
       (role) => input.settings.delegatedTaskModelSelections[role] !== undefined,
     ),
