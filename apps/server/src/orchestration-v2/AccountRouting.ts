@@ -86,15 +86,19 @@ import {
   type UsableAllowancesResult,
 } from "./AutoQuotaAllowance.ts";
 import {
-  createFreshAutoRotationState,
   evaluateFreshAutoCandidates,
   freshAutoLaunchLimit,
   freshAutoUsageBlock,
-  selectFreshAutoCandidate,
   type FreshAutoCapabilityRequirements,
   type FreshAutoEvaluation,
   type FreshAutoSelectionResult,
 } from "./FreshAutoSelector.ts";
+import {
+  FreshAutoLaunchLedger,
+  type FreshAutoAttachRunInput,
+  type FreshAutoReconcileInput,
+  type FreshAutoRestartRun,
+} from "./FreshAutoLaunchLedger.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
@@ -2405,6 +2409,7 @@ export class AccountRouting extends Context.Service<
       input: LaunchInput &
         CreditRequest & {
           readonly discoverMcpSignIns?: boolean;
+          readonly launchId?: string | undefined;
         },
     ) => Effect.Effect<LaunchRoute>;
     /**
@@ -2455,8 +2460,17 @@ export class AccountRouting extends Context.Service<
         readonly capabilities?: FreshAutoCapabilityRequirements | undefined;
         readonly discoverMcpSignIns?: boolean | undefined;
         readonly funding?: "verified" | "any" | undefined;
+        readonly launchId?: string | undefined;
       } & CreditRequest,
     ) => Effect.Effect<FreshAutoSelectionResult>;
+    /** Associates a committed threadId/runId with an admitted fresh Auto launch. */
+    readonly attachAutoLaunchRun?: (input: FreshAutoAttachRunInput) => Effect.Effect<void>;
+    /** Reconciles a fresh Auto launch lifecycle transition idempotently. */
+    readonly reconcileAutoLaunch?: (input: FreshAutoReconcileInput) => Effect.Effect<void>;
+    /** Reconciles active Auto runs and releases stale unaccepted reservations after restart. */
+    readonly reconcileAutoRestart?: (
+      activeRuns: ReadonlyArray<FreshAutoRestartRun>,
+    ) => Effect.Effect<void>;
     /**
      * Read-only start-eligibility evaluation for fresh Auto launches sharing the exact same
      * candidate evaluation boundary as selectFreshAuto without mutating rotation state.
@@ -2734,7 +2748,98 @@ export const layer = Layer.effect(
       return { block, providers, recordedLimits };
     });
     const probedAt = yield* Ref.make(new Map<ProviderInstanceId, number>());
-    const freshAutoRotation = createFreshAutoRotationState();
+    const freshAutoLedger = new FreshAutoLaunchLedger();
+    const freshAutoLaunchLocks = yield* KeyedLock.make<string>();
+    const admitFreshAuto = (
+      input: Parameters<typeof buildFreshAutoInput>[0] & {
+        readonly launchId?: string | undefined;
+      },
+    ) => {
+      const runAdmit = Effect.gen(function* () {
+        if (input.launchId !== undefined) {
+          const bound = freshAutoLedger.getBound(input.launchId);
+          if (
+            bound !== undefined &&
+            bound.candidate !== undefined &&
+            bound.evaluation !== undefined
+          ) {
+            return {
+              status: "selected" as const,
+              selection: bound.selection,
+              candidate: bound.candidate,
+              evaluation: bound.evaluation,
+              ...(bound.degradedReason === undefined
+                ? {}
+                : { degradedReason: bound.degradedReason }),
+            };
+          }
+        }
+        const freshInput = yield* buildFreshAutoInput(input);
+        const admitted = freshAutoLedger.admit(freshInput, { launchId: input.launchId });
+        if (admitted.status === "no_eligible") {
+          return admitted;
+        }
+        if (admitted.candidate !== undefined && admitted.evaluation !== undefined) {
+          return {
+            status: "selected" as const,
+            selection: admitted.selection,
+            candidate: admitted.candidate,
+            evaluation: admitted.evaluation,
+            ...(admitted.degradedReason === undefined
+              ? {}
+              : { degradedReason: admitted.degradedReason }),
+          };
+        }
+        const evaluation = evaluateFreshAutoCandidates(freshInput);
+        const driver =
+          freshInput.providers.find(
+            (provider) => provider.instanceId === admitted.selection.instanceId,
+          )?.driver ?? ProviderDriverKind.make("codex");
+        const allowance = evaluation.allowances.accounts.find(
+          (account) => account.instanceId === admitted.selection.instanceId,
+        ) ?? {
+          instanceId: admitted.selection.instanceId,
+          driver,
+          model: admitted.selection.model,
+          entitlementKey: `${driver}:${admitted.selection.instanceId}`,
+          executable: true as const,
+          eligibility: "eligible" as const,
+          usableNow: true,
+          onCredits: false,
+          meterStatus: "unknown" as const,
+          windows: [],
+          minRemainingPercent: null,
+          blockers: [],
+          recovery: { kind: "ready" as const },
+        };
+        const candidate = evaluation.eligible.find(
+          (entry) => entry.instanceId === admitted.selection.instanceId,
+        ) ?? {
+          instanceId: admitted.selection.instanceId,
+          driver,
+          model: admitted.selection.model,
+          ...(admitted.selection.options === undefined
+            ? {}
+            : { options: admitted.selection.options }),
+          selection: admitted.selection,
+          allowance,
+          onCredits: false,
+          pendingMcpSignIns: [],
+        };
+        return {
+          status: "selected" as const,
+          selection: admitted.selection,
+          candidate,
+          evaluation,
+          ...(admitted.degradedReason === undefined
+            ? {}
+            : { degradedReason: admitted.degradedReason }),
+        };
+      });
+      return input.launchId === undefined
+        ? runAdmit
+        : freshAutoLaunchLocks.withLock(input.launchId, runAdmit);
+    };
     const buildFreshAutoInput = Effect.fn("AccountRouting.buildFreshAutoInput")(function* (input: {
       readonly selection?: ModelSelection | undefined;
       readonly projectId: ProjectId;
@@ -2758,6 +2863,8 @@ export const layer = Layer.effect(
         mode: input.discoverMcpSignIns === true ? "discover" : "loaded",
       });
       const creditAccess = yield* readCreditAccess(settings, providers, input.requesterThreadId);
+      freshAutoLedger.pruneStaleAdmitted(nowMs);
+      freshAutoLedger.reconcileUsageReadings(providers);
       return {
         ...(input.selection === undefined ? {} : { selection: input.selection }),
         projectId: input.projectId,
@@ -3253,7 +3360,7 @@ export const layer = Layer.effect(
           const hasExclusions =
             input.excludedInstanceIds !== undefined && input.excludedInstanceIds.length > 0;
           if (input.selection.quotaAwareAuto === true) {
-            const freshInput = yield* buildFreshAutoInput({
+            const picked = yield* admitFreshAuto({
               selection: input.selection,
               projectId: input.projectId,
               scheduled: input.scheduled,
@@ -3264,8 +3371,8 @@ export const layer = Layer.effect(
                 : {}),
               discoverMcpSignIns: input.discoverMcpSignIns,
               requesterThreadId: input.requesterThreadId,
+              ...(input.launchId === undefined ? {} : { launchId: input.launchId }),
             });
-            const picked = selectFreshAutoCandidate(freshInput, freshAutoRotation);
             if (picked.status === "no_eligible") return stay;
             return {
               selection: picked.selection,
@@ -3476,8 +3583,7 @@ export const layer = Layer.effect(
       ),
       selectFreshAuto: Effect.fn("AccountRouting.selectFreshAuto")(
         function* (input) {
-          const freshInput = yield* buildFreshAutoInput(input);
-          return selectFreshAutoCandidate(freshInput, freshAutoRotation);
+          return yield* admitFreshAuto(input);
         },
         (effect) =>
           effect.pipe(
@@ -3516,6 +3622,20 @@ export const layer = Layer.effect(
               }),
             ),
           ),
+      ),
+      attachAutoLaunchRun: Effect.fn("AccountRouting.attachAutoLaunchRun")(function* (input) {
+        const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+        freshAutoLedger.attachRun({ ...input, nowMs });
+      }),
+      reconcileAutoLaunch: Effect.fn("AccountRouting.reconcileAutoLaunch")(function* (input) {
+        const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+        freshAutoLedger.reconcile({ ...input, nowMs });
+      }),
+      reconcileAutoRestart: Effect.fn("AccountRouting.reconcileAutoRestart")(
+        function* (activeRuns) {
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          freshAutoLedger.reconcileRestart(activeRuns, nowMs);
+        },
       ),
       checkFreshAutoEligibility: Effect.fn("AccountRouting.checkFreshAutoEligibility")(
         function* (input) {

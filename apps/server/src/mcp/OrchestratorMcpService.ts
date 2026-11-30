@@ -4243,6 +4243,7 @@ const make = Effect.gen(function* () {
                 background: true,
                 discoverMcpSignIns: false,
                 requesterThreadId: parent.thread.id,
+                launchId: commandId,
                 ...(input.routing !== undefined ? { routingConstraints: input.routing } : {}),
               };
               const parentDriver = providers.find(
@@ -5056,6 +5057,7 @@ const make = Effect.gen(function* () {
                       background: true,
                       discoverMcpSignIns: false,
                       requesterThreadId: parent.thread.id,
+                      launchId: commandId,
                     });
                     if (selected.status === "no_eligible") {
                       const until =

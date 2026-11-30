@@ -2197,6 +2197,16 @@ export const layer: Layer.Layer<
         if (!(yield* isCurrentAttemptInStatus("starting"))) return false;
 
         failoverState.triedInstanceIds.add(activeRun.providerInstanceId);
+        yield* Effect.suspend(() =>
+          accountRouting.value.reconcileAutoLaunch === undefined
+            ? Effect.void
+            : accountRouting.value.reconcileAutoLaunch({
+                runId: run.id,
+                threadId: projection.thread.id,
+                outcome: "superseded_failover",
+              }),
+        ).pipe(Effect.ignoreCause);
+        const failoverLaunchId = `presend-failover:${run.id}:${failoverState.failoverRetries + 1}`;
         const route = yield* Effect.suspend(() =>
           accountRouting.value.failoverLaunch({
             selection: activeRun.modelSelection,
@@ -2205,6 +2215,7 @@ export const layer: Layer.Layer<
             background: true,
             excludedInstanceIds: [...failoverState.triedInstanceIds],
             discoverMcpSignIns: false,
+            launchId: failoverLaunchId,
           }),
         ).pipe(
           catchNonInterrupt((cause) =>
@@ -3717,6 +3728,19 @@ export const layer: Layer.Layer<
             // Failed delivery bookkeeping must not stop live ingestion.
             accepted: Effect.forEach(
               [
+                ...(Option.isSome(accountRouting) && activeRun.modelSelection.autoAccount === true
+                  ? [
+                      Effect.suspend(() =>
+                        accountRouting.value.reconcileAutoLaunch === undefined
+                          ? Effect.void
+                          : accountRouting.value.reconcileAutoLaunch({
+                              runId: run.id,
+                              threadId: projection.thread.id,
+                              outcome: "accepted",
+                            }),
+                      ).pipe(Effect.ignoreCause),
+                    ]
+                  : []),
                 delivery.delivered,
                 ...(sideChatContext === "" ||
                 sideChatHandoff === undefined ||
@@ -3742,8 +3766,29 @@ export const layer: Layer.Layer<
               { discard: true },
             ),
             // Clear pending handoff markers for a prompt never sent so the next turn retains the native session.
-            notAccepted: (error) =>
-              error === undefined || refusedBeforePrompt(error) ? unsent : Effect.void,
+            notAccepted: (error) => {
+              const reconcileEffect =
+                Option.isSome(accountRouting) && activeRun.modelSelection.autoAccount === true
+                  ? Effect.suspend(() =>
+                      accountRouting.value.reconcileAutoLaunch === undefined
+                        ? Effect.void
+                        : accountRouting.value.reconcileAutoLaunch({
+                            runId: run.id,
+                            threadId: projection.thread.id,
+                            outcome:
+                              error === undefined
+                                ? "cancelled"
+                                : refusedBeforePrompt(error)
+                                  ? "failed_start"
+                                  : "uncertain_acceptance",
+                          }),
+                    ).pipe(Effect.ignoreCause)
+                  : Effect.void;
+              return Effect.andThen(
+                reconcileEffect,
+                error === undefined || refusedBeforePrompt(error) ? unsent : Effect.void,
+              );
+            },
           } satisfies RunExecutionService.RunExecutionServiceV2PreparedTurn;
         },
         Effect.mapError((cause) =>
@@ -3875,6 +3920,22 @@ export const layer: Layer.Layer<
               }),
             ),
           );
+        if (Option.isSome(accountRouting) && run.modelSelection.autoAccount === true) {
+          yield* Effect.suspend(() =>
+            accountRouting.value.reconcileAutoLaunch === undefined
+              ? Effect.void
+              : accountRouting.value.reconcileAutoLaunch({
+                  runId: run.id,
+                  threadId: projection.thread.id,
+                  outcome: "accepted",
+                  adopted: {
+                    driver: providerThread.driver,
+                    selection: run.modelSelection,
+                    isNativeSubagent: false,
+                  },
+                }),
+          ).pipe(Effect.ignoreCause);
+        }
         const runControls = makeRunControls({
           threadId: projection.thread.id,
           runId: run.id,

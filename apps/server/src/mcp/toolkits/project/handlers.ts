@@ -624,6 +624,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             projectId,
             background: true,
             discoverMcpSignIns: false,
+            launchId: commandId,
           });
           if (selected.status === "no_eligible") {
             const until =

@@ -985,6 +985,7 @@ const make = Effect.gen(function* () {
           ...(background && !input.scheduled ? { background: true } : {}),
           discoverMcpSignIns: false,
           requesterThreadId: input.threadId,
+          launchId: command.commandId,
           ...(input.routingConstraints !== undefined
             ? { routingConstraints: input.routingConstraints }
             : {}),
@@ -1226,9 +1227,52 @@ const make = Effect.gen(function* () {
       const selected = instance ? evidenceKey(instance) : null;
       yield* recorder.route(selected, boundedCandidates(observations, selected));
     }
-    yield* ensureCommandTranscripts(command);
-    yield* assertDispatchTargetEnabled(command);
-    const result = yield* orchestrator.dispatch(command);
+    const freshAutoBoundLaunchId =
+      (command.type === "message.dispatch" || command.type === "delegated_task.request") &&
+      command.launchAlreadyRouted === true &&
+      Option.isSome(accountRouting)
+        ? command.commandId
+        : undefined;
+    const releaseOnPreCommitFailure = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      freshAutoBoundLaunchId === undefined || Option.isNone(accountRouting)
+        ? effect
+        : effect.pipe(
+            Effect.onError(() =>
+              Effect.suspend(() =>
+                accountRouting.value.reconcileAutoLaunch === undefined
+                  ? Effect.void
+                  : accountRouting.value.reconcileAutoLaunch({
+                      launchId: freshAutoBoundLaunchId,
+                      outcome: "failed_start",
+                    }),
+              ).pipe(Effect.ignoreCause),
+            ),
+          );
+    yield* releaseOnPreCommitFailure(ensureCommandTranscripts(command));
+    yield* releaseOnPreCommitFailure(assertDispatchTargetEnabled(command));
+    const result = yield* releaseOnPreCommitFailure(orchestrator.dispatch(command));
+    if (freshAutoBoundLaunchId !== undefined && Option.isSome(accountRouting)) {
+      let boundRunId: RunId | undefined = undefined;
+      let boundThreadId: ThreadId | undefined = undefined;
+      for (const stored of result.storedEvents) {
+        if (stored.event.type === "run.created") {
+          boundRunId = stored.event.payload.id;
+          boundThreadId = stored.event.payload.threadId;
+          break;
+        }
+      }
+      if (boundRunId !== undefined || boundThreadId !== undefined) {
+        yield* Effect.suspend(() =>
+          accountRouting.value.attachAutoLaunchRun === undefined
+            ? Effect.void
+            : accountRouting.value.attachAutoLaunchRun({
+                launchId: freshAutoBoundLaunchId,
+                ...(boundThreadId === undefined ? {} : { threadId: boundThreadId }),
+                ...(boundRunId === undefined ? {} : { runId: boundRunId }),
+              }),
+        ).pipe(Effect.ignoreCause);
+      }
+    }
     if (recorder && result.replayed !== true) yield* recorder.committed(result.storedEvents);
     return result;
   });

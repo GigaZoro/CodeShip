@@ -1,3 +1,8 @@
+## 2026-11-30 — Bind Auto launches at dispatch with lifecycle reconciliation
+
+- Fresh Auto launches are now bound once per logical launch at dispatch time on the destination server, spreading burst concurrent starts evenly across eligible providers and accounts without double-charging duplicate retries or native subagents.
+- Failed starts, cancellations, and pre-send failovers release their reservation once, uncertain provider acceptances stay pinned to their bound owner so retries return to that owner once, late usage readings reconcile cleanly, and server restart adoption hydrates active Auto runs idempotently.
+
 ## 2026-11-30 — The repo cap counts landing units, not chats
 
 - An implementation chat delegated with `delegate_task` from a chat that already holds a repository slot now shares that slot instead of taking its own, for up to 3 such children; a 4th child takes a slot of its own. A chat and its sharing children count as one landing unit in `orchestrator_capabilities`' `activeImplementationThreadsByRepo`, and memory admission still applies to each child.
