@@ -727,9 +727,10 @@ export function repositoryCheckTasks(root = workspaceRoot): Record<string, Cache
       : false,
   });
   const knipCached = !knipReadsUntrackedIgnores(root);
-  // Every landing edits the release notes, which the web app imports `?raw`. knip has no Markdown
-  // compiler, so their text and even their presence never change its result.
-  const knip = (args: string) => check(`knip ${args}`, knipCached, ["!docs/release-notes.md"]);
+  // Every landing adds a release note. knip has no Markdown compiler, so neither the notes' text nor
+  // their presence changes its result.
+  const releaseNotes = ["!docs/release-notes.md", "!docs/release-notes.d/**"];
+  const knip = (args: string) => check(`knip ${args}`, knipCached, releaseNotes);
   const workspaces = KNIP_EXPORT_WORKSPACES.map((workspace) => `--workspace ${workspace}`);
   return {
     "licenses:check": check("node scripts/check-third-party-licenses.ts", true),

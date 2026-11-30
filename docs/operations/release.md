@@ -182,33 +182,38 @@ Main also prepares the macOS Codex metadata package in a separate workflow. A re
 
 ### Release notes for every shipment
 
-Before shipping any change to `main`, prepend an entry to
-[`docs/release-notes.md`](../release-notes.md) in the same commit or delivery. Use
-`## YYYY-MM-DD — Short title`, followed by concise bullets describing what changed
-for users. Include fixes, maintenance, and documentation-only shipments; use a new
-title when shipping several times on one day. Preserve previous entries unchanged. Entries
-stay newest first by date. A rebase or merge keeps that order by itself: `.gitattributes` gives
-the file a merge driver, which `vp i` configures and the landing turn passes to its rebase, that
-puts one side's new entries into the other side's notes when only that other side edited,
-retitled, removed or reordered existing entries. Each entry the driver inserts goes between the
-entries around it on its own side, in date order, and the incoming side's entries go above the other side's of the
-same date where the entries around them allow either order. Landings on main keep every entry word
-for word, so a branch can still reword its own entry in a later commit. The driver leaves the file
-to git's text merge, which can conflict, when both sides changed existing entries, when the entries
-around a new entry leave it no place, when both sides added one heading with different text or one
-entry while one of them also rewrote or removed an existing entry, or when a new entry shares its
-title or text with an entry only the other side added or changed: that can be one shipment under
-two dates. The check matches earlier entries by content, so a shipment may also move one back into
-date order.
+Every change shipped to `main` adds a fragment, `docs/release-notes.d/<YYYY-MM-DD>-<slug>.md`, in
+the same delivery, including fixes, maintenance, and documentation-only shipments. The slug uses
+lowercase letters, digits and hyphens. The fragment holds one entry, whose date matches the file's
+name and whose title no other entry of that date uses:
 
-The web and desktop header's Release notes dialog bundles this history with the
-client, so an older install never presents newer changes as already installed.
+```md
+## YYYY-MM-DD — Short title
+
+- What changed for users.
+```
+
+A shipment does not edit [`docs/release-notes.md`](../release-notes.md) or another change's
+fragment, so landings and the upstream sync never conflict over notes. Entries already on `main`
+stay word for word.
+
+The notes people read are that file with the fragments compiled in, newest date first. Within a
+date, fragments come first, in file name order. `.github/scripts/release-notes.cjs` compiles them
+where they are read: the web build bundles the result into the Release notes dialog, so an older
+install never presents newer changes as already installed, and fork release preflight and the
+GitHub release body compile the released commit. Neither a landing nor a release writes the result
+back: that would put an edit of the shared file into every push, or move `main` under the lander
+that holds the turn. The upstream sync alone moves fragments into the file
+(`node scripts/upstream-sync.ts notes`, through `release-notes.cjs compile <base-ref>`), which
+keeps the folder small. It moves only fragments its base already holds, and the check accepts an
+edit of the file only for those.
+
 `vp run check:changed` compares notes against the branch base, a push to `main` runs the same
 check against the remote's `main` (`.vite-hooks/pre-push`, which also requires a check:changed
-pass for the pushed tree), and fork release preflight rejects a
-push without new notes before building installers. The GitHub
-release uses the same notes, adding all entries since the previous published release
-when several pushes were combined. Rebuilding the same source uses its latest entry.
+pass for the pushed tree), and fork release preflight rejects a push without a new fragment before
+building installers. The GitHub release uses the same notes, adding all entries since the previous
+published release when several pushes were combined. Rebuilding the same source uses its newest
+entry.
 
 ## Landing metrics
 

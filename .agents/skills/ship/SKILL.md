@@ -22,7 +22,7 @@ On a resumed handoff with a confirmed landing SHA, start at step 6. Use the reco
 
 - Read the diff. Stage paths by name, never `git add -A`.
 - Leave out plans, scratch files, screenshots, logs, `.env`, `.t3/`, and secrets. Move untracked files you cannot place out of the worktree, to your scratchpad, and name them in your report. The push gate accepts only the tree `check:changed` checked, and that tree includes untracked files.
-- Prepend a dated entry to `docs/release-notes.md` (`## YYYY-MM-DD — Title`, then user-facing bullets), even for docs or maintenance. See [Release notes](../../../docs/operations/release.md#release-notes-for-every-shipment).
+- Add a release note fragment, `docs/release-notes.d/<YYYY-MM-DD>-<slug>.md` (`## YYYY-MM-DD — Title`, then user-facing bullets), even for docs or maintenance. Leave `docs/release-notes.md` unchanged. See [Release notes](../../../docs/operations/release.md#release-notes-for-every-shipment).
 
 ## 3. Pre-check
 
@@ -85,7 +85,7 @@ Report the landed SHA and title, the requested checks and their observed results
 
 Grouped work, a Story with several Tasks, lands as one linear stack from one integrator chat, never through a shared feature branch. A feature branch adds lease and hook surface, loses the release worktree's ancestry when squashed, and saves no checks. `land` pushes the whole stack in one fast-forward (`landing-turn.land.test.cjs`, "a stack of three commits").
 
-- **One commit per Task.** Each Task's commit carries its own dated entry in `docs/release-notes.md` and `AB#<id>` in its subject, so each Task's change and SHA stand alone.
+- **One commit per Task.** Each Task's commit carries its own release note fragment and `AB#<id>` in its subject, so each Task's change and SHA stand alone.
 - **Children only commit.** A delegated child commits its Task on its own branch and never lands it. The integrator cherry-picks the children's commits in Predecessor order, so each builds on the Tasks it needs.
 - **Test between Tasks, check once.** After each cherry-pick, run the targeted tests for that Task (`vp test run <files>`). Run `vp run check:changed` and `land` (step 5) once, for the whole stack.
 - **Drop a Task that fails twice.** When a Task's commit fails its tests or checks a second time, drop it from the stack (`git rebase --onto <commit>^ <commit>`), and drop the Tasks that name it as their Predecessor with it. Set each dropped Task back to New with the failure: `node ~/.agents/tools/long-term-fix.mjs set <id> New --comment "<failure>"`. Land the rest.

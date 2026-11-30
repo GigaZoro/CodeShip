@@ -14,7 +14,6 @@ const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-h
 const { failedChecksOf, startLandingRecord } = require("./landing-record.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
 const { STOP_TREE_MS, endGroup, probeGroup, spawnChild, spawnTree } = require("./process-tree.cjs");
-const { MERGE_DRIVER_CONFIG, notesMergeProblem } = require("./release-notes.cjs");
 const {
   dispatchWindowsCheck,
   prePushWindowsCheckPlan,
@@ -1652,10 +1651,10 @@ async function rebaseOnto(
   let args = ["rebase", base];
   for (;;) {
     try {
-      // Main gains release notes and tool text while a lander waits; the drivers merge them, whatever git config says.
+      // Main gains tool text while a lander waits; the driver merges it, whatever git config says.
       await gitAsync(cwd, args, {
         // Without autostash the rebase refuses a dirty worktree, so undoing it below cannot lose an edit.
-        config: [...MERGE_DRIVER_CONFIG, ...BUDGET_MERGE_CONFIG, ["rebase.autoStash", "false"]],
+        config: [...BUDGET_MERGE_CONFIG, ["rebase.autoStash", "false"]],
         env: { GIT_EDITOR: "true" },
         signal,
         trackChild,
@@ -2762,9 +2761,6 @@ function checkLocalWorktree(cwd) {
   // `status` does not list edits to files marked assume-unchanged or skip-worktree, which the checks would read.
   const marked = markedFiles(cwd);
   if (marked.length > 0) return { status: "marked-files", files: marked };
-  // Found before the wait, not after a rebase that breaks the notes and checks that fail on them.
-  const problem = notesMergeProblem(cwd);
-  if (problem) throw new Error(problem);
   return null;
 }
 
@@ -3501,8 +3497,6 @@ async function runLanding(
             tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
             worktreeLock.updateHead(tip);
             noteHead();
-            const problemAfterRebase = notesMergeProblem(cwd);
-            if (problemAfterRebase) throw new Error(problemAfterRebase);
             const scriptsChanged = git(cwd, [
               "diff",
               "--name-only",
@@ -3709,7 +3703,6 @@ async function runLanding(
                     trackChild: checkoutContext.trackChild,
                   });
                   if (specSignal.aborted || checkHeadDrift()) return false;
-                  if (notesMergeProblem(directory)) return false;
                   const specTip = git(directory, ["rev-parse", "HEAD"]).stdout;
                   task.specTree = git(directory, ["rev-parse", "HEAD^{tree}"]).stdout;
                   if (specSignal.aborted || checkHeadDrift()) return false;

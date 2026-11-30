@@ -82,12 +82,8 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["stop", "group"], 2, "usage: process-tree.cjs anchor <spec> | stop <group>"],
   ],
   "../.github/scripts/release-notes.cjs": [
-    [["configure", UNREAD], 1, "Usage: node .github/scripts/release-notes.cjs check|render"],
-    [
-      ["merge", "base", "ours", "theirs", UNREAD],
-      1,
-      "Usage: node .github/scripts/release-notes.cjs check|render",
-    ],
+    [["compile", "HEAD", UNREAD], 1, "Usage: node .github/scripts/release-notes.cjs check|render"],
+    [["compile"], 1, "Usage: node .github/scripts/release-notes.cjs check|render"],
   ],
   "../.github/scripts/windows-check.cjs": [
     [["HEAD", UNREAD], 2, "usage: windows-check.cjs <commit>"],
@@ -205,10 +201,10 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["statev2.sqlite", "2026-11-25", UNREAD], 1, wakeUsageUsage],
     [["statev2.sqlite"], 1, wakeUsageUsage],
   ],
-  "./upstream-sync.ts": ["begin", "status", "land", "check"].map((command) => [
+  "./upstream-sync.ts": ["begin", "notes", "status", "land", "check"].map((command) => [
     [command, UNREAD],
     2,
-    "Usage: node scripts/upstream-sync.ts begin | status | land | check",
+    "Usage: node scripts/upstream-sync.ts begin | notes | status | land | check",
   ]),
 };
 

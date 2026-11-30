@@ -2,7 +2,7 @@ import { ChevronLeftIcon, ChevronRightIcon, NotebookTextIcon } from "lucide-reac
 import { useState } from "react";
 import { t } from "~/i18n";
 
-import releaseNotes from "../../../../docs/release-notes.md?raw";
+import releaseNotes from "virtual:release-notes";
 import ChatMarkdown from "./ChatMarkdown";
 import { Button } from "./ui/button";
 import {

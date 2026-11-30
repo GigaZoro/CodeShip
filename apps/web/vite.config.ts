@@ -24,6 +24,7 @@ import {
   shippedThirdPartyLicenses,
   thirdPartyLicensesPlugin,
 } from "../../scripts/lib/third-party-licenses";
+import { releaseNotesPlugin } from "./vite/releaseNotes";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
 
@@ -280,6 +281,7 @@ export default defineConfig(() => {
     plugins: [
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
+      releaseNotesPlugin(),
       builtDev
         ? undefined
         : thirdPartyLicensesPlugin(

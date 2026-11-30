@@ -1,14 +1,21 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalConsole:off - A maintainer script over git.
 // The weekly upstream sync's bounds; automations/upstream-sync.md says when to run each command.
-// Run inside the sync worktree: begin | status | land print one JSON line; check runs check:changed
-// and records its pass for the commit `land` pushes.
+// Run inside the sync worktree: begin | notes | status | land print one JSON line; check runs
+// check:changed and records its pass for the commit `land` pushes.
 import * as NodeChildProcess from "node:child_process";
-import { begin, checkCommand, land, recordCheck, status } from "./lib/upstream-sync.ts";
+import {
+  begin,
+  checkCommand,
+  land,
+  recordCheck,
+  status,
+  writeReleaseNote,
+} from "./lib/upstream-sync.ts";
 
 const [command = "", ...unread] = process.argv.slice(2);
 // No command takes an argument: one it would not read, such as a mistyped flag, must not start a merge or a push.
-if (!["begin", "status", "land", "check"].includes(command) || unread.length > 0) {
-  console.error("Usage: node scripts/upstream-sync.ts begin | status | land | check");
+if (!["begin", "notes", "status", "land", "check"].includes(command) || unread.length > 0) {
+  console.error("Usage: node scripts/upstream-sync.ts begin | notes | status | land | check");
   process.exit(2);
 }
 const now = new Date();
@@ -22,8 +29,10 @@ if (command === "check") {
 const result =
   command === "begin"
     ? begin(process.cwd(), now)
-    : command === "status"
-      ? status(process.cwd(), now)
-      : await land(process.cwd(), now);
+    : command === "notes"
+      ? writeReleaseNote(process.cwd(), now)
+      : command === "status"
+        ? status(process.cwd(), now)
+        : await land(process.cwd(), now);
 console.log(JSON.stringify(result));
 if ("releaseConfirmed" in result && result.releaseConfirmed === false) process.exitCode = 1;

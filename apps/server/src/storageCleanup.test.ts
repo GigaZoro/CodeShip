@@ -1446,7 +1446,6 @@ describe("owned setup output", () => {
     "an ignored override on repeat",
     "a committed lock change",
     "two in-place reruns",
-    "a failed configure followed by recovery",
     "an interrupted install followed by two reruns",
     "an unrelated source edit on repeat",
     "a build cache added after setup",
@@ -1478,7 +1477,6 @@ describe("owned setup output", () => {
       "a locked installed file during release",
       "an edited dependency file",
       "a dirty install input",
-      "a failed configure followed by recovery",
       "a build cache added after setup",
     ];
     describe.skipIf(isWindowsHost)("POSIX", () => {
@@ -1541,15 +1539,6 @@ describe("owned setup output", () => {
             "packages:\n  - apps/*\n",
           );
           yield* fs.writeFileString(NodePath.join(repo, "pnpm-lock.yaml"), "lockfileVersion: 9\n");
-          const configureFailure = scenario === "a failed configure followed by recovery";
-          if (configureFailure) {
-            const scripts = NodePath.join(repo, ".github/scripts");
-            yield* fs.makeDirectory(scripts, { recursive: true });
-            yield* fs.writeFileString(
-              NodePath.join(scripts, "release-notes.cjs"),
-              "if (process.env.T3_TEST_FAIL_CONFIGURE) process.exit(19);\n",
-            );
-          }
           for (const file of [
             "t3.json",
             "scripts/setup-worktree.ts",
@@ -1679,11 +1668,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             yield* fs.readFileString(NodePath.join(worktree, "t3.json")),
           ).scripts[0].command;
           expect(setupCommand).toBe("node scripts/setup-worktree.ts");
-          const runSetup = (
-            repeat = false,
-            cwd = worktree,
-            attempt?: "interrupt" | "fail configure",
-          ) =>
+          const runSetup = (repeat = false, cwd = worktree, attempt?: "interrupt") =>
             Effect.promise(
               () =>
                 new Promise<{ success: boolean; output: string }>((resolve) => {
@@ -1701,7 +1686,6 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
                       env: {
                         ...env,
                         T3_TEST_REJECT_INSTALL: repeat ? "1" : "",
-                        T3_TEST_FAIL_CONFIGURE: attempt === "fail configure" ? "1" : "",
                       },
                     },
                     (error, stdout, stderr) =>
@@ -1790,14 +1774,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             yield* fs.makeDirectory(NodePath.join(worktree, ".t3/setup-owner-2147483647"));
             yield* Effect.promise(() => NodeFSP.writeFile(claimStream, "preserve"));
           }
-          if (configureFailure) {
-            const failedSetup = yield* runSetup(false, worktree, "fail configure");
-            expect(failedSetup.success).toBe(false);
-            expect(yield* fs.exists(failed)).toBe(true);
-            expect(yield* fs.exists(done)).toBe(false);
-            expect(yield* fs.exists(proof)).toBe(true);
-          }
-          const setup = yield* runSetup(configureFailure);
+          const setup = yield* runSetup();
           expect(setup.success, setup.output).toBe(!race);
           if (existingStage || interruptedInstall)
             expect(setup.output).toContain(
@@ -1809,12 +1786,6 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             expect(setup.output).not.toContain("-EncodedCommand");
           }
           expect(yield* fs.exists(done)).toBe(!race);
-          if (configureFailure) {
-            expect(yield* fs.exists(failed)).toBe(false);
-            expect(yield* fs.readFileString(installLog)).toBe(
-              isWindowsHost ? "stage\n" : "install\n",
-            );
-          }
           const inPlace =
             existingStage ||
             outsidePnpmfile ||
@@ -2115,7 +2086,6 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             return;
           }
           const released =
-            configureFailure ||
             scenario === "standard setup only" ||
             scenario === "a dead setup owner" ||
             scenario === "a build cache added after setup" ||

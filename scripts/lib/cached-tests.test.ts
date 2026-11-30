@@ -2049,8 +2049,9 @@ describe("repositoryCheckTasks", () => {
           const { "knip:check:files": files } = repositoryCheckTasks(${JSON.stringify(directory)});
           export default { run: { tasks: { "knip:check:files": files } } };`,
       );
-      write("src/index.ts", 'export { default } from "../docs/release-notes.md?raw";\n');
+      write("src/index.ts", "export default 1;\n");
       write("docs/release-notes.md", "## First\n");
+      write("docs/release-notes.d/2026-11-01-first.md", "## First fragment\n");
       write("node_modules/.pnpm/lock.yaml", "lockfileVersion: '9.0'\n");
       git("init", "-q");
       git("add", ".");
@@ -2060,7 +2061,9 @@ describe("repositoryCheckTasks", () => {
       expect(first.status, first.stdout + first.stderr).toBe(0);
 
       write("docs/release-notes.md", "## Second\n\n## First\n");
-      git("commit", "-q", "-am", "an unrelated commit on main");
+      write("docs/release-notes.d/2026-11-02-second.md", "## Second fragment\n");
+      git("add", "docs");
+      git("commit", "-q", "-m", "an unrelated commit on main");
       const rebased = knip();
       expect(rebased.status, rebased.stdout + rebased.stderr).toBe(0);
       expect(rebased.stdout + rebased.stderr).toContain("cache hit");
