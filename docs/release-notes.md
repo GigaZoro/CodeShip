@@ -1,3 +1,7 @@
+## 2026-11-30 — Windows landings survive a briefly held lock file and git 2.43
+
+- For people who work on T3.CodeShip: on Windows, a landing crashed with `EPERM` when something such as a virus scan held its lock file open at the moment it replaced it. It now retries that replacement for up to 2 seconds. The hook tests no longer expect `git checkout -b` to be refused on a git, such as 2.43, that never tells the hook about a branch switch; the landing still notices the switch.
+
 ## 2026-11-30 — A parent chat shows its running child chats
 
 - A chat whose child chats still work (subagents, chats it launched, run forks and work delegated to a linked machine) now shows **↳ N running** in its sidebar row on web and desktop and in the mobile thread list, so a quiet parent no longer looks finished while its children work.

@@ -399,6 +399,39 @@ done
   return { ...env, cloneGated, commitChange, readMainPushes };
 }
 
+let symrefUpdatesReported;
+/**
+ * Whether this git passes symbolic-ref updates (HEAD moving to another branch) to the reference-transaction hook.
+ * Git 2.43 passes only the new branch's ref, so no hook can refuse `git checkout -b` there.
+ */
+function gitReportsSymrefUpdates() {
+  if (symrefUpdatesReported !== undefined) return symrefUpdatesReported;
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "landing-turn-symref-"));
+  try {
+    const run = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" });
+    run("init", "-q", "-b", "main");
+    run(
+      "-c",
+      "user.name=probe",
+      "-c",
+      "user.email=probe@example.invalid",
+      "commit",
+      "-q",
+      "--allow-empty",
+      "-m",
+      "base",
+    );
+    const seen = path.join(repo, "seen.txt");
+    const hook = path.join(repo, ".git", "hooks", "reference-transaction");
+    fs.writeFileSync(hook, `#!/bin/sh\ncat >> "${seen.replaceAll("\\", "/")}"\n`, { mode: 0o755 });
+    run("checkout", "-q", "-b", "probe");
+    symrefUpdatesReported = / HEAD$/m.test(fs.readFileSync(seen, "utf8"));
+    return symrefUpdatesReported;
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+}
+
 /** A lander clone whose second commit removes the `gone` package, for tests of kept warm checkouts. */
 function checkoutFixture() {
   const { root, origin, git, clone, commit } = setup();
@@ -432,6 +465,7 @@ function checkoutFixture() {
 
 module.exports = {
   checkoutFixture,
+  gitReportsSymrefUpdates,
   QUEUE_PREFIX,
   ELSEWHERE,
   ZERO,
