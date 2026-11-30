@@ -52,6 +52,10 @@ const EMPTY_THREAD_LINK_TITLES_ATOM = Atom.make<ReadonlyMap<string, string>>(new
   Atom.withLabel("mobile-thread-link-titles:empty"),
 );
 
+const EMPTY_THREAD_TITLE_ATOM = Atom.make<string | null>(null).pipe(
+  Atom.withLabel("mobile-thread-title:empty"),
+);
+
 const decodeThreadKey = Schema.decodeUnknownSync(Schema.Tuple([EnvironmentId, ThreadId]));
 const threadKey = (ref: ScopedThreadRef) => JSON.stringify([ref.environmentId, ref.threadId]);
 
@@ -184,6 +188,11 @@ export function useNavigationThreadShells(): ReadonlyArray<EnvironmentThreadShel
 
 export function useProject(ref: ScopedProjectRef | null): EnvironmentProject | null {
   return useAtomValue(ref === null ? EMPTY_PROJECT_ATOM : environmentProjects.projectAtom(ref));
+}
+
+/** The thread's title, or null while this client has no shell for it. */
+export function useThreadTitle(ref: ScopedThreadRef | null): string | null {
+  return useAtomValue(ref === null ? EMPTY_THREAD_TITLE_ATOM : threadTitleAtom(threadKey(ref)));
 }
 
 export function useThreadShell(ref: ScopedThreadRef | null): EnvironmentThreadShell | null {

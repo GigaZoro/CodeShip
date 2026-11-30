@@ -16,6 +16,7 @@ import {
   type ThreadStatusTone,
 } from "@t3tools/client-runtime/state/thread-status";
 import { useAtomValue } from "@effect/atom-react";
+import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { threadTagPickerTargetAtom } from "./ThreadTagPicker";
 import { orchestrationEnvironment } from "../../state/orchestration";
@@ -54,7 +55,7 @@ import type { SnoozePresetSetting, StatusColors } from "@t3tools/contracts/setti
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import type { MenuAction } from "@react-native-menu/menu";
-import { useNavigation } from "@react-navigation/native";
+import { StackActions, useNavigation } from "@react-navigation/native";
 import {
   memo,
   useCallback,
@@ -85,7 +86,7 @@ import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { copyThreadReference } from "../../lib/copyThreadReference";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { useEnvironmentScope } from "../../state/session";
-import { useThreadShell } from "../../state/entities";
+import { useThreadShell, useThreadTitle } from "../../state/entities";
 import { useThreadFolderNames } from "../../state/thread-folders";
 import {
   environmentSupportsThreadFolders,
@@ -1277,6 +1278,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const blockedTags = useAtomValue(serverEnvironment.blockedThreadTagsAtom(thread.environmentId));
   const tags = thread.source.tags;
   const navigation = useNavigation();
+  const parentRef = chatParentRef(thread);
+  const hasLoadedParent = useThreadTitle(parentRef) !== null;
   const handleRegenerateTitle = useCallback(
     () => onRegenerateThreadTitle(thread),
     [onRegenerateThreadTitle, thread],
@@ -1601,6 +1604,17 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       if (nativeEvent.event === "copy-thread-id") {
         copyTextWithHaptic(thread.id, { target: "thread-id" });
       }
+      if (nativeEvent.event === "go-to-parent") {
+        const parent = chatParentRef(thread);
+        if (parent !== null) {
+          navigation.dispatch(
+            StackActions.push("Thread", {
+              environmentId: parent.environmentId,
+              threadId: parent.threadId,
+            }),
+          );
+        }
+      }
       if (nativeEvent.event === "show-running-work") {
         navigation.navigate("ThreadBackgroundWork", {
           environmentId: thread.environmentId,
@@ -1746,6 +1760,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const readOnlyMenuActions: MenuAction[] = [
     ...(holdsWork
       ? [{ id: "show-running-work", title: t("Show running work"), image: "list.bullet" }]
+      : []),
+    ...(hasLoadedParent
+      ? [{ id: "go-to-parent", title: t("Go to parent chat"), image: "arrow.turn.left.up" }]
       : []),
     { id: "copy-thread", title: t("Copy thread"), image: "text.bubble" },
     { id: "copy-thread-id", title: t("Copy thread ID"), image: "doc.on.doc" },

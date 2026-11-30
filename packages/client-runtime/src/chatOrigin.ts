@@ -1,50 +1,79 @@
-import type { ScheduledTaskId, ThreadId } from "@t3tools/contracts";
+import { scopeThreadRef } from "./environment/scoped.ts";
+import type { ScheduledTaskId, ScopedThreadRef } from "@t3tools/contracts";
 import { t } from "@t3tools/shared/i18n";
 
 import type { EnvironmentThreadShell } from "./state/models.ts";
 
 export type ChatOrigin =
-  | { readonly kind: "parent"; readonly parentThreadId: ThreadId }
-  | { readonly kind: "scheduled"; readonly scheduledTaskId: ScheduledTaskId | null };
+  | { readonly kind: "parent"; readonly parentRef: ScopedThreadRef }
+  | { readonly kind: "scheduled"; readonly scheduledTaskId: ScheduledTaskId };
 
 type ChatOriginSource = Pick<
   EnvironmentThreadShell,
-  "id" | "launchedFrom" | "forkedFrom" | "scheduledTaskId"
+  "environmentId" | "id" | "delegatedFrom" | "launchedFrom" | "forkedFrom" | "scheduledTaskId"
 >;
 
-/** The chat this one was launched or forked from, in the same environment. */
-export function chatParentThreadId(thread: ChatOriginSource): ThreadId | null {
-  const parentId =
-    thread.launchedFrom?.threadId ??
-    (thread.forkedFrom?.type === "run" ? thread.forkedFrom.threadId : null);
-  return parentId === null || parentId === thread.id ? null : parentId;
+/**
+ * The chat this one came from: the linked environment's delegator, the launcher, or the thread
+ * a run was forked from. Subagents keep their breadcrumb and are not covered here.
+ */
+export function chatParentRef(thread: ChatOriginSource): ScopedThreadRef | null {
+  const parent =
+    thread.delegatedFrom ??
+    (thread.launchedFrom
+      ? { environmentId: thread.environmentId, threadId: thread.launchedFrom.threadId }
+      : thread.forkedFrom?.type === "run"
+        ? { environmentId: thread.environmentId, threadId: thread.forkedFrom.threadId }
+        : null);
+  if (parent === null) return null;
+  const isSelf = parent.environmentId === thread.environmentId && parent.threadId === thread.id;
+  return isSelf ? null : scopeThreadRef(parent.environmentId, parent.threadId);
 }
 
-/**
- * Where a chat came from. A parent wins over a schedule; a scheduled run has no task id
- * when its opening message predates task ids.
- */
+/** A parent wins over a schedule. */
 export function deriveChatOrigin(thread: ChatOriginSource): ChatOrigin | null {
-  const parentThreadId = chatParentThreadId(thread);
-  if (parentThreadId !== null) return { kind: "parent", parentThreadId };
+  const parentRef = chatParentRef(thread);
+  if (parentRef !== null) return { kind: "parent", parentRef };
   if (thread.scheduledTaskId !== null) {
     return { kind: "scheduled", scheduledTaskId: thread.scheduledTaskId };
   }
   return null;
 }
 
+export interface ChatOriginView {
+  readonly kind: ChatOrigin["kind"] | null;
+  /** The parent to open; null until this client has loaded its shell. */
+  readonly parentRef: ScopedThreadRef | null;
+  /** "from <parent>" or "scheduled: <task>"; null when there is no origin or the parent is unloaded. */
+  readonly text: string | null;
+}
+
+const NO_ORIGIN: ChatOriginView = { kind: null, parentRef: null, text: null };
+
 /**
- * The line that says where a chat came from, or null when the name it needs has not loaded.
- * `names` carry the parent's title and the scheduled task's title as far as the client has them.
+ * `names` carry the parent's title and the scheduled task's title as far as this client has
+ * them; a task that is not loaded or was deleted reads "Scheduled run".
  */
-export function chatOriginText(
-  origin: ChatOrigin,
+export function resolveChatOriginView(
+  origin: ChatOrigin | null,
   names: { readonly parentTitle: string | null; readonly taskTitle: string | null },
-): string | null {
+): ChatOriginView {
+  if (origin === null) return NO_ORIGIN;
   if (origin.kind === "parent") {
-    return names.parentTitle === null ? null : t("from {title}", { title: names.parentTitle });
+    return names.parentTitle === null
+      ? { kind: "parent", parentRef: null, text: null }
+      : {
+          kind: "parent",
+          parentRef: origin.parentRef,
+          text: t("from {title}", { title: names.parentTitle }),
+        };
   }
-  return names.taskTitle === null
-    ? t("Scheduled run")
-    : t("scheduled: {title}", { title: names.taskTitle });
+  return {
+    kind: "scheduled",
+    parentRef: null,
+    text:
+      names.taskTitle === null
+        ? t("Scheduled run")
+        : t("scheduled: {title}", { title: names.taskTitle }),
+  };
 }

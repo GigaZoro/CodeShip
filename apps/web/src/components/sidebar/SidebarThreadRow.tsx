@@ -138,9 +138,9 @@ import {
   type RowMarkerKind,
 } from "./SidebarThreadRow.logic";
 import { pickSnoozePreset, resolveSnoozePresets, type SnoozePreset } from "../Sidebar.snooze";
-import { useThreadShell } from "../../state/entities";
+import { useThreadShell, useThreadTitle } from "../../state/entities";
 import { useChatOrigin } from "../../state/chatOrigin";
-import { chatParentThreadId } from "@t3tools/client-runtime/chat-origin";
+import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
 import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
 import { ThreadSearchMatchExcerpt } from "../ThreadSearchMatch";
 import { makeWorkspaceFileDropHandlers } from "../chat/workspaceFileDrop";
@@ -334,11 +334,20 @@ function SidebarThreadHeldWork({ thread }: { thread: SidebarThreadSummary }) {
 }
 
 /** Where a chat came from, in its hover card; text only, so it never competes for the row marker. */
-function SidebarThreadOrigin({ thread }: { thread: SidebarThreadSummary }) {
-  const { text } = useChatOrigin(thread);
+function SidebarThreadOrigin({
+  thread,
+  scheduledTasks,
+}: {
+  thread: SidebarThreadSummary;
+  scheduledTasks: ReadonlyArray<ScheduledTask>;
+}) {
+  const { kind, text } = useChatOrigin(thread);
   if (text === null) return null;
-  const isSchedule = thread.scheduledTaskId !== null && chatParentThreadId(thread) === null;
-  const Icon = isSchedule ? CalendarClockIcon : CornerUpLeftIcon;
+  // The scheduled row above already names the task.
+  if (kind === "scheduled" && scheduledTasks.some((task) => task.id === thread.scheduledTaskId)) {
+    return null;
+  }
+  const Icon = kind === "scheduled" ? CalendarClockIcon : CornerUpLeftIcon;
   return (
     <div className="flex min-w-0 items-center gap-2">
       <Icon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
@@ -349,14 +358,11 @@ function SidebarThreadOrigin({ thread }: { thread: SidebarThreadSummary }) {
 
 /** The parent's title after a search result, once the parent's shell is loaded. */
 function SearchResultParentSuffix({ thread }: { thread: SidebarThreadSummary }) {
-  const parentId = chatParentThreadId(thread);
-  const parent = useThreadShell(
-    parentId === null ? null : scopeThreadRef(thread.environmentId, parentId),
-  );
-  if (parent === null) return null;
+  const title = useThreadTitle(chatParentRef(thread));
+  if (title === null) return null;
   return (
     <span className="min-w-0 truncate text-xs text-muted-foreground/70">
-      {t("↳ {title}", { title: parent.title })}
+      {t("↳ {title}", { title })}
     </span>
   );
 }
@@ -696,7 +702,7 @@ function SidebarThreadTooltip({
             </div>
           </div>
         ) : null}
-        <SidebarThreadOrigin thread={thread} />
+        <SidebarThreadOrigin thread={thread} scheduledTasks={scheduledTasks} />
         {!overflowMarkers.includes("scheduled") ? renderScheduledRow() : null}
         {!overflowMarkers.includes("failed") && thread.runtime?.lastError ? renderErrorRow() : null}
         <SidebarThreadHeldWork thread={thread} />

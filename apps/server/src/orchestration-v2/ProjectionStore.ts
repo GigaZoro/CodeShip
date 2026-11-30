@@ -6683,18 +6683,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       sql<{
         readonly scheduled: number;
         readonly sender_thread_id: string | null;
-      }>`
-        SELECT
-          json_type(message.payload_json, '$.scheduledTaskId') IS 'text'
+      }>`${openingUserMessage(
+        sql`${threadId}`,
+        sql`json_type(message.payload_json, '$.scheduledTaskId') IS 'text'
             OR message.message_id GLOB 'scheduled-task-message:*' AS scheduled,
-          json_extract(message.payload_json, '$.senderThreadId') AS sender_thread_id
-        FROM orchestration_v2_projection_messages message
-        WHERE message.thread_id = ${threadId} AND message.role = 'user'
-          AND NOT ${isIdleCompactionMessage("message")}
-          AND json_type(message.payload_json, '$.notification') IS NULL
-        ORDER BY message.created_at ASC, message.message_id ASC
-        LIMIT 1
-      `.pipe(
+          json_extract(message.payload_json, '$.senderThreadId') AS sender_thread_id`,
+      )}`.pipe(
         Effect.map(([row]) => ({
           startedByScheduledTask: row?.scheduled === 1,
           launchedByThreadId:
@@ -7501,6 +7495,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
       )`;
     };
+
+    // The one rule for a thread's opening user message, shared by the shell, settlement and
+    // getThreadOrigin. Migration 129's partial index serves the WHERE and ORDER BY exactly.
+    const openingUserMessage = (threadId: Statement.Fragment, selected: Statement.Fragment) => sql`
+      SELECT ${selected}
+      FROM orchestration_v2_projection_messages message
+      WHERE message.thread_id = ${threadId} AND message.role = 'user'
+        AND NOT ${isIdleCompactionMessage("message")}
+        AND json_type(message.payload_json, '$.notification') IS NULL
+      ORDER BY message.created_at ASC, message.message_id ASC
+      LIMIT 1
+    `;
+    const SHELL_THREAD_ID = sql.literal("t.thread_id");
     // Mirrors isSilentRunForShell.
     const isSilentShellRun = (alias: string) => {
       const run = sql.literal(alias);
@@ -7685,15 +7692,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_authored_message_at,
-              (
-                SELECT json_extract(message.payload_json, '$.scheduledTaskId')
-                FROM orchestration_v2_projection_messages message
-                WHERE message.thread_id = t.thread_id AND message.role = 'user'
-                  AND NOT ${isIdleCompactionMessage("message")}
-                  AND json_type(message.payload_json, '$.notification') IS NULL
-                ORDER BY message.created_at ASC, message.message_id ASC
-                LIMIT 1
-              ) AS scheduled_task_id,
+              (${openingUserMessage(
+                SHELL_THREAD_ID,
+                sql`json_extract(message.payload_json, '$.scheduledTaskId')`,
+              )}) AS scheduled_task_id,
               EXISTS (
                 SELECT 1
                 FROM orchestration_v2_projection_plans plan
@@ -7960,16 +7962,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND json_extract(message.payload_json, '$.creationSource') IN ('web', 'mobile')
                   AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
               ) AS has_person_written_message,
-              (
-                SELECT json_type(message.payload_json, '$.scheduledTaskId') IS 'text'
-                  OR message.message_id GLOB 'scheduled-task-message:*'
-                FROM orchestration_v2_projection_messages message
-                WHERE message.thread_id = t.thread_id AND message.role = 'user'
-                  AND NOT ${isIdleCompactionMessage("message")}
-                  AND json_type(message.payload_json, '$.notification') IS NULL
-                ORDER BY message.created_at ASC, message.message_id ASC
-                LIMIT 1
-              ) AS started_by_scheduled_task,
+              (${openingUserMessage(
+                SHELL_THREAD_ID,
+                sql`json_type(message.payload_json, '$.scheduledTaskId') IS 'text'
+                  OR message.message_id GLOB 'scheduled-task-message:*'`,
+              )}) AS started_by_scheduled_task,
               (
                 EXISTS (
                   SELECT 1 FROM orchestration_v2_projection_runs queued

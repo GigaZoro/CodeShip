@@ -17,7 +17,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
-import { chatParentThreadId } from "@t3tools/client-runtime/chat-origin";
+import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import {
   AlarmClockIcon,
@@ -40,7 +40,7 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { readThreadFolderMenuState, useThreadFolderActions } from "../hooks/useThreadFolderActions";
 import { archiveThreadWithConfirm } from "../lib/archiveThreadWithConfirm";
-import { useThreadShell } from "../state/entities";
+import { useThreadTitle } from "../state/entities";
 import { environmentServerConfigsAtom } from "../state/server";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { useEnvironmentScope } from "../state/session";
@@ -100,10 +100,8 @@ export function useActiveThreadPaletteItems(
     t("Failed to update thread preferences"),
   );
   const navigate = useNavigate();
-  const parentId = thread ? chatParentThreadId({ ...thread, scheduledTaskId: null }) : null;
-  const parentRef =
-    thread && parentId !== null ? scopeThreadRef(thread.environmentId, parentId) : null;
-  const parent = useThreadShell(parentRef);
+  const parentRef = thread ? chatParentRef(thread) : null;
+  const parentTitle = useThreadTitle(parentRef);
   if (!thread) return [];
 
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
@@ -111,13 +109,13 @@ export function useActiveThreadPaletteItems(
   const now = new Date(`${nowMinute}:00.000Z`);
   const items: CommandPaletteActionItem[] = [];
 
-  if (parent !== null && parentRef !== null) {
+  if (parentTitle !== null && parentRef !== null) {
     items.push({
       kind: "action",
       value: "action:thread-go-to-parent",
       searchTerms: ["parent", "origin", "launched", "forked", "from", "go", "thread"],
       title: t("Go to parent chat"),
-      description: parent.title,
+      description: parentTitle,
       icon: <CornerUpLeftIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "thread.goToParent",
       run: async () => {

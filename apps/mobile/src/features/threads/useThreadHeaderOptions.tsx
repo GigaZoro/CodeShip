@@ -186,6 +186,7 @@ export function useThreadHeaderOptions(props: {
       compactRightHeaderItems,
       preferenceMenu,
       starredHeaderItems,
+      parentHeaderItems,
       usesDuoHeader,
       environmentId,
       threadId,

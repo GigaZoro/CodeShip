@@ -13,7 +13,7 @@ import {
   useRoute,
   type StaticScreenProps,
 } from "@react-navigation/native";
-import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import * as Option from "effect/Option";
 import {
   AuthOrchestrationOperateScope,
@@ -49,8 +49,8 @@ import { LoadingScreen } from "../../components/LoadingScreen";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useThreadShell } from "../../state/entities";
-import { useOpenScheduledTaskThread } from "../settings/ScheduledTaskRunsRouteScreen";
 import { useChatOrigin } from "./use-chat-origin";
+import { useOpenLinkedThread } from "./useOpenLinkedThread";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { connectionTone } from "../connection/connectionTone";
 import {
@@ -561,7 +561,15 @@ function ThreadRouteContent(
   const delegatedFromThread = useThreadShell(delegatedFromRef);
   const chatOrigin = useChatOrigin(selectedThread);
   const chatParentRef = chatOrigin.parentRef;
-  const openParentThread = useOpenScheduledTaskThread();
+  const openLinkedThread = useOpenLinkedThread();
+  const parentEnvironmentId = chatParentRef?.environmentId ?? null;
+  const parentThreadId = chatParentRef?.threadId ?? null;
+  // Keyed on the parent so the header's prop stays stable across unrelated renders.
+  const onOpenParent = useCallback(() => {
+    if (parentEnvironmentId !== null && parentThreadId !== null) {
+      openLinkedThread({ environmentId: parentEnvironmentId, threadId: parentThreadId });
+    }
+  }, [openLinkedThread, parentEnvironmentId, parentThreadId]);
   const headerSubtitle = [
     selectedThreadProject?.title ?? null,
     selectedEnvironmentConnection?.environmentLabel ?? null,
@@ -1148,12 +1156,7 @@ function ThreadRouteContent(
                 onOpenFilesInspector={handleOpenFilesInspector}
                 onReturnToThread={props.onReturnToThread}
                 pin={threadPin}
-                {...(chatParentRef === null
-                  ? {}
-                  : {
-                      onOpenParent: () =>
-                        openParentThread(chatParentRef.environmentId, chatParentRef.threadId),
-                    })}
+                {...(chatParentRef === null ? {} : { onOpenParent })}
                 {...((selectedThreadDetail?.thread.starredMessageIds?.length ?? 0) > 0
                   ? { onOpenStarred: () => setStarredSheetKey(threadKey) }
                   : {})}
