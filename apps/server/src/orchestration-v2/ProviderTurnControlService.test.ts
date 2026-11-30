@@ -241,6 +241,7 @@ it.effect(
           findGuestShareThreadId: () => Effect.die("unused findGuestShareThreadId"),
           getThread: () => Ref.get(projection).pipe(Effect.map((state) => state.thread)),
           getSettlementCandidates: () => Effect.die("unused getSettlementCandidates"),
+          getScheduledFollowUpThreadIds: () => Effect.die("unused getScheduledFollowUpThreadIds"),
           getThreadsWithPullRequests: () => Effect.die("unused getThreadsWithPullRequests"),
           getThreadWorktreePaths: () => Effect.die("unused getThreadWorktreePaths"),
           getActiveTurnWorkspaces: () => Effect.die("unused getActiveTurnWorkspaces"),

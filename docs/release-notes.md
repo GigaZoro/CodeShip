@@ -1,3 +1,8 @@
+## 2026-11-30 — Chats that wait on a launched chat or a follow-up settle right away
+
+- With "Settle agent-started chats" on, a chat that was held only by a chat it launched now settles as soon as that chat finishes, settles, is archived or is deleted, instead of up to a minute later. A chat held by a scheduled follow-up settles as soon as the follow-up is turned off, deleted or runs out.
+- Maintainers: the server logs each auto-settle decision with the thread id, the rule and what held it, and keeps the last 200 decisions in memory for diagnosis. The index of launched chats now covers only active ones.
+
 ## 2026-11-30 — Settling or archiving a parent asks about its running child chats
 
 - Settling or archiving a chat whose child chats still run now asks first, with their count and titles: stop them and go on, keep them running and go on, or cancel. If a child cannot be stopped, the chat stays where it is. This applies on web, desktop and mobile, from the row's Settle button, menus, the command palette, shortcuts, drag-to-settle and multi-select, which asks once for all selected chats.

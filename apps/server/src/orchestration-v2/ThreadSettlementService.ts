@@ -41,8 +41,10 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
   agentStartedSettlementBlockers,
+  type AgentStartedSettlementBlocker,
   type AgentStartedSettlementThread,
 } from "./agentStartedSettlement.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import { withGitSpawnBudget } from "../vcs/GitSpawnBudget.ts";
 
 export interface SettlementPullRequest {
@@ -60,6 +62,24 @@ const UNMERGED_WORK_RETRY_AFTER_FAILURE_MS = 6 * HOUR_MS;
 // Each git spawn blocks the server's main thread on Windows, so a sweep stays far below this.
 const SETTLEMENT_SWEEP_SPAWN_BUDGET = 150;
 const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
+const DECISION_LOG_LIMIT = 200;
+
+interface SweepOutcome {
+  readonly blocked: Array<{
+    readonly threadId: ThreadId;
+    readonly blockers: ReadonlyArray<AgentStartedSettlementBlocker>;
+  }>;
+  readonly decided: Set<ThreadId>;
+}
+
+/** Why the service settled a thread, or kept an agent-started one active. Ids only: no text. */
+export interface ThreadSettlementDecision {
+  readonly at: string;
+  readonly threadId: ThreadId;
+  readonly outcome: "settled" | "held";
+  readonly reason: ThreadAutoSettledReason | "agent-started-blocked" | "unmerged-work";
+  readonly blockers: ReadonlyArray<AgentStartedSettlementBlocker>;
+}
 
 /**
  * Open a pull request for a worktree's unmerged work, or keep the thread active. Keeping it active
@@ -361,6 +381,8 @@ export class ThreadSettlementServiceV2 extends Context.Service<
   {
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
     readonly drain: Effect.Effect<void>;
+    /** The latest decisions, oldest first, bounded to the last DECISION_LOG_LIMIT. */
+    readonly recentDecisions: Effect.Effect<ReadonlyArray<ThreadSettlementDecision>>;
   }
 >()("t3/orchestration-v2/ThreadSettlementService/ThreadSettlementServiceV2") {}
 
@@ -421,6 +443,19 @@ export const make = Effect.gen(function* () {
   const pullRequests = yield* PullRequestService.PullRequestService;
   const crypto = yield* Crypto.Crypto;
   const fileSystem = yield* FileSystem.FileSystem;
+  const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
+  const decisions: Array<ThreadSettlementDecision> = [];
+  // Every auto-settle is reversible with Unsettle, so wrong ones must be visible: each decision is
+  // logged and kept in a bounded buffer.
+  const recordDecision = Effect.fn("ThreadSettlementService.recordDecision")(function* (
+    decision: Omit<ThreadSettlementDecision, "at">,
+  ) {
+    const entry = { ...decision, at: DateTime.formatIso(yield* DateTime.now) };
+    decisions.push(entry);
+    if (decisions.length > DECISION_LOG_LIMIT) decisions.shift();
+    const log = entry.outcome === "settled" ? Effect.logInfo : Effect.logDebug;
+    yield* log("thread auto-settle decision", entry);
+  });
   // A shell merge or close sends no event, and the branch lookup caches an open pull request for
   // a minute, so these threads' next lookup reads the host fresh.
   const shellClosedThreads = new Set<ThreadId>();
@@ -578,6 +613,22 @@ export const make = Effect.gen(function* () {
     mergedPullRequest: PullRequestService.PullRequestMergeEvent | null,
     threadId?: ThreadId,
   ) {
+    const outcome: SweepOutcome = { blocked: [], decided: new Set() };
+    yield* sweepCandidates(mergedPullRequest, threadId, outcome);
+    // A blocked agent-started thread can still settle or hold by another rule in the same sweep.
+    yield* Effect.forEach(
+      outcome.blocked.filter((blocked) => !outcome.decided.has(blocked.threadId)),
+      (blocked) => recordDecision({ ...blocked, outcome: "held", reason: "agent-started-blocked" }),
+      { discard: true },
+    );
+  });
+
+  // sweep owns the span.
+  const sweepCandidates = Effect.fnUntraced(function* (
+    mergedPullRequest: PullRequestService.PullRequestMergeEvent | null,
+    threadId: ThreadId | undefined,
+    outcome: SweepOutcome,
+  ) {
     const settings = yield* settingsService.getSettings;
     // Delegated children settle on their result even when no inactivity or merge rule is on.
     const configured = autoSettlementConfigured(settings);
@@ -596,6 +647,21 @@ export const make = Effect.gen(function* () {
     const projectShells = yield* projectStore.listShells();
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const projects = new Map(projectShells.map((project) => [project.id, project]));
+    // Only a sweep a thread's own event started logs a hold; full sweeps would repeat it every minute.
+    if (threadId !== undefined) {
+      for (const thread of threads) {
+        const blockers = agentStartedSettlementBlockers(thread);
+        if (
+          blockers.length > 0 &&
+          !blockers.includes("not-agent-started") &&
+          resolveProjectSettings(settings, thread.projectId).settings
+            .sidebarAutoSettleScheduledThreads &&
+          isAutoSettlementCandidate(thread, nowMs)
+        ) {
+          outcome.blocked.push({ threadId: thread.id, blockers });
+        }
+      }
+    }
     // Merge events resweep all candidates because unlinked threads settle through branch lookup.
     const candidates = threads.filter((thread) =>
       configured ||
@@ -639,6 +705,16 @@ export const make = Effect.gen(function* () {
             decisionNowMs,
           ))
         ) {
+          outcome.decided.add(thread.id);
+          // A cached hold answers every full sweep, so only the thread's own sweep logs it.
+          if (threadId !== undefined) {
+            yield* recordDecision({
+              threadId: thread.id,
+              outcome: "held",
+              reason: "unmerged-work",
+              blockers: [],
+            });
+          }
           return null;
         }
         const uuid = yield* crypto.randomUUIDv4();
@@ -654,6 +730,13 @@ export const make = Effect.gen(function* () {
           ...(deliveredAt === null || thread.parentResultKey === null
             ? {}
             : { parentResultKey: thread.parentResultKey }),
+        });
+        outcome.decided.add(thread.id);
+        yield* recordDecision({
+          threadId: thread.id,
+          outcome: "settled",
+          reason: settlement.reason,
+          blockers: [],
         });
         return null;
       },
@@ -956,10 +1039,20 @@ export const make = Effect.gen(function* () {
       ),
   );
 
+  const enqueueLauncher = (launchedFrom: { readonly threadId: ThreadId } | undefined) =>
+    launchedFrom === undefined ? Effect.void : enqueueThread(launchedFrom.threadId);
+
   const processEvent = (event: OrchestrationV2DomainEvent) => {
     switch (event.type) {
+      // A launched chat that settles, archives or goes away no longer holds its launcher.
       case "thread.settled":
-        return cleanUpSettledThread(event.threadId);
+        return Effect.andThen(
+          enqueueLauncher(event.payload.launchedFrom),
+          cleanUpSettledThread(event.threadId),
+        );
+      case "thread.archived":
+      case "thread.deleted":
+        return enqueueLauncher(event.payload.launchedFrom);
       case "thread.pull-request-link-updated":
       case "thread.pull-request-synced":
       case "provider-session.detached":
@@ -1040,6 +1133,29 @@ export const make = Effect.gen(function* () {
       }),
     );
     yield* forkParked(Stream.runForEach(mergedPullRequests, (event) => runSweep(event)));
+    // A task that is disabled, deleted or has no next run no longer holds its thread active.
+    const readFollowUps = projections.getScheduledFollowUpThreadIds().pipe(
+      Effect.map((ids) => new Set(ids)),
+      Effect.catch((error) =>
+        Effect.logWarning("reading scheduled follow-ups for settlement failed", { error }).pipe(
+          Effect.as(null),
+        ),
+      ),
+    );
+    // Subscribe before the first read so a change between them still arrives.
+    const scheduledTaskChanges = yield* scheduledTasks.subscribeChanges;
+    let followUpThreadIds = (yield* readFollowUps) ?? new Set<ThreadId>();
+    yield* forkParked(
+      Stream.runForEach(scheduledTaskChanges, () =>
+        Effect.gen(function* () {
+          const current = yield* readFollowUps;
+          if (current === null) return;
+          const ended = [...followUpThreadIds].filter((id) => !current.has(id));
+          followUpThreadIds = current;
+          yield* Effect.forEach(ended, enqueueThread, { discard: true });
+        }),
+      ),
+    );
     yield* forkParked(
       Stream.runForEach(events, processEvent).pipe(
         Effect.catchCause((cause) =>
@@ -1052,5 +1168,6 @@ export const make = Effect.gen(function* () {
   return {
     start,
     drain: Effect.andThen(fullSweeps.drain, FiberSet.awaitEmpty(threadSweeps)),
+    recentDecisions: Effect.sync(() => [...decisions]),
   } satisfies ThreadSettlementServiceV2["Service"];
 });
