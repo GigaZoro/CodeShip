@@ -195,6 +195,10 @@ export function useThreadTitle(ref: ScopedThreadRef | null): string | null {
   return useAtomValue(ref === null ? EMPTY_THREAD_TITLE_ATOM : threadTitleAtom(threadKey(ref)));
 }
 
+export function readThreadShell(ref: ScopedThreadRef): EnvironmentThreadShell | null {
+  return appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref));
+}
+
 export function useThreadShell(ref: ScopedThreadRef | null): EnvironmentThreadShell | null {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_SHELL_ATOM : environmentThreadShells.threadShellAtom(ref),

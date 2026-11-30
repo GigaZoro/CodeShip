@@ -55,7 +55,7 @@ import type { SnoozePresetSetting, StatusColors } from "@t3tools/contracts/setti
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import type { MenuAction } from "@react-native-menu/menu";
-import { StackActions, useNavigation } from "@react-navigation/native";
+import { useNavigation } from "@react-navigation/native";
 import {
   memo,
   useCallback,
@@ -86,7 +86,7 @@ import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { copyThreadReference } from "../../lib/copyThreadReference";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { useEnvironmentScope } from "../../state/session";
-import { useThreadShell, useThreadTitle } from "../../state/entities";
+import { readThreadShell, useThreadShell, useThreadTitle } from "../../state/entities";
 import { useThreadFolderNames } from "../../state/thread-folders";
 import {
   environmentSupportsThreadFolders,
@@ -1606,14 +1606,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       }
       if (nativeEvent.event === "go-to-parent") {
         const parent = chatParentRef(thread);
-        if (parent !== null) {
-          navigation.dispatch(
-            StackActions.push("Thread", {
-              environmentId: parent.environmentId,
-              threadId: parent.threadId,
-            }),
-          );
-        }
+        const parentShell = parent === null ? null : readThreadShell(parent);
+        if (parentShell !== null) onSelectThread(parentShell);
       }
       if (nativeEvent.event === "show-running-work") {
         navigation.navigate("ThreadBackgroundWork", {
@@ -1657,6 +1651,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       props.project?.title,
       thread,
       navigation,
+      onSelectThread,
       handleArchive,
       handleDelete,
       handleRegenerateTitle,

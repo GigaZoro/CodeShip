@@ -8,16 +8,18 @@ export type ChatOrigin =
   | { readonly kind: "parent"; readonly parentRef: ScopedThreadRef }
   | { readonly kind: "scheduled"; readonly scheduledTaskId: ScheduledTaskId };
 
-type ChatOriginSource = Pick<
+type ChatParentSource = Pick<
   EnvironmentThreadShell,
-  "environmentId" | "id" | "delegatedFrom" | "launchedFrom" | "forkedFrom" | "scheduledTaskId"
+  "environmentId" | "id" | "delegatedFrom" | "launchedFrom" | "forkedFrom"
 >;
+
+type ChatOriginSource = ChatParentSource & Pick<EnvironmentThreadShell, "scheduledTaskId">;
 
 /**
  * The chat this one came from: the linked environment's delegator, the launcher, or the thread
  * a run was forked from. Subagents keep their breadcrumb and are not covered here.
  */
-export function chatParentRef(thread: ChatOriginSource): ScopedThreadRef | null {
+export function chatParentRef(thread: ChatParentSource): ScopedThreadRef | null {
   const parent =
     thread.delegatedFrom ??
     (thread.launchedFrom
