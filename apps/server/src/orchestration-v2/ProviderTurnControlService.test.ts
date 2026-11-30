@@ -232,6 +232,7 @@ it.effect(
           getOpenCommandTasks: Effect.die("unused getOpenCommandTasks"),
           getShellSnapshot: () => Effect.die("unused getShellSnapshot"),
           listActiveSubagentThreadIds: () => Effect.die("unused listActiveSubagentThreadIds"),
+          listThreadsOrganizingAfterRun: () => Effect.die("unused listThreadsOrganizingAfterRun"),
           listProjectNativeSessions: () => Effect.die("unused listProjectNativeSessions"),
           countThreads: () => Effect.die("unused countThreads"),
           listActiveShellIndex: () => Effect.die("unused listActiveShellIndex"),
