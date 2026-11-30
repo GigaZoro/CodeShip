@@ -5224,6 +5224,74 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect("keeps an agent's pending archive when the thread settles first", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("runtime-layer-archive-survives-settle");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("archive-survives-settle-create"),
+        threadId,
+        projectId: ProjectId.make("archive-survives-settle-project"),
+        title: "Archive survives settle",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: "/tmp/runtime-layer-archive-survives-settle",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("archive-survives-settle-message"),
+        threadId,
+        messageId: MessageId.make("archive-survives-settle-message"),
+        text: "Fix it and then archive this thread.",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      });
+      const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0];
+      if (run === undefined) return yield* Effect.die(new Error("Run missing."));
+      const request = { runId: run.id, action: "archive" as const };
+      yield* orchestrator.dispatch({
+        type: "thread.organize-after-run.set",
+        commandId: CommandId.make("archive-survives-settle-request"),
+        threadId,
+        organizeAfterRun: request,
+      });
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        commandId: CommandId.make("archive-survives-settle-ended"),
+        events: [
+          {
+            id: EventId.make("archive-survives-settle-ended"),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+
+      // The auto-settle sweep can reach a finished thread before the archive waiter does.
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("archive-survives-settle-settle"),
+        threadId,
+      });
+
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(projection.thread.settledOverride, "settled");
+      assert.deepEqual(projection.thread.organizeAfterRun, request);
+    }),
+  );
+
   it.effect.each(["completed", "failed", "unsettled"] as const)(
     "keeps an agent's turn-end settle across a server restart, applying it only if the run %s",
     (status) =>

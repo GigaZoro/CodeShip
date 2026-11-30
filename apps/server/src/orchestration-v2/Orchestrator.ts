@@ -4167,7 +4167,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             settledOverride: "settled",
             settledAt: alreadySettled ? thread.settledAt : (command.settledAt ?? now),
-            organizeAfterRun: null,
+            // Auto-settles land here too, and must not drop an archive the agent asked for.
+            organizeAfterRun:
+              thread.organizeAfterRun?.action === "settle" ? null : thread.organizeAfterRun,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
             unsettledAt: null,
             pinnedAt: null,
