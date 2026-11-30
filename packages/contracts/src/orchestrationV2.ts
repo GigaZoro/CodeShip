@@ -169,6 +169,10 @@ export const ThreadSettledReason = Schema.Literals([
 export type ThreadSettledReason = typeof ThreadSettledReason.Type;
 export type OrchestrationV2LaunchedFrom = typeof OrchestrationV2LaunchedFrom.Type;
 
+/** Names the work a spawn is for, such as a work item, so a second spawn for it finds the first. */
+export const SpawnScopeKey = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+export type SpawnScopeKey = typeof SpawnScopeKey.Type;
+
 export const ReviewAssignmentHandle = Schema.String.check(
   Schema.isMaxLength(256),
   Schema.isPattern(/^[A-Za-z0-9_-]+$/),
@@ -524,6 +528,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   /** Why its launch skipped the repository cap; set at creation, never changed. */
   repoCapBypass: Schema.optional(RepoCapBypass),
+  /** The work its launch named; set at creation, never changed. */
+  scopeKey: Schema.optional(SpawnScopeKey),
   reviewAssignment: Schema.optional(OrchestrationV2ReviewAssignment),
   lineage: OrchestrationV2AppThreadLineage,
   forkedFrom: Schema.NullOr(
@@ -1201,6 +1207,8 @@ export const OrchestrationV2Subagent = Schema.Struct({
   modelSelection: Schema.optional(ModelSelection),
   degradedReason: Schema.optional(AutoRoutingDegradationReason),
   completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
+  /** The work its delegation named; set at creation, never changed. */
+  scopeKey: Schema.optional(SpawnScopeKey),
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   terminalResultObservation: Schema.optional(
     Schema.Struct({
@@ -3412,6 +3420,8 @@ export const OrchestrationV2Command = Schema.Union([
     launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
     /** Only the server sets this, when its admission let the launch past the repository cap. */
     repoCapBypass: Schema.optional(RepoCapBypass),
+    /** Only the server sets this, for an agent's launch that named its work. */
+    scopeKey: Schema.optional(SpawnScopeKey),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({
@@ -4031,6 +4041,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     remoteChild: OrchestrationV2RemoteTaskChild,
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
     review: Schema.optional(OrchestrationV2DelegatedReviewRequest),
+    scopeKey: Schema.optional(SpawnScopeKey),
   }),
   /**
    * Completes a delegated task that ran in a linked environment, with what its
@@ -4299,6 +4310,8 @@ export type OrchestrationV2ServerCommand =
       readonly reviewAssignment?: OrchestrationV2ReviewAssignment;
       /** Server-only: why the delegated task's admission let it past the repository cap. */
       readonly repoCapBypass?: RepoCapBypass;
+      /** Server-only: the delegate tool's name for the work, which a later delegation matches. */
+      readonly scopeKey?: SpawnScopeKey;
       readonly routingConstraints?: AutoRoutingConstraints;
       readonly degradedReason?: AutoRoutingDegradationReason;
     })

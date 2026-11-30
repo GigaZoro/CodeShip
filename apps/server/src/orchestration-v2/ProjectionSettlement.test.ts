@@ -467,8 +467,15 @@ it.effect("sql: an unsettled-only shell read skips settled threads", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const open = yield* createThread("unsettled-open");
-    const reopened = yield* createThread("unsettled-reopened", { settledOverride: "active" });
-    yield* createThread("unsettled-manual", { settledOverride: "settled", settledAt: old });
+    const reopened = yield* createThread("unsettled-reopened", {
+      settledOverride: "active",
+      scopeKey: "AB#8019",
+    });
+    yield* createThread("unsettled-manual", {
+      settledOverride: "settled",
+      settledAt: old,
+      scopeKey: "AB#8019",
+    });
     yield* createThread("unsettled-auto", { settledAt: old });
     yield* createThread("unsettled-archived", { archivedAt: old });
 
@@ -477,6 +484,15 @@ it.effect("sql: an unsettled-only shell read skips settled threads", () =>
     assert.equal(shell.archivedThreads.length, 0);
     const all = yield* store.getShellSnapshot({ location: "active" });
     assert.equal(all.threads.length, 4);
+    const scoped = yield* store.getShellSnapshot({
+      location: "active",
+      unsettledOnly: true,
+      scopeKey: "AB#8019",
+    });
+    assert.deepEqual(
+      scoped.threads.map((thread) => thread.id),
+      [reopened],
+    );
   }).pipe(Effect.provide(layerSql)),
 );
 

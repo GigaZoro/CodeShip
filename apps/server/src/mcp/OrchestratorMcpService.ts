@@ -147,6 +147,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -183,6 +184,8 @@ import { runOutcome } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { isLiveThreadCheckout } from "../vcs/projectWorktree.ts";
+import { makeKeyedGate } from "../keyedGate.ts";
 import { defaultWorktreeStrategy } from "../vcs/defaultWorktreeStrategy.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
@@ -1656,6 +1659,7 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+  const fileSystem = yield* FileSystem.FileSystem;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
   const commandRunner = yield* CommandRunner.CommandRunner;
@@ -3166,7 +3170,40 @@ const make = Effect.gen(function* () {
     },
   );
 
-  return OrchestratorMcpService.of({
+  // A child bound to the parent's checkout, or started from its commit, needs that checkout to exist.
+  const requireLiveParentCheckout = Effect.fn("OrchestratorMcpService.requireLiveParentCheckout")(
+    function* (thread: { readonly projectId: ProjectId; readonly worktreePath: string | null }) {
+      if (thread.worktreePath === null) return;
+      const project = yield* requireProject(thread.projectId);
+      if (
+        yield* isLiveThreadCheckout(
+          gitDriver,
+          fileSystem,
+          project.workspaceRoot,
+          thread.worktreePath,
+        )
+      )
+        return;
+      return yield* failure(
+        "invalid_request",
+        `This thread's worktree ${thread.worktreePath} no longer exists, so a child cannot run in it. Launch the work with t3_thread_launch and workspaceStrategy "worktree" instead.`,
+      );
+    },
+  );
+
+  const service: Omit<OrchestratorMcpServiceShape, "delegateTask"> & {
+    readonly admitDelegation: (
+      ...args: Parameters<OrchestratorMcpServiceShape["delegateTask"]>
+    ) => Effect.Effect<
+      {
+        readonly scope: McpThreadInvocationScope;
+        readonly parentRun: TaskResultReader;
+        readonly taskId: NodeId;
+        readonly existingForScopeKey: boolean;
+      },
+      OrchestratorMcpFailure
+    >;
+  } = {
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       if (input.modelSelection !== undefined && input.followsDefaultModel === true) {
         return yield* failure(
@@ -3959,746 +3996,806 @@ const make = Effect.gen(function* () {
         },
       };
     }),
-    delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
-      const review = yield* reviewRequest(input);
-      yield* requireCapability(callerScope);
-      const scope = yield* requireThreadScope(callerScope, "delegate_task");
-      // Refuse before receipt reuse or peer forwarding can turn a restricted request into ordinary work.
-      const reviewAssignment =
-        typeof input.isolation === "object" ? { handle: input.isolation.handle } : undefined;
-      if (reviewAssignment !== undefined) {
-        yield* requireRestrictableReview(scope.thread.threadId, input, reviewAssignment);
-      }
-      if (input.auto === true && input.target !== undefined) {
-        return yield* failure("invalid_request", "Pass auto:true or target, not both.");
-      }
-      const key = yield* requestKey(input.clientRequestId);
-      const commandId = stableCommandId({ scope, requestKey: key, operation: "delegate-task" });
-      // The local command ID is shared by both routes. Also find remote tasks accepted before it was shared.
-      const legacyCommandId = stableCommandId({
-        scope,
-        requestKey: key,
-        operation: "remote-delegate",
-      });
-      const taskIds = [commandId, legacyCommandId].map((id) =>
-        derive.delegatedTaskNode({ commandId: id }),
-      );
-      const parent = yield* threadManagement
-        .getThreadRecords(scope.thread.threadId, ["runs", "subagents"], { subagentIds: taskIds })
-        .pipe(Effect.mapError(threadManagementFailure));
-      if (
-        input.role === "review" &&
-        parent.thread.lineage?.relationshipToParent === "subagent" &&
-        parent.thread.lineage.parentThreadId !== null
-      ) {
-        const isReviewTagged =
-          parent.thread.reviewAssignment !== undefined ||
-          (parent.thread.tags ?? []).includes("review");
-        const grandparent = isReviewTagged
-          ? null
-          : yield* threadManagement
-              .getThreadRecords(parent.thread.lineage.parentThreadId, ["subagents"])
-              .pipe(Effect.orElseSucceed(() => null));
-        const callerSubagent = grandparent?.subagents.find(
-          (candidate) => candidate.childThreadId === parent.thread.id,
-        );
-        if (isReviewTagged || callerSubagent?.review !== undefined) {
-          return yield* failure(
-            "invalid_request",
-            "A delegated review returns its critique once and cannot recursively delegate another review.",
-          );
+    admitDelegation: Effect.fn("OrchestratorMcpService.admitDelegation")(
+      function* (callerScope, input) {
+        const review = yield* reviewRequest(input);
+        yield* requireCapability(callerScope);
+        const scope = yield* requireThreadScope(callerScope, "delegate_task");
+        // Refuse before receipt reuse or peer forwarding can turn a restricted request into ordinary work.
+        const reviewAssignment =
+          typeof input.isolation === "object" ? { handle: input.isolation.handle } : undefined;
+        if (reviewAssignment !== undefined) {
+          yield* requireRestrictableReview(scope.thread.threadId, input, reviewAssignment);
         }
-      }
-      if (
-        reviewAssignment !== undefined &&
-        input.target?.projectId !== undefined &&
-        input.target.projectId !== parent.thread.projectId
-      ) {
-        return yield* failure(
-          "restricted_review_unsupported",
-          "An assignment-isolated review runs in an empty workspace of this thread's project. Omit target.projectId.",
+        if (input.auto === true && input.target !== undefined) {
+          return yield* failure("invalid_request", "Pass auto:true or target, not both.");
+        }
+        const key = yield* requestKey(input.clientRequestId);
+        const commandId = stableCommandId({ scope, requestKey: key, operation: "delegate-task" });
+        // The local command ID is shared by both routes. Also find remote tasks accepted before it was shared.
+        const legacyCommandId = stableCommandId({
+          scope,
+          requestKey: key,
+          operation: "remote-delegate",
+        });
+        const taskIds = [commandId, legacyCommandId].map((id) =>
+          derive.delegatedTaskNode({ commandId: id }),
         );
-      }
-      const parentRun = parent.runs
-        .filter(ThreadManagementService.isActiveRun)
-        .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-      if (
-        parentRun === undefined ||
-        parentRun.rootNodeId === null ||
-        parentRun.providerInstanceId !== scope.thread.providerInstanceId
-      ) {
-        return yield* failure(
-          "parent_not_active",
-          "Delegated tasks require an active run owned by this MCP provider session.",
-        );
-      }
-      const parentRootNodeId = parentRun.rootNodeId;
-      const [current, legacy] = taskIds.map((id) =>
-        parent.subagents.find((task) => task.id === id && task.origin === "app_owned"),
-      );
-      let original = current ?? legacy;
-      if (current !== undefined && legacy !== undefined) {
-        // Older versions could accept both routes for one key. Sequence orders commits even at the same clock tick.
-        const [sharedSequence, legacySequence] = yield* Effect.all([
-          threadManagement.acceptedCommandSequence(commandId),
-          threadManagement.acceptedCommandSequence(legacyCommandId),
-        ]).pipe(Effect.mapError((error) => failure("orchestration_error", errorMessage(error))));
+        const parent = yield* threadManagement
+          .getThreadRecords(scope.thread.threadId, ["runs", "subagents"], { subagentIds: taskIds })
+          .pipe(Effect.mapError(threadManagementFailure));
         if (
-          sharedSequence === undefined ||
-          legacySequence === undefined ||
-          sharedSequence === legacySequence
+          input.role === "review" &&
+          parent.thread.lineage?.relationshipToParent === "subagent" &&
+          parent.thread.lineage.parentThreadId !== null
+        ) {
+          const isReviewTagged =
+            parent.thread.reviewAssignment !== undefined ||
+            (parent.thread.tags ?? []).includes("review");
+          const grandparent = isReviewTagged
+            ? null
+            : yield* threadManagement
+                .getThreadRecords(parent.thread.lineage.parentThreadId, ["subagents"])
+                .pipe(Effect.orElseSucceed(() => null));
+          const callerSubagent = grandparent?.subagents.find(
+            (candidate) => candidate.childThreadId === parent.thread.id,
+          );
+          if (isReviewTagged || callerSubagent?.review !== undefined) {
+            return yield* failure(
+              "invalid_request",
+              "A delegated review returns its critique once and cannot recursively delegate another review.",
+            );
+          }
+        }
+        if (
+          reviewAssignment !== undefined &&
+          input.target?.projectId !== undefined &&
+          input.target.projectId !== parent.thread.projectId
         ) {
           return yield* failure(
-            "orchestration_error",
-            "Two delegated tasks share this request key and their acceptance order is unknown.",
+            "restricted_review_unsupported",
+            "An assignment-isolated review runs in an empty workspace of this thread's project. Omit target.projectId.",
           );
         }
-        original = sharedSequence < legacySequence ? current : legacy;
-      }
-      if (original !== undefined) {
-        yield* requireAcceptedIsolation({
-          accepted:
-            original.remoteChild !== undefined
-              ? { remote: true }
-              : { childThreadId: original.childThreadId },
-          requested: reviewAssignment,
-        });
-      }
-      // A retained task without its receipt is still readable, but its creation cannot be safely dispatched again.
-      if (
-        original !== undefined &&
-        (original.remoteChild !== undefined || !(yield* threadManagement.hasReceipt(commandId)))
-      ) {
-        yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode);
-        yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
-        return yield* input.mode === "wait"
-          ? awaitTask(scope, original.id, parentRun, input.timeoutMs)
-          : readTask(scope, original.id, false, parentRun);
-      }
-      const delegateToEnvironment = (environmentId: EnvironmentId) =>
-        remoteDelegation
-          .delegate(
-            scope,
-            { thread: parent.thread, runId: parentRun.id, nodeId: parentRootNodeId },
-            { ...input, target: { ...input.target, environmentId } },
-            { key, commandId },
-          )
-          .pipe(Effect.map(({ taskId }) => taskId));
-      const explicitEnvironmentId =
-        original === undefined
-          ? PeerForwarding.remoteTarget(scope, input.target?.environmentId)
-          : undefined;
-      const foreignProjectId =
-        explicitEnvironmentId === undefined &&
-        original === undefined &&
-        input.target?.projectId !== undefined &&
-        input.target.projectId !== parent.thread.projectId
-          ? input.target.projectId
-          : undefined;
-      if (foreignProjectId !== undefined && input.isolation !== "worktree") {
-        return yield* failure(
-          "invalid_request",
-          "A local task runs in this thread's project unless it gets its own checkout. Set isolation \"worktree\" to run in a new worktree of target.projectId's repository, omit target.projectId, or pass target.environmentId to run in that environment's project.",
-        );
-      }
-      const isRetryOfAcceptedDelegation =
-        original !== undefined || (yield* threadManagement.hasReceipt(commandId));
-      const isPlanInteractionMode =
-        reviewAssignment === undefined &&
-        (input.interactionMode === "plan" ||
-          ((input.interactionMode === undefined || input.interactionMode === "inherit") &&
-            parent.thread.interactionMode === "plan"));
-      const nonImplementationRole = RepoConcurrencyAdmission.isNonImplementationRole(input.role)
-        ? input.role
-        : undefined;
-      const needsRepoSlot =
-        !isRetryOfAcceptedDelegation &&
-        reviewAssignment === undefined &&
-        nonImplementationRole === undefined &&
-        !isPlanInteractionMode;
-      const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(function* (
-        repoCapBypass: RepoCapBypass | undefined,
-        sharesParentSlot = false,
-      ) {
-        if (explicitEnvironmentId !== undefined) {
-          return { taskId: yield* delegateToEnvironment(explicitEnvironmentId) };
+        const parentRun = parent.runs
+          .filter(ThreadManagementService.isActiveRun)
+          .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+        if (
+          parentRun === undefined ||
+          parentRun.rootNodeId === null ||
+          parentRun.providerInstanceId !== scope.thread.providerInstanceId
+        ) {
+          return yield* failure(
+            "parent_not_active",
+            "Delegated tasks require an active run owned by this MCP provider session.",
+          );
         }
-        const providers = yield* loadProviders;
-        const committedThread = isRetryOfAcceptedDelegation
-          ? yield* threadManagement
-              .getThreadShell(derive.delegatedTaskThread({ commandId }))
-              .pipe(Effect.mapError(threadManagementFailure))
-          : null;
-        if (original === undefined && isRetryOfAcceptedDelegation) {
-          // Without the child the accepted isolation is unknown, so only an ordinary retry goes on.
+        const parentRootNodeId = parentRun.rootNodeId;
+        const [current, legacy] = taskIds.map((id) =>
+          parent.subagents.find((task) => task.id === id && task.origin === "app_owned"),
+        );
+        let original = current ?? legacy;
+        if (current !== undefined && legacy !== undefined) {
+          // Older versions could accept both routes for one key. Sequence orders commits even at the same clock tick.
+          const [sharedSequence, legacySequence] = yield* Effect.all([
+            threadManagement.acceptedCommandSequence(commandId),
+            threadManagement.acceptedCommandSequence(legacyCommandId),
+          ]).pipe(Effect.mapError((error) => failure("orchestration_error", errorMessage(error))));
+          if (
+            sharedSequence === undefined ||
+            legacySequence === undefined ||
+            sharedSequence === legacySequence
+          ) {
+            return yield* failure(
+              "orchestration_error",
+              "Two delegated tasks share this request key and their acceptance order is unknown.",
+            );
+          }
+          original = sharedSequence < legacySequence ? current : legacy;
+        }
+        if (original !== undefined) {
           yield* requireAcceptedIsolation({
-            accepted: { childThreadId: committedThread?.id ?? null },
+            accepted:
+              original.remoteChild !== undefined
+                ? { remote: true }
+                : { childThreadId: original.childThreadId },
             requested: reviewAssignment,
           });
         }
-        const currentSettings = yield* readSettings;
-        const roleSelection =
-          committedThread === null && input.auto !== true
-            ? yield* delegatedTaskRoleSelection(input)
-            : undefined;
-        // A person's request passed this machine's cap; another machine's cap never saw it.
-        // A child sharing its landing chat's slot is free only on that chat's machine.
-        const automaticEnvironmentId =
-          !sharesParentSlot &&
+        // A retained task without its receipt is still readable, but its creation cannot be safely dispatched again.
+        if (
+          original !== undefined &&
+          (original.remoteChild !== undefined || !(yield* threadManagement.hasReceipt(commandId)))
+        ) {
+          yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode);
+          yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
+          return { scope, parentRun, taskId: original.id, existingForScopeKey: false };
+        }
+        if (
+          input.scopeKey !== undefined &&
           original === undefined &&
-          !isRetryOfAcceptedDelegation &&
-          repoCapBypass !== "user_requested" &&
-          input.target?.environmentId === undefined &&
-          Option.isSome(peerForwarding)
-            ? yield* MachinePlacement.resolveAutomaticPlacement({
-                scope,
-                parentProjectId: parent.thread.projectId,
-                parentWorktreePath: parent.thread.worktreePath,
-                parentLinkOrigin: parent.thread.linkOrigin,
-                inheritedInstanceId: parent.thread.modelSelection.instanceId,
-                inheritedParentModel: advertisedSlug(
-                  providers.find(
-                    (provider) => provider.instanceId === parent.thread.modelSelection.instanceId,
-                  ),
-                  parent.thread.modelSelection.model,
-                ),
-                inheritedAutoAccount: parent.thread.modelSelection.autoAccount === true,
-                hasRoleSelection: roleSelection !== undefined,
-                input,
-                localCapacity: readCapacity,
-                peerLinks,
-                peerForwarding: peerForwarding.value,
-                projects,
-                git: gitDriver,
-              })
-            : undefined;
-        if (automaticEnvironmentId !== undefined) {
-          return { taskId: yield* delegateToEnvironment(automaticEnvironmentId) };
-        }
-        // The child runs in its own project, so that project's accounts and Auto settings apply.
-        const projectId = foreignProjectId ?? parent.thread.projectId;
-        // The role's provider and the parent's, its fallback, share the request's one wait.
-        const recheckBy = yield* recheckDeadline;
-        // A role's or Auto's model replaces the parent's, but must still be advertised after rechecks.
-        const resolveDelegateTarget = (
-          modelSelection: ModelSelection,
-          validateInheritedModel = false,
-        ) =>
-          resolveTargetRechecking(
-            {
-              parent: { thread: { ...parent.thread, projectId, modelSelection } },
-              target: input.target,
-              providers,
-              validateInheritedModel,
-              requireOptionCatalog: true,
-            },
-            recheckBy,
+          !(yield* threadManagement.hasReceipt(commandId))
+        ) {
+          const { subagents } = yield* threadManagement
+            .getThreadRecords(scope.thread.threadId, ["subagents"], { omitSettledSubagents: true })
+            .pipe(Effect.mapError(threadManagementFailure));
+          const running = subagents.find(
+            (task) =>
+              task.origin === "app_owned" &&
+              task.scopeKey === input.scopeKey &&
+              isOrchestrationV2WorkActive(task.status),
           );
-        const targetPinsProviderOrModel =
-          input.target?.providerInstanceId !== undefined ||
-          input.target?.driverKind !== undefined ||
-          input.target?.model !== undefined;
-        const optionsOnlyRequired =
-          !targetPinsProviderOrModel && input.target?.options !== undefined
-            ? Array.isArray(input.target.options)
-              ? input.target.options.flatMap((entry) =>
-                  typeof entry?.id === "string" &&
-                  (typeof entry.value === "string" || typeof entry.value === "boolean")
-                    ? [{ id: entry.id, value: entry.value }]
-                    : [],
-                )
-              : Object.entries(input.target.options).flatMap(([id, value]) =>
-                  typeof value === "string" || typeof value === "boolean" ? [{ id, value }] : [],
-                )
+          if (running !== undefined) {
+            const runningAssignment =
+              running.remoteChild !== undefined || running.childThreadId === null
+                ? undefined
+                : (yield* threadManagement
+                    .getThreadRecords(running.childThreadId, [])
+                    .pipe(Effect.mapError(threadManagementFailure))).thread.reviewAssignment;
+            // Handing back work of another kind would let an implementation pass as its own review.
+            if (
+              (running.review !== undefined) !== (review !== undefined) ||
+              runningAssignment?.handle !== reviewAssignment?.handle
+            ) {
+              return yield* failure(
+                "invalid_request",
+                `Task ${running.id} is still running for scopeKey "${input.scopeKey}" with a different role or isolation. Wait for it, or name this different work with another scopeKey.`,
+              );
+            }
+            yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode);
+            yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
+            return { scope, parentRun, taskId: running.id, existingForScopeKey: true };
+          }
+        }
+        const delegateToEnvironment = (environmentId: EnvironmentId) =>
+          remoteDelegation
+            .delegate(
+              scope,
+              { thread: parent.thread, runId: parentRun.id, nodeId: parentRootNodeId },
+              { ...input, target: { ...input.target, environmentId } },
+              { key, commandId },
+            )
+            .pipe(Effect.map(({ taskId }) => taskId));
+        const explicitEnvironmentId =
+          original === undefined
+            ? PeerForwarding.remoteTarget(scope, input.target?.environmentId)
             : undefined;
-        const usesQuotaAwareFreshAuto =
-          committedThread === null &&
-          !isRetryOfAcceptedDelegation &&
-          input.auto !== false &&
-          !targetPinsProviderOrModel &&
-          Option.isSome(accountRouting) &&
-          accountRouting.value.selectFreshAuto !== undefined &&
-          (roleSelection?.quotaAwareAuto === true ||
-            (input.auto === true &&
-              (currentSettings.defaultModelSelection?.quotaAwareAuto === true ||
-                parent.thread.modelSelection.quotaAwareAuto === true)) ||
-            (input.auto === undefined &&
-              roleSelection === undefined &&
-              input.role === "review" &&
-              reviewAssignment === undefined &&
-              parent.thread.modelSelection.autoAccount === true &&
-              currentSettings.defaultModelSelection?.quotaAwareAuto === true));
-        const freshAutoResult = usesQuotaAwareFreshAuto
-          ? yield* Effect.gen(function* () {
-              const baseCapabilities = {
-                ...(optionsOnlyRequired !== undefined && optionsOnlyRequired.length > 0
-                  ? { requiredOptions: optionsOnlyRequired }
-                  : {}),
-                ...(reviewAssignment !== undefined
-                  ? { requiredDrivers: RESTRICTED_REVIEW_DRIVERS }
-                  : {}),
-              };
-              const baseRequest = {
-                ...(roleSelection?.quotaAwareAuto === true ? { selection: roleSelection } : {}),
-                projectId,
-                background: true,
-                discoverMcpSignIns: false,
-                requesterThreadId: parent.thread.id,
-                launchId: commandId,
-                ...(input.routing !== undefined ? { routingConstraints: input.routing } : {}),
-              };
-              const parentDriver = providers.find(
-                (provider) => provider.instanceId === parent.thread.modelSelection.instanceId,
-              )?.driver;
-              const preferOtherProviderForReview =
-                input.role === "review" &&
-                reviewAssignment === undefined &&
-                parentDriver !== undefined &&
-                input.routing?.excludeVendorFamily === undefined;
-              if (preferOtherProviderForReview) {
-                const crossProvider = yield* accountRouting.value.selectFreshAuto!({
-                  ...baseRequest,
-                  capabilities: {
-                    ...baseCapabilities,
-                    excludedDrivers: new Set([parentDriver]),
-                  },
-                });
-                if (crossProvider.status === "selected") {
-                  return crossProvider;
-                }
-              }
-              return yield* accountRouting.value.selectFreshAuto!({
-                ...baseRequest,
-                ...(Object.keys(baseCapabilities).length > 0
-                  ? { capabilities: baseCapabilities }
-                  : {}),
-              });
-            })
-          : undefined;
-        if (freshAutoResult?.status === "no_eligible") {
-          const until =
-            freshAutoResult.recovery === null
-              ? " until an account reports available usage again"
-              : ` until ${freshAutoResult.recovery.resetsAt}`;
+        const foreignProjectId =
+          explicitEnvironmentId === undefined &&
+          original === undefined &&
+          input.target?.projectId !== undefined &&
+          input.target.projectId !== parent.thread.projectId
+            ? input.target.projectId
+            : undefined;
+        if (foreignProjectId !== undefined && input.isolation !== "worktree") {
           return yield* failure(
-            "provider_unavailable",
-            `Auto has no eligible provider account${until}. The thread was not created. Retry when usage is available, or name another provider's model.`,
+            "invalid_request",
+            "A local task runs in this thread's project unless it gets its own checkout. Set isolation \"worktree\" to run in a new worktree of target.projectId's repository, omit target.projectId, or pass target.environmentId to run in that environment's project.",
           );
         }
-        const freshAutoPick =
-          freshAutoResult?.status === "selected" ? freshAutoResult.selection : undefined;
-        // A role's model set to Auto runs where Auto mode starts a new chat, and on its saved model
-        // while Auto mode cannot run, as the Settings picker shows it.
-        const autoPick =
-          committedThread !== null
-            ? undefined
-            : freshAutoPick !== undefined
-              ? freshAutoPick
-              : input.auto === true
-                ? yield* requireAutoModePick(currentSettings, providers, projectId)
-                : input.auto === undefined && roleSelection?.autoAccount === true
-                  ? (autoModePick({
-                      settings: currentSettings,
-                      accounts: providers,
-                      projectId,
-                      background: true,
-                    }) ?? undefined)
-                  : undefined;
-        const targetPinsModel = targetPinsProviderOrModel || input.target?.options !== undefined;
-        const autoRoutingBase =
-          freshAutoPick === undefined &&
-          !isRetryOfAcceptedDelegation &&
-          committedThread === null &&
+        const isRetryOfAcceptedDelegation =
+          original !== undefined || (yield* threadManagement.hasReceipt(commandId));
+        const isPlanInteractionMode =
           reviewAssignment === undefined &&
-          input.routing !== undefined &&
-          input.auto !== false &&
-          !targetPinsModel
-            ? (autoPick ??
-              (roleSelection === undefined && parent.thread.modelSelection.autoAccount === true
-                ? (autoModePick({
-                    settings: currentSettings,
-                    accounts: providers,
-                    projectId,
-                    background: true,
-                  }) ?? parent.thread.modelSelection)
-                : undefined))
-            : undefined;
-        const constrainedRoute =
-          autoRoutingBase !== undefined && input.routing !== undefined
-            ? Option.isSome(accountRouting)
+          (input.interactionMode === "plan" ||
+            ((input.interactionMode === undefined || input.interactionMode === "inherit") &&
+              parent.thread.interactionMode === "plan"));
+        const nonImplementationRole = RepoConcurrencyAdmission.isNonImplementationRole(input.role)
+          ? input.role
+          : undefined;
+        const needsRepoSlot =
+          !isRetryOfAcceptedDelegation &&
+          reviewAssignment === undefined &&
+          nonImplementationRole === undefined &&
+          !isPlanInteractionMode;
+        const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(
+          function* (repoCapBypass: RepoCapBypass | undefined, sharesParentSlot = false) {
+            if (explicitEnvironmentId !== undefined) {
+              return { taskId: yield* delegateToEnvironment(explicitEnvironmentId) };
+            }
+            const providers = yield* loadProviders;
+            const committedThread = isRetryOfAcceptedDelegation
+              ? yield* threadManagement
+                  .getThreadShell(derive.delegatedTaskThread({ commandId }))
+                  .pipe(Effect.mapError(threadManagementFailure))
+              : null;
+            if (original === undefined && isRetryOfAcceptedDelegation) {
+              // Without the child the accepted isolation is unknown, so only an ordinary retry goes on.
+              yield* requireAcceptedIsolation({
+                accepted: { childThreadId: committedThread?.id ?? null },
+                requested: reviewAssignment,
+              });
+            }
+            const currentSettings = yield* readSettings;
+            const roleSelection =
+              committedThread === null && input.auto !== true
+                ? yield* delegatedTaskRoleSelection(input)
+                : undefined;
+            // A person's request passed this machine's cap; another machine's cap never saw it.
+            // A child sharing its landing chat's slot is free only on that chat's machine.
+            const automaticEnvironmentId =
+              !sharesParentSlot &&
+              original === undefined &&
+              !isRetryOfAcceptedDelegation &&
+              repoCapBypass !== "user_requested" &&
+              input.target?.environmentId === undefined &&
+              Option.isSome(peerForwarding)
+                ? yield* MachinePlacement.resolveAutomaticPlacement({
+                    scope,
+                    parentProjectId: parent.thread.projectId,
+                    parentWorktreePath: parent.thread.worktreePath,
+                    parentLinkOrigin: parent.thread.linkOrigin,
+                    inheritedInstanceId: parent.thread.modelSelection.instanceId,
+                    inheritedParentModel: advertisedSlug(
+                      providers.find(
+                        (provider) =>
+                          provider.instanceId === parent.thread.modelSelection.instanceId,
+                      ),
+                      parent.thread.modelSelection.model,
+                    ),
+                    inheritedAutoAccount: parent.thread.modelSelection.autoAccount === true,
+                    hasRoleSelection: roleSelection !== undefined,
+                    input,
+                    localCapacity: readCapacity,
+                    peerLinks,
+                    peerForwarding: peerForwarding.value,
+                    projects,
+                    git: gitDriver,
+                  })
+                : undefined;
+            if (automaticEnvironmentId !== undefined) {
+              return { taskId: yield* delegateToEnvironment(automaticEnvironmentId) };
+            }
+            if (
+              !isRetryOfAcceptedDelegation &&
+              foreignProjectId === undefined &&
+              reviewAssignment === undefined
+            ) {
+              yield* requireLiveParentCheckout(parent.thread);
+            }
+            // The child runs in its own project, so that project's accounts and Auto settings apply.
+            const projectId = foreignProjectId ?? parent.thread.projectId;
+            // The role's provider and the parent's, its fallback, share the request's one wait.
+            const recheckBy = yield* recheckDeadline;
+            // A role's or Auto's model replaces the parent's, but must still be advertised after rechecks.
+            const resolveDelegateTarget = (
+              modelSelection: ModelSelection,
+              validateInheritedModel = false,
+            ) =>
+              resolveTargetRechecking(
+                {
+                  parent: { thread: { ...parent.thread, projectId, modelSelection } },
+                  target: input.target,
+                  providers,
+                  validateInheritedModel,
+                  requireOptionCatalog: true,
+                },
+                recheckBy,
+              );
+            const targetPinsProviderOrModel =
+              input.target?.providerInstanceId !== undefined ||
+              input.target?.driverKind !== undefined ||
+              input.target?.model !== undefined;
+            const optionsOnlyRequired =
+              !targetPinsProviderOrModel && input.target?.options !== undefined
+                ? Array.isArray(input.target.options)
+                  ? input.target.options.flatMap((entry) =>
+                      typeof entry?.id === "string" &&
+                      (typeof entry.value === "string" || typeof entry.value === "boolean")
+                        ? [{ id: entry.id, value: entry.value }]
+                        : [],
+                    )
+                  : Object.entries(input.target.options).flatMap(([id, value]) =>
+                      typeof value === "string" || typeof value === "boolean"
+                        ? [{ id, value }]
+                        : [],
+                    )
+                : undefined;
+            const usesQuotaAwareFreshAuto =
+              committedThread === null &&
+              !isRetryOfAcceptedDelegation &&
+              input.auto !== false &&
+              !targetPinsProviderOrModel &&
+              Option.isSome(accountRouting) &&
+              accountRouting.value.selectFreshAuto !== undefined &&
+              (roleSelection?.quotaAwareAuto === true ||
+                (input.auto === true &&
+                  (currentSettings.defaultModelSelection?.quotaAwareAuto === true ||
+                    parent.thread.modelSelection.quotaAwareAuto === true)) ||
+                (input.auto === undefined &&
+                  roleSelection === undefined &&
+                  input.role === "review" &&
+                  reviewAssignment === undefined &&
+                  parent.thread.modelSelection.autoAccount === true &&
+                  currentSettings.defaultModelSelection?.quotaAwareAuto === true));
+            const freshAutoResult = usesQuotaAwareFreshAuto
               ? yield* Effect.gen(function* () {
-                  const launch = yield* accountRouting.value.failoverLaunch({
-                    selection: autoRoutingBase,
+                  const baseCapabilities = {
+                    ...(optionsOnlyRequired !== undefined && optionsOnlyRequired.length > 0
+                      ? { requiredOptions: optionsOnlyRequired }
+                      : {}),
+                    ...(reviewAssignment !== undefined
+                      ? { requiredDrivers: RESTRICTED_REVIEW_DRIVERS }
+                      : {}),
+                  };
+                  const baseRequest = {
+                    ...(roleSelection?.quotaAwareAuto === true ? { selection: roleSelection } : {}),
                     projectId,
                     background: true,
                     discoverMcpSignIns: false,
                     requesterThreadId: parent.thread.id,
-                    requestPrompt: { text: input.task },
-                    routingConstraints: input.routing,
+                    launchId: commandId,
+                    ...(input.routing !== undefined ? { routingConstraints: input.routing } : {}),
+                  };
+                  const parentDriver = providers.find(
+                    (provider) => provider.instanceId === parent.thread.modelSelection.instanceId,
+                  )?.driver;
+                  const preferOtherProviderForReview =
+                    input.role === "review" &&
+                    reviewAssignment === undefined &&
+                    parentDriver !== undefined &&
+                    input.routing?.excludeVendorFamily === undefined;
+                  if (preferOtherProviderForReview) {
+                    const crossProvider = yield* accountRouting.value.selectFreshAuto!({
+                      ...baseRequest,
+                      capabilities: {
+                        ...baseCapabilities,
+                        excludedDrivers: new Set([parentDriver]),
+                      },
+                    });
+                    if (crossProvider.status === "selected") {
+                      return crossProvider;
+                    }
+                  }
+                  return yield* accountRouting.value.selectFreshAuto!({
+                    ...baseRequest,
+                    ...(Object.keys(baseCapabilities).length > 0
+                      ? { capabilities: baseCapabilities }
+                      : {}),
                   });
-                  if (launch.failover?.reason === "usageLimit") {
-                    return {
-                      selection: launch.selection,
-                      crossProviderFailoverFrom: launch.failover.crossProviderFrom,
-                      degradedReason: launch.degradedReason,
-                    };
-                  }
-                  const routeInput = {
-                    selection: autoRoutingBase,
-                    projectId,
-                    currentInstanceId: null,
-                    started: false,
-                    background: true,
-                    requesterThreadId: parent.thread.id,
-                    requestPrompt: { text: input.task },
-                    routingConstraints: input.routing,
-                  };
-                  const routed =
-                    accountRouting.value.routeWithDetails !== undefined
-                      ? yield* accountRouting.value.routeWithDetails(routeInput)
-                      : yield* accountRouting.value.route(routeInput);
-                  return {
-                    selection: routed.selection,
-                    crossProviderFailoverFrom: undefined,
-                    degradedReason: routed.degradedReason ?? launch.degradedReason,
-                  };
                 })
-              : {
-                  ...pickAutoSelectionWithConstraintsFallback({
-                    baseSelection: autoRoutingBase,
-                    settings: currentSettings,
-                    providers,
-                    projectId,
-                    taskText: input.task,
-                    routing: input.routing,
-                    nowMs: yield* Clock.currentTimeMillis,
-                  }),
-                  crossProviderFailoverFrom: undefined,
-                }
-            : undefined;
-        const standIn = constrainedRoute?.selection ?? autoPick ?? roleSelection;
-        let prefailoverCrossProviderFrom: ProviderInstanceId | undefined;
-        const resolveParentDelegateTarget = Effect.gen(function* () {
-          const settings = yield* readSettings;
-          const inherited = parent.thread.modelSelection;
-          if (
-            input.target?.providerInstanceId === undefined &&
-            input.target?.driverKind === undefined &&
-            reviewAssignment === undefined &&
-            !isProviderInstanceBackgroundAllowed(settings, inherited.instanceId)
-          ) {
-            if (Option.isSome(accountRouting)) {
-              const routed = yield* accountRouting.value.failoverLaunch({
-                selection: {
-                  ...inherited,
-                  ...(input.target?.model === undefined ? {} : { model: input.target.model }),
-                },
-                projectId,
-                background: true,
-                discoverMcpSignIns: false,
-                requesterThreadId: parent.thread.id,
-              });
-              if (
-                routed.selection.instanceId !== inherited.instanceId &&
-                isProviderInstanceBackgroundAllowed(settings, routed.selection.instanceId)
-              ) {
-                if (routed.failover?.reason === "usageLimit") {
-                  prefailoverCrossProviderFrom = routed.failover.crossProviderFrom;
-                }
-                return yield* resolveDelegateTarget(routed.selection);
-              }
-            } else {
-              const inheritedProvider = providers.find(
-                (provider) => provider.instanceId === inherited.instanceId,
+              : undefined;
+            if (freshAutoResult?.status === "no_eligible") {
+              const until =
+                freshAutoResult.recovery === null
+                  ? " until an account reports available usage again"
+                  : ` until ${freshAutoResult.recovery.resetsAt}`;
+              return yield* failure(
+                "provider_unavailable",
+                `Auto has no eligible provider account${until}. The thread was not created. Retry when usage is available, or name another provider's model.`,
               );
-              if (inheritedProvider !== undefined) {
-                const orchestrationCapableInstanceIds =
-                  yield* loadOrchestrationCapableInstanceIds();
-                const ordered = orderProviderInstancesForFailover(
-                  settings.providerInstanceFailoverOrder,
-                  providers.filter(
-                    (candidate) =>
-                      candidate.instanceId !== inherited.instanceId &&
-                      candidate.driver === inheritedProvider.driver &&
-                      isProviderInstanceBackgroundAllowed(settings, candidate.instanceId) &&
-                      resolveProjectProviderInstanceEnabled(
-                        settings,
+            }
+            const freshAutoPick =
+              freshAutoResult?.status === "selected" ? freshAutoResult.selection : undefined;
+            // A role's model set to Auto runs where Auto mode starts a new chat, and on its saved model
+            // while Auto mode cannot run, as the Settings picker shows it.
+            const autoPick =
+              committedThread !== null
+                ? undefined
+                : freshAutoPick !== undefined
+                  ? freshAutoPick
+                  : input.auto === true
+                    ? yield* requireAutoModePick(currentSettings, providers, projectId)
+                    : input.auto === undefined && roleSelection?.autoAccount === true
+                      ? (autoModePick({
+                          settings: currentSettings,
+                          accounts: providers,
+                          projectId,
+                          background: true,
+                        }) ?? undefined)
+                      : undefined;
+            const targetPinsModel =
+              targetPinsProviderOrModel || input.target?.options !== undefined;
+            const autoRoutingBase =
+              freshAutoPick === undefined &&
+              !isRetryOfAcceptedDelegation &&
+              committedThread === null &&
+              reviewAssignment === undefined &&
+              input.routing !== undefined &&
+              input.auto !== false &&
+              !targetPinsModel
+                ? (autoPick ??
+                  (roleSelection === undefined && parent.thread.modelSelection.autoAccount === true
+                    ? (autoModePick({
+                        settings: currentSettings,
+                        accounts: providers,
                         projectId,
-                        candidate.instanceId,
-                      ) &&
-                      providerConstraints(
-                        candidate,
-                        orchestrationCapableInstanceIds.has(candidate.instanceId),
-                      ).length === 0,
-                  ),
-                );
-                const targetModel = input.target?.model ?? inherited.model;
-                for (const candidate of ordered) {
-                  const enabledForProject =
-                    yield* threadManagement.isProviderInstanceEnabledForProject({
-                      projectId,
-                      instanceId: candidate.instanceId,
-                    });
-                  if (!enabledForProject) continue;
-                  const model =
-                    input.target?.model !== undefined
-                      ? resolveSelectableModel(
-                          candidate.driver,
-                          input.target.model,
-                          candidate.models,
-                        )
-                      : (resolveSelectableModel(candidate.driver, targetModel, candidate.models) ??
-                        candidate.models[0]?.slug);
-                  if (model !== null && model !== undefined) {
-                    return yield* resolveDelegateTarget({
-                      instanceId: candidate.instanceId,
-                      model,
-                    });
+                        background: true,
+                      }) ?? parent.thread.modelSelection)
+                    : undefined))
+                : undefined;
+            const constrainedRoute =
+              autoRoutingBase !== undefined && input.routing !== undefined
+                ? Option.isSome(accountRouting)
+                  ? yield* Effect.gen(function* () {
+                      const launch = yield* accountRouting.value.failoverLaunch({
+                        selection: autoRoutingBase,
+                        projectId,
+                        background: true,
+                        discoverMcpSignIns: false,
+                        requesterThreadId: parent.thread.id,
+                        requestPrompt: { text: input.task },
+                        routingConstraints: input.routing,
+                      });
+                      if (launch.failover?.reason === "usageLimit") {
+                        return {
+                          selection: launch.selection,
+                          crossProviderFailoverFrom: launch.failover.crossProviderFrom,
+                          degradedReason: launch.degradedReason,
+                        };
+                      }
+                      const routeInput = {
+                        selection: autoRoutingBase,
+                        projectId,
+                        currentInstanceId: null,
+                        started: false,
+                        background: true,
+                        requesterThreadId: parent.thread.id,
+                        requestPrompt: { text: input.task },
+                        routingConstraints: input.routing,
+                      };
+                      const routed =
+                        accountRouting.value.routeWithDetails !== undefined
+                          ? yield* accountRouting.value.routeWithDetails(routeInput)
+                          : yield* accountRouting.value.route(routeInput);
+                      return {
+                        selection: routed.selection,
+                        crossProviderFailoverFrom: undefined,
+                        degradedReason: routed.degradedReason ?? launch.degradedReason,
+                      };
+                    })
+                  : {
+                      ...pickAutoSelectionWithConstraintsFallback({
+                        baseSelection: autoRoutingBase,
+                        settings: currentSettings,
+                        providers,
+                        projectId,
+                        taskText: input.task,
+                        routing: input.routing,
+                        nowMs: yield* Clock.currentTimeMillis,
+                      }),
+                      crossProviderFailoverFrom: undefined,
+                    }
+                : undefined;
+            const standIn = constrainedRoute?.selection ?? autoPick ?? roleSelection;
+            let prefailoverCrossProviderFrom: ProviderInstanceId | undefined;
+            const resolveParentDelegateTarget = Effect.gen(function* () {
+              const settings = yield* readSettings;
+              const inherited = parent.thread.modelSelection;
+              if (
+                input.target?.providerInstanceId === undefined &&
+                input.target?.driverKind === undefined &&
+                reviewAssignment === undefined &&
+                !isProviderInstanceBackgroundAllowed(settings, inherited.instanceId)
+              ) {
+                if (Option.isSome(accountRouting)) {
+                  const routed = yield* accountRouting.value.failoverLaunch({
+                    selection: {
+                      ...inherited,
+                      ...(input.target?.model === undefined ? {} : { model: input.target.model }),
+                    },
+                    projectId,
+                    background: true,
+                    discoverMcpSignIns: false,
+                    requesterThreadId: parent.thread.id,
+                  });
+                  if (
+                    routed.selection.instanceId !== inherited.instanceId &&
+                    isProviderInstanceBackgroundAllowed(settings, routed.selection.instanceId)
+                  ) {
+                    if (routed.failover?.reason === "usageLimit") {
+                      prefailoverCrossProviderFrom = routed.failover.crossProviderFrom;
+                    }
+                    return yield* resolveDelegateTarget(routed.selection);
+                  }
+                } else {
+                  const inheritedProvider = providers.find(
+                    (provider) => provider.instanceId === inherited.instanceId,
+                  );
+                  if (inheritedProvider !== undefined) {
+                    const orchestrationCapableInstanceIds =
+                      yield* loadOrchestrationCapableInstanceIds();
+                    const ordered = orderProviderInstancesForFailover(
+                      settings.providerInstanceFailoverOrder,
+                      providers.filter(
+                        (candidate) =>
+                          candidate.instanceId !== inherited.instanceId &&
+                          candidate.driver === inheritedProvider.driver &&
+                          isProviderInstanceBackgroundAllowed(settings, candidate.instanceId) &&
+                          resolveProjectProviderInstanceEnabled(
+                            settings,
+                            projectId,
+                            candidate.instanceId,
+                          ) &&
+                          providerConstraints(
+                            candidate,
+                            orchestrationCapableInstanceIds.has(candidate.instanceId),
+                          ).length === 0,
+                      ),
+                    );
+                    const targetModel = input.target?.model ?? inherited.model;
+                    for (const candidate of ordered) {
+                      const enabledForProject =
+                        yield* threadManagement.isProviderInstanceEnabledForProject({
+                          projectId,
+                          instanceId: candidate.instanceId,
+                        });
+                      if (!enabledForProject) continue;
+                      const model =
+                        input.target?.model !== undefined
+                          ? resolveSelectableModel(
+                              candidate.driver,
+                              input.target.model,
+                              candidate.models,
+                            )
+                          : (resolveSelectableModel(
+                              candidate.driver,
+                              targetModel,
+                              candidate.models,
+                            ) ?? candidate.models[0]?.slug);
+                      if (model !== null && model !== undefined) {
+                        return yield* resolveDelegateTarget({
+                          instanceId: candidate.instanceId,
+                          model,
+                        });
+                      }
+                    }
                   }
                 }
+              }
+              return yield* resolveDelegateTarget(inherited);
+            });
+            const resolved =
+              committedThread !== null
+                ? {
+                    modelSelection: committedThread.modelSelection,
+                    supportedRuntimeModes: providers.find(
+                      (provider) =>
+                        provider.instanceId === committedThread.modelSelection.instanceId,
+                    )?.supportedRuntimeModes,
+                  }
+                : standIn === undefined
+                  ? yield* resolveParentDelegateTarget
+                  : input.auto === true || constrainedRoute !== undefined
+                    ? yield* resolveDelegateTarget(standIn, true)
+                    : yield* resolveDelegateTarget(standIn, true).pipe(
+                        // Only a role model that is gone falls back; options it rejects fail as named.
+                        Effect.catchIf(
+                          (cause) =>
+                            cause.code === "provider_unavailable" ||
+                            cause.code === "model_unavailable",
+                          (cause) =>
+                            Effect.logWarning(
+                              "orchestrator-mcp.delegated-task-role-model-unavailable",
+                              {
+                                role: input.role ?? "general",
+                                instanceId: standIn.instanceId,
+                                cause,
+                              },
+                            ).pipe(Effect.andThen(resolveParentDelegateTarget)),
+                        ),
+                      );
+            // The evidence binds one native account, so a restricted review never moves to another.
+            const primaryTarget =
+              (input.auto === false || reviewAssignment !== undefined) && committedThread === null
+                ? { ...resolved, modelSelection: withAutoAccount(resolved.modelSelection, false) }
+                : resolved;
+            if (reviewAssignment !== undefined) {
+              const driver = providers.find(
+                (provider) => provider.instanceId === primaryTarget.modelSelection.instanceId,
+              )?.driver;
+              if (driver === undefined || !RESTRICTED_REVIEW_DRIVERS.has(driver)) {
+                return yield* failure(
+                  "restricted_review_unsupported",
+                  "Assignment isolation needs a Claude account: only its sessions are verified before inference.",
+                );
               }
             }
-          }
-          return yield* resolveDelegateTarget(inherited);
-        });
-        const resolved =
-          committedThread !== null
-            ? {
-                modelSelection: committedThread.modelSelection,
-                supportedRuntimeModes: providers.find(
-                  (provider) => provider.instanceId === committedThread.modelSelection.instanceId,
-                )?.supportedRuntimeModes,
-              }
-            : standIn === undefined
-              ? yield* resolveParentDelegateTarget
-              : input.auto === true || constrainedRoute !== undefined
-                ? yield* resolveDelegateTarget(standIn, true)
-                : yield* resolveDelegateTarget(standIn, true).pipe(
-                    // Only a role model that is gone falls back; options it rejects fail as named.
-                    Effect.catchIf(
-                      (cause) =>
-                        cause.code === "provider_unavailable" || cause.code === "model_unavailable",
-                      (cause) =>
-                        Effect.logWarning(
-                          "orchestrator-mcp.delegated-task-role-model-unavailable",
-                          {
-                            role: input.role ?? "general",
-                            instanceId: standIn.instanceId,
-                            cause,
-                          },
-                        ).pipe(Effect.andThen(resolveParentDelegateTarget)),
+            const route =
+              freshAutoPick !== undefined ||
+              constrainedRoute !== undefined ||
+              isRetryOfAcceptedDelegation ||
+              input.target !== undefined ||
+              reviewAssignment !== undefined ||
+              Option.isNone(accountRouting)
+                ? null
+                : yield* accountRouting.value.failoverLaunch({
+                    selection: primaryTarget.modelSelection,
+                    projectId,
+                    background: true,
+                    discoverMcpSignIns: false,
+                    requesterThreadId: parent.thread.id,
+                  });
+            const routeCrossProviderFailoverFrom =
+              route?.failover?.reason === "usageLimit"
+                ? route.failover.crossProviderFrom
+                : undefined;
+            const crossProviderFailoverFrom =
+              constrainedRoute?.crossProviderFailoverFrom ??
+              routeCrossProviderFailoverFrom ??
+              prefailoverCrossProviderFrom;
+            const degradedReason =
+              (freshAutoResult?.status === "selected"
+                ? freshAutoResult.degradedReason
+                : undefined) ??
+              constrainedRoute?.degradedReason ??
+              route?.degradedReason;
+            const target =
+              route !== null && routeCrossProviderFailoverFrom !== undefined
+                ? {
+                    modelSelection: route.selection,
+                    supportedRuntimeModes: providers.find(
+                      (provider) => provider.instanceId === route.selection.instanceId,
+                    )?.supportedRuntimeModes,
+                  }
+                : primaryTarget;
+            if (!isRetryOfAcceptedDelegation && freshAutoPick === undefined) {
+              yield* requireAccountWithRoom(
+                {
+                  selection: target.modelSelection,
+                  projectId,
+                  background: true,
+                  requesterThreadId: parent.thread.id,
+                  ...(input.routing === undefined ? {} : { routingConstraints: input.routing }),
+                },
+                accountRouting,
+              );
+              yield* requireMemoryForDelegation(memoryAdmission, peerLinks);
+            }
+            const runtimeMode =
+              reviewAssignment === undefined
+                ? yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode, target)
+                : RESTRICTED_REVIEW_RUNTIME_MODE;
+            const interactionMode =
+              reviewAssignment === undefined
+                ? yield* resolveInteractionMode(
+                    parent.thread.interactionMode,
+                    input.interactionMode,
+                  )
+                : "default";
+            let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
+            if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
+              const project = yield* requireProject(foreignProjectId ?? parent.thread.projectId);
+              if (foreignProjectId !== undefined) {
+                // The parent's commit means nothing in another repository: start from its default branch.
+                workspaceStrategy = yield* defaultWorktreeStrategy(
+                  gitDriver,
+                  project.workspaceRoot,
+                );
+              } else {
+                const base = yield* gitDriver
+                  .resolveCommit({
+                    cwd: parent.thread.worktreePath ?? project.workspaceRoot,
+                    revision: "HEAD",
+                  })
+                  .pipe(
+                    Effect.mapError(() =>
+                      failure("invalid_request", "Unable to resolve the parent checkout commit."),
                     ),
                   );
-        // The evidence binds one native account, so a restricted review never moves to another.
-        const primaryTarget =
-          (input.auto === false || reviewAssignment !== undefined) && committedThread === null
-            ? { ...resolved, modelSelection: withAutoAccount(resolved.modelSelection, false) }
-            : resolved;
-        if (reviewAssignment !== undefined) {
-          const driver = providers.find(
-            (provider) => provider.instanceId === primaryTarget.modelSelection.instanceId,
-          )?.driver;
-          if (driver === undefined || !RESTRICTED_REVIEW_DRIVERS.has(driver)) {
-            return yield* failure(
-              "restricted_review_unsupported",
-              "Assignment isolation needs a Claude account: only its sessions are verified before inference.",
-            );
-          }
-        }
-        const route =
-          freshAutoPick !== undefined ||
-          constrainedRoute !== undefined ||
-          isRetryOfAcceptedDelegation ||
-          input.target !== undefined ||
-          reviewAssignment !== undefined ||
-          Option.isNone(accountRouting)
-            ? null
-            : yield* accountRouting.value.failoverLaunch({
-                selection: primaryTarget.modelSelection,
-                projectId,
-                background: true,
-                discoverMcpSignIns: false,
-                requesterThreadId: parent.thread.id,
-              });
-        const routeCrossProviderFailoverFrom =
-          route?.failover?.reason === "usageLimit" ? route.failover.crossProviderFrom : undefined;
-        const crossProviderFailoverFrom =
-          constrainedRoute?.crossProviderFailoverFrom ??
-          routeCrossProviderFailoverFrom ??
-          prefailoverCrossProviderFrom;
-        const degradedReason =
-          (freshAutoResult?.status === "selected" ? freshAutoResult.degradedReason : undefined) ??
-          constrainedRoute?.degradedReason ??
-          route?.degradedReason;
-        const target =
-          route !== null && routeCrossProviderFailoverFrom !== undefined
-            ? {
-                modelSelection: route.selection,
-                supportedRuntimeModes: providers.find(
-                  (provider) => provider.instanceId === route.selection.instanceId,
-                )?.supportedRuntimeModes,
+                // Launch preparation creates the worktree from the project root, so a
+                // parent checkout in another repository (such as a Git folder inside
+                // Scratch) would hand it a commit it cannot find.
+                if (parent.thread.worktreePath !== null) {
+                  yield* gitDriver
+                    .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
+                    .pipe(
+                      Effect.mapError(() =>
+                        failure(
+                          "invalid_request",
+                          `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
+                        ),
+                      ),
+                    );
+                }
+                workspaceStrategy = {
+                  type: "worktree",
+                  baseRef: base.commitSha,
+                  startFromOrigin: false,
+                };
               }
-            : primaryTarget;
-        if (!isRetryOfAcceptedDelegation && freshAutoPick === undefined) {
-          yield* requireAccountWithRoom(
-            {
-              selection: target.modelSelection,
-              projectId,
-              background: true,
-              requesterThreadId: parent.thread.id,
-              ...(input.routing === undefined ? {} : { routingConstraints: input.routing }),
-            },
-            accountRouting,
-          );
-          yield* requireMemoryForDelegation(memoryAdmission, peerLinks);
-        }
-        const runtimeMode =
-          reviewAssignment === undefined
-            ? yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode, target)
-            : RESTRICTED_REVIEW_RUNTIME_MODE;
-        const interactionMode =
-          reviewAssignment === undefined
-            ? yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode)
-            : "default";
-        let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-        if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
-          const project = yield* requireProject(foreignProjectId ?? parent.thread.projectId);
-          if (foreignProjectId !== undefined) {
-            // The parent's commit means nothing in another repository: start from its default branch.
-            workspaceStrategy = yield* defaultWorktreeStrategy(gitDriver, project.workspaceRoot);
-          } else {
-            const base = yield* gitDriver
-              .resolveCommit({
-                cwd: parent.thread.worktreePath ?? project.workspaceRoot,
-                revision: "HEAD",
+            }
+            // ThreadManagementService.dispatch is the chokepoint for this command
+            // type's own enablement check, using the same command id and its
+            // receipt-replay exemption, so no separate assert runs here.
+            const result = yield* threadManagement
+              .dispatch({
+                type: "delegated_task.request",
+                createdBy: "agent",
+                creationSource: "mcp",
+                commandId,
+                parentThreadId: scope.thread.threadId,
+                parentRunId: parentRun.id,
+                parentNodeId: parentRootNodeId,
+                task: taskPrompt(input),
+                ...(input.title === undefined ? {} : { title: input.title }),
+                modelSelection: target.modelSelection,
+                ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
+                ...(degradedReason === undefined ? {} : { degradedReason }),
+                ...(input.routing !== undefined && target.modelSelection.autoAccount === true
+                  ? { routingConstraints: input.routing }
+                  : {}),
+                runtimeMode,
+                interactionMode,
+                ...(foreignProjectId === undefined ? {} : { projectId: foreignProjectId }),
+                ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+                // Async delegations wake the parent on every child terminal; wait
+                // delegations deliver through the blocking tool call, so a wake is
+                // only needed if the parent settled first (timeout, disconnect).
+                completionWake: input.mode === "wait" ? "settled_only" : "always",
+                ...(review === undefined ? {} : { review }),
+                ...(reviewAssignment === undefined ? {} : { reviewAssignment }),
+                ...(nonImplementationRole === undefined ? {} : { tags: [nonImplementationRole] }),
+                ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
+                ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
               })
               .pipe(
-                Effect.mapError(() =>
-                  failure("invalid_request", "Unable to resolve the parent checkout commit."),
+                Effect.mapError((error) =>
+                  error._tag === "ThreadManagementProviderInstanceDisabledError"
+                    ? threadManagementFailure(error)
+                    : error._tag === "OrchestratorReviewRoundLimitError"
+                      ? reviewRoundLimitFailure(error)
+                      : failure(
+                          "orchestration_error",
+                          `Unable to create delegated task: ${errorMessage(error)}`,
+                        ),
                 ),
               );
-            // Launch preparation creates the worktree from the project root, so a
-            // parent checkout in another repository (such as a Git folder inside
-            // Scratch) would hand it a commit it cannot find.
-            if (parent.thread.worktreePath !== null) {
-              yield* gitDriver
-                .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
-                .pipe(
-                  Effect.mapError(() =>
-                    failure(
-                      "invalid_request",
-                      `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
-                    ),
-                  ),
-                );
+            const taskEvent = result.storedEvents.find(
+              (stored) =>
+                stored.event.type === "subagent.updated" &&
+                stored.event.payload.origin === "app_owned",
+            );
+            if (taskEvent?.event.type !== "subagent.updated") {
+              return yield* failure(
+                "orchestration_error",
+                "Delegated task command did not produce a task projection.",
+              );
             }
-            workspaceStrategy = {
-              type: "worktree",
-              baseRef: base.commitSha,
-              startFromOrigin: false,
-            };
-          }
-        }
-        // ThreadManagementService.dispatch is the chokepoint for this command
-        // type's own enablement check, using the same command id and its
-        // receipt-replay exemption, so no separate assert runs here.
-        const result = yield* threadManagement
-          .dispatch({
-            type: "delegated_task.request",
-            createdBy: "agent",
-            creationSource: "mcp",
-            commandId,
-            parentThreadId: scope.thread.threadId,
-            parentRunId: parentRun.id,
-            parentNodeId: parentRootNodeId,
-            task: taskPrompt(input),
-            ...(input.title === undefined ? {} : { title: input.title }),
-            modelSelection: target.modelSelection,
-            ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
-            ...(degradedReason === undefined ? {} : { degradedReason }),
-            ...(input.routing !== undefined && target.modelSelection.autoAccount === true
-              ? { routingConstraints: input.routing }
-              : {}),
-            runtimeMode,
-            interactionMode,
-            ...(foreignProjectId === undefined ? {} : { projectId: foreignProjectId }),
-            ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
-            // Async delegations wake the parent on every child terminal; wait
-            // delegations deliver through the blocking tool call, so a wake is
-            // only needed if the parent settled first (timeout, disconnect).
-            completionWake: input.mode === "wait" ? "settled_only" : "always",
-            ...(review === undefined ? {} : { review }),
-            ...(reviewAssignment === undefined ? {} : { reviewAssignment }),
-            ...(nonImplementationRole === undefined ? {} : { tags: [nonImplementationRole] }),
-            ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
-          })
-          .pipe(
-            Effect.mapError((error) =>
-              error._tag === "ThreadManagementProviderInstanceDisabledError"
-                ? threadManagementFailure(error)
-                : error._tag === "OrchestratorReviewRoundLimitError"
-                  ? reviewRoundLimitFailure(error)
-                  : failure(
-                      "orchestration_error",
-                      `Unable to create delegated task: ${errorMessage(error)}`,
-                    ),
-            ),
-          );
-        const taskEvent = result.storedEvents.find(
-          (stored) =>
-            stored.event.type === "subagent.updated" && stored.event.payload.origin === "app_owned",
+            const taskId = taskEvent.event.payload.id;
+            const childThreadId = taskEvent.event.payload.childThreadId;
+            const childRunEvent = result.storedEvents.find(
+              (stored) =>
+                stored.event.type === "run.created" && stored.event.threadId === childThreadId,
+            );
+            // The child's preparing run already counts against the repo cap, so its checkout is
+            // prepared after the admission reservation ends rather than counted twice meanwhile.
+            const prepareChildRun =
+              childThreadId !== null &&
+              childRunEvent?.event.type === "run.created" &&
+              childRunEvent.event.payload.workspacePreparation !== undefined
+                ? threadLaunch.prepareRun({
+                    commandId,
+                    threadId: childThreadId,
+                    runId: childRunEvent.event.payload.id,
+                  })
+                : undefined;
+            return { taskId, prepareChildRun };
+          },
         );
-        if (taskEvent?.event.type !== "subagent.updated") {
-          return yield* failure(
-            "orchestration_error",
-            "Delegated task command did not produce a task projection.",
-          );
-        }
-        const taskId = taskEvent.event.payload.id;
-        const childThreadId = taskEvent.event.payload.childThreadId;
-        const childRunEvent = result.storedEvents.find(
-          (stored) =>
-            stored.event.type === "run.created" && stored.event.threadId === childThreadId,
-        );
-        // The child's preparing run already counts against the repo cap, so its checkout is
-        // prepared after the admission reservation ends rather than counted twice meanwhile.
-        const prepareChildRun =
-          childThreadId !== null &&
-          childRunEvent?.event.type === "run.created" &&
-          childRunEvent.event.payload.workspacePreparation !== undefined
-            ? threadLaunch.prepareRun({
-                commandId,
-                threadId: childThreadId,
-                runId: childRunEvent.event.payload.id,
-              })
-            : undefined;
-        return { taskId, prepareChildRun };
-      });
 
-      const { taskId, prepareChildRun } = !needsRepoSlot
-        ? yield* dispatchDelegation(undefined)
-        : input.capExemption !== undefined
-          ? yield* dispatchDelegation(input.capExemption)
-          : yield* withRepoSlotOrUserRequest({
-              admission: repoConcurrencyAdmission,
-              projections,
-              projectId: input.target?.projectId ?? parent.thread.projectId,
-              // A child on another machine is counted there, apart from its parent's unit.
-              ...(explicitEnvironmentId === undefined
-                ? { delegatingThreadId: parent.thread.id }
-                : {}),
-              caller: parent.thread,
-              runId: parentRun.id,
-              use: (bypass, decision) =>
-                dispatchDelegation(bypass, decision?.sharesSlotOf !== undefined),
-            });
-      if (prepareChildRun !== undefined) yield* prepareChildRun;
+        const { taskId, prepareChildRun } = !needsRepoSlot
+          ? yield* dispatchDelegation(undefined)
+          : input.capExemption !== undefined
+            ? yield* dispatchDelegation(input.capExemption)
+            : yield* withRepoSlotOrUserRequest({
+                admission: repoConcurrencyAdmission,
+                projections,
+                projectId: input.target?.projectId ?? parent.thread.projectId,
+                // A child on another machine is counted there, apart from its parent's unit.
+                ...(explicitEnvironmentId === undefined
+                  ? { delegatingThreadId: parent.thread.id }
+                  : {}),
+                caller: parent.thread,
+                runId: parentRun.id,
+                use: (bypass, decision) =>
+                  dispatchDelegation(bypass, decision?.sharesSlotOf !== undefined),
+              });
+        if (prepareChildRun !== undefined) yield* prepareChildRun;
 
-      if (input.mode !== "wait") {
-        return yield* readTask(scope, taskId, false, parentRun);
-      }
-      return yield* awaitTask(scope, taskId, parentRun, input.timeoutMs);
-    }),
+        return { scope, parentRun, taskId, existingForScopeKey: false };
+      },
+    ),
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
       const scope = yield* requireThreadScope(callerScope, "task_status");
       return yield* readTask(scope, taskId, false, "task-status");
@@ -5016,6 +5113,10 @@ const make = Effect.gen(function* () {
         ) {
           // Every thread's provider re-check shares the request's one wait.
           const recheckBy = yield* recheckDeadline;
+          // Every new thread of the batch shares the parent's checkout, so one look answers them all.
+          const requireParentCheckout = yield* Effect.cached(
+            requireLiveParentCheckout(parent.thread),
+          );
           return yield* Effect.forEach(
             input.threads,
             (request, index) =>
@@ -5038,6 +5139,13 @@ const make = Effect.gen(function* () {
                   );
                 }
                 const isRetryOfAcceptedCreation = yield* threadManagement.hasReceipt(commandId);
+                if (!isRetryOfAcceptedCreation) {
+                  yield* requireParentCheckout.pipe(
+                    Effect.mapError((error) =>
+                      failure(error.code, `Thread ${index + 1}: ${error.message}`),
+                    ),
+                  );
+                }
                 const committedThread = isRetryOfAcceptedCreation
                   ? yield* threadManagement
                       .getThreadShell(threadId)
@@ -5662,6 +5770,26 @@ const make = Effect.gen(function* () {
         status: result.type === "already_terminal" ? result.run.status : "interrupt_requested",
       } satisfies OrchestratorMcpThreadInterruptResult;
     }),
+  };
+
+  // Two delegations naming the same work must not both miss each other's task. Only admission
+  // holds the gate: a wait inside it would stall the second call until the first task ended.
+  const scopedDelegationGate = makeKeyedGate();
+  const { admitDelegation, ...methods } = service;
+  return OrchestratorMcpService.of({
+    ...methods,
+    delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
+      const admission = admitDelegation(callerScope, input);
+      const admitted = yield* input.scopeKey === undefined || callerScope.thread === undefined
+        ? admission
+        : scopedDelegationGate(`${callerScope.thread.threadId}\0${input.scopeKey}`, admission);
+      const result = yield* input.mode === "wait"
+        ? awaitTask(admitted.scope, admitted.taskId, admitted.parentRun, input.timeoutMs)
+        : readTask(admitted.scope, admitted.taskId, false, admitted.parentRun);
+      return admitted.existingForScopeKey
+        ? { ...result, existingForScopeKey: true as const }
+        : result;
+    }),
   });
 });
 
@@ -5672,6 +5800,7 @@ export const layer: Layer.Layer<
   | ThreadManagementService.ThreadManagementService
   | ThreadLaunchService.ThreadLaunchService
   | GitVcsDriver.GitVcsDriver
+  | FileSystem.FileSystem
   | ProviderRegistry.ProviderRegistry
   | ProviderAdapterRegistry.ProviderAdapterRegistryV2
   | ScheduledTaskService.ScheduledTaskService

@@ -78,6 +78,7 @@ import { MCP_TOOLKITS } from "../toolkits.testkit.ts";
 const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+  Layer.provide(NodeServices.layer),
 );
 
 const layerOrchestratorMcpServer = ({
@@ -174,6 +175,7 @@ const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
     ),
   ),
   Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+  Layer.provide(NodeServices.layer),
 );
 
 const threadId = ThreadId.make("mcp-core-thread");

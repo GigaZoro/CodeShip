@@ -982,6 +982,7 @@ it.effect(
         worktreePath: "/repo-worktree",
         tags: ["Brainstorm", "billing"],
         repoCapBypass: "user_requested",
+        scopeKey: "AB#8019",
         createdBy: "user",
         creationSource: "web",
       });
@@ -1025,9 +1026,10 @@ it.effect(
       assert.equal(child.thread.branch, parent.thread.branch);
       assert.equal(child.thread.worktreePath, parent.thread.worktreePath);
       assert.equal(child.thread.lineage.parentThreadId, parentThreadId);
-      // A slot-holding child must not pass as passive, or claim the bypass its parent was given.
+      // A slot-holding child must not pass as passive, or claim the bypass or work its parent was given.
       assert.deepEqual(child.thread.tags, ["billing"]);
       assert.isUndefined(child.thread.repoCapBypass);
+      assert.isUndefined(child.thread.scopeKey);
 
       const childPullRequest = {
         ...parentPullRequest,

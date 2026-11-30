@@ -52,12 +52,14 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Duration from "effect/Duration";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -133,7 +135,21 @@ const layerOrchestratorServiceWithGit = (
 ) =>
   OrchestratorMcpService.layer.pipe(
     Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
-    Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)(git)),
+    Layer.provide(
+      Layer.mock(GitVcsDriver.GitVcsDriver)({
+        // Unless a test says otherwise, a project is no repository and a checkout is its folder.
+        listWorktreePaths: (cwd) =>
+          Effect.fail(
+            new GitCommandError({
+              operation: "GitVcsDriver.test",
+              command: "git worktree list",
+              cwd,
+              detail: "Not a git repository.",
+            }),
+          ),
+        ...git,
+      }),
+    ),
     Layer.provide(Layer.mock(PeerLinks.PeerLinks)({ list: Effect.succeed(links) })),
     Layer.provide(memory),
   );
@@ -1581,6 +1597,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         modelSelection,
         runtimeMode: "full-access",
         interactionMode: "default",
+        worktreePath: null,
       },
       runs: [
         {
@@ -3277,6 +3294,231 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
+  const spawnDependencies = (input: {
+    readonly tasks: Ref.Ref<ReadonlyArray<Record<string, unknown>>>;
+    readonly dispatched: Ref.Ref<ReadonlyArray<OrchestrationV2ServerCommand>>;
+    readonly parentWorktreePath?: string;
+    /** Holds each dispatch open this long on the test clock, so concurrent calls overlap. */
+    readonly dispatchDelay?: Duration.Input;
+  }) =>
+    Layer.mergeAll(
+      NodeServices.layer,
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadRecords: (threadId) =>
+          threadId === parentThreadId
+            ? Ref.get(input.tasks).pipe(
+                Effect.map((tasks) => {
+                  const parent = parentProjection(tasks);
+                  return {
+                    ...parent,
+                    thread: { ...parent.thread, worktreePath: input.parentWorktreePath ?? null },
+                  } as OrchestrationV2ThreadProjection;
+                }),
+              )
+            : Effect.succeed(childProjection),
+        getThreadShell: (id) => Effect.succeed(liveThreadShell(id)),
+        hasReceipt: () => Effect.succeed(false),
+        isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+        assertProviderInstanceEnabled: () => Effect.void,
+        dispatch: (command) =>
+          Effect.gen(function* () {
+            yield* Ref.update(input.dispatched, (commands) => [...commands, command]);
+            if (input.dispatchDelay !== undefined) yield* Effect.sleep(input.dispatchDelay);
+            const tasks = yield* Ref.get(input.tasks);
+            const task = {
+              id: NodeId.make(`node:mcp-scope-task-${tasks.length}`),
+              threadId: parentThreadId,
+              runId: parentRunId,
+              parentNodeId,
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: codexInstanceId,
+              providerThreadId: null,
+              childThreadId,
+              nativeTaskRef: null,
+              prompt: "Fix it.",
+              title: null,
+              model: "gpt-5.4",
+              status: "running",
+              result: null,
+              startedAt: null,
+              completedAt: null,
+              ...(command.type === "delegated_task.request" && command.scopeKey !== undefined
+                ? { scopeKey: command.scopeKey }
+                : {}),
+            };
+            yield* Ref.set(input.tasks, [...tasks, task]);
+            return {
+              sequence: 1,
+              storedEvents: [
+                {
+                  sequence: 1,
+                  commandId: null,
+                  event: { type: "subagent.updated", payload: task },
+                },
+              ],
+            } as never;
+          }),
+      }),
+      providerRegistryLayer([
+        providerSnapshot({
+          instanceId: codexInstanceId,
+          driver: ProviderDriverKind.make("codex"),
+          model: "gpt-5.4",
+        }),
+      ]),
+      adapterRegistryLayer([codexInstanceId]),
+      Layer.mock(ProjectService.ProjectService)({
+        getById: (id) =>
+          Effect.succeedSome({ id, title: "Repo", workspaceRoot: "/repos/app" } as never),
+      }),
+      Layer.mock(SecretRequests.SecretRequests)({}),
+      Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+      Layer.mock(CommandRunner.CommandRunner)({}),
+      Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      ServerSettings.layerTest(),
+    );
+
+  it.effect("a delegation naming the work of a running task returns that task", () =>
+    Effect.gen(function* () {
+      const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+      const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const delegate = (scopeKey: string) =>
+          service.delegateTask(scope, { task: "Fix it.", mode: "async", scopeKey });
+
+        const first = yield* delegate("AB#8019");
+        const again = yield* delegate("AB#8019");
+        assert.equal(again.taskId, first.taskId);
+        assert.isTrue(again.existingForScopeKey);
+        assert.isUndefined(first.existingForScopeKey);
+        assert.equal((yield* Ref.get(dispatched)).length, 1);
+
+        yield* delegate("AB#8020");
+        assert.equal((yield* Ref.get(dispatched)).length, 2);
+
+        // A review must not be handed an implementation task as if it were its own.
+        const review = yield* service
+          .delegateTask(scope, {
+            task: "Review it.",
+            mode: "async",
+            scopeKey: "AB#8019",
+            role: "review",
+          })
+          .pipe(Effect.flip);
+        assert.equal(review.code, "invalid_request");
+        assert.equal((yield* Ref.get(dispatched)).length, 2);
+
+        // Finished work no longer holds its key.
+        yield* Ref.update(tasks, (all) => all.map((task) => ({ ...task, status: "completed" })));
+        const fresh = yield* delegate("AB#8019");
+        assert.notEqual(fresh.taskId, first.taskId);
+        assert.equal((yield* Ref.get(dispatched)).length, 3);
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorService.pipe(Layer.provide(spawnDependencies({ tasks, dispatched }))),
+        ),
+      );
+    }),
+  );
+
+  it.effect("two delegations naming the same work at once start one task", () =>
+    Effect.gen(function* () {
+      const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+      const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const delegate = service.delegateTask(scope, {
+          task: "Fix it.",
+          mode: "async",
+          scopeKey: "AB#8019",
+        });
+        const both = yield* Effect.all([delegate, delegate], { concurrency: 2 }).pipe(
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("1 second");
+        const [first, second] = yield* Fiber.join(both);
+        assert.equal(second.taskId, first.taskId);
+        assert.equal((yield* Ref.get(dispatched)).length, 1);
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorService.pipe(
+            Layer.provide(spawnDependencies({ tasks, dispatched, dispatchDelay: "1 second" })),
+          ),
+        ),
+      );
+    }),
+  );
+
+  it.effect("create_threads from a thread whose worktree was removed starts nothing", () =>
+    Effect.gen(function* () {
+      const worktreePath = "/repos/app-worktrees/shipped";
+      const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+      const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+      const failed = yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.createThreads(scope, { threads: [{}, {}] }).pipe(Effect.flip);
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorServiceWithGit({
+            listWorktreePaths: () => Effect.succeed(["/repos/app"]),
+          }).pipe(
+            Layer.provide(
+              spawnDependencies({ tasks, dispatched, parentWorktreePath: worktreePath }),
+            ),
+          ),
+        ),
+      );
+      assert.equal(failed.code, "invalid_request");
+      assert.include(failed.message, worktreePath);
+      assert.equal((yield* Ref.get(dispatched)).length, 0);
+    }),
+  );
+
+  it.effect.each([
+    { isolation: "shared", listed: false },
+    { isolation: "worktree", listed: false },
+    { isolation: "shared", listed: true },
+  ] as const)(
+    "a delegation from a $isolation parent whose worktree is listed=$listed",
+    ({ isolation, listed }) =>
+      Effect.gen(function* () {
+        const worktreePath = "/repos/app-worktrees/shipped";
+        const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        const result = yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* service
+            .delegateTask(scope, { task: "Fix it.", mode: "async", isolation })
+            .pipe(Effect.result);
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorServiceWithGit({
+              listWorktreePaths: () =>
+                Effect.succeed(listed ? ["/repos/app", worktreePath] : ["/repos/app"]),
+            }).pipe(
+              Layer.provide(
+                spawnDependencies({ tasks, dispatched, parentWorktreePath: worktreePath }),
+              ),
+            ),
+          ),
+        );
+        if (listed) {
+          assert.isTrue(Result.isSuccess(result));
+          assert.equal((yield* Ref.get(dispatched)).length, 1);
+          return;
+        }
+        assert.isTrue(Result.isFailure(result));
+        if (Result.isFailure(result)) {
+          assert.equal(result.failure.code, "invalid_request");
+          assert.include(result.failure.message, worktreePath);
+        }
+        assert.equal((yield* Ref.get(dispatched)).length, 0);
+      }),
+  );
+
   it.live.each([
     { name: "parent instance", parentEnabled: true, model: "gpt-5.4" },
     { name: "alternate instance", parentEnabled: false, model: "gpt-5.5" },
@@ -3342,7 +3584,10 @@ describe("OrchestratorMcpService provider resolution", () => {
                   getProviders: Ref.get(registered),
                   refreshInstance: () => Ref.get(registered),
                 }),
-                Layer.mock(ProjectService.ProjectService)({}),
+                Layer.mock(ProjectService.ProjectService)({
+                  getById: (id) =>
+                    Effect.succeedSome({ id, title: "Repo", workspaceRoot: cwd } as never),
+                }),
                 Layer.mock(SecretRequests.SecretRequests)({}),
                 Layer.mock(RemoteDelegation.RemoteDelegation)({}),
                 Layer.mock(CommandRunner.CommandRunner)({}),
@@ -8753,6 +8998,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
 
             const layer = layerOrchestratorServiceWithGit(
               {
+                listWorktreePaths: () => Effect.succeed(["/workspace/codeship"]),
                 resolveCommit: () => Effect.succeed({ commitSha: "abc123" }),
                 execute: ({ args }) =>
                   args.join(" ") === "branch -r --contains HEAD"
@@ -9025,6 +9271,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             );
 
             const layer = layerOrchestratorServiceWithGit({
+              listWorktreePaths: () => Effect.succeed(["/workspace/codeship"]),
               resolveCommit: () => Effect.succeed({ commitSha: "abc123" }),
             }).pipe(Layer.provide(dependencies));
 
@@ -9180,6 +9427,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
         );
         const raceLayer = layerOrchestratorServiceWithGit({
+          listWorktreePaths: () => Effect.succeed(["/workspace/codeship"]),
           resolveCommit: () => Effect.succeed({ commitSha: "abc123" }),
         }).pipe(Layer.provide(raceDeps));
         yield* Effect.gen(function* () {
@@ -9319,7 +9567,9 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
             );
 
-            const layer = layerOrchestratorService.pipe(Layer.provide(dependencies));
+            const layer = layerOrchestratorServiceWithGit({
+              listWorktreePaths: () => Effect.succeed(["/workspace/codeship"]),
+            }).pipe(Layer.provide(dependencies));
             const outcome = yield* Effect.gen(function* () {
               const service = yield* OrchestratorMcpService.OrchestratorMcpService;
               return yield* service

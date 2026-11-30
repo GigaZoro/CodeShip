@@ -95,12 +95,13 @@ export function withCreationProvenance(
 ): OrchestrationV2ServerCommand {
   switch (command.type) {
     case "thread.create": {
-      // Only the server stamps a link's origin, a launching chat or a cap bypass, so a client cannot set one.
+      // Only the server stamps a link's origin, a launching chat, a cap bypass or a scope key, so a client cannot set one.
       const {
         linkOrigin: _linkOrigin,
         delegatedFrom: _delegatedFrom,
         launchedFrom: _launchedFrom,
         repoCapBypass: _repoCapBypass,
+        scopeKey: _scopeKey,
         ...rest
       } = command;
       return { ...rest, ...provenance };
@@ -426,7 +427,7 @@ export interface ThreadManagementServiceShape {
   readonly getShellSnapshot: (
     options?: Pick<
       ShellSnapshotOptions,
-      "location" | "projectId" | "unsettledOnly" | "worktreePath" | "threadIds"
+      "location" | "projectId" | "unsettledOnly" | "worktreePath" | "scopeKey" | "threadIds"
     >,
   ) => Effect.Effect<OrchestrationV2ThreadShellSnapshot, Orchestrator.OrchestratorV2Error>;
   readonly listActiveSubagentThreadIds: Orchestrator.OrchestratorV2["Service"]["listActiveSubagentThreadIds"];
