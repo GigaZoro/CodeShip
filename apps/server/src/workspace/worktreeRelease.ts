@@ -344,6 +344,11 @@ const holdsOnlyFolders = (folder: string) =>
       ),
   );
 
+// Under load, macOS can report that a child lost a process-group race while Git still finishes the command.
+const SPAWN_NOISE = /^\S*git: child setpgid \(\d+ to \d+\): Operation not permitted$/;
+const reportsProblem = (stderr: string) =>
+  stderr.split("\n").some((line) => line.trim() !== "" && !SPAWN_NOISE.test(line.trim()));
+
 const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
   cwd: string,
   args: string[],
@@ -365,7 +370,7 @@ const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
     maxOutputBytes: options.maxOutputBytes ?? 4 * 1024 * 1024,
     ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
   });
-  if (result.stdoutTruncated || result.stderrTruncated || result.stderr.trim() !== "")
+  if (result.stdoutTruncated || result.stderrTruncated || reportsProblem(result.stderr))
     return yield* new GitCommandError({
       operation: "WorktreeRelease.inspect",
       command: args[0]!,
@@ -442,7 +447,7 @@ export const readReleasedBranchBase = Effect.fn("WorktreeRelease.readBranchBase"
     if (
       result.stdoutTruncated ||
       result.stderrTruncated ||
-      result.stderr.trim() ||
+      reportsProblem(result.stderr) ||
       (result.exitCode !== 0 && result.exitCode !== 1)
     )
       return yield* new GitCommandError({
