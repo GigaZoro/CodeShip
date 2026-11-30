@@ -1,3 +1,7 @@
+## 2026-11-30 — An agent's turn-end settle or archive survives a server restart
+
+- When an agent settles or archives its own chat during its turn, the request is now saved with the chat. If T3.CodeShip restarts or updates before the turn ends, the chat still settles or archives once the turn completes. Before, the request was lost and the chat stayed active. As before, a failed turn leaves the chat as it was, and so does pinning, snoozing or unsettling the chat, or sending it a new message, before the turn ends.
+
 ## 2026-11-30 — The theme editor checks contrast
 
 - The theme editor lists every text or control color that falls below WCAG AA on its background, with its ratio and the one it needs. **Fix** changes only that color's lightness until it passes, **Fix all** does that for every listed pair, **Undo contrast fix** restores the colors, and **Greyscale preview** shows the app without color.
