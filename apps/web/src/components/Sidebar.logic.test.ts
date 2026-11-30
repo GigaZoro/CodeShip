@@ -12,6 +12,7 @@ import {
   keepsSidebarFolderPreviewPlace,
   resolveSidebarSelectableThreads,
   partitionSidebarUserFolders,
+  sidebarNestedParentRowId,
   newThreadAsksForProject,
   deleteSelectedThreadEntries,
   getFallbackThreadIdAfterDelete,
@@ -2085,5 +2086,31 @@ describe("newThreadAsksForProject", () => {
     expect(newThreadAsksForProject(ungrouped, 1, 3)).toBe(false);
     expect(newThreadAsksForProject(ungrouped, 0, 0)).toBe(false);
     expect(newThreadAsksForProject({ project: true, machine: false }, 2, 2)).toBe(false);
+  });
+});
+
+describe("sidebarNestedParentRowId", () => {
+  const copies = new Set(["parent-in-folder"]);
+  it.each([
+    {
+      name: "a Working row under a parent copied from a folder",
+      parent: "parent-in-folder",
+      working: true,
+      expected: "copy:parent-in-folder",
+    },
+    {
+      name: "a Working row under a parent only on the shelf",
+      parent: "shelf-parent",
+      working: true,
+      expected: "shelf-parent",
+    },
+    {
+      name: "a folder row under its parent",
+      parent: "parent-in-folder",
+      working: false,
+      expected: "parent-in-folder",
+    },
+  ])("$name", ({ parent, working, expected }) => {
+    expect(sidebarNestedParentRowId(parent, working, copies)).toBe(expected);
   });
 });

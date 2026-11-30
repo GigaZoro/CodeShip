@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { chatFamilyKeys, nestChatRows } from "./chatNesting.ts";
+import { chatFamily, nestChatRows } from "./chatNesting.ts";
 
 interface Chat {
   readonly id: string;
@@ -38,7 +38,7 @@ describe("nestChatRows", () => {
       name: "descendants past depth 2 follow their depth-2 ancestor at depth 2",
       threads: [chat("a"), chat("b", "a"), chat("c", "b"), chat("d", "c"), chat("e", "d")],
       expanded: ["a", "b", "c"],
-      expected: ["a(4)", "  b(3)", "    c", "    d", "    e"],
+      expected: ["a(1)", "  b(1)", "    c", "    d", "    e"],
     },
     {
       name: "a pinned child listed in another section stays top-level here",
@@ -68,7 +68,7 @@ describe("nestChatRows", () => {
       name: "a cycle is broken and lists every thread once",
       threads: [chat("a", "c"), chat("b", "a"), chat("c", "b")],
       expanded: ["a", "b", "c"],
-      expected: ["b(2)", "  c(1)", "    a"],
+      expected: ["b(1)", "  c(1)", "    a"],
     },
   ])("$name", ({ threads, expanded, expected }) => {
     const openState = new Map(expanded.map((key) => [key, true] as const));
@@ -89,16 +89,16 @@ describe("nestChatRows", () => {
     ]);
   });
 
-  it("keeps a parent the user closed closed over the revealed row", () => {
+  it("opens a parent the user closed when its child is the revealed row", () => {
     const rows = nestChatRows([chat("a"), chat("b", "a")], accessors, {
       openState: new Map([["a", false]]),
       revealKey: "b",
     });
-    expect(shape(rows)).toEqual(["a(1)"]);
+    expect(shape(rows)).toEqual(["a(1)", "  b"]);
   });
 });
 
-describe("chatFamilyKeys", () => {
+describe("chatFamily", () => {
   const threads = [
     chat("root"),
     chat("child", "root"),
@@ -109,12 +109,17 @@ describe("chatFamilyKeys", () => {
     chat("loop-b", "loop-a"),
   ];
   it.each([
-    { focus: "grandchild", expected: ["root", "child", "grandchild", "sibling"] },
-    { focus: "root", expected: ["root", "child", "grandchild", "sibling"] },
-    { focus: "stranger", expected: ["stranger"] },
-    { focus: "loop-a", expected: ["loop-a", "loop-b"] },
-    { focus: "missing", expected: [] },
-  ])("the family of $focus", ({ focus, expected }) => {
-    expect([...chatFamilyKeys(threads, accessors, focus)].sort()).toEqual([...expected].sort());
+    { focus: "grandchild", root: "root", expected: ["root", "child", "grandchild", "sibling"] },
+    { focus: "root", root: "root", expected: ["root", "child", "grandchild", "sibling"] },
+    { focus: "stranger", root: "stranger", expected: ["stranger"] },
+    { focus: "loop-a", root: "loop-b", expected: ["loop-a", "loop-b"] },
+  ])("the family of $focus", ({ focus, root, expected }) => {
+    const family = chatFamily(threads, accessors, focus);
+    expect(family?.rootKey).toBe(root);
+    expect([...(family?.keys ?? [])].sort()).toEqual([...expected].sort());
+  });
+
+  it("has no family for a chat that is not listed", () => {
+    expect(chatFamily(threads, accessors, "missing")).toBeNull();
   });
 });

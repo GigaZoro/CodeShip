@@ -42,12 +42,11 @@ import { requestCustomSnooze } from "./CustomSnoozeDialog";
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
 import {
+  SIDEBAR_CHAT_NESTING,
   setSidebarChatFamilyFocus,
-  useSidebarChatFamilyFocusKey,
+  useSidebarChatFamilyFocus,
 } from "./sidebar/sidebarChatFamilyFilter";
 import {
-  type ChatNestingAccessors,
-  chatFamilyKeys,
   chatParentOpenStateAtom,
   type NestedChatRow,
   nestChatRows,
@@ -280,6 +279,7 @@ import {
   sidebarMachineProjectFolderKey,
   sidebarUserFolderKey,
   partitionSidebarUserFolders,
+  sidebarNestedParentRowId,
   buildBulkTitleRegenerationContextMenuItem,
   buildBulkPinContextMenuItem,
   buildBulkUnpinContextMenuItem,
@@ -501,14 +501,6 @@ function threadShellKey(thread: Pick<SidebarThreadSummary, "environmentId" | "id
   return scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
 }
 
-const SIDEBAR_CHAT_NESTING: ChatNestingAccessors<EnvironmentThreadShell> = {
-  keyOf: threadShellKey,
-  parentKeyOf: (thread) => {
-    const parent = chatParentRef(thread);
-    return parent === null ? null : scopedThreadKey(parent);
-  },
-};
-
 const NO_DRAGGED_ORDER: readonly string[] = [];
 const NO_DRAGGED_ORDERS: {
   readonly settledOrder: readonly string[];
@@ -638,7 +630,8 @@ export function useSidebarThreads(input: {
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly hiddenTaskThreadKeys: ReadonlySet<string>;
   readonly routeRowThreadKey: string | null;
-  readonly familyFocusKey: string | null;
+  /** Set while the sidebar lists only one chat's family. */
+  readonly familyKeys: ReadonlySet<string> | null;
   readonly grouping: SidebarThreadGrouping;
   readonly nowMs: number;
 }) {
@@ -653,15 +646,12 @@ export function useSidebarThreads(input: {
     routeRowThreadKey,
     grouping,
   } = input;
-  const familyKeys =
-    input.familyFocusKey === null
-      ? null
-      : chatFamilyKeys(input.threads, SIDEBAR_CHAT_NESTING, input.familyFocusKey);
-  // A focus thread that is gone shows every chat, and the header drops the filter.
-  const chatFamilyFiltered = familyKeys !== null && familyKeys.size > 0;
-  const threads = chatFamilyFiltered
-    ? input.threads.filter((thread) => familyKeys.has(threadShellKey(thread)))
-    : input.threads;
+  const familyKeys = input.familyKeys;
+  const chatFamilyFiltered = familyKeys !== null;
+  const threads =
+    familyKeys === null
+      ? input.threads
+      : input.threads.filter((thread) => familyKeys.has(threadShellKey(thread)));
   const workingShelfEnabled = useClientSettings((s) => s.sidebarWorkingShelfEnabled);
   const nestChildChats = useClientSettings((s) => s.sidebarNestChildChats);
   const chatParentOpenState = useAtomValue(chatParentOpenStateAtom);
@@ -1864,7 +1854,7 @@ export default function Sidebar({
     canClearMissingScope: allProjectSnapshotsReady && allProjectConfigsReady,
   });
   const threads = useQuietThreadShells();
-  const chatFamilyFocusKey = useSidebarChatFamilyFocusKey();
+  const chatFamilyFocus = useSidebarChatFamilyFocus();
   const setChatParentOpenState = useAtomSet(chatParentOpenStateAtom);
   const toggleNestedChildren = (threadKey: string, open: boolean) =>
     setChatParentOpenState((state) => setChatParentOpen(state, threadKey, open));
@@ -2149,7 +2139,7 @@ export default function Sidebar({
     delegatedUnderParent,
     hiddenTaskThreadKeys,
     routeRowThreadKey,
-    familyFocusKey: chatFamilyFocusKey,
+    familyKeys: chatFamilyFocus?.keys ?? null,
     nowMs,
     grouping: {
       projects: groupBy.project
@@ -2172,7 +2162,7 @@ export default function Sidebar({
     },
   });
   const chatFamilyFocusTitle = chatFamilyFiltered
-    ? (threads.find((thread) => threadShellKey(thread) === chatFamilyFocusKey)?.title ?? "")
+    ? (threads.find((thread) => threadShellKey(thread) === chatFamilyFocus?.focusKey)?.title ?? "")
     : "";
   const away = useAway();
   const awaySummary =
@@ -4864,13 +4854,12 @@ export default function Sidebar({
                 <Button
                   size="xs"
                   variant="ghost"
-                  aria-label={t("Show all chats")}
                   onClick={() => {
                     clearSelection();
                     setSidebarChatFamilyFocus(null);
                   }}
                 >
-                  {t("Clear filter")}
+                  {t("Show all chats")}
                 </Button>
               </div>
             ) : null}
@@ -4991,18 +4980,18 @@ export default function Sidebar({
                         );
                         const copy = folder === undefined && workingCopyKeys.has(threadKey);
                         const needsYou = section === "needs-you";
+                        const onWorkingShelf = folder === undefined && section === "working";
                         const nested = needsYou
                           ? undefined
-                          : (folder === undefined && section === "working"
-                              ? workingNestedRows
-                              : nestedRows
-                            ).get(threadKey);
+                          : (onWorkingShelf ? workingNestedRows : nestedRows).get(threadKey);
                         const nestedParentRow =
                           nested?.parentKey == null
                             ? undefined
-                            : copy && workingCopyKeys.has(nested.parentKey)
-                              ? `copy:${nested.parentKey}`
-                              : nested.parentKey;
+                            : sidebarNestedParentRowId(
+                                nested.parentKey,
+                                onWorkingShelf,
+                                workingCopyKeys,
+                              );
                         // A rename begun on a copy stays there while the copy is listed.
                         const isRenaming =
                           renamingThreadKey === threadKey &&

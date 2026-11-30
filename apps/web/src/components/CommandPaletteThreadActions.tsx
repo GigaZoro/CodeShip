@@ -41,10 +41,11 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { readThreadFolderMenuState, useThreadFolderActions } from "../hooks/useThreadFolderActions";
 import { archiveThreadWithConfirm } from "../lib/archiveThreadWithConfirm";
-import { useQuietThreadShells, useThreadTitle } from "../state/entities";
+import { useThreadTitle } from "../state/entities";
 import {
   setSidebarChatFamilyFocus,
-  useSidebarChatFamilyFocusKey,
+  useHasChildChats,
+  useSidebarChatFamilyFocus,
 } from "./sidebar/sidebarChatFamilyFilter";
 import { environmentServerConfigsAtom } from "../state/server";
 import { buildThreadRouteParams } from "../threadRoutes";
@@ -107,8 +108,10 @@ export function useActiveThreadPaletteItems(
   const navigate = useNavigate();
   const parentRef = thread ? chatParentRef(thread) : null;
   const parentTitle = useThreadTitle(parentRef);
-  const familyFocusKey = useSidebarChatFamilyFocusKey();
-  const allThreads = useQuietThreadShells();
+  const familyFiltered = useSidebarChatFamilyFocus() !== null;
+  const hasChildChats = useHasChildChats(
+    thread ? scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) : null,
+  );
   if (!thread) return [];
 
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
@@ -134,7 +137,7 @@ export function useActiveThreadPaletteItems(
       },
     });
   }
-  if (familyFocusKey !== null) {
+  if (familyFiltered) {
     items.push({
       kind: "action",
       value: "action:thread-family-filter-clear",
@@ -143,13 +146,7 @@ export function useActiveThreadPaletteItems(
       icon: <GitBranchIcon className={ITEM_ICON_CLASS} />,
       run: async () => setSidebarChatFamilyFocus(null),
     });
-  } else if (
-    parentRef !== null ||
-    allThreads.some((candidate) => {
-      const parent = chatParentRef(candidate);
-      return parent !== null && scopedThreadKey(parent) === threadKey;
-    })
-  ) {
+  } else if (parentRef !== null || hasChildChats) {
     items.push({
       kind: "action",
       value: "action:thread-family-filter",

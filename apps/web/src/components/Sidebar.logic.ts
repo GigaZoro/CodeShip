@@ -1738,3 +1738,12 @@ export function sidebarSectionsListThread(
     threadNeedsYouReason(thread, { now }) === null
   );
 }
+
+/** The tree row a nested row lists under: on the Working shelf, a parent's copy when it has one. */
+export function sidebarNestedParentRowId(
+  parentKey: string,
+  onWorkingShelf: boolean,
+  workingCopyKeys: ReadonlySet<string>,
+): string {
+  return onWorkingShelf && workingCopyKeys.has(parentKey) ? `copy:${parentKey}` : parentKey;
+}

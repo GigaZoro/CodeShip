@@ -13,7 +13,7 @@ export interface NestedChatRow<T> {
   readonly depth: number;
   /** The row this one lists under, or null at the top level. */
   readonly parentKey: string | null;
-  /** Rows listed under this one, at every depth; 0 for a row without children. */
+  /** Rows listed directly under this one; 0 for a row without children. */
   readonly childCount: number;
   /** Meaningful only with children. */
   readonly expanded: boolean;
@@ -26,8 +26,8 @@ export type ChatParentOpenState = ReadonlyMap<string, boolean>;
 
 /**
  * Lists each chat under its parent when both are in `threads` (one section or folder, in display
- * order). Depth caps at 2. Closed rows hide their children; `revealKey` opens its ancestors
- * unless the user closed them. O(n): each ancestry resolves once, a cycle breaks where it closes.
+ * order), at most 2 deep. Closed rows hide their children, but `revealKey` (the open chat) always
+ * opens its ancestors. O(n): each ancestry resolves once, a cycle breaks where it closes.
  */
 export function nestChatRows<T>(
   threads: ReadonlyArray<T>,
@@ -88,17 +88,11 @@ export function nestChatRows<T>(
   // follow their depth-2 ancestor instead of becoming its children.
   const children: number[][] = Array.from({ length: count }, () => []);
   const followers: number[][] = Array.from({ length: count }, () => []);
-  const childCount = new Int32Array(count);
   for (let index = 0; index < count; index += 1) {
     const own = depth[index]!;
-    if (own === 0) continue;
-    childCount[rootOf[index]!]! += 1;
     if (own === 1) children[rootOf[index]!]!.push(index);
-    else {
-      childCount[atDepth1[index]!]! += 1;
-      if (own === 2) children[atDepth1[index]!]!.push(index);
-      else followers[atDepth2[index]!]!.push(index);
-    }
+    else if (own === 2) children[atDepth1[index]!]!.push(index);
+    else if (own > 2) followers[atDepth2[index]!]!.push(index);
   }
 
   const expanded = new Set<number>();
@@ -110,12 +104,9 @@ export function nestChatRows<T>(
     options.revealKey === undefined || options.revealKey === null
       ? undefined
       : indexByKey.get(options.revealKey);
-  const revealAncestor = (index: number) => {
-    if (options.openState.get(keys[index]!) !== false) expanded.add(index);
-  };
   if (reveal !== undefined && depth[reveal]! > 0) {
-    revealAncestor(rootOf[reveal]!);
-    if (depth[reveal]! > 1) revealAncestor(atDepth1[reveal]!);
+    expanded.add(rootOf[reveal]!);
+    if (depth[reveal]! > 1) expanded.add(atDepth1[reveal]!);
   }
 
   const rows: NestedChatRow<T>[] = [];
@@ -125,7 +116,7 @@ export function nestChatRows<T>(
       key: keys[index]!,
       depth: rowDepth,
       parentKey: parent === NO_PARENT ? null : keys[parent]!,
-      childCount: childCount[index]!,
+      childCount: children[index]!.length,
       expanded: expanded.has(index),
     });
   for (let root = 0; root < count; root += 1) {
@@ -144,15 +135,19 @@ export function nestChatRows<T>(
   return rows;
 }
 
-/**
- * The keys of the family `focusKey` belongs to: its root, the furthest ancestor among `threads`,
- * and every descendant of that root. Empty when `focusKey` is not among `threads`.
- */
-export function chatFamilyKeys<T>(
+export interface ChatFamily {
+  /** The furthest ancestor of the focus chat among the threads. */
+  readonly rootKey: string;
+  /** The root and every chat under it. */
+  readonly keys: ReadonlySet<string>;
+}
+
+/** The family `focusKey` belongs to, or null when `focusKey` is not among `threads`. */
+export function chatFamily<T>(
   threads: ReadonlyArray<T>,
   accessors: ChatNestingAccessors<T>,
   focusKey: string,
-): ReadonlySet<string> {
+): ChatFamily | null {
   const parentByKey = new Map<string, string | null>();
   const childrenByKey = new Map<string, string[]>();
   for (const thread of threads) {
@@ -160,7 +155,7 @@ export function chatFamilyKeys<T>(
     const parent = accessors.parentKeyOf(thread);
     parentByKey.set(key, parent === key ? null : parent);
   }
-  if (!parentByKey.has(focusKey)) return new Set();
+  if (!parentByKey.has(focusKey)) return null;
   for (const [key, parent] of parentByKey) {
     if (parent === null || !parentByKey.has(parent)) continue;
     const siblings = childrenByKey.get(parent);
@@ -185,7 +180,7 @@ export function chatFamilyKeys<T>(
       queue.push(child);
     }
   }
-  return family;
+  return { rootKey: root, keys: family };
 }
 
 /** Parents the user opened or closed this session, by the client's own thread key. */
