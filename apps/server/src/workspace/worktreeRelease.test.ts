@@ -521,6 +521,34 @@ it.live.each(["refs/heads/main", "refs/remotes/origin/main"] as const)(
     }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
 );
 
+const withGitStderr = (stderr: string) =>
+  Effect.updateService(GitVcsDriver.GitVcsDriver, (driver) => ({
+    ...driver,
+    execute: (input) =>
+      driver
+        .execute(input)
+        .pipe(Effect.map((result) => ({ ...result, stderr: result.stderr + stderr }))),
+  }));
+
+it.live("ignores only Apple git's setpgid notice on stderr", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const notice =
+      "/Library/Developer/CommandLineTools/usr/bin/git: child setpgid (737 to 737): Operation not permitted\n" +
+      "git: child setpgid (738 to 738): Operation not permitted\n";
+    yield* queueRelease(fixture).pipe(withGitStderr(notice));
+    const error = yield* Effect.flip(
+      queueRelease(yield* sealedCheckout()).pipe(
+        withGitStderr(`${notice}warning: something else\n`),
+      ),
+    );
+    expect(error).toMatchObject({
+      _tag: "GitCommandError",
+      detail: "Incomplete Git inspection: warning: something else",
+    });
+  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
 it.live.each([
   { name: "invalid base name", property: "t3-merge-base", value: "bad..name" },
   { name: "invalid legacy name", property: "gh-merge-base", value: "bad..legacy" },

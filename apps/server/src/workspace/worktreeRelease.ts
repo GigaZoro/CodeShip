@@ -344,6 +344,12 @@ const holdsOnlyFolders = (folder: string) =>
       ),
   );
 
+// Apple's Command Line Tools git prints this when a sandbox refuses its process group; the command still succeeds.
+const appleGitSetpgidNotice =
+  /^(?:[^\n]*\/)?git: child setpgid \(\d+ to \d+\): Operation not permitted$/gm;
+const gitStderr = (result: { readonly stderr: string }) =>
+  result.stderr.replace(appleGitSetpgidNotice, "").trim();
+
 const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
   cwd: string,
   args: string[],
@@ -365,12 +371,16 @@ const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
     maxOutputBytes: options.maxOutputBytes ?? 4 * 1024 * 1024,
     ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
   });
-  if (result.stdoutTruncated || result.stderrTruncated || result.stderr.trim() !== "")
+  const stderr = gitStderr(result);
+  if (result.stdoutTruncated || result.stderrTruncated || stderr !== "")
     return yield* new GitCommandError({
       operation: "WorktreeRelease.inspect",
       command: args[0]!,
       cwd,
-      detail: "Incomplete Git inspection",
+      detail:
+        stderr === ""
+          ? "Incomplete Git inspection"
+          : `Incomplete Git inspection: ${stderr.slice(0, 500)}`,
     });
   return result.stdout;
 });
@@ -442,7 +452,7 @@ export const readReleasedBranchBase = Effect.fn("WorktreeRelease.readBranchBase"
     if (
       result.stdoutTruncated ||
       result.stderrTruncated ||
-      result.stderr.trim() ||
+      gitStderr(result) ||
       (result.exitCode !== 0 && result.exitCode !== 1)
     )
       return yield* new GitCommandError({
