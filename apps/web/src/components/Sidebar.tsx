@@ -21,6 +21,7 @@ import {
   threadPreferenceMenuItems,
 } from "@t3tools/client-runtime/thread-preferences";
 import { randomUUID } from "../lib/utils";
+import { readLoadedChatParentRef } from "../lib/chatParent";
 import { t, tn } from "~/i18n";
 import { liveShellEnvironmentIdsAtom } from "../state/shell";
 import { attachSidebarTree, SIDEBAR_TREE_PROPS } from "../lib/sidebarTree";
@@ -3908,6 +3909,7 @@ export default function Sidebar({
           timestampFormat,
           thread.environmentId,
         );
+        const parentRef = readLoadedChatParentRef(thread);
         const threadProjectGroup =
           projectGroupsRef.current.find((project) =>
             project.memberProjectRefs.some(
@@ -3919,6 +3921,7 @@ export default function Sidebar({
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             buildThreadActionMenuItems({
+              canGoToParent: parentRef !== null,
               canOpenInSidePanel: routeThreadKey !== null && routeThreadKey !== threadKey,
               canOperate: readEnvironmentScope(
                 threadRef.environmentId,
@@ -3999,6 +4002,9 @@ export default function Sidebar({
           return;
         }
         switch (clicked.value) {
+          case "go-to-parent":
+            if (parentRef !== null) void navigateToThread(parentRef);
+            return;
           case "open-in-side-panel":
             openThreadInSidePanel(threadRef);
             return;

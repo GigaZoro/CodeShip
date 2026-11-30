@@ -23,6 +23,9 @@ import {
 } from "@t3tools/contracts";
 import { useRouter } from "@tanstack/react-router";
 
+import { readLoadedChatParentRef } from "../lib/chatParent";
+import { buildThreadRouteParams } from "../threadRoutes";
+
 import { pickSnoozePreset, resolveSnoozePresets } from "../components/Sidebar.snooze";
 import {
   buildThreadActionMenuItems,
@@ -155,10 +158,12 @@ export function useThreadActionMenu(input: {
         titleRegeneration: configLoaded,
       };
       const isRegeneratingTitle = thread.titleRegeneration != null;
+      const parentRef = readLoadedChatParentRef(thread);
       const snoozePresets = resolveSnoozePresets(now, timestampFormat, threadRef.environmentId);
       const items = buildThreadActionMenuItems({
         canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
         canFind: onFind !== undefined,
+        canGoToParent: parentRef !== null,
         branch: thread.branch ?? null,
         projectFilter: null,
         isPinned: thread.pinnedAt != null,
@@ -236,6 +241,14 @@ export function useThreadActionMenu(input: {
       switch (action) {
         case "find":
           onFind?.(threadRef);
+          return;
+        case "go-to-parent":
+          if (parentRef !== null) {
+            void router.navigate({
+              to: "/$environmentId/$threadId",
+              params: buildThreadRouteParams(parentRef),
+            });
+          }
           return;
         case "project-settings": {
           const project = projects.find(

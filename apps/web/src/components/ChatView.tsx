@@ -62,6 +62,7 @@ import type { UsageLimitSourceSnapshots } from "@t3tools/contracts";
 import { feedbackBannerItem } from "./chat/ComposerFeedback";
 import { useUsageLimitsPanel } from "./chat/useUsageLimitsPanel";
 import { useWorktreeSetup } from "./chat/useWorktreeSetup";
+import { readLoadedChatParentRef } from "../lib/chatParent";
 import { type ChatShortcutCommands, useChatShortcuts } from "./chat/useChatShortcuts";
 import {
   APPROVAL_SHORTCUT_DECISIONS,
@@ -2891,6 +2892,15 @@ export default function ChatView(props: ChatViewProps) {
       ...threadLifecycleShortcuts,
       "thread.copyReference": ({ event }) => {
         if (!event.repeat) copyActiveThreadReference();
+      },
+      "thread.goToParent": ({ event }) => {
+        const parentRef = activeThread ? readLoadedChatParentRef(activeThread) : null;
+        if (parentRef === null) return false;
+        if (event.repeat) return;
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams(parentRef),
+        });
       },
       "thread.sideChat": ({ event }) => {
         if (!sideChat.available || sideChatDisabledReason !== null) return false;

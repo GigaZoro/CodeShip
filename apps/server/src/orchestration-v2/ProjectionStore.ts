@@ -4,7 +4,7 @@ import {
   type GuestShareId,
   type ProviderThreadId,
   type ProviderTurnId,
-  type ScheduledTaskId,
+  ScheduledTaskId,
   RunAttemptId,
   RunId,
   MessageId,
@@ -1361,6 +1361,7 @@ type ShellThreadRow = {
   readonly pending_link_request_payload_json: string | null;
   readonly latest_user_message_at: string | null;
   readonly latest_user_authored_message_at: string | null;
+  readonly scheduled_task_id: string | null;
   readonly has_actionable_proposed_plan: number;
 };
 
@@ -2101,6 +2102,7 @@ function isActivityRunForShell(
 type ShellThreadState = {
   readonly thread: OrchestrationV2ThreadProjection["thread"];
   readonly lastRunReadOnly: boolean;
+  readonly scheduledTaskId: ScheduledTaskId | null;
   readonly latestRunId: RunId | null;
   readonly latestRunStatus: OrchestrationV2ShellThreadStatus;
   readonly latestRunRequestedAt: DateTime.Utc | null;
@@ -2268,6 +2270,9 @@ function shellFromState(input: {
     ...(input.state.thread.launchedFrom === undefined
       ? {}
       : { launchedFrom: input.state.thread.launchedFrom }),
+    ...(input.state.scheduledTaskId === null
+      ? {}
+      : { scheduledTaskId: input.state.scheduledTaskId }),
     latestRunId: input.state.latestRunId,
     latestRunRequestedAt: input.state.latestRunRequestedAt,
     latestRunStartedAt: input.state.latestRunStartedAt,
@@ -7680,6 +7685,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_authored_message_at,
+              (
+                SELECT json_extract(message.payload_json, '$.scheduledTaskId')
+                FROM orchestration_v2_projection_messages message
+                WHERE message.thread_id = t.thread_id AND message.role = 'user'
+                  AND NOT ${isIdleCompactionMessage("message")}
+                  AND json_type(message.payload_json, '$.notification') IS NULL
+                ORDER BY message.created_at ASC, message.message_id ASC
+                LIMIT 1
+              ) AS scheduled_task_id,
               EXISTS (
                 SELECT 1
                 FROM orchestration_v2_projection_plans plan
@@ -8443,6 +8457,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           latestRunStopRequested,
           queueHeld: row.queue_held === 1,
           lastRunReadOnly: row.last_run_read_only === 1,
+          scheduledTaskId:
+            typeof row.scheduled_task_id === "string"
+              ? ScheduledTaskId.make(row.scheduled_task_id)
+              : null,
           activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
           blockedOnThreadWait: deriveBlockedOnThreadWait({
             activeRun:

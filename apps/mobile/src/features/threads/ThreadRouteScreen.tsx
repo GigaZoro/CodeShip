@@ -49,6 +49,8 @@ import { LoadingScreen } from "../../components/LoadingScreen";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useThreadShell } from "../../state/entities";
+import { useOpenScheduledTaskThread } from "../settings/ScheduledTaskRunsRouteScreen";
+import { useChatOrigin } from "./use-chat-origin";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { connectionTone } from "../connection/connectionTone";
 import {
@@ -557,6 +559,9 @@ function ThreadRouteContent(
       : scopeThreadRef(delegatedFrom.environmentId, delegatedFrom.threadId);
   // The title it had at delegation, until this client sees the parent itself.
   const delegatedFromThread = useThreadShell(delegatedFromRef);
+  const chatOrigin = useChatOrigin(selectedThread);
+  const chatParentRef = chatOrigin.parentRef;
+  const openParentThread = useOpenScheduledTaskThread();
   const headerSubtitle = [
     selectedThreadProject?.title ?? null,
     selectedEnvironmentConnection?.environmentLabel ?? null,
@@ -565,7 +570,7 @@ function ThreadRouteContent(
       ? t("Subagent of {title}", { title: delegatedFromThread?.title ?? delegatedFrom.title })
       : selectedThread?.linkOrigin
         ? t("From {label}", { label: selectedThread.linkOrigin.label })
-        : null,
+        : chatOrigin.text,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -1143,6 +1148,12 @@ function ThreadRouteContent(
                 onOpenFilesInspector={handleOpenFilesInspector}
                 onReturnToThread={props.onReturnToThread}
                 pin={threadPin}
+                {...(chatParentRef === null
+                  ? {}
+                  : {
+                      onOpenParent: () =>
+                        openParentThread(chatParentRef.environmentId, chatParentRef.threadId),
+                    })}
                 {...((selectedThreadDetail?.thread.starredMessageIds?.length ?? 0) > 0
                   ? { onOpenStarred: () => setStarredSheetKey(threadKey) }
                   : {})}

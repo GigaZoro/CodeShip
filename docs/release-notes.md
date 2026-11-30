@@ -1,3 +1,8 @@
+## 2026-11-30 — Chats show where they came from
+
+- A chat that another chat launched or forked shows "from <parent title>" in its sidebar hover card (and under its title in search results as "↳ <parent title>"). A scheduled run shows "scheduled: <task name>". Mobile shows the same line in the chat header.
+- New "Go to parent chat" command opens the chat's parent. It is in the command palette, the thread menu and sidebar context menu, and bound to `mod+alt+p`. On mobile it is a button in the chat header.
+
 ## 2026-11-30 — Auto cross-provider coordination across all eligible providers
 
 - Auto mode now delivers its coordination brief to Antigravity and any orchestration-capable provider (not only Claude and Codex), trims long model catalogs fairly across providers under the 4000-byte budget, prefers another eligible provider for generic `role: "review"` delegations with same-provider fallback while preserving explicit, role-configured and skill-effort targets, and prevents review subagents from recursively delegating another review.

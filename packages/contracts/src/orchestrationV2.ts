@@ -2461,6 +2461,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
+  /** The scheduled task whose prompt opened this chat; absent for a chat a person or another chat started. */
+  scheduledTaskId: Schema.optional(ScheduledTaskId),
   latestRunId: Schema.NullOr(RunId),
   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),

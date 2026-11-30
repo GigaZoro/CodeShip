@@ -30,6 +30,13 @@ export function ThreadHeader(
   const preferences = native.preferences;
   const androidHeaderActions = useMemo<ReadonlyArray<AppBarAction>>(() => {
     const actions: AppBarAction[] = [];
+    if (props.onOpenParent) {
+      actions.push({
+        accessibilityLabel: t("Go to parent chat"),
+        icon: "arrow.turn.left.up",
+        onPress: props.onOpenParent,
+      });
+    }
     if (props.onOpenStarred) {
       actions.push({
         accessibilityLabel: t("Starred messages"),
@@ -94,6 +101,7 @@ export function ThreadHeader(
     props.onReturnToThread,
     props.pin,
     props.onOpenStarred,
+    props.onOpenParent,
     props.hasThreadCwd,
     props.hasWorkspaceRoot,
     props.gitControls.canOpenTerminal,

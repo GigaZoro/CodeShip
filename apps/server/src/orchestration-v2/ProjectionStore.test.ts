@@ -278,6 +278,8 @@ it.effect(
         const scheduled = opening === "scheduled" || opening === "legacy";
         const [candidate] = yield* store.getSettlementCandidates(threadId);
         assert.equal(candidate?.startedByScheduledTask, scheduled);
+        const shell = yield* store.getThreadShell(threadId);
+        assert.equal(shell?.scheduledTaskId, opening === "scheduled" ? "task" : undefined);
         assert.deepEqual(yield* store.getThreadOrigin(threadId), {
           startedByScheduledTask: scheduled,
           launchedByThreadId: opening === "launched" ? ThreadId.make("launcher") : null,

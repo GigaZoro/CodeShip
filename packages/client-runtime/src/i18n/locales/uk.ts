@@ -1950,6 +1950,7 @@ const catalog: MessageCatalog = {
   "#{number} {term} {status}": "#{number} {term} {status}",
   "% on macOS": "% на macOS",
   "↑ Drag T3.CodeShip into the list above": "↑ Перетягніть T3.CodeShip у список вище",
+  "↳ {title}": "↳ {title}",
   "↻ {duration}": "↻ {duration}",
   "+ {count} files": {
     one: "+ {count} файл",
@@ -6389,6 +6390,7 @@ const catalog: MessageCatalog = {
   "From {origin}": "Із {origin}",
   "From {ref}": "Із {ref}",
   "From {ref} (remote)": "Із {ref} (віддалена)",
+  "from {title}": "із чату {title}",
   "From t3.json": "Із t3.json",
   "From that environment's Connections, or t3 pair there":
     "З розділу «Підключення» того середовища або командою t3 pair там",
@@ -6463,6 +6465,7 @@ const catalog: MessageCatalog = {
   "Go home": "На головну",
   "Go to file": "Перейти до файлу",
   "Go to message": "Перейти до повідомлення",
+  "Go to parent chat": "Перейти до батьківського чату",
   "Go to source": "Перейти до джерела",
   "Go to threads list": "Перейти до списку чатів",
   Goal: "Мета",
@@ -10867,6 +10870,7 @@ const catalog: MessageCatalog = {
     many: "Заплановані завдання: останні запуски {count} завдань не вдалися",
     other: "Заплановані завдання: останні запуски {count} завдання не вдалися",
   },
+  "scheduled: {title}": "за розкладом: {title}",
   Scheme: "Схема",
   "Scope of {setting}: {scope}": "Де діє «{setting}»: {scope}",
   "Screen Recording": "Запис екрана",

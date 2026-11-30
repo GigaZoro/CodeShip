@@ -154,6 +154,8 @@ export interface EnvironmentThreadShell {
   readonly delegatedFrom: OrchestrationV2ThreadShell["delegatedFrom"] | null;
   /** The chat whose agent launched this one, if one did. Kept apart from lineage. */
   readonly launchedFrom: OrchestrationV2ThreadShell["launchedFrom"] | null;
+  /** The scheduled task whose prompt opened this thread, if one did. */
+  readonly scheduledTaskId: NonNullable<OrchestrationV2ThreadShell["scheduledTaskId"]> | null;
   readonly activeProviderThreadId: OrchestrationV2ThreadShell["activeProviderThreadId"];
   readonly latestRun: ThreadRunSummary | null;
   readonly runtime: ThreadRuntimeSummary | null;
@@ -313,6 +315,7 @@ export function presentThreadShell(
     linkOrigin: thread.linkOrigin ?? null,
     delegatedFrom: thread.delegatedFrom ?? null,
     launchedFrom: thread.launchedFrom ?? null,
+    scheduledTaskId: thread.scheduledTaskId ?? null,
     activeProviderThreadId: thread.activeProviderThreadId,
     latestRun,
     runtime,

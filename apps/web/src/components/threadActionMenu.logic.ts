@@ -46,6 +46,7 @@ export type ThreadActionMenuId =
   | "tags"
   | ThreadTagMenuAction
   | "find"
+  | "go-to-parent"
   | "open-in-side-panel"
   | "new-thread-on-branch"
   | "filter-by-project"
@@ -122,6 +123,8 @@ export function buildDraftActionMenuItems(options: {
 export interface ThreadActionMenuState {
   readonly canOperate: boolean;
   readonly canFind?: boolean;
+  /** The chat this one was launched or forked from is loaded here. */
+  readonly canGoToParent?: boolean;
   readonly canOpenInSidePanel?: boolean;
   readonly branch: string | null;
   readonly projectFilter: {
@@ -204,6 +207,7 @@ export function buildThreadFolderMenuItem(
 export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
   return ![
     "find",
+    "go-to-parent",
     "open-in-side-panel",
     "new-thread-on-branch",
     "project-settings",
@@ -226,6 +230,9 @@ export function buildThreadActionMenuItems(
   const items: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
     ...(state.canFind
       ? [{ id: "find" as const, label: t("Find in thread"), icon: "text-search" }]
+      : []),
+    ...(state.canGoToParent
+      ? [{ id: "go-to-parent" as const, label: t("Go to parent chat") }]
       : []),
     ...(state.canOpenInSidePanel
       ? [{ id: "open-in-side-panel" as const, label: t("Open in side panel") }]

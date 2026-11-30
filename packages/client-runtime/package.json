@@ -107,6 +107,10 @@
       "types": "./src/guestShareOptions.ts",
       "default": "./src/guestShareOptions.ts"
     },
+    "./chat-origin": {
+      "types": "./src/chatOrigin.ts",
+      "default": "./src/chatOrigin.ts"
+    },
     "./scheduled-task-pins": {
       "types": "./src/scheduledTaskPins.ts",
       "default": "./src/scheduledTaskPins.ts"
