@@ -310,7 +310,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "color-scheme",
     title: msg("Color scheme"),
     to: "/settings/appearance",
-    searchTerms: ["appearance light dark system mode"],
+    searchTerms: ["appearance light dark system mode day night schedule"],
     targetId: "appearance",
   },
   {

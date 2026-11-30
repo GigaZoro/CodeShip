@@ -1,13 +1,15 @@
 # Appearance, themes, and language
 
 On web and desktop, open **Settings → Appearance** to choose a theme and follow the system
-appearance or stay in light or dark mode. To use different themes for light and dark mode, select
+appearance, stay in light or dark mode, or choose **Day and night** to switch between light and dark
+at the times you set (07:00 and 19:00 by default, on the device's clock). The built-in **Paper & Graphite**
+theme is designed as a matched day and night pair. To use different themes for light and dark mode, select
 the corresponding preview within each theme. Appearance preferences are saved separately on each
 device or browser, unless you [use the same look on all your devices](#the-same-look-on-all-your-devices). Each Settings page has a **Reset page** button in its header to restore that page's defaults.
 
 On web and desktop, use **Change theme** in the command palette to select a theme without leaving chat.
 Press **Cmd+Option+A** on macOS or **Ctrl+Alt+A** on Windows/Linux to open the theme picker directly.
-Use **Change appearance** in the command palette to choose System, Light, or Dark independently of
+Use **Change appearance** in the command palette to choose System, Light, Dark, or Day and night independently of
 the theme. **Cmd+Option+Shift+A** on macOS or **Ctrl+Alt+Shift+A** on Windows/Linux cycles through
 those modes. Customize these shortcuts under **Settings → Keybindings**.
 

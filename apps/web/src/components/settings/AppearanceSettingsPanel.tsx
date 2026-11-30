@@ -156,9 +156,11 @@ function DeviceSettingsProfileRow() {
 export function AppearanceSettingsPanel() {
   const {
     appearanceMode,
+    appearanceSchedule,
     refreshTheme,
     resolvedTheme,
     setAppearanceMode,
+    setAppearanceSchedule,
     setTheme,
     setThemeHalf,
     theme,
@@ -217,6 +219,8 @@ export function AppearanceSettingsPanel() {
         <div id={searchableSetting("theme").id}>
           <ThemeLibrary
             appearanceMode={appearanceMode}
+            appearanceSchedule={appearanceSchedule}
+            setAppearanceSchedule={setAppearanceSchedule}
             customThemes={customThemes}
             initialAppearance={resolvedTheme}
             refreshTheme={refreshTheme}

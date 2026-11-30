@@ -2632,6 +2632,7 @@ const catalog: MessageCatalog = {
   Appearance: "Вигляд",
   "Appearance mode": "Режим вигляду",
   "Appearance: Dark": "Вигляд: Темний",
+  "Appearance: Day and night": "Вигляд: День і ніч",
   "Appearance: Light": "Вигляд: Світлий",
   "Appearance: System": "Вигляд: Як у системі",
   "Append instructions to the naming prompt.": "Додайте інструкції до запиту на іменування.",
@@ -5114,6 +5115,11 @@ const catalog: MessageCatalog = {
   Date: "Дата",
   "Date and time": "Дата й час",
   Day: "День",
+  "Day and night": "День і ніч",
+  "Day and night times": "Час дня й ночі",
+  "Day and night: switch between light and dark on a schedule":
+    "День і ніч: перемикати світлу й темну тему за розкладом",
+  "Day starts at": "День починається о",
   days: {
     one: "день",
     few: "дні",
@@ -8108,6 +8114,7 @@ const catalog: MessageCatalog = {
   "Next week": "Наступного тижня",
   "Next, choose your shortcut.": "Далі виберіть скорочення.",
   "Next: {title}": "Далі: {title}",
+  "Night starts at": "Ніч починається о",
   Nightly: "Нічний",
   "Nightly artwork": "Ілюстрація Nightly",
   "Nightly updates are turned off on this machine. Switch to the stable channel to keep getting updates.":
@@ -14623,6 +14630,8 @@ const catalog: MessageCatalog = {
     "Використовує останній коміт відстежуваної віддаленої гілки базової гілки, навіть якщо її назва відрізняється. Інакше використовує гілку з такою самою назвою на origin. Якщо такої віддаленої гілки немає, використовує вашу локальну гілку.",
   "Uses the server's local time in 24-hour HH:MM format.":
     "Використовує місцевий час сервера у 24-годинному форматі HH:MM.",
+  "Uses this device's clock. Light from day start, dark from night start.":
+    "Використовує годинник цього пристрою. Світла тема з початку дня, темна з початку ночі.",
   "Using {model}": "Використовується {model}",
   "Using ChatGPT plan": "Використовується план ChatGPT",
   "Using CURSOR_API_KEY. Remove it from this provider's environment to use browser sign-in.":

@@ -18,6 +18,7 @@ import {
   T3_CODE_LIGHT_THEME_COLORS,
   T3_CODE_DARK_THEME_COLORS,
   RESERVED_THEME_IDS,
+  TERMINAL_ANSI_COLOR_COUNT,
   THEME_COLOR_ROLES,
   type ThemeAppearance,
   type ThemeColorRole,
@@ -47,6 +48,7 @@ export const CUSTOM_THEMES_STORAGE_KEY = "t3code:themes:v1";
 export const THEME_FOLLOW_SYSTEM_STORAGE_KEY = "t3code:theme-follow-system";
 export const THEME_APPEARANCE_MODE_STORAGE_KEY = "t3code:theme-appearance-mode";
 export const THEME_HALVES_STORAGE_KEY = "t3code:theme-halves:v1";
+export const THEME_SCHEDULE_STORAGE_KEY = "t3code:theme-schedule:v1";
 
 const LEGACY_T3_CHAT_DARK_THEME_ID = "t3-chat-dark";
 
@@ -56,7 +58,8 @@ export type ThemePreference = typeof ThemePreference.Type;
 const THEME_COLOR_ROLE_SET: ReadonlySet<string> = new Set(THEME_COLOR_ROLES);
 export type ThemeColorOverrides = Readonly<Partial<Record<ThemeColorRole, string>>>;
 export type ThemeVariantOverrides = Readonly<Partial<Record<ThemeAppearance, ThemeColorOverrides>>>;
-export type ThemePreferenceMode = ThemeAppearance | "system";
+/** "scheduled" switches between light (day) and dark (night) at local clock times. */
+export type ThemePreferenceMode = ThemeAppearance | "system" | "scheduled";
 export type ThemeCollection = Readonly<{ id: string; label: string }>;
 export type ThemeFile = Readonly<{
   version: typeof THEME_FILE_VERSION;
@@ -979,6 +982,12 @@ export function createVividThemeColors(
   };
 }
 
+/** WCAG contrast between two opaque theme colors; unparseable colors count as black. */
+export function themeColorContrast(first: string, second: string): number {
+  const black = { r: 0, g: 0, b: 0 };
+  return themeContrastRatio(parseThemeRgbColor(first, black), parseThemeRgbColor(second, black));
+}
+
 function themeContrastRatio(first: ThemeRgbColor, second: ThemeRgbColor): number {
   const firstLuminance = themeRelativeLuminance(first);
   const secondLuminance = themeRelativeLuminance(second);
@@ -1690,7 +1699,25 @@ export function applyThemeColorPreview(colors: ThemeColors, appearance: ThemeApp
     if (isThemeColor(value)) root.style.setProperty(APP_THEME_VARIABLES[role], value);
   }
   applyStatusVariables(root, colors);
+  applyTerminalPalette(root, undefined);
   setThemePreviewAppearance(appearance);
+}
+
+const TERMINAL_ANSI_VARIABLE_PREFIX = "--terminal-ansi-";
+
+export function terminalAnsiVariable(index: number): string {
+  return `${TERMINAL_ANSI_VARIABLE_PREFIX}${index}`;
+}
+
+function applyTerminalPalette(root: HTMLElement, palette: ReadonlyArray<string> | undefined): void {
+  for (let index = 0; index < TERMINAL_ANSI_COLOR_COUNT; index += 1) {
+    const color = palette?.[index];
+    if (color !== undefined && isThemeColor(color)) {
+      root.style.setProperty(terminalAnsiVariable(index), color);
+    } else {
+      root.style.removeProperty(terminalAnsiVariable(index));
+    }
+  }
 }
 
 export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppearance): void {
@@ -1710,10 +1737,12 @@ export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppe
       root.style.setProperty(APP_THEME_VARIABLES[role], value);
     }
     applyStatusVariables(root, colors);
+    applyTerminalPalette(root, palette.terminalPalette?.[mode]);
     return;
   }
 
   delete root.dataset.themeId;
+  applyTerminalPalette(root, undefined);
   for (const variable of Object.values(APP_THEME_VARIABLES)) {
     root.style.removeProperty(variable);
   }
@@ -1729,7 +1758,8 @@ export function resolveThemeAppearance(
 ): "light" | "dark" {
   const systemAppearance = systemDark ? "dark" : "light";
   const mode = appearanceMode ?? ((followSystem ?? theme === "system") ? "system" : null);
-  if (mode === "system") {
+  // A scheduled caller passes the schedule's current appearance as systemDark.
+  if (mode === "system" || mode === "scheduled") {
     if (halves?.[systemAppearance]) return systemAppearance;
     const definition = getThemeDefinition(theme);
     return definition && getThemeColorsForMode(definition, systemAppearance) === null
@@ -1749,7 +1779,7 @@ export function resolveThemeAppearance(
 export function resolveDesktopTheme(
   theme: ThemePreference,
   followSystem?: boolean,
-  appearanceMode?: ThemePreferenceMode,
+  appearanceMode?: ThemeAppearance | "system",
   halves?: ThemeHalves | null,
 ): "light" | "dark" | "system" {
   const mode = appearanceMode ?? ((followSystem ?? theme === "system") ? "system" : null);
@@ -1806,4 +1836,72 @@ export function resolveThemeHalf(
   appearance: ThemeAppearance,
 ): ThemePreference {
   return halves?.[appearance] ?? theme;
+}
+
+const MINUTES_PER_DAY = 24 * 60;
+const SCHEDULE_TIME_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+/** Local clock times ("HH:MM") at which day (light) and night (dark) begin. */
+export type AppearanceSchedule = Readonly<{ dayStart: string; nightStart: string }>;
+
+export const DEFAULT_APPEARANCE_SCHEDULE: AppearanceSchedule = {
+  dayStart: "07:00",
+  nightStart: "19:00",
+};
+
+export function isScheduleTime(value: unknown): value is string {
+  return typeof value === "string" && SCHEDULE_TIME_PATTERN.test(value);
+}
+
+function scheduleMinutes(time: string): number {
+  const [, hours, minutes] = SCHEDULE_TIME_PATTERN.exec(time)!;
+  return Number(hours) * 60 + Number(minutes);
+}
+
+export function parseAppearanceSchedule(raw: string | null): AppearanceSchedule {
+  if (!raw) return DEFAULT_APPEARANCE_SCHEDULE;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!isRecord(value)) return DEFAULT_APPEARANCE_SCHEDULE;
+    return {
+      dayStart: isScheduleTime(value.dayStart)
+        ? value.dayStart
+        : DEFAULT_APPEARANCE_SCHEDULE.dayStart,
+      nightStart: isScheduleTime(value.nightStart)
+        ? value.nightStart
+        : DEFAULT_APPEARANCE_SCHEDULE.nightStart,
+    };
+  } catch {
+    return DEFAULT_APPEARANCE_SCHEDULE;
+  }
+}
+
+function minutesOfDay(now: Date): number {
+  return now.getHours() * 60 + now.getMinutes();
+}
+
+/** Day runs from dayStart up to nightStart, wrapping past midnight; equal times mean always day. */
+export function scheduledAppearanceAt(now: Date, schedule: AppearanceSchedule): ThemeAppearance {
+  const day = scheduleMinutes(schedule.dayStart);
+  const night = scheduleMinutes(schedule.nightStart);
+  if (day === night) return "light";
+  const minute = minutesOfDay(now);
+  const isDay = day < night ? minute >= day && minute < night : minute >= day || minute < night;
+  return isDay ? "light" : "dark";
+}
+
+/** Milliseconds from `now` until the next day or night start, at least 1. */
+export function msUntilNextScheduleBoundary(now: Date, schedule: AppearanceSchedule): number {
+  const minute = minutesOfDay(now);
+  const elapsedInMinute = now.getSeconds() * 1000 + now.getMilliseconds();
+  const untilBoundary = [schedule.dayStart, schedule.nightStart].map((time) => {
+    const delta = (scheduleMinutes(time) - minute + MINUTES_PER_DAY) % MINUTES_PER_DAY;
+    return (delta === 0 ? MINUTES_PER_DAY : delta) * 60_000 - elapsedInMinute;
+  });
+  return Math.max(1, Math.min(...untilBoundary));
+}
+
+/** The theme preference a standard (unthemed) selection stores for an appearance mode. */
+export function standardThemeForMode(mode: ThemePreferenceMode): ThemePreference {
+  return mode === "light" || mode === "dark" ? mode : "system";
 }

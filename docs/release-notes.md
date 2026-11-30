@@ -1,3 +1,9 @@
+## 2026-11-30 — Day and night appearance and the Paper & Graphite theme
+
+- **Settings → Appearance** has a **Day and night** mode that switches between light and dark at the times you set (07:00 and 19:00 by default, on this device's clock), without reloading. The command palette and the appearance shortcut offer it too. System stays the default.
+- New built-in theme **Paper & Graphite**: warm paper for the day, based on the MIT-licensed Flexoki palette, and calm graphite for the night. Text, inputs, focus and all 16 terminal colours meet WCAG AA contrast in both.
+- In Windows high-contrast (forced colours) mode, your message bubbles keep a visible edge.
+
 ## 2026-11-30 — Settled threads say why they settled
 
 - Each settled thread now records why it settled: by you, by its agent, after no activity, when its pull request closed, after handing back its result, or when its agent-started work finished. Web and desktop show the reason in the row's hover card and the thread's status line; mobile shows it at the top of the row's long-press menu and in thread details. `t3_thread_read` returns it as `settledReason`.

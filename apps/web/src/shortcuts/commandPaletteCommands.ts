@@ -12,6 +12,7 @@ import { notifyThemeSaveFailure } from "../components/CommandPaletteThemeItems";
 import { toggleThemeEditorForTheme } from "../components/settings/themeEditorStore";
 import { toastManager } from "../components/ui/toast";
 import { getThemeSnapshot, setAppearanceMode } from "../hooks/useTheme";
+import type { ThemePreferenceMode } from "../themePalette";
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import {
   type CommandHandler,
@@ -40,6 +41,13 @@ const toggleOverlay =
  * Palette, theme and usage shortcuts. They read the route, panels and theme
  * when the key is pressed, and are live only while the palette is mounted.
  */
+const APPEARANCE_CYCLE: ReadonlyArray<ThemePreferenceMode> = [
+  "system",
+  "light",
+  "dark",
+  "scheduled",
+];
+
 export function installCommandPaletteCommands(
   router: AnyRouter,
   options: Pick<CommandScopeOptions, "keybindings"> = {},
@@ -73,7 +81,9 @@ export function installCommandPaletteCommands(
         if (event.repeat) return;
         const { appearanceMode } = getThemeSnapshot();
         const nextMode =
-          appearanceMode === "system" ? "light" : appearanceMode === "light" ? "dark" : "system";
+          APPEARANCE_CYCLE[
+            (APPEARANCE_CYCLE.indexOf(appearanceMode) + 1) % APPEARANCE_CYCLE.length
+          ]!;
         if (!setAppearanceMode(nextMode)) {
           notifyThemeSaveFailure();
           return;
@@ -85,7 +95,9 @@ export function installCommandPaletteCommands(
               ? t("Appearance: Light")
               : nextMode === "dark"
                 ? t("Appearance: Dark")
-                : t("Appearance: System"),
+                : nextMode === "scheduled"
+                  ? t("Appearance: Day and night")
+                  : t("Appearance: System"),
           timeout: 1500,
         });
       },
