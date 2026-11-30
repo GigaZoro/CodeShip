@@ -988,12 +988,13 @@ describe("AcpRegistrySupport", () => {
         const source = `${cacheDir}/source`;
         yield* fileSystem.makeDirectory(source);
         yield* fileSystem.writeFileString(`${source}/agent`, "#!/bin/sh\necho managed\n");
-        // 5,000 long names list past the generic 1 MiB command output cap.
-        const entries = `${source}/entries`;
-        yield* fileSystem.makeDirectory(entries);
+        // Each listed line carries the full path, so 1,500 files under three 240-character
+        // directories list past the generic 1 MiB command output cap; tar's cost is per file.
+        const entries = `${source}/entries/${Array.from({ length: 3 }, () => "e".repeat(240)).join("/")}`;
+        yield* fileSystem.makeDirectory(entries, { recursive: true });
         yield* Effect.forEach(
-          Array.from({ length: 5_000 }, (_, index) => index),
-          (index) => fileSystem.writeFileString(`${entries}/${index}-${"e".repeat(240)}`, ""),
+          Array.from({ length: 1_500 }, (_, index) => index),
+          (index) => fileSystem.writeFileString(`${entries}/${index}`, ""),
           { concurrency: 16 },
         );
         const archivePath = `${cacheDir}/agent.tar.gz`;
