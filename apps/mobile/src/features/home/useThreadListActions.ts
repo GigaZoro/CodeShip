@@ -14,10 +14,13 @@ import {
 import {
   type ParentDismissalAction,
   type RunningChildrenChoice,
+  type RunningChildrenDecision,
   type RunningChildrenWarning,
-  resolveRunningChildrenBeforeDismissal,
+  decideRunningChildren,
   runningChildrenOfParents,
+  stopRunningChildren,
 } from "@t3tools/client-runtime/state/running-children-dismissal";
+import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -51,7 +54,7 @@ import {
 import { getThreadListV2OrderedSection } from "../threads/threadListV2";
 import { threadCanArchive } from "./threadArchive";
 import { resolveThreadTitleRename } from "../threads/thread-title-rename";
-import { t } from "../../lib/i18n";
+import { t, tn } from "../../lib/i18n";
 
 function environmentConfigLoaded(environmentId: EnvironmentThreadShell["environmentId"]) {
   return appAtomRegistry.get(environmentServerConfigsAtom).has(environmentId);
@@ -128,7 +131,9 @@ function chooseForRunningChildren(warning: RunningChildrenWarning) {
       warning.message,
       [
         { text: warning.cancelLabel, style: "cancel", onPress: () => resolve("cancel") },
-        { text: warning.stopLabel, style: "destructive", onPress: () => resolve("stop") },
+        // Not "destructive": Android draws that as a delete, with a trash icon and a second
+        // filled button. Stopping is undoable, so keeping them running stays the primary choice.
+        { text: warning.stopLabel, onPress: () => resolve("stop") },
         { text: warning.keepLabel, onPress: () => resolve("keep") },
       ],
       { cancelable: true, onDismiss: () => resolve("cancel") },
@@ -293,32 +298,62 @@ export function useThreadListActions(): {
   const titleRegenerationInFlightThreadKeys = useRef(new Set<string>());
 
   const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn, { reportFailure: false });
+  /** Null when the user cancels; synchronous when no child chat runs, so the action stays so. */
+  const decideRunningChildrenOf = (
+    threads: ReadonlyArray<EnvironmentThreadShell>,
+    action: ParentDismissalAction,
+  ) =>
+    decideRunningChildren({
+      action,
+      children: runningChildrenOf(threads),
+      choose: chooseForRunningChildren,
+    });
+  /** Whether every child chat the user chose to stop has stopped; one alert lists the failures. */
+  const stopChosenChildren = async (decision: RunningChildrenDecision) => {
+    const failures: string[] = [];
+    const stopped = await stopRunningChildren(decision.stop, async (child) => {
+      const result = await interruptTurn({
+        environmentId: child.environmentId,
+        input: { threadId: child.threadId },
+      });
+      if (result._tag === "Success") return true;
+      if (isAtomCommandInterrupted(result)) return false;
+      const error = Cause.squash(result.cause);
+      failures.push(
+        error instanceof Error && error.message.trim().length > 0
+          ? `${child.title}: ${error.message}`
+          : child.title,
+      );
+      return false;
+    });
+    if (failures.length > 0) {
+      Dialog.alert(
+        tn(
+          failures.length,
+          "Could not stop {count} child chat",
+          "Could not stop {count} child chats",
+        ),
+        failures.join("\n"),
+      );
+    }
+    return stopped;
+  };
   /**
-   * False when the user cancels settling or archiving threads whose child chats still run.
-   * Without running children it answers at once, so the action stays synchronous.
+   * Asks about running children unless a batch `decided` already, runs `checks`, then stops the
+   * chosen children. False when the user cancels or a stop fails. Synchronous when nothing runs
+   * and `checks` answers at once.
    */
   const confirmRunningChildren = (
     threads: ReadonlyArray<EnvironmentThreadShell>,
     action: ParentDismissalAction,
+    checks: () => boolean | Promise<boolean> = () => true,
+    decided?: RunningChildrenDecision,
   ): boolean | Promise<boolean> => {
-    const children = runningChildrenOf(threads);
-    if (children.length === 0) return true;
-    return resolveRunningChildrenBeforeDismissal({
-      action,
-      children,
-      choose: chooseForRunningChildren,
-      stopChild: async (child) => {
-        const result = await interruptTurn({
-          environmentId: child.environmentId,
-          input: { threadId: child.threadId },
-        });
-        if (result._tag === "Success") return;
-        const error = Cause.squash(result.cause);
-        Dialog.alert(
-          t('Could not stop "{title}"', { title: child.title }),
-          error instanceof Error ? error.message : t("Try again."),
-        );
-      },
+    const decision = decided ?? decideRunningChildrenOf(threads, action);
+    if (!(decision instanceof Promise) && decision.stop.length === 0) return checks();
+    return Promise.resolve(decision).then(async (chosen) => {
+      if (chosen === null || !(await checks())) return false;
+      return chosen.stop.length === 0 || stopChosenChildren(chosen);
     });
   };
   const archiveThread = async (thread: EnvironmentThreadShell) => {
@@ -426,20 +461,24 @@ export function useThreadListActions(): {
   /** Settles one thread. The caller offers the undo, from the returned claim and plan. */
   const settleWithoutNotice = async (
     thread: EnvironmentThreadShell,
-    runningChildrenConfirmed = false,
+    batchStopsChildren?: boolean,
   ) => {
     if (!checkThreadOperationPermission(thread, actionFailureTitle("settle"))) return null;
-    // Threads with nothing to check stay synchronous, so a quick Undo cannot overtake the settle.
-    if (!runningChildrenConfirmed) {
-      const confirmed = confirmRunningChildren([thread], "settle");
+    // Without a loaded config the executor reports that settling is unsupported, before any question.
+    if (environmentConfigLoaded(thread.environmentId)) {
+      const worktreePath = thread.worktreePath;
+      const confirmUnmerged = () =>
+        worktreePath ? confirmUnmergedWork(thread, worktreePath) : true;
+      // Threads with nothing to check stay synchronous, so a quick Undo cannot overtake the settle.
+      const confirmed = confirmRunningChildren(
+        [thread],
+        "settle",
+        confirmUnmerged,
+        batchStopsChildren === undefined
+          ? undefined
+          : { stop: batchStopsChildren ? runningChildrenOf([thread]) : [] },
+      );
       if (confirmed !== true && !(await confirmed)) return null;
-    }
-    if (
-      thread.worktreePath &&
-      environmentConfigLoaded(thread.environmentId) &&
-      !(await confirmUnmergedWork(thread, thread.worktreePath))
-    ) {
-      return null;
     }
     const key = scopedThreadKey(thread.environmentId, thread.id);
     const plan = ThreadUndo.planThreadUndo("settle", thread);
@@ -465,11 +504,20 @@ export function useThreadListActions(): {
       claim: ThreadUndoClaim;
       plan: ThreadUndo.ThreadUndoPlan;
     }[] = [];
-    // One question about running children for the whole batch.
-    const confirmed = confirmRunningChildren(threads, "settle");
-    if (confirmed !== true && !(await confirmed)) return;
+    // One question about running children for the whole batch, about the threads it can settle.
+    // Each thread stops its own after its unmerged-work question, so declining one keeps them.
+    const decision = decideRunningChildrenOf(
+      threads.filter(
+        (thread) =>
+          readEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope) &&
+          environmentConfigLoaded(thread.environmentId),
+      ),
+      "settle",
+    );
+    const chosen = decision instanceof Promise ? await decision : decision;
+    if (chosen === null) return;
     for (const thread of threads) {
-      const result = await settleWithoutNotice(thread, true);
+      const result = await settleWithoutNotice(thread, chosen.stop.length > 0);
       if (result) settled.push({ thread, ...result });
     }
     if (settled.length === 0) return;

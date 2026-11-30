@@ -4841,6 +4841,12 @@ const catalog: MessageCatalog = {
   "Could not start without a project": "Не вдалося почати без проєкту",
   "Could not stash this prompt": "Не вдалося зберегти цей запит",
   'Could not stop "{title}"': "Не вдалося зупинити «{title}»",
+  "Could not stop {count} child chats": {
+    one: "Не вдалося зупинити {count} дочірній чат",
+    few: "Не вдалося зупинити {count} дочірні чати",
+    many: "Не вдалося зупинити {count} дочірніх чатів",
+    other: "Не вдалося зупинити {count} дочірнього чату",
+  },
   "Could not stop agent": "Не вдалося зупинити агента",
   "Could not stop server": "Не вдалося зупинити сервер",
   "Could not stop sharing": "Не вдалося припинити спільний доступ",
@@ -12009,8 +12015,18 @@ const catalog: MessageCatalog = {
   "Stop the current turn and send it instead": "Зупинити поточний хід і надіслати замість нього",
   "Stop the provider from automatically merging this {term}.":
     "Вимкнути автоматичне злиття провайдером: {term}.",
-  "Stop them and archive": "Зупинити їх і архівувати",
-  "Stop them and settle": "Зупинити їх і завершити",
+  "Stop them and archive": {
+    one: "Зупинити його і архівувати",
+    few: "Зупинити їх і архівувати",
+    many: "Зупинити їх і архівувати",
+    other: "Зупинити їх і архівувати",
+  },
+  "Stop them and settle": {
+    one: "Зупинити його і завершити",
+    few: "Зупинити їх і завершити",
+    many: "Зупинити їх і завершити",
+    other: "Зупинити їх і завершити",
+  },
   "Stop waiting": "Не чекати",
   "stop watching": "припинити стеження",
   "Stop watching": "Припинити стеження",

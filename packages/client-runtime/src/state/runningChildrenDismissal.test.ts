@@ -3,10 +3,12 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type { RunningChildThread } from "./runningChildThreads.ts";
 import {
-  resolveRunningChildrenBeforeDismissal,
+  decideRunningChildren,
   runningChildrenOfParents,
   runningChildrenWarning,
+  stopRunningChildren,
   type RunningChildrenChoice,
+  type RunningChildrenDecision,
 } from "./runningChildrenDismissal.ts";
 
 const LOCAL = EnvironmentId.make("local");
@@ -23,62 +25,77 @@ describe("settling or archiving a parent with running children", () => {
     readonly name: string;
     readonly children: ReadonlyArray<RunningChildThread>;
     readonly choice: RunningChildrenChoice;
-    readonly proceeds: boolean;
+    readonly decision: RunningChildrenDecision | null;
     readonly asked: boolean;
-    readonly stopped: ReadonlyArray<string>;
   }>([
     {
       name: "goes ahead without asking when nothing runs",
       children: [],
       choice: "cancel",
-      proceeds: true,
+      decision: { stop: [] },
       asked: false,
-      stopped: [],
     },
     {
-      name: "stops every child, on any environment, then goes ahead",
+      name: "goes ahead, stopping every child on any environment",
       children: [child("a"), child("b", REMOTE)],
       choice: "stop",
-      proceeds: true,
+      decision: { stop: [child("a"), child("b", REMOTE)] },
       asked: true,
-      stopped: ["a", "b"],
     },
     {
-      name: "keeps the children running and goes ahead",
+      name: "goes ahead and keeps the children running",
       children: [child("a")],
       choice: "keep",
-      proceeds: true,
+      decision: { stop: [] },
       asked: true,
-      stopped: [],
     },
     {
-      name: "cancels without stopping anything",
+      name: "cancels",
       children: [child("a")],
       choice: "cancel",
-      proceeds: false,
+      decision: null,
       asked: true,
-      stopped: [],
     },
-  ])("$name", async ({ children, choice, proceeds, asked, stopped }) => {
+  ])("$name", async ({ children, choice, decision, asked }) => {
     const counts: number[] = [];
-    const stops: string[] = [];
-    const result = await resolveRunningChildrenBeforeDismissal({
+    const result = decideRunningChildren({
       action: "settle",
       children,
       choose: async (warning) => {
         counts.push(warning.count);
         return choice;
       },
-      stopChild: async (running) => {
-        stops.push(running.threadId);
-      },
     });
-    expect({ result, asked: counts.length > 0, stops }).toEqual({
-      result: proceeds,
-      asked,
-      stops: stopped,
+    // Nothing to ask stays synchronous, so a quick Undo cannot overtake the action.
+    expect(result instanceof Promise).toBe(asked);
+    expect({ decision: await result, counts }).toEqual({
+      decision,
+      counts: asked ? [children.length] : [],
     });
-    if (asked) expect(counts).toEqual([children.length]);
+  });
+
+  it.each<{
+    readonly name: string;
+    readonly stopped: ReadonlyArray<boolean>;
+    readonly proceeds: boolean;
+  }>([
+    { name: "goes ahead once every child stopped", stopped: [true, true], proceeds: true },
+    { name: "keeps the parent when any stop failed", stopped: [true, false], proceeds: false },
+  ])("$name", async ({ stopped, proceeds }) => {
+    const children = stopped.map((_, index) => child(`c${index}`));
+    const attempts: string[] = [];
+    const result = await stopRunningChildren(children, async (running) => {
+      attempts.push(running.threadId);
+      return stopped[children.indexOf(running)] ?? false;
+    });
+    expect({ result, attempts }).toEqual({ result: proceeds, attempts: ["c0", "c1"] });
+  });
+
+  it("names one child in the stop choice when only one runs", () => {
+    expect(runningChildrenWarning("settle", [child("a")])?.stopLabel).toBe("Stop it and settle");
+    expect(runningChildrenWarning("archive", [child("a"), child("b")])?.stopLabel).toBe(
+      "Stop them and archive",
+    );
   });
 
   it("asks once about each shared child when several parents are dismissed together", () => {

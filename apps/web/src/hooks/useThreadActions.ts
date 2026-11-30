@@ -19,10 +19,12 @@ import {
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import {
   type ParentDismissalAction,
+  type RunningChildrenDecision,
   type RunningChildrenChoice,
   type RunningChildrenWarning,
-  resolveRunningChildrenBeforeDismissal,
+  decideRunningChildren,
   runningChildrenOfParents,
+  stopRunningChildren,
 } from "@t3tools/client-runtime/state/running-children-dismissal";
 import {
   planPinsAtTop,
@@ -152,8 +154,8 @@ async function chooseForRunningChildren(
     { id: "stop", label: warning.stopLabel, variant: "destructive-outline" },
     { id: "keep", label: warning.keepLabel, variant: "default" },
   ] as const);
-  // With no dialog host nothing can ask, so the action goes ahead as it did before the warning.
-  if (choice === undefined) return "keep";
+  // With no dialog host nothing can ask, so nothing goes ahead, as an unanswerable confirm.
+  if (choice === undefined) return "cancel";
   return (await choice) ?? "cancel";
 }
 
@@ -422,35 +424,68 @@ export function useThreadActions() {
     return resolveThreadRouteRef(currentRouteParams);
   };
 
-  /**
-   * False when the user cancels settling or archiving threads whose child chats still run.
-   * Threads with no running children skip it, so their action stays synchronous.
-   */
-  const confirmRunningChildren = (
+  /** Null when the user cancels; synchronous when no child chat runs, so the action stays so. */
+  const decideRunningChildrenOf = (
     targets: ReadonlyArray<ScopedThreadRef>,
     action: ParentDismissalAction,
   ) =>
-    resolveRunningChildrenBeforeDismissal({
+    decideRunningChildren({
       action,
       children: runningChildrenOf(targets),
       choose: chooseForRunningChildren,
-      stopChild: async (child) => {
-        const result = await interruptThreadTurn({
-          environmentId: child.environmentId,
-          input: { threadId: child.threadId },
-        });
-        if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
-        const error = squashAtomCommandFailure(result);
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: t('Could not stop "{title}"', { title: child.title }),
-            description: error instanceof Error ? error.message : t("An error occurred."),
-            data: { source: "user-action" },
-          }),
-        );
-      },
     });
+
+  /** Whether every child chat the user chose to stop has stopped; true at once with none. */
+  const stopChosenChildren = (decision: RunningChildrenDecision): true | Promise<boolean> =>
+    decision.stop.length === 0
+      ? true
+      : stopRunningChildren(decision.stop, async (child) => {
+          const result = await interruptThreadTurn({
+            environmentId: child.environmentId,
+            input: { threadId: child.threadId },
+          });
+          if (result._tag === "Success") return true;
+          if (isAtomCommandInterrupted(result)) return false;
+          const error = squashAtomCommandFailure(result);
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: t('Could not stop "{title}"', { title: child.title }),
+              description: error instanceof Error ? error.message : t("An error occurred."),
+              data: { source: "user-action" },
+            }),
+          );
+          return false;
+        });
+
+  /**
+   * One round of questions before settling or archiving several threads together: their running
+   * children, then for settles their unmerged work, then stopping the children the user chose.
+   * Threads this connection cannot change are left out; their own action reports that. False
+   * when the user cancels or a stop fails. Synchronous when there is nothing to ask.
+   */
+  const confirmDismissingThreads = (
+    targets: ReadonlyArray<ScopedThreadRef>,
+    action: ParentDismissalAction,
+  ): boolean | Promise<boolean> => {
+    const operable = targets.filter(
+      (target) =>
+        threadOperationFailure(target) === null &&
+        (action === "archive" || readEnvironmentServerConfigLoaded(target.environmentId)),
+    );
+    const decision = decideRunningChildrenOf(operable, action);
+    const confirmUnmerged = () =>
+      action === "settle" ? confirmSettlingUnmergedWork(operable) : true;
+    if (!(decision instanceof Promise)) {
+      const unmerged = confirmUnmerged();
+      if (unmerged === true) return stopChosenChildren(decision);
+      return unmerged.then((confirmed) => confirmed && stopChosenChildren(decision));
+    }
+    return decision.then(async (chosen) => {
+      if (chosen === null || !(await confirmUnmerged())) return false;
+      return stopChosenChildren(chosen);
+    });
+  };
 
   const unarchiveThread = async (target: ScopedThreadRef, opts: { navigate?: boolean } = {}) => {
     ThreadUndo.invalidate("archive", scopedThreadKey(target));
@@ -477,6 +512,8 @@ export function useThreadActions() {
     target: ScopedThreadRef,
     opts: { onArchived?: () => void; readonly runningChildrenConfirmed?: boolean } = {},
   ) => {
+    const permissionFailure = threadOperationFailure(target);
+    if (permissionFailure) return permissionFailure;
     const resolved = resolveThreadTarget(target);
     if (!resolved) return AsyncResult.success(undefined);
     const { thread, threadRef } = resolved;
@@ -490,13 +527,13 @@ export function useThreadActions() {
         ),
       );
     }
-    if (
-      !opts.runningChildrenConfirmed &&
-      threadsHaveRunningChildren([threadRef]) &&
-      !(await confirmRunningChildren([threadRef], "archive"))
-    ) {
-      // Declining reads as an interrupt, which callers treat as a quiet no-op.
-      return AsyncResult.failure(Cause.interrupt());
+    if (!opts.runningChildrenConfirmed) {
+      // Threads with nothing to ask stay synchronous, so the route read below is still current.
+      const decision = decideRunningChildrenOf([threadRef], "archive");
+      const chosen = decision instanceof Promise ? await decision : decision;
+      const stopped = chosen === null ? false : stopChosenChildren(chosen);
+      // Declining, or a child that did not stop, reads as an interrupt: a quiet no-op.
+      if (stopped !== true && !(await stopped)) return AsyncResult.failure(Cause.interrupt());
     }
 
     const requestingRouteHref = router.state.location.href;
@@ -919,7 +956,9 @@ export function useThreadActions() {
   };
 
   /** False when the user declines settling threads whose worktrees hold unmerged work. */
-  const confirmSettlingUnmergedWork = async (targets: ReadonlyArray<ScopedThreadRef>) => {
+  const confirmSettlingUnmergedWork = (
+    targets: ReadonlyArray<ScopedThreadRef>,
+  ): true | Promise<boolean> => {
     const checks = unmergedWorkChecks(targets);
     return checks.length === 0 || confirmUnmergedWork(checks, targets.length);
   };
@@ -942,18 +981,22 @@ export function useThreadActions() {
         ),
       );
     }
+    const permissionFailure = threadOperationFailure(target);
+    if (permissionFailure) return permissionFailure;
     // Threads with nothing to check stay synchronous, so a quick Undo cannot overtake the settle.
-    if (
-      !options.runningChildrenConfirmed &&
-      threadsHaveRunningChildren([target]) &&
-      !(await confirmRunningChildren([target], "settle"))
-    ) {
-      return AsyncResult.failure(Cause.interrupt());
-    }
+    const decision = options.runningChildrenConfirmed
+      ? null
+      : decideRunningChildrenOf([target], "settle");
+    const chosen = decision instanceof Promise ? await decision : decision;
+    // Declining, or a child that did not stop, reads as an interrupt: a quiet no-op.
+    if (decision !== null && chosen === null) return AsyncResult.failure(Cause.interrupt());
     const checks = options.unmergedWorkConfirmed ? [] : unmergedWorkChecks([target]);
     if (checks.length > 0 && !(await confirmUnmergedWork(checks, 1))) {
-      // Declining reads as an interrupt, which callers treat as a quiet no-op.
       return AsyncResult.failure(Cause.interrupt());
+    }
+    if (chosen !== null) {
+      const stopped = stopChosenChildren(chosen);
+      if (stopped !== true && !(await stopped)) return AsyncResult.failure(Cause.interrupt());
     }
     const resolved = resolveThreadTarget(target);
     const nowIso = new Date().toISOString();
@@ -1159,8 +1202,7 @@ export function useThreadActions() {
     deleteThread,
     confirmAndDeleteThread,
     settleThread,
-    confirmSettlingUnmergedWork,
-    confirmRunningChildren,
+    confirmDismissingThreads,
     unsettleThread,
     snoozeThread,
     unsnoozeThread,

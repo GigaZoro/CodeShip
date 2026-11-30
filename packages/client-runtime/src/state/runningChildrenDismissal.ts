@@ -61,26 +61,47 @@ export function runningChildrenWarning(
             "Archive while {count} child chats are still running?",
           ),
     message: names,
-    stopLabel: action === "settle" ? t("Stop them and settle") : t("Stop them and archive"),
+    stopLabel:
+      action === "settle"
+        ? tn(count, "Stop it and settle", "Stop them and settle")
+        : tn(count, "Stop it and archive", "Stop them and archive"),
     keepLabel: action === "settle" ? t("Keep running and settle") : t("Keep running and archive"),
     cancelLabel: t("Cancel"),
   };
 }
 
+/** Going ahead with settling or archiving, and the running children to stop first. */
+export interface RunningChildrenDecision {
+  readonly stop: ReadonlyArray<RunningChildThread>;
+}
+
+const NOTHING_TO_STOP: RunningChildrenDecision = { stop: [] };
+
 /**
- * Whether settling or archiving goes ahead. With running children it asks first, and stops
- * them before going ahead when the user chose that. `stopChild` reports its own failures.
+ * Asks about running children before settling or archiving; null when the user cancels.
+ * Nothing to ask answers at once, so actions without running children stay synchronous. The
+ * caller stops the chosen children only after its other checks pass, so cancelling a later
+ * question leaves them running.
  */
-export async function resolveRunningChildrenBeforeDismissal(input: {
+export function decideRunningChildren(input: {
   readonly action: ParentDismissalAction;
   readonly children: ReadonlyArray<RunningChildThread>;
   readonly choose: (warning: RunningChildrenWarning) => Promise<RunningChildrenChoice>;
-  readonly stopChild: (child: RunningChildThread) => Promise<unknown>;
-}): Promise<boolean> {
+}): RunningChildrenDecision | Promise<RunningChildrenDecision | null> {
   const warning = runningChildrenWarning(input.action, input.children);
-  if (warning === null) return true;
-  const choice = await input.choose(warning);
-  if (choice === "cancel") return false;
-  if (choice === "stop") await Promise.all(input.children.map(input.stopChild));
-  return true;
+  if (warning === null) return NOTHING_TO_STOP;
+  return input
+    .choose(warning)
+    .then((choice) =>
+      choice === "cancel" ? null : choice === "stop" ? { stop: input.children } : NOTHING_TO_STOP,
+    );
+}
+
+/** Whether every child stopped; the parent stays put otherwise. `stopChild` reports failures. */
+export async function stopRunningChildren(
+  children: ReadonlyArray<RunningChildThread>,
+  stopChild: (child: RunningChildThread) => Promise<boolean>,
+): Promise<boolean> {
+  const stopped = await Promise.all(children.map(stopChild));
+  return stopped.every(Boolean);
 }

@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
@@ -1772,11 +1772,10 @@ it.effect.each([
   },
 );
 
-it.effect("settling a parent still settles it and lists the child chats it leaves running", () => {
+describe("organizing a parent with running child chats", () => {
   const projectId = ProjectId.make("project:thread-management:organize");
   const parentId = ThreadId.make("thread:organize:parent");
   const instanceId = ProviderInstanceId.make("codex_work");
-  const dispatched: Array<OrchestrationV2ServerCommand> = [];
   const shell = (
     id: string,
     fields: Partial<Record<keyof OrchestrationV2ThreadShell, unknown>> = {},
@@ -1798,12 +1797,15 @@ it.effect("settling a parent still settles it and lists the child chats it leave
     }) as unknown as OrchestrationV2ThreadShell;
   const subagentOf = { rootThreadId: parentId, parentThreadId: parentId };
   const request = (fields: Record<string, unknown>) => ({ kind: "approval", ...fields });
-  const shells = [
+  const parentShell = (activeRunId: string | null) =>
     shell("thread:organize:parent", {
+      activeRunId,
       pendingBackgroundTasks: [
         { taskId: "task:held", kind: "subagent", childThreadId: "thread:organize:held" },
       ],
-    }),
+    });
+  // The index names each chat's local parent; a delegated chat's parent lives elsewhere.
+  const children = [
     shell("thread:organize:launched", {
       status: "running",
       launchedFrom: { threadId: parentId },
@@ -1826,8 +1828,10 @@ it.effect("settling a parent still settles it and lists the child chats it leave
       status: "failed",
       pendingRuntimeRequest: request({}),
     }),
-    // Running, but not shown: the parent's run waits on it, or its parent lives elsewhere.
+    // Running, but not shown: the parent's run waits on it.
     shell("thread:organize:held", { status: "running", lineage: subagentOf }),
+  ];
+  const others = [
     shell("thread:organize:delegated", {
       status: "running",
       lineage: subagentOf,
@@ -1835,76 +1839,142 @@ it.effect("settling a parent still settles it and lists the child chats it leave
     }),
     shell("thread:organize:unrelated", { status: "running" }),
   ];
-  const layerTest = ThreadManagementService.layer.pipe(
-    Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-    Layer.provide(
-      Layer.mock(Orchestrator.OrchestratorV2)({
-        getThreadRecords: () =>
-          Effect.succeed({
-            thread: {
-              id: parentId,
-              projectId,
-              providerInstanceId: instanceId,
-              activeProviderThreadId: null,
-              latestRunId: null,
-              deletedAt: null,
-              modelSelection: { instanceId, model: "test" },
-            },
-            runs: [],
-            providerThreads: [],
-            providerTurns: [],
-            messages: [],
-            turnItems: [],
-          } as unknown as OrchestrationV2ThreadProjection),
-        getThreadShell: () => Effect.succeed(shells[0]!),
-        listActiveShellIndex: () =>
-          Effect.succeed(
-            shells.map((entry) => ({
-              ...entry,
-              mayBeLive: true,
-            })) as never,
-          ),
-        getShellSnapshot: (options) =>
-          Effect.succeed({
-            schemaVersion: 1,
-            snapshotSequence: 1,
-            threads: shells.filter((entry) => options?.threadIds?.includes(entry.id) ?? true),
-            archivedThreads: [],
-          } as never),
-        dispatch: (command) =>
-          Effect.sync(() => {
-            dispatched.push(command);
-            return { sequence: 7, storedEvents: [] } as never;
-          }),
-      }),
-    ),
-    Layer.provide(
-      ServerSettings.layerTest({
-        providerInstances: { [instanceId]: { driver: "codex", enabled: true } },
-      }),
-    ),
-    Layer.provideMerge(layerReceiptsTest),
-  );
 
-  return Effect.gen(function* () {
-    const threads = yield* ThreadManagementService.ThreadManagementService;
-    const result = yield* threads.organizeThread({
-      threadId: parentId,
-      commandId: CommandId.make("command:organize:settle"),
+  const organizeLayer = (input: {
+    readonly parent: OrchestrationV2ThreadShell;
+    readonly children: ReadonlyArray<OrchestrationV2ThreadShell>;
+    readonly dispatched: Array<OrchestrationV2ServerCommand>;
+    readonly snapshots: Array<ReadonlyArray<ThreadId> | undefined>;
+  }) => {
+    const shells = [input.parent, ...input.children, ...others];
+    const childIds = new Set(input.children.map((child) => child.id));
+    return ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          listActiveShellIndex: () =>
+            Effect.succeed(
+              shells.map((entry) => ({
+                ...entry,
+                mayBeLive: true,
+                localParentThreadId: childIds.has(entry.id) ? parentId : null,
+              })) as never,
+            ),
+          getShellSnapshot: (options) =>
+            Effect.sync(() => {
+              input.snapshots.push(options?.threadIds);
+              return {
+                schemaVersion: 1,
+                snapshotSequence: 1,
+                threads: shells.filter((entry) => options?.threadIds?.includes(entry.id) ?? true),
+                archivedThreads: [],
+              } as never;
+            }),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              input.dispatched.push(command);
+              return { sequence: 7, storedEvents: [] } as never;
+            }),
+        }),
+      ),
+      Layer.provide(
+        ServerSettings.layerTest({
+          providerInstances: { [instanceId]: { driver: "codex", enabled: true } },
+        }),
+      ),
+      Layer.provideMerge(layerReceiptsTest),
+    );
+  };
+
+  it.effect.each([
+    {
       action: "settle",
       byOwnAgent: false,
-    });
+      result: { sequence: 7 },
+      dispatchedTypes: ["thread.settle"],
+      message: "Settled, but 2 child chats are",
+    },
+    {
+      action: "archive",
+      byOwnAgent: false,
+      result: { sequence: 7 },
+      dispatchedTypes: ["thread.archive"],
+      message: "Archived, but 2 child chats are",
+    },
+    {
+      action: "settle",
+      byOwnAgent: true,
+      result: { settlesWhenTurnEnds: true },
+      dispatchedTypes: [],
+      message: "Will settle when this turn ends, but 2 child chats are",
+    },
+    {
+      action: "archive",
+      byOwnAgent: true,
+      result: { archivesWhenTurnEnds: true },
+      dispatchedTypes: [],
+      message: "Will archive when this turn ends, but 2 child chats are",
+    },
+  ] as const)(
+    "$action by own agent $byOwnAgent goes ahead and lists the children it leaves running",
+    ({ action, byOwnAgent, result: expected, dispatchedTypes, message }) => {
+      const dispatched: Array<OrchestrationV2ServerCommand> = [];
+      const snapshots: Array<ReadonlyArray<ThreadId> | undefined> = [];
+      return Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const result = yield* threads.organizeThread({
+          threadId: parentId,
+          commandId: CommandId.make(`command:organize:${action}`),
+          action,
+          byOwnAgent,
+        });
 
-    expect(dispatched.map((command) => command.type)).toEqual(["thread.settle"]);
-    expect(result).toMatchObject({
-      sequence: 7,
-      runningChildren: {
-        count: 2,
-        children: [
-          { threadId: "thread:organize:launched", title: "thread:organize:launched" },
-          { threadId: "thread:organize:asks", title: "thread:organize:asks" },
-        ],
-      },
-    });
-  }).pipe(Effect.provide(layerTest));
+        expect(dispatched.map((command) => command.type)).toEqual(dispatchedTypes);
+        expect(result).toMatchObject({
+          ...expected,
+          runningChildren: {
+            count: 2,
+            children: [
+              { threadId: "thread:organize:launched", title: "thread:organize:launched" },
+              { threadId: "thread:organize:asks", title: "thread:organize:asks" },
+            ],
+          },
+        });
+        expect(result.runningChildren?.message.startsWith(message)).toBe(true);
+        // Only the parent and the chats the index names as its children are read.
+        expect(snapshots).toEqual([[parentId, ...children.map((child) => child.id)]]);
+      }).pipe(
+        Effect.provide(
+          organizeLayer({
+            parent: parentShell(byOwnAgent ? "run:organize:own" : null),
+            children,
+            dispatched,
+            snapshots,
+          }),
+        ),
+      );
+    },
+  );
+
+  it.effect("a parent with no children on the index settles without reading any shells", () => {
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const snapshots: Array<ReadonlyArray<ThreadId> | undefined> = [];
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const result = yield* threads.organizeThread({
+        threadId: parentId,
+        commandId: CommandId.make("command:organize:no-children"),
+        action: "settle",
+        byOwnAgent: false,
+      });
+
+      expect(result).toEqual({ sequence: 7 });
+      expect(dispatched.map((command) => command.type)).toEqual(["thread.settle"]);
+      expect(snapshots).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        organizeLayer({ parent: parentShell(null), children: [], dispatched, snapshots }),
+      ),
+    );
+  });
 });

@@ -350,8 +350,8 @@ instead of finishing, and says when one of them needs an approval or an answer, 
 or runs on a machine that is offline.
 
 Settling or archiving a chat whose children still run asks first, with their count and titles:
-stop them and go on, keep them running and go on, or cancel. Selecting several chats asks once for
-all of them. An agent that settles or archives such a chat goes ahead and is told which children
+stop them and go on, keep them running and go on, or cancel. If a child cannot be stopped, the
+chat stays where it is. Selecting several chats asks once for all of them. An agent that settles or archives such a chat goes ahead and is told which children
 keep running.
 
 ### Go back to a chat's parent

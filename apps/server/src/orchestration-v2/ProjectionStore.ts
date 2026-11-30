@@ -527,6 +527,11 @@ export interface ActiveShellIndexEntry extends Pick<
 > {
   /** False only when no run, request, work item, or watch can make the shell live. */
   readonly mayBeLive: boolean;
+  /**
+   * The chat on this server it was started from: its launcher or forked run, else its lineage
+   * parent or root. Null for a root chat and for one delegated from a linked environment.
+   */
+  readonly localParentThreadId: ThreadId | null;
 }
 
 export interface ActiveTurnWorkspace {
@@ -8712,6 +8717,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readonly snoozed_until: string | null;
         readonly folder: string | null;
         readonly may_be_live: number;
+        readonly delegated: number;
+        readonly launched_from_thread_id: string | null;
+        readonly forked_from_thread_id: string | null;
       }>`
         SELECT
           t.thread_id,
@@ -8725,6 +8733,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           json_extract(t.payload_json, '$.pinnedAt') AS pinned_at,
           json_extract(t.payload_json, '$.snoozedUntil') AS snoozed_until,
           json_extract(t.payload_json, '$.folder') AS folder,
+          json_type(t.payload_json, '$.delegatedFrom') IS NOT NULL AS delegated,
+          json_extract(t.payload_json, '$.launchedFrom.threadId') AS launched_from_thread_id,
+          CASE json_extract(t.payload_json, '$.forkedFrom.type')
+            WHEN 'run' THEN json_extract(t.payload_json, '$.forkedFrom.threadId')
+          END AS forked_from_thread_id,
           -- A superset of isLiveSubagentShell: the sources of its run status, pending request,
           -- and pending background work.
           (
@@ -8764,6 +8777,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND json_extract(t.payload_json, '$.archivedAt') IS NULL
         ORDER BY t.updated_at ASC, t.thread_id ASC
       `;
+      const localParentThreadId = (row: (typeof rows)[number]) => {
+        if (row.delegated === 1) return null;
+        const parent =
+          row.launched_from_thread_id ??
+          row.forked_from_thread_id ??
+          row.parent_thread_id ??
+          row.root_thread_id;
+        return parent === row.thread_id ? null : ThreadId.make(parent);
+      };
       return rows.map((row): ActiveShellIndexEntry => ({
         id: ThreadId.make(row.thread_id),
         projectId: ProjectId.make(row.project_id),
@@ -8786,6 +8808,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         snoozedUntil: row.snoozed_until === null ? null : DateTime.makeUnsafe(row.snoozed_until),
         folder: row.folder,
         mayBeLive: row.may_be_live === 1,
+        localParentThreadId: localParentThreadId(row),
       }));
     }, Effect.mapError(shellSnapshotReadError));
 

@@ -1587,8 +1587,7 @@ export default function Sidebar({
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
   const {
     settleThread,
-    confirmSettlingUnmergedWork,
-    confirmRunningChildren,
+    confirmDismissingThreads,
     unsettleThread,
     snoozeThread,
     unsnoozeThread,
@@ -2798,7 +2797,11 @@ export default function Sidebar({
   };
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers this sidebar's settle handler in the module-level settleAndAdvance registry
   useEffect(() => registerSettleAndAdvance(attemptSettle), [attemptSettle]);
-  const settleThreads = (threadKeys: readonly string[], undoNoticeMs?: number) => {
+  /** False when the user cancels; synchronous when there is nothing to ask. */
+  const settleThreads = (
+    threadKeys: readonly string[],
+    undoNoticeMs?: number,
+  ): boolean | Promise<boolean> => {
     const coSettlingKeys = new Set(threadKeys);
     const threadRefs = threadKeys.flatMap((threadKey) => {
       const thread = threadByKeyRef.current.get(threadKey);
@@ -2806,10 +2809,7 @@ export default function Sidebar({
         ? []
         : [scopeThreadRef(thread.environmentId, thread.id)];
     });
-    // One question for the whole range instead of one per thread.
-    void (async () => {
-      if (!(await confirmRunningChildren(threadRefs, "settle"))) return;
-      if (!(await confirmSettlingUnmergedWork(threadRefs))) return;
+    const settleAll = () => {
       for (const threadRef of threadRefs) {
         attemptSettle(threadRef, {
           coSettlingKeys,
@@ -2818,7 +2818,12 @@ export default function Sidebar({
           ...(undoNoticeMs === undefined ? {} : { undoNoticeMs }),
         });
       }
-    })();
+      return true;
+    };
+    // One question for the whole range instead of one per thread.
+    const confirmed = confirmDismissingThreads(threadRefs, "settle");
+    if (typeof confirmed === "boolean") return confirmed && settleAll();
+    return confirmed.then((answer) => answer && settleAll());
   };
   const attemptUnsettle = (threadRef: ScopedThreadRef) => {
     void (async () => {
@@ -2852,8 +2857,9 @@ export default function Sidebar({
   const settleFromBox = (threadRef: ScopedThreadRef) =>
     attemptSettle(threadRef, { undoNoticeMs: BOX_SETTLE_UNDO_MS });
   // One question about unmerged work for the whole section; the settles share one Undo notice.
-  const settleAllFinished = () =>
-    settleThreads(finishedNotSeenThreads.map(threadShellKey), BOX_SETTLE_UNDO_MS);
+  const settleAllFinished = () => {
+    void settleThreads(finishedNotSeenThreads.map(threadShellKey), BOX_SETTLE_UNDO_MS);
+  };
   const putBackNeedsYou = (threadRef: ScopedThreadRef) => {
     void attemptSetLater(threadRef, false);
   };
@@ -3033,7 +3039,7 @@ export default function Sidebar({
         onEnd: () => {
           const keys = sweptKeys.filter(canApply);
           if (action === "settle") {
-            settleThreads(keys);
+            void settleThreads(keys);
             return;
           }
           for (const key of keys) {
@@ -3734,12 +3740,13 @@ export default function Sidebar({
         return;
       }
       if (clicked.value === "settle") {
-        settleThreads(
+        const settled = settleThreads(
           actionTargets.map((thread) =>
             scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
           ),
         );
-        clearSelection();
+        // A cancelled question keeps the selection, so the user can act on it again.
+        if (await settled) clearSelection();
         return;
       }
       if (clicked.value === "mark-unread") {
@@ -3763,7 +3770,7 @@ export default function Sidebar({
           );
           if (confirmed._tag === "Failure" || !confirmed.value) return;
         }
-        if (!(await confirmRunningChildren(archiveRefs, "archive"))) return;
+        if (!(await confirmDismissingThreads(archiveRefs, "archive"))) return;
         const results = await Promise.all(
           archiveRefs.map((threadRef) =>
             archiveThread(threadRef, { runningChildrenConfirmed: true }),

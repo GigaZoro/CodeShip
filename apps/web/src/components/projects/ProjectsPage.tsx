@@ -199,7 +199,7 @@ export function ProjectsPage() {
   const navigate = useNavigate({ from: "/projects" });
   const { handleNewThread } = useHandleNewThread();
   const [settingsProjectKey, setSettingsProjectKey] = useState<string | null>(null);
-  const { settleThread, confirmSettlingUnmergedWork, confirmRunningChildren } = useThreadActions();
+  const { settleThread, confirmDismissingThreads } = useThreadActions();
   const { updateProjectGroup, canOrganizeProjectGroup } = useProjectGroupUpdate();
   const operableEnvironmentIds = useEnvironmentsWithScope(
     [...new Set(projects.map((project) => project.environmentId))].map((environmentId) => ({
@@ -441,8 +441,7 @@ export function ProjectsPage() {
       const threads = card.finishedThreads;
       const threadRefs = threads.map((thread) => scopeThreadRef(thread.environmentId, thread.id));
       void (async () => {
-        if (!(await confirmRunningChildren(threadRefs, "settle"))) return;
-        if (!(await confirmSettlingUnmergedWork(threadRefs))) return;
+        if (!(await confirmDismissingThreads(threadRefs, "settle"))) return;
         for (const thread of threads) settle(thread, true);
       })();
     },
