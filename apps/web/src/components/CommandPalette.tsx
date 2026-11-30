@@ -81,6 +81,7 @@ import {
   LayoutGridIcon,
   MessageSquareDashedIcon,
   LinkIcon,
+  ListTreeIcon,
   MessageSquareIcon,
   MessagesSquareIcon,
   PaletteIcon,
@@ -131,7 +132,7 @@ import {
   copyPromptLink,
   promptLinkRepositoryOf,
 } from "./promptLinks/copyPromptLink";
-import { useClientSettings } from "../hooks/useSettings";
+import { updateClientSettings, useClientSettings } from "../hooks/useSettings";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { readLocalApi } from "../localApi";
 import { desktopLocalBackendId } from "../connection/desktopLocal";
@@ -548,6 +549,7 @@ function OpenCommandPaletteDialog(props: {
   const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(referenceThreadRef);
   const agentActionsTarget = useAgentActionsTarget();
   const customAgentActions = useClientSettings((settings) => settings.customAgentActions);
+  const nestChildChats = useClientSettings((settings) => settings.sidebarNestChildChats);
   const sidebarFolderControls = useSidebarFolderControls();
   const folderActions = useThreadFolderActions();
   const serverConfigs = useServerConfigs();
@@ -1976,6 +1978,17 @@ function OpenCommandPaletteDialog(props: {
       });
     }
   }
+
+  actionItems.push({
+    kind: "action",
+    value: "action:sidebar-nest-child-chats",
+    searchTerms: ["nest", "child", "chats", "tree", "fork", "launched", "parent", "sidebar"],
+    title: nestChildChats ? t("Stop nesting child chats") : t("Nest child chats"),
+    icon: <ListTreeIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      updateClientSettings({ sidebarNestChildChats: !nestChildChats });
+    },
+  });
 
   actionItems.push({
     kind: "action",

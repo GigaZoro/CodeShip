@@ -71,14 +71,13 @@ describe("nestChatRows", () => {
       expected: ["b(2)", "  c(1)", "    a"],
     },
   ])("$name", ({ threads, expanded, expected }) => {
-    expect(shape(nestChatRows(threads, accessors, { expandedKeys: new Set(expanded) }))).toEqual(
-      expected,
-    );
+    const openState = new Map(expanded.map((key) => [key, true] as const));
+    expect(shape(nestChatRows(threads, accessors, { openState }))).toEqual(expected);
   });
 
   it("opens the ancestors of the revealed row and marks parents and levels", () => {
     const rows = nestChatRows([chat("a"), chat("b", "a"), chat("c", "b")], accessors, {
-      expandedKeys: new Set(),
+      openState: new Map(),
       revealKey: "c",
     });
     expect(
@@ -88,6 +87,14 @@ describe("nestChatRows", () => {
       { key: "b", depth: 1, parentKey: "a", expanded: true },
       { key: "c", depth: 2, parentKey: "b", expanded: false },
     ]);
+  });
+
+  it("keeps a parent the user closed closed over the revealed row", () => {
+    const rows = nestChatRows([chat("a"), chat("b", "a")], accessors, {
+      openState: new Map([["a", false]]),
+      revealKey: "b",
+    });
+    expect(shape(rows)).toEqual(["a(1)"]);
   });
 });
 

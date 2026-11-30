@@ -50,6 +50,7 @@ export type ThreadActionMenuId =
   | "open-in-side-panel"
   | "new-thread-on-branch"
   | "filter-by-project"
+  | "filter-by-family"
   | "turn-into-project"
   | "project-settings"
   | "pin"
@@ -131,6 +132,8 @@ export interface ThreadActionMenuState {
     readonly label: string;
     readonly isActive: boolean;
   } | null;
+  /** Set for a chat with a parent or children: lists only its family in the sidebar. */
+  readonly familyFilter?: { readonly isActive: boolean } | null;
   readonly isPinned: boolean;
   readonly isSettled: boolean;
   readonly autoSettleEnabled: boolean;
@@ -210,6 +213,7 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
     "go-to-parent",
     "open-in-side-panel",
     "new-thread-on-branch",
+    "filter-by-family",
     "project-settings",
     "mark-unread",
     "share-guest",
@@ -316,6 +320,17 @@ export function buildThreadActionMenuItems(
               ? t("Show all projects")
               : t("Filter by {project}", { project: state.projectFilter.label }),
             icon: "folder-tree",
+          },
+        ]
+      : []),
+    ...(state.familyFilter
+      ? [
+          {
+            id: "filter-by-family" as const,
+            label: state.familyFilter.isActive
+              ? t("Show all chats")
+              : t("Show only this chat's family"),
+            icon: "git-branch",
           },
         ]
       : []),

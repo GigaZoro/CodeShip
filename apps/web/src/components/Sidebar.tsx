@@ -39,7 +39,20 @@ import {
 import { archiveThreadWithConfirm } from "../lib/archiveThreadWithConfirm";
 import { discardComposerDraft } from "../lib/discardComposerDraft";
 import { requestCustomSnooze } from "./CustomSnoozeDialog";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
+import {
+  setSidebarChatFamilyFocus,
+  useSidebarChatFamilyFocusKey,
+} from "./sidebar/sidebarChatFamilyFilter";
+import {
+  type ChatNestingAccessors,
+  chatFamilyKeys,
+  chatParentOpenStateAtom,
+  type NestedChatRow,
+  nestChatRows,
+  setChatParentOpen,
+} from "@t3tools/client-runtime/chat-nesting";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import * as Schema from "effect/Schema";
@@ -488,6 +501,14 @@ function threadShellKey(thread: Pick<SidebarThreadSummary, "environmentId" | "id
   return scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
 }
 
+const SIDEBAR_CHAT_NESTING: ChatNestingAccessors<EnvironmentThreadShell> = {
+  keyOf: threadShellKey,
+  parentKeyOf: (thread) => {
+    const parent = chatParentRef(thread);
+    return parent === null ? null : scopedThreadKey(parent);
+  },
+};
+
 const NO_DRAGGED_ORDER: readonly string[] = [];
 const NO_DRAGGED_ORDERS: {
   readonly settledOrder: readonly string[];
@@ -614,6 +635,7 @@ export function useSidebarThreads(input: {
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly hiddenTaskThreadKeys: ReadonlySet<string>;
   readonly routeRowThreadKey: string | null;
+  readonly familyFocusKey: string | null;
   readonly grouping: SidebarThreadGrouping;
   readonly nowMs: number;
 }) {
@@ -623,13 +645,38 @@ export function useSidebarThreads(input: {
     serverConfigs,
     connectedEnvironmentIds,
     optimisticDrop,
-    threads,
     delegatedUnderParent,
     hiddenTaskThreadKeys,
     routeRowThreadKey,
     grouping,
   } = input;
+  const familyKeys =
+    input.familyFocusKey === null
+      ? null
+      : chatFamilyKeys(input.threads, SIDEBAR_CHAT_NESTING, input.familyFocusKey);
+  // A focus thread that is gone shows every chat, and the header drops the filter.
+  const chatFamilyFiltered = familyKeys !== null && familyKeys.size > 0;
+  const threads = chatFamilyFiltered
+    ? input.threads.filter((thread) => familyKeys.has(threadShellKey(thread)))
+    : input.threads;
   const workingShelfEnabled = useClientSettings((s) => s.sidebarWorkingShelfEnabled);
+  const nestChildChats = useClientSettings((s) => s.sidebarNestChildChats);
+  const chatParentOpenState = useAtomValue(chatParentOpenStateAtom);
+  // Working shelf rows can be copies of folder rows, so they keep their own tree.
+  const nestedRows = new Map<string, NestedChatRow<EnvironmentThreadShell>>();
+  const workingNestedRows = new Map<string, NestedChatRow<EnvironmentThreadShell>>();
+  const nest = (
+    list: readonly EnvironmentThreadShell[],
+    into: Map<string, NestedChatRow<EnvironmentThreadShell>> = nestedRows,
+  ): readonly EnvironmentThreadShell[] => {
+    if (!nestChildChats) return list;
+    const rows = nestChatRows(list, SIDEBAR_CHAT_NESTING, {
+      openState: chatParentOpenState,
+      revealKey: routeRowThreadKey,
+    });
+    for (const row of rows) into.set(row.key, row);
+    return rows.map((row) => row.thread);
+  };
   const environmentConnections = useEnvironmentConnectionSummaries();
   const liveShellEnvironmentIds = useAtomValue(liveShellEnvironmentIdsAtom);
   const disconnectedEnvironmentIds = new Set(
@@ -753,6 +800,7 @@ export function useSidebarThreads(input: {
     settled: allSettledThreads,
   });
   const activeThreads = userFolderSplit.active;
+  const listedActiveThreads = nest(activeThreads);
   const settledThreads = userFolderSplit.settled;
   const folderShelves = useOlderSettledShelves(
     userFolderSplit.folders.map(({ entry }) => {
@@ -804,18 +852,21 @@ export function useSidebarThreads(input: {
     }
     return visible.length === settledThreads.length ? settledThreads : visible;
   })();
-  const renderedSettledThreads = settledShelfExpanded
-    ? visibleSettledThreads
-    : routeThreadOnly(visibleSettledThreads, routeRowThreadKey);
-  const visiblePinnedThreads = pinnedShelfExpanded
-    ? pinnedThreads
-    : routeThreadOnly(pinnedThreads, routeRowThreadKey);
-  const visibleSnoozedThreads = snoozedShelfExpanded
-    ? snoozedThreads
-    : routeThreadOnly(snoozedThreads, routeRowThreadKey);
-  const visibleWorkingThreads = workingShelfExpanded
-    ? workingThreads
-    : routeThreadOnly(workingThreads, routeRowThreadKey);
+  const renderedSettledThreads = nest(
+    settledShelfExpanded
+      ? visibleSettledThreads
+      : routeThreadOnly(visibleSettledThreads, routeRowThreadKey),
+  );
+  const visiblePinnedThreads = nest(
+    pinnedShelfExpanded ? pinnedThreads : routeThreadOnly(pinnedThreads, routeRowThreadKey),
+  );
+  const visibleSnoozedThreads = nest(
+    snoozedShelfExpanded ? snoozedThreads : routeThreadOnly(snoozedThreads, routeRowThreadKey),
+  );
+  const visibleWorkingThreads = nest(
+    workingShelfExpanded ? workingThreads : routeThreadOnly(workingThreads, routeRowThreadKey),
+    workingNestedRows,
+  );
   // A capped folder still lists the open thread, a woken snooze, and work that needs the user.
   const keepInFolderPreview = (thread: EnvironmentThreadShell) =>
     threadShellKey(thread) === routeRowThreadKey ||
@@ -871,7 +922,8 @@ export function useSidebarThreads(input: {
       key,
       expansionKeys,
       collapsed: false,
-      threads: showingAll ? threads : preview.visible,
+      // Nests after the cap, so paging counts the folder's threads, not its visible rows.
+      threads: nest(showingAll ? threads : preview.visible),
       hiddenThreads: EMPTY_THREADS,
       olderCount,
       more: older?.shelf.loading
@@ -1029,7 +1081,7 @@ export function useSidebarThreads(input: {
     ...needsYouThreads,
     ...visiblePinnedThreads,
     ...userFolders.flatMap((folder) => folder.threads),
-    ...(folderList === null ? activeThreads : folderList.flatMap((folder) => folder.threads)),
+    ...(folderList === null ? listedActiveThreads : folderList.flatMap((folder) => folder.threads)),
     ...visibleWorkingThreads.filter((thread) => !workingCopyKeys.has(threadShellKey(thread))),
     ...visibleSnoozedThreads,
     ...renderedSettledThreads,
@@ -1048,6 +1100,10 @@ export function useSidebarThreads(input: {
     ...partition,
     // The lists the sidebar draws outside user folders; the partition's own lists hold every thread.
     activeThreads,
+    listedActiveThreads,
+    chatFamilyFiltered,
+    nestedRows,
+    workingNestedRows,
     settledThreads,
     userFolders,
     allFolderList,
@@ -1798,6 +1854,10 @@ export default function Sidebar({
     canClearMissingScope: allProjectSnapshotsReady && allProjectConfigsReady,
   });
   const threads = useQuietThreadShells();
+  const chatFamilyFocusKey = useSidebarChatFamilyFocusKey();
+  const setChatParentOpenState = useAtomSet(chatParentOpenStateAtom);
+  const toggleNestedChildren = (threadKey: string, open: boolean) =>
+    setChatParentOpenState((state) => setChatParentOpen(state, threadKey, open));
   const lastActivityOrder = useAtomValue(environmentThreadShells.lastActivityOrderAtom(threadSort));
   const locallyUnreadKeys = useLocallyUnreadThreadKeys(threads);
   const nowMs = useSidebarClock(threads, inboxReturns);
@@ -2060,6 +2120,10 @@ export default function Sidebar({
     activeKeys,
     pinnedKeysById,
     activeKeysById,
+    listedActiveThreads,
+    chatFamilyFiltered,
+    nestedRows,
+    workingNestedRows,
   } = useSidebarThreads({
     statusFilter,
     tagFilter,
@@ -2075,6 +2139,7 @@ export default function Sidebar({
     delegatedUnderParent,
     hiddenTaskThreadKeys,
     routeRowThreadKey,
+    familyFocusKey: chatFamilyFocusKey,
     nowMs,
     grouping: {
       projects: groupBy.project
@@ -2096,6 +2161,9 @@ export default function Sidebar({
         : null,
     },
   });
+  const chatFamilyFocusTitle = chatFamilyFiltered
+    ? (threads.find((thread) => threadShellKey(thread) === chatFamilyFocusKey)?.title ?? "")
+    : "";
   const away = useAway();
   const awaySummary =
     away === null
@@ -3164,7 +3232,7 @@ export default function Sidebar({
     const pinnedRows = rowsOf(visiblePinnedThreads, "pinned");
     items.push(...pinnedRows);
     items.push({ kind: "marker", marker: "pinned-divider" });
-    const activeRows = rowsOf(activeThreads, "active");
+    const activeRows = rowsOf(listedActiveThreads, "active");
     items.push({ kind: "marker", marker: "active-placeholder" });
     items.push(...activeRows);
     if (workingThreads.length > 0) {
@@ -3954,6 +4022,15 @@ export default function Sidebar({
                       isActive: projectScopeKeys.includes(threadProjectGroup.projectKey),
                     }
                   : null,
+              familyFilter: chatFamilyFiltered
+                ? { isActive: true }
+                : chatParentRef(thread) !== null ||
+                    threads.some((candidate) => {
+                      const parent = chatParentRef(candidate);
+                      return parent !== null && scopedThreadKey(parent) === threadKey;
+                    })
+                  ? { isActive: false }
+                  : null,
               isPinned,
               isSettled,
               autoSettleEnabled: thread.autoSettleDisabledAt == null,
@@ -4025,6 +4102,11 @@ export default function Sidebar({
             return;
           case "open-in-side-panel":
             openThreadInSidePanel(threadRef);
+            return;
+          case "filter-by-family":
+            clearSelection();
+            setSidebarChatFamilyFocus(chatFamilyFiltered ? null : threadKey);
+            scrollSidebarToTop(sidebarContentRef.current);
             return;
           case "filter-by-project":
             if (threadProjectGroup) {
@@ -4764,6 +4846,24 @@ export default function Sidebar({
                 </Button>
               </div>
             ) : null}
+            {chatFamilyFiltered ? (
+              <div className="mt-1 flex min-w-0 items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
+                <span className="min-w-0 truncate">
+                  {t("Family of {title}", { title: chatFamilyFocusTitle })}
+                </span>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  aria-label={t("Show all chats")}
+                  onClick={() => {
+                    clearSelection();
+                    setSidebarChatFamilyFocus(null);
+                  }}
+                >
+                  {t("Clear filter")}
+                </Button>
+              </div>
+            ) : null}
           </SidebarGroup>
         }
       >
@@ -4881,6 +4981,18 @@ export default function Sidebar({
                         );
                         const copy = folder === undefined && workingCopyKeys.has(threadKey);
                         const needsYou = section === "needs-you";
+                        const nested = needsYou
+                          ? undefined
+                          : (folder === undefined && section === "working"
+                              ? workingNestedRows
+                              : nestedRows
+                            ).get(threadKey);
+                        const nestedParentRow =
+                          nested?.parentKey == null
+                            ? undefined
+                            : copy && workingCopyKeys.has(nested.parentKey)
+                              ? `copy:${nested.parentKey}`
+                              : nested.parentKey;
                         // A rename begun on a copy stays there while the copy is listed.
                         const isRenaming =
                           renamingThreadKey === threadKey &&
@@ -4908,13 +5020,19 @@ export default function Sidebar({
                             sortableDisabled={
                               renamingThreadKey === threadKey ||
                               !draggableThreadKeys.has(threadKey) ||
-                              optimisticDrop !== null
+                              optimisticDrop !== null ||
+                              (nested?.depth ?? 0) > 0
                             }
                             thread={thread}
                             variant={rowVariant}
                             inMachineFolder={inMachineFolder}
                             inProjectFolder={folder?.kind === "project"}
+                            nestDepth={nested?.depth}
+                            nestedChildCount={nested?.childCount}
+                            nestedChildrenExpanded={nested?.expanded}
+                            onToggleNestedChildren={toggleNestedChildren}
                             navigationParent={
+                              nestedParentRow ??
                               folderRow ??
                               (section === "pinned" ||
                               section === "working" ||

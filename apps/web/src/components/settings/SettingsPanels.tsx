@@ -855,6 +855,33 @@ export function GeneralSettingsPanel() {
             />
           }
         />
+        <SettingsRow
+          {...searchableSetting("nest-child-chats")}
+          description={t(
+            "List forks and launched chats under the chat they came from. Children start folded.",
+          )}
+          resetAction={
+            settings.sidebarNestChildChats !== DEFAULT_UNIFIED_SETTINGS.sidebarNestChildChats ? (
+              <SettingResetButton
+                label={t("child chat nesting")}
+                onClick={() =>
+                  updateSettings({
+                    sidebarNestChildChats: DEFAULT_UNIFIED_SETTINGS.sidebarNestChildChats,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.sidebarNestChildChats}
+              onCheckedChange={(checked) =>
+                updateSettings({ sidebarNestChildChats: Boolean(checked) })
+              }
+              aria-label={t("Nest child chats")}
+            />
+          }
+        />
         <BoringSidebarMultilineRow />
       </SettingsSection>
 

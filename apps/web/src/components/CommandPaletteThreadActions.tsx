@@ -7,7 +7,7 @@ import { threadEnvironment } from "../state/threads";
 import { useAtomCommand } from "../state/use-atom-command";
 import { t } from "~/i18n";
 import { canSnooze, effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
@@ -27,6 +27,7 @@ import {
   CheckCircle2Icon,
   CornerUpLeftIcon,
   FolderIcon,
+  GitBranchIcon,
   FolderMinusIcon,
   FolderPlusIcon,
   PaletteIcon,
@@ -40,7 +41,11 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { readThreadFolderMenuState, useThreadFolderActions } from "../hooks/useThreadFolderActions";
 import { archiveThreadWithConfirm } from "../lib/archiveThreadWithConfirm";
-import { useThreadTitle } from "../state/entities";
+import { useQuietThreadShells, useThreadTitle } from "../state/entities";
+import {
+  setSidebarChatFamilyFocus,
+  useSidebarChatFamilyFocusKey,
+} from "./sidebar/sidebarChatFamilyFilter";
 import { environmentServerConfigsAtom } from "../state/server";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { useEnvironmentScope } from "../state/session";
@@ -102,9 +107,12 @@ export function useActiveThreadPaletteItems(
   const navigate = useNavigate();
   const parentRef = thread ? chatParentRef(thread) : null;
   const parentTitle = useThreadTitle(parentRef);
+  const familyFocusKey = useSidebarChatFamilyFocusKey();
+  const allThreads = useQuietThreadShells();
   if (!thread) return [];
 
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+  const threadKey = scopedThreadKey(threadRef);
   const config = serverConfigs.get(thread.environmentId);
   const now = new Date(`${nowMinute}:00.000Z`);
   const items: CommandPaletteActionItem[] = [];
@@ -124,6 +132,31 @@ export function useActiveThreadPaletteItems(
           params: buildThreadRouteParams(parentRef),
         });
       },
+    });
+  }
+  if (familyFocusKey !== null) {
+    items.push({
+      kind: "action",
+      value: "action:thread-family-filter-clear",
+      searchTerms: ["family", "children", "child", "chats", "filter", "show", "all", "clear"],
+      title: t("Show all chats"),
+      icon: <GitBranchIcon className={ITEM_ICON_CLASS} />,
+      run: async () => setSidebarChatFamilyFocus(null),
+    });
+  } else if (
+    parentRef !== null ||
+    allThreads.some((candidate) => {
+      const parent = chatParentRef(candidate);
+      return parent !== null && scopedThreadKey(parent) === threadKey;
+    })
+  ) {
+    items.push({
+      kind: "action",
+      value: "action:thread-family-filter",
+      searchTerms: ["family", "children", "child", "chats", "filter", "fork", "launched", "tree"],
+      title: t("Show only this chat's family"),
+      icon: <GitBranchIcon className={ITEM_ICON_CLASS} />,
+      run: async () => setSidebarChatFamilyFocus(threadKey),
     });
   }
   if (!canOperate) return items;

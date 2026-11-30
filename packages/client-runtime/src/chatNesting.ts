@@ -24,15 +24,18 @@ export interface NestedChatRow<T> {
 
 const NO_PARENT = -1;
 
+/** Rows the user opened (true) or closed (false); any other row starts closed. */
+export type ChatParentOpenState = ReadonlyMap<string, boolean>;
+
 /**
  * Lists each chat under its parent when both are in `threads` (one section or folder, in display
- * order). Depth caps at 2; collapsed rows hide their children unless `revealKey` is below them.
- * O(n): each ancestry is resolved once and a cycle is broken where it closes.
+ * order). Depth caps at 2. Closed rows hide their children; `revealKey` opens its ancestors
+ * unless the user closed them. O(n): each ancestry resolves once, a cycle breaks where it closes.
  */
 export function nestChatRows<T>(
   threads: ReadonlyArray<T>,
   accessors: ChatNestingAccessors<T>,
-  options: { readonly expandedKeys: ReadonlySet<string>; readonly revealKey?: string | null },
+  options: { readonly openState: ChatParentOpenState; readonly revealKey?: string | null },
 ): NestedChatRow<T>[] {
   const count = threads.length;
   const keys = threads.map(accessors.keyOf);
@@ -102,17 +105,20 @@ export function nestChatRows<T>(
   }
 
   const expanded = new Set<number>();
-  for (const key of options.expandedKeys) {
+  for (const [key, open] of options.openState) {
     const index = indexByKey.get(key);
-    if (index !== undefined) expanded.add(index);
+    if (open && index !== undefined) expanded.add(index);
   }
   const reveal =
     options.revealKey === undefined || options.revealKey === null
       ? undefined
       : indexByKey.get(options.revealKey);
+  const revealAncestor = (index: number) => {
+    if (options.openState.get(keys[index]!) !== false) expanded.add(index);
+  };
   if (reveal !== undefined && depth[reveal]! > 0) {
-    expanded.add(rootOf[reveal]!);
-    if (depth[reveal]! > 1) expanded.add(atDepth1[reveal]!);
+    revealAncestor(rootOf[reveal]!);
+    if (depth[reveal]! > 1) revealAncestor(atDepth1[reveal]!);
   }
 
   const rows: NestedChatRow<T>[] = [];
@@ -185,16 +191,15 @@ export function chatFamilyKeys<T>(
   return family;
 }
 
-/** Child rows the user opened this session, by the client's own thread key. */
-export const expandedChatParentsAtom = Atom.make<ReadonlySet<string>>(new Set<string>()).pipe(
-  Atom.keepAlive,
-);
+/** Parents the user opened or closed this session, by the client's own thread key. */
+export const chatParentOpenStateAtom = Atom.make<ChatParentOpenState>(
+  new Map<string, boolean>(),
+).pipe(Atom.keepAlive);
 
-export function toggleExpandedChatParent(
-  expanded: ReadonlySet<string>,
+export function setChatParentOpen(
+  state: ChatParentOpenState,
   key: string,
-): ReadonlySet<string> {
-  const next = new Set(expanded);
-  if (!next.delete(key)) next.add(key);
-  return next;
+  open: boolean,
+): ChatParentOpenState {
+  return new Map(state).set(key, open);
 }
