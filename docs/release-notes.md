@@ -1,3 +1,8 @@
+## 2026-11-30 — Claude API credits read at a glance
+
+- Usage now opens Claude API credits with one line: how much credit is left across all linked accounts and which account is spent first and when it expires. Each account gets one row with a bar, the amount left of its grant and a countdown to expiry, in the order CodeShip spends them, with spent accounts last.
+- Plans with no linked API account share one "Not linked" line with the claim steps folded under it, in place of a card of "Unknown" values for each plan. The mobile app shows the same summary.
+
 ## 2026-11-30 — Agents check UI changes in the running app
 
 - Maintainers: agent instructions now require every user-visible change to be used in a real client before it lands, as a usability test as well as a render check, with screenshots kept as evidence.

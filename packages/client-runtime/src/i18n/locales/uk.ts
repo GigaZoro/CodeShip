@@ -88,6 +88,10 @@ const catalog: MessageCatalog = {
   "(no prompt)": "(без запиту)",
   "{account} is out of usage": "{account}: ліміт вичерпано",
   "{account} is out of usage · resets {time}": "{account}: ліміт вичерпано · оновиться {time}",
+  "{account} is spent first, expires in {duration}":
+    "Першим витрачається {account}, спливає через {duration}",
+  "{account}: {percent}% left": "{account}: залишилося {percent}%",
+  "{account}: remaining credit unknown": "{account}: залишок кредитів невідомий",
   "{account}: reset credits": "{account}: кредити скидання",
   "{accounts} are at their limits, and the first resets {time}. Limited threads continue on {account}.":
     {
@@ -1372,6 +1376,8 @@ const catalog: MessageCatalog = {
   "{free} free of {total}": "Вільно {free} з {total}",
   "{from} to {to}": "{from} – {to}",
   "{from}–{to} of {total}": "{from}–{to} з {total}",
+  "{grant} grant · spend unknown": "Грант {grant} · витрати невідомі",
+  "{grant} in grants, remaining unknown": "Гранти на {grant}, залишок невідомий",
   "{guides}, {failed} failed": "{guides}, невдало: {failed}",
   "{head} and {last}": "{head} і {last}",
   "{head}, and {last}": "{head} і {last}",
@@ -1648,6 +1654,7 @@ const catalog: MessageCatalog = {
   "{percent}% left by now": "На цей момент залишилось {percent}%",
   "{percent}% of the window left": "Залишилось {percent}% вікна",
   "{percent}% zoom": "Масштаб {percent}%",
+  "{plan} (up to {grant})": "{plan} (до {grant})",
   "{platform} available": "{platform} доступно",
   "{platform} available on some": "{platform} доступно на деяких",
   "{platform} not available": "{platform} недоступно",
@@ -1742,6 +1749,8 @@ const catalog: MessageCatalog = {
   "{reason} Switch this task to a time or an interval, or turn it off, to save it.":
     "{reason} Перемкніть це завдання на час чи інтервал або вимкніть його, щоб зберегти.",
   "{ref} is already synchronized.": "{ref} уже синхронізовано.",
+  "{remaining} left of {grant}": "Залишилося {remaining} з {grant}",
+  "{remaining} of {grant} left": "Залишилося {remaining} з {grant}",
   "{removed} removed, {kept} kept": "Видалено: {removed}, збережено: {kept}",
   "{removed} removed, {kept} kept, {failed} failed":
     "Видалено: {removed}, збережено: {kept}, помилок: {failed}",
@@ -2764,6 +2773,8 @@ const catalog: MessageCatalog = {
   "Assistant quote": "Цитата асистента",
   at: "о",
   "At a time": "У певний час",
+  "At least {remaining} left of {grant}": "Залишилося щонайменше {remaining} з {grant}",
+  "At least {spend} spent of {grant}": "Витрачено щонайменше {spend} з {grant}",
   "Attach a {term} by URL or number": "Прикріпити {term} за URL або номером",
   "Attach a pull request to this thread by its URL, or by its number for this thread's repository.":
     "Прикріпіть пул-реквест до цього чату за його URL або за номером у репозиторії цього чату.",
@@ -3595,7 +3606,6 @@ const catalog: MessageCatalog = {
   "Choose: {solution}": "Вибрати: {solution}",
   Cite: "Цитувати",
   "Cite selection in composer": "Цитувати виділене в полі повідомлення",
-  "Claim and link API credits": "Отримати й прив’язати кредити API",
   claude: "claude",
   "Claude account": "Обліковий запис Claude",
   "Claude and Codex keep their own MCP servers. Turn one on in Settings to add servers and sign in to them here.":
@@ -5831,7 +5841,6 @@ const catalog: MessageCatalog = {
   Essentials: "Основне",
   "Estimated API-equivalent cost of the turns scheduled task runs started.":
     "Орієнтовна вартість за цінами API для ходів, які почали запуски запланованих завдань.",
-  "Estimated remaining": "Орієнтовний залишок",
   "Even pace": "Рівномірний темп",
   "Even pace: {percent}% left by now": "Рівномірний темп: до цього часу залишилось би {percent}%",
   "Evening reminder": "Вечірнє нагадування",
@@ -5928,6 +5937,7 @@ const catalog: MessageCatalog = {
   "Expands the working threads.": "Розгортає чати в роботі.",
   Experimental: "Експериментальне",
   Expired: "Прострочено",
+  "Expired · {grant} grant": "Сплив · грант {grant}",
   "Expired terminal contexts omitted from message": {
     one: "Прострочений контекст термінала пропущено в повідомленні",
     few: "Прострочені контексти термінала пропущено в повідомленні",
@@ -5942,7 +5952,6 @@ const catalog: MessageCatalog = {
   },
   "Expired. Link it again with a new pairing code.":
     "Термін дії минув. Пов’яжіть знову за допомогою нового коду сполучення.",
-  Expires: "Діє до",
   "Expires in {count} days": {
     one: "Спливає через {count} день",
     few: "Спливає через {count} дні",
@@ -6520,7 +6529,6 @@ const catalog: MessageCatalog = {
   "Hands work to": "Передає роботу",
   "Hard reload": "Жорстке перезавантаження",
   "hardware keyboard": "апаратна клавіатура",
-  "Has balance": "Є залишок",
   "Has conflicts": "Має конфлікти",
   "Having trouble signing in?": "Проблеми з входом?",
   Header: "Заголовок",
@@ -8127,6 +8135,7 @@ const catalog: MessageCatalog = {
   "No Android virtual devices found. Create one in Android Studio's Device Manager, then refresh.":
     "Віртуальних пристроїв Android не знайдено. Створіть один у Device Manager в Android Studio, а потім оновіть.",
   "no answer in time": "немає відповіді вчасно",
+  "No API credit left this cycle": "У цьому циклі API-кредитів не залишилося",
   "No app on this device can show this format. Save or share it to open it elsewhere.":
     "Жоден застосунок на цьому пристрої не може показати цей формат. Збережіть його або поділіться, щоб відкрити деінде.",
   "No approval pending": "Немає схвалень в очікуванні",
@@ -8482,6 +8491,7 @@ const catalog: MessageCatalog = {
   "Not installed on this machine.": "Не встановлено на цьому комп’ютері.",
   "Not installed.": "Не встановлено.",
   "Not linked": "Не зв’язано",
+  "Not linked: {plans}": "Не пов’язано: {plans}",
   "Not now": "Не зараз",
   "Not on {machines}": "Немає на: {machines}",
   "Not on a draft thread": "Не в чернетці чату",
@@ -11276,6 +11286,8 @@ const catalog: MessageCatalog = {
     "Спільні налаштування зберігаються лише на комп’ютерах, які їх приймають.",
   "Shared settings require permission to change every checkout in this group.":
     "Для спільних налаштувань потрібен дозвіл змінювати кожну робочу копію в цій групі.",
+  "Shares usage history with {account}, so remaining credit is unknown.":
+    "Має спільну історію використання з {account}, тому залишок кредитів невідомий.",
   Sheet: "Аркуш",
   "Sheet {page} of {total}": "Аркуш {page} з {total}",
   Sheets: "Аркуші",
@@ -11739,8 +11751,7 @@ const catalog: MessageCatalog = {
   "Spend is estimated from this environment’s recorded usage. Check Anthropic Console for the authoritative balance. CodeShip does not impose a spending cap; keep automatic reload off.":
     "Витрати оцінено за використанням, записаним у цьому середовищі. Точний залишок перевіряйте в Anthropic Console. CodeShip не обмежує витрати; залишайте автоматичне поповнення вимкненим.",
   "Spend prepaid credits": "Витрачати передплачені кредити",
-  "Spend this cycle": "Витрати за цей цикл",
-  Spent: "Вичерпано",
+  "Spent · {grant} grant": "Витрачено · грант {grant}",
   Split: "Розділений",
   "Split diff view": "Розділений вигляд змін",
   "Split long work into new chats or hand it off.":
