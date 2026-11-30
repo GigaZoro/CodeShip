@@ -221,7 +221,7 @@ export function createEnvironmentPresentationAtoms<E>(input: {
           connectionState: presentation.connection.phase,
         })
       );
-    }),
+    }).pipe(Atom.withLabel(`environment-shows-last-known-state:${environmentId}`)),
   );
   return {
     presentationAtom,

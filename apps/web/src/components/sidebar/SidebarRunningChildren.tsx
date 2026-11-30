@@ -6,7 +6,7 @@ import {
   type RunningChildThread,
 } from "@t3tools/client-runtime/state/threads";
 import { CornerDownRightIcon } from "lucide-react";
-import type { MouseEvent } from "react";
+import type { MouseEvent, PointerEvent } from "react";
 
 import { tn } from "~/i18n";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -15,8 +15,15 @@ import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuTrigger } fro
 const RUNNING_CHILDREN_PREVIEW_LIMIT = 5;
 const RUNNING_CHILDREN_MENU_LIMIT = 20;
 
-// The menu portals out of the row, so its clicks still reach the row's handlers.
-const stopRowEvent = (event: MouseEvent) => event.stopPropagation();
+// The menu portals out of the row, but React still bubbles its events to the row's click,
+// rename, context-menu and drag handlers.
+const stopRowEvent = (event: MouseEvent | PointerEvent) => event.stopPropagation();
+const rowEventGuards = {
+  onPointerDown: stopRowEvent,
+  onClick: stopRowEvent,
+  onDoubleClick: stopRowEvent,
+  onContextMenu: stopRowEvent,
+};
 
 /** The row chip for child chats that still work on a parent; it opens a menu of them. */
 export function RunningChildrenChip({
@@ -38,8 +45,7 @@ export function RunningChildrenChip({
             type="button"
             data-row-marker="runningChildren"
             aria-label={runningChildrenSummary(threads.length)}
-            onClick={stopRowEvent}
-            onDoubleClick={stopRowEvent}
+            {...rowEventGuards}
             className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-sm text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           />
         }
@@ -47,13 +53,12 @@ export function RunningChildrenChip({
         <CornerDownRightIcon aria-hidden className="size-3 shrink-0" />
         <span aria-hidden>{runningChildrenChipLabel(threads.length)}</span>
       </MenuTrigger>
-      <MenuPopup side="bottom" align="start">
+      <MenuPopup side="bottom" align="start" className="max-w-72" {...rowEventGuards}>
         <MenuGroup>
           <MenuGroupLabel>{runningChildrenSummary(threads.length)}</MenuGroupLabel>
           {shown.map((child) => (
             <MenuItem
               key={`${child.environmentId}:${child.threadId}`}
-              onClick={stopRowEvent}
               render={
                 <Link
                   to="/$environmentId/$threadId"
@@ -67,7 +72,9 @@ export function RunningChildrenChip({
             </MenuItem>
           ))}
           {overflow > 0 ? (
-            <MenuGroupLabel>{tn(overflow, "+{count} more", "+{count} more")}</MenuGroupLabel>
+            <div className="px-2 py-1.5 text-xs text-muted-foreground">
+              {tn(overflow, "+{count} more", "+{count} more")}
+            </div>
           ) : null}
         </MenuGroup>
       </MenuPopup>

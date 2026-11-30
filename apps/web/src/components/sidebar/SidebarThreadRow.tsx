@@ -1369,7 +1369,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   };
   const [snoozeMenuOpenRaw, setSnoozeMenuOpen] = useState(false);
   const [runningChildrenMenuOpenRaw, setRunningChildrenMenuOpen] = useState(false);
-  const runningChildrenMenuOpen = runningChildrenMenuOpenRaw && runningChildThreads.length > 0;
+  const showsRunningChildrenChip = renderedMarkerKind === "runningChildren";
+  // Closing here, not just masking, keeps the menu from reopening when the chip returns.
+  if (runningChildrenMenuOpenRaw && !showsRunningChildrenChip) setRunningChildrenMenuOpen(false);
+  const runningChildrenMenuOpen = runningChildrenMenuOpenRaw && showsRunningChildrenChip;
   const runningChildrenLabel =
     runningChildThreads.length > 0 ? runningChildrenSummary(runningChildThreads.length) : null;
   // The React Compiler caches render results on their inputs, so a clock read
