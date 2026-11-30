@@ -5224,7 +5224,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  it.effect.each(["completed", "failed"] as const)(
+  it.effect.each(["completed", "failed", "unsettled"] as const)(
     "keeps an agent's turn-end settle across a server restart, applying it only if the run %s",
     (status) =>
       Effect.gen(function* () {
@@ -5285,6 +5285,20 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         );
         yield* Scope.close(before.scope, Exit.void);
         const after = yield* startThreadManagement;
+
+        if (status === "unsettled") {
+          // Keeping the thread active outranks the settle its agent asked for.
+          yield* orchestrator.dispatch({
+            type: "thread.unsettle",
+            commandId: CommandId.make(`settle-across-restart-${status}-unsettle`),
+            threadId,
+            reason: "user",
+          });
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(projection.thread.settledOverride, "active");
+          assert.isNull(projection.thread.organizeAfterRun);
+          return yield* Scope.close(after.scope, Exit.void);
+        }
 
         const settled = orchestrator
           .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "thread.settled" })

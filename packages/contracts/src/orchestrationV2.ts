@@ -477,9 +477,15 @@ const StarredMessageIds = Schema.Array(MessageId).check(
   Schema.isMaxLength(MAX_THREAD_STARRED_MESSAGES),
 );
 
-export const OrchestrationV2OrganizeAfterRun = Schema.Struct({
+const OrchestrationV2OrganizeAfterRunRequest = Schema.Struct({
+  /** The run the agent asked from; it identifies the request. */
   runId: RunId,
   action: Schema.Literals(["settle", "archive"]),
+});
+export const OrchestrationV2OrganizeAfterRun = Schema.Struct({
+  ...OrchestrationV2OrganizeAfterRunRequest.fields,
+  /** An automatic run that continues the same work, which the request now waits for. */
+  waitingOnRunId: Schema.optional(RunId),
 });
 export type OrchestrationV2OrganizeAfterRun = typeof OrchestrationV2OrganizeAfterRun.Type;
 
@@ -3871,14 +3877,9 @@ const OrchestrationV2InternalCommand = Schema.Union([
     type: Schema.Literal("thread.organize-after-run.set"),
     commandId: CommandId,
     threadId: ThreadId,
-    organizeAfterRun: OrchestrationV2OrganizeAfterRun,
-  }),
-  /** Clears the request only if it is still the one given, so a newer request survives. */
-  Schema.Struct({
-    type: Schema.Literal("thread.organize-after-run.clear"),
-    commandId: CommandId,
-    threadId: ThreadId,
-    organizeAfterRun: OrchestrationV2OrganizeAfterRun,
+    organizeAfterRun: Schema.NullOr(OrchestrationV2OrganizeAfterRun),
+    /** Applies only while this request is still the stored one, so a newer request survives. */
+    onlyIfCurrent: Schema.optional(OrchestrationV2OrganizeAfterRunRequest),
   }),
   /** Records a usage-limit stop's recovery as the settings choose it; a snooze it sets is `snoozeBySettings`. */
   Schema.Struct({

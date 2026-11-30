@@ -456,6 +456,7 @@ export interface ThreadManagementServiceShape {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly action: "settle" | "archive";
+    readonly waitingOnRunId?: RunId | undefined;
   }) => Effect.Effect<void, ThreadManagementFailure>;
   readonly organizeThread: (
     input: ThreadManagementOrganizeInput,
@@ -1436,14 +1437,25 @@ const make = Effect.gen(function* () {
         ? active
         : undefined;
     });
-    let runId = input.runId;
+    const request = { runId: input.runId, action: input.action };
+    // A settle, archive, unsettle or newer request since replaces this one.
+    const stillRequested = getProjectThreadRecords(input, []).pipe(
+      Effect.map(
+        ({ thread }) =>
+          thread.organizeAfterRun?.runId === request.runId &&
+          thread.organizeAfterRun.action === request.action,
+      ),
+    );
+    let runId = input.waitingOnRunId ?? input.runId;
     for (;;) {
       const { run } = yield* waitForThread({
-        ...input,
+        projectId: input.projectId,
+        threadId: input.threadId,
         runId,
         timeoutMs: SETTLE_AFTER_RUN_WAIT_MS,
       });
       if (run?.status !== "completed") return;
+      if (!(yield* stillRequested)) return;
       if (runId !== input.runId) {
         // The agent did not see this work when it asked to settle, so work that holds completion keeps the thread active.
         const shell = yield* orchestrator.getThreadShell(input.threadId);
@@ -1477,28 +1489,45 @@ const make = Effect.gen(function* () {
       );
       if (next === undefined) return;
       runId = next.id;
+      // A restart while waiting for this run must resume it, not the one that already completed.
+      yield* orchestrator.dispatch({
+        type: "thread.organize-after-run.set",
+        commandId: CommandId.make(
+          `server:organize-after-run-follow:${input.threadId}:${input.runId}:${runId}`,
+        ),
+        threadId: input.threadId,
+        organizeAfterRun: { ...request, waitingOnRunId: runId },
+        onlyIfCurrent: request,
+      });
     }
   });
+
+  const organizeAfterRunWaiters = new Set<string>();
 
   // The request stays stored while the server stops mid-wait, so the next start resumes it.
   const organizeAfterRun: ThreadManagementServiceShape["organizeAfterRun"] = Effect.fn(
     "orchestrationV2.threadManagement.organizeAfterRun",
   )(function* (input) {
+    // An idempotent retry of the same request must not start a second waiter.
+    const key = `${input.threadId}:${input.runId}:${input.action}`;
+    if (organizeAfterRunWaiters.has(key)) return;
+    organizeAfterRunWaiters.add(key);
     yield* awaitRunThenOrganize(input).pipe(
       Effect.onExit((exit) =>
         Exit.hasInterrupts(exit)
           ? Effect.void
           : orchestrator
               .dispatch({
-                type: "thread.organize-after-run.clear",
-                commandId: CommandId.make(
-                  `server:organize-after-run-clear:${input.runId}:${input.action}`,
-                ),
+                type: "thread.organize-after-run.set",
+                // One waiter runs per request, so it clears once and its receipt cannot be reused.
+                commandId: CommandId.make(`server:organize-after-run-clear:${key}`),
                 threadId: input.threadId,
-                organizeAfterRun: { runId: input.runId, action: input.action },
+                organizeAfterRun: null,
+                onlyIfCurrent: { runId: input.runId, action: input.action },
               })
               .pipe(Effect.ignoreCause({ log: true })),
       ),
+      Effect.ensuring(Effect.sync(() => organizeAfterRunWaiters.delete(key))),
     );
   });
 
