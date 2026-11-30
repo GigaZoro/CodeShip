@@ -24,6 +24,11 @@ import {
   type UsableAllowancesResult,
   evaluateUsableAllowances,
 } from "./AutoQuotaAllowance.ts";
+import {
+  computeCrossProviderPreservation,
+  type CrossProviderPreservationDecision,
+  type CrossProviderPreservationInput,
+} from "./CrossProviderReservation.ts";
 import type * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
 import type * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -72,6 +77,7 @@ export interface FreshAutoSelectionInput {
   readonly capabilities?: FreshAutoCapabilityRequirements | undefined;
   /** Funding policy for automatic selection. Defaults to "verified" (fail-closed on metered/unknown). */
   readonly funding?: "verified" | "any" | undefined;
+  readonly preservation?: CrossProviderPreservationInput | undefined;
 }
 
 export type FreshAutoIneligibleReason =
@@ -133,6 +139,9 @@ export type FreshAutoSelectionResult =
       readonly candidate: FreshAutoEligibleCandidate;
       readonly evaluation: FreshAutoEvaluation;
       readonly degradedReason?: AutoRoutingDegradationReason | undefined;
+      readonly preservation?:
+        | CrossProviderPreservationDecision<FreshAutoEligibleCandidate>
+        | undefined;
     }
   | {
       readonly status: "no_eligible";
@@ -436,10 +445,15 @@ export function selectFreshAutoCandidate(
   const fundingTier = planTier.length > 0 ? planTier : evaluation.eligible;
   const signedInTier = fundingTier.filter((candidate) => candidate.pendingMcpSignIns.length === 0);
   const topTier = signedInTier.length > 0 ? signedInTier : fundingTier;
+  const preservation =
+    input.preservation === undefined
+      ? undefined
+      : computeCrossProviderPreservation(topTier, input.preservation);
+  const selectionTier = preservation === undefined ? topTier : preservation.preferred;
 
-  // Group top-tier candidates by provider (driver) preserving registry/failover discovery order.
+  // Group selection-tier candidates by provider (driver) preserving registry/failover discovery order.
   const byDriver = new Map<ProviderDriverKind, Array<FreshAutoEligibleCandidate>>();
-  for (const candidate of topTier) {
+  for (const candidate of selectionTier) {
     const bucket = byDriver.get(candidate.driver);
     if (bucket === undefined) {
       byDriver.set(candidate.driver, [candidate]);
@@ -493,6 +507,7 @@ export function selectFreshAutoCandidate(
     ...(evaluation.degradedReason === undefined
       ? {}
       : { degradedReason: evaluation.degradedReason }),
+    ...(preservation === undefined ? {} : { preservation }),
   };
 }
 

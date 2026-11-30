@@ -1,3 +1,8 @@
+## 2026-11-30 — Preserve cross-provider combinations for brainstorms and reviews
+
+- Fresh Auto launches now softly steer unrelated flexible work away from scarce cross-provider participants while another included provider has proven room, and replace prospective preservation with exact remaining obligations once a brainstorm or review workflow is declared.
+- Active workflow commitments recheck at each stage, release unused capacity on completion or cancellation, survive server restart reconciliation without prematurely releasing still-running children on wait timeouts, and work across any N eligible providers without promising unknown capacity.
+
 ## 2026-11-30 — Background commands no longer keep a helper process each
 
 - On macOS and Linux, a command an agent starts with `t3_command_run` now writes its output straight to its log. It no longer starts a `t3 __command-log` helper that stayed in memory (about 75 MB each) for as long as anything the command started was still running. While the server runs, it cuts a log that passes 8 MB down to its last 4 MB: at once for a running command, and hourly for one that finished but left processes writing to it. On Linux, a command that writes to `/dev/stdout` or `/dev/stderr` by path, such as `echo warn >/dev/stderr`, now clears its earlier output from the log; use `>&2` instead.
