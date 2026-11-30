@@ -12,6 +12,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import {
@@ -29,6 +30,7 @@ import {
   failureText,
   listWorktreeBackups,
   queueWorktreeRelease,
+  readReleasedBranchBase,
   recoverInterruptedWorktree,
   releaseHold,
   releasedWorktree,
@@ -287,6 +289,39 @@ it.live(
       expect(accepted?.request).toEqual(request);
       expect(accepted?.contents).toBe(contents);
     }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
+it.effect.each([
+  { stderr: "git: child setpgid (94060 to 94060): Operation not permitted\n", reads: true },
+  {
+    stderr:
+      "/Library/Developer/CommandLineTools/usr/bin/git: child setpgid (1 to 1): Operation not permitted\n",
+    reads: true,
+  },
+  {
+    stderr: "git: child setpgid (1 to 1): Operation not permitted\nfatal: bad config line 1\n",
+    reads: false,
+  },
+  { stderr: "warning: unable to access '/home/user/.config/git/attributes'\n", reads: false },
+])("a branch base read with stderr $stderr succeeds: $reads", ({ stderr, reads }) =>
+  Effect.gen(function* () {
+    const read = readReleasedBranchBase("/repo", "feature").pipe(
+      Effect.provide(
+        Layer.mock(GitVcsDriver.GitVcsDriver)({
+          execute: () =>
+            Effect.succeed({
+              exitCode: 0 as never,
+              stdout: "main\0",
+              stderr,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            }),
+        }),
+      ),
+    );
+    if (reads) expect(yield* read).toEqual({ name: "main", ref: "main", legacyName: "main" });
+    else expect(yield* Effect.flip(read)).toMatchObject({ _tag: "GitCommandError" });
+  }),
 );
 
 it("keeps the error code and the named file when a failure line is cut", () => {
