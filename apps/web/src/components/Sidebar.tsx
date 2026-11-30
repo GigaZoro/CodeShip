@@ -620,6 +620,9 @@ function isSidebarFolderSibling(candidate: SidebarFolder, folder: SidebarFolder)
 }
 
 // Separate hooks cache maps independently of later Sidebar hooks and preserve dnd-kit inputs.
+const EMPTY_ENVIRONMENT_IDS: ReadonlySet<EnvironmentId> = new Set();
+const keepNoFolder = () => false;
+
 export function useSidebarThreads(input: {
   readonly statusFilter: ThreadListStatusFilter;
   readonly tagFilter: ReadonlySet<string>;
@@ -798,6 +801,7 @@ export function useSidebarThreads(input: {
     active: allActiveThreads,
     folderActive: folderCandidates,
     settled: allSettledThreads,
+    keepEmpty: !chatFamilyFiltered,
   });
   const activeThreads = userFolderSplit.active;
   const listedActiveThreads = nest(activeThreads);
@@ -829,8 +833,12 @@ export function useSidebarThreads(input: {
       listedCount: listedFolderSettled[index]!.length,
     })),
   ]);
+  // Older pages page in for a status or tag filter, but never for a family filter: the family
+  // is resolved from loaded chats, so no unloaded one is in it.
+  const pagesOlderSettled = !chatFamilyFiltered;
   // A filter cannot tell which older settled threads not loaded yet match, so it counts loaded ones.
   const olderSettledCount = (shelf: OlderSettledShelf) => {
+    if (!pagesOlderSettled) return { counted: 0, uncounted: false };
     const unloaded = shelf.unloadedCount;
     return {
       counted: filtered ? 0 : unloaded,
@@ -916,7 +924,7 @@ export function useSidebarThreads(input: {
     const uncounted = older?.uncounted === true;
     const canShowMore =
       (preview.overflow.length > 0 && !showingAll) ||
-      older?.shelf.hasMorePages === true ||
+      (pagesOlderSettled && older?.shelf.hasMorePages === true) ||
       older?.hasHiddenLoaded === true;
     return {
       key,
@@ -1038,8 +1046,10 @@ export function useSidebarThreads(input: {
             machines: grouping.machines.machines,
             groups: grouping.projects.groups,
             threads: folderThreads,
-            keepEnvironmentIds: grouping.machines.keepEnvironmentIds,
-            keepEmptyProjects: grouping.projects.keepEmpty,
+            keepEnvironmentIds: chatFamilyFiltered
+              ? EMPTY_ENVIRONMENT_IDS
+              : grouping.machines.keepEnvironmentIds,
+            keepEmptyProjects: chatFamilyFiltered ? keepNoFolder : grouping.projects.keepEmpty,
           }).map((folder) =>
             machineFolder(
               folder.machine,
@@ -1050,13 +1060,13 @@ export function useSidebarThreads(input: {
         : groupSidebarThreadsByMachine(
             grouping.machines.machines,
             folderThreads,
-            grouping.machines.keepEnvironmentIds,
+            chatFamilyFiltered ? EMPTY_ENVIRONMENT_IDS : grouping.machines.keepEnvironmentIds,
           ).map((folder) => machineFolder(folder.machine, folder.threads, []))
       : grouping.projects !== null
         ? groupSidebarThreadsByProject(
             grouping.projects.groups,
             folderThreads,
-            grouping.projects.keepEmpty,
+            chatFamilyFiltered ? keepNoFolder : grouping.projects.keepEmpty,
           ).map((folder) => projectFolder(folder.group, null, folder.threads))
         : null;
   // Every folder in list order, machine folders before the project folders they hold.
@@ -1122,7 +1132,7 @@ export function useSidebarThreads(input: {
     olderSettledShelf,
     hiddenSettledCount: settledFooterHiddenCount({
       filtered,
-      hasMorePages: olderSettledShelf.hasMorePages,
+      hasMorePages: pagesOlderSettled && olderSettledShelf.hasMorePages,
       hiddenLoaded: settledThreads.length - visibleSettledThreads.length,
       displayCount: settledCount - visibleSettledThreads.length,
     }),
@@ -5465,21 +5475,32 @@ export default function Sidebar({
                             break;
                           case "settled-header":
                             items.push(
-                              <SidebarSectionHeader
-                                key="settled-shelf-header"
-                                marker="settled-header"
-                                className={cn(
-                                  workingThreads.length + snoozedThreads.length === 0 && "mt-auto",
-                                )}
-                                label={t("Settled")}
-                                count={settledCount}
-                                dragging={from !== null}
-                                isDropTarget={dragTargetSection === "settled"}
-                                toggle={{
-                                  expanded: settledShelfExpanded,
-                                  onToggle: toggleSettledShelf,
-                                }}
-                              />,
+                              chatFamilyFiltered && settledCount === 0 ? (
+                                <SidebarDragBoundary
+                                  key="settled-shelf-header"
+                                  marker="settled-header"
+                                  label={t("Settled")}
+                                  visible={from !== null}
+                                  isDropTarget={dragTargetSection === "settled"}
+                                />
+                              ) : (
+                                <SidebarSectionHeader
+                                  key="settled-shelf-header"
+                                  marker="settled-header"
+                                  className={cn(
+                                    workingThreads.length + snoozedThreads.length === 0 &&
+                                      "mt-auto",
+                                  )}
+                                  label={t("Settled")}
+                                  count={settledCount}
+                                  dragging={from !== null}
+                                  isDropTarget={dragTargetSection === "settled"}
+                                  toggle={{
+                                    expanded: settledShelfExpanded,
+                                    onToggle: toggleSettledShelf,
+                                  }}
+                                />
+                              ),
                             );
                             break;
                           case "settled-placeholder":

@@ -2427,15 +2427,17 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
 
   if (!canOperateThread)
     return (
-      <View style={[rowAppearance.swipeContainerStyle, nestingIndentStyle]}>
-        <Menu
-          actions={readOnlyMenuActions}
-          onPressAction={handleMenuAction}
-          shouldOpenOnLongPress
-          {...(settledReason === null ? {} : { title: settledReason })}
-        >
-          {rowContent(() => {})}
-        </Menu>
+      <View style={nestingIndentStyle}>
+        <View style={rowAppearance.swipeContainerStyle}>
+          <Menu
+            actions={readOnlyMenuActions}
+            onPressAction={handleMenuAction}
+            shouldOpenOnLongPress
+            {...(settledReason === null ? {} : { title: settledReason })}
+          >
+            {rowContent(() => {})}
+          </Menu>
+        </View>
       </View>
     );
 

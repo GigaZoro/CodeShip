@@ -1168,6 +1168,8 @@ export function partitionSidebarUserFolders<
   readonly active: readonly T[];
   readonly folderActive: readonly T[];
   readonly settled: readonly T[];
+  /** False under a filter that hides every thread outside it, such as one chat's family. */
+  readonly keepEmpty?: boolean;
 }): {
   readonly folders: ReadonlyArray<{
     readonly entry: ThreadFolderEntry;
@@ -1197,7 +1199,14 @@ export function partitionSidebarUserFolders<
     return folder === undefined;
   });
   const active = input.active.filter((thread) => folderOf(thread) === undefined);
-  return { folders, active, settled };
+  return {
+    folders:
+      input.keepEmpty === false
+        ? folders.filter((folder) => folder.threads.length > 0 || folder.settled.length > 0)
+        : folders,
+    active,
+    settled,
+  };
 }
 
 /** Shares the folder open-state map with project folders, outside their key space. */

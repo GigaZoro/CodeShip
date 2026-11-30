@@ -1814,6 +1814,28 @@ describe("partitionSidebarUserFolders", () => {
     ).toEqual([]);
   });
 
+  it("drops a saved or older-named folder with no listed thread when empty folders are not kept", () => {
+    const active = [thread("a1", "Family"), thread("a2")];
+    const result = partitionSidebarUserFolders({
+      saved: ["Machine care", "Family"],
+      older: ["Review loop"],
+      active,
+      folderActive: active,
+      settled: [thread("s1", "Settled family")],
+      keepEmpty: false,
+    });
+    expect(
+      result.folders.map((folder) => [
+        folder.entry.name,
+        folder.threads.length,
+        folder.settled.length,
+      ]),
+    ).toEqual([
+      ["Family", 1, 0],
+      ["Settled family", 0, 1],
+    ]);
+  });
+
   it("lists no folder for a thread outside Active and Settled", () => {
     // Pinned and snoozed threads sit in neither list, so they name no folder here.
     const result = partitionSidebarUserFolders({

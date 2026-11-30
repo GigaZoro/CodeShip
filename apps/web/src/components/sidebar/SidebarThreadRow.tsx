@@ -937,7 +937,12 @@ const dropVerbBadge = (verb: SidebarDropVerb): ReactNode => {
   }
 };
 
-const NESTING_INDENT_CLASS_NAMES = ["", "ms-4", "ms-8"] as const;
+// Narrower by the indent, so time, actions and Settle line up with top-level rows.
+const NESTING_INDENT_CLASS_NAMES = [
+  "",
+  "ms-4 w-[calc(100%-1rem)]",
+  "ms-8 w-[calc(100%-2rem)]",
+] as const;
 
 type SidebarThreadRowProps = {
   thread: SidebarThreadSummary;
@@ -1412,7 +1417,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
         event.stopPropagation();
         onToggleNestedChildren?.(threadKey, !nestingParent.expanded);
       }}
-      className="-ms-1 inline-flex h-5 shrink-0 cursor-pointer items-center gap-0.5 rounded-sm px-0.5 text-muted-foreground text-xs tabular-nums outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      className="-ms-1 inline-flex h-6 min-w-6 shrink-0 cursor-pointer items-center justify-center gap-0.5 rounded-sm px-0.5 text-muted-foreground text-xs tabular-nums outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
     >
       <ChevronRightIcon
         aria-hidden
