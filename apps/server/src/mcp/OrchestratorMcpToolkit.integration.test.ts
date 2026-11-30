@@ -10,7 +10,9 @@ import {
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { GitCommandError } from "@t3tools/contracts/git";
 import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import type { Project } from "@t3tools/contracts/project";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isProviderNativeSubagentThread } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -78,7 +80,20 @@ import * as SharedSettings from "../sharedSettings/SharedSettings.ts";
 
 const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
-  Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+  // The project root is no repository, so a delegating thread's checkout counts while its folder exists.
+  Layer.provide(
+    Layer.mock(GitVcsDriver.GitVcsDriver)({
+      listWorktreePaths: (cwd) =>
+        Effect.fail(
+          new GitCommandError({
+            operation: "listWorktreePaths",
+            command: "git worktree list",
+            cwd,
+            detail: "not a git repository",
+          }),
+        ),
+    }),
+  ),
 );
 
 /** A task delegated here always has a local child thread. */
@@ -243,7 +258,19 @@ const layerUnreachedServices = Layer.mergeAll(
   Layer.mock(PeerLinkBack.PeerLinkBack)({}),
   Layer.mock(SharedSettings.SharedSettings)({}),
   Layer.mock(PeerLinks.PeerLinks)({}),
-  Layer.mock(ProjectService.ProjectService)({}),
+  Layer.mock(ProjectService.ProjectService)({
+    getById: (id) =>
+      Effect.succeedSome({
+        id,
+        title: "MCP orchestrator",
+        workspaceRoot: "/repos/mcp-orchestrator",
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: "2026-10-05T00:00:00.000Z",
+        updatedAt: "2026-10-05T00:00:00.000Z",
+        deletedAt: null,
+      } as Project),
+  }),
   Layer.mock(RemoteDelegation.RemoteDelegation)({}),
   Layer.mock(CommandRunner.CommandRunner)({}),
 ).pipe(Layer.provideMerge(NodeServices.layer));
