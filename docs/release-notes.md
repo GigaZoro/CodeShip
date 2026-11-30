@@ -1,3 +1,7 @@
+## 2026-11-30 — An agent's turn-end settle or archive survives a server restart
+
+- When an agent settles or archives its own chat during its turn, the request is now saved with the chat. If T3.CodeShip restarts or updates before the turn ends, the chat still settles or archives once the turn completes. Before, the request was lost and the chat stayed active. As before, a failed turn leaves the chat as it was, and so does pinning, snoozing or unsettling the chat, or sending it a new message, before the turn ends.
+
 ## 2026-11-30 — The mobile theme generator test runs on Windows
 
 - Maintainers: the generate-uniwind-themes test no longer fails on Windows with `Cannot find package 'tailwindcss'`. pnpm links packages with relative symlinks, which dangle when reached through a junction, so the test's temp copy now junctions each package to its real folder.
