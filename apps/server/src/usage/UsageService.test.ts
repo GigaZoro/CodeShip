@@ -2980,11 +2980,17 @@ describe("UsageService", () => {
       );
       const primary = ProviderInstanceId.make("claudeAgent");
       const alias = ProviderInstanceId.make("claude_api_alias");
+      const unused = ProviderInstanceId.make("claude_api_unused");
       yield* Effect.gen(function* () {
         const service = yield* UsageService.make;
-        const spend = yield* service.readAccountSpend(
-          [primary, alias].map((instanceId) => ({ instanceId, since: "2026-08-01T00:00:00Z" })),
-        );
+        const accounts = [primary, alias, unused].map((instanceId) => ({
+          instanceId,
+          since: "2026-08-01T00:00:00Z",
+        }));
+        // The rates fetch never answers; the second read runs while that refresh holds its lock.
+        yield* service.readAccountSpend(accounts);
+        const spend = yield* service.readAccountSpend(accounts);
+        assert.deepStrictEqual(spend.get(unused), { spendUsd: 0, unpricedUsage: false });
         assert.closeTo(spend.get(primary)?.spendUsd ?? -1, 0.00006, 1e-12);
         assert.strictEqual(spend.get(primary)?.unpricedUsage, true);
         assert.deepStrictEqual(spend.get(alias), {
@@ -2998,11 +3004,16 @@ describe("UsageService", () => {
           layerService({
             prefix: "usage-api-spend",
             home,
+            ratesResponse: () => Effect.never,
             settings: {
               ...settings,
               providerInstances: {
                 ...settings.providerInstances,
                 [alias]: settings.providerInstances[primary]!,
+                [unused]: {
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  config: { homePath: NodePath.join(home, "claude-unused") },
+                },
               },
               usagePriceOverrides: {
                 "example-model": { inputCostPerMillionTokens: 2, outputCostPerMillionTokens: 8 },
@@ -3012,6 +3023,46 @@ describe("UsageService", () => {
         ),
       );
     }).pipe(Effect.scoped),
+  );
+
+  // Root reads a folder whatever its mode, and Windows ignores the mode.
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+    "counts an account whose history folder cannot be checked as unpriced",
+    () =>
+      Effect.gen(function* () {
+        const { settings, home } = yield* setup;
+        const locked = NodePath.join(home, "locked");
+        yield* Effect.promise(() =>
+          NodeFSP.mkdir(NodePath.join(locked, "claude", "projects"), { recursive: true }),
+        );
+        yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.chmod(locked, 0o000)),
+          () => Effect.promise(() => NodeFSP.chmod(locked, 0o700)),
+        );
+        const instanceId = ProviderInstanceId.make("claude_api_locked");
+        const spend = yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          return yield* service.readAccountSpend([{ instanceId, since: "2026-08-01T00:00:00Z" }]);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-api-locked",
+              home,
+              settings: {
+                ...settings,
+                providerInstances: {
+                  [instanceId]: {
+                    driver: ProviderDriverKind.make("claudeAgent"),
+                    config: { homePath: NodePath.join(locked, "claude") },
+                  },
+                },
+              },
+            }),
+          ),
+        );
+        assert.strictEqual(spend.get(instanceId)?.unpricedUsage, true);
+      }).pipe(Effect.scoped),
   );
 
   it.live("reprices unchanged transcripts when custom prices are added, edited, or removed", () =>

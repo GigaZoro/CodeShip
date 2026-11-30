@@ -11760,8 +11760,8 @@ const catalog: MessageCatalog = {
   "Speaker notes": "Нотатки доповідача",
   "Specific checkout": "Конкретна робоча копія",
   Speech: "Мовлення",
-  "Spend is estimated from this environment’s recorded usage. Check Anthropic Console for the authoritative balance. CodeShip does not impose a spending cap; keep automatic reload off.":
-    "Витрати оцінено за використанням, записаним у цьому середовищі. Точний залишок перевіряйте в Anthropic Console. CodeShip не обмежує витрати; залишайте автоматичне поповнення вимкненим.",
+  "Spend is estimated from this environment’s recorded usage. Check Anthropic Console for the authoritative balance. CodeShip stops each account at its grant less a 10% safety margin; keep automatic reload off.":
+    "Витрати оцінено за використанням, записаним у цьому середовищі. Точний залишок перевіряйте в Anthropic Console. CodeShip зупиняє кожен обліковий запис на гранті за вирахуванням 10% запасу; залишайте автоматичне поповнення вимкненим.",
   "Spend prepaid credits": "Витрачати передплачені кредити",
   "Spent · {grant} grant": "Витрачено · грант {grant}",
   Split: "Розділений",

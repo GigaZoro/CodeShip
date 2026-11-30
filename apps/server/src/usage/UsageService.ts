@@ -402,26 +402,26 @@ export const make = Effect.gen(function* () {
       Effect.catchCause(() => Effect.succeed(null)),
     );
 
+  const loadRatesFromDisk = Effect.gen(function* () {
+    if (ratesFetchedAtMs !== null) return;
+    const fromDisk = yield* fileSystem.readFileString(ratesCachePath).pipe(
+      Effect.flatMap((raw) => decodeRatesCache(raw)),
+      Effect.catchCause(() => Effect.succeed(null)),
+    );
+    // A fetch may have finished during the read; its rates are newer.
+    if (fromDisk === null || ratesFetchedAtMs !== null) return;
+    const parsed = parseRateTable(fromDisk.document);
+    if (parsed.size === 0) return;
+    rates = parsed;
+    ratesFetchedAtMs = fromDisk.fetchedAtMs;
+    ratesStatus = "cached";
+  });
+
   const loadRates = Effect.fn("UsageService.loadRates")(function* (force: boolean) {
     const now = yield* Clock.currentTimeMillis;
     const maxAgeMs = force ? RATES_REFRESH_FLOOR_MS : RATES_TTL_MS;
+    yield* loadRatesFromDisk;
     if (ratesFetchedAtMs !== null && now - ratesFetchedAtMs < maxAgeMs) return;
-
-    if (ratesFetchedAtMs === null) {
-      const fromDisk = yield* fileSystem.readFileString(ratesCachePath).pipe(
-        Effect.flatMap((raw) => decodeRatesCache(raw)),
-        Effect.catchCause(() => Effect.succeed(null)),
-      );
-      if (fromDisk !== null) {
-        const parsed = parseRateTable(fromDisk.document);
-        if (parsed.size > 0) {
-          rates = parsed;
-          ratesFetchedAtMs = fromDisk.fetchedAtMs;
-          ratesStatus = "cached";
-          if (now - fromDisk.fetchedAtMs < maxAgeMs) return;
-        }
-      }
-    }
 
     if (ratesLastFailedAtMs !== null && now - ratesLastFailedAtMs < RATES_REFRESH_FLOOR_MS) return;
 
@@ -1606,8 +1606,16 @@ export const make = Effect.gen(function* () {
       if (exists === false) {
         loggedUnreadable.delete(key);
         recordMissing(provider, dir, new Set(), yield* Clock.currentTimeMillis);
+        return { provider, dir, volumeId, files: null } satisfies ScannedDir;
       }
-      return { provider, dir, volumeId, files: null } satisfies ScannedDir;
+      return {
+        provider,
+        dir,
+        volumeId,
+        files: null,
+        status: "failed",
+        message: "Could not check the transcript directory.",
+      } satisfies ScannedDir;
     }
     const listing =
       scanListings.get(key) ?? (yield* transcriptListing(key, dir, fileName, onProgress));
@@ -2018,7 +2026,9 @@ export const make = Effect.gen(function* () {
             savedUsageGap && (status === undefined || status === "ok" || status === "missing")
               ? "partial"
               : files === null && scannedFiles === 0
-                ? "missing"
+                ? status === "failed"
+                  ? "failed"
+                  : "missing"
                 : malformedRecords > 0
                   ? status === undefined || status === "ok"
                     ? "partial"
@@ -2347,7 +2357,11 @@ export const make = Effect.gen(function* () {
       paths.set(instanceId, owned);
     }
     if (sinceBySource.size === 0) return result;
-    yield* ensureRates(false);
+    // Metering gates paid turns, so it never waits on the network: it prices with the rates on
+    // hand and refreshes stale ones in the background. What they cannot price counts as spent.
+    // Not under ratesLock: a refresh holds it for the whole fetch.
+    yield* loadRatesFromDisk;
+    yield* ensureRates(false).pipe(Effect.forkIn(scope));
     const startedAtMs = DateTime.toEpochMillis(now);
     const windowStartMs = Math.min(...sinceBySource.values()) - MTIME_SLACK_MS;
     const listings = new Map<string, Listing>();
@@ -2383,12 +2397,17 @@ export const make = Effect.gen(function* () {
       const sources = summary.sources.filter((source) =>
         owned.has(source.fingerprint.resolvedHomePath),
       );
-      const incomplete = sources.some((source) => source.status !== "ok");
+      // A history folder Claude has not created yet holds no spend; with no folder at all the
+      // account's spend cannot be known.
+      const incomplete = sources.some(
+        (source) => source.status !== "ok" && source.status !== "missing",
+      );
       result.set(instanceId, {
         ...result.get(instanceId),
-        spendUsd: sources.every((source) => source.status === "missing")
-          ? null
-          : buckets.reduce((total, bucket) => total + bucket.costUsd, 0),
+        spendUsd:
+          sources.length === 0
+            ? null
+            : buckets.reduce((total, bucket) => total + bucket.costUsd, 0),
         unpricedUsage: incomplete || buckets.some((bucket) => bucket.unpricedRecords > 0),
       });
     }
