@@ -1,5 +1,5 @@
 import { assert } from "@effect/vitest";
-import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { commandReceipt } from "@t3tools/client-runtime/work-log/command-receipt";
 import * as DateTime from "effect/DateTime";
 
