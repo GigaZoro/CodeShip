@@ -104,6 +104,10 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
     const asleep = yield* Ref.make(false);
     const unanswered = yield* Queue.unbounded<void>();
     const wake = yield* Deferred.make<void>();
+    const contacts = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
+    const layerRecordContacts = Layer.mock(PeerLinks.PeerLinks)({
+      renewOnContact: (environmentId) => Ref.update(contacts, (seen) => [...seen, environmentId]),
+    });
     const layerEnvironment = Layer.succeed(ServerEnvironment.ServerEnvironment, {
       getEnvironmentId: Ref.get(descriptor).pipe(Effect.map((current) => current.environmentId)),
       getDescriptor: Ref.get(descriptor),
@@ -148,7 +152,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
       HttpApiBuilder.layer(PeerTestApi).pipe(
         Layer.provide(
           McpOAuthHttp.layer.pipe(
-            Layer.provide(McpOAuth.layer),
+            Layer.provide(McpOAuth.layer.pipe(Layer.provide(layerRecordContacts))),
             Layer.provide(
               Layer.mock(CloudLink.CloudLink)({
                 linkState: () =>
@@ -173,7 +177,9 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
             resolve: () => Effect.undefined,
           }),
         ),
-        Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+        Layer.provide(
+          McpOAuth.layerMcpClientAuthenticator.pipe(Layer.provide(layerRecordContacts)),
+        ),
         // Read tools check a calling thread; a linked environment calls with none.
         Layer.provide(options.threads ?? McpToolAccessTestkit.liveThreadsLayer),
       ),
@@ -206,6 +212,8 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
       descriptor,
       bearers,
       renewalError,
+      /** The linked environments that called in or renewed here, in order, as a renewal trigger. */
+      contacts,
       /** How often its descriptor was asked for, as a probe of whether it answers. */
       probes,
       /** While set, its descriptor never answers, as a machine that is asleep. */

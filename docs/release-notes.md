@@ -1,3 +1,17 @@
+## 2026-11-30 — Settling or archiving a parent asks about its running child chats
+
+- Settling or archiving a chat whose child chats still run now asks first, with their count and titles: stop them and go on, keep them running and go on, or cancel. If a child cannot be stopped, the chat stays where it is. This applies on web, desktop and mobile, from the row's Settle button, menus, the command palette, shortcuts, drag-to-settle and multi-select, which asks once for all selected chats.
+- When an agent settles or archives such a chat with `t3_thread_organize`, it still goes ahead, and the result lists the children that keep running so the agent can stop them.
+
+## 2026-11-30 — Linked machines that are rarely on keep their links
+
+- A link to another machine now renews whenever that machine answers or calls in during the last 20 days before the link expires, instead of only on an hourly check in the last 10 days. A machine that is off or asleep most of the time keeps its link if it is on for a few minutes once in that time, so it no longer needs a new pairing code. The other machine must run a version that accepts renewal; Settings shows "Update <machine> so this link can renew itself" when it does not.
+
+## 2026-11-30 — The brand mark comes from one source
+
+- The app mark in web, mobile, the iOS widget and every generated icon now comes from a single definition, so a logo change can no longer leave one surface on an older shape. Icons look exactly as before.
+- The production icon files are renamed from `black-*` and `t3-black-*` to `codeship-*`.
+
 ## 2026-11-30 — The theme editor checks contrast
 
 - The theme editor lists every text or control color that falls below WCAG AA on its background, with its ratio and the one it needs. **Fix** changes only that color's lightness until it passes, **Fix all** does that for every listed pair, **Undo contrast fix** restores the colors, and **Greyscale preview** shows the app without color.

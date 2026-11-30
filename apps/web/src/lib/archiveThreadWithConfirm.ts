@@ -7,7 +7,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
-import type { useThreadActions } from "../hooks/useThreadActions";
+import { threadsHaveRunningChildren, type useThreadActions } from "../hooks/useThreadActions";
 import { readLocalApi } from "../localApi";
 
 /** The confirm-then-archive flow behind the thread menu, the palette, and the archive shortcut. */
@@ -17,7 +17,8 @@ export async function archiveThreadWithConfirm(input: {
   readonly confirm: boolean;
   readonly archiveThread: ReturnType<typeof useThreadActions>["archiveThread"];
 }): Promise<void> {
-  if (input.confirm) {
+  // Archiving a thread with running children asks about them instead.
+  if (input.confirm && !threadsHaveRunningChildren([input.threadRef], "archive")) {
     const api = readLocalApi();
     if (!api) return;
     const confirmed = await settlePromise(() =>

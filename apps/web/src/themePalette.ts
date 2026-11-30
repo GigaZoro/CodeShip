@@ -27,6 +27,7 @@ import {
   type ThemeDefinition,
   type ThemeVariants,
 } from "@t3tools/shared/themePalettes";
+import { terminalAnsiVariable } from "./lib/terminalAnsiVariable";
 import {
   CONTEXT_CHIP_ACCENTS,
   contextChipColorVariable,
@@ -1809,12 +1810,6 @@ export function applyThemeColorPreview(
   applyThemeCss(css);
   applyTerminalPalette(root, undefined);
   setThemePreviewAppearance(appearance);
-}
-
-const TERMINAL_ANSI_VARIABLE_PREFIX = "--terminal-ansi-";
-
-export function terminalAnsiVariable(index: number): string {
-  return `${TERMINAL_ANSI_VARIABLE_PREFIX}${index}`;
 }
 
 function applyTerminalPalette(root: HTMLElement, palette: ReadonlyArray<string> | undefined): void {

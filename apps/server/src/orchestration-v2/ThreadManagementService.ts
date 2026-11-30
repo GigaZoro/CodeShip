@@ -36,6 +36,7 @@ import {
   type OrchestrationV2StopWorkflowInput,
   type OrchestrationV2TerminalRunStatus,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2ThreadTranscript,
   type OrchestrationV2TurnItem,
@@ -56,9 +57,12 @@ import {
   delegatedTaskProgress,
   delegatedWorkPending,
 } from "@t3tools/provider-core/server/subagentProjection";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-
-import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundTaskHoldsCompletion,
+  backgroundWorkHoldsCompletion,
+  derivePendingBackgroundWork,
+  isRunningChildThread,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { quietPastLimit } from "@t3tools/shared/orchestrationTiming";
 import { AgentScope } from "@t3tools/shared/AgentScope";
@@ -244,6 +248,56 @@ export interface ThreadManagementOrganizeInput {
   readonly commandId: CommandId;
   readonly action: "settle" | "archive";
   readonly byOwnAgent: boolean;
+}
+
+/** Child chats that still work after their parent was settled or archived. */
+export interface ThreadManagementRunningChildren {
+  readonly count: number;
+  readonly children: ReadonlyArray<{ readonly threadId: ThreadId; readonly title: string }>;
+  readonly message: string;
+}
+
+export type ThreadManagementOrganizeResult = (
+  | { readonly sequence: number }
+  | { readonly settlesWhenTurnEnds: true }
+  | { readonly archivesWhenTurnEnds: true }
+) & { readonly runningChildren?: ThreadManagementRunningChildren };
+
+/**
+ * The parent's running children, minus those its own run waits on ("Waiting on N" covers them),
+ * as the client's running-children index lists them.
+ */
+function runningChildrenOfParent(
+  parent: OrchestrationV2ThreadShell | undefined,
+  children: ReadonlyArray<OrchestrationV2ThreadShell>,
+): ReadonlyArray<OrchestrationV2ThreadShell> {
+  const held = new Set<ThreadId>();
+  for (const task of parent?.pendingBackgroundTasks ?? []) {
+    if (task.kind === "subagent" && task.childThreadId !== undefined) {
+      if (backgroundTaskHoldsCompletion(task)) held.add(task.childThreadId);
+    }
+  }
+  return children.filter((thread) => !held.has(thread.id) && isRunningChildThread(thread));
+}
+
+function runningChildrenWarning(
+  action: "settle" | "archive",
+  deferred: boolean,
+  children: ReadonlyArray<OrchestrationV2ThreadShell>,
+): ThreadManagementRunningChildren | undefined {
+  if (children.length === 0) return undefined;
+  const count = children.length;
+  const chats = count === 1 ? "1 child chat is" : `${count} child chats are`;
+  const outcome = deferred
+    ? `Will ${action} when this turn ends`
+    : action === "settle"
+      ? "Settled"
+      : "Archived";
+  return {
+    count,
+    children: children.map((child) => ({ threadId: child.id, title: child.title })),
+    message: `${outcome}, but ${chats} still running and will keep running. If their work is no longer wanted, stop each with t3_thread_interrupt (its threadId, stop: true), or task_cancel for a delegate whose taskId you hold.`,
+  };
 }
 
 export interface ThreadManagementInterruptInput {
@@ -565,12 +619,11 @@ export interface ThreadManagementServiceShape {
     readonly runId: RunId;
     readonly action: "settle" | "archive";
   }) => Effect.Effect<void, ThreadManagementFailure>;
+  /** Settles or archives at once, or at its own agent's turn end; reports children still running. */
   readonly organizeThread: (
     input: ThreadManagementOrganizeInput,
   ) => Effect.Effect<
-    | { readonly sequence: number }
-    | { readonly settlesWhenTurnEnds: true }
-    | { readonly archivesWhenTurnEnds: true },
+    ThreadManagementOrganizeResult,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
   readonly interruptThread: (
@@ -2069,21 +2122,46 @@ const make = Effect.gen(function* () {
     );
   });
 
+  /** The parent's shell when its own agent asks or it has candidate children, and those running. */
+  const readParentAndRunningChildren = Effect.fn(
+    "orchestrationV2.threadManagement.readParentAndRunningChildren",
+  )(function* (parentId: ThreadId, needsParent: boolean) {
+    const index = yield* orchestrator.listActiveShellIndex();
+    const candidates = index
+      .filter((entry) => entry.mayBeLive && entry.localParentThreadId === parentId)
+      .map((entry) => entry.id);
+    if (candidates.length === 0 && !needsParent) return { parent: undefined, children: [] };
+    const snapshot = yield* orchestrator.getShellSnapshot({
+      location: "active",
+      threadIds: [parentId, ...candidates],
+    });
+    const parent = snapshot.threads.find((thread) => thread.id === parentId);
+    const children = snapshot.threads.filter((thread) => thread.id !== parentId);
+    return { parent, children: runningChildrenOfParent(parent, children) };
+  });
+
   const organizeThread: ThreadManagementServiceShape["organizeThread"] = Effect.fn(
     "orchestrationV2.threadManagement.organizeThread",
   )(function* (input) {
+    const { parent, children } = yield* readParentAndRunningChildren(
+      input.threadId,
+      input.byOwnAgent,
+    );
     // Applying it now would stop the session serving the agent's own turn.
-    const shell = input.byOwnAgent ? yield* orchestrator.getThreadShell(input.threadId) : null;
-    if (shell != null && shell.activeRunId !== null) {
+    const ownRunId = input.byOwnAgent ? (parent?.activeRunId ?? null) : null;
+    // Children keep running: settling and archiving are reversible, so the warning rides on the result.
+    const runningChildren = runningChildrenWarning(input.action, ownRunId !== null, children);
+    const warning = runningChildren === undefined ? {} : { runningChildren };
+    if (parent !== undefined && ownRunId !== null) {
       yield* organizeAfterRun({
-        projectId: shell.projectId,
-        threadId: shell.id,
-        runId: shell.activeRunId,
+        projectId: parent.projectId,
+        threadId: parent.id,
+        runId: ownRunId,
         action: input.action,
       }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(layerScope));
       return input.action === "settle"
-        ? ({ settlesWhenTurnEnds: true } as const)
-        : ({ archivesWhenTurnEnds: true } as const);
+        ? ({ settlesWhenTurnEnds: true, ...warning } as const)
+        : ({ archivesWhenTurnEnds: true, ...warning } as const);
     }
     const result = yield* dispatch(
       input.action === "settle"
@@ -2095,7 +2173,7 @@ const make = Effect.gen(function* () {
           }
         : { type: "thread.archive", commandId: input.commandId, threadId: input.threadId },
     );
-    return { sequence: result.sequence };
+    return { sequence: result.sequence, ...warning };
   });
 
   const interruptThread: ThreadManagementServiceShape["interruptThread"] = Effect.fn(

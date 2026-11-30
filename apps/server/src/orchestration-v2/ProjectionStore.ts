@@ -663,6 +663,11 @@ export interface ActiveShellIndexEntry extends Pick<
   readonly mayBeLive: boolean;
   /** Whether it delegated a task to a linked environment, whose clients nest that task under it. */
   readonly hasRemoteTasks: boolean;
+  /**
+   * The chat on this server it was started from: its launcher or forked run, else its lineage
+   * parent or root. Null for a root chat and for one delegated from a linked environment.
+   */
+  readonly localParentThreadId: ThreadId | null;
 }
 
 export interface ActiveTurnWorkspace {
@@ -6917,12 +6922,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               source === undefined ? [] : [source.userMessageId],
             );
             // Earlier slash command turns defer context too; isSlashCommandMessage narrows the match.
+            // The opening-user index has the same columns over every user message, so without
+            // INDEXED BY SQLite can pick it and test the condition against the whole history.
             const messages = yield* sql<PayloadRow>`
               SELECT payload_json FROM (
                 SELECT payload_json, created_at, message_id FROM orchestration_v2_projection_messages
                 WHERE thread_id = ${threadId} AND message_id IN ${sql.in(messageIds)}
                 UNION
                 SELECT payload_json, created_at, message_id FROM orchestration_v2_projection_messages
+                INDEXED BY orchestration_v2_projection_messages_deferred_command_idx
                 WHERE thread_id = ${threadId} AND ${sql.literal(DEFERRED_COMMAND_MESSAGE_CONDITION)}
               ) ORDER BY created_at ASC, message_id ASC
             `.pipe(Effect.flatMap(decodeRows(decodeMessagePayload, threadId)));
@@ -11571,6 +11579,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readonly folder: string | null;
         readonly may_be_live: number;
         readonly has_remote_tasks: number;
+        readonly delegated: number;
+        readonly launched_from_thread_id: string | null;
+        readonly forked_from_thread_id: string | null;
       }>`
         SELECT
           t.thread_id,
@@ -11585,6 +11596,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ${indexedField("$.pinOrderKey")} AS pin_order_key,
           ${indexedField("$.snoozedUntil")} AS snoozed_until,
           ${indexedField("$.folder")} AS folder,
+          ${indexedField("$.delegatedFrom", "json_type")} IS NOT NULL AS delegated,
+          ${indexedField("$.launchedFrom.threadId")} AS launched_from_thread_id,
+          CASE ${indexedField("$.forkedFrom.type")}
+            WHEN 'run' THEN ${indexedField("$.forkedFrom.threadId")}
+          END AS forked_from_thread_id,
           -- A superset of isLiveSubagentShell: the sources of its run status, pending request,
           -- and pending background work. Each source is one list for the whole read, found
           -- through its partial index, so finished threads cost no lookups.
@@ -11637,6 +11653,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND t.archived_at IS NULL
         ORDER BY t.updated_at ASC, t.thread_id ASC
       `;
+      const localParentThreadId = (row: (typeof rows)[number]) => {
+        if (row.delegated === 1) return null;
+        const parent =
+          row.launched_from_thread_id ??
+          row.forked_from_thread_id ??
+          row.parent_thread_id ??
+          row.root_thread_id;
+        return parent === row.thread_id ? null : ThreadId.make(parent);
+      };
       return rows.map((row): ActiveShellIndexEntry => ({
         id: ThreadId.make(row.thread_id),
         projectId: ProjectId.make(row.project_id),
@@ -11652,6 +11677,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         folder: row.folder,
         mayBeLive: row.may_be_live === 1,
         hasRemoteTasks: row.has_remote_tasks === 1,
+        localParentThreadId: localParentThreadId(row),
       }));
     }, Effect.mapError(shellSnapshotReadError));
 

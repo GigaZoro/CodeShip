@@ -9793,7 +9793,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               }),
           }),
           adapterRegistryLayer([antigravityId, claudeId, codexId, customId]),
-          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
           Layer.mock(SecretRequests.SecretRequests)({}),
           Layer.mock(RemoteDelegation.RemoteDelegation)({}),
           Layer.mock(CommandRunner.CommandRunner)({}),
@@ -10889,6 +10889,7 @@ describe("OrchestratorMcpService thread list", () => {
                 ...thread,
                 mayBeLive: isLiveSubagentShell(thread),
                 hasRemoteTasks: false,
+                localParentThreadId: null,
               })),
             ),
           getShellSnapshot: (options) => {

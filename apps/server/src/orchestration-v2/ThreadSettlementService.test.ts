@@ -3106,9 +3106,8 @@ describe("ThreadSettlementServiceV2 worker", () => {
               {
                 threadId: parentDone.id,
                 settledAt: ranAt,
-                parentResultAt: undefined,
                 parentResultKey: undefined,
-                rule: "server:settle-delivered-child",
+                ...onResult,
               },
             ]);
           }).pipe(Effect.provide(fixture.layer));

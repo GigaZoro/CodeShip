@@ -97,6 +97,7 @@ vi.mock("../../state/session", () => ({
   readEnvironmentScopeDenied: (environmentId: string, scope: string) =>
     state.scopes.get(environmentId)?.has(scope) !== true,
 }));
+vi.mock("../../state/entities", () => ({ readRunningChildThreads: () => [] }));
 vi.mock("../../state/presentation", () => ({
   connectedEnvironmentIdsAtom: "connected-environments",
 }));
@@ -217,7 +218,7 @@ vi.mock("../../state/threads", () => ({
 import { appAtomRegistry } from "../../state/atom-registry";
 import { composerDraftsAtom } from "../../state/use-composer-drafts";
 import { dismissThreadUndoNotice, readThreadUndoNotice } from "./thread-undo-notice";
-import { useThreadListActions } from "./useThreadListActions";
+import { assignStopsToParents, useThreadListActions } from "./useThreadListActions";
 import { getThreadListV2OrderedSection } from "../threads/threadListV2";
 
 const primaryEnvironmentId = EnvironmentId.make("primary");
@@ -846,5 +847,24 @@ describe("thread archive guard", () => {
     state.shells = [thread];
     expect(await useThreadListActions().archiveThread(makeThread())).toBe(false);
     expect(state.requests).toEqual([]);
+  });
+});
+
+describe("batch settle stops", () => {
+  it("gives each chosen child to the first parent listing it and leaves kept ones running", () => {
+    const environmentId = EnvironmentId.make("env-1");
+    const child = (id: string) => ({ environmentId, threadId: ThreadId.make(id), title: id });
+    const stops = assignStopsToParents(
+      [child("shared"), child("only-b")],
+      new Map([
+        ["a", [child("shared"), child("kept")]],
+        ["b", [child("shared"), child("only-b")]],
+        ["c", [child("kept")]],
+      ]),
+    );
+    expect(Object.fromEntries(stops)).toEqual({
+      a: [child("shared")],
+      b: [child("only-b")],
+    });
   });
 });

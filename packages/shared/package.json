@@ -43,6 +43,14 @@
       "types": "./src/composerPullRequestMatches.ts",
       "import": "./src/composerPullRequestMatches.ts"
     },
+    "./accentPalette": {
+      "types": "./src/accentPalette.ts",
+      "import": "./src/accentPalette.ts"
+    },
+    "./brandMark": {
+      "types": "./src/brandMark.ts",
+      "import": "./src/brandMark.ts"
+    },
     "./themePalettes": {
       "types": "./src/themePalettes.ts",
       "import": "./src/themePalettes.ts"
@@ -746,10 +754,6 @@
     "./formatBytes": {
       "types": "./src/formatBytes.ts",
       "import": "./src/formatBytes.ts"
-    },
-    "./accentPalette": {
-      "types": "./src/accentPalette.ts",
-      "import": "./src/accentPalette.ts"
     },
     "./threadNotifications": {
       "types": "./src/threadNotifications.ts",

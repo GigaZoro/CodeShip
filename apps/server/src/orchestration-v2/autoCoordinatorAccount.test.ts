@@ -892,8 +892,8 @@ it("falls back to Antigravity for cross-provider review using gemini-4-neon and 
     providerInstanceId: agWithGemini,
   });
 
-  // With Gemini used up on every account, Claude Opus reviews on the third-party quota, at the
-  // thinking level the account offers since it lists no xhigh.
+  // With Gemini used up on every account (Carbon draws on its own quota), Claude Opus reviews on
+  // the third-party quota, at the thinking level the account offers since it lists no xhigh.
   const geminiExhausted = (thirdPartyUsedPercent: number) =>
     autoCoordinatorBriefInput({
       ...baseInput,
@@ -910,6 +910,13 @@ it("falls back to Antigravity for cross-provider review using gemini-4-neon and 
                     kind: "session" as const,
                     label: "Gemini",
                     scope: "gemini-default" as const,
+                    usedPercent: 100,
+                  },
+                  {
+                    id: "gemini-carbon",
+                    kind: "session" as const,
+                    label: "Gemini Carbon",
+                    scope: "gemini-carbon" as const,
                     usedPercent: 100,
                   },
                   {

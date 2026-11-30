@@ -38,7 +38,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabelsCopy";
-import { terminalAnsiVariable } from "../themePalette";
+import { terminalAnsiVariable } from "../lib/terminalAnsiVariable";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import {

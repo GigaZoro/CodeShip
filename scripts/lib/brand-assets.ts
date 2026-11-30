@@ -4,16 +4,17 @@ export const BRAND_ASSET_PATHS = {
   developmentUniversalIconPng: "assets/dev/blueprint-universal-1024.png",
 
   productionIconComposerProject: "assets/prod/app-icon.icon",
-  productionIosIconPng: "assets/prod/black-ios-1024.png",
-  productionMacIconPng: "assets/prod/black-macos-1024.png",
-  productionLinuxIconPng: "assets/prod/black-universal-1024.png",
-  productionWindowsIconIco: "assets/prod/t3-black-windows.ico",
-  productionWebFaviconIco: "assets/prod/t3-black-web-favicon.ico",
-  productionWebFavicon16Png: "assets/prod/t3-black-web-favicon-16x16.png",
-  productionWebFavicon32Png: "assets/prod/t3-black-web-favicon-32x32.png",
-  productionWebAppleTouchIconPng: "assets/prod/t3-black-web-apple-touch-180.png",
-  productionWebIcon192Png: "assets/prod/t3-black-web-icon-192x192.png",
-  productionWebIcon512Png: "assets/prod/t3-black-web-icon-512x512.png",
+  productionLogoSvg: "assets/prod/logo.svg",
+  productionIosIconPng: "assets/prod/codeship-ios-1024.png",
+  productionMacIconPng: "assets/prod/codeship-macos-1024.png",
+  productionLinuxIconPng: "assets/prod/codeship-universal-1024.png",
+  productionWindowsIconIco: "assets/prod/codeship-windows.ico",
+  productionWebFaviconIco: "assets/prod/codeship-web-favicon.ico",
+  productionWebFavicon16Png: "assets/prod/codeship-web-favicon-16x16.png",
+  productionWebFavicon32Png: "assets/prod/codeship-web-favicon-32x32.png",
+  productionWebAppleTouchIconPng: "assets/prod/codeship-web-apple-touch-180.png",
+  productionWebIcon192Png: "assets/prod/codeship-web-icon-192x192.png",
+  productionWebIcon512Png: "assets/prod/codeship-web-icon-512x512.png",
 
   nightlyIconComposerProject: "assets/nightly/app-icon.icon",
   nightlyIosIconPng: "assets/nightly/nightly-ios-1024.png",
@@ -38,6 +39,17 @@ export const BRAND_ASSET_PATHS = {
 } as const;
 
 export type WebAssetBrand = "development" | "nightly" | "production";
+
+export interface BrandColors {
+  readonly base: string;
+  readonly highlight: string;
+}
+
+export const BRAND_CHANNEL_COLORS = {
+  development: { base: "#2563eb", highlight: "#60a5fa" },
+  nightly: { base: "#7c3aed", highlight: "#a78bfa" },
+  production: { base: "#0d9488", highlight: "#2dd4bf" },
+} as const satisfies Record<WebAssetBrand, BrandColors>;
 
 export const WEB_ASSET_CHANNELS = ["latest", "nightly"] as const;
 

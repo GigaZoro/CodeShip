@@ -54,6 +54,15 @@ const groupExists = (pgid: number) => {
   }
 };
 
+// A stopped group's orphaned members are reaped by init a moment after they die, and until then
+// they keep `kill(-pgid, 0)` true. So a stop is judged by the group leaving within a bound.
+const GROUP_GONE_TIMEOUT_MS = 2_000;
+
+const expectGroupGone = (pgid: number) =>
+  Effect.promise(() =>
+    expect.poll(() => groupExists(pgid), { timeout: GROUP_GONE_TIMEOUT_MS }).toBe(false),
+  );
+
 // A group of zombies can be reaped between a check and the kill, so ESRCH just means it is gone.
 const killGroup = (group: { readonly pid: number; readonly owned: () => boolean }) =>
   Effect.sync(() => {
@@ -245,7 +254,7 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
         // Both the shell and its background `sleep` keep stdout open until dead.
         yield* orphan.closed;
         // Without a reaping init, the dead `sleep` stays a zombie in the group, so kill(-pgid, 0) stays true.
-        if (holds) expect(groupExists(orphan.pid)).toBe(false);
+        if (holds) yield* expectGroupGone(orphan.pid);
         expect(freedGroupSignals).toEqual([]);
         expect(yield* fs.readDirectory(path.join(stateDir, "opencode-servers"))).toEqual([]);
       }).pipe(provideHost),
@@ -528,7 +537,7 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
       const restarted = yield* OpenCodeServerLedger.make({ stateDir });
       yield* restarted.reapOrphans;
 
-      expect(groupExists(wrapper.pid)).toBe(false);
+      yield* expectGroupGone(wrapper.pid);
       expect(yield* fs.readDirectory(path.join(stateDir, "opencode-servers"))).toEqual([]);
     }).pipe(provideHost),
   );
@@ -547,7 +556,7 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
       const restarted = yield* OpenCodeServerLedger.make({ stateDir });
       yield* restarted.reapOrphans;
 
-      expect(groupExists(orphan.pid)).toBe(false);
+      yield* expectGroupGone(orphan.pid);
     }).pipe(provideHost),
   );
 
@@ -561,7 +570,7 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
       const restarted = yield* OpenCodeServerLedger.make({ stateDir });
       yield* restarted.reapOrphans;
 
-      expect(groupExists(orphan.pid)).toBe(false);
+      yield* expectGroupGone(orphan.pid);
     }).pipe(provideHost),
   );
 

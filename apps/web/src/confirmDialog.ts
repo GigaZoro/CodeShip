@@ -1,26 +1,40 @@
 import type { ConfirmDialogOptions, ConfirmDialogVariant } from "@t3tools/contracts";
 
-export type ConfirmDialogState =
-  | { readonly status: "idle" }
-  | {
-      readonly status: "confirming";
-      readonly message: string;
-      readonly variant: ConfirmDialogVariant;
-      readonly initialFocus: ConfirmDialogOptions["initialFocus"];
-    }
-  | {
-      readonly status: "closing";
-      readonly message: string;
-      readonly variant: ConfirmDialogVariant;
-      readonly initialFocus: ConfirmDialogOptions["initialFocus"];
-    };
+/** A button beside Cancel; a plain confirmation has one, labelled "Confirm". */
+export interface ConfirmDialogChoice<Id extends string = string> {
+  readonly id: Id;
+  readonly label: string;
+  readonly variant: "default" | "outline" | "destructive" | "destructive-outline";
+}
 
-type PendingConfirmation = {
+type PresentedConfirmation = {
   readonly message: string;
   readonly variant: ConfirmDialogVariant;
-  readonly initialFocus: ConfirmDialogOptions["initialFocus"];
-  readonly resolve: (confirmed: boolean) => void;
+  readonly initialFocus?: ConfirmDialogOptions["initialFocus"];
+  /** Absent for a plain confirmation. */
+  readonly choices?: ReadonlyArray<ConfirmDialogChoice>;
 };
+
+export type ConfirmDialogState =
+  | { readonly status: "idle" }
+  | ({ readonly status: "confirming" } & PresentedConfirmation)
+  | ({ readonly status: "closing" } & PresentedConfirmation);
+
+type PendingConfirmation = PresentedConfirmation & {
+  /** The chosen id, or null when cancelled. */
+  readonly resolve: (choice: string | null) => void;
+};
+
+const CONFIRM_CHOICE = "confirm";
+
+function presented(confirmation: PendingConfirmation): PresentedConfirmation {
+  return {
+    message: confirmation.message,
+    variant: confirmation.variant,
+    ...(confirmation.initialFocus === undefined ? {} : { initialFocus: confirmation.initialFocus }),
+    ...(confirmation.choices === undefined ? {} : { choices: confirmation.choices }),
+  };
+}
 
 const idleState: ConfirmDialogState = { status: "idle" };
 let state: ConfirmDialogState = idleState;
@@ -35,10 +49,10 @@ function publish(next: ConfirmDialogState): void {
   }
 }
 
-function resolvePendingConfirmations(confirmed: boolean): void {
-  activeConfirmation?.resolve(confirmed);
+function cancelPendingConfirmations(): void {
+  activeConfirmation?.resolve(null);
   for (const confirmation of queuedConfirmations) {
-    confirmation.resolve(confirmed);
+    confirmation.resolve(null);
   }
   activeConfirmation = null;
   queuedConfirmations = [];
@@ -56,9 +70,24 @@ export function subscribeConfirmDialogHost(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     if (!listeners.delete(listener) || listeners.size > 0) return;
-    resolvePendingConfirmations(false);
+    cancelPendingConfirmations();
     publish(idleState);
   };
+}
+
+function requestDialog(confirmation: PresentedConfirmation): Promise<string | null> | undefined {
+  if (listeners.size === 0) return undefined;
+
+  return new Promise<string | null>((resolve) => {
+    const pending = { ...confirmation, resolve } satisfies PendingConfirmation;
+    if (activeConfirmation || state.status === "closing") {
+      queuedConfirmations.push(pending);
+      return;
+    }
+
+    activeConfirmation = pending;
+    publish({ status: "confirming", ...presented(pending) });
+  });
 }
 
 /** Undefined means no themed host is available. */
@@ -66,30 +95,19 @@ export function requestConfirmDialog(
   message: string,
   options?: ConfirmDialogOptions,
 ): Promise<boolean> | undefined {
-  if (listeners.size === 0) return undefined;
+  return requestDialog({
+    message,
+    variant: options?.variant ?? "default",
+    ...(options?.initialFocus === undefined ? {} : { initialFocus: options.initialFocus }),
+  })?.then((choice) => choice === CONFIRM_CHOICE);
+}
 
-  const confirmation = new Promise<boolean>((resolve) => {
-    const pending = {
-      message,
-      variant: options?.variant ?? "default",
-      initialFocus: options?.initialFocus,
-      resolve,
-    } satisfies PendingConfirmation;
-    if (activeConfirmation || state.status === "closing") {
-      queuedConfirmations.push(pending);
-      return;
-    }
-
-    activeConfirmation = pending;
-    publish({
-      status: "confirming",
-      message,
-      variant: pending.variant,
-      initialFocus: pending.initialFocus,
-    });
-  });
-
-  return confirmation;
+/** Resolves to the chosen id, or null when cancelled. Undefined means no themed host. */
+export function requestChoiceDialog<Id extends string>(
+  message: string,
+  choices: ReadonlyArray<ConfirmDialogChoice<Id>>,
+): Promise<Id | null> | undefined {
+  return requestDialog({ message, variant: "default", choices }) as Promise<Id | null> | undefined;
 }
 
 export function isConfirmDialogActive(): boolean {
@@ -97,17 +115,16 @@ export function isConfirmDialogActive(): boolean {
 }
 
 export function respondToConfirmDialog(confirmed: boolean): void {
+  respondToChoiceDialog(confirmed ? CONFIRM_CHOICE : null);
+}
+
+export function respondToChoiceDialog(choice: string | null): void {
   if (state.status !== "confirming" || !activeConfirmation) return;
 
   const confirmation = activeConfirmation;
   activeConfirmation = null;
-  confirmation.resolve(confirmed);
-  publish({
-    status: "closing",
-    message: state.message,
-    variant: state.variant,
-    initialFocus: state.initialFocus,
-  });
+  confirmation.resolve(choice);
+  publish({ status: "closing", ...presented(confirmation) });
 }
 
 export function completeConfirmDialogClose(): void {
@@ -120,16 +137,11 @@ export function completeConfirmDialogClose(): void {
   }
 
   activeConfirmation = next;
-  publish({
-    status: "confirming",
-    message: next.message,
-    variant: next.variant,
-    initialFocus: next.initialFocus,
-  });
+  publish({ status: "confirming", ...presented(next) });
 }
 
 export function resetConfirmDialogForTests(): void {
   listeners.clear();
-  resolvePendingConfirmations(false);
+  cancelPendingConfirmations();
   publish(idleState);
 }

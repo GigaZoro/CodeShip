@@ -522,9 +522,14 @@ Paste one only for an address you trust: the code is sent there.
   it there when that machine confirms it. If it can't, such as when it is
   offline or on an older T3.CodeShip, Forget says so; revoke it in that machine's
   Machines & access.
-- A link stays valid while agents use it. One unused for 30 days expires, as
-  does one to a machine on an older T3.CodeShip after 30 days; link again with a
-  new pairing code.
+- A link stays valid while agents use it, and renews on its own while both
+  machines run a version that supports renewal: it renews whenever the other
+  machine answers or calls in during the last 20 days before expiry, so a
+  machine that is on for a few minutes once in that time keeps its link.
+  Renewal keeps the same access. Revoking the session on the other machine
+  still ends the link. A link that is neither used nor renewed for 30 days
+  expires, as does one to a machine on an older T3.CodeShip after 30 days; link
+  again with a new pairing code.
 
 On web and desktop, **Settings → Environments** opens as a map of your machines:
 this app, each environment with one line per route (the one in use is

@@ -211,6 +211,10 @@ export function useRunningChildThreads(ref: ScopedThreadRef) {
   return useAtomValue(environmentThreadShells.runningChildThreadsAtom(ref));
 }
 
+export function readRunningChildThreads(ref: ScopedThreadRef) {
+  return appAtomRegistry.get(environmentThreadShells.runningChildThreadsAtom(ref));
+}
+
 export function useThreadProjection(ref: ScopedThreadRef | null): EnvironmentThread | null {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_PROJECTION_ATOM : environmentThreadDetails.threadAtom(ref),

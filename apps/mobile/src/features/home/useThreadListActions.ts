@@ -12,6 +12,19 @@ import {
   unmergedWorkFromStatus,
   unmergedWorkSettleConfirmation,
 } from "@t3tools/client-runtime/state/thread-settled";
+import {
+  type ParentDismissalAction,
+  type RunningChildrenChoice,
+  type RunningChildThread,
+  type RunningChildrenDecision,
+  type RunningChildrenWarning,
+  confirmThenStop,
+  decideRunningChildren,
+  runningChildrenOfParents,
+  stopRunningChildren,
+} from "@t3tools/client-runtime/state/running-children-dismissal";
+import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Haptics from "expo-haptics";
@@ -26,6 +39,7 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import { readEnvironmentScope, readEnvironmentScopeDenied } from "../../state/session";
+import { readRunningChildThreads } from "../../state/entities";
 import { clearComposerDraft } from "../../state/use-composer-drafts";
 import {
   environmentThreadShells,
@@ -49,7 +63,7 @@ import {
 import { getThreadListV2OrderedSection } from "../threads/threadListV2";
 import { threadCanArchive } from "./threadArchive";
 import { resolveThreadTitleRename } from "../threads/thread-title-rename";
-import { t } from "../../lib/i18n";
+import { t, tn } from "../../lib/i18n";
 import { useStableCallback } from "../../lib/useStableCallback";
 
 function environmentConfigLoaded(environmentId: EnvironmentThreadShell["environmentId"]) {
@@ -135,6 +149,50 @@ function liveThread(thread: EnvironmentThreadShell): EnvironmentThreadShell {
       .get(environmentThreadShells.threadShellsAtom)
       .find((row) => row.id === thread.id && row.environmentId === thread.environmentId) ?? thread
   );
+}
+
+/** Every child chat still running under these threads, each once. */
+function runningChildrenOf(threads: ReadonlyArray<EnvironmentThreadShell>) {
+  return runningChildrenOfParents(
+    threads.map((thread) =>
+      readRunningChildThreads(scopeThreadRef(thread.environmentId, thread.id)),
+    ),
+  );
+}
+
+/** The chosen children each batch parent stops, each child once, under the first parent listing it. */
+export function assignStopsToParents(
+  stop: ReadonlyArray<RunningChildThread>,
+  childrenByParent: ReadonlyMap<string, ReadonlyArray<RunningChildThread>>,
+): ReadonlyMap<string, ReadonlyArray<RunningChildThread>> {
+  const remaining = new Set(
+    stop.map((child) => scopedThreadKey(child.environmentId, child.threadId)),
+  );
+  const byParent = new Map<string, ReadonlyArray<RunningChildThread>>();
+  for (const [parentKey, children] of childrenByParent) {
+    const own = children.filter((child) =>
+      remaining.delete(scopedThreadKey(child.environmentId, child.threadId)),
+    );
+    if (own.length > 0) byParent.set(parentKey, own);
+  }
+  return byParent;
+}
+
+function chooseForRunningChildren(warning: RunningChildrenWarning) {
+  return new Promise<RunningChildrenChoice>((resolve) => {
+    Dialog.alert(
+      warning.title,
+      warning.message,
+      [
+        { text: warning.cancelLabel, style: "cancel", onPress: () => resolve("cancel") },
+        // Not "destructive": Android draws any alert with a destructive button as a delete, with
+        // a trash icon and a second filled button, so this one keeps the plain style.
+        { text: warning.stopLabel, onPress: () => resolve("stop") },
+        { text: warning.keepLabel, onPress: () => resolve("keep") },
+      ],
+      { cancelable: true, onDismiss: () => resolve("cancel") },
+    );
+  });
 }
 
 function useThreadActionExecutor(
@@ -305,7 +363,67 @@ export function useThreadListActions(): {
   const snoozeInFlightThreadKeys = useRef(new Set<string>());
   const titleRegenerationInFlightThreadKeys = useRef(new Set<string>());
 
-  const archiveThread = (thread: EnvironmentThreadShell) => executeAction("archive", thread);
+  const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn, { reportFailure: false });
+  /** Whether every child chat stopped; one alert lists the failures, none for an interrupt. */
+  const stopChildren = async (children: ReadonlyArray<RunningChildThread>) => {
+    const failures: string[] = [];
+    const stopped = await stopRunningChildren(children, async (child) => {
+      const result = await interruptTurn({
+        environmentId: child.environmentId,
+        input: { threadId: child.threadId },
+      });
+      if (result._tag === "Success") return true;
+      if (isAtomCommandInterrupted(result)) return false;
+      const error = Cause.squash(result.cause);
+      failures.push(
+        error instanceof Error && error.message.trim().length > 0
+          ? `${child.title}: ${error.message}`
+          : child.title,
+      );
+      return false;
+    });
+    if (failures.length > 0) {
+      Dialog.alert(
+        tn(
+          failures.length,
+          "Could not stop {count} child chat",
+          "Could not stop {count} child chats",
+        ),
+        failures.join("\n"),
+      );
+    }
+    return stopped;
+  };
+  /**
+   * Asks about running children unless a batch `decided` already, runs `checks`, then stops the
+   * chosen children. False when the user cancels or a stop fails.
+   */
+  const confirmRunningChildren = (
+    threads: ReadonlyArray<EnvironmentThreadShell>,
+    action: ParentDismissalAction,
+    checks?: () => boolean | Promise<boolean>,
+    decided?: RunningChildrenDecision,
+  ) =>
+    confirmThenStop({
+      decision:
+        decided ??
+        decideRunningChildren({
+          action,
+          children: runningChildrenOf(threads),
+          choose: chooseForRunningChildren,
+        }),
+      ...(checks === undefined ? {} : { checks }),
+      stop: stopChildren,
+    });
+  const archiveThread = async (thread: EnvironmentThreadShell) => {
+    if (!checkThreadOperationPermission(thread, actionFailureTitle("archive"))) return false;
+    // A thread that cannot archive yet gets its own alert from the executor instead.
+    if (threadCanArchive(thread.runtime)) {
+      const confirmed = confirmRunningChildren([thread], "archive");
+      if (confirmed !== true && !(await confirmed)) return false;
+    }
+    return executeAction("archive", thread);
+  };
   const undoPlan = async (
     thread: EnvironmentThreadShell,
     action: "Settled" | "Snoozed" | "Unpinned",
@@ -413,15 +531,24 @@ export function useThreadListActions(): {
     });
   };
   /** Settles one thread. The caller offers the undo, from the returned claim and plan. */
-  const settleWithoutNotice = async (thread: EnvironmentThreadShell) => {
+  const settleWithoutNotice = async (
+    thread: EnvironmentThreadShell,
+    batchStop?: ReadonlyArray<RunningChildThread>,
+  ) => {
     if (!checkThreadOperationPermission(thread, actionFailureTitle("settle"), true)) return null;
-    // Threads with nothing to check stay synchronous, so a quick Undo cannot overtake the settle.
-    if (
-      thread.worktreePath &&
-      environmentConfigLoaded(thread.environmentId) &&
-      !(await confirmUnmergedWork(thread, thread.worktreePath))
-    ) {
-      return null;
+    // Without a loaded config the executor reports that settling is unsupported, before any question.
+    if (environmentConfigLoaded(thread.environmentId)) {
+      const worktreePath = thread.worktreePath;
+      const confirmUnmerged = () =>
+        worktreePath ? confirmUnmergedWork(thread, worktreePath) : true;
+      // Threads with nothing to check stay synchronous, so a quick Undo cannot overtake the settle.
+      const confirmed = confirmRunningChildren(
+        [thread],
+        "settle",
+        confirmUnmerged,
+        batchStop === undefined ? undefined : { stop: batchStop },
+      );
+      if (confirmed !== true && !(await confirmed)) return null;
     }
     const key = scopedThreadKey(thread.environmentId, thread.id);
     const plan = ThreadUndo.planThreadUndo("settle", thread);
@@ -447,8 +574,33 @@ export function useThreadListActions(): {
       claim: ThreadUndoClaim;
       plan: ThreadUndo.ThreadUndoPlan;
     }[] = [];
+    // One question about running children for the whole batch, about the threads it can settle.
+    // Each thread stops its own after its unmerged-work question, so declining one keeps them.
+    const childrenByParent = new Map(
+      threads
+        .filter(
+          (thread) =>
+            readEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope) &&
+            environmentConfigLoaded(thread.environmentId),
+        )
+        .map((thread) => [
+          scopedThreadKey(thread.environmentId, thread.id),
+          readRunningChildThreads(scopeThreadRef(thread.environmentId, thread.id)),
+        ]),
+    );
+    const decision = decideRunningChildren({
+      action: "settle",
+      children: runningChildrenOfParents(childrenByParent.values()),
+      choose: chooseForRunningChildren,
+    });
+    const chosen = decision instanceof Promise ? await decision : decision;
+    if (chosen === null) return;
+    const stopByParent = assignStopsToParents(chosen.stop, childrenByParent);
     for (const thread of threads) {
-      const result = await settleWithoutNotice(thread);
+      const result = await settleWithoutNotice(
+        thread,
+        stopByParent.get(scopedThreadKey(thread.environmentId, thread.id)) ?? [],
+      );
       if (result) settled.push({ thread, ...result });
     }
     if (settled.length === 0) return;

@@ -3850,6 +3850,78 @@ it.effect("SQL shells read a subagent family and a worktree's threads", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("the shell index names each chat's parent on this server", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const id = (name: string) => ThreadId.make(`thread:origin:${name}`);
+    const createThread = (name: string, origin: Record<string, unknown> = {}) =>
+      store.apply({
+        id: EventId.make(`event:origin:${name}`),
+        type: "thread.created",
+        threadId: id(name),
+        occurredAt: now,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: id(name),
+          projectId: ProjectId.make("project:origin"),
+          title: name,
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: id(name) },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          snoozedUntil: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+          ...origin,
+        },
+      });
+    yield* createThread("parent");
+    yield* createThread("launched", { launchedFrom: { threadId: id("parent") } });
+    yield* createThread("forked", {
+      forkedFrom: { type: "run", threadId: id("parent"), runId: RunId.make("run:origin") },
+    });
+    yield* createThread("subagent", {
+      lineage: {
+        parentThreadId: id("parent"),
+        relationshipToParent: "subagent",
+        rootThreadId: id("parent"),
+      },
+    });
+    // Its parent lives on the linked environment that delegated it.
+    yield* createThread("delegated", {
+      delegatedFrom: {
+        environmentId: EnvironmentId.make("environment:origin-elsewhere"),
+        threadId: id("parent"),
+        title: "parent",
+      },
+    });
+
+    const index = yield* store.listActiveShellIndex();
+    assert.deepEqual(
+      Object.fromEntries(index.map((entry) => [entry.id, entry.localParentThreadId])),
+      {
+        [id("parent")]: null,
+        [id("launched")]: id("parent"),
+        [id("forked")]: id("parent"),
+        [id("subagent")]: id("parent"),
+        [id("delegated")]: null,
+      },
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("SQL list older settled threads below a cursor", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;

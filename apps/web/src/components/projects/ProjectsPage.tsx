@@ -199,7 +199,7 @@ export function ProjectsPage() {
   const navigate = useNavigate({ from: "/projects" });
   const { handleNewThread } = useHandleNewThread();
   const [settingsProjectKey, setSettingsProjectKey] = useState<string | null>(null);
-  const { settleThread, confirmSettlingUnmergedWork } = useThreadActions();
+  const { settleThread, confirmDismissingThreads } = useThreadActions();
   const { updateProjectGroup, canOrganizeProjectGroup } = useProjectGroupUpdate();
   const operableEnvironmentIds = useEnvironmentsWithScope(
     [...new Set(projects.map((project) => project.environmentId))].map((environmentId) => ({
@@ -404,10 +404,11 @@ export function ProjectsPage() {
       );
     });
   };
-  const settle = (thread: EnvironmentThreadShell, unmergedWorkConfirmed = false) => {
+  const settle = (thread: EnvironmentThreadShell, batchConfirmed = false) => {
     void (async () => {
       const result = await settleThread(scopeThreadRef(thread.environmentId, thread.id), {
-        unmergedWorkConfirmed,
+        unmergedWorkConfirmed: batchConfirmed,
+        runningChildrenConfirmed: batchConfirmed,
       });
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
@@ -438,11 +439,11 @@ export function ProjectsPage() {
     // One question for the whole project, as for a range in the sidebar, instead of one per thread.
     onSettleFinished: (card) => {
       const threads = card.finishedThreads;
-      void confirmSettlingUnmergedWork(
-        threads.map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
-      ).then((confirmed) => {
-        if (confirmed) for (const thread of threads) settle(thread, true);
-      });
+      const threadRefs = threads.map((thread) => scopeThreadRef(thread.environmentId, thread.id));
+      void (async () => {
+        if (!(await confirmDismissingThreads(threadRefs, "settle"))) return;
+        for (const thread of threads) settle(thread, true);
+      })();
     },
     onToggleSidebarFolder: (card) =>
       setProjectExpanded(sidebarFolderKeys(card), !sidebarFolderOpen(card)),

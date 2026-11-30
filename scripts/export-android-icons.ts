@@ -11,12 +11,14 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import sharp from "sharp";
 
+import { BRAND_CHANNEL_COLORS } from "./lib/brand-assets.ts";
+import { ICON_MARK_BOUNDS as MARK_BOUNDS, iconMarkPath } from "./lib/brand-mark.ts";
+
 type IconVariant = "dev" | "nightly" | "prod";
 
 const ADAPTIVE_CANVAS = 432;
 const SPLASH_CANVAS = 1152;
 const NOTIFICATION_CANVAS = 96;
-const MARK_BOUNDS = { x: 26.2, y: 28.9, width: 75.6, height: 70.2 };
 const MARK_FRACTION = 0.48;
 const NOTIFICATION_MARK_FRACTION = 2 / 3;
 const SVG_DENSITY = 300;
@@ -77,26 +79,12 @@ const renderBackground = Effect.fn("androidIcons.renderBackground")(
 );
 
 const renderForeground = Effect.fn("androidIcons.renderForeground")(function* (
-  repositoryRoot: string,
   size: number,
   monochrome = false,
   fraction = MARK_FRACTION,
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const source = yield* fs.readFileString(
-    path.join(repositoryRoot, "assets", "prod", "app-icon.icon", "Assets", "text.svg"),
-  );
-  const paths = source.match(/<path[^>]*\/>/g);
-  if (!paths?.length) {
-    return yield* new AndroidIconRenderError({
-      layer: "foreground",
-      cause: new Error("The brand mark must contain SVG paths."),
-    });
-  }
-  const mark = paths
-    .map((svgPath) => (monochrome ? svgPath.replace(/fill="[^"]*"/g, 'fill="#ffffff"') : svgPath))
-    .join("");
+  const fill = monochrome ? "#ffffff" : BRAND_CHANNEL_COLORS.production.highlight;
+  const mark = iconMarkPath(fill);
   return yield* rasterize(
     "foreground",
     canvasSvg(size, `<g transform="${markTransform(size, fraction)}">${mark}</g>`),
@@ -105,11 +93,10 @@ const renderForeground = Effect.fn("androidIcons.renderForeground")(function* (
 });
 
 const renderSplashIcon = Effect.fn("androidIcons.renderSplashIcon")(function* (
-  repositoryRoot: string,
   variant: IconVariant,
 ) {
   const background = yield* renderBackground(variant, SPLASH_CANVAS);
-  const foreground = yield* renderForeground(repositoryRoot, SPLASH_CANVAS);
+  const foreground = yield* renderForeground(SPLASH_CANVAS);
   return yield* composite(`${variant}-splash`, background, foreground);
 });
 
@@ -118,22 +105,17 @@ const exportAndroidIcons = Effect.gen(function* () {
   const path = yield* Path.Path;
   const repositoryRoot = path.resolve(import.meta.dirname, "..");
   const outputs = [
-    ["android-icon-foreground.png", yield* renderForeground(repositoryRoot, ADAPTIVE_CANVAS)],
-    ["android-icon-mark.png", yield* renderForeground(repositoryRoot, ADAPTIVE_CANVAS, true)],
+    ["android-icon-foreground.png", yield* renderForeground(ADAPTIVE_CANVAS)],
+    ["android-icon-mark.png", yield* renderForeground(ADAPTIVE_CANVAS, true)],
     [
       "android-notification-icon.png",
-      yield* renderForeground(
-        repositoryRoot,
-        NOTIFICATION_CANVAS,
-        true,
-        NOTIFICATION_MARK_FRACTION,
-      ),
+      yield* renderForeground(NOTIFICATION_CANVAS, true, NOTIFICATION_MARK_FRACTION),
     ],
     ["android-icon-background-dev.png", yield* renderBackground("dev", ADAPTIVE_CANVAS)],
     ["android-icon-background-nightly.png", yield* renderBackground("nightly", ADAPTIVE_CANVAS)],
-    ["android-splash-icon-dev.png", yield* renderSplashIcon(repositoryRoot, "dev")],
-    ["android-splash-icon-nightly.png", yield* renderSplashIcon(repositoryRoot, "nightly")],
-    ["android-splash-icon-prod.png", yield* renderSplashIcon(repositoryRoot, "prod")],
+    ["android-splash-icon-dev.png", yield* renderSplashIcon("dev")],
+    ["android-splash-icon-nightly.png", yield* renderSplashIcon("nightly")],
+    ["android-splash-icon-prod.png", yield* renderSplashIcon("prod")],
   ] as const;
   for (const [name, contents] of outputs) {
     yield* fs.writeFile(path.join(repositoryRoot, OUTPUT_DIRECTORY, name), contents);

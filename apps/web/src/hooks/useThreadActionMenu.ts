@@ -70,7 +70,11 @@ import { useNewThreadHandler } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
 import { readThreadFolderMenuState, useThreadFolderActions } from "./useThreadFolderActions";
 import { readThreadTagsMenuState, useThreadTagActions } from "./useThreadTagActions";
-import { canTurnThreadIntoProject, useThreadActions } from "./useThreadActions";
+import {
+  canTurnThreadIntoProject,
+  threadsHaveRunningChildren,
+  useThreadActions,
+} from "./useThreadActions";
 
 function failureToast(title: string, error: unknown) {
   toastManager.add(
@@ -385,7 +389,8 @@ export function useThreadActionMenu(input: {
           await exportThreadMarkdown(threadRef);
           return;
         case "archive": {
-          if (confirmThreadArchive) {
+          // Archiving a thread with running children asks about them instead.
+          if (confirmThreadArchive && !threadsHaveRunningChildren([threadRef], "archive")) {
             const confirmed = await settlePromise(() =>
               api.dialogs.confirm(t(msg('Archive thread "{title}"?'), { title: thread.title })),
             );

@@ -6,7 +6,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   backgroundTaskHoldsCompletion,
-  backgroundWorkHoldsCompletion,
+  isRunningChildThread,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
 import { t, tn } from "@t3tools/shared/i18n";
@@ -30,14 +30,6 @@ export const EMPTY_RUNNING_CHILD_INDEX: RunningChildIndex = new Map();
 export const EMPTY_RUNNING_CHILDREN: ReadonlyArray<RunningChildThread> = Object.freeze([]);
 export const EMPTY_HELD_CHILD_KEYS: ReadonlySet<string> = new Set();
 
-const ACTIVE_RUN_STATUSES: ReadonlySet<OrchestrationV2ThreadShell["status"]> = new Set([
-  "queued",
-  "preparing",
-  "starting",
-  "running",
-  "waiting",
-]);
-
 /**
  * The chat a thread was started from: its origin parent (delegator, launcher or forked run),
  * else its lineage parent or root, which is how subagents and side chats point back.
@@ -59,44 +51,6 @@ function childThreadParentRef(
   if (origin !== null) return origin;
   const lineageParent = thread.lineage.parentThreadId ?? thread.lineage.rootThreadId;
   return lineageParent === thread.id ? null : { environmentId, threadId: lineageParent };
-}
-
-/** A request the run stops for; auth refreshes resolve themselves and async questions do not block. */
-function blocksOnRequest(
-  thread: Pick<OrchestrationV2ThreadShell, "status" | "pendingRuntimeRequest">,
-): boolean {
-  const request = thread.pendingRuntimeRequest;
-  return (
-    request !== null &&
-    thread.status !== "failed" &&
-    request.kind !== "auth_refresh" &&
-    request.blocking !== false
-  );
-}
-
-/**
- * Work is still going: a run is active, it asks for an approval or an answer, or it waits on
- * background work it started. A subset of `isLiveSubagentShell`, so trimmed shells keep it.
- */
-function isRunningChildThread(
-  thread: Pick<
-    OrchestrationV2ThreadShell,
-    | "archivedAt"
-    | "deletedAt"
-    | "activityRunStatus"
-    | "status"
-    | "pendingRuntimeRequest"
-    | "pendingBackgroundTasks"
-  >,
-): boolean {
-  if (thread.archivedAt !== null || thread.deletedAt !== null) return false;
-  return (
-    (thread.activityRunStatus ?? null) !== null ||
-    ACTIVE_RUN_STATUSES.has(thread.status) ||
-    blocksOnRequest(thread) ||
-    (thread.status !== "failed" &&
-      backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []))
-  );
 }
 
 /** One environment's running children, keyed by their parent, which may live elsewhere. */
