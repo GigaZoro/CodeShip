@@ -69,6 +69,10 @@ export const servePeer = <E, R>(
     const bearers = yield* Ref.make<ReadonlyArray<string>>([]);
     const probes = yield* Ref.make(0);
     const renewalError = yield* Ref.make<AuthMcpTokenError["error"] | undefined>(undefined);
+    const contacts = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
+    const layerRecordContacts = Layer.mock(PeerLinks.PeerLinks)({
+      renewOnContact: (environmentId) => Ref.update(contacts, (seen) => [...seen, environmentId]),
+    });
     const layerEnvironment = Layer.succeed(ServerEnvironment.ServerEnvironment, {
       getEnvironmentId: Ref.get(descriptor).pipe(Effect.map((current) => current.environmentId)),
       getDescriptor: Ref.get(descriptor),
@@ -114,7 +118,11 @@ export const servePeer = <E, R>(
     );
     const layerRoutes = Layer.mergeAll(
       HttpApiBuilder.layer(PeerTestApi).pipe(
-        Layer.provide(McpOAuthHttp.layer.pipe(Layer.provide(McpOAuth.layer))),
+        Layer.provide(
+          McpOAuthHttp.layer.pipe(
+            Layer.provide(McpOAuth.layer.pipe(Layer.provide(layerRecordContacts))),
+          ),
+        ),
         Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
         Layer.provide(AuthHttp.layerAuthenticatedAuth),
       ),
@@ -126,7 +134,9 @@ export const servePeer = <E, R>(
             resolve: () => Effect.succeed(undefined),
           }),
         ),
-        Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+        Layer.provide(
+          McpOAuth.layerMcpClientAuthenticator.pipe(Layer.provide(layerRecordContacts)),
+        ),
         // Read tools check a calling thread; a linked environment calls with none.
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
       ),
@@ -156,6 +166,8 @@ export const servePeer = <E, R>(
       descriptor,
       bearers,
       renewalError,
+      /** The linked environments that called in or renewed here, in order, as a renewal trigger. */
+      contacts,
       /** How often its descriptor was asked for, as a probe of whether it answers. */
       probes,
       /** The sessions linking created there, which its Connections lists. */

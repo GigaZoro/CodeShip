@@ -550,10 +550,12 @@ export class EnvironmentAuth extends Context.Service<
     readonly authenticateMcpClient: (
       request: HttpServerRequest.HttpServerRequest,
     ) => Effect.Effect<McpClientSession, ServerAuthCredentialError | ServerAuthInternalError>;
-    readonly renewMcpClientSession: (
-      token: string,
-    ) => Effect.Effect<
-      SessionStore.IssuedSession & { readonly access: AuthMcpClientAccess },
+    readonly renewMcpClientSession: (token: string) => Effect.Effect<
+      SessionStore.IssuedSession & {
+        readonly access: AuthMcpClientAccess;
+        /** The environment the renewed link signs in from, when it declared one. */
+        readonly peerEnvironmentId?: EnvironmentId;
+      },
       ServerAuthCredentialError | ServerAuthInternalError
     >;
     readonly issueMcpClientSession: (input: {
@@ -1368,6 +1370,9 @@ export const make = Effect.gen(function* () {
       access: session.scopes.includes(AuthOrchestrationOperateScope)
         ? (session.runtimeModeCeiling ?? "approval-required")
         : "read-only",
+      ...(session.peerEnvironmentId === undefined
+        ? {}
+        : { peerEnvironmentId: session.peerEnvironmentId }),
     };
   });
 

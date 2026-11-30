@@ -34,6 +34,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import {
@@ -254,6 +255,7 @@ export const redirectForError = (error: McpOAuthRedirectError, issuer: string) =
 
 const make = Effect.gen(function* () {
   const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
+  const peerLinks = yield* PeerLinks.PeerLinks;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const crypto = yield* Crypto.Crypto;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -536,6 +538,10 @@ const make = Effect.gen(function* () {
           label: issued.client.label,
           access: issued.access,
         });
+        // A peer renewing its link here is up now, so the link back to it renews too.
+        if (issued.peerEnvironmentId !== undefined) {
+          yield* peerLinks.renewOnContact(issued.peerEnvironmentId);
+        }
         return {
           access_token: issued.token,
           token_type: "Bearer",
@@ -630,11 +636,18 @@ export const layerMcpClientAuthenticator = Layer.effect(
   Effect.gen(function* () {
     const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const environment = yield* ServerEnvironment.ServerEnvironment;
+    const peerLinks = yield* PeerLinks.PeerLinks;
     const environmentId = yield* environment.getEnvironmentId;
     return McpHttpServer.McpClientAuthenticator.of({
       authenticate: Effect.fn("McpHttpServer.McpClientAuthenticator.authenticate")(
         function (request) {
           return environmentAuth.authenticateMcpClient(request).pipe(
+            // A linked peer calling in is up now, so the link back to it renews while it is.
+            Effect.tap((client) =>
+              client.peerLink && client.peerEnvironmentId !== undefined
+                ? peerLinks.renewOnContact(client.peerEnvironmentId)
+                : Effect.void,
+            ),
             Effect.flatMap((client) =>
               Clock.currentTimeMillis.pipe(
                 Effect.map((issuedAt): McpInvocationContext.McpInvocationScope => ({

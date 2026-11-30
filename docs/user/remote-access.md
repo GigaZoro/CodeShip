@@ -404,10 +404,11 @@ machine** option as the dialog, and the agent is told whether the link back was 
   told to link this machine from there. The two links are separate: **Forget** and revoke each
   one on the machine that holds it.
 - Link credentials last 30 days and renew automatically while both machines run
-  a version that supports renewal and can reach each other in the last 10 days
-  before expiry. Renewal keeps the same access. Revoking the session on the
-  other machine still ends the link. If it expires, link again with a new
-  pairing code.
+  a version that supports renewal. A link renews whenever the other machine
+  answers or calls in during the last 20 days before expiry, so a machine that
+  is on for a few minutes once in that time keeps its link. Renewal keeps the
+  same access. Revoking the session on the other machine still ends the link.
+  If it expires, link again with a new pairing code.
 
 An agent can also hand a task to a linked machine with `delegate_task`: it runs
 there as an ordinary thread, in the project with the same repository (a fork's

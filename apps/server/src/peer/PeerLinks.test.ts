@@ -143,7 +143,7 @@ it.effect(
         }>`SELECT secret_name FROM peer_environment_links`;
         const token = yield* a.links.resolve(box.environmentId);
         const count = (yield* linkedSessions(b)).length;
-        yield* TestClock.adjust(Duration.days(19));
+        yield* TestClock.adjust(Duration.days(9));
         yield* a.links.renew(box.environmentId);
         expect(yield* a.links.get(box.environmentId)).toEqual(Option.some(original));
         expect((yield* linkedSessions(b)).length).toBe(count);
@@ -160,7 +160,7 @@ it.effect(
         const renewed = Option.getOrThrow(yield* a.links.get(box.environmentId));
         expect(renewed).toEqual({
           ...original,
-          expiresAt: DateTime.add(original.expiresAt, { days: 20 }),
+          expiresAt: DateTime.add(original.expiresAt, { days: 10 }),
         });
         const [after] = yield* a.sql<{
           secret_name: string;
@@ -211,22 +211,25 @@ it.effect("keeps older peers linked and explains how to enable automatic renewal
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+/** A secret store that reports each secret it removes, as a renewal does with the token it replaced. */
+const secretsReportingRemovals = (removed: Queue.Queue<string>) =>
+  Layer.effect(
+    ServerSecretStore.ServerSecretStore,
+    Effect.gen(function* () {
+      const store = yield* ServerSecretStore.ServerSecretStore;
+      return ServerSecretStore.ServerSecretStore.of({
+        ...store,
+        remove: (name) => store.remove(name).pipe(Effect.tap(() => Queue.offer(removed, name))),
+      });
+    }),
+  ).pipe(Layer.provide(ServerSecretStore.layer));
+
 it.effect("the scoped worker renews at startup and on its hourly tick", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const removed = yield* Queue.unbounded<string>();
-      const observingSecrets = Layer.effect(
-        ServerSecretStore.ServerSecretStore,
-        Effect.gen(function* () {
-          const store = yield* ServerSecretStore.ServerSecretStore;
-          return ServerSecretStore.ServerSecretStore.of({
-            ...store,
-            remove: (name) => store.remove(name).pipe(Effect.tap(() => Queue.offer(removed, name))),
-          });
-        }),
-      ).pipe(Layer.provide(ServerSecretStore.layer));
       const b = yield* serveB(box);
-      const a = yield* makeA(laptop, observingSecrets);
+      const a = yield* makeA(laptop, secretsReportingRemovals(removed));
       const pairing = yield* b.auth.issuePairingCredential();
       const original = yield* a.links.link({
         url: b.url,
@@ -246,6 +249,36 @@ it.effect("the scoped worker renews at startup and on its hourly tick", () =>
       );
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "a peer that answers for three minutes once in 34 days keeps its link without a pairing code",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const removed = yield* Queue.unbounded<string>();
+        const b = yield* serveB(box);
+        const a = yield* makeA(laptop, secretsReportingRemovals(removed));
+        yield* linkTo(a.links, b);
+        const reachable = (urls: ReadonlyArray<string>) =>
+          a.sql`UPDATE peer_environment_links SET urls_json = ${JSON.stringify(urls)}`;
+        // No hourly check runs while it is up: only its answer can renew the link.
+        yield* reachable(["http://127.0.0.1:1"]);
+        yield* TestClock.adjust(Duration.days(18));
+        expect((yield* a.links.list).map((link) => link.status)).toEqual(["unreachable"]);
+
+        yield* TestClock.adjust(Duration.days(1));
+        yield* reachable([b.url]);
+        expect((yield* a.links.list).map((link) => link.status)).toEqual(["reachable"]);
+        yield* Queue.take(removed);
+        yield* TestClock.adjust(Duration.minutes(3));
+        yield* reachable(["http://127.0.0.1:1"]);
+
+        yield* TestClock.adjust(Duration.days(15));
+        yield* reachable([b.url]);
+        expect(yield* probe(a)).toEqual({ caller: "T3.CodeShip · Laptop", modes: "auto/default" });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect(
@@ -275,57 +308,66 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("discards replacement secrets after a failed update or concurrent unlink", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const written = yield* Queue.unbounded<string>();
-      const pause = yield* Ref.make(false);
-      const resume = yield* Deferred.make<void>();
-      const observingSecrets = Layer.effect(
-        ServerSecretStore.ServerSecretStore,
-        Effect.gen(function* () {
-          const store = yield* ServerSecretStore.ServerSecretStore;
-          return ServerSecretStore.ServerSecretStore.of({
-            ...store,
-            set: (name, value) =>
-              store.set(name, value).pipe(
-                Effect.andThen(
-                  Effect.gen(function* () {
-                    yield* Queue.offer(written, name);
-                    if (yield* Ref.get(pause)) yield* Deferred.await(resume);
-                  }),
+it.effect(
+  "discards replacement secrets after a failed update or concurrent unlink, and renews once at a time",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const written = yield* Queue.unbounded<string>();
+        const pause = yield* Ref.make(false);
+        const resume = yield* Deferred.make<void>();
+        const observingSecrets = Layer.effect(
+          ServerSecretStore.ServerSecretStore,
+          Effect.gen(function* () {
+            const store = yield* ServerSecretStore.ServerSecretStore;
+            return ServerSecretStore.ServerSecretStore.of({
+              ...store,
+              set: (name, value) =>
+                store.set(name, value).pipe(
+                  Effect.andThen(
+                    Effect.gen(function* () {
+                      yield* Queue.offer(written, name);
+                      if (yield* Ref.get(pause)) yield* Deferred.await(resume);
+                    }),
+                  ),
                 ),
-              ),
-          });
-        }),
-      ).pipe(Layer.provide(ServerSecretStore.layer));
-      const b = yield* serveB(box);
-      const a = yield* makeA(laptop, observingSecrets);
-      const pairing = yield* b.auth.issuePairingCredential();
-      const original = yield* a.links.link({
-        url: b.url,
-        pairingCode: pairing.credential,
-        access: "auto",
-      });
-      const originalSecret = yield* Queue.take(written);
-      yield* TestClock.adjust(Duration.days(21));
-      yield* a.sql`CREATE TRIGGER refuse_renewal BEFORE UPDATE ON peer_environment_links BEGIN SELECT RAISE(FAIL, 'test storage failure'); END`;
-      expect((yield* a.links.renew(box.environmentId).pipe(Effect.flip)).reason).toBe("storage");
-      expect(yield* a.links.get(box.environmentId)).toEqual(Option.some(original));
-      expect(Option.isSome(yield* a.secrets.get(originalSecret))).toBe(true);
-      expect(yield* a.secrets.get(yield* Queue.take(written))).toEqual(Option.none());
-      yield* a.sql`DROP TRIGGER refuse_renewal`;
-      yield* Ref.set(pause, true);
-      const renewing = yield* a.links.renew(box.environmentId).pipe(Effect.forkChild);
-      const replacement = yield* Queue.take(written);
-      yield* a.links.unlink(box.environmentId);
-      yield* Deferred.succeed(resume, undefined);
-      yield* Fiber.join(renewing);
-      expect(yield* a.links.get(box.environmentId)).toEqual(Option.none());
-      expect(yield* a.secrets.get(replacement)).toEqual(Option.none());
-      expect(yield* a.secrets.get(originalSecret)).toEqual(Option.none());
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+            });
+          }),
+        ).pipe(Layer.provide(ServerSecretStore.layer));
+        const b = yield* serveB(box);
+        const a = yield* makeA(laptop, observingSecrets);
+        const pairing = yield* b.auth.issuePairingCredential();
+        const original = yield* a.links.link({
+          url: b.url,
+          pairingCode: pairing.credential,
+          access: "auto",
+        });
+        const originalSecret = yield* Queue.take(written);
+        yield* TestClock.adjust(Duration.days(21));
+        yield* a.sql`CREATE TRIGGER refuse_renewal BEFORE UPDATE ON peer_environment_links BEGIN SELECT RAISE(FAIL, 'test storage failure'); END`;
+        expect((yield* a.links.renew(box.environmentId).pipe(Effect.flip)).reason).toBe("storage");
+        expect(yield* a.links.get(box.environmentId)).toEqual(Option.some(original));
+        expect(Option.isSome(yield* a.secrets.get(originalSecret))).toBe(true);
+        expect(yield* a.secrets.get(yield* Queue.take(written))).toEqual(Option.none());
+        yield* a.sql`DROP TRIGGER refuse_renewal`;
+        yield* Effect.all([a.links.renew(box.environmentId), a.links.renew(box.environmentId)], {
+          concurrency: "unbounded",
+          discard: true,
+        });
+        yield* Queue.take(written);
+        expect(yield* Queue.size(written)).toBe(0);
+        yield* TestClock.adjust(Duration.days(11));
+        yield* Ref.set(pause, true);
+        const renewing = yield* a.links.renew(box.environmentId).pipe(Effect.forkChild);
+        const replacement = yield* Queue.take(written);
+        yield* a.links.unlink(box.environmentId);
+        yield* Deferred.succeed(resume, undefined);
+        yield* Fiber.join(renewing);
+        expect(yield* a.links.get(box.environmentId)).toEqual(Option.none());
+        expect(yield* a.secrets.get(replacement)).toEqual(Option.none());
+        expect(yield* a.secrets.get(originalSecret)).toEqual(Option.none());
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 /** Another environment on a socket of its own, answering as `descriptor`. */
@@ -371,6 +413,9 @@ it.effect("links with a pairing code, and the peer holds its agents to the limit
         yield* probe(a, { runtimeMode: "approval-required", interactionMode: "plan" }),
       ).toEqual({ caller: "T3.CodeShip · Laptop", modes: "approval-required/plan" });
       expect(yield* probe(a)).toEqual({ caller: "T3.CodeShip · Laptop", modes: "auto/default" });
+
+      // A linked environment calling in asks for its own link back to renew.
+      expect(new Set(yield* Ref.get(b.contacts))).toEqual(new Set([laptop.environmentId]));
 
       // A refusal keeps the peer's reason.
       const notFound = yield* probe(a, undefined, "refuse").pipe(Effect.flip);

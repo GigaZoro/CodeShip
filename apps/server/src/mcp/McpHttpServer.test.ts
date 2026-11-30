@@ -33,6 +33,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 
 import * as DeviceService from "../device/DeviceService.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
@@ -993,7 +994,11 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
       });
       yield* HttpRouter.serve(
         McpHttpServer.layerMcpTransport.pipe(
-          Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+          Layer.provide(
+            McpOAuth.layerMcpClientAuthenticator.pipe(
+              Layer.provide(Layer.mock(PeerLinks.PeerLinks)({ renewOnContact: () => Effect.void })),
+            ),
+          ),
           Layer.provide(ServerSettings.layerTest()),
         ),
         { disableListenLog: true, disableLogger: true },
