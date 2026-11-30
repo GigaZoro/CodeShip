@@ -1,3 +1,10 @@
+## 2026-11-30 — Running tools shimmer without repainting, and streamed text fades in faster
+
+- A running tool's label in the chat now uses the same light sweep as Thinking, which the GPU moves without repainting the text. The old label shine repainted the row on every step for as long as a tool stayed silent. Reduced motion keeps the row still, and calm status colours show its label at full contrast without the sweep.
+- Each new paragraph of a streaming answer now fades in over 180ms instead of 600ms, so the text no longer trails the words it shows. Reduced motion still shows it at once.
+- Paragraphs of an answer that has finished streaming no longer render again when the answer completes.
+- Maintainers: `node scripts/render-metrics.ts check` replays a 300-event agent turn (40 tools, commentary, a growing diff and the answer) with the other render scenarios, and fails when a scenario's React commits grow more than 15% over `apps/web/test/render-baseline.json`. Long tasks are recorded and only warn. CI's Test Web job runs it, and `vp run check:changed` runs it when web or client-runtime source or the harness changes.
+
 ## 2026-11-30 — Antigravity turns that wait on a timer no longer fail as stalled
 
 - When an Antigravity model sets one of its own timers (its `schedule` tool) and waits in the turn, T3.CodeShip now waits for the timer instead of aborting the turn after 10 silent minutes with "Antigravity model request stalled with no stream progress". A turn that stays silent for 10 minutes after its timer was due still counts as stalled and is retried once.

@@ -1899,15 +1899,7 @@ function knownHeadingIdsTaken(
   return headingIdsTakenBefore(known.map((block) => render(block, true).data.headingIds));
 }
 
-const MarkdownSource = memo(function MarkdownSource({
-  text,
-  offset,
-  headingIdsTaken,
-  remarkPlugins,
-  rehypePlugins,
-  shared,
-  cache,
-}: {
+interface MarkdownSourceProps {
   text: string;
   offset: number;
   /** Heading ids earlier blocks took, from `headingIdsTakenBefore`. */
@@ -1918,7 +1910,29 @@ const MarkdownSource = memo(function MarkdownSource({
   shared: boolean;
   /** The text will not change again; streamed text would only fill the cache with prefixes. */
   cache: boolean;
-}) {
+}
+
+// `cache` only decides whether a parse is stored, so a block that stops streaming keeps its render.
+function sameMarkdownSource(previous: MarkdownSourceProps, next: MarkdownSourceProps) {
+  return (
+    previous.text === next.text &&
+    previous.offset === next.offset &&
+    previous.headingIdsTaken === next.headingIdsTaken &&
+    previous.remarkPlugins === next.remarkPlugins &&
+    previous.rehypePlugins === next.rehypePlugins &&
+    previous.shared === next.shared
+  );
+}
+
+const MarkdownSource = memo(function MarkdownSource({
+  text,
+  offset,
+  headingIdsTaken,
+  remarkPlugins,
+  rehypePlugins,
+  shared,
+  cache,
+}: MarkdownSourceProps) {
   // Per-instance plugins, such as the incremental parser, set up their state on every render.
   const render = shared
     ? markdownRenderer(remarkPlugins, rehypePlugins)
@@ -1935,7 +1949,7 @@ const MarkdownSource = memo(function MarkdownSource({
     headingIds: headingIdRenames(data.headingIds, headingIdsTaken),
   };
   return <ChatMarkdownBlockContext value={block}>{element}</ChatMarkdownBlockContext>;
-});
+}, sameMarkdownSource);
 
 function ChatMarkdown({
   text,

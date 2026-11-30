@@ -573,41 +573,6 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   }
 }
 
-@keyframes live-tool-shine {
-  from {
-    background-position:
-      -4.5rem 0,
-      0 0;
-  }
-  to {
-    background-position:
-      calc(100% + 4.5rem) 0,
-      0 0;
-  }
-}
-
-/* Calm keeps the running tool's label static at full contrast; its icon marks it live. */
-@utility live-tool-shine {
-  :root[data-status-colors="calm"] & {
-    color: var(--contrast-foreground);
-  }
-  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-    :root:not([data-status-colors="calm"]) & {
-      color: transparent;
-      background-image:
-        linear-gradient(to right, transparent, var(--contrast-foreground), transparent),
-        linear-gradient(var(--contrast-secondary-label), var(--contrast-secondary-label));
-      background-size:
-        4.5rem 100%,
-        100% 100%;
-      background-repeat: no-repeat;
-      background-clip: text;
-      animation: live-tool-shine 2.2s steps(30) infinite;
-      animation-play-state: var(--visible-animation-state, paused);
-    }
-  }
-}
-
 @utility visible-animate-spin {
   animation: var(--animate-spin);
   animation-play-state: var(--visible-animation-state, paused);
@@ -2297,7 +2262,7 @@ code {
   .chat-markdown[data-streaming] > *,
   .chat-markdown[data-streaming] .chat-markdown-codeblock,
   .chat-markdown[data-streaming] .chat-markdown-mermaid {
-    transition: opacity 600ms ease-out;
+    transition: opacity 180ms ease-out;
 
     @starting-style {
       opacity: 0;

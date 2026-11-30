@@ -51,6 +51,7 @@ import {
   isTestInput,
   keepModuleCache,
   makeScopedTempDir,
+  movesRenderBudget,
   runSpawner,
   runSteps,
   noticingSleep,
@@ -99,6 +100,22 @@ function storedPasses(cache: string) {
 }
 
 describe("check:changed", () => {
+  it.each([
+    ["apps/web/src/components/chat/TimelineWorkGroupRows.tsx", true],
+    ["apps/web/src/components/sidebar/SidebarThreadRow.tsx", true],
+    ["apps/web/test/appScenarios.renders.tsx", true],
+    ["apps/web/vite.config.ts", true],
+    ["packages/client-runtime/src/state/threads.ts", true],
+    ["scripts/render-metrics.ts", true],
+    ["packages/contracts/src/orchestration.ts", true],
+    ["pnpm-lock.yaml", true],
+    ["apps/web/src/components/ChatMarkdown.browser.test.tsx", false],
+    ["scripts/render-metrics.test.ts", false],
+    ["apps/server/src/ws.ts", false],
+  ])("runs the render budget when %s changes: %s", (file, runs) => {
+    expect(movesRenderBudget(file)).toBe(runs);
+  });
+
   it("bounds the default concurrency by the scarcer of cores and available memory", () => {
     assert.strictEqual(defaultConcurrency(32, 128 * GiB), 16);
     assert.strictEqual(defaultConcurrency(32, 20 * GiB), 3);

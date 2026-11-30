@@ -296,7 +296,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_web != 'false' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -339,6 +339,11 @@ jobs:
 
       - name: Test
         run: vp run --filter @t3tools/web test
+
+      # Fails when a render scenario's React commits grow more than 15% over
+      # apps/web/test/render-baseline.json; long tasks only warn.
+      - name: Check render budget
+        run: node scripts/render-metrics.ts check
 
       # Browser tests run source modules; this boots the production chunk graph.
       - name: Boot the built web client

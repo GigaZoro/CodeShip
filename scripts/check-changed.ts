@@ -1128,8 +1128,14 @@ export const ignoredInputs = Effect.fn("checkChanged.ignoredInputs")(function* (
 });
 // Directories `scripts/i18n-catalog.ts` reads messages from.
 const TRANSLATED_SOURCE = /^(apps\/(web|mobile|desktop)|packages\/(client-runtime|shared))\/src\//;
+// The render scenarios mount most of the web client, so any of its source or the harness can move a budget.
+const RENDER_BUDGET_SECONDS = 600;
+const RENDER_BUDGET_INPUT =
+  /^(apps\/web\/(src|test)\/|packages\/(client-runtime|contracts|shared)\/src\/|apps\/web\/(vite\.config\.ts|package\.json)$|pnpm-lock\.yaml$|scripts\/render-metrics\.ts$)/;
 const TEST = /\.test(?:-d)?\.[cm]?[jt]sx?$/;
 const TYPE_TEST = /\.test-d\.[cm]?tsx?$/;
+export const movesRenderBudget = (file: string) =>
+  RENDER_BUDGET_INPUT.test(file) && !TEST.test(file);
 const TYPE_ASSERTION = /\b(?:expectTypeOf|assertType)\b/;
 
 // Git can spell a file, its directory and the tests beside it in different cases or Unicode forms.
@@ -2891,6 +2897,17 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       command(`typecheck ${name}`, ["run", "--cache", "--filter", name, "typecheck"]),
     ),
     ...(vitestTests.length > 0 ? [testStep] : []),
+    // CI's Test Web job runs the same check; the fork's CI skips it, so the gate runs it here too.
+    ...(files.some(movesRenderBudget)
+      ? [
+          {
+            ...command("render budget", ["exec", "node", "scripts/render-metrics.ts", "check"]),
+            serial: true,
+            slowTest: true,
+            timeoutSeconds: explicitTimeout ? timeoutSeconds : RENDER_BUDGET_SECONDS,
+          },
+        ]
+      : []),
     // node --test runs each file in its own process, so the step holds a slot for each it runs at once.
     ...batched(nodeTests, (batch, part) => ({
       name: `node --test (${batch.length} files)${part}`,
