@@ -262,6 +262,8 @@ export function backgroundWorkNowItem(input: {
             ? tx("Waiting · {task}", { task: only.label })
             : tx("Running · {task}", { task: only.label })}
         </>
+      ) : only ? (
+        presentation.title
       ) : presentation.waiting ? (
         <HeldWorkHeadline
           items={presentation.items.filter((item) => heldTaskIds.has(item.taskId))}

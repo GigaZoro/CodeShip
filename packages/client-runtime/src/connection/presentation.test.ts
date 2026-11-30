@@ -14,6 +14,7 @@ import {
   type SupervisorConnectionState,
 } from "./model.ts";
 import {
+  connectionShowsLastKnownState,
   distinctEnvironmentLabels,
   environmentMcpUrl,
   presentConnectionState,
@@ -180,6 +181,24 @@ describe("connection presentation", () => {
       phase: "available",
       error: null,
       traceId: null,
+    });
+  });
+
+  it("reads a machine as offline only while the user keeps it switched on", () => {
+    const at = (isEnabled: boolean, connectionState: "available" | "offline" | "connected") =>
+      connectionShowsLastKnownState({ isEnabled, connectionState });
+    expect({
+      none: connectionShowsLastKnownState(null),
+      switchedOff: at(false, "available"),
+      switchedOffOffline: at(false, "offline"),
+      offline: at(true, "offline"),
+      connected: at(true, "connected"),
+    }).toEqual({
+      none: false,
+      switchedOff: false,
+      switchedOffOffline: false,
+      offline: true,
+      connected: false,
     });
   });
 });

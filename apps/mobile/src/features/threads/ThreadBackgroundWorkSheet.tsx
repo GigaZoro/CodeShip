@@ -55,15 +55,16 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
   );
   const presentation = presentPendingBackgroundWork(thread?.pendingBackgroundTasks ?? []);
   const subagents = useThreadTurnSubagents(target)?.subagents ?? [];
-  // Older servers name the remote child on the subagent record only.
-  const remoteOf = (item: PendingBackgroundWorkItem) =>
-    itemRemote(item, pendingTaskSubagent(item, subagents));
   const heldItems = previewHeldBackgroundWork(thread?.pendingBackgroundTasks ?? [], Infinity).held;
-  const heldRemotes = heldItems.map((item) => ({ remote: remoteOf(item) }));
-  const headlineEnvironmentId = heldRemotes[0]?.remote?.environmentId ?? null;
+  const firstRemoteId = heldItems[0]?.remote?.environmentId;
+  const headlineEnvironmentId =
+    firstRemoteId !== undefined &&
+    heldItems.every((item) => item.remote?.environmentId === firstRemoteId)
+      ? firstRemoteId
+      : null;
   const headlineMachine = useWorkspaceEnvironment(headlineEnvironmentId);
   const title =
-    offlineWorkHeadline(heldRemotes, (environmentId) =>
+    offlineWorkHeadline(heldItems, (environmentId) =>
       environmentId === headlineEnvironmentId
         ? connectionShowsLastKnownState(headlineMachine)
         : false,
@@ -94,7 +95,7 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
             item={item}
             environmentId={target.environmentId}
             subagent={pendingTaskSubagent(item, subagents)}
-            remote={remoteOf(item)}
+            remote={item.remote}
             onOpen={openThread}
           />
         ))
@@ -150,21 +151,6 @@ function BackgroundWorkElapsed(props: { readonly startedAtMs: number }) {
 
 type BackgroundWorkRemote = NonNullable<PendingBackgroundWorkItem["remote"]>;
 
-function itemRemote(
-  item: PendingBackgroundWorkItem,
-  subagent: OrchestrationV2Subagent | undefined,
-): BackgroundWorkRemote | undefined {
-  if (item.remote !== undefined) return item.remote;
-  const remoteChild = subagent?.remoteChild;
-  return remoteChild === undefined
-    ? undefined
-    : {
-        environmentId: remoteChild.environmentId,
-        threadId: remoteChild.threadId,
-        label: remoteChild.label,
-      };
-}
-
 /** The row's subtitle: its kind and what the child needs; a streaming child re-renders only this. */
 function BackgroundWorkSubtitle(props: {
   readonly item: PendingBackgroundWorkItem;
@@ -179,14 +165,19 @@ function BackgroundWorkSubtitle(props: {
       : props.childThreadId !== undefined
         ? scopeThreadRef(props.environmentId, props.childThreadId)
         : null;
-  const child = useThreadShell(childRef);
+  const shell = useThreadShell(childRef);
   const remoteMachine = useWorkspaceEnvironment(remote?.environmentId ?? null);
-  const parentMachine = useWorkspaceEnvironment(remote === undefined ? props.environmentId : null);
-  // A local child read from an unreachable machine is last-known, so its quiet is not a stall.
-  const parentUnreachable =
-    parentMachine !== null &&
-    machineShowsLastKnownState(machineAvailability(parentMachine.connectionState));
-  const stalled = useThreadStall(parentUnreachable ? null : child) !== null;
+  const parentMachine = useWorkspaceEnvironment(
+    remote === undefined && childRef !== null ? props.environmentId : null,
+  );
+  // A shell read from an unreachable or switched-off machine is last-known: its quiet is no
+  // stall and its approvals or failure may be gone.
+  const childMachine = remote === undefined ? parentMachine : remoteMachine;
+  const frozen =
+    childMachine !== null &&
+    machineShowsLastKnownState(machineAvailability(childMachine.connectionState));
+  const child = frozen ? null : shell;
+  const stalled = useThreadStall(child) !== null;
   const state = heldWorkItemState({
     remoteOffline: connectionShowsLastKnownState(remoteMachine),
     child,

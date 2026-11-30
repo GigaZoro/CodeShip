@@ -38,7 +38,11 @@ function StateLabel(props: StateTextProps & { readonly label: string | null }) {
 function RemoteHeldWorkState(props: StateTextProps & { readonly remote: HeldWorkRemote }) {
   const { remote } = props;
   const machine = useEnvironmentConnectionSummary(remote.environmentId);
-  const child = useThreadShell(scopeThreadRef(remote.environmentId, remote.threadId));
+  const shell = useThreadShell(scopeThreadRef(remote.environmentId, remote.threadId));
+  // A shell read from an unreachable or switched-off machine is last-known, so it says nothing.
+  const frozen =
+    machine !== null && machineShowsLastKnownState(machineAvailability(machine.connectionState));
+  const child = frozen ? null : shell;
   const stalled = useThreadStall(child) !== null;
   const state = heldWorkItemState({
     remoteOffline: connectionShowsLastKnownState(machine),
