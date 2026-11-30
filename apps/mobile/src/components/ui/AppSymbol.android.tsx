@@ -48,6 +48,7 @@ import IconTag from "@tabler/icons-react-native/IconTag";
 import IconTicket from "@tabler/icons-react-native/IconTicket";
 import IconClock from "@tabler/icons-react-native/IconClock";
 import IconClipboard from "@tabler/icons-react-native/IconClipboard";
+import IconCornerDownRight from "@tabler/icons-react-native/IconCornerDownRight";
 import IconCurrencyDollar from "@tabler/icons-react-native/IconCurrencyDollar";
 import IconHandStop from "@tabler/icons-react-native/IconHandStop";
 import IconBug from "@tabler/icons-react-native/IconBug";
@@ -168,6 +169,7 @@ const ANDROID_ICON_BY_SF_SYMBOL = {
   "arrow.triangle.merge": IconGitMerge,
   "arrow.triangle.pull": IconGitPullRequest,
   "square.3.layers.3d": IconStack2,
+  "arrow.turn.down.right": IconCornerDownRight,
   "arrow.turn.left.up": IconArrowBackUp,
   "arrow.up": IconArrowUp,
   "arrow.up.circle": IconArrowUpCircle,

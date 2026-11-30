@@ -5,7 +5,13 @@ import { ApiCreditRows } from "./ApiCredits";
 
 it("distinguishes unlinked plans from spent credits and exposes loading, retry, and empty states", async () => {
   const onRefresh = vi.fn();
-  const props = { label: "Desk", onRefresh, loading: false, error: false };
+  const props = {
+    label: "Desk",
+    onRefresh,
+    loading: false,
+    error: false,
+    now: Date.parse("2026-11-20T00:00:00.000Z"),
+  };
   const rows: ReadonlyArray<ApiCreditUsageRow> = [
     {
       planInstanceId: ProviderInstanceId.make("personal"),
@@ -51,9 +57,8 @@ it("distinguishes unlinked plans from spent credits and exposes loading, retry, 
     .element(screen.getByText("Add a Claude subscription account", { exact: false }))
     .toBeVisible();
   await screen.rerender(<ApiCreditRows {...props} rows={rows} />);
-  await expect.element(screen.getByText("Not linked", { exact: true })).toBeVisible();
-  await expect.element(screen.getByText("Spent", { exact: true })).toBeVisible();
-  await screen.getByText("Claim and link API credits", { exact: true }).click();
+  await expect.element(screen.getByText("Spent · $50.00 grant", { exact: true })).toBeVisible();
+  await screen.getByText("Not linked: Personal plan (up to $100.00)", { exact: true }).click();
   await expect
     .element(screen.getByText("Link an Anthropic Console organization", { exact: false }))
     .toBeVisible();

@@ -155,9 +155,13 @@ const toJson = Schema.encodeSync(UnknownJson);
 
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
 
+/** Removed settings older machines may still share; kept, they would be passed on forever. */
+const RETIRED_SHARED_SETTING_KEYS: ReadonlySet<string> = new Set(["finalReviewByDefault"]);
+
 /** A setting this build keeps to one machine: never taken from another, nor passed on. */
 const isMachineOnlySettingKey = (key: string) =>
-  !isMachineSharedSettingKey(key) && Object.hasOwn(ServerSettings.fields, key);
+  RETIRED_SHARED_SETTING_KEYS.has(key) ||
+  (!isMachineSharedSettingKey(key) && Object.hasOwn(ServerSettings.fields, key));
 
 /**
  * Settings about the accounts themselves. Like an account, a machine that follows shares every

@@ -131,6 +131,8 @@ function UsageScreen(props: {
   const headerOnly = use(NativeWorkspaceTabActivityContext)?.headerOnly === true;
   const advanceWindow = isFocused && foreground && !showingLimits && !headerOnly;
   const now = useUsageNow(advanceWindow);
+  // Credit expiry countdowns tick on every tab, unlike the usage window.
+  const creditsNow = useUsageNow(isFocused && foreground);
   const window = makeWindow(windowDays, new Date(now), resolution);
   const [selectedEnvironmentIds, setSelectedEnvironmentIds] =
     useState<ReadonlySet<EnvironmentId> | null>(null);
@@ -326,6 +328,7 @@ function UsageScreen(props: {
                   key={environment.environmentId}
                   environmentId={environment.environmentId}
                   label={environment.label}
+                  now={creditsNow}
                 />
               ))}
             <Animated.View

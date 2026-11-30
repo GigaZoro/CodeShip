@@ -17,6 +17,7 @@ import {
 import {
   createContext,
   use,
+  useCallback,
   useEffect,
   useEffectEvent,
   useRef,
@@ -59,6 +60,8 @@ import { useDelayedStatus } from "../../lib/useDelayedStatus";
 import { connectionRetryLabel } from "./floating-working-status";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useThreadShell } from "../../state/entities";
+import { useChatOrigin } from "./use-chat-origin";
+import { useOpenLinkedThread } from "./useOpenLinkedThread";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { connectionTone } from "../connection/connectionTone";
 import { runtimeConnectionErrorText } from "../connection/environmentStatusText";
@@ -564,6 +567,17 @@ function ThreadRouteContent(
       : scopeThreadRef(delegatedFrom.environmentId, delegatedFrom.threadId);
   // The title it had at delegation, until this client sees the parent itself.
   const delegatedFromThread = useThreadShell(delegatedFromRef);
+  const chatOrigin = useChatOrigin(selectedThread);
+  const chatParentRef = chatOrigin.parentRef;
+  const openLinkedThread = useOpenLinkedThread();
+  const parentEnvironmentId = chatParentRef?.environmentId ?? null;
+  const parentThreadId = chatParentRef?.threadId ?? null;
+  // Keyed on the parent so the header's prop stays stable across unrelated renders.
+  const onOpenParent = useCallback(() => {
+    if (parentEnvironmentId !== null && parentThreadId !== null) {
+      openLinkedThread({ environmentId: parentEnvironmentId, threadId: parentThreadId });
+    }
+  }, [openLinkedThread, parentEnvironmentId, parentThreadId]);
   const headerSubtitle = [
     selectedThreadProject?.title ?? null,
     selectedEnvironmentConnection?.environmentLabel ?? null,
@@ -572,7 +586,7 @@ function ThreadRouteContent(
       ? t("Subagent of {title}", { title: delegatedFromThread?.title ?? delegatedFrom.title })
       : selectedThread?.linkOrigin
         ? t("From {label}", { label: selectedThread.linkOrigin.label })
-        : null,
+        : chatOrigin.text,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -1174,6 +1188,7 @@ function ThreadRouteContent(
               onOpenFilesInspector={handleOpenFilesInspector}
               onReturnToThread={props.onReturnToThread}
               pin={threadPin}
+              {...(chatParentRef === null ? {} : { onOpenParent })}
               {...((selectedThreadDetail?.thread.starredMessageIds?.length ?? 0) > 0
                 ? { onOpenStarred: () => setStarredSheetKey(threadKey) }
                 : {})}

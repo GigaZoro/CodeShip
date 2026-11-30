@@ -1,7 +1,6 @@
 import { t, msg, type Message } from "~/i18n";
 import {
   hasUnseenCompletion,
-  isFailedThreadHoldingWork,
   isThreadWaitingOnWork,
   threadWaitingOnCount,
   resolveThreadStatus,
@@ -642,6 +641,7 @@ export function applySidebarThreadDrop<
     | "snoozedAt"
     | "snoozedUntil"
     | "settledAt"
+    | "settledReason"
     | "settledOverride"
     | "unsettledAt"
   >,
@@ -656,11 +656,18 @@ export function applySidebarThreadDrop<
       activeOrderKey: null,
       settledOverride: "settled",
       settledAt: wasSettled ? (thread.settledAt ?? now) : now,
+      settledReason: wasSettled ? thread.settledReason : "user",
       unsettledAt: null,
     };
   }
   const resumed = wasSettled
-    ? { ...awake, settledOverride: "active" as const, settledAt: null, unsettledAt: now }
+    ? {
+        ...awake,
+        settledOverride: "active" as const,
+        settledAt: null,
+        settledReason: null,
+        unsettledAt: now,
+      }
     : awake;
   return {
     ...resumed,
@@ -1726,7 +1733,8 @@ export function resolveThreadStatusPill(input: {
   if (hasUnseenRunFailure(thread)) {
     return statusPill(thread.runtime?.lastErrorClass === "usage_limit" ? "limited" : "failed");
   }
-  if (isFailedThreadHoldingWork(thread)) {
+  // Only a failed or usage-limited run still holds work here; once its failure was seen, the work shows.
+  if (threadWaitingOnCount(thread) > 0) {
     return { ...statusPill("waiting"), waitingOn: threadWaitingOnCount(thread) };
   }
   const hasPlanReadyPrompt =

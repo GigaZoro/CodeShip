@@ -4433,4 +4433,232 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
       }
     }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
+
+  it.effect(
+    "AB#7422: delivers <t3_auto_mode> on turn 1, preserves native slash commands, updates mid-thread, and re-delivers after session restore",
+    () =>
+      Effect.gen(function* () {
+        const fsService = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const workspace = yield* fsService.makeTempDirectoryScoped({
+          prefix: "t3-antigravity-auto-brief-",
+        });
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const crypto = yield* SecureRandom.SecureRandom;
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        const instanceId = ProviderInstanceId.make("antigravity_auto_brief");
+        const threadId = ThreadId.make("thread-antigravity-auto-brief");
+        const capturedPrompts: Array<
+          ReadonlyArray<{ readonly type: string; readonly text?: string }>
+        > = [];
+        const selfInvocation = yield* resolveSelfInvocation();
+        const makeTestAdapter = () =>
+          makeAntigravityAdapterV2({
+            instanceId,
+            selfInvocation,
+            makeRuntime: (input) =>
+              makeAntigravityAcpRuntime({
+                ...input,
+                childProcessSpawner,
+                spawn: {
+                  command: process.execPath,
+                  args: [mockAgentPath],
+                  cwd: input.cwd,
+                  env: { T3_ACP_ANTIGRAVITY: "1" },
+                },
+              }).pipe(
+                Effect.provideService(SecureRandom.SecureRandom, crypto),
+                Effect.map((runtime): RuntimeService => ({
+                  ...runtime,
+                  prompt: (request) =>
+                    Effect.sync(() => {
+                      capturedPrompts.push(
+                        request.prompt.map((block) =>
+                          block.type === "text"
+                            ? { type: block.type, text: block.text }
+                            : { type: block.type },
+                        ),
+                      );
+                      return {
+                        stopReason: "end_turn" as const,
+                        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+                      };
+                    }),
+                })),
+              ),
+            withProcess: (_stop, task) => task,
+            defaultModel: Effect.undefined,
+          });
+
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const modelSelection = {
+          instanceId,
+          model: "gemini-test-low",
+          autoAccount: true,
+        } as const;
+        const now = yield* DateTime.now;
+        const makeTurnInput = (
+          ordinal: number,
+          text: string,
+          autoModeInstructions: string | undefined,
+          providerThread: Effect.Success<
+            ReturnType<ProviderAdapter.ProviderAdapterV2SessionRuntime["ensureThread"]>
+          >,
+        ) => ({
+          appThread: {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            id: threadId,
+            projectId: ProjectId.make("project-antigravity-auto-brief"),
+            title: "Antigravity Auto brief test",
+            providerInstanceId: instanceId,
+            modelSelection,
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            branch: null,
+            worktreePath: workspace,
+            activeProviderThreadId: providerThread.id,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          threadId,
+          runId: RunId.make(`run-auto-brief-${ordinal}`),
+          runOrdinal: ordinal,
+          providerTurnOrdinal: ordinal,
+          attemptId: RunAttemptId.make(`attempt-auto-brief-${ordinal}`),
+          rootNodeId: NodeId.make(`node-auto-brief-${ordinal}`),
+          providerThread,
+          message: {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            messageId: MessageId.make(`message-auto-brief-${ordinal}`),
+            text,
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+          ...(autoModeInstructions === undefined ? {} : { autoModeInstructions }),
+        });
+
+        const runAndAwait = (
+          session: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+          turnInput: Parameters<ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"]>[0],
+        ) =>
+          Effect.gen(function* () {
+            const eventsFiber = yield* session.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runCollect,
+              Effect.forkScoped,
+            );
+            yield* session.startTurn(turnInput);
+            const events = Array.from(yield* Fiber.join(eventsFiber));
+            const terminal = events.findLast((event) => event.type === "turn.terminal");
+            assert.isDefined(terminal);
+            if (terminal?.type === "turn.terminal") {
+              assert.equal(terminal.status, "completed");
+            }
+          });
+
+        const adapter1 = yield* makeTestAdapter();
+        const session1 = yield* adapter1.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-auto-brief-1"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread1 = yield* session1.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        // Turn 1: delivers <t3_code_instructions> and <t3_auto_mode>.
+        yield* runAndAwait(
+          session1,
+          makeTurnInput(
+            1,
+            "Implement the feature",
+            "Auto: coordinate as Gemini 4 Neon v1.",
+            providerThread1,
+          ),
+        );
+        // Turn 2: native slash command stays verbatim without instruction tags.
+        // Not /compact: a completed compaction resends every instruction block next turn.
+        yield* runAndAwait(
+          session1,
+          makeTurnInput(2, "/review", "Auto: coordinate as Gemini 4 Neon v1.", providerThread1),
+        );
+        // Turn 3: mid-thread Auto brief update delivers only the updated <t3_auto_mode> block.
+        yield* runAndAwait(
+          session1,
+          makeTurnInput(
+            3,
+            "Now get a peer review",
+            "Auto: coordinate as Gemini 4 Neon v2.",
+            providerThread1,
+          ),
+        );
+
+        // Turn 4: after session restore (fresh adapter/session), re-delivers both instruction blocks.
+        const adapter2 = yield* makeTestAdapter();
+        const session2 = yield* adapter2.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-auto-brief-2"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread2 = yield* session2.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runAndAwait(
+          session2,
+          makeTurnInput(
+            4,
+            "Continue after restore",
+            "Auto: coordinate as Gemini 4 Neon v2.",
+            providerThread2,
+          ),
+        );
+
+        assert.equal(capturedPrompts.length, 4);
+        const turn1Text = capturedPrompts[0]?.[0]?.text ?? "";
+        assert.include(turn1Text, "<t3_code_instructions>");
+        assert.include(turn1Text, "<t3_auto_mode>");
+        assert.include(turn1Text, "Auto: coordinate as Gemini 4 Neon v1.");
+        assert.include(turn1Text, "Implement the feature");
+
+        const turn2Text = capturedPrompts[1]?.[0]?.text ?? "";
+        assert.equal(turn2Text, "/review");
+        assert.notInclude(turn2Text, "<t3_auto_mode>");
+        assert.notInclude(turn2Text, "<t3_code_instructions>");
+
+        const turn3Text = capturedPrompts[2]?.[0]?.text ?? "";
+        assert.notInclude(turn3Text, "<t3_code_instructions>");
+        assert.include(turn3Text, "<t3_auto_mode>");
+        assert.include(turn3Text, "Auto: coordinate as Gemini 4 Neon v2.");
+        assert.include(turn3Text, "Now get a peer review");
+
+        const turn4Text = capturedPrompts[3]?.[0]?.text ?? "";
+        assert.include(turn4Text, "<t3_code_instructions>");
+        assert.include(turn4Text, "<t3_auto_mode>");
+        assert.include(turn4Text, "Auto: coordinate as Gemini 4 Neon v2.");
+        assert.include(turn4Text, "Continue after restore");
+      }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
 });

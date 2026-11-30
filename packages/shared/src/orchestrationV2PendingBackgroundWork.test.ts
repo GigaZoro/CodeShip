@@ -413,6 +413,36 @@ describe("derivePendingBackgroundWork kinds", () => {
     ]);
   });
 
+  it("names the linked environment a delegated task runs in", () => {
+    const tasks = derivePendingBackgroundWork({
+      latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
+      providerThreads: [],
+      turnItems: [
+        {
+          id: "item-remote" as never,
+          type: "subagent",
+          status: "running",
+          title: "Build on the Mac",
+          nativeItemRef: { nativeId: "remote" },
+          childThreadId: null,
+          remoteChild: {
+            environmentId: "env-mac" as never,
+            threadId: "thread-there" as never,
+            label: "Mac mini",
+          },
+        },
+      ],
+    });
+    expect(tasks).toEqual([
+      {
+        taskId: "remote",
+        description: "Build on the Mac",
+        kind: "subagent",
+        remoteChild: { environmentId: "env-mac", threadId: "thread-there", label: "Mac mini" },
+      },
+    ]);
+  });
+
   describe("pull request watches", () => {
     const watch = {
       startedAt: "2026-10-05T00:00:00.000Z",

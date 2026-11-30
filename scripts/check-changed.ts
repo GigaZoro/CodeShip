@@ -85,6 +85,7 @@ import {
   countServerTestGroups,
   gitEnvironment,
   gitPaths,
+  hostUncachedTests,
   installFingerprint,
   isFileAt,
   isReferenceRepoPath,
@@ -781,9 +782,27 @@ const CacheEntry = Schema.fromJsonString(
 );
 const decodeCacheEntry = Schema.decodeEffect(CacheEntry);
 const encodeCacheEntry = Schema.encodeEffect(CacheEntry);
+const FailedStep = Schema.Struct({
+  name: Schema.String,
+  outcome: Schema.Literals(["FAIL", "TIMEOUT"]),
+});
+type FailedStep = typeof FailedStep.Type;
 const encodeCheckMetrics = Schema.encodeEffect(
-  Schema.fromJsonString(Schema.Struct({ schema: Schema.Number, slotWaitMs: Schema.Number })),
+  Schema.fromJsonString(
+    Schema.Struct({
+      schema: Schema.Number,
+      slotWaitMs: Schema.Number,
+      failedSteps: Schema.Array(FailedStep),
+    }),
+  ),
 );
+// The landing turn backs off a commit whose steps failed, so it learns which ones did.
+const failedStepsOf = (
+  results: ReadonlyArray<{ readonly name: string; readonly outcome: Outcome }>,
+): Array<FailedStep> =>
+  results.flatMap(({ name, outcome }) =>
+    outcome === "FAIL" || outcome === "TIMEOUT" ? [{ name, outcome }] : [],
+  );
 const TestRequest = Schema.Struct({
   files: Schema.Array(Schema.String),
   groupSize: Schema.Number,
@@ -813,14 +832,7 @@ const decodeTestSummary = Schema.decodeEffect(
   ),
 );
 const decodeRootPackageJson = Schema.decodeEffect(
-  Schema.fromJsonString(
-    Schema.Struct({
-      scripts: Schema.Struct({
-        "knip:check:files": Schema.String,
-        "knip:check:exports": Schema.String,
-      }),
-    }),
-  ),
+  Schema.fromJsonString(Schema.Struct({ scripts: Schema.Struct({ "knip:check": Schema.String }) })),
 );
 
 const collectBytes = (stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>) =>
@@ -1515,6 +1527,32 @@ export const uncachedTests = [
   "scripts/lib/cached-tests.test.ts",
 ];
 
+const REGULAR_GIT_FILE_MODES = new Set(["100644", "100755"]);
+
+/** Parses `git ls-tree -r -z` records into all listed paths and regular-file paths. */
+export const parseTreeEntries = (entries: ReadonlyArray<string>) => {
+  const files = new Set<string>();
+  const regularFiles = new Set<string>();
+  for (const entry of entries) {
+    const tab = entry.indexOf("\t");
+    if (tab === -1) continue;
+    const space = entry.indexOf(" ");
+    const mode = space === -1 || space > tab ? "" : entry.slice(0, space);
+    const file = entry.slice(tab + 1);
+    if (!file) continue;
+    files.add(file);
+    if (REGULAR_GIT_FILE_MODES.has(mode)) regularFiles.add(file);
+  }
+  return { files, regularFiles };
+};
+
+/** Entries from an uncached test list that are not regular files listed by Git and on disk. */
+export const invalidUncachedTests = (
+  entries: ReadonlyArray<string>,
+  regularFiles: ReadonlySet<string>,
+  isRegularFileOnDisk: (file: string) => boolean,
+) => entries.filter((file) => !regularFiles.has(file) || !isRegularFileOnDisk(file));
+
 // Output is piped, so keep the colors a terminal would get, and only those: on Windows the color
 // libraries color piped output too, and a test group that runs uncached logs those codes raw. Node
 // ignores NO_COLOR, warning in every tool, while a FORCE_COLOR the check inherited is set.
@@ -2129,6 +2167,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   metrics: {
     readonly onSlotWaitMs: (ms: number) => void;
     readonly slotWaitMs: () => number;
+    readonly onFailedSteps: (steps: ReadonlyArray<FailedStep>) => void;
   },
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -2208,6 +2247,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         onSlotWaitMs: metrics.onSlotWaitMs,
       },
     );
+    metrics.onFailedSteps(failedStepsOf(results));
     const waitedMs = metrics.slotWaitMs();
     yield* Console.log(
       [
@@ -2280,7 +2320,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     return yield* recordPassForPush;
   }
   yield* Console.log(`check:changed: ${files.length} files since ${base.slice(0, 12)} (${ref})`);
-  const workspaceFiles = new Set(yield* paths("ls-tree", "-r", "--name-only", tree));
+  const { files: workspaceFiles, regularFiles: regularWorkspaceFiles } = parseTreeEntries(
+    yield* paths("ls-tree", "-r", tree),
+  );
   // Where core.ignoreCase is on for a disk that tells case apart, Git can record a name the disk
   // does not hold, whose checks would then find nothing.
   const requireOnDisk = Effect.fn("checkChanged.requireOnDisk")(function* (
@@ -2302,6 +2344,22 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
   });
   yield* requireOnDisk(files);
+  const invalidUncached = yield* Effect.try({
+    try: () =>
+      invalidUncachedTests(
+        [...new Set([...uncachedTests, ...hostUncachedTests])],
+        regularWorkspaceFiles,
+        (file) => unlessAbsent(() => NodeFS.lstatSync(inRoot(file)))?.isFile() === true,
+      ),
+    catch: (cause) => `check:changed cannot read the working tree: ${String(cause)}`,
+  });
+  if (invalidUncached.length > 0) {
+    return yield* Effect.fail(
+      `check:changed: uncached test list names entries that are not regular files Git lists: ${invalidUncached.join(", ")}. ` +
+        "Update uncachedTests in scripts/check-changed.ts or " +
+        "hostUncachedTests in scripts/lib/cached-tests.ts when a listed test is renamed or removed.",
+    );
+  }
 
   const vp = (
     args: ReadonlyArray<string>,
@@ -2610,21 +2668,20 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const runKnip = files.some(
     (file) => CODE.test(file) || path.basename(file) === "package.json" || file === "knip.jsonc",
   );
-  // CI runs knip:check as a task that depends on one script per pass. The passes
-  // do not depend on each other, so they run side by side here.
+  // CI runs knip:check as one script of `vp run <task> && vp run <task>` passes, each a
+  // cached task in vite.config.ts. The passes do not depend on each other, so they run side by
+  // side here.
   const rootPackage = yield* fs
     .readFileString(inRoot("package.json"))
     .pipe(Effect.flatMap(decodeRootPackageJson), Effect.orDie);
+  const knipCheck = rootPackage.scripts["knip:check"];
   const knipPasses: Array<Array<string>> = [];
-  for (const command of [
-    rootPackage.scripts["knip:check:files"],
-    rootPackage.scripts["knip:check:exports"],
-  ]) {
-    const [bin, ...args] = command.trim().split(/\s+/);
-    if (bin !== "knip" || /["'$\\|;&<>]/.test(command)) {
+  for (const command of knipCheck.split(" && ")) {
+    const task = /^vp run ([\w:-]+)$/.exec(command.trim())?.[1];
+    if (task === undefined) {
       return yield* Effect.fail(`check:changed cannot split knip:check: ${command}`);
     }
-    knipPasses.push(["exec", "knip", ...args]);
+    knipPasses.push(["run", task]);
   }
 
   // A version bump can leave a patch unused, causing pnpm to reject the install
@@ -2826,7 +2883,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     command("release notes", ["exec", "node", ".github/scripts/release-notes.cjs", "check", base]),
     ...(runPatchCheck ? [{ name: "unused patches", run: () => checkPatches }] : []),
     // The web and mobile builds stop on a shipped package without a license notice. Notices come
-    // from installed packages and files the license config names anywhere, so this always runs.
+    // from installed packages and files the license config names anywhere, so this always runs, and
+    // its task replays the last result while none of those changed.
     command("third-party licenses", ["run", "licenses:check"]),
     ...batched(present, (batch, part) =>
       command(`format${part}`, ["fmt", "--check", "--no-error-on-unmatched-pattern", ...batch]),
@@ -2897,6 +2955,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     landing,
     onSlotWaitMs: metrics.onSlotWaitMs,
   });
+  metrics.onFailedSteps(failedStepsOf(results));
 
   const summary = ["check:changed summary"];
   for (const result of results) {
@@ -3000,6 +3059,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     (value) => value.trim().length > 0,
   );
   let totalSlotWaitMs = 0;
+  let failedSteps: ReadonlyArray<FailedStep> = [];
   const recordSlotWaitMs = (ms: number) => {
     if (Number.isFinite(ms) && ms > 0) totalSlotWaitMs += ms;
   };
@@ -3012,6 +3072,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
         const payload = yield* encodeCheckMetrics({
           schema: CHECK_METRICS_SCHEMA,
           slotWaitMs: Math.round(totalSlotWaitMs),
+          failedSteps,
         });
         yield* fs.writeFileString(temp, payload);
         yield* fs.rename(temp, file);
@@ -3026,6 +3087,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   return yield* checkChangedRun(input, {
     onSlotWaitMs: recordSlotWaitMs,
     slotWaitMs: () => totalSlotWaitMs,
+    onFailedSteps: (steps) => {
+      failedSteps = steps;
+    },
   }).pipe(Effect.ensuring(writeMetrics));
 });
 

@@ -43,7 +43,6 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as AccountRouting from "./AccountRouting.ts";
 import * as ResetCreditRedemption from "./ResetCreditRedemption.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
-import * as FinalReview from "./FinalReview.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -517,9 +516,6 @@ export const layerProduction = Layer.mergeAll(
   ),
   MemoryAdmissionQueue.layer.pipe(
     Layer.provide(Layer.mergeAll(ProjectionStore.layer, layerOrchestratorProvided, layerEventSink)),
-  ),
-  FinalReview.layer.pipe(
-    Layer.provide(Layer.mergeAll(layerThreadManagementProvided, layerOrchestratorProvided)),
   ),
   layerProviderContinuationWorkerProvided,
   layerAgentSessionScannerProvided,

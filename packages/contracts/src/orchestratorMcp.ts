@@ -24,8 +24,8 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import { ServerProviderApiCredit } from "./provider.ts";
+import { RepoCapExemption, ThreadIntent } from "./repoCap.ts";
 import {
-  RepoCapExemption,
   RUN_CONDITION_FAILING_STREAK,
   ScheduledTaskChangedBy,
   ScheduledTaskDescription,
@@ -68,6 +68,8 @@ import {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
+  OrchestrationV2LaunchedFrom,
+  ThreadSettledReason,
   OrchestrationV2RunStatus,
   OrchestrationV2TaskCommand,
   OrchestrationV2TurnItemStatus,
@@ -504,6 +506,11 @@ export const OrchestratorMcpRunCommandResult = Schema.Struct({
 });
 export type OrchestratorMcpRunCommandResult = typeof OrchestratorMcpRunCommandResult.Type;
 
+export const OrchestratorMcpThreadIntent = ThreadIntent.annotate({
+  description:
+    "Default implementation. Any other intent holds no repository slot, so it is not refused at the repo cap, and cannot land or run check:changed.",
+});
+
 export const OrchestratorMcpCreateThreadRequest = Schema.Struct({
   prompt: Schema.optional(OrchestratorMcpPrompt),
   title: Schema.optional(OrchestratorMcpTitle),
@@ -511,6 +518,7 @@ export const OrchestratorMcpCreateThreadRequest = Schema.Struct({
   auto: Schema.optional(OrchestratorMcpAuto),
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+  intent: Schema.optional(OrchestratorMcpThreadIntent),
 });
 export type OrchestratorMcpCreateThreadRequest = typeof OrchestratorMcpCreateThreadRequest.Type;
 
@@ -619,6 +627,8 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   updatedAt: IsoDateTime,
   parentThreadId: Schema.NullOr(ThreadId),
+  /** The chat whose agent launched this one, only when one did. */
+  launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   /** The sidebar folder, only when the thread is in one. */
   folder: Schema.optional(Schema.String),
   /** With `allProjects` or `fields: "full"`. */
@@ -636,6 +646,7 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   queueHeld: Schema.optional(Schema.Boolean),
   settled: Schema.optional(Schema.Boolean),
   settledAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
   snoozed: Schema.optional(Schema.Boolean),
   snoozedUntil: Schema.optional(Schema.NullOr(IsoDateTime)),
   relationshipToParent: Schema.optional(Schema.NullOr(Schema.Literals(["fork", "subagent"]))),
@@ -697,12 +708,16 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   relationshipToParent: Schema.NullOr(Schema.Literals(["fork", "subagent"])),
   /** The linked environment's thread that delegated this one; absent otherwise. */
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  /** The chat whose agent launched this one, only when one did. */
+  launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   runCount: NonNegativeInt,
   itemCount: NonNegativeInt,
   pendingRequestCount: NonNegativeInt,
   archived: Schema.Boolean,
   settled: Schema.Boolean,
   settledAt: Schema.NullOr(IsoDateTime),
+  /** Why it settled; null while active or when settled before reasons were recorded. Optional so older linked environments' replies decode. */
+  settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
   snoozed: Schema.Boolean,
   snoozedUntil: Schema.NullOr(IsoDateTime),
   /** Absent from linked environments that predate it. */
@@ -1803,6 +1818,10 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "memory_short",
       /** The repository already reached its per-repo concurrent implementation thread cap across linked machines. */
       "repo_capacity_full",
+      /** A thread whose intent holds no repository slot asked to land or run check:changed. */
+      "passive_intent_cannot_land",
+      /** The calling thread may not take main's landing turn, such as a child whose landing chat lands its work. */
+      "landing_not_allowed",
       /** A fourth review round of one part of a change, refused until it is re-planned or split. */
       "review_round_limit",
       /** Auto mode is off where the thread would start, or its provider has no enabled account there. */

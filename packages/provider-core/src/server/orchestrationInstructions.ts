@@ -70,10 +70,39 @@ export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = `
 ${T3_CODE_ORCHESTRATION_SECTIONS.join("\n\n")}
 `;
 
-// One per `supportsAutoCoordinator` driver: the native subagent tool and how it takes a model.
+// One per native-subagent coordinator driver: the native subagent tool and how it takes a model.
 const AUTO_COORDINATOR_SUBAGENT_TOOLS: ReadonlyMap<string, string> = new Map([
   ["claudeAgent", "Claude `Agent` with `model`"],
   ["codex", "Codex `spawn_agent`"],
+  ["antigravity", "Antigravity `invoke_subagent`"],
+]);
+
+const AUTO_COORDINATOR_NATIVE_LAUNCH: ReadonlyMap<
+  string,
+  (nativeClaudeEfforts: ReadonlyArray<string>) => string
+> = new Map<string, (nativeClaudeEfforts: ReadonlyArray<string>) => string>([
+  [
+    "codex",
+    () =>
+      'Use the fields your tool offers. For an authorized model or effort override, give a standalone brief and set `fork_turns:"none"` (legacy `fork_context:false`). For full history use `"all"` (legacy `true`) and omit overrides. Wait for the child.',
+  ],
+  [
+    "claudeAgent",
+    (nativeClaudeEfforts) =>
+      nativeClaudeEfforts.length > 0
+        ? "Set Agent effort only when the tool offers it and instructions authorize that level. Forks inherit. Honor specialist settings."
+        : "Honor specialist settings. Forks inherit.",
+  ],
+  [
+    "antigravity",
+    () =>
+      "Use `invoke_subagent` for same-provider subagents when offered, or `delegate_task` for cross-provider work and explicit targets. Honor specialist settings.",
+  ],
+]);
+
+const AUTO_COORDINATOR_DEFAULT_CHOICE: ReadonlyMap<string, ReadonlyArray<string>> = new Map([
+  ["claudeAgent", ["Claude", "Codex"]],
+  ["codex", ["Claude", "Codex"]],
 ]);
 
 const CODEX_SPAWN_EFFORT_PARAMETER = "reasoning_effort";
@@ -102,7 +131,8 @@ const autoProviderName = (driver: ProviderDriverKind, fallback?: string) =>
   PROVIDER_DISPLAY_NAMES[driver] ?? fallback ?? driver;
 
 function formatProviderChoice(names: ReadonlyArray<string>): string {
-  if (names.length <= 2) return `either ${names.join(" or ")}`;
+  if (names.length === 1) return names[0]!;
+  if (names.length === 2) return `either ${names[0]} or ${names[1]}`;
   return `${names.slice(0, -1).join(", ")}, or ${names.at(-1)}`;
 }
 
@@ -154,10 +184,13 @@ export function autoCoordinatorInstructions(input: {
     readonly models: ReadonlyArray<AutoBriefModel>;
   }>;
   readonly models: ReadonlyArray<AutoBriefModel>;
+  /** True when this coordinator adapter can delegate via T3 MCP tools even without a native subagent tool. */
+  readonly canDelegate?: boolean | undefined;
 }): string | null {
   const tool = AUTO_COORDINATOR_SUBAGENT_TOOLS.get(input.driver);
-  if (input.primary === null || tool === undefined || !supportsAutoCoordinator(input.driver))
-    return null;
+  const canCoordinate =
+    (tool !== undefined && supportsAutoCoordinator(input.driver)) || input.canDelegate === true;
+  if (input.primary === null || !canCoordinate) return null;
   const nativeModel = (model: AutoBriefModel) =>
     input.driver === "claudeAgent"
       ? model.aliases?.find((alias) => CLAUDE_MODEL_FAMILIES.includes(alias))
@@ -227,9 +260,12 @@ export function autoCoordinatorInstructions(input: {
     nativeEffortKey !== null && own.common !== null
       ? `, \`${nativeEffortKey}\` ${own.common.values}`
       : "";
-  const sections = [
-    `- ${autoProviderName(input.driver)} native subagents (${tool})${nativeEffort}:\n${own.lines}`,
-  ];
+  const sections =
+    tool !== undefined
+      ? [
+          `- ${autoProviderName(input.driver)} native subagents (${tool})${nativeEffort}:\n${own.lines}`,
+        ]
+      : [];
   const otherProviders = input.otherProviders ?? [];
   // Each provider's distinct models, in its fullest account's catalog order, so a model only a later
   // account has room for (Claude on an Antigravity account whose first sibling is out of that quota)
@@ -250,46 +286,48 @@ export function autoCoordinatorInstructions(input: {
   }
   // Water-filling: the smallest providers take their models first and hand any unused share to the
   // rest, so the shared budget fills before any provider is cut. Reversed first, so on a tie the
-  // paired provider, listed first, goes last and takes the remainder.
+  // paired provider, listed first, goes last and takes the remainder. Every eligible provider gets
+  // at least one model so a long catalog never crowds out another eligible provider.
   const limits = new Map<ProviderDriverKind, number>();
-  let budget = MAX_OTHER_PROVIDER_MODELS;
+  let budget = Math.max(MAX_OTHER_PROVIDER_MODELS, byDriver.size);
   [...byDriver]
     .reverse()
     .sort(([, left], [, right]) => left.slugs.length - right.slugs.length)
     .forEach(([driver, { slugs }], index, ordered) => {
-      const limit = Math.min(
-        MAX_AUTO_COORDINATOR_MODELS,
-        slugs.length,
-        Math.floor(budget / (ordered.length - index)),
-      );
+      const share = Math.max(1, Math.floor(budget / (ordered.length - index)));
+      const limit = Math.min(MAX_AUTO_COORDINATOR_MODELS, slugs.length, share);
       limits.set(driver, limit);
-      budget -= limit;
+      budget = Math.max(0, budget - limit);
     });
-  let omitted = nativeModels.length > MAX_AUTO_COORDINATOR_MODELS;
-  const otherSections: Array<{ readonly driver: ProviderDriverKind; readonly text: string }> = [];
-  for (const [driver, { accounts, slugs }] of byDriver) {
-    const chosen = new Set(slugs.slice(0, limits.get(driver)));
-    omitted ||= slugs.length > chosen.size;
-    // Each chosen model is listed once, on the first account in failover order with room for it.
-    const placed = new Set<string>();
-    for (const provider of accounts) {
-      const models = provider.models.filter(
-        (model) => chosen.has(model.slug) && !placed.has(model.slug),
-      );
-      if (models.length === 0) continue;
-      for (const model of models) placed.add(model.slug);
-      const group = describeModels(models, false);
-      const target = JSON.stringify({
-        providerInstanceId: provider.providerInstanceId,
-        model: "<slug>",
-        ...(group.common === null ? {} : { options: { [group.common.id]: "<effort>" } }),
-      });
-      otherSections.push({
-        driver,
-        text: `- ${autoProviderName(driver, provider.displayName)} via \`delegate_task\`, target \`${target}\`${group.common === null ? "" : `, effort ${group.common.values}`}:\n${group.lines}`,
-      });
+  const baseOmitted = tool !== undefined && nativeModels.length > MAX_AUTO_COORDINATOR_MODELS;
+  const buildOtherSections = (driverLimits: ReadonlyMap<ProviderDriverKind, number>) => {
+    let sectionOmitted = baseOmitted;
+    const built: Array<{ readonly driver: ProviderDriverKind; readonly text: string }> = [];
+    for (const [driver, { accounts, slugs }] of byDriver) {
+      const chosen = new Set(slugs.slice(0, driverLimits.get(driver) ?? 0));
+      sectionOmitted ||= slugs.length > chosen.size;
+      // Each chosen model is listed once, on the first account in failover order with room for it.
+      const placed = new Set<string>();
+      for (const provider of accounts) {
+        const models = provider.models.filter(
+          (model) => chosen.has(model.slug) && !placed.has(model.slug),
+        );
+        if (models.length === 0) continue;
+        for (const model of models) placed.add(model.slug);
+        const group = describeModels(models, false);
+        const target = JSON.stringify({
+          providerInstanceId: provider.providerInstanceId,
+          model: "<slug>",
+          ...(group.common === null ? {} : { options: { [group.common.id]: "<effort>" } }),
+        });
+        built.push({
+          driver,
+          text: `- ${autoProviderName(driver, provider.displayName)} via \`delegate_task\`, target \`${target}\`${group.common === null ? "" : `, effort ${group.common.values}`}:\n${group.lines}`,
+        });
+      }
     }
-  }
+    return { sections: built, omitted: sectionOmitted };
+  };
   const ownPrimary = input.models.find((model) => model.slug === input.primary!.model);
   const primary = `${ownPrimary?.name ?? input.primary.model}${(input.primary.options ?? []).map(({ id, value }) => `, ${id} ${value}`).join("")}`;
   // Both providers review while both can run; with one, the independent review stays on that one.
@@ -306,12 +344,13 @@ export function autoCoordinatorInstructions(input: {
       : input.ownReviewer !== undefined
         ? ` No other provider can review now, so take the independent review from your own provider's Settings primary: \`delegate_task\` role "review", target ${target(input.ownReviewer)}. Preserve its model and options. If it cannot run, ${alone}`
         : ` No account can run an independent reviewer now, so ${alone}`;
+  const reviewNonRecursive =
+    input.otherReviewer !== undefined || input.ownReviewer !== undefined
+      ? " A review returns its critique once and does not spawn another review."
+      : "";
   const nativeLaunch =
-    input.driver === "codex"
-      ? 'Use the fields your tool offers. For an authorized model or effort override, give a standalone brief and set `fork_turns:"none"` (legacy `fork_context:false`). For full history use `"all"` (legacy `true`) and omit overrides. Wait for the child.'
-      : nativeClaudeEfforts.length > 0
-        ? "Set Agent effort only when the tool offers it and instructions authorize that level. Forks inherit. Honor specialist settings."
-        : "Honor specialist settings. Forks inherit.";
+    AUTO_COORDINATOR_NATIVE_LAUNCH.get(input.driver)?.(nativeClaudeEfforts) ??
+    "Use `delegate_task` for delegated work and independent review. Honor specialist settings.";
   const configuredRoles = input.configuredWorkerRoles?.length
     ? ` For configured roles (${input.configuredWorkerRoles.join(", ")}), use \`delegate_task\` with the role and any explicit choices.`
     : "";
@@ -319,30 +358,73 @@ export function autoCoordinatorInstructions(input: {
     input.workerPolicy === "task-aware"
       ? "On failure, correct context, raise effort for reasoning, change model for capability, or retry infrastructure. Hand off the diff and failing check after the writer stops."
       : "Verify the result. If a worker needs help, pass its diff and failing check after it stops.";
-  const render = (kept: typeof otherSections, cut: boolean) => {
+  const render = (
+    kept: ReadonlyArray<{ readonly driver: ProviderDriverKind; readonly text: string }>,
+    cut: boolean,
+  ) => {
     const listedDrivers = new Set([input.driver, ...kept.map(({ driver }) => driver)]);
     const choiceNames =
       listedDrivers.size <= 1
-        ? ["Claude", "Codex"]
+        ? (AUTO_COORDINATOR_DEFAULT_CHOICE.get(input.driver) ?? [autoProviderName(input.driver)])
         : [...listedDrivers].map((driver) => autoProviderName(driver));
     const choice = formatProviderChoice(choiceNames);
     const workerGuidance =
       input.workerPolicy === "task-aware"
         ? `Honor user and skill pins. Keep tiny or tightly coupled work inline; otherwise choose the best model for each task from ${choice}, the cheapest capable one available to the tool. Use low effort for a known edit, medium for a bounded feature and higher for competing causes or interacting invariants, when offered. Check missing evidence first. Include goal, files, prior decisions and checks in the brief.`
         : `Honor user and skill pins. Do tiny requests yourself; otherwise choose the best model for each task from ${choice}. Use the cheapest capable model and match effort to complexity when offered (\`low\` for searches, mechanical edits, checks; \`medium\` for ordinary features, fixes, tests; \`high\` only for subtle bugs, architecture, reviews). Keep judgment, subtle bugs and review. Brief workers with the goal, files, prior decisions and checks.`;
+    const bodyLines = [...sections, ...kept.map(({ text }) => text)];
+    const bodyBlock = bodyLines.length === 0 ? "" : `\n${bodyLines.join("\n")}`;
     return `Auto: coordinate as ${input.models.find((model) => model.slug === input.model)?.name ?? input.model}. ${workerGuidance}${configuredRoles}
-- ${nativeLaunch}
-${[...sections, ...kept.map(({ text }) => text)].join("\n")}
-- For non-trivial code changes, review the diff yourself on your Settings primary, ${primary}.${review} Skip independent review only for trivial, low-risk edits (typos, docs, comments; never auth, data, money, or concurrency changes).
+- ${nativeLaunch}${bodyBlock}
+- For non-trivial code changes, review the diff yourself on your Settings primary, ${primary}.${review}${reviewNonRecursive} Skip independent review only for trivial, low-risk edits (typos, docs, comments; never auth, data, money, or concurrency changes).
 - ${recovery}${cut ? "\n- More accounts and models: call `orchestrator_capabilities`." : ""}`;
   };
-  // The review instructions close the brief, so trailing roster sections go first when it would
-  // pass Codex's 4,000-byte entry limit. Every coordinator gets the same cap, so one brief fits all.
-  let kept = otherSections;
-  let brief = render(kept, omitted);
-  while (new TextEncoder().encode(brief).length > MAX_AUTO_BRIEF_BYTES && kept.length > 0) {
-    kept = kept.slice(0, -1);
-    brief = render(kept, true);
+  // The review instructions close the brief, so shrink oversized provider catalogs first (keeping
+  // at least one model per eligible provider) before dropping trailing duplicate or extra sections
+  // when the brief would pass Codex's 4,000-byte entry limit.
+  const activeLimits = new Map(limits);
+  let built = buildOtherSections(activeLimits);
+  let kept = built.sections;
+  let cut = built.omitted;
+  let brief = render(kept, cut);
+  const byteLength = (value: string) => new TextEncoder().encode(value).length;
+  while (byteLength(brief) > MAX_AUTO_BRIEF_BYTES) {
+    // Trim the provider with the most listed models first (ties break toward trailing providers).
+    let trimDriver: ProviderDriverKind | null = null;
+    let maxLimit = 1;
+    for (const [driver, limit] of activeLimits) {
+      if (limit > maxLimit || (limit === maxLimit && limit > 1)) {
+        maxLimit = limit;
+        trimDriver = driver;
+      }
+    }
+    if (trimDriver !== null) {
+      activeLimits.set(trimDriver, maxLimit - 1);
+      built = buildOtherSections(activeLimits);
+      kept = built.sections;
+      cut = true;
+      brief = render(kept, cut);
+      continue;
+    }
+    if (kept.length === 0) break;
+    // Prefer dropping a trailing duplicate-driver account before removing a provider's sole entry.
+    const driverCounts = new Map<ProviderDriverKind, number>();
+    for (const entry of kept) {
+      driverCounts.set(entry.driver, (driverCounts.get(entry.driver) ?? 0) + 1);
+    }
+    let dropIndex = -1;
+    for (let i = kept.length - 1; i >= 0; i -= 1) {
+      if ((driverCounts.get(kept[i]!.driver) ?? 0) > 1) {
+        dropIndex = i;
+        break;
+      }
+    }
+    kept =
+      dropIndex >= 0
+        ? [...kept.slice(0, dropIndex), ...kept.slice(dropIndex + 1)]
+        : kept.slice(0, -1);
+    cut = true;
+    brief = render(kept, cut);
   }
   return brief;
 }
@@ -389,9 +471,10 @@ export interface T3AcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
+  readonly autoModeInstructions?: string | undefined;
 }
 
-/** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
+/** ACP lacks system/developer fields; inject context on first prompt, restore/compaction, and tool/mode/Auto changes. */
 export function t3AcpPromptWithInstructions(input: {
   readonly prompt: string;
   readonly state: T3AcpInstructionState;
@@ -399,12 +482,21 @@ export function t3AcpPromptWithInstructions(input: {
 }): string {
   // Native slash commands must remain at the start of the prompt.
   if (input.prompt.trimStart().startsWith("/")) return input.prompt;
-  if (
+  const baseUnchanged =
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
-    input.previousState.hasDeviceTools === input.state.hasDeviceTools
-  ) {
+    input.previousState.hasDeviceTools === input.state.hasDeviceTools;
+  const autoUnchanged =
+    input.previousState?.autoModeInstructions === input.state.autoModeInstructions;
+  if (baseUnchanged && autoUnchanged) {
     return input.prompt;
+  }
+  const autoBlock =
+    input.state.autoModeInstructions === undefined
+      ? undefined
+      : autoModePromptBlock(input.state.autoModeInstructions);
+  if (baseUnchanged) {
+    return autoBlock === undefined ? input.prompt : `${autoBlock}\n\n${input.prompt}`;
   }
   const instructions = [
     input.state.interactionMode === "plan"
@@ -419,7 +511,11 @@ export function t3AcpPromptWithInstructions(input: {
         ]
       : []),
   ];
-  return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
+  const header =
+    autoBlock === undefined
+      ? `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>`
+      : `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n${autoBlock}`;
+  return `${header}\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
 const orchestrationInstructions = (hasDeviceTools: boolean) =>

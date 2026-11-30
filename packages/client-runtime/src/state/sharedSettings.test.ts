@@ -155,11 +155,11 @@ describe("saving a change for all machines", () => {
     [
       "reaches only followers, saved first by the edited one",
       [mac, pc, vps, cpc],
-      { finalReviewByDefault: true, worktreesDirectory: "/work" },
+      { snoozeLimitedThreads: true, worktreesDirectory: "/work" },
       pc,
       {
         writes: [
-          { label: "PC", patch: { finalReviewByDefault: true, worktreesDirectory: "/work" } },
+          { label: "PC", patch: { snoozeLimitedThreads: true, worktreesDirectory: "/work" } },
           { label: "Mac", patch: { worktreesDirectory: "/work" } },
           { label: "CPC", patch: { worktreesDirectory: "/work" } },
         ],
@@ -172,10 +172,10 @@ describe("saving a change for all machines", () => {
     [
       "is saved first by another follower when the edited machine does not follow",
       [cpc, mac],
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       cpc,
       {
-        writes: [{ label: "Mac", patch: { finalReviewByDefault: true } }],
+        writes: [{ label: "Mac", patch: { snoozeLimitedThreads: true } }],
         authority: mac.environmentId,
         stampedBy: "server",
         offlineFollowers: [],
@@ -185,7 +185,7 @@ describe("saving a change for all machines", () => {
     [
       "never reaches a machine that does not follow while every follower is offline",
       [cpc, vps],
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       cpc,
       {
         writes: [],
@@ -198,11 +198,11 @@ describe("saving a change for all machines", () => {
     [
       "is saved first by a follower that stamps changes, past an older edited one",
       [oldMac, pc],
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       oldMac,
       {
         writes: [
-          { label: "PC", patch: { finalReviewByDefault: true } },
+          { label: "PC", patch: { snoozeLimitedThreads: true } },
           { label: "Old Mac", patch: {} },
         ],
         authority: pc.environmentId,
@@ -214,12 +214,12 @@ describe("saving a change for all machines", () => {
     [
       "is stamped here, whole values to every follower, while no follower stamps changes",
       [oldMac, oldPc, cpc],
-      { finalReviewByDefault: true, worktreesDirectory: "/work" },
+      { snoozeLimitedThreads: true, worktreesDirectory: "/work" },
       oldPc,
       {
         writes: [
-          { label: "Old PC", patch: { worktreesDirectory: "/work", finalReviewByDefault: true } },
-          { label: "Old Mac", patch: { worktreesDirectory: "/work", finalReviewByDefault: true } },
+          { label: "Old PC", patch: { worktreesDirectory: "/work", snoozeLimitedThreads: true } },
+          { label: "Old Mac", patch: { worktreesDirectory: "/work", snoozeLimitedThreads: true } },
           { label: "CPC", patch: { worktreesDirectory: "/work" } },
         ],
         authority: oldPc.environmentId,
@@ -231,12 +231,12 @@ describe("saving a change for all machines", () => {
     [
       "is a plain edit of every machine when none follows",
       [cpc, machine("Laptop")],
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       cpc,
       {
         writes: [
-          { label: "CPC", patch: { finalReviewByDefault: true } },
-          { label: "Laptop", patch: { finalReviewByDefault: true } },
+          { label: "CPC", patch: { snoozeLimitedThreads: true } },
+          { label: "Laptop", patch: { snoozeLimitedThreads: true } },
         ],
         authority: null,
         stampedBy: null,
@@ -267,25 +267,25 @@ describe("saving a change for all machines", () => {
   const stamped: SharedSettingsShare = {
     stamp: { updatedAt: "2026-11-11T12:00:00.000Z", origin: mac.environmentId },
     values: [
-      { key: "finalReviewByDefault", value: true },
+      { key: "snoozeLimitedThreads", value: true },
       { key: "settingFromANewerBuild", value: { kept: true } },
     ],
   };
   const success = <A>(value: A) => ({ _tag: "Success" as const, value });
 
   it("sends the other followers the stamp and values the first one saved, as it sent them", async () => {
-    const saved: ServerSettings = { ...DEFAULT_SERVER_SETTINGS, finalReviewByDefault: true };
+    const saved: ServerSettings = { ...DEFAULT_SERVER_SETTINGS, snoozeLimitedThreads: true };
     const share = vi.fn(async (_request: unknown) => success({ settings: saved, share: stamped }));
     const update = vi.fn(async (_request: { environmentId: EnvironmentId }) => success(saved));
     const outcomes = await persistSharedSettingsWrites(
-      plan([mac, pc, cpc], { finalReviewByDefault: true, worktreesDirectory: "/work" }, mac),
+      plan([mac, pc, cpc], { snoozeLimitedThreads: true, worktreesDirectory: "/work" }, mac),
       { update, share },
     );
     expect(share.mock.calls).toEqual([
       [
         {
           environmentId: mac.environmentId,
-          input: { patch: { finalReviewByDefault: true, worktreesDirectory: "/work" } },
+          input: { patch: { snoozeLimitedThreads: true, worktreesDirectory: "/work" } },
         },
       ],
     ]);
@@ -299,23 +299,23 @@ describe("saving a change for all machines", () => {
     ]);
     // A follower is checked against the value it was stamped with.
     expect(outcomes.map(({ write, sent }) => [write.label, sent])).toEqual([
-      ["Mac", { finalReviewByDefault: true, worktreesDirectory: "/work" }],
-      ["PC", { worktreesDirectory: "/work", finalReviewByDefault: true }],
+      ["Mac", { snoozeLimitedThreads: true, worktreesDirectory: "/work" }],
+      ["PC", { worktreesDirectory: "/work", snoozeLimitedThreads: true }],
       ["CPC", { worktreesDirectory: "/work" }],
     ]);
   });
 
   it("sends an older follower the first one's stamp, with the values in its patch", async () => {
-    const saved: ServerSettings = { ...DEFAULT_SERVER_SETTINGS, finalReviewByDefault: true };
+    const saved: ServerSettings = { ...DEFAULT_SERVER_SETTINGS, snoozeLimitedThreads: true };
     const update = vi.fn(async (_request: { environmentId: EnvironmentId }) => success(saved));
-    await persistSharedSettingsWrites(plan([mac, oldPc], { finalReviewByDefault: true }, mac), {
+    await persistSharedSettingsWrites(plan([mac, oldPc], { snoozeLimitedThreads: true }, mac), {
       update,
       share: async () => success({ settings: saved, share: stamped }),
     });
     expect(update.mock.calls.map(([request]) => request)).toEqual([
       {
         environmentId: oldPc.environmentId,
-        input: { patch: { finalReviewByDefault: true }, share: stamped.stamp },
+        input: { patch: { snoozeLimitedThreads: true }, share: stamped.stamp },
       },
     ]);
   });
@@ -327,7 +327,7 @@ describe("saving a change for all machines", () => {
       model: "astra",
       quotaAwareAuto: true,
     };
-    const patch = { defaultModelSelection: selection, finalReviewByDefault: true };
+    const patch = { defaultModelSelection: selection, snoozeLimitedThreads: true };
     const saved = { ...DEFAULT_SERVER_SETTINGS, ...patch };
     const protectedShare = {
       ...stamped,
@@ -347,14 +347,14 @@ describe("saving a change for all machines", () => {
       savedGroup
         .filter(({ write }) => write.environmentId !== capable.environmentId)
         .map(({ sent }) => sent),
-    ).toEqual([{ finalReviewByDefault: true }, { finalReviewByDefault: true }]);
+    ).toEqual([{ snoozeLimitedThreads: true }, { snoozeLimitedThreads: true }]);
     expect(update).toHaveBeenCalledWith({
       environmentId: mac.environmentId,
       input: { patch: {}, share: protectedShare },
     });
     expect(update).toHaveBeenCalledWith({
       environmentId: oldPc.environmentId,
-      input: { patch: { finalReviewByDefault: true }, share: stamped.stamp },
+      input: { patch: { snoozeLimitedThreads: true }, share: stamped.stamp },
     });
     update.mockClear();
     share.mockClear();
@@ -368,11 +368,11 @@ describe("saving a change for all machines", () => {
     expect(unsupported.some(({ result }) => result._tag === "Failure")).toBe(true);
     expect(share).toHaveBeenCalledWith({
       environmentId: mac.environmentId,
-      input: { patch: { finalReviewByDefault: true } },
+      input: { patch: { snoozeLimitedThreads: true } },
     });
     expect(update).toHaveBeenCalledWith({
       environmentId: oldPc.environmentId,
-      input: { patch: { finalReviewByDefault: true }, share: stamped.stamp },
+      input: { patch: { snoozeLimitedThreads: true }, share: stamped.stamp },
     });
     update.mockClear();
     const plain = await persistSharedSettingsWrites(
@@ -382,18 +382,17 @@ describe("saving a change for all machines", () => {
     expect(plain[0]?.result._tag).toBe("Failure");
     expect(update).toHaveBeenCalledWith({
       environmentId: cpc.environmentId,
-      input: { patch: { finalReviewByDefault: true, worktreesDirectory: "/work" } },
+      input: { patch: { snoozeLimitedThreads: true, worktreesDirectory: "/work" } },
     });
     const pin = { ...selection, quotaAwareAuto: false };
-    const rolesAndReview = {
+    const roles = {
       delegatedTaskModelSelections: { implementation: selection, review: pin },
-      finalReviewModelSelections: [selection, pin],
     };
-    expect(plan([cpc], rolesAndReview, cpc).writes[0]?.patch).toEqual({
+    expect(plan([cpc], roles, cpc).writes[0]?.patch).toEqual({
       delegatedTaskModelSelections: { review: pin },
     });
     const direct = machine("Direct", { quotaAwareAuto: true });
-    expect(plan([direct], rolesAndReview, direct).writes[0]?.patch).toEqual(rolesAndReview);
+    expect(plan([direct], roles, direct).writes[0]?.patch).toEqual(roles);
   });
 
   it("stamps a change itself and sends it to every follower at once", async () => {
@@ -407,7 +406,7 @@ describe("saving a change for all machines", () => {
     await persistSharedSettingsWrites(
       plan(
         [oldMac, oldPc, cpc],
-        { finalReviewByDefault: true, worktreesDirectory: "/work" },
+        { snoozeLimitedThreads: true, worktreesDirectory: "/work" },
         oldMac,
       ),
       { update, share },
@@ -418,11 +417,11 @@ describe("saving a change for all machines", () => {
     expect(update.mock.calls.map(([request]) => request)).toEqual([
       {
         environmentId: oldMac.environmentId,
-        input: { patch: { worktreesDirectory: "/work", finalReviewByDefault: true }, share: stamp },
+        input: { patch: { worktreesDirectory: "/work", snoozeLimitedThreads: true }, share: stamp },
       },
       {
         environmentId: oldPc.environmentId,
-        input: { patch: { worktreesDirectory: "/work", finalReviewByDefault: true }, share: stamp },
+        input: { patch: { worktreesDirectory: "/work", snoozeLimitedThreads: true }, share: stamp },
       },
       { environmentId: cpc.environmentId, input: { patch: { worktreesDirectory: "/work" } } },
     ]);
@@ -492,7 +491,7 @@ describe("saving a change for all machines", () => {
       success(DEFAULT_SERVER_SETTINGS),
     );
     const outcomes = await persistSharedSettingsWrites(
-      plan([mac, pc, cpc], { finalReviewByDefault: true, worktreesDirectory: "/work" }, mac),
+      plan([mac, pc, cpc], { snoozeLimitedThreads: true, worktreesDirectory: "/work" }, mac),
       {
         update,
         share: async () => {

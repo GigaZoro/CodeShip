@@ -6,6 +6,7 @@ import type {
   OrchestrationV2AppThread,
   OrchestrationV2ServerCommand,
   OrchestrationV2Run,
+  OrchestrationV2ConversationMessage,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
@@ -148,6 +149,8 @@ const clientLaunchHarness = (input: {
     Pick<OrchestrationV2Run, "id" | "ordinal" | "status" | "rootNodeId">
   >;
   readonly dispatched?: Array<OrchestrationV2ServerCommand>;
+  /** Projection reads beyond usage limits, such as the ones the user exemption makes. */
+  readonly projections?: Partial<ProjectionStore.ProjectionStoreV2["Service"]>;
 }) => {
   const callerThread = input.callerThreads?.[0]?.shell;
   const projectId = ProjectId.make("project:client-target");
@@ -356,6 +359,7 @@ const clientLaunchHarness = (input: {
           parentThreadId: ThreadId.make("thread:landing"),
         })),
       ) as never,
+      ...input.projections,
     }),
     Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
       namedProjectsRoot: "/projects",
@@ -2500,6 +2504,134 @@ it.effect("a project update or create that is refused tells the agent why", () =
 );
 
 it.effect(
+  "t3_thread_launch passes a full repo cap only for a person's turn, never a scheduled task's thread or its descendants",
+  () =>
+    Effect.gen(function* () {
+      const admissionLayer = RepoConcurrencyAdmission.layerTest(({ requestedCount }) =>
+        Effect.succeed({
+          allowed: false,
+          activeCount: 4,
+          requestedCount: requestedCount ?? 1,
+          limit: 4,
+          repoKey: "github.com/pingdotgg/t3code",
+          breakdown: [{ environmentId: "local" as const, label: "local", count: 4 }],
+        }),
+      );
+      const human = { createdBy: "user", creationSource: "web", role: "user" } as const;
+      const scheduledRoot = McpToolAccessTestkit.liveThreadShell(ThreadId.make("thread:scheduled"));
+      const personRoot = McpToolAccessTestkit.liveThreadShell(ThreadId.make("thread:person"));
+      const delegateOfScheduled = {
+        ...McpToolAccessTestkit.liveThreadShell(ThreadId.make("thread:delegate")),
+        lineage: {
+          rootThreadId: scheduledRoot.id,
+          parentThreadId: scheduledRoot.id,
+          relationshipToParent: "subagent" as const,
+        },
+      };
+      const launchedByScheduled = {
+        ...McpToolAccessTestkit.liveThreadShell(ThreadId.make("thread:launched")),
+        createdBy: "agent" as const,
+        creationSource: "mcp" as const,
+      };
+      const shells = [scheduledRoot, personRoot, delegateOfScheduled, launchedByScheduled];
+      const launchedBy = new Map<ThreadId, ThreadId>([[launchedByScheduled.id, scheduledRoot.id]]);
+
+      const launchFrom = (
+        caller: OrchestrationV2ThreadShell,
+        message: Partial<OrchestrationV2ConversationMessage>,
+        steered: ReadonlyArray<Partial<OrchestrationV2ConversationMessage>> = [],
+        agentAnswered = false,
+      ) =>
+        Effect.gen(function* () {
+          const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+          const harness = clientLaunchHarness({
+            runtimeModeCeiling: "full-access",
+            launched,
+            callerThreads: [caller, ...shells.filter((shell) => shell.id !== caller.id)].map(
+              (shell) => ({ shell, attachments: [] }),
+            ),
+            projections: {
+              getRunUserMessages: (threadId, runId) =>
+                Effect.succeed(
+                  threadId === caller.id && runId === caller.activeRunId
+                    ? ([message, ...steered].map((entry, index) => ({
+                        id: `message:turn-${index}`,
+                        threadId,
+                        ...entry,
+                      })) as never)
+                    : [],
+                ),
+              runHasAgentAnswer: () => Effect.succeed(agentAnswered),
+              getThreadShell: (threadId) =>
+                Effect.succeed(shells.find((shell) => shell.id === threadId) ?? null),
+              getThreadOrigin: (threadId) =>
+                Effect.succeed({
+                  startedByScheduledTask: threadId === scheduledRoot.id,
+                  launchedByThreadId: launchedBy.get(threadId) ?? null,
+                }),
+            },
+          });
+          const dependencies = Layer.mergeAll(harness.dependencies, admissionLayer);
+          const toolkit = yield* ProjectToolkit.pipe(
+            Effect.provide(
+              McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+                Layer.provide(dependencies),
+              ),
+            ),
+          );
+          const chunks = yield* toolkit
+            .handle("t3_thread_launch", { projectId: harness.projectId, title: "Asked" })
+            .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+          return { result: chunks.at(-1)?.result, launched };
+        });
+
+      const asked = yield* launchFrom(personRoot, human);
+      expect(asked.result).not.toMatchObject({ code: "repo_capacity_full" });
+      expect(asked.launched.map((launch) => launch.repoCapBypass)).toEqual(["user_requested"]);
+
+      for (const [caller, message] of [
+        // An agent's message in a person's thread, and a scheduled prompt dressed as a person's.
+        [personRoot, { ...human, createdBy: "agent", creationSource: "mcp" }],
+        [personRoot, { ...human, scheduledTaskId: "task:nightly" }],
+        [personRoot, { ...human, senderThreadId: scheduledRoot.id }],
+        // A person typing in a scheduled task's thread, its delegate, or a thread it launched.
+        [scheduledRoot, human],
+        [delegateOfScheduled, human],
+        [launchedByScheduled, human],
+      ] as const) {
+        const refused = yield* launchFrom(caller, message as never);
+        expect(refused.result).toMatchObject({ code: "repo_capacity_full" });
+        expect(refused.launched).toHaveLength(0);
+      }
+
+      // A person's turn with another thread's, a delegate's, or an agent-edited message steered in.
+      for (const [message, steered] of [
+        [
+          human,
+          [
+            {
+              ...human,
+              createdBy: "agent",
+              creationSource: "mcp",
+              senderThreadId: scheduledRoot.id,
+            },
+          ],
+        ],
+        [human, [{ ...human, delegatedCompletion: {} }]],
+        [human, [{ ...human, createdBy: "agent", creationSource: "mcp" }]],
+      ] as const) {
+        const refused = yield* launchFrom(personRoot, message as never, steered as never);
+        expect(refused.result).toMatchObject({ code: "repo_capacity_full" });
+        expect(refused.launched).toHaveLength(0);
+      }
+      // An agent answered the question the person's turn asked.
+      const answered = yield* launchFrom(personRoot, human, [], true);
+      expect(answered.result).toMatchObject({ code: "repo_capacity_full" });
+      expect(answered.launched).toHaveLength(0);
+    }),
+);
+
+it.effect(
   "t3_thread_launch enforces the repo concurrency cap while honoring exemptions, replays, and linked read-only delegates",
   () =>
     Effect.gen(function* () {
@@ -2603,6 +2735,13 @@ it.effect(
       const incident = yield* runLaunch({ title: "Prod incident", capExemption: "incident" });
       expect(incident.result).toMatchObject({ projectId: incident.projectId });
       expect(incident.launched).toHaveLength(1);
+      expect(incident.launched[0]?.repoCapBypass).toBe("incident");
+
+      // A passive intent holds no slot: admitted at 4/4 and tagged so it cannot land.
+      const brainstorm = yield* runLaunch({ title: "Ideas", intent: "brainstorm" });
+      expect(brainstorm.result).toMatchObject({ projectId: brainstorm.projectId });
+      expect(brainstorm.launched[0]?.tags).toEqual(["brainstorm"]);
+      expect(brainstorm.launched[0]?.repoCapBypass).toBeUndefined();
 
       // Linked remote delegation with non-implementation role bypasses the cap AND tags the thread...
       for (const role of ["review", "research", "design"] as const) {

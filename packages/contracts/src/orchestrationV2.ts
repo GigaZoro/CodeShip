@@ -53,6 +53,7 @@ import { ChatAttachment } from "./chatAttachment.ts";
 import { GuestShareAccess, ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadFolder, ThreadFolder, threadFolderKeyOf } from "./threadFolders.ts";
 import { ThreadColor, ThreadNotificationLevel } from "./threadPreferences.ts";
+import { RepoCapBypass } from "./repoCap.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import { ThreadTitleRegenerationOutcome } from "./threadTitle.ts";
 import {
@@ -182,6 +183,23 @@ export const OrchestrationV2WorkflowOrigin = Schema.Struct({
 export type OrchestrationV2WorkflowOrigin = typeof OrchestrationV2WorkflowOrigin.Type;
 /** The chat on this server whose agent launched this one as a separate top-level chat. */
 export const OrchestrationV2LaunchedFrom = Schema.Struct({ threadId: ThreadId });
+
+/** Why the server settled a thread on its own. */
+export const ThreadAutoSettledReason = Schema.Literals([
+  "inactivity",
+  "pull_request",
+  "delivered",
+  "agent_started_complete",
+]);
+export type ThreadAutoSettledReason = typeof ThreadAutoSettledReason.Type;
+
+/** Why a thread settled: the person, its agent, or one of the automatic rules. */
+export const ThreadSettledReason = Schema.Literals([
+  "user",
+  "agent",
+  ...ThreadAutoSettledReason.literals,
+]);
+export type ThreadSettledReason = typeof ThreadSettledReason.Type;
 export type OrchestrationV2LaunchedFrom = typeof OrchestrationV2LaunchedFrom.Type;
 
 export const ReviewAssignmentHandle = Schema.String.check(
@@ -563,6 +581,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
+  /** Why its launch skipped the repository cap; set at creation, never changed. */
+  repoCapBypass: Schema.optional(RepoCapBypass),
   reviewAssignment: Schema.optional(OrchestrationV2ReviewAssignment),
   lineage: OrchestrationV2AppThreadLineage,
   forkedFrom: Schema.NullOr(
@@ -585,6 +605,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   settledAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  /** Absent on threads settled before reasons were recorded. */
+  settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -595,8 +617,6 @@ export const OrchestrationV2AppThread = Schema.Struct({
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   /** When the user chose "Decide later"; a wait that starts afterwards needs them again. */
   laterAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-  /** Absent follows the `finalReviewByDefault` setting. */
-  finalReview: Schema.optional(Schema.Boolean),
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   activeOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   /** Absent on threads written before tags existed; read as empty. */
@@ -1503,6 +1523,10 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
       /** The owning provider thread's instance, populated in derived pending work. */
       providerInstanceId: Schema.optional(ProviderInstanceId),
       childThreadId: Schema.optional(ThreadId),
+      /** A delegated task running in a linked environment: where, for offline cues. */
+      remoteChild: Schema.optional(
+        Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId, label: Schema.String }),
+      ),
     }),
     Schema.Struct({ ...PendingBackgroundTaskFields, kind: Schema.Literal("command") }),
     Schema.Struct({ ...PendingBackgroundTaskFields, kind: Schema.Literal("monitor") }),
@@ -1760,6 +1784,8 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   decision: Schema.optional(ProviderApprovalDecision),
   feedback: Schema.optional(Schema.String),
   answers: Schema.optional(ProviderUserInputAnswers),
+  /** An agent, not the person, gave the answers. */
+  answeredByAgent: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2RuntimeRequest = typeof OrchestrationV2RuntimeRequest.Type;
 
@@ -2127,6 +2153,8 @@ const OrchestrationV2TurnItemBaseFields = {
   toolSurface: Schema.optional(ToolActivitySurface),
   toolIcon: Schema.optional(ToolActivityIcon),
   toolSource: Schema.optional(ToolActivitySource),
+  /** Provider model step that emitted this tool call; calls issued in parallel share it. */
+  providerStepId: Schema.optional(TrimmedNonEmptyString),
   id: TurnItemId,
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
@@ -2801,6 +2829,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
+  /** The scheduled task whose prompt opened this chat; absent for a chat a person or another chat started. */
+  scheduledTaskId: Schema.optional(ScheduledTaskId),
   latestRunId: Schema.NullOr(RunId),
   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2849,6 +2879,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   archivedAt: Schema.NullOr(Schema.DateTimeUtc),
   settledOverride: Schema.NullOr(Schema.Literals(["settled", "active"])),
   settledAt: Schema.NullOr(Schema.DateTimeUtc),
+  settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2857,8 +2888,6 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   /** When the user chose "Decide later"; a wait that starts afterwards needs them again. */
   laterAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-  /** Absent follows the `finalReviewByDefault` setting. */
-  finalReview: Schema.optional(Schema.Boolean),
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   activeOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   /** Absent on threads written before tags existed; read as empty. */
@@ -3802,6 +3831,8 @@ export const OrchestrationV2Command = Schema.Union([
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
     /** Only the server sets this, for a chat another chat's agent launched. */
     launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
+    /** Only the server sets this, when its admission let the launch past the repository cap. */
+    repoCapBypass: Schema.optional(RepoCapBypass),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({
@@ -3866,6 +3897,8 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     expectedLatestRunId: Schema.optional(RunId),
     settledAt: Schema.optional(Schema.DateTimeUtc),
+    /** Absent from clients, where the person settles; the server names its own settles. */
+    settledReason: Schema.optional(Schema.Literals(["user", "agent"])),
   }),
   /** Rejects changes since snapshotAt or any explicit settled override to preserve user actions. */
   Schema.Struct({
@@ -3877,8 +3910,8 @@ export const OrchestrationV2Command = Schema.Union([
     /** A delegated child's settle also rejects once its parent's latest task holds another result. */
     parentResultAt: Schema.optional(Schema.DateTimeUtc),
     parentResultKey: Schema.optional(Schema.String),
-    /** Settles a chat an agent started, so it also rejects once that chat no longer finished cleanly. */
-    agentStarted: Schema.optional(Schema.Literal(true)),
+    /** `agent_started_complete` also rejects once the chat an agent started no longer finished cleanly. */
+    settledReason: ThreadAutoSettledReason,
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unsettle"),
@@ -4019,7 +4052,6 @@ export const OrchestrationV2Command = Schema.Union([
     limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecoveryUpdate)),
     /** Link (object) or unlink (null) a pull request; absent leaves it unchanged. */
     linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
-    finalReview: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.pull-request.link"),
@@ -4773,8 +4805,27 @@ type LaunchCommand =
     })
   | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;
+type QueuedRunEditCommand = Extract<OrchestrationV2Command, { readonly type: "queued-run.edit" }>;
+type RuntimeRequestRespondCommand = Extract<
+  OrchestrationV2Command,
+  { readonly type: "runtime-request.respond" }
+>;
 export type OrchestrationV2ServerCommand =
-  | Exclude<OrchestrationV2Command, LaunchCommand | ThreadCreateCommand>
+  | Exclude<
+      OrchestrationV2Command,
+      LaunchCommand | ThreadCreateCommand | QueuedRunEditCommand | RuntimeRequestRespondCommand
+    >
+  | (QueuedRunEditCommand & {
+      /** Server-only: who wrote the new words, which the message then records as its own. */
+      readonly editedBy?: {
+        readonly createdBy: OrchestrationV2Actor;
+        readonly creationSource: OrchestrationV2CreationSource;
+      };
+    })
+  | (RuntimeRequestRespondCommand & {
+      /** Server-only: an agent, not the person, answered. */
+      readonly answeredByAgent?: true;
+    })
   | (LaunchCommand & {
       readonly crossProviderFailoverFrom?: ProviderInstanceId;
       /** A thread that already ran moved to another provider because every account of its own was out of usage. */
@@ -4787,6 +4838,8 @@ export type OrchestrationV2ServerCommand =
       readonly launchAlreadyRouted?: true;
       /** Server-only: the delegate tool validated it, so a client cannot start a restricted child. */
       readonly reviewAssignment?: OrchestrationV2ReviewAssignment;
+      /** Server-only: why the delegated task's admission let it past the repository cap. */
+      readonly repoCapBypass?: RepoCapBypass;
       readonly routingConstraints?: AutoRoutingConstraints;
       readonly degradedReason?: AutoRoutingDegradationReason;
     })

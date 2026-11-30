@@ -2911,11 +2911,15 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           threadId,
           requestId,
           answers: { color: "Blue", sizes: ["Small", "Large"] },
+          answeredByAgent: true,
         });
         const answered = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(
           answered.runtimeRequests.find((row) => row.id === requestId)?.status,
           "resolved",
+        );
+        assert.isTrue(
+          answered.runtimeRequests.find((row) => row.id === requestId)?.answeredByAgent,
         );
         assert.equal(answered.nodes.find((row) => row.id === nodeId)?.status, "completed");
         assert.equal(answered.turnItems.find((row) => row.id === itemId)?.status, "completed");
@@ -3039,6 +3043,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       const answered = yield* orchestrator.getThreadProjection(threadId);
       assert.equal(answered.runtimeRequests[0]?.status, "resolved");
       assert.deepEqual(answered.runtimeRequests[0]?.answers, command.answers);
+      assert.isUndefined(answered.runtimeRequests[0]?.answeredByAgent);
       assert.equal(answered.nodes.find((node) => node.id === nodeId)?.status, "completed");
       assert.equal(answered.turnItems.find((item) => item.id === itemId)?.status, "completed");
       const answeredItem = answered.turnItems.find((item) => item.id === itemId);
@@ -4640,6 +4645,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const staleAutoSettle = yield* orchestrator
         .dispatch({
           type: "thread.auto-settle",
+          settledReason: "inactivity",
           commandId: CommandId.make("runtime-layer-lifecycle-auto-settle-stale"),
           threadId,
           snapshotAt: DateTime.makeUnsafe(
@@ -4650,6 +4656,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.instanceOf(staleAutoSettle, Orchestrator.OrchestratorDispatchError);
       yield* orchestrator.dispatch({
         type: "thread.auto-settle",
+        settledReason: "inactivity",
         commandId: CommandId.make("runtime-layer-lifecycle-auto-settle"),
         threadId,
         snapshotAt: preAutoProjection.thread.updatedAt,
@@ -4667,6 +4674,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const overriddenAutoSettle = yield* orchestrator
         .dispatch({
           type: "thread.auto-settle",
+          settledReason: "inactivity",
           commandId: CommandId.make("runtime-layer-lifecycle-auto-settle-overridden"),
           threadId,
           snapshotAt: postUnsettleProjection.thread.updatedAt,
@@ -5374,7 +5382,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       yield* orchestrator.dispatch({
         ...(mode === "manual"
           ? { type: "thread.settle" as const }
-          : { type: "thread.auto-settle" as const, snapshotAt: before.updatedAt }),
+          : {
+              type: "thread.auto-settle" as const,
+              snapshotAt: before.updatedAt,
+              settledReason: "inactivity" as const,
+            }),
         commandId: CommandId.make(`pr-watch-settle-${mode}`),
         threadId,
       });
@@ -5541,6 +5553,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             commandId: CommandId.make(commandId),
             threadId,
             snapshotAt: shell?.updatedAt ?? now,
+            settledReason: "inactivity",
           }),
         );
       const early = yield* autoSettle("pr-watch-held-wake-early").pipe(Effect.exit);
@@ -14669,6 +14682,39 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.deepEqual(
         afterTextOnlyEdit.runs.find((run) => run.id === queuedRun.id)?.modelSelection,
         editedSelection,
+      );
+      const provenanceOf = (projection: typeof afterTextOnlyEdit) => {
+        const message = projection.messages.find((entry) => entry.id === queuedRun.userMessageId);
+        return [message?.createdBy, message?.creationSource];
+      };
+      assert.deepEqual(provenanceOf(afterTextOnlyEdit), ["user", "web"]);
+
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("runtime-layer-queued-edit-agent"),
+        threadId,
+        runId: queuedRun.id,
+        text: "An agent rewrote this.",
+        editedBy: { createdBy: "agent", creationSource: "mcp" },
+      });
+      assert.deepEqual(
+        provenanceOf(yield* orchestrator.getThreadProjection(threadId)),
+        ["agent", "mcp"],
+        "an agent's words must not keep the person's provenance",
+      );
+
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("runtime-layer-queued-edit-person-again"),
+        threadId,
+        runId: queuedRun.id,
+        text: "The person rewrote it back.",
+        editedBy: { createdBy: "user", creationSource: "mobile" },
+      });
+      assert.deepEqual(
+        provenanceOf(yield* orchestrator.getThreadProjection(threadId)),
+        ["user", "mobile"],
+        "a person's rewrite makes the words theirs again",
       );
 
       const emptyEditError = yield* orchestrator

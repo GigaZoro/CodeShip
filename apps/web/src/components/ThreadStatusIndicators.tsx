@@ -430,7 +430,9 @@ export function LinkedItemsOverflow({
   if (hidden <= 0) return null;
   if (!onShowAll) {
     return (
-      <div className="px-1 pt-1 text-muted-foreground">{t("+{count} more", { count: hidden })}</div>
+      <div className="px-1 pt-1 text-muted-foreground">
+        {tn(hidden, "+{count} more", "+{count} more")}
+      </div>
     );
   }
   return (

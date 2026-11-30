@@ -15,7 +15,12 @@ import {
   type ThreadStatusSalience,
   type ThreadStatusTone,
 } from "@t3tools/client-runtime/state/thread-status";
+import {
+  runningChildrenChipLabel,
+  runningChildrenSummary,
+} from "@t3tools/client-runtime/state/threads";
 import { useAtomValue } from "@effect/atom-react";
+import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { threadTagPickerTargetAtom } from "./ThreadTagPicker";
 import { orchestrationEnvironment } from "../../state/orchestration";
@@ -55,7 +60,7 @@ import {
   type EnvironmentId,
 } from "@t3tools/contracts";
 import type { SnoozePresetSetting, StatusColors } from "@t3tools/contracts/settings";
-import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
+import { canSnooze, settledReasonLabel } from "@t3tools/client-runtime/state/thread-settled";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useNavigation } from "@react-navigation/native";
@@ -94,7 +99,12 @@ import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { copyThreadReference } from "../../lib/copyThreadReference";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
-import { useThreadShell } from "../../state/entities";
+import {
+  readThreadShell,
+  useRunningChildThreads,
+  useThreadShell,
+  useThreadTitle,
+} from "../../state/entities";
 import { useThreadFolderNames } from "../../state/thread-folders";
 import {
   environmentSupportsThreadFolders,
@@ -1152,8 +1162,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     onSetThreadAutoSettle,
     onMoveThread,
   } = props;
-  const thread =
-    useThreadShell(scopeThreadRef(props.thread.environmentId, props.thread.id)) ?? props.thread;
+  const threadRef = scopeThreadRef(props.thread.environmentId, props.thread.id);
+  const thread = useThreadShell(threadRef) ?? props.thread;
+  const runningChildThreads = useRunningChildThreads(threadRef);
   const snoozedRow = props.snoozed === true;
   const pinnedRow = props.pinned === true;
   const dormant = useSwipeRowDormant(props.activationKey);
@@ -1278,7 +1289,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           }
         : {
             title: thread.title,
-            status: null,
+            status:
+              isUnread && !snoozedRow && statusText ? { label: statusText, duration: null } : null,
             lastKnownMachine: null,
             woke: false,
             time:
@@ -1297,6 +1309,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             pullRequest: null,
           },
     ),
+    runningChildThreads.length > 0 ? runningChildrenSummary(runningChildThreads.length) : null,
     labels.color,
     labels.notifications,
   ]
@@ -1337,6 +1350,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const blockedTags = useAtomValue(serverEnvironment.blockedThreadTagsAtom(thread.environmentId));
   const tags = thread.source.tags;
   const navigation = useNavigation();
+  const parentRef = chatParentRef(thread);
+  const hasLoadedParent = useThreadTitle(parentRef) !== null;
   const handleRegenerateTitle = useCallback(
     () => onRegenerateThreadTitle(thread),
     [onRegenerateThreadTitle, thread],
@@ -1542,8 +1557,17 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       isRegeneratingTitle,
     ],
   );
+  const holdsWork = threadWaitingOnCount(thread) > 0;
+  const settledReason =
+    thread.settledOverride === "settled" ? settledReasonLabel(thread.settledReason) : null;
   const readOnlyMenuActions = useMemo<MenuAction[]>(
     () => [
+      ...(holdsWork
+        ? [{ id: "show-running-work", title: t("Show running work"), image: "list.bullet" }]
+        : []),
+      ...(hasLoadedParent
+        ? [{ id: "go-to-parent", title: t("Go to parent chat"), image: "arrow.turn.left.up" }]
+        : []),
       { id: "copy-thread", title: t("Copy thread"), image: "text.bubble" },
       { id: "copy-thread-id", title: t("Copy thread ID"), image: "doc.on.doc" },
       { id: "export-markdown", title: t("Export as Markdown"), image: "square.and.arrow.up" },
@@ -1551,7 +1575,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         ? [{ id: "share-guest", title: t("Share with guest"), image: "person.badge.plus" }]
         : []),
     ],
-    [canShareWithGuest],
+    [canShareWithGuest, hasLoadedParent, holdsWork],
   );
   const menuActions = useMemo<MenuAction[]>(() => {
     const nested = Platform.OS === "ios";
@@ -1729,6 +1753,17 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       if (nativeEvent.event === "copy-thread-id") {
         copyTextWithHaptic(thread.id, { target: "thread-id" });
       }
+      if (nativeEvent.event === "go-to-parent") {
+        const parent = chatParentRef(thread);
+        const parentShell = parent === null ? null : readThreadShell(parent);
+        if (parentShell !== null) onSelectThread(parentShell);
+      }
+      if (nativeEvent.event === "show-running-work") {
+        navigation.navigate("ThreadBackgroundWork", {
+          environmentId: thread.environmentId,
+          threadId: thread.id,
+        });
+      }
       if (nativeEvent.event === "share-guest") {
         navigation.navigate("ThreadGuestShare", {
           environmentId: thread.environmentId,
@@ -1765,6 +1800,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       props.project?.title,
       thread,
       navigation,
+      onSelectThread,
       handleArchive,
       handleDelete,
       handleRegenerateTitle,
@@ -1877,10 +1913,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         snoozePresets: secondaryAction === null ? null : snoozePresets,
         pullRequest: variant === "card" ? prBadgeLabel : null,
         dismissWoke: variant === "card" && showsWoke,
+        showRunningWork: holdsWork,
       }),
     [
       canOperateThread,
       canTriage,
+      holdsWork,
       prBadgeLabel,
       primaryAction,
       secondaryAction,
@@ -1903,6 +1941,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     {
       needsYou: status === "approval" || status === "input" || status === "request",
       failed: status === "failed" || status === "limited",
+      runningChildren: runningChildThreads.length > 0,
       pr: variant === "card" && pr !== null,
       machineOffline: machineUnreachable,
       draft: false,
@@ -1931,6 +1970,33 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const renderedMarkerKind: RowMarkerKind | null = statusCoversPrimary
     ? null
     : pickedMarkers.primary;
+
+  const runningChildrenMarker =
+    renderedMarkerKind === "runningChildren" ? (
+      <View className="flex-row items-center gap-0.5">
+        <SymbolView
+          name="arrow.turn.down.right"
+          size={11}
+          tintColorClassName={
+            selected
+              ? selectedThreadRowColors.iconTintClassName
+              : rowAppearance.mutedIconTintClassName
+          }
+          type="monochrome"
+        />
+        <Text
+          className={cn(
+            "text-xs",
+            selected
+              ? selectedThreadRowColors.mutedForegroundClassName
+              : rowAppearance.mutedForegroundClassName,
+          )}
+          numberOfLines={1}
+        >
+          {runningChildrenChipLabel(runningChildThreads.length)}
+        </Text>
+      </View>
+    ) : null;
 
   const offlineMarker =
     renderedMarkerKind === "machineOffline" && props.machineAvailability !== undefined ? (
@@ -2044,6 +2110,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           style={{ minHeight: titleLineHeight }}
         >
           {offlineMarker}
+          {runningChildrenMarker}
           {renderedMarkerKind === "queued" ? <QueuedMessageIcon selected={selected} /> : null}
           {renderedMarkerKind === "scheduled" ? (
             <SymbolView
@@ -2422,8 +2489,21 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           </View>
           {slimStatusMarker}
           {offlineMarker}
+          {runningChildrenMarker}
           {renderedMarkerKind === "tags" ? tagChips : null}
           {renderedMarkerKind === "queued" ? <QueuedMessageIcon selected={selected} /> : null}
+          {isUnread && !snoozedRow ? (
+            <SymbolView
+              name="circle.fill"
+              size={8}
+              tintColorClassName={
+                selected
+                  ? selectedThreadRowColors.iconTintClassName
+                  : threadStatusToneClasses(DONE_STATUS_LABEL.tone, statusColors).iconTintClassName
+              }
+              type="monochrome"
+            />
+          ) : null}
           <Text
             className={cn(
               "text-sm tabular-nums",
@@ -2454,7 +2534,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   if (!canSwipe)
     return (
       <View style={rowAppearance.swipeContainerStyle}>
-        <Menu actions={availableMenuActions} onPressAction={handleMenuAction} shouldOpenOnLongPress>
+        <Menu
+          actions={availableMenuActions}
+          onPressAction={handleMenuAction}
+          shouldOpenOnLongPress
+          {...(settledReason === null ? {} : { title: settledReason })}
+        >
           {rowContent(() => {})}
         </Menu>
       </View>
@@ -2490,6 +2575,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             actions={availableMenuActions}
             onPressAction={handleMenuAction}
             shouldOpenOnLongPress
+            {...(settledReason === null ? {} : { title: settledReason })}
           >
             {rowContent(close)}
           </Menu>

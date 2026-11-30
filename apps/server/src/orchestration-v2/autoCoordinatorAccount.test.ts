@@ -3,6 +3,7 @@ import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { autoCoordinatorInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { autoCoordinatorAccounts, autoCoordinatorBriefInput } from "./autoCoordinatorAccount.ts";
 
 const first = ProviderInstanceId.make("codex_first");
@@ -1121,5 +1122,179 @@ it("discovers all distinct enabled providers for delegation and independent revi
     model: "muse-wonder",
     options: [],
     providerInstanceId: museId,
+  });
+});
+
+describe("AB#7422 Neon/Opus/Astra matrix, 4th driver, and limited-capability providers", () => {
+  const agId = ProviderInstanceId.make("antigravity_main");
+  const claudeId = ProviderInstanceId.make("claude_main");
+  const codexId = ProviderInstanceId.make("codex_main");
+  const fixture4Id = ProviderInstanceId.make("fixture4_main");
+  const agDriver = ProviderDriverKind.make("antigravity");
+  const claudeDriver = ProviderDriverKind.make("claudeAgent");
+  const codexDriver = ProviderDriverKind.make("codex");
+  const fixture4Driver = ProviderDriverKind.make("fixture4");
+  const reasoning = (id: string) => ({
+    optionDescriptors: [
+      {
+        id,
+        label: "Reasoning",
+        type: "select" as const,
+        role: "reasoning" as const,
+        options: ["low", "high", "xhigh"].map((v) => ({ id: v, label: v })),
+      },
+    ],
+  });
+  const agProvider = provider(agId, {
+    driver: agDriver,
+    displayName: "Antigravity",
+    models: [
+      {
+        slug: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        isCustom: false,
+        capabilities: reasoning("thinking_level"),
+      },
+    ],
+  });
+  const claudeProvider = provider(claudeId, {
+    driver: claudeDriver,
+    displayName: "Claude",
+    models: [
+      {
+        slug: "claude-opus-5-5",
+        name: "Opus",
+        aliases: ["opus"],
+        isCustom: false,
+        capabilities: reasoning("effort"),
+      },
+    ],
+  });
+  const codexProvider = provider(codexId, {
+    driver: codexDriver,
+    displayName: "Codex",
+    models: [
+      {
+        slug: "gpt-6.2-astra",
+        name: "Astra",
+        isCustom: false,
+        capabilities: reasoning("reasoningEffort"),
+      },
+    ],
+  });
+
+  const cases = [
+    {
+      label: "Neon",
+      driver: agDriver,
+      own: agProvider,
+      selection: { instanceId: agId, model: "gemini-4-neon" },
+      peers: [claudeProvider, codexProvider],
+    },
+    {
+      label: "Opus",
+      driver: claudeDriver,
+      own: claudeProvider,
+      selection: { instanceId: claudeId, model: "claude-opus-5-5" },
+      peers: [codexProvider, agProvider],
+    },
+    {
+      label: "Astra",
+      driver: codexDriver,
+      own: codexProvider,
+      selection: { instanceId: codexId, model: "gpt-6.2-astra" },
+      peers: [claudeProvider, agProvider],
+    },
+  ] as const;
+
+  it.each(cases.flatMap((c) => ([0, 1, 2] as const).map((peerCount) => ({ ...c, peerCount }))))(
+    "builds Auto coordinator brief for $label with $peerCount peers",
+    ({ driver, own, selection, peers, peerCount }) => {
+      const activePeers = peers.slice(0, peerCount);
+      const all = [own, ...activePeers];
+      const briefInput = autoCoordinatorBriefInput({
+        driver,
+        selection,
+        projectId: ProjectId.make("project:auto-matrix"),
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: Object.fromEntries(
+            all.map((entry) => [entry.instanceId, { driver: entry.driver, enabled: true }]),
+          ),
+          providerInstanceFailoverOrder: all.map((entry) => entry.instanceId),
+        },
+        nowMs: Date.parse("2026-11-30T12:00:00Z"),
+        recordedLimits: new Map(),
+        orchestrationCapableInstanceIds: new Set(all.map((entry) => entry.instanceId)),
+        providers: all,
+      });
+      const brief = autoCoordinatorInstructions(briefInput);
+      expect(brief).not.toBeNull();
+      expect(briefInput.otherProviders?.length).toBe(peerCount);
+      expect(briefInput.otherReviewer !== undefined).toBe(peerCount > 0);
+      expect(briefInput.ownReviewer?.providerInstanceId).toBe(own.instanceId);
+    },
+  );
+
+  it("includes a 4th fixture driver and a limited-capability provider (no xhigh, limited runtime modes) in peer discovery and fallback review", () => {
+    const limitedAgId = ProviderInstanceId.make("ag_limited");
+    const limitedAg = provider(limitedAgId, {
+      driver: agDriver,
+      displayName: "Antigravity Basic",
+      supportedRuntimeModes: ["approval-required"],
+      models: [
+        {
+          slug: "gemini-3-pro",
+          name: "Gemini 3 Pro",
+          isDefault: true,
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    });
+    const fixture4 = provider(fixture4Id, {
+      driver: fixture4Driver,
+      displayName: "Fixture Four",
+      supportedRuntimeModes: ["approval-required"],
+      models: [
+        {
+          slug: "fixture4-default",
+          name: "Fixture Four Default",
+          isDefault: true,
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    });
+    const briefInput = autoCoordinatorBriefInput({
+      driver: fixture4Driver,
+      selection: { instanceId: fixture4Id, model: "fixture4-default" },
+      projectId: ProjectId.make("project:limited-cap"),
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [fixture4Id]: { driver: fixture4Driver, enabled: true },
+          [limitedAgId]: { driver: agDriver, enabled: true },
+        },
+        providerInstanceFailoverOrder: [limitedAgId, fixture4Id],
+      },
+      nowMs: Date.parse("2026-11-30T12:00:00Z"),
+      recordedLimits: new Map(),
+      orchestrationCapableInstanceIds: new Set([fixture4Id, limitedAgId]),
+      providers: [fixture4, limitedAg],
+    });
+    expect(briefInput.otherProviders?.map((entry) => entry.providerInstanceId)).toEqual([
+      limitedAgId,
+    ]);
+    expect(briefInput.otherReviewer).toEqual({
+      model: "gemini-3-pro",
+      options: [],
+      providerInstanceId: limitedAgId,
+    });
+    const brief = autoCoordinatorInstructions(briefInput);
+    expect(brief).not.toBeNull();
+    expect(brief).toContain("Fixture Four Default");
+    expect(brief).toContain("ag_limited");
+    expect(brief).toContain("gemini-3-pro");
   });
 });

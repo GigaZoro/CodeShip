@@ -4,8 +4,14 @@ import type {
   OrchestrationV2PendingBackgroundTask,
   OrchestrationV2ProviderGoal,
   OrchestrationV2ProviderSession,
+  OrchestrationV2Subagent,
   ThreadId,
 } from "@t3tools/contracts";
+import {
+  pendingTaskSubagent,
+  resolveSubagentStopTarget,
+  type SubagentStopTarget,
+} from "@t3tools/client-runtime/state/subagentRuntime";
 import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import {
   presentPendingBackgroundWork,
@@ -14,6 +20,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-execution";
 import { childThreadInputsTitle } from "@t3tools/client-runtime/state/threads";
 import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
+import { backgroundTaskHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import * as DateTime from "effect/DateTime";
 
@@ -31,6 +38,7 @@ import {
 import { Fragment } from "react";
 
 import { tickTextContent } from "~/lib/tickTextContent";
+import { HeldWorkHeadline, HeldWorkStateText } from "../HeldWorkState";
 import { BackgroundWorkDetails } from "./BackgroundWorkDetails";
 import { Button, InlineButton } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -220,9 +228,13 @@ export function backgroundWorkNowItem(
     readonly threadId: ThreadId;
     readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
     readonly turnItems: ThreadStructure["turnItems"];
+    readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
     readonly stopDisabled: boolean;
     readonly stopping: boolean;
     readonly onStop: () => Promise<void>;
+    /** The task whose own Stop is in flight. */
+    readonly stoppingTaskId: string | null;
+    readonly onStopTask: (taskId: string, target: SubagentStopTarget) => void;
     readonly onOpenThread: (threadId: ThreadId) => void;
   },
   resolve: typeof t = t,
@@ -239,6 +251,12 @@ export function backgroundWorkNowItem(
     );
     const subagent = item?.type === "subagent" ? item : undefined;
     const command = item?.type === "command_execution" ? item.input : subagent?.command?.command;
+    const childThreadId = task.childThreadId ?? subagent?.childThreadId ?? undefined;
+    const record =
+      task.kind === "subagent"
+        ? (input.subagents.find((candidate) => candidate.id === subagent?.subagentId) ??
+          pendingTaskSubagent({ ...task, childThreadId }, input.subagents))
+        : undefined;
     return {
       task,
       label:
@@ -251,16 +269,26 @@ export function backgroundWorkNowItem(
         ) : (
           task.label
         ),
-      childThreadId: task.childThreadId ?? subagent?.childThreadId ?? undefined,
       activity: subagent?.progress?.replace(/\s+/gu, " ").trim() || null,
       startedAtMs: item?.startedAt ? DateTime.toEpochMillis(item.startedAt) : task.startedAtMs,
-      updatedAtMs: subagent ? DateTime.toEpochMillis(subagent.updatedAt) : 0,
+      childThreadId: childThreadId ?? record?.childThreadId ?? undefined,
+      // Commands and monitors have no Stop of their own; the line's Stop ends them.
+      stopTarget: record === undefined ? null : resolveSubagentStopTarget(record),
     };
   });
+  const heldTaskIds = new Set(
+    input.tasks.filter((task) => backgroundTaskHoldsCompletion(task)).map((task) => task.taskId),
+  );
+  const stateText = (row: (typeof rows)[number], trailingSeparator = false) =>
+    heldTaskIds.has(row.task.taskId) ? (
+      <HeldWorkStateText
+        item={row.task}
+        environmentId={input.environmentId}
+        childThreadId={row.childThreadId}
+        trailingSeparator={trailingSeparator}
+      />
+    ) : null;
   const [only] = rows.length === 1 ? rows : [];
-  const newest = rows
-    .filter((row) => row.activity)
-    .toSorted((left, right) => right.updatedAtMs - left.updatedAtMs)[0];
   const isCommand = (row: (typeof rows)[number]) => row.task.kind !== "subagent";
   const onlyThreadId = only?.childThreadId;
   const startedAtMs = only?.startedAtMs ?? null;
@@ -274,25 +302,58 @@ export function backgroundWorkNowItem(
             ? tx("Waiting · {task}", { task: only.label })
             : tx("Running · {task}", { task: only.label })}
         </>
+      ) : only ? (
+        presentation.title
+      ) : presentation.waiting ? (
+        <HeldWorkHeadline
+          items={presentation.items.filter((item) => heldTaskIds.has(item.taskId))}
+          fallback={presentation.title}
+        />
       ) : (
         presentation.title
       ),
-    description: only ? (
-      only.activity
-    ) : newest ? (
-      <>
-        {newest.label}: {newest.activity}
-      </>
-    ) : (
-      rows.map((row, index) => (
-        <Fragment key={row.task.taskId}>
-          {index > 0 ? ", " : null}
-          {row.label}
-        </Fragment>
-      ))
-    ),
+    description: only?.activity,
+    rows: only
+      ? undefined
+      : rows.map((row) => {
+          const { stopTarget, childThreadId } = row;
+          const stopping = input.stoppingTaskId === row.task.taskId;
+          return (
+            <li key={row.task.taskId} className="flex min-w-0 items-center gap-2.5">
+              <span className="min-w-0 flex-1 truncate">
+                <span className="text-foreground/80">{row.label}</span>
+                {row.activity ? (
+                  <span className="ms-1.5 text-muted-foreground/60 light:text-muted-foreground/80">
+                    {row.activity}
+                  </span>
+                ) : null}
+              </span>
+              {stateText(row)}
+              {childThreadId === undefined ? null : (
+                <InlineButton
+                  tone="muted"
+                  aria-label={t("Open {task}", { task: row.task.label })}
+                  onClick={() => onOpenThread(childThreadId)}
+                >
+                  {t("Open")}
+                </InlineButton>
+              )}
+              {stopTarget === null ? null : (
+                <InlineButton
+                  tone="muted"
+                  aria-label={t("Stop {task}", { task: row.task.label })}
+                  disabled={input.stopDisabled || input.stoppingTaskId !== null}
+                  onClick={() => input.onStopTask(row.task.taskId, stopTarget)}
+                >
+                  {stopping ? t("Stopping...") : t("Stop")}
+                </InlineButton>
+              )}
+            </li>
+          );
+        }),
     actions: (
       <>
+        {only ? stateText(only, true) : null}
         {startedAtMs === null ? null : (
           <>
             <span
@@ -322,7 +383,7 @@ export function backgroundWorkNowItem(
           disabled={input.stopDisabled}
           onClick={() => void input.onStop()}
         >
-          {input.stopping ? t("Stopping...") : t("Stop")}
+          {input.stopping ? t("Stopping...") : only ? t("Stop") : t("Stop all")}
         </InlineButton>
       </>
     ),

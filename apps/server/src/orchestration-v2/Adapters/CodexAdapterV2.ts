@@ -175,6 +175,7 @@ import {
   makeProviderFailureTurnItem,
   makeProviderRetryTurnItem,
   PROVIDER_RETRY_BUDGET_MS,
+  ProviderOptionSelectionError,
 } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
@@ -1019,6 +1020,51 @@ const decodeTurnReasoningEffort = Schema.decodeUnknownEffect(
   Schema.Union([CodexSchema.V2TurnStartParams__ReasoningEffort, Schema.Null]),
 );
 
+/**
+ * Verifies an explicitly requested Codex reasoning effort before opening a session or sending a turn.
+ * Selections without an explicit effort option remain eligible without restriction.
+ */
+const CODEX_VALID_REASONING_EFFORTS = new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+]);
+
+export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexModelSelection")(
+  function* (modelSelection: ModelSelection) {
+    const explicitEffort =
+      getModelSelectionStringOptionValue(modelSelection, "reasoningEffort") ??
+      getModelSelectionStringOptionValue(modelSelection, "effort");
+    if (explicitEffort === undefined || explicitEffort.trim().length === 0) {
+      return undefined;
+    }
+    const normalized = explicitEffort.trim();
+    if (!CODEX_VALID_REASONING_EFFORTS.has(normalized)) {
+      return yield* new ProviderOptionSelectionError({
+        model: modelSelection.model,
+        optionId: "reasoningEffort",
+        value: normalized,
+        reason: "unsupported_value",
+      });
+    }
+    return yield* decodeTurnReasoningEffort(normalized).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderOptionSelectionError({
+            model: modelSelection.model,
+            optionId: "reasoningEffort",
+            value: normalized,
+            reason: "unsupported_value",
+            cause,
+          }),
+      ),
+    );
+  },
+);
+
 type CodexTurnStartParams = typeof CodexClient.V2TurnStartParams.Type;
 const decodeCodexTurnStartParams = Schema.decodeUnknownEffect(CodexClient.V2TurnStartParams);
 const isProviderMcpSignInError = Schema.is(ProviderMcpSignInError);
@@ -1126,11 +1172,17 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
             ],
           }
         : baseSandboxPolicy;
-    const selectedEffort =
-      getModelSelectionStringOptionValue(input.modelSelection, "reasoningEffort") ??
-      codexDefaultReasoningEffortOverride(input.modelSelection.model);
+    const verifiedExplicitEffort = yield* verifyCodexModelSelection(input.modelSelection);
+    const defaultEffort =
+      verifiedExplicitEffort === undefined
+        ? codexDefaultReasoningEffortOverride(input.modelSelection.model)
+        : undefined;
     const effort =
-      selectedEffort === undefined ? undefined : yield* decodeTurnReasoningEffort(selectedEffort);
+      verifiedExplicitEffort !== undefined
+        ? verifiedExplicitEffort
+        : defaultEffort === undefined
+          ? undefined
+          : yield* decodeTurnReasoningEffort(defaultEffort);
     const serviceTier =
       input.omitServiceTier === true
         ? undefined
@@ -2641,6 +2693,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const onUsageLimits = adapterOptions.bindUsageLimits
           ? yield* adapterOptions.bindUsageLimits
           : undefined;
+        yield* verifyCodexModelSelection(input.modelSelection).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderAdapter.ProviderAdapterOpenSessionError({
+                driver: CODEX_PROVIDER,
+                providerSessionId: input.providerSessionId,
+                cause,
+              }),
+          ),
+        );
         const scope = yield* Scope.Scope;
         const resolvedRuntime =
           adapterOptions.resolveRuntime === undefined

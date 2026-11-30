@@ -17,6 +17,7 @@ import { AutoRoutingConstraints, type ModelSelection } from "@t3tools/contracts/
 import { isOrchestrationV2TerminalRunStatus } from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpSharedScheduledTasksResult } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { RepoCapExemption } from "@t3tools/contracts/repoCap";
 import {
   compareScheduledTaskSharedRevisions,
   DEFAULT_RUN_CONDITION_TIMEOUT_SECONDS,
@@ -25,7 +26,6 @@ import {
   defaultScheduledTaskMachineOrder,
   MAX_SCHEDULED_TASK_DESCRIPTION_LENGTH,
   MAX_SCHEDULED_TASK_MAX_LIVE_RUNS,
-  RepoCapExemption,
   RUN_CONDITION_FAILING_STREAK,
   ScheduledTask,
   type ScheduledTaskApplySharedInput,
@@ -2630,6 +2630,7 @@ export const layer = Layer.effect(
     // Settings decide the launch model, and a limited account can hand the launch to another.
     const launchSelectionFor = Effect.fn("ScheduledTaskService.launchSelectionFor")(function* (
       task: ScheduledTask,
+      launchId?: string,
     ) {
       const own: ModelSelection = launchModelSelection(yield* readSettings, task);
       const route: AccountRouting.LaunchRoute = Option.isNone(accountRouting)
@@ -2638,6 +2639,7 @@ export const layer = Layer.effect(
             selection: own,
             projectId: task.projectId,
             scheduled: true,
+            ...(launchId === undefined ? {} : { launchId }),
             ...(task.fallbackModelSelections === undefined
               ? {}
               : { fallbackModelSelections: task.fallbackModelSelections }),
@@ -3050,7 +3052,7 @@ export const layer = Layer.effect(
         if (trigger !== "manual" && (yield* isUpdateDraining())) return yield* holdAutomaticStart;
         const selectTarget = Effect.gen(function* () {
           return active.threadId === null
-            ? { type: "launch" as const, ...(yield* launchSelectionFor(active)) }
+            ? { type: "launch" as const, ...(yield* launchSelectionFor(active, runRecordId)) }
             : { type: "bound" as const, threadId: ThreadId.make(active.threadId) };
         });
         // A prompt fetch or account lookup can outlast the initial admission check.

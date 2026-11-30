@@ -15,6 +15,7 @@ import {
   isOrchestrationV2WorkActive,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadShell,
+  type ThreadAutoSettledReason,
 } from "@t3tools/contracts/orchestrationV2";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
@@ -316,7 +317,7 @@ function deliveredChildSettlementAt(
   return DateTime.toEpochMillis(ranAt) <= resultAtMs ? ranAt : null;
 }
 
-export function resolveAutoSettlementAt(input: {
+type AutoSettlementInput = {
   readonly thread: SettlementRuleThread & AgentStartedSettlementThread;
   readonly pullRequest: SettlementPullRequest | null;
   readonly nowMs: number;
@@ -325,7 +326,17 @@ export function resolveAutoSettlementAt(input: {
   readonly autoSettleAgentStartedThreads?: boolean;
   readonly autoSettleLegacyRules?: boolean;
   readonly autoSettleKeepPullRequests?: boolean;
-}): DateTime.Utc | null {
+};
+
+export function resolveAutoSettlementAt(input: AutoSettlementInput): DateTime.Utc | null {
+  return resolveAutoSettlement(input)?.settledAt ?? null;
+}
+
+/** The rule that settles the thread now, if any, and the time it settles at. */
+export function resolveAutoSettlement(input: AutoSettlementInput): {
+  readonly settledAt: DateTime.Utc;
+  readonly reason: Exclude<ThreadAutoSettledReason, "delivered">;
+} | null {
   const { thread } = input;
   let pullRequest = input.pullRequest;
   const links = settlementPullRequestLinks(thread.pullRequests ?? []);
@@ -367,7 +378,9 @@ export function resolveAutoSettlementAt(input: {
     pullRequest?.state !== "open" &&
     (!hasPullRequest || pullRequest !== null)
   ) {
-    return thread.latestRunCompletedAt ?? null;
+    return thread.latestRunCompletedAt == null
+      ? null
+      : { settledAt: thread.latestRunCompletedAt, reason: "agent_started_complete" };
   }
   if (input.autoSettleLegacyRules === false) return null;
   if (
@@ -375,7 +388,7 @@ export function resolveAutoSettlementAt(input: {
     !awaitsMergeWake &&
     pullRequestSettles(thread, pullRequest, input.autoSettleOnMerge)
   ) {
-    return DateTime.makeUnsafe(activityAtMs);
+    return { settledAt: DateTime.makeUnsafe(activityAtMs), reason: "pull_request" };
   }
   if (input.autoSettleKeepPullRequests === true && hasPullRequest) return null;
   if (input.autoSettleAfterDays === null) return null;
@@ -385,7 +398,7 @@ export function resolveAutoSettlementAt(input: {
   const inactivityAtMs =
     latestMillis([activityAtMs, toMillis(thread.lastSnoozeWakeAt), timerWakeAtMs]) ?? activityAtMs;
   return inactivityAtMs < input.nowMs - input.autoSettleAfterDays * DAY_MS
-    ? DateTime.makeUnsafe(inactivityAtMs)
+    ? { settledAt: DateTime.makeUnsafe(inactivityAtMs), reason: "inactivity" }
     : null;
 }
 
@@ -682,29 +695,28 @@ export const make = Effect.gen(function* () {
         const settlesWithParent = subagent ? thread.parentDone : isDelegatedAppThread(thread);
         if (subagent && !settlesWithParent && deliveredAt === null) return null;
         let settledAt = deliveredAt;
-        // The command rechecks it, so a person writing in before the settle lands keeps the chat.
-        let agentStarted = false;
+        // A child settling with its parent has handed its work back like one that delivered it.
+        let settledReason: ThreadAutoSettledReason = "delivered";
         if (!settlesWithParent) {
           // thread.auto-settle does not recheck settings, so read them per decision; reads are cached.
           const currentSettings = resolveProjectSettings(
             yield* settingsService.getSettings,
             thread.projectId,
           ).settings;
-          settledAt ??= resolveAutoSettlementAt({
-            thread,
-            pullRequest,
-            nowMs: decisionNowMs,
-            autoSettleAfterDays: currentSettings.sidebarAutoSettleAfterDays,
-            autoSettleOnMerge: currentSettings.sidebarAutoSettleOnMerge,
-            autoSettleAgentStartedThreads: currentSettings.sidebarAutoSettleScheduledThreads,
-            autoSettleLegacyRules: automaticSettlementEnabled,
-            autoSettleKeepPullRequests: currentSettings.sidebarAutoSettleKeepPullRequests,
-          });
-          if (settledAt === null) return thread;
-          agentStarted =
-            deliveredAt === null &&
-            currentSettings.sidebarAutoSettleScheduledThreads &&
-            agentStartedSettlementBlockers(thread).length === 0;
+          if (deliveredAt === null) {
+            const settlement = resolveAutoSettlement({
+              thread,
+              pullRequest,
+              nowMs: decisionNowMs,
+              autoSettleAfterDays: currentSettings.sidebarAutoSettleAfterDays,
+              autoSettleOnMerge: currentSettings.sidebarAutoSettleOnMerge,
+              autoSettleAgentStartedThreads: currentSettings.sidebarAutoSettleScheduledThreads,
+              autoSettleLegacyRules: automaticSettlementEnabled,
+              autoSettleKeepPullRequests: currentSettings.sidebarAutoSettleKeepPullRequests,
+            });
+            if (settlement === null) return thread;
+            ({ settledAt, reason: settledReason } = settlement);
+          }
           if (
             !sharesParentWorktree(thread) &&
             !(yield* releasesUnmergedWork(
@@ -726,6 +738,7 @@ export const make = Effect.gen(function* () {
           threadId: thread.id,
           snapshotAt: thread.updatedAt,
           ...(settledAt === null ? {} : { settledAt }),
+          settledReason,
           // Without it the recheck needs the parent still done, so a reopened parent keeps the child.
           ...(deliveredAt === null || settlesWithParent || thread.parentResultAt === null
             ? {}
@@ -733,7 +746,6 @@ export const make = Effect.gen(function* () {
           ...(deliveredAt === null || settlesWithParent || thread.parentResultKey === null
             ? {}
             : { parentResultKey: thread.parentResultKey }),
-          ...(agentStarted ? { agentStarted: true as const } : {}),
         });
         return null;
       },

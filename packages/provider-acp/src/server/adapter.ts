@@ -8,6 +8,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import { REASONING_EFFORT_OPTION_IDS } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   AUTHENTICATION_FAILED_FAILURE_CODE,
@@ -156,6 +157,7 @@ import {
   makeProviderFailure,
   makeProviderRetryTurnItem,
   providerErrorClass,
+  ProviderOptionSelectionError,
 } from "@t3tools/provider-core/server/failure";
 import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
@@ -9498,6 +9500,40 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             });
           }
           const configOptions = yield* runtime.getConfigOptions;
+          const requestedConcreteModel = modelSelection.model.trim();
+          const isExplicitModelSelection =
+            requestedConcreteModel.length > 0 &&
+            requestedConcreteModel !== "default" &&
+            requestedConcreteModel !== "auto" &&
+            !requestedConcreteModel.endsWith("-default");
+          if (
+            isExplicitModelSelection &&
+            appliedModel !== undefined &&
+            appliedModel.length > 0 &&
+            appliedModel !== "default" &&
+            appliedModel !== "auto"
+          ) {
+            const modelCategoryOptions = configOptions.filter(
+              (option) =>
+                option.category === "model" &&
+                option.type === "select" &&
+                option.id.trim().length > 0,
+            );
+            const activeModelOption = modelCategoryOptions.find(
+              (option) => typeof option.currentValue === "string" && option.currentValue.length > 0,
+            );
+            if (
+              activeModelOption !== undefined &&
+              !modelCategoryOptions.some((option) => option.currentValue === appliedModel)
+            ) {
+              return yield* new AcpModelSelectionError({
+                model: modelSelection.model,
+                cause: EffectAcpErrors.AcpRequestError.invalidParams(
+                  `The session remained on model "${activeModelOption.currentValue}" instead of "${appliedModel}".`,
+                ),
+              });
+            }
+          }
           // A picked mode applies only when the flavor places it within the bound; an unknown mode
           // could be the agent's own skip-approval mode. Modes known to be permission levels are
           // also bounded by the thread's runtime mode, so model options cannot widen it.
@@ -9514,6 +9550,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 option.id === id &&
                 (option.category === "mode" || option.category === "collaboration_mode"),
             );
+          const isBindingEffortOption = (id: string) =>
+            REASONING_EFFORT_OPTION_IDS.includes(id) ||
+            configOptions.some((option) => option.id === id && option.category === "thought_level");
           const withinCeiling = (selection: { readonly id: string; readonly value: unknown }) => {
             if (ceiling === undefined || ceiling === "full-access" || !isModeChoice(selection.id)) {
               return true;
@@ -9549,10 +9588,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const configSelections = hasNativeConfigWithSyntheticModeId
             ? optionSelections
             : optionSelections.filter((selection) => selection.id !== ACP_SESSION_MODE_OPTION_ID);
-          // Probe descriptors union models; skip options absent from the live session and use agent defaults.
+          // Explicitly requested effort options are binding and verified against the live post-model-switch
+          // session options before any prompt is sent; other probe-unioned options remain best-effort.
           const unsupportedConfigIds = configSelections
             .map((selection) => selection.id)
-            .filter((id) => !availableConfigIds.has(id));
+            .filter((id) => !availableConfigIds.has(id) && !isBindingEffortOption(id));
           if (unsupportedConfigIds.length > 0) {
             yield* Effect.logWarning(
               "ACP session does not expose requested configuration option(s)",
@@ -9564,9 +9604,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             );
           }
           for (const selection of configSelections) {
-            if (!availableConfigIds.has(selection.id)) continue;
-            // Advertised values union models; skip per-model rejections instead of failing session open.
-            const option = configOptions.find((candidate) => candidate.id === selection.id);
+            const bindingEffort =
+              isBindingEffortOption(selection.id) &&
+              typeof selection.value === "string" &&
+              selection.value.trim().length > 0;
+            if (!availableConfigIds.has(selection.id)) {
+              if (bindingEffort && typeof selection.value === "string") {
+                return yield* new ProviderOptionSelectionError({
+                  model: modelSelection.model,
+                  optionId: selection.id,
+                  value: selection.value,
+                  reason: "missing_option",
+                });
+              }
+              continue;
+            }
+            // Re-read live options so a model switch that removes e.g. xhigh is caught before sending.
+            const liveConfigOptions = yield* runtime.getConfigOptions;
+            const option = liveConfigOptions.find((candidate) => candidate.id === selection.id);
             if (
               option !== undefined &&
               option.type === "select" &&
@@ -9575,20 +9630,60 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const advertisedValues = option.options.flatMap((entry) =>
                 "value" in entry ? [entry.value] : entry.options.map((choice) => choice.value),
               );
-              if (!advertisedValues.includes(selection.value)) continue;
+              if (!advertisedValues.includes(selection.value)) {
+                if (bindingEffort) {
+                  return yield* new ProviderOptionSelectionError({
+                    model: modelSelection.model,
+                    optionId: selection.id,
+                    value: selection.value,
+                    reason: "unsupported_value",
+                  });
+                }
+                continue;
+              }
             }
-            yield* runtime.setConfigOption(selection.id, selection.value).pipe(
-              Effect.catchTags({
-                AcpRequestError: (error) =>
-                  error.code === -32602
-                    ? Effect.logWarning("ACP session rejected a configuration option value", {
+            if (bindingEffort && typeof selection.value === "string") {
+              const requestedValue = selection.value;
+              const setResult = yield* runtime.setConfigOption(selection.id, requestedValue).pipe(
+                Effect.mapError((error) =>
+                  error._tag === "AcpRequestError"
+                    ? new ProviderOptionSelectionError({
+                        model: modelSelection.model,
                         optionId: selection.id,
-                        value: selection.value,
-                        detail: error.message,
+                        value: requestedValue,
+                        reason: "rejected",
+                        cause: error,
                       })
-                    : Effect.fail(error),
-              }),
-            );
+                    : error,
+                ),
+              );
+              const afterOptions = setResult?.configOptions ?? (yield* runtime.getConfigOptions);
+              const appliedOption = afterOptions.find((candidate) => candidate.id === selection.id);
+              if (
+                appliedOption?.type === "select" &&
+                appliedOption.currentValue !== requestedValue
+              ) {
+                return yield* new ProviderOptionSelectionError({
+                  model: modelSelection.model,
+                  optionId: selection.id,
+                  value: requestedValue,
+                  reason: "not_applied",
+                });
+              }
+            } else {
+              yield* runtime.setConfigOption(selection.id, selection.value).pipe(
+                Effect.catchTags({
+                  AcpRequestError: (error) =>
+                    error.code === -32602
+                      ? Effect.logWarning("ACP session rejected a configuration option value", {
+                          optionId: selection.id,
+                          value: selection.value,
+                          detail: error.message,
+                        })
+                      : Effect.fail(error),
+                }),
+              );
+            }
           }
           for (const selection of flavor.sessionConfigForPolicy?.(runtimePolicy) ?? []) {
             const option = (yield* runtime.getConfigOptions).find(
@@ -10381,6 +10476,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
+            ...(turnInput.autoModeInstructions === undefined
+              ? {}
+              : { autoModeInstructions: turnInput.autoModeInstructions }),
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
@@ -10459,7 +10557,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           return {
             prompt,
-            instructionState: text === messageText ? undefined : instructionState,
+            instructionState: isNativeSlashCommand
+              ? undefined
+              : text !== messageText ||
+                  previousInstructionState?.autoModeInstructions !==
+                    instructionState.autoModeInstructions
+                ? instructionState
+                : undefined,
             runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
             appContextEntries,
             compactionMarker,

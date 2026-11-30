@@ -188,8 +188,10 @@ import CodeShipMigration0047 from "./CodeShipMigrations/047_ProviderThreadPinned
 import CodeShipMigration0048 from "./CodeShipMigrations/048_DetachedSessionHosts.ts";
 import CodeShipMigration0049 from "./CodeShipMigrations/049_ApiCreditBalances.ts";
 import CodeShipMigration0050 from "./CodeShipMigrations/050_LaunchedThreadIndex.ts";
-import CodeShipMigration0051 from "./CodeShipMigrations/051_PayloadIndexesJsonValid.ts";
-import CodeShipMigration0052 from "./CodeShipMigrations/052_RunDemandIndex.ts";
+import CodeShipMigration0051 from "./CodeShipMigrations/051_SubagentsDropLaunchedFrom.ts";
+import CodeShipMigration0052 from "./CodeShipMigrations/052_OpeningUserMessageIndex.ts";
+import CodeShipMigration0053 from "./CodeShipMigrations/053_PayloadIndexesJsonValid.ts";
+import CodeShipMigration0054 from "./CodeShipMigrations/054_RunDemandIndex.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -365,8 +367,10 @@ const codeShipMigrationEntries = [
   [48, "DetachedSessionHosts", CodeShipMigration0048],
   [49, "ApiCreditBalances", CodeShipMigration0049],
   [50, "LaunchedThreadIndex", CodeShipMigration0050],
-  [51, "PayloadIndexesJsonValid", CodeShipMigration0051],
-  [52, "RunDemandIndex", CodeShipMigration0052],
+  [51, "SubagentsDropLaunchedFrom", CodeShipMigration0051],
+  [52, "OpeningUserMessageIndex", CodeShipMigration0052],
+  [53, "PayloadIndexesJsonValid", CodeShipMigration0053],
+  [54, "RunDemandIndex", CodeShipMigration0054],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

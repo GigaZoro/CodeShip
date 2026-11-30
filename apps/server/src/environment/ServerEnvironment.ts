@@ -278,7 +278,6 @@ export const make = Effect.gen(function* () {
       scheduledTaskMaxLiveRuns: true,
       linkedScheduledTasks: true,
       delegatedTaskModels: true,
-      finalReview: true,
       providerWorkspaceSnapshotsOnDemand: true,
       modelCatalogRefresh: true,
       usagePriceOverrides: true,

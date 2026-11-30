@@ -13,6 +13,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { Project as ProjectRecord } from "@t3tools/contracts/project";
+import { type RepoCapBypass, passiveIntentOf } from "@t3tools/contracts/repoCap";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
 import type { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
@@ -33,6 +34,7 @@ import * as MachinePlacement from "../../../peer/MachinePlacement.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
+import { withRepoSlotOrUserRequest } from "../../../peer/RepoCapUserRequest.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import { latestActiveRun } from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -838,6 +840,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             .pipe(Effect.tapError(placement.forget));
           return { ...launchedThere, environmentId: placement.environmentId };
         }
+        const routingService = yield* Effect.serviceOption(AccountRouting.AccountRouting);
         if (!replaying)
           yield* OrchestrationMcp.requireAccountWithRoom(
             {
@@ -846,8 +849,34 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               allowFailover: delegatedFrom === undefined,
               background: true,
             },
-            yield* Effect.serviceOption(AccountRouting.AccountRouting),
+            routingService,
           );
+        let resolvedModelSelection = modelSelection;
+        if (
+          !replaying &&
+          modelSelection.quotaAwareAuto === true &&
+          Option.isSome(routingService) &&
+          routingService.value.selectFreshAuto !== undefined
+        ) {
+          const selected = yield* routingService.value.selectFreshAuto({
+            selection: modelSelection,
+            projectId,
+            background: true,
+            discoverMcpSignIns: false,
+            launchId: commandId,
+          });
+          if (selected.status === "no_eligible") {
+            const until =
+              selected.recovery === null
+                ? " until an account reports available usage again"
+                : ` until ${selected.recovery.resetsAt}`;
+            return yield* new OrchestratorMcpFailure({
+              code: "provider_unavailable",
+              message: `Auto has no eligible provider account${until}. The thread was not created. Retry when usage is available, or name a provider model.`,
+            });
+          }
+          resolvedModelSelection = selected.selection;
+        }
         // Another machine's delegate_task child: judged by this machine's memory, which runs it.
         if (!replaying && delegatedFrom !== undefined)
           yield* OrchestrationMcp.requireMemoryForDelegation(
@@ -858,13 +887,17 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           RepoConcurrencyAdmission.isNonImplementationRole(input.delegatedRole)
             ? input.delegatedRole
             : undefined;
+        const passiveIntent = passiveIntentOf(input.intent);
+        const tags = [
+          ...new Set(
+            [nonImplementationDelegatedRole, passiveIntent].filter((tag) => tag !== undefined),
+          ),
+        ];
         const needsRepoSlot =
-          !replaying &&
-          input.scratch !== true &&
-          interactionMode !== "plan" &&
-          input.capExemption === undefined &&
-          nonImplementationDelegatedRole === undefined;
-        const performLaunch = Effect.gen(function* () {
+          !replaying && input.scratch !== true && interactionMode !== "plan" && tags.length === 0;
+        const performLaunch = Effect.fn("mcp.performThreadLaunch")(function* (
+          repoCapBypass: RepoCapBypass | undefined,
+        ) {
           let startedRuntimeMode =
             projectDefaults !== undefined && input.runtimeMode === undefined
               ? yield* resolveRuntimeMode(runtimeMode, projectDefaults.defaultRuntimeMode).pipe(
@@ -893,9 +926,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               });
             }
             startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
-              modelSelection,
+              modelSelection: resolvedModelSelection,
               supportedRuntimeModes: providers.find(
-                (provider) => provider.instanceId === modelSelection.instanceId,
+                (provider) => provider.instanceId === resolvedModelSelection.instanceId,
               )?.supportedRuntimeModes,
             });
           }
@@ -913,7 +946,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   ? {}
                   : { generateTitle: input.generateTitle }),
                 ...(input.generateTitle === true ? {} : { titleRenamed: true }),
-                modelSelection,
+                modelSelection: resolvedModelSelection,
                 runtimeMode: startedRuntimeMode,
                 interactionMode,
                 workspaceStrategy: strategy ?? { type: "root" },
@@ -951,9 +984,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 input.workflowRun === undefined
                   ? {}
                   : { workflowRun: input.workflowRun }),
-                ...(nonImplementationDelegatedRole === undefined
-                  ? {}
-                  : { tags: [nonImplementationDelegatedRole] }),
+                ...(tags.length === 0 ? {} : { tags }),
+                ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
               }).pipe(
                 Effect.mapError((error) => {
                   if (error._tag === "AttachmentClaimError") {
@@ -980,15 +1012,20 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               ),
           );
         });
-        const result = needsRepoSlot
-          ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-              admission: yield* Effect.serviceOption(
-                RepoConcurrencyAdmission.RepoConcurrencyAdmission,
-              ),
-              projectId,
-              use: () => performLaunch,
-            })
-          : yield* performLaunch;
+        const result = !needsRepoSlot
+          ? yield* performLaunch(undefined)
+          : input.capExemption !== undefined
+            ? yield* performLaunch(input.capExemption)
+            : yield* withRepoSlotOrUserRequest({
+                admission: yield* Effect.serviceOption(
+                  RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+                ),
+                projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+                projectId,
+                caller,
+                runId: caller?.activeRunId ?? null,
+                use: performLaunch,
+              });
         const thread = result.projection.thread;
         // A concurrent request can accept the key after the shell lookup.
         if (input.clientRequestId !== undefined)

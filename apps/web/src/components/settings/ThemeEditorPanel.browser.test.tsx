@@ -5,6 +5,8 @@ import type { ReactNode } from "react";
 
 import { act, render } from "../../../test/render";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
+import { themeContrastFailures } from "../../themeContrast";
+import type { ThemeDefinition } from "../../themePalette";
 import { ThemeEditorPanel } from "./ThemeEditorPanel";
 
 function dragHeader(panel: HTMLElement, toX: number, toY: number) {
@@ -48,7 +50,13 @@ function pointerAt(target: HTMLElement, type: string, xFraction: number) {
   );
 }
 
-async function renderPanel(appContent?: ReactNode) {
+async function renderPanel({
+  appContent,
+  onSaved = () => true,
+}: {
+  readonly appContent?: ReactNode;
+  readonly onSaved?: (theme: ThemeDefinition) => boolean;
+} = {}) {
   await page.viewport(1280, 900);
   await using stack = new AsyncDisposableStack();
   // Synthetic pointer ids are not active pointers, so the browser would reject capture.
@@ -64,7 +72,7 @@ async function renderPanel(appContent?: ReactNode) {
         <ThemeEditorPanel
           open
           onOpenChange={() => {}}
-          onSaved={() => true}
+          onSaved={onSaved}
           editingTheme={null}
           initialAppearance="dark"
           restoreTheme={() => {}}
@@ -147,6 +155,34 @@ async function editorElement(selector: string) {
 }
 
 describe("ThemeEditorPanel", () => {
+  it("saves a contrast fix made in simple mode instead of re-deriving it away", async () => {
+    const onSaved = vi.fn((_theme: ThemeDefinition) => true);
+    await using _view = await renderPanel({ onSaved });
+    // Typed character by character, the field expands "#1c1" to "#11cc11" before the rest arrives.
+    const setHex = async (name: string, value: string) => {
+      const field = page.getByRole("textbox", { name });
+      await userEvent.fill(field, value);
+      await userEvent.keyboard("{Enter}");
+    };
+    await setHex("Background hex value", "#000000");
+    await setHex("Accent hex value", "#1c1c1e");
+    // A dark accent on black leaves focus and the terminal cursor below 3:1.
+    await expect
+      .element(page.getByRole("button", { name: "Fix contrast of Focus on Background" }))
+      .toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Fix all" }));
+    await expect.element(page.getByText("All text and controls meet WCAG AA.")).toBeInTheDocument();
+    await expect.element(page.getByRole("button", { name: "Undo contrast fix" })).toHaveFocus();
+
+    await userEvent.type(page.getByRole("textbox", { name: "Theme name" }), "Contrast");
+    // The test's fixed 300px panel box clips the footer, so press it without a pointer.
+    await act(async () => {
+      (page.getByRole("button", { name: "Create theme" }).element() as HTMLElement).click();
+    });
+    expect(onSaved).toHaveBeenCalledOnce();
+    expect(themeContrastFailures(onSaved.mock.calls[0]![0].colors)).toEqual([]);
+  });
+
   it("keeps its left edge when resized after the window shrank", async () => {
     await using view = await renderPanel();
     dragHeader(view.panel, 700, 40);
@@ -248,7 +284,9 @@ describe("ThemeEditorPanel", () => {
   });
 
   it("commits a typed shorthand hex when inspecting an advanced color switches modes", async () => {
-    await using _view = await renderPanel(<div className="bg-sidebar" data-testid="app-sidebar" />);
+    await using _view = await renderPanel({
+      appContent: <div className="bg-sidebar" data-testid="app-sidebar" />,
+    });
     await userEvent.click(page.getByRole("button", { name: "Inspect app colors" }));
     await userEvent.fill(page.getByRole("textbox", { name: "Background hex value" }), "#abc");
 

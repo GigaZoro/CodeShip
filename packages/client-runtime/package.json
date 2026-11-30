@@ -139,6 +139,10 @@
       "types": "./src/scheduledTaskWorktree.ts",
       "default": "./src/scheduledTaskWorktree.ts"
     },
+    "./chat-origin": {
+      "types": "./src/chatOrigin.ts",
+      "default": "./src/chatOrigin.ts"
+    },
     "./connection": {
       "types": "./src/connection/index.ts",
       "default": "./src/connection/index.ts"

@@ -16,6 +16,7 @@ import type {
   ProviderInstanceId,
   RunId,
   ThreadId,
+  ThreadSettledReason,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { t } from "@t3tools/shared/i18n";
@@ -171,6 +172,10 @@ export interface EnvironmentThreadShell {
   readonly delegatedFrom: OrchestrationV2ThreadShell["delegatedFrom"] | null;
   /** The workflow run this thread is an agent step of, if it is one. */
   readonly workflowRun: OrchestrationV2ThreadShell["workflowRun"] | null;
+  /** The chat whose agent launched this one, if one did. Kept apart from lineage. */
+  readonly launchedFrom: OrchestrationV2ThreadShell["launchedFrom"] | null;
+  /** The scheduled task whose prompt opened this thread, if one did. */
+  readonly scheduledTaskId: NonNullable<OrchestrationV2ThreadShell["scheduledTaskId"]> | null;
   readonly activeProviderThreadId: OrchestrationV2ThreadShell["activeProviderThreadId"];
   readonly latestRun: ThreadRunSummary | null;
   readonly runtime: ThreadRuntimeSummary | null;
@@ -199,6 +204,7 @@ export interface EnvironmentThreadShell {
   readonly archivedAt: string | null;
   readonly settledOverride: "settled" | "active" | null;
   readonly settledAt: string | null;
+  readonly settledReason: ThreadSettledReason | null;
   readonly unsettledAt: string | null;
   readonly snoozedUntil: string | null;
   readonly snoozedAt: string | null;
@@ -207,8 +213,6 @@ export interface EnvironmentThreadShell {
   readonly autoSettleDisabledAt?: string | null;
   /** When the user put off what the thread waits on; a wait that starts afterwards needs them. */
   readonly laterAt?: string | null;
-  /** Absent follows the environment's `finalReviewByDefault`. */
-  readonly finalReview?: boolean;
   readonly pinOrderKey: string | null;
   readonly activeOrderKey: string | null;
   readonly notificationLevel?: OrchestrationV2ThreadShell["notificationLevel"];
@@ -336,6 +340,8 @@ export function presentThreadShell(
     linkOrigin: thread.linkOrigin ?? null,
     delegatedFrom: thread.delegatedFrom ?? null,
     workflowRun: thread.workflowRun ?? null,
+    launchedFrom: thread.launchedFrom ?? null,
+    scheduledTaskId: thread.scheduledTaskId ?? null,
     activeProviderThreadId: thread.activeProviderThreadId,
     latestRun,
     runtime,
@@ -367,6 +373,7 @@ export function presentThreadShell(
     archivedAt: nullableIso(thread.archivedAt),
     settledOverride: thread.settledOverride,
     settledAt: nullableIso(thread.settledAt),
+    settledReason: thread.settledReason ?? null,
     unsettledAt: nullableIso(thread.unsettledAt ?? null),
     snoozedUntil: nullableIso(thread.snoozedUntil ?? null),
     snoozedAt: nullableIso(thread.snoozedAt ?? null),
@@ -374,7 +381,6 @@ export function presentThreadShell(
     pinnedAt: nullableIso(thread.pinnedAt ?? null),
     autoSettleDisabledAt: nullableIso(thread.autoSettleDisabledAt ?? null),
     laterAt: nullableIso(thread.laterAt ?? null),
-    ...(thread.finalReview === undefined ? {} : { finalReview: thread.finalReview }),
     pinOrderKey: thread.pinOrderKey ?? null,
     activeOrderKey: thread.activeOrderKey ?? null,
     folder: thread.folder ?? null,

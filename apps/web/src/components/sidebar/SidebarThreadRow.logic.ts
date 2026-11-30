@@ -12,6 +12,7 @@ export type { RowMarkerKind };
 
 interface SidebarThreadRowMarkerState {
   readonly status: ThreadStatus;
+  readonly hasRunningChildren: boolean;
   readonly hasPr: boolean;
   readonly machineUnreachable: boolean;
   readonly hasUnsentDraft: boolean;
@@ -40,6 +41,7 @@ export function resolveSidebarRowMarkers(
       needsYou:
         state.status === "approval" || state.status === "input" || state.status === "request",
       failed: state.status === "failed" || state.status === "limited",
+      runningChildren: state.hasRunningChildren,
       pr: state.hasPr,
       machineOffline: state.machineUnreachable,
       draft: state.hasUnsentDraft,

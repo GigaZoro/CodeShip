@@ -26,6 +26,9 @@ import {
 } from "@t3tools/contracts";
 import { useRouter } from "@tanstack/react-router";
 
+import { readLoadedChatParentRef } from "../lib/chatParent";
+import { buildThreadRouteParams } from "../threadRoutes";
+
 import { pickSnoozePreset, resolveSnoozePresets } from "../components/Sidebar.snooze";
 import {
   buildThreadActionMenuItems,
@@ -45,7 +48,6 @@ import { readEnvironmentScope } from "../state/session";
 import {
   readEnvironmentCapabilities,
   readEnvironmentServerConfigLoaded,
-  readEnvironmentFinalReviewDefault,
   readEnvironmentSupportsAutoSettleOptOut,
   readEnvironmentSupportsThreadLater,
   readThreadNeedsYou,
@@ -107,7 +109,6 @@ export function useThreadActionMenu(input: {
     confirmAndUnpinThread,
     setThreadAutoSettle,
     setThreadLater,
-    setThreadFinalReview,
     archiveThread,
     deleteThread,
     markThreadUnread,
@@ -149,29 +150,28 @@ export function useThreadActionMenu(input: {
     if (!thread) return null;
     const now = new Date();
     const configLoaded = readEnvironmentServerConfigLoaded(threadRef.environmentId);
-    const finalReviewDefault = readEnvironmentFinalReviewDefault(threadRef.environmentId);
     const supports = {
       settlement: configLoaded,
       autoSettleOptOut: readEnvironmentSupportsAutoSettleOptOut(threadRef.environmentId),
-      finalReview: finalReviewDefault !== null,
       snooze: configLoaded,
       later: readEnvironmentSupportsThreadLater(threadRef.environmentId),
       pinning: configLoaded,
       titleRegeneration: configLoaded,
     };
     const isRegeneratingTitle = thread.titleRegeneration != null;
+    const parentRef = readLoadedChatParentRef(thread);
     const snoozePresets = resolveSnoozePresets(now, timestampFormat, threadRef.environmentId);
     const items = buildThreadActionMenuItems({
       canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
       canTriage: threadTriagePermitted(threadRef.environmentId),
       canFind: onFind !== undefined,
+      canGoToParent: parentRef !== null,
       canRename: onStartRename !== undefined,
       branch: thread.branch ?? null,
       projectFilter: null,
       isPinned: thread.pinnedAt != null,
       isSettled: supports.settlement && thread.settledOverride === "settled",
       autoSettleEnabled: thread.autoSettleDisabledAt == null,
-      finalReviewEnabled: thread.finalReview ?? finalReviewDefault === true,
       isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),
       canSnoozeNow: canSnooze(thread, { now: now.toISOString() }),
       needsYou: readThreadNeedsYou(threadRef),
@@ -248,6 +248,14 @@ export function useThreadActionMenu(input: {
         case "find":
           onFind?.(threadRef);
           return;
+        case "go-to-parent":
+          if (parentRef !== null) {
+            void router.navigate({
+              to: "/$environmentId/$threadId",
+              params: buildThreadRouteParams(parentRef),
+            });
+          }
+          return;
         case "project-settings": {
           const project = projects.find(
             (candidate) =>
@@ -303,12 +311,6 @@ export function useThreadActionMenu(input: {
           );
           return;
         }
-        case "final-review:on":
-        case "final-review:off":
-          await reportFailure(t("Failed to update final review"), () =>
-            setThreadFinalReview(threadRef, action === "final-review:on"),
-          );
-          return;
         case "auto-settle:enabled":
         case "auto-settle:disabled":
           await reportFailure(t(msg("Failed to update auto-settle")), () =>

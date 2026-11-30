@@ -65,7 +65,8 @@ it("stamps authoritative provenance on commands that create threads or messages"
     interactionMode: "default",
     branch: null,
     worktreePath: null,
-    // A client cannot claim a linked environment's origin, a parent there, or a launching chat.
+    // A client cannot claim a linked environment's origin, a parent there, a launching chat or a cap bypass.
+    repoCapBypass: "user_requested",
     linkOrigin: { sessionId: "forged", label: "Somewhere else" },
     delegatedFrom: {
       environmentId: EnvironmentId.make("environment:elsewhere"),
@@ -101,6 +102,19 @@ it("stamps authoritative provenance on commands that create threads or messages"
   expect(stamped).not.toHaveProperty("initialMessage");
   expect(stamped).not.toHaveProperty("workflowRun");
   expect(stamped).not.toHaveProperty("launchedFrom");
+  expect(stamped).not.toHaveProperty("repoCapBypass");
+
+  const edit = ThreadManagementService.withCreationProvenance(
+    {
+      type: "queued-run.edit",
+      commandId: CommandId.make("command:thread-management:edit"),
+      threadId: ThreadId.make("thread:thread-management:create"),
+      runId: RunId.make("run:thread-management:edit"),
+      text: "Mine again",
+    },
+    { createdBy: "user", creationSource: "mobile" },
+  );
+  expect(edit).toMatchObject({ editedBy: { createdBy: "user", creationSource: "mobile" } });
 });
 
 const layerReceiptsTest = CommandReceiptStore.layer.pipe(

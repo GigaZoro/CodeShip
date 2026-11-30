@@ -68,17 +68,16 @@ row shows its role, the model and effort it runs, and an editor right there:
 | **Titles and background text**      | Thread titles and other generated text.                                                               |
 | **Commit and pull request writing** | Commit messages, pull request text, and branch or bookmark names.                                     |
 | **Review guides**                   | The model that reads a pull request to write its review guide.                                        |
-| **Final review**                    | Whether new threads are reviewed, the reviewers' models, and their instructions.                      |
 | **Delegated tasks**                 | The model each role runs when an agent hands off work without naming one.                             |
 
 A role you have not set shows the role it follows instead of a duplicate model: **Same as default**
 for scheduled tasks, **Same as titles** for commit and pull request writing, and **Same as writing**
 (or **Same as titles**, while writing is also unset) for review guides. Delegated tasks show **Same
 as the thread**. Reset a row to return it to following. Titles and background text always has a model;
-its reset restores the built-in one. Auto mode, Final review and Delegated tasks belong to one
+its reset restores the built-in one. Auto mode and Delegated tasks belong to one
 machine's providers and accounts, so select a machine to edit them. The other rows follow the settings
 scope picker: select a project to give it its own default model, titles, commit and pull request
-writing, and review guide models. Scheduled tasks, Auto mode, Final review and Delegated tasks apply to
+writing, and review guide models. Scheduled tasks, Auto mode and Delegated tasks apply to
 the whole machine.
 
 Choose a provider and model for new threads in **Default for new threads** on web or desktop,

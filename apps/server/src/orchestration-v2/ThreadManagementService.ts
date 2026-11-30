@@ -105,17 +105,18 @@ export interface ThreadManagementProvenance {
 export function withCreationProvenance(
   command: OrchestrationV2Command,
   provenance: ThreadManagementProvenance,
-): OrchestrationV2Command {
+): OrchestrationV2ServerCommand {
   switch (command.type) {
     case "thread.create": {
-      // Only the server stamps a link's origin or a launching chat, or folds in a first message,
-      // so a client cannot.
+      // Only the server stamps a link's origin, a launching chat or a cap bypass, or folds in a
+      // first message, so a client cannot.
       const {
         linkOrigin: _linkOrigin,
         delegatedFrom: _delegatedFrom,
         launchedFrom: _launchedFrom,
         initialMessage: _initialMessage,
         workflowRun: _workflowRun,
+        repoCapBypass: _repoCapBypass,
         ...rest
       } = command;
       return { ...rest, ...provenance };
@@ -125,6 +126,9 @@ export function withCreationProvenance(
     case "thread.merge_back":
     case "delegated_task.request":
       return { ...command, ...provenance };
+    // A person's rewrite makes the words theirs again, after an agent's edit too.
+    case "queued-run.edit":
+      return { ...command, editedBy: provenance };
     default:
       return command;
   }
@@ -1115,18 +1119,17 @@ const make = Effect.gen(function* () {
     }) {
       const thread = yield* orchestrator.getThreadShell(input.threadId);
       if (thread === null) return command;
-      if (input.selection?.quotaAwareAuto === true) return command;
       const started = !input.newThread && thread.latestRunId !== null;
       // Auto is one pick, so a started Auto thread runs where its own Auto routing settled. An
       // older Auto pick from a composer cannot pull it back to a provider it left for usage.
       const selection =
         input.selection === undefined ||
         (started &&
-          input.selection.autoAccount === true &&
-          thread.modelSelection.autoAccount === true)
+          (input.selection.autoAccount === true || input.selection.quotaAwareAuto === true) &&
+          (thread.modelSelection.autoAccount === true ||
+            thread.modelSelection.quotaAwareAuto === true))
           ? thread.modelSelection
           : input.selection;
-      if (selection.quotaAwareAuto === true) return command;
       const background =
         input.background ||
         thread.delegatedFrom !== undefined ||
@@ -1143,6 +1146,36 @@ const make = Effect.gen(function* () {
         .getByCommandId(command.commandId)
         .pipe(Effect.orElseSucceed(Option.none));
       if (Option.isSome(receipt)) return command;
+      if (selection.quotaAwareAuto === true) {
+        if ((!fresh && !input.newThread) || command.launchAlreadyRouted === true) {
+          return command;
+        }
+        if (routing.selectFreshAuto === undefined) {
+          return command;
+        }
+        const selected = yield* routing.selectFreshAuto({
+          selection,
+          projectId,
+          scheduled: input.scheduled,
+          ...(background && !input.scheduled ? { background: true } : {}),
+          discoverMcpSignIns: false,
+          requesterThreadId: input.threadId,
+          launchId: command.commandId,
+          ...(input.routingConstraints !== undefined
+            ? { routingConstraints: input.routingConstraints }
+            : {}),
+        });
+        if (selected.status === "no_eligible") {
+          return command;
+        }
+        const degradedReason = selected.degradedReason ?? command.degradedReason;
+        return {
+          ...command,
+          modelSelection: selected.selection,
+          launchAlreadyRouted: true as const,
+          ...(degradedReason === undefined ? {} : { degradedReason }),
+        };
+      }
       if (fresh) {
         const launch = yield* routing.failoverLaunch({
           selection,
@@ -1369,9 +1402,52 @@ const make = Effect.gen(function* () {
       const selected = instance ? evidenceKey(instance) : null;
       yield* recorder.route(selected, boundedCandidates(observations, selected));
     }
-    yield* ensureCommandTranscripts(command);
-    yield* assertDispatchTargetEnabled(command);
-    const result = yield* orchestrator.dispatch(command);
+    const freshAutoBoundLaunchId =
+      (command.type === "message.dispatch" || command.type === "delegated_task.request") &&
+      command.launchAlreadyRouted === true &&
+      Option.isSome(accountRouting)
+        ? command.commandId
+        : undefined;
+    const releaseOnPreCommitFailure = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      freshAutoBoundLaunchId === undefined || Option.isNone(accountRouting)
+        ? effect
+        : effect.pipe(
+            Effect.onError(() =>
+              Effect.suspend(() =>
+                accountRouting.value.reconcileAutoLaunch === undefined
+                  ? Effect.void
+                  : accountRouting.value.reconcileAutoLaunch({
+                      launchId: freshAutoBoundLaunchId,
+                      outcome: "failed_start",
+                    }),
+              ).pipe(Effect.ignoreCause),
+            ),
+          );
+    yield* releaseOnPreCommitFailure(ensureCommandTranscripts(command));
+    yield* releaseOnPreCommitFailure(assertDispatchTargetEnabled(command));
+    const result = yield* releaseOnPreCommitFailure(orchestrator.dispatch(command));
+    if (freshAutoBoundLaunchId !== undefined && Option.isSome(accountRouting)) {
+      let boundRunId: RunId | undefined = undefined;
+      let boundThreadId: ThreadId | undefined = undefined;
+      for (const stored of result.storedEvents) {
+        if (stored.event.type === "run.created") {
+          boundRunId = stored.event.payload.id;
+          boundThreadId = stored.event.payload.threadId;
+          break;
+        }
+      }
+      if (boundRunId !== undefined || boundThreadId !== undefined) {
+        yield* Effect.suspend(() =>
+          accountRouting.value.attachAutoLaunchRun === undefined
+            ? Effect.void
+            : accountRouting.value.attachAutoLaunchRun({
+                launchId: freshAutoBoundLaunchId,
+                ...(boundThreadId === undefined ? {} : { threadId: boundThreadId }),
+                ...(boundRunId === undefined ? {} : { runId: boundRunId }),
+              }),
+        ).pipe(Effect.ignoreCause);
+      }
+    }
     if (recorder && result.replayed !== true) yield* recorder.committed(result.storedEvents);
     return result;
   });
@@ -1964,6 +2040,7 @@ const make = Effect.gen(function* () {
               type: "thread.settle",
               commandId: CommandId.make(`server:settle-after-run:${input.runId}:${sequence}`),
               threadId: input.threadId,
+              settledReason: "agent",
               expectedLatestRunId: latest.id,
               ...(latest.completedAt === null ? {} : { settledAt: latest.completedAt }),
             },
@@ -2008,11 +2085,16 @@ const make = Effect.gen(function* () {
         ? ({ settlesWhenTurnEnds: true } as const)
         : ({ archivesWhenTurnEnds: true } as const);
     }
-    const result = yield* dispatch({
-      type: `thread.${input.action}`,
-      commandId: input.commandId,
-      threadId: input.threadId,
-    });
+    const result = yield* dispatch(
+      input.action === "settle"
+        ? {
+            type: "thread.settle",
+            commandId: input.commandId,
+            threadId: input.threadId,
+            settledReason: "agent",
+          }
+        : { type: "thread.archive", commandId: input.commandId, threadId: input.threadId },
+    );
     return { sequence: result.sequence };
   });
 

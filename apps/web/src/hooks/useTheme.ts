@@ -16,11 +16,17 @@ import {
   resolveThemeAppearance,
   resolveThemeHalf,
   subscribeToThemePreview,
+  DEFAULT_APPEARANCE_SCHEDULE,
+  msUntilNextScheduleBoundary,
+  parseAppearanceSchedule,
+  scheduledAppearanceAt,
   THEME_PREVIEW_ID,
+  THEME_SCHEDULE_STORAGE_KEY,
   THEME_APPEARANCE_MODE_STORAGE_KEY,
   THEME_FOLLOW_SYSTEM_STORAGE_KEY,
   THEME_HALVES_STORAGE_KEY,
   ThemePreference,
+  type AppearanceSchedule,
   type ThemeAppearance,
   type ThemeHalves,
   type ThemePreferenceMode,
@@ -33,6 +39,7 @@ type ThemeSnapshot = {
   systemDark: boolean;
   followSystem: boolean;
   appearanceMode: ThemePreferenceMode;
+  appearanceSchedule: AppearanceSchedule;
   themeHalves: ThemeHalves | null;
 };
 
@@ -46,6 +53,7 @@ const DEFAULT_THEME_SNAPSHOT: ThemeSnapshot = {
   systemDark: false,
   followSystem: true,
   appearanceMode: "system",
+  appearanceSchedule: DEFAULT_APPEARANCE_SCHEDULE,
   themeHalves: null,
 };
 
@@ -156,7 +164,43 @@ function readStoredFollowSystem(theme: Theme): boolean {
 }
 
 function isThemePreferenceMode(value: string | null): value is ThemePreferenceMode {
-  return value === "light" || value === "dark" || value === "system";
+  return value === "light" || value === "dark" || value === "system" || value === "scheduled";
+}
+
+export function readAppearanceSchedule(): AppearanceSchedule {
+  if (typeof window === "undefined") return DEFAULT_APPEARANCE_SCHEDULE;
+  try {
+    return parseAppearanceSchedule(window.localStorage.getItem(THEME_SCHEDULE_STORAGE_KEY));
+  } catch {
+    return DEFAULT_APPEARANCE_SCHEDULE;
+  }
+}
+
+/** Whether the mode currently wants dark: the OS for "system", the clock for "scheduled". */
+function wantsDark(appearanceMode: ThemePreferenceMode): boolean {
+  if (appearanceMode === "system") return getSystemDark();
+  if (appearanceMode === "scheduled") {
+    return scheduledAppearanceAt(new Date(), readAppearanceSchedule()) === "dark";
+  }
+  return false;
+}
+
+// Re-check at least this often so sleep, clock changes and DST cannot leave the wrong appearance.
+const MAX_SCHEDULE_TIMER_MS = 15 * 60_000;
+let scheduleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function syncScheduleTimer(appearanceMode: ThemePreferenceMode): void {
+  if (scheduleTimer !== null) clearTimeout(scheduleTimer);
+  scheduleTimer = null;
+  if (appearanceMode !== "scheduled") return;
+  const schedule = readAppearanceSchedule();
+  if (schedule.dayStart === schedule.nightStart) return;
+  const delay = Math.min(msUntilNextScheduleBoundary(new Date(), schedule), MAX_SCHEDULE_TIMER_MS);
+  scheduleTimer = setTimeout(() => {
+    scheduleTimer = null;
+    applyTheme(getStored(), { suppressTransitions: true });
+    emitChange();
+  }, delay);
 }
 
 export function readAppearanceModePreference(theme: Theme): ThemePreferenceMode {
@@ -305,13 +349,17 @@ export function syncBrowserChromeTheme() {
 
 function applyTheme(theme: Theme, { suppressTransitions = false, preservePreview = true } = {}) {
   if (typeof document === "undefined" || typeof window === "undefined") return;
+  const appearanceMode = readAppearanceModePreference(theme);
+  syncScheduleTimer(appearanceMode);
   if (preservePreview && document.documentElement.dataset?.themeId === THEME_PREVIEW_ID) {
     return;
   }
-  const appearanceMode = readAppearanceModePreference(theme);
   const followSystem = appearanceMode === "system";
-  const systemDark = followSystem ? getSystemDark() : false;
+  const systemDark = wantsDark(appearanceMode);
+  const appearanceSchedule = readAppearanceSchedule();
   const themeHalves = readStoredThemeHalves();
+  const desktopMode: ThemeAppearance | "system" =
+    appearanceMode === "scheduled" ? (systemDark ? "dark" : "light") : appearanceMode;
   if (
     lastAppliedTheme?.theme === theme &&
     lastAppliedTheme.systemDark === systemDark &&
@@ -319,7 +367,7 @@ function applyTheme(theme: Theme, { suppressTransitions = false, preservePreview
     lastAppliedTheme.appearanceMode === appearanceMode &&
     themeHalvesSignature(lastAppliedTheme.themeHalves) === themeHalvesSignature(themeHalves)
   ) {
-    syncDesktopTheme(theme, followSystem, appearanceMode);
+    syncDesktopTheme(theme, followSystem, desktopMode);
     return;
   }
 
@@ -335,9 +383,16 @@ function applyTheme(theme: Theme, { suppressTransitions = false, preservePreview
   );
   applyThemePalette(resolveThemeHalf(theme, themeHalves, resolvedAppearance), resolvedAppearance);
   document.documentElement.classList.toggle("dark", resolvedAppearance === "dark");
-  lastAppliedTheme = { theme, systemDark, followSystem, appearanceMode, themeHalves };
+  lastAppliedTheme = {
+    theme,
+    systemDark,
+    followSystem,
+    appearanceMode,
+    appearanceSchedule,
+    themeHalves,
+  };
   syncBrowserChromeTheme();
-  syncDesktopTheme(theme, followSystem, appearanceMode);
+  syncDesktopTheme(theme, followSystem, desktopMode);
   if (suppressTransitions) {
     // Force a reflow so the no-transitions class takes effect before removal
     void document.documentElement.offsetHeight;
@@ -351,7 +406,7 @@ async function syncDesktopThemePreference(
   bridge: DesktopThemeBridge,
   theme: Theme,
   followSystem?: boolean,
-  appearanceMode?: ThemePreferenceMode,
+  appearanceMode?: ThemeAppearance | "system",
   halves: ThemeHalves | null = readStoredThemeHalves(),
 ): Promise<void> {
   try {
@@ -364,7 +419,7 @@ async function syncDesktopThemePreference(
 function syncDesktopTheme(
   theme: Theme,
   followSystem?: boolean,
-  appearanceMode?: ThemePreferenceMode,
+  appearanceMode?: ThemeAppearance | "system",
 ) {
   if (typeof window === "undefined") return;
   const bridge = window.desktopBridge;
@@ -403,7 +458,8 @@ function getSnapshot(): ThemeSnapshot {
   const theme = getStored();
   const appearanceMode = readAppearanceModePreference(theme);
   const followSystem = appearanceMode === "system";
-  const systemDark = followSystem ? getSystemDark() : false;
+  const systemDark = wantsDark(appearanceMode);
+  const appearanceSchedule = readAppearanceSchedule();
   const themeHalves = readStoredThemeHalves();
 
   const resolvedTheme = resolveThemeAppearance(
@@ -420,12 +476,22 @@ function getSnapshot(): ThemeSnapshot {
     lastSnapshot.systemDark === systemDark &&
     lastSnapshot.followSystem === followSystem &&
     lastSnapshot.appearanceMode === appearanceMode &&
+    lastSnapshot.appearanceSchedule.dayStart === appearanceSchedule.dayStart &&
+    lastSnapshot.appearanceSchedule.nightStart === appearanceSchedule.nightStart &&
     themeHalvesSignature(lastSnapshot.themeHalves) === themeHalvesSignature(themeHalves)
   ) {
     return lastSnapshot;
   }
 
-  lastSnapshot = { theme, resolvedTheme, systemDark, followSystem, appearanceMode, themeHalves };
+  lastSnapshot = {
+    theme,
+    resolvedTheme,
+    systemDark,
+    followSystem,
+    appearanceMode,
+    appearanceSchedule,
+    themeHalves,
+  };
   return lastSnapshot;
 }
 
@@ -449,7 +515,11 @@ function handleStorageChange(e: StorageEvent) {
   } else if (e.key === THEME_FOLLOW_SYSTEM_STORAGE_KEY) {
     applyTheme(getStored(), { suppressTransitions: true });
     emitChange();
-  } else if (e.key === THEME_APPEARANCE_MODE_STORAGE_KEY || e.key === THEME_HALVES_STORAGE_KEY) {
+  } else if (
+    e.key === THEME_APPEARANCE_MODE_STORAGE_KEY ||
+    e.key === THEME_HALVES_STORAGE_KEY ||
+    e.key === THEME_SCHEDULE_STORAGE_KEY
+  ) {
     applyTheme(getStored(), { suppressTransitions: true });
     emitChange();
   } else if (e.key === CUSTOM_THEMES_STORAGE_KEY || e.key === null) {
@@ -463,6 +533,14 @@ function handleStorageChange(e: StorageEvent) {
 
 let removeWindowListeners: (() => void) | null = null;
 
+// Timers pause while the machine sleeps, so a window coming back re-reads the clock at once.
+function handleScheduleResume(): void {
+  if (document.visibilityState !== "visible") return;
+  if (readAppearanceModePreference(getStored()) !== "scheduled") return;
+  applyTheme(getStored(), { suppressTransitions: true });
+  emitChange();
+}
+
 function subscribe(listener: () => void): () => void {
   if (typeof window === "undefined") return () => {};
   listeners.push(listener);
@@ -471,9 +549,11 @@ function subscribe(listener: () => void): () => void {
     const mq = typeof window.matchMedia === "function" ? window.matchMedia(MEDIA_QUERY) : null;
     mq?.addEventListener("change", handleSystemAppearanceChange);
     window.addEventListener("storage", handleStorageChange);
+    document.addEventListener("visibilitychange", handleScheduleResume);
     removeWindowListeners = () => {
       mq?.removeEventListener("change", handleSystemAppearanceChange);
       window.removeEventListener("storage", handleStorageChange);
+      document.removeEventListener("visibilitychange", handleScheduleResume);
     };
   }
 
@@ -580,6 +660,28 @@ export function setAppearanceMode(nextAppearanceMode: ThemePreferenceMode): bool
   return true;
 }
 
+export function setAppearanceSchedule(schedule: AppearanceSchedule): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    window.localStorage.setItem(THEME_SCHEDULE_STORAGE_KEY, JSON.stringify(schedule));
+  } catch (cause) {
+    const error = new ThemeStorageError({
+      operation: "write",
+      storageKey: THEME_SCHEDULE_STORAGE_KEY,
+      cause,
+    });
+    console.error(error.message, {
+      operation: error.operation,
+      storageKey: error.storageKey,
+      ...safeErrorLogAttributes(error),
+    });
+    return false;
+  }
+  applyTheme(getStored(), { suppressTransitions: true });
+  emitChange();
+  return true;
+}
+
 function setThemeHalf(appearance: ThemeAppearance, themeId: string | null): boolean {
   if (typeof window === "undefined") return false;
   try {
@@ -657,12 +759,14 @@ export function useTheme() {
     theme,
     setTheme,
     setAppearanceMode,
+    setAppearanceSchedule,
     setFollowSystem,
     setThemeHalf,
     clearThemeHalves,
     refreshTheme,
     followSystem: snapshot.followSystem,
     appearanceMode: snapshot.appearanceMode,
+    appearanceSchedule: snapshot.appearanceSchedule,
     resolvedTheme,
     themeHalves: snapshot.themeHalves,
   } as const;

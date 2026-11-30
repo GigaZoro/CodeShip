@@ -28,12 +28,7 @@ import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { useTextGenerationTargets } from "../../textGenerators";
 import { Switch } from "../ui/switch";
 import { AdvancedSettings } from "./AdvancedSettings";
-import {
-  AutoModeModelRow,
-  DelegatedTaskModelRow,
-  FinalReviewModelRow,
-  MachineModelUnit,
-} from "./MachineModelRows";
+import { AutoModeModelRow, DelegatedTaskModelRow, MachineModelUnit } from "./MachineModelRows";
 import { ModelSelectionControl } from "./ModelSelectionControl";
 import { resolveDefaultModelSettingsPresentation } from "./ProjectDefaultsSettings.logic";
 import {
@@ -755,9 +750,6 @@ export function ModelsSettingsSection() {
       <SettingScope setting="review-guide-model">
         <ReviewGuideModelRow />
       </SettingScope>
-      <MachineModelUnit setting="final-review" requires={["finalReview"]}>
-        <FinalReviewModelRow />
-      </MachineModelUnit>
       <MachineModelUnit setting="delegated-task-models" requires={["delegatedTaskModels"]}>
         <DelegatedTaskModelRow />
       </MachineModelUnit>

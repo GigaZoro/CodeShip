@@ -103,6 +103,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
       const {
         delegatedFrom: _delegatedFrom,
         launchedFrom: _launchedFrom,
+        repoCapBypass: _repoCapBypass,
         starredMessageIds: _starredMessageIds,
         workflowRun: _workflowRun,
         ...inherited
@@ -136,6 +137,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         archivedAt: null,
         settledOverride: null,
         settledAt: null,
+        settledReason: null,
         snoozedUntil: null,
         snoozedAt: null,
         lastSnoozeWakeAt: null,

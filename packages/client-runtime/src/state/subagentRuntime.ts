@@ -469,3 +469,81 @@ export function workflowOpeningHeadline(
     agents,
   };
 }
+
+/** How Stop ends a subagent: its workflow, or the agent itself; null when nothing can stop it. */
+export function resolveSubagentStopTarget(
+  subagent: Pick<
+    OrchestrationV2Subagent,
+    | "id"
+    | "threadId"
+    | "childThreadId"
+    | "status"
+    | "origin"
+    | "driver"
+    | "runId"
+    | "nativeTaskRef"
+    | "workflow"
+  >,
+) {
+  if (!isActiveSubagentStatus(subagent.status)) return null;
+  if (subagent.workflow !== undefined) {
+    return subagent.status === "running" &&
+      subagent.origin === "provider_native" &&
+      subagent.driver === "claudeAgent" &&
+      Boolean(subagent.nativeTaskRef?.nativeId)
+      ? {
+          kind: "workflow" as const,
+          input: { threadId: subagent.threadId, subagentId: subagent.id },
+        }
+      : null;
+  }
+  if (subagent.origin === "app_owned" && subagent.childThreadId !== null) {
+    return {
+      kind: "subagent" as const,
+      input: { threadId: subagent.threadId, subagentId: subagent.id },
+    };
+  }
+  if (
+    subagent.origin === "provider_native" &&
+    subagent.driver === "claudeAgent" &&
+    subagent.runId !== null &&
+    subagent.nativeTaskRef?.strength === "strong" &&
+    subagent.nativeTaskRef.nativeId !== null
+  ) {
+    return {
+      kind: "subagent" as const,
+      input: { threadId: subagent.threadId, subagentId: subagent.id },
+    };
+  }
+  return null;
+}
+
+export type SubagentStopTarget = NonNullable<ReturnType<typeof resolveSubagentStopTarget>>;
+
+/**
+ * The subagent a pending background task tracks: by its native task id, else by its child thread.
+ * A follow-up to a child thread adds a newer subagent on the same child, so the live, newest wins.
+ */
+export function pendingTaskSubagent<
+  Subagent extends Pick<OrchestrationV2Subagent, "childThreadId" | "nativeTaskRef" | "status">,
+>(
+  task: {
+    readonly taskId: string;
+    readonly kind: string;
+    readonly childThreadId?: string | null | undefined;
+  },
+  subagents: ReadonlyArray<Subagent>,
+): Subagent | undefined {
+  if (task.kind !== "subagent") return undefined;
+  const native = subagents.find((subagent) => subagent.nativeTaskRef?.nativeId === task.taskId);
+  if (native !== undefined || task.childThreadId == null) return native;
+  let newest: Subagent | undefined;
+  // Hermes has no `findLast`.
+  for (let index = subagents.length - 1; index >= 0; index -= 1) {
+    const subagent = subagents[index]!;
+    if (subagent.childThreadId !== task.childThreadId) continue;
+    if (isActiveSubagentStatus(subagent.status)) return subagent;
+    newest ??= subagent;
+  }
+  return newest;
+}

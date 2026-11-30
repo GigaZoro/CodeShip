@@ -100,7 +100,6 @@ test("AB#7666: holder publishes candidate, head waiter speculatively pre-checks,
             installCommand: `"${process.execPath}" -e "process.exit(0)"`,
             checkCommand: specCheckCmd,
             stdio: "pipe",
-            onCheckMetrics: ({ slotWaitMs }) => checkoutContext?.recordSlotWait?.(slotWaitMs),
           });
           assert.equal(ok, true);
           const tree = git(directory, "rev-parse", "HEAD^{tree}");

@@ -170,6 +170,7 @@ it("readThread preserves caller access errors and prefers activity-run status ov
         }
       : {}),
   });
+  const launcher = { threadId: ThreadId.make("thread:launcher") };
   const projection = {
     thread: {
       ...baseThread({
@@ -183,6 +184,7 @@ it("readThread preserves caller access errors and prefers activity-run status ov
         pullRequestLink(2, "open", true),
         ...[3, 4, 5, 6, 7, 8].map((number) => pullRequestLink(number, "open", false)),
       ],
+      launchedFrom: launcher,
     },
     runs: [
       makeRun({ id: activeRunId, ordinal: 1, status: "running" }),
@@ -258,6 +260,7 @@ it("readThread preserves caller access errors and prefers activity-run status ov
     expect(result.thread.status).toBe("running");
     expect(result.thread.latestRunId).toBe(cancelledRunId);
     expect(result.thread.activeRunId).toBe(activeRunId);
+    expect(result.thread.launchedFrom).toEqual(launcher);
     expect(result.thread.pinned).toBe(true);
     expect(result.thread.blockedOnThreadWait).toBe(true);
     expect(result.thread.pendingBackgroundTasks).toEqual([

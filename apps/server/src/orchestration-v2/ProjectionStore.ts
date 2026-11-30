@@ -13,7 +13,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
-  type ScheduledTaskId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -1153,6 +1153,24 @@ export interface ProjectionStoreV2Shape {
     },
     ProjectionStoreV2Error
   >;
+  /** The run's opening message, then every user message steered into it, oldest first. */
+  readonly getRunUserMessages: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2ConversationMessage>, ProjectionStoreV2Error>;
+  /** Whether an agent answered a question the run asked, which feeds its words into the run. */
+  readonly runHasAgentAnswer: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  /** How the thread's first user message reached it: a scheduled task, or another thread's launch. */
+  readonly getThreadOrigin: (threadId: ThreadId) => Effect.Effect<
+    {
+      readonly startedByScheduledTask: boolean;
+      readonly launchedByThreadId: ThreadId | null;
+    },
+    ProjectionStoreV2Error
+  >;
   readonly canStartQueuedRun: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
@@ -1685,6 +1703,7 @@ type ShellThreadRow = {
   readonly pending_link_request_payload_json: string | null;
   readonly latest_user_message_at: string | null;
   readonly latest_user_authored_message_at: string | null;
+  readonly scheduled_task_id: string | null;
   readonly has_actionable_proposed_plan: number;
 };
 
@@ -2476,6 +2495,7 @@ export function threadShellFromProjection(
     archivedAt: projection.thread.archivedAt,
     settledOverride: projection.thread.settledOverride,
     settledAt: projection.thread.settledAt,
+    settledReason: projection.thread.settledReason ?? null,
     unsettledAt: projection.thread.unsettledAt ?? null,
     snoozedUntil: projection.thread.snoozedUntil ?? null,
     snoozedAt: projection.thread.snoozedAt ?? null,
@@ -2578,6 +2598,7 @@ function isActivityRunForShell(
 type ShellThreadState = {
   readonly thread: OrchestrationV2ThreadProjection["thread"];
   readonly lastRunReadOnly: boolean;
+  readonly scheduledTaskId: ScheduledTaskId | null;
   readonly latestRunId: RunId | null;
   readonly latestRunStatus: OrchestrationV2ShellThreadStatus;
   readonly latestRunRequestedAt: DateTime.Utc | null;
@@ -2763,6 +2784,9 @@ function shellFromState(input: {
     ...(input.state.thread.launchedFrom === undefined
       ? {}
       : { launchedFrom: input.state.thread.launchedFrom }),
+    ...(input.state.scheduledTaskId === null
+      ? {}
+      : { scheduledTaskId: input.state.scheduledTaskId }),
     latestRunId: input.state.latestRunId,
     latestRunRequestedAt: input.state.latestRunRequestedAt,
     latestRunStartedAt: input.state.latestRunStartedAt,
@@ -2798,6 +2822,7 @@ function shellFromState(input: {
     archivedAt: input.state.thread.archivedAt,
     settledOverride: input.state.thread.settledOverride,
     settledAt: input.state.thread.settledAt,
+    settledReason: input.state.thread.settledReason ?? null,
     unsettledAt: input.state.thread.unsettledAt ?? null,
     snoozedUntil: input.state.thread.snoozedUntil ?? null,
     snoozedAt: input.state.thread.snoozedAt ?? null,
@@ -8081,6 +8106,56 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const getRunUserMessages: ProjectionStoreV2Shape["getRunUserMessages"] = (threadId, runId) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* requireThread(threadId);
+            const rows = yield* sql<PayloadRow>`
+          SELECT message.payload_json FROM orchestration_v2_projection_messages AS message
+          WHERE message.thread_id = ${threadId} AND message.role = 'user'
+            AND (message.run_id = ${runId} OR message.message_id = (
+              SELECT json_extract(run.payload_json, '$.userMessageId')
+              FROM orchestration_v2_projection_runs AS run
+              WHERE run.thread_id = ${threadId} AND run.run_id = ${runId}))
+          ORDER BY message.created_at ASC, message.message_id ASC`;
+            return yield* Effect.forEach(rows, (row) => decodeMessagePayload(row.payload_json));
+          }),
+        )
+        .pipe(Effect.mapError(controlReadError(threadId)));
+
+    const runHasAgentAnswer: ProjectionStoreV2Shape["runHasAgentAnswer"] = (threadId, runId) =>
+      sql<{ readonly answered: number }>`
+        SELECT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
+          JOIN orchestration_v2_projection_nodes AS node ON node.node_id = request.node_id
+          WHERE request.thread_id = ${threadId} AND node.run_id = ${runId}
+            AND json_extract(request.payload_json, '$.answeredByAgent') = 1
+        ) AS answered
+      `.pipe(
+        Effect.map(([row]) => row?.answered === 1),
+        Effect.mapError(controlReadError(threadId)),
+      );
+
+    // Matches `started_by_scheduled_task` in the shell rows: the first user message decides.
+    const getThreadOrigin: ProjectionStoreV2Shape["getThreadOrigin"] = (threadId) =>
+      sql<{
+        readonly scheduled: number;
+        readonly sender_thread_id: string | null;
+      }>`${openingUserMessage(
+        sql`${threadId}`,
+        sql`json_type(message.payload_json, '$.scheduledTaskId') IS 'text'
+            OR message.message_id GLOB 'scheduled-task-message:*' AS scheduled,
+          json_extract(message.payload_json, '$.senderThreadId') AS sender_thread_id`,
+      )}`.pipe(
+        Effect.map(([row]) => ({
+          startedByScheduledTask: row?.scheduled === 1,
+          launchedByThreadId:
+            typeof row?.sender_thread_id === "string" ? ThreadId.make(row.sender_thread_id) : null,
+        })),
+        Effect.mapError(controlReadError(threadId)),
+      );
+
     const canStartQueuedRun: ProjectionStoreV2Shape["canStartQueuedRun"] = (threadId) =>
       sql
         .withTransaction(
@@ -9939,6 +10014,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
       )`;
     };
+
+    // The one rule for a thread's opening user message, shared by the shell, settlement and
+    // getThreadOrigin. Fork migration 52's partial index serves the WHERE and ORDER BY exactly.
+    const openingUserMessage = (threadId: Statement.Fragment, selected: Statement.Fragment) => sql`
+      SELECT ${selected}
+      FROM orchestration_v2_projection_messages message
+      WHERE message.thread_id = ${threadId} AND message.role = 'user'
+        AND NOT ${isIdleCompactionMessage("message")}
+        AND json_type(message.payload_json, '$.notification') IS NULL
+      ORDER BY message.created_at ASC, message.message_id ASC
+      LIMIT 1
+    `;
+    const SHELL_THREAD_ID = sql.literal("t.thread_id");
     // Mirrors isSilentRunForShell.
     const isSilentShellRun = (alias: string) => {
       const run = sql.literal(alias);
@@ -10187,6 +10275,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_authored_message_at,
+              (${openingUserMessage(
+                SHELL_THREAD_ID,
+                sql`json_extract(message.payload_json, '$.scheduledTaskId')`,
+              )}) AS scheduled_task_id,
               EXISTS (
                 SELECT 1
                 FROM orchestration_v2_projection_plans plan
@@ -10542,16 +10634,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND json_extract(message.payload_json, '$.creationSource') IN ('web', 'mobile')
                   AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
               ) AS has_person_written_message,
-              (
-                SELECT json_type(message.payload_json, '$.scheduledTaskId') IS 'text'
-                  OR message.message_id GLOB 'scheduled-task-message:*'
-                FROM orchestration_v2_projection_messages message
-                WHERE message.thread_id = t.thread_id AND message.role = 'user'
-                  AND NOT ${isIdleCompactionMessage("message")}
-                  AND json_type(message.payload_json, '$.notification') IS NULL
-                ORDER BY message.created_at ASC, message.message_id ASC
-                LIMIT 1
-              ) AS started_by_scheduled_task,
+              (${openingUserMessage(
+                SHELL_THREAD_ID,
+                sql`json_type(message.payload_json, '$.scheduledTaskId') IS 'text'
+                  OR message.message_id GLOB 'scheduled-task-message:*'`,
+              )}) AS started_by_scheduled_task,
               (
                 EXISTS (
                   SELECT 1 FROM orchestration_v2_projection_runs queued
@@ -11095,6 +11182,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           latestRunBackgroundWake,
           queueHeld: row.queue_held === 1,
           lastRunReadOnly: row.last_run_read_only === 1,
+          scheduledTaskId:
+            typeof row.scheduled_task_id === "string"
+              ? ScheduledTaskId.make(row.scheduled_task_id)
+              : null,
           activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
           blockedOnThreadWait: deriveBlockedOnThreadWait({
             activeRun:
@@ -11890,6 +11981,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRunMessage: readOnReader(getRunMessage),
       getDelegatedChildControls: readOnReader(getDelegatedChildControls),
       getRun: readOnReader(getRun),
+      getRunUserMessages: readOnReader(getRunUserMessages),
+      runHasAgentAnswer: readOnReader(runHasAgentAnswer),
+      getThreadOrigin: readOnReader(getThreadOrigin),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getMemoryAdmissionQueue: readOnReader(getMemoryAdmissionQueue),

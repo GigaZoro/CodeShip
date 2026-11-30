@@ -427,6 +427,8 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     return yield* machineHold
       .whileDraining(
         drainThenInstall(installerVersion(target), schedule, waitFor, idleBefore, preStaged),
+        // Hours long, so a person's message still starts; the handoff below holds everything.
+        "automatic",
       )
       .pipe(Effect.catch((error) => recordFailure(installerVersion(target), error.message)));
   });
@@ -558,7 +560,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
                 ),
               );
               yield* machineHold
-                .drainInBackground(stopWatch)
+                .drainInBackground(stopWatch, "everything")
                 .pipe(
                   Effect.catch((error) =>
                     Effect.logWarning(
@@ -595,7 +597,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     );
     // Held while the release is prepared, so no scheduled start begins under the handoff.
     const outcome = yield* Effect.raceFirst(
-      machineHold.whileDraining(prepare),
+      machineHold.whileDraining(prepare, "everything"),
       cancelPreparation,
     ).pipe(Effect.catch((error) => recordFailure(version, error.message)));
     if (outcome === "handed-off") return outcome;

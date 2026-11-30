@@ -40,6 +40,12 @@ import {
   themeColorToHex,
   toCanonicalThemeColor,
   THEME_FILE_VERSION,
+  DEFAULT_APPEARANCE_SCHEDULE,
+  msUntilNextScheduleBoundary,
+  parseAppearanceSchedule,
+  scheduledAppearanceAt,
+  standardThemeForMode,
+  themeColorContrast,
 } from "./themePalette";
 
 function asHex(value: string): string {
@@ -54,21 +60,7 @@ function canonical(value: string): string {
   return color;
 }
 
-function contrastRatio(first: string, second: string): number {
-  const toRgb = (value: string) => {
-    const hex = asHex(value).slice(1);
-    return [0, 1, 2].map(
-      (channel) => Number.parseInt(hex.slice(channel * 2, channel * 2 + 2), 16) / 255,
-    );
-  };
-  const luminance = (value: string) =>
-    toRgb(value)
-      .map((channel) => (channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4))
-      .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index]!, 0);
-  const lighter = Math.max(luminance(first), luminance(second));
-  const darker = Math.min(luminance(first), luminance(second));
-  return (lighter + 0.05) / (darker + 0.05);
-}
+const contrastRatio = themeColorContrast;
 
 describe("theme files", () => {
   it("gives non-Latin theme names distinct stable ids", () => {
@@ -890,5 +882,98 @@ describe("stored theme preferences", () => {
 
     vi.unstubAllGlobals();
     invalidateCustomThemes();
+  });
+});
+
+describe("appearance schedule", () => {
+  const at = (hours: number, minutes: number, seconds = 0) =>
+    new Date(2026, 10, 30, hours, minutes, seconds);
+
+  it("switches to night at nightStart and back to day at dayStart", () => {
+    const schedule = DEFAULT_APPEARANCE_SCHEDULE;
+    expect(scheduledAppearanceAt(at(6, 59), schedule)).toBe("dark");
+    expect(scheduledAppearanceAt(at(7, 0), schedule)).toBe("light");
+    expect(scheduledAppearanceAt(at(18, 59), schedule)).toBe("light");
+    expect(scheduledAppearanceAt(at(19, 0), schedule)).toBe("dark");
+  });
+
+  it("wraps a day range across midnight", () => {
+    const nightShift = { dayStart: "22:00", nightStart: "06:00" };
+    expect(scheduledAppearanceAt(at(23, 30), nightShift)).toBe("light");
+    expect(scheduledAppearanceAt(at(0, 0), nightShift)).toBe("light");
+    expect(scheduledAppearanceAt(at(5, 59), nightShift)).toBe("light");
+    expect(scheduledAppearanceAt(at(6, 0), nightShift)).toBe("dark");
+    expect(scheduledAppearanceAt(at(21, 59), nightShift)).toBe("dark");
+  });
+
+  it("stays light when both starts are equal", () => {
+    const same = { dayStart: "08:00", nightStart: "08:00" };
+    expect(scheduledAppearanceAt(at(3, 0), same)).toBe("light");
+    expect(scheduledAppearanceAt(at(20, 0), same)).toBe("light");
+  });
+
+  it("times the next switch to the boundary, across midnight too", () => {
+    const schedule = DEFAULT_APPEARANCE_SCHEDULE;
+    expect(msUntilNextScheduleBoundary(at(18, 59, 30), schedule)).toBe(30_000);
+    expect(msUntilNextScheduleBoundary(at(19, 0), schedule)).toBe(12 * 60 * 60_000);
+    expect(msUntilNextScheduleBoundary(at(23, 0), schedule)).toBe(8 * 60 * 60_000);
+  });
+
+  it("falls back to the defaults per field for missing or malformed settings", () => {
+    expect(parseAppearanceSchedule(null)).toEqual(DEFAULT_APPEARANCE_SCHEDULE);
+    expect(parseAppearanceSchedule("not json")).toEqual(DEFAULT_APPEARANCE_SCHEDULE);
+    expect(
+      parseAppearanceSchedule(JSON.stringify({ dayStart: "06:30", nightStart: "25:00" })),
+    ).toEqual({ dayStart: "06:30", nightStart: DEFAULT_APPEARANCE_SCHEDULE.nightStart });
+  });
+
+  it("keeps a standard selection on the system theme while scheduled", () => {
+    expect(standardThemeForMode("scheduled")).toBe("system");
+    expect(standardThemeForMode("system")).toBe("system");
+    expect(standardThemeForMode("dark")).toBe("dark");
+  });
+});
+
+describe("Paper & Graphite", () => {
+  const theme = BUILT_IN_THEMES.find((candidate) => candidate.id === "paper-graphite");
+
+  it.each(["light", "dark"] as const)("meets WCAG AA in %s, terminal colours included", (mode) => {
+    expect(theme).toBeDefined();
+    const colors = getThemeColorsForMode(theme!, mode)!;
+    for (const surface of [colors.canvas, colors.sidebar]) {
+      expect(themeColorContrast(colors.text, surface)).toBeGreaterThanOrEqual(4.5);
+      expect(themeColorContrast(colors.textMuted, surface)).toBeGreaterThanOrEqual(4.5);
+      expect(themeColorContrast(colors.input, surface)).toBeGreaterThanOrEqual(3);
+      expect(themeColorContrast(colors.focus, surface)).toBeGreaterThanOrEqual(3);
+    }
+    const ansi = theme!.terminalPalette?.[mode] ?? [];
+    expect(ansi).toHaveLength(16);
+    for (const color of ansi) {
+      expect(themeColorContrast(color, colors.terminalBackground)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it("paints the terminal ANSI colours as CSS variables and clears them for other themes", () => {
+    const values = new Map<string, string>();
+    vi.stubGlobal("window", { localStorage: { getItem: () => null } });
+    vi.stubGlobal("document", {
+      documentElement: {
+        dataset: {},
+        style: {
+          setProperty: (name: string, value: string) => values.set(name, value),
+          removeProperty: (name: string) => values.delete(name),
+        },
+      },
+    });
+    invalidateCustomThemes();
+    try {
+      applyThemePalette(theme!.id, "dark");
+      expect(values.get("--terminal-ansi-1")).toBe(theme!.terminalPalette!.dark![1]);
+      applyThemePalette(T3_CHAT_THEME.id, "dark");
+      expect(values.has("--terminal-ansi-1")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateCustomThemes();
+    }
   });
 });

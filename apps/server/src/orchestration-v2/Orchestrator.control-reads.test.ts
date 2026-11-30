@@ -1,7 +1,4 @@
 import {
-  CheckpointId,
-  CheckpointRef,
-  CheckpointScopeId,
   CommandId,
   EventId,
   MessageId,
@@ -25,7 +22,6 @@ import type {
   OrchestrationV2RunAttempt,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as NodeSqlite from "node:sqlite";
 
 import { assert, it } from "@effect/vitest";
@@ -55,7 +51,6 @@ import * as UnattendedApprovalReactor from "./UnattendedApprovalReactor.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
-import { finalReviewCommand } from "./FinalReview.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -1323,230 +1318,118 @@ it.effect("settles only the stopped run's background work, once", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect.each([false, true])(
-  "carries the original request through a final review (mixed MCP history: %s)",
-  (mixed) =>
+it.effect(
+  "keeps delegated child pull-request links, intent and cap bypass apart from the parent",
+  () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
-      const threadId = ThreadId.make("thread:review-demand");
+      const parentThreadId = ThreadId.make("thread:parent-pr");
+      const projectId = ProjectId.make("project:parent-pr");
+      const parentPullRequest = {
+        projectId,
+        repository: "pingdotgg/t3code",
+        number: 123,
+        url: "https://github.com/pingdotgg/t3code/pull/123",
+      };
       yield* orchestrator.dispatch({
         type: "thread.create",
-        commandId: CommandId.make("create-review-demand"),
-        threadId,
-        projectId: ProjectId.make("project:review-demand"),
-        title: "Implementation",
+        commandId: CommandId.make("create-parent-pr"),
+        threadId: parentThreadId,
+        projectId,
+        title: "Parent with a linked PR",
         modelSelection,
         runtimeMode: "full-access",
         interactionMode: "default",
-        branch: null,
-        worktreePath: null,
+        branch: "feature/parent-pr",
+        worktreePath: "/repo-worktree",
+        tags: ["Brainstorm", "billing"],
+        repoCapBypass: "user_requested",
         createdBy: "user",
         creationSource: "web",
       });
-      if (mixed) {
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("earlier-work"),
-          threadId,
-          messageId: MessageId.make("message:earlier-work"),
-          text: "Do earlier work",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
-        });
-        const earlier = (yield* projections.getThreadProjection(threadId)).runs[0]!;
-        yield* orchestrator.dispatch({
-          type: "run.interrupt",
-          commandId: CommandId.make("stop-earlier"),
-          threadId,
-          runId: earlier.id,
-        });
-      }
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("link-parent-pr"),
+        threadId: parentThreadId,
+        linkedPullRequest: parentPullRequest,
+      });
       yield* orchestrator.dispatch({
         type: "message.dispatch",
-        commandId: CommandId.make("start-owner-demand"),
-        threadId,
-        messageId: MessageId.make("message:owner-demand"),
-        text: "Make the change",
+        commandId: CommandId.make("start-parent-pr"),
+        threadId: parentThreadId,
+        messageId: MessageId.make("message:parent-pr"),
+        text: "Delegate a review",
         attachments: [],
         dispatchMode: { type: "start_immediately" },
         createdBy: "user",
         creationSource: "web",
       });
-      const now = yield* DateTime.now;
-      const owner = (yield* projections.getThreadProjection(threadId)).runs.at(-1)!;
-      assert.isString(owner.demandId);
-      yield* projections.apply({
-        id: EventId.make("event:review-owner-complete"),
-        type: "run.updated",
-        threadId,
-        runId: owner.id,
-        occurredAt: now,
-        payload: { ...owner, status: "completed", completedAt: now },
-      });
-      const projection = yield* projections.getThreadProjection(threadId);
-      const review = finalReviewCommand({
-        projection: {
-          ...projection,
-          checkpoints: [
-            {
-              id: CheckpointId.make("review-checkpoint"),
-              threadId,
-              scopeId: CheckpointScopeId.make("review-scope"),
-              runId: owner.id,
-              nodeId: owner.rootNodeId!,
-              parentCheckpointId: null,
-              ordinalWithinScope: 1,
-              appRunOrdinal: owner.ordinal,
-              ref: CheckpointRef.make("refs/t3/review"),
-              status: "ready",
-              files: [{ path: "app.ts", kind: "modified", additions: 1, deletions: 0 }],
-              capturedAt: now,
-            },
-          ],
+      const parent = yield* projections.getThreadProjection(parentThreadId);
+      const parentRun = parent.runs[0]!;
+      const failedSpans: Array<string> = [];
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          const end = span.end.bind(span);
+          span.end = (time, exit) => {
+            end(time, exit);
+            if (Exit.isFailure(exit)) failedSpans.push(span.name);
+          };
+          return span;
         },
-        runId: owner.id,
-        settings: {
-          ...DEFAULT_SERVER_SETTINGS,
-          finalReviewByDefault: true,
-          finalReviewModelSelections: [modelSelection],
-          finalReviewInstructions: "",
-        },
-        providers: [],
       });
-      assert.isNotNull(review);
-      yield* orchestrator.dispatch(review!);
-      const coordinator = (yield* projections.getThreadProjection(threadId)).runs.find(
-        (run) => run.userMessageId === review!.messageId,
-      )!;
-      assert.equal(coordinator.demandId, owner.demandId);
+      yield* orchestrator
+        .dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("delegate-parent-pr"),
+          parentThreadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Review the changes",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(Effect.withTracer(tracer));
+      // The child thread is created by this command; a failed span here reads as an error in traces.
+      assert.deepEqual(failedSpans, []);
+      const updatedParent = yield* projections.getThreadProjection(parentThreadId);
+      assert.deepEqual(updatedParent.subagents[0]!.modelSelection, modelSelection);
+      const childThreadId = updatedParent.subagents[0]!.childThreadId!;
+      const child = yield* projections.getThreadProjection(childThreadId);
+      assert.isNull(child.thread.linkedPullRequest);
+      assert.deepEqual(child.thread.pullRequests, []);
+      assert.equal(child.thread.branch, parent.thread.branch);
+      assert.equal(child.thread.worktreePath, parent.thread.worktreePath);
+      assert.equal(child.thread.lineage.parentThreadId, parentThreadId);
+      // A slot-holding child must not pass as passive, or claim the bypass its parent was given.
+      assert.deepEqual(child.thread.tags, ["billing"]);
+      assert.isUndefined(child.thread.repoCapBypass);
+
+      const childPullRequest = {
+        ...parentPullRequest,
+        number: 456,
+        url: "https://github.com/pingdotgg/t3code/pull/456",
+      };
       yield* orchestrator.dispatch({
-        type: "delegated_task.request",
-        commandId: CommandId.make("delegate-final-review"),
-        parentThreadId: threadId,
-        parentRunId: coordinator.id,
-        parentNodeId: coordinator.rootNodeId!,
-        task: "Review the change",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        createdBy: "agent",
-        creationSource: "mcp",
+        type: "thread.metadata.update",
+        commandId: CommandId.make("link-child-pr"),
+        threadId: childThreadId,
+        linkedPullRequest: childPullRequest,
       });
-      const task = (yield* projections.getThreadProjection(threadId)).subagents[0]!;
-      const reviewer = (yield* projections.getThreadProjection(task.childThreadId!)).runs[0]!;
-      assert.equal(task.demandId, owner.demandId);
-      assert.equal(reviewer.demandId, task.demandId);
+      const linkedChild = yield* projections.getThreadProjection(childThreadId);
+      assert.deepEqual(linkedChild.thread.linkedPullRequest, childPullRequest);
+      assert.deepEqual(
+        linkedChild.thread.pullRequests?.map((link) => link.number),
+        [456],
+      );
+      const parentAfterChildLink = yield* projections.getThreadProjection(parentThreadId);
+      assert.deepEqual(parentAfterChildLink.thread.linkedPullRequest, parentPullRequest);
+      assert.deepEqual(parentAfterChildLink.thread.pullRequests, parent.thread.pullRequests);
     }).pipe(Effect.provide(layerTest)),
-);
-
-it.effect("keeps delegated child pull-request links independent of the parent", () =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const parentThreadId = ThreadId.make("thread:parent-pr");
-    const projectId = ProjectId.make("project:parent-pr");
-    const parentPullRequest = {
-      projectId,
-      repository: "pingdotgg/t3code",
-      number: 123,
-      url: "https://github.com/pingdotgg/t3code/pull/123",
-    };
-    yield* orchestrator.dispatch({
-      type: "thread.create",
-      commandId: CommandId.make("create-parent-pr"),
-      threadId: parentThreadId,
-      projectId,
-      title: "Parent with a linked PR",
-      modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: "feature/parent-pr",
-      worktreePath: "/repo-worktree",
-      createdBy: "user",
-      creationSource: "web",
-    });
-    yield* orchestrator.dispatch({
-      type: "thread.metadata.update",
-      commandId: CommandId.make("link-parent-pr"),
-      threadId: parentThreadId,
-      linkedPullRequest: parentPullRequest,
-    });
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("start-parent-pr"),
-      threadId: parentThreadId,
-      messageId: MessageId.make("message:parent-pr"),
-      text: "Delegate a review",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    const parent = yield* projections.getThreadProjection(parentThreadId);
-    const parentRun = parent.runs[0]!;
-    const failedSpans: Array<string> = [];
-    const tracer = Tracer.make({
-      span(options) {
-        const span = new Tracer.NativeSpan(options);
-        const end = span.end.bind(span);
-        span.end = (time, exit) => {
-          end(time, exit);
-          if (Exit.isFailure(exit)) failedSpans.push(span.name);
-        };
-        return span;
-      },
-    });
-    yield* orchestrator
-      .dispatch({
-        type: "delegated_task.request",
-        commandId: CommandId.make("delegate-parent-pr"),
-        parentThreadId,
-        parentRunId: parentRun.id,
-        parentNodeId: parentRun.rootNodeId!,
-        task: "Review the changes",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        createdBy: "agent",
-        creationSource: "mcp",
-      })
-      .pipe(Effect.withTracer(tracer));
-    // The child thread is created by this command; a failed span here reads as an error in traces.
-    assert.deepEqual(failedSpans, []);
-    const updatedParent = yield* projections.getThreadProjection(parentThreadId);
-    assert.deepEqual(updatedParent.subagents[0]!.modelSelection, modelSelection);
-    const childThreadId = updatedParent.subagents[0]!.childThreadId!;
-    const child = yield* projections.getThreadProjection(childThreadId);
-    assert.isNull(child.thread.linkedPullRequest);
-    assert.deepEqual(child.thread.pullRequests, []);
-    assert.equal(child.thread.branch, parent.thread.branch);
-    assert.equal(child.thread.worktreePath, parent.thread.worktreePath);
-    assert.equal(child.thread.lineage.parentThreadId, parentThreadId);
-
-    const childPullRequest = {
-      ...parentPullRequest,
-      number: 456,
-      url: "https://github.com/pingdotgg/t3code/pull/456",
-    };
-    yield* orchestrator.dispatch({
-      type: "thread.metadata.update",
-      commandId: CommandId.make("link-child-pr"),
-      threadId: childThreadId,
-      linkedPullRequest: childPullRequest,
-    });
-    const linkedChild = yield* projections.getThreadProjection(childThreadId);
-    assert.deepEqual(linkedChild.thread.linkedPullRequest, childPullRequest);
-    assert.deepEqual(
-      linkedChild.thread.pullRequests?.map((link) => link.number),
-      [456],
-    );
-    const parentAfterChildLink = yield* projections.getThreadProjection(parentThreadId);
-    assert.deepEqual(parentAfterChildLink.thread.linkedPullRequest, parentPullRequest);
-    assert.deepEqual(parentAfterChildLink.thread.pullRequests, parent.thread.pullRequests);
-  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("wakes the parent once when its delegated task asks a question", () =>
@@ -3128,6 +3011,7 @@ it.effect("settling a native child rejects while its parent's task on it works a
     const settle = (name: string, settledAt: DateTime.Utc, parentResultKey?: string) =>
       orchestrator.dispatch({
         type: "thread.auto-settle",
+        settledReason: "delivered",
         commandId: CommandId.make(`settle-delivered-child-${name}`),
         threadId: childThreadId,
         snapshotAt: createdAt,
@@ -3293,6 +3177,7 @@ it.effect("thread.auto-settle rechecks the parent task inside the commit transac
       // A provider write starts a new task on the parent after Orchestrator's read, right before commit.
       const racedRunningCommand = {
         type: "thread.auto-settle" as const,
+        settledReason: "delivered" as const,
         commandId: CommandId.make("settle-race-running"),
         threadId: childThreadId,
         snapshotAt: createdAt,
@@ -3321,6 +3206,7 @@ it.effect("thread.auto-settle rechecks the parent task inside the commit transac
       const racedSameTime = yield* orchestrator
         .dispatch({
           type: "thread.auto-settle",
+          settledReason: "delivered",
           commandId: CommandId.make("settle-race-same-time"),
           threadId: childThreadId,
           snapshotAt: createdAt,
@@ -3335,6 +3221,7 @@ it.effect("thread.auto-settle rechecks the parent task inside the commit transac
       const currentKey = yield* resultKey;
       yield* orchestrator.dispatch({
         type: "thread.auto-settle",
+        settledReason: "delivered",
         commandId: CommandId.make("settle-race-final"),
         threadId: childThreadId,
         snapshotAt: createdAt,
@@ -3436,7 +3323,7 @@ it.effect("thread.auto-settle of an agent-started chat rechecks its clean finish
         threadId: launcherThreadId,
         snapshotAt,
         settledAt: createdAt,
-        agentStarted: true,
+        settledReason: "agent_started_complete",
       });
 
     // The chat it launched finishes but stays active, without touching the launcher's own record.
@@ -3445,13 +3332,43 @@ it.effect("thread.auto-settle of an agent-started chat rechecks its clean finish
     assert.instanceOf(held, Orchestrator.OrchestratorDispatchError);
     assert.isNull((yield* projections.getThread(launcherThreadId)).settledOverride);
 
+    // Threads written before reasons were recorded decode without one.
+    assert.isUndefined((yield* projections.getThread(launchedThreadId)).settledReason);
     yield* orchestrator.dispatch({
       type: "thread.settle",
       commandId: CommandId.make("agent-started-settle:launched"),
       threadId: launchedThreadId,
     });
+    assert.equal((yield* projections.getThread(launchedThreadId)).settledReason, "user");
     yield* settle("clean");
-    assert.equal((yield* projections.getThread(launcherThreadId)).settledOverride, "settled");
+    const settled = yield* projections.getThread(launcherThreadId);
+    assert.equal(settled.settledOverride, "settled");
+    assert.equal(settled.settledReason, "agent_started_complete");
+    // Settling an already settled thread keeps why it first settled.
+    yield* orchestrator.dispatch({
+      type: "thread.settle",
+      commandId: CommandId.make("agent-started-settle:again"),
+      threadId: launcherThreadId,
+    });
+    assert.equal(
+      (yield* projections.getThread(launcherThreadId)).settledReason,
+      "agent_started_complete",
+    );
+
+    yield* orchestrator.dispatch({
+      type: "thread.unsettle",
+      commandId: CommandId.make("agent-started-settle:reopen"),
+      threadId: launcherThreadId,
+      reason: "user",
+    });
+    assert.isNull((yield* projections.getThread(launcherThreadId)).settledReason);
+    yield* orchestrator.dispatch({
+      type: "thread.settle",
+      commandId: CommandId.make("agent-started-settle:by-agent"),
+      threadId: launcherThreadId,
+      settledReason: "agent",
+    });
+    assert.equal((yield* projections.getThread(launcherThreadId)).settledReason, "agent");
   }).pipe(Effect.provide(layerTest)),
 );
 

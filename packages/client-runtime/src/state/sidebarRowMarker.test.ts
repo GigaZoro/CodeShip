@@ -21,6 +21,7 @@ const EXPECTED_MARKERS = {
   failed: { suppressedBy: null },
   pr: { suppressedBy: null },
   machineOffline: { suppressedBy: null },
+  runningChildren: { suppressedBy: null },
   draft: { suppressedBy: null },
   queued: { suppressedBy: null },
   terminal: { suppressedBy: null },

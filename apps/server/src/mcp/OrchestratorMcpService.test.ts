@@ -23,6 +23,7 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isLiveSubagentShell,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
@@ -49,6 +50,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
@@ -8920,9 +8922,6 @@ describe("OrchestratorMcpService provider resolution", () => {
             // Its account read unusable with the model, and once rechecked offers it no more.
             design: { instanceId: staleInstanceId, model: "claude-retired" },
           },
-          finalReviewModelSelections: [
-            { instanceId: claudeInstanceId, model: "claude-opus", autoAccount: true },
-          ],
         }),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
           getProviders: Effect.sync(() => providers()),
@@ -9534,6 +9533,376 @@ describe("OrchestratorMcpService provider resolution", () => {
             instanceId: claudeInstanceId,
             model: "claude-opus-5-5",
           });
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))));
+      }),
+  );
+
+  it.effect(
+    "AB#7422: prefers another eligible provider for generic Auto review (Neon, Opus, Astra, and 4th driver), falls back to same provider, preserves explicit/role/skill targets, and refuses recursive review",
+    () =>
+      Effect.gen(function* () {
+        const antigravityId = ProviderInstanceId.make("antigravity_neon");
+        const claudeId = ProviderInstanceId.make("claude_opus");
+        const codexId = ProviderInstanceId.make("codex_astra");
+        const customId = ProviderInstanceId.make("custom_fourth");
+        const makeModel = (
+          slug: string,
+          name: string,
+          options: ReadonlyArray<{ id: string; label: string; values: ReadonlyArray<string> }> = [],
+        ): ServerProvider["models"][number] => ({
+          slug,
+          name,
+          aliases: [],
+          isCustom: false,
+          isDefault: true,
+          capabilities:
+            options.length === 0
+              ? null
+              : {
+                  optionDescriptors: options.map((opt) => ({
+                    id: opt.id,
+                    label: opt.label,
+                    type: "select" as const,
+                    options: opt.values.map((v) => ({ id: v, label: v })),
+                  })),
+                },
+        });
+        let limitPeers = false;
+        let onlyLimitedPeer = false;
+        let activeParentSelection: ModelSelection = {
+          instanceId: antigravityId,
+          model: "gemini-4-neon",
+          autoAccount: true,
+        };
+        let roleReviewSelection: ModelSelection | undefined = undefined;
+        let callerIsReviewSubagent = false;
+
+        const buildProviders = (): ReadonlyArray<ServerProvider> => {
+          const limited = {
+            checkedAt: "2026-11-30T00:00:00.000Z",
+            usageAllowed: false,
+            windows: [
+              {
+                id: "weekly",
+                kind: "weekly" as const,
+                label: "Weekly",
+                usedPercent: 100,
+                resetsAt: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+          };
+          const available = {
+            checkedAt: "2026-11-30T00:00:00.000Z",
+            usageAllowed: true,
+            windows: [
+              {
+                id: "weekly",
+                kind: "weekly" as const,
+                label: "Weekly",
+                usedPercent: 10,
+                resetsAt: "2026-12-07T00:00:00.000Z",
+              },
+            ],
+          };
+          return [
+            {
+              ...providerSnapshot({
+                instanceId: antigravityId,
+                driver: ProviderDriverKind.make("antigravity"),
+                model: "gemini-4-neon",
+              }),
+              models: [
+                makeModel("gemini-4-neon", "Gemini 4 Neon", [
+                  { id: "effort", label: "Effort", values: ["medium", "high"] },
+                ]),
+              ],
+              auth: { status: "authenticated", funding: "included" },
+              usageLimits: available,
+            },
+            {
+              ...providerSnapshot({
+                instanceId: claudeId,
+                driver: ProviderDriverKind.make("claudeAgent"),
+                model: "claude-opus-4-6",
+              }),
+              models: [
+                makeModel("claude-opus-4-6", "Claude Opus 4.6", [
+                  { id: "effort", label: "Effort", values: ["medium", "high", "max"] },
+                ]),
+              ],
+              auth: { status: "authenticated", funding: "included" },
+              usageLimits: limitPeers || onlyLimitedPeer ? limited : available,
+            },
+            {
+              ...providerSnapshot({
+                instanceId: codexId,
+                driver: ProviderDriverKind.make("codex"),
+                model: "gpt-5.4",
+              }),
+              models: [
+                makeModel("gpt-5.4", "GPT-5.4", [
+                  {
+                    id: "reasoningEffort",
+                    label: "Reasoning",
+                    values: ["medium", "high", "xhigh"],
+                  },
+                ]),
+              ],
+              auth: { status: "authenticated", funding: "included" },
+              usageLimits: limitPeers || onlyLimitedPeer ? limited : available,
+            },
+            {
+              ...providerSnapshot({
+                instanceId: customId,
+                driver: ProviderDriverKind.make("cursor"),
+                model: "cursor-basic-1",
+              }),
+              // Limited-capability 4th driver: no effort/reasoning options, still eligible for general review.
+              models: [makeModel("cursor-basic-1", "Cursor Basic 1")],
+              auth: { status: "authenticated", funding: "included" },
+              usageLimits: limitPeers ? limited : available,
+            },
+          ];
+        };
+
+        const commands: Array<{ readonly modelSelection: ModelSelection }> = [];
+        const dispatchedTasks: Array<{
+          readonly id: typeof taskId;
+          readonly threadId: typeof parentThreadId;
+          readonly origin: "app_owned";
+          readonly childThreadId: typeof childThreadId;
+          readonly providerInstanceId: ProviderInstanceId;
+          readonly model: string;
+          readonly role: "review";
+          readonly status: "running";
+          readonly result: null;
+        }> = [];
+        const grandparentThreadId = ThreadId.make("thread-grandparent-review");
+        const shared = Layer.mergeAll(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.sync(() => buildProviders()),
+          }),
+          ServerSettings.layerTest({
+            providerInstances: {
+              [antigravityId]: { driver: ProviderDriverKind.make("antigravity"), enabled: true },
+              [claudeId]: { driver: ProviderDriverKind.make("claudeAgent") },
+              [codexId]: { driver: ProviderDriverKind.make("codex") },
+              [customId]: { driver: ProviderDriverKind.make("cursor"), enabled: true },
+            },
+            providerInstanceFailoverOrder: [antigravityId, claudeId, codexId, customId],
+            defaultModelSelection: {
+              instanceId: antigravityId,
+              model: "gemini-4-neon",
+              quotaAwareAuto: true,
+            },
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+          }),
+        );
+        const settingsLayer = Layer.mock(ServerSettings.ServerSettingsService)({
+          subscribeChanges: Effect.succeed(Stream.empty),
+          getSettings: Effect.sync(() => ({
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: {
+              [antigravityId]: { driver: ProviderDriverKind.make("antigravity"), enabled: true },
+              [claudeId]: { driver: ProviderDriverKind.make("claudeAgent") },
+              [codexId]: { driver: ProviderDriverKind.make("codex") },
+              [customId]: { driver: ProviderDriverKind.make("cursor"), enabled: true },
+            },
+            providerInstanceFailoverOrder: [antigravityId, claudeId, codexId, customId],
+            defaultModelSelection: {
+              instanceId: antigravityId,
+              model: "gemini-4-neon",
+              quotaAwareAuto: true,
+            },
+            delegatedTaskModelSelections:
+              roleReviewSelection === undefined ? {} : { review: roleReviewSelection },
+          })),
+        });
+        const dependencies = Layer.mergeAll(
+          shared,
+          settingsLayer,
+          AccountRouting.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(shared, settingsLayer, Layer.mock(ProviderMcp.ProviderMcp)({})),
+            ),
+          ),
+          NodeServices.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.sync(() => {
+                if (threadId === grandparentThreadId) {
+                  return parentProjection([
+                    {
+                      id: taskId,
+                      threadId: grandparentThreadId,
+                      origin: "app_owned" as const,
+                      childThreadId: parentThreadId,
+                      providerInstanceId: claudeId,
+                      model: "claude-opus-4-6",
+                      status: "running" as const,
+                      result: null,
+                    },
+                  ]);
+                }
+                if (threadId === parentThreadId) {
+                  const baseProj = parentProjection(dispatchedTasks.slice(-1));
+                  return {
+                    ...baseProj,
+                    thread: {
+                      ...baseProj.thread,
+                      providerInstanceId: activeParentSelection.instanceId,
+                      modelSelection: activeParentSelection,
+                      ...(callerIsReviewSubagent ? { tags: ["review"] } : {}),
+                      lineage: callerIsReviewSubagent
+                        ? {
+                            parentThreadId: grandparentThreadId,
+                            relationshipToParent: "subagent" as const,
+                            rootThreadId: grandparentThreadId,
+                          }
+                        : baseProj.thread.lineage,
+                    },
+                  };
+                }
+                return childProjection;
+              }),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                const payload = command as { readonly modelSelection: ModelSelection };
+                commands.push(payload);
+                const taskRecord = {
+                  id: taskId,
+                  threadId: parentThreadId,
+                  origin: "app_owned" as const,
+                  childThreadId,
+                  providerInstanceId: payload.modelSelection.instanceId,
+                  model: payload.modelSelection.model,
+                  role: "review" as const,
+                  status: "running" as const,
+                  result: null,
+                };
+                dispatchedTasks.push(taskRecord);
+                return {
+                  sequence: commands.length,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: taskRecord } }],
+                } as never;
+              }),
+          }),
+          adapterRegistryLayer([antigravityId, claudeId, codexId, customId]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+          // 1. Generic Auto review from Neon prefers another eligible provider (not antigravity).
+          const neonReview = yield* service.delegateTask(scope, {
+            task: "Review the diff.",
+            role: "review",
+            mode: "async",
+            clientRequestId: "ab7422-neon-review",
+          });
+          assert.notEqual(neonReview.providerInstanceId, antigravityId);
+
+          // 2. Generic Auto review from Opus prefers another eligible provider (not claudeAgent).
+          activeParentSelection = {
+            instanceId: claudeId,
+            model: "claude-opus-4-6",
+            autoAccount: true,
+          };
+          const opusReview = yield* service.delegateTask(scope, {
+            task: "Review the diff.",
+            role: "review",
+            mode: "async",
+            clientRequestId: "ab7422-opus-review",
+          });
+          assert.notEqual(opusReview.providerInstanceId, claudeId);
+
+          // 3. Limited-capability 4th driver is eligible when primary peers are limited.
+          activeParentSelection = {
+            instanceId: antigravityId,
+            model: "gemini-4-neon",
+            autoAccount: true,
+          };
+          onlyLimitedPeer = true;
+          const fourthDriverReview = yield* service.delegateTask(scope, {
+            task: "Review the diff.",
+            role: "review",
+            mode: "async",
+            clientRequestId: "ab7422-fourth-driver-review",
+          });
+          assert.equal(fourthDriverReview.providerInstanceId, customId);
+          assert.equal(fourthDriverReview.model, "cursor-basic-1");
+
+          // 4. Skill effort option restricts selection to accounts that support that option.
+          onlyLimitedPeer = false;
+          const skillEffortReview = yield* service.delegateTask(scope, {
+            task: "Deep review with high effort.",
+            role: "review",
+            target: yield* decodeTarget({ options: { effort: "high" } }),
+            mode: "async",
+            clientRequestId: "ab7422-skill-effort",
+          });
+          assert.equal(skillEffortReview.providerInstanceId, claudeId);
+
+          // 5. Same-provider fallback when all peer providers are exhausted.
+          limitPeers = true;
+          const fallbackReview = yield* service.delegateTask(scope, {
+            task: "Review the diff.",
+            role: "review",
+            mode: "async",
+            clientRequestId: "ab7422-same-provider-fallback",
+          });
+          assert.equal(fallbackReview.providerInstanceId, antigravityId);
+          limitPeers = false;
+
+          // 6. Explicit reviewer target overrides cross-provider Auto preference.
+          const explicitReview = yield* service.delegateTask(scope, {
+            task: "Review explicitly on Neon.",
+            role: "review",
+            target: yield* decodeTarget({
+              providerInstanceId: antigravityId,
+              model: "gemini-4-neon",
+            }),
+            mode: "async",
+            clientRequestId: "ab7422-explicit-target",
+          });
+          assert.equal(explicitReview.providerInstanceId, antigravityId);
+
+          // 7. Configured role target overrides generic cross-provider preference.
+          roleReviewSelection = {
+            instanceId: antigravityId,
+            model: "gemini-4-neon",
+          };
+          const configuredRoleReview = yield* service.delegateTask(scope, {
+            task: "Review using configured role target.",
+            role: "review",
+            mode: "async",
+            clientRequestId: "ab7422-configured-role",
+          });
+          assert.equal(configuredRoleReview.providerInstanceId, antigravityId);
+          roleReviewSelection = undefined;
+
+          // 8. Non-recursive review: a review subagent cannot delegate another review.
+          callerIsReviewSubagent = true;
+          const recursiveError = yield* service
+            .delegateTask(scope, {
+              task: "Review the review.",
+              role: "review",
+              mode: "async",
+              clientRequestId: "ab7422-recursive-review",
+            })
+            .pipe(Effect.flip);
+          assert.equal(recursiveError.code, "invalid_request");
+          assert.include(recursiveError.message, "recursively delegate another review");
         }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))));
       }),
   );
@@ -10476,8 +10845,9 @@ describe("OrchestratorMcpService thread list", () => {
         ]
       : [],
   });
+  const launcher = { threadId: ThreadId.make("thread:a-launcher") };
   const shells = [
-    shell("thread:a-snoozed", "project:a", true),
+    { ...shell("thread:a-snoozed", "project:a", true), launchedFrom: launcher },
     shell("thread:a-awake", "project:a", false),
     shell("thread:b-snoozed", "project:b", true, true, true),
     {
@@ -10568,6 +10938,7 @@ describe("OrchestratorMcpService thread list", () => {
         fields: "full",
       });
       assert.deepStrictEqual(Object.keys(compact.threads[0] ?? {}).toSorted(), [
+        "launchedFrom",
         "link",
         "model",
         "parentThreadId",
@@ -10577,6 +10948,7 @@ describe("OrchestratorMcpService thread list", () => {
         "updatedAt",
       ]);
       assert.equal(full.threads[0]?.settled, false);
+      assert.deepEqual(compact.threads[0]?.launchedFrom, launcher);
     }).pipe(Effect.provide(service)),
   );
 
@@ -11384,12 +11756,48 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly interactionMode?: "default" | "plan";
           readonly capExemption?: "broken_main" | "incident";
           readonly targetEnvironmentId?: EnvironmentId;
+          /** Who wrote the message that began the parent's turn; unset leaves no projection store. */
+          readonly turnStartedBy?: "person" | "agent";
         }) =>
           Effect.gen(function* () {
             const dispatchedLocally = yield* Ref.make(0);
             const dispatchedTags = yield* Ref.make<
               ReadonlyArray<ReadonlyArray<string> | undefined>
             >([]);
+            const dispatchedBypasses = yield* Ref.make<ReadonlyArray<string | undefined>>([]);
+            const parentRecords = (
+              subagents: OrchestrationV2ThreadProjection["subagents"],
+            ): OrchestrationV2ThreadProjection => {
+              const records = parentProjection(subagents);
+              return {
+                ...records,
+                thread: {
+                  ...records.thread,
+                  createdBy: "user",
+                  lineage: { rootThreadId: parentThreadId },
+                },
+              } as OrchestrationV2ThreadProjection;
+            };
+            const projectionStore =
+              input.turnStartedBy === undefined
+                ? Layer.empty
+                : Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                    getActiveTurnWorkspaces: () => Effect.succeed([]),
+                    getOpenCommandTasks: Effect.succeed([]),
+                    getRunUserMessages: () =>
+                      Effect.succeed([
+                        {
+                          id: "message:turn",
+                          role: "user",
+                          createdBy: input.turnStartedBy === "person" ? "user" : "agent",
+                          creationSource: input.turnStartedBy === "person" ? "web" : "mcp",
+                        } as OrchestrationV2ConversationMessage,
+                      ]),
+                    runHasAgentAnswer: () => Effect.succeed(false),
+                    getThreadOrigin: () =>
+                      Effect.succeed({ startedByScheduledTask: false, launchedByThreadId: null }),
+                    getThreadShell: () => Effect.succeed(null),
+                  });
             const remoteDelegations = yield* Ref.make<
               ReadonlyArray<{
                 readonly environmentId: EnvironmentId;
@@ -11423,7 +11831,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               Layer.mock(ThreadManagementService.ThreadManagementService)({
                 getThreadRecords: () =>
                   Effect.succeed(
-                    parentProjection(createdRemoteSubagent === null ? [] : [createdRemoteSubagent]),
+                    parentRecords(createdRemoteSubagent === null ? [] : [createdRemoteSubagent]),
                   ),
                 hasReceipt: () => Effect.succeed(input.hasReceipt ?? false),
                 getThreadShell: () => Effect.succeed(null),
@@ -11433,6 +11841,14 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                       Ref.update(dispatchedTags, (items) => [
                         ...items,
                         command.type === "delegated_task.request" ? command.tags : undefined,
+                      ]),
+                    ),
+                    Effect.andThen(
+                      Ref.update(dispatchedBypasses, (items) => [
+                        ...items,
+                        command.type === "delegated_task.request"
+                          ? command.repoCapBypass
+                          : undefined,
                       ]),
                     ),
                     Effect.andThen(
@@ -11485,6 +11901,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               }),
               Layer.mock(CommandRunner.CommandRunner)({}),
               Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+              projectionStore,
             );
 
             const layer = layerOrchestratorServiceWithGit({
@@ -11513,6 +11930,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               outcome,
               localDispatches: yield* Ref.get(dispatchedLocally),
               dispatchedTags: yield* Ref.get(dispatchedTags),
+              dispatchedBypasses: yield* Ref.get(dispatchedBypasses),
               remoteDelegations: yield* Ref.get(remoteDelegations),
             };
           });
@@ -11529,6 +11947,20 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           assert.equal(fifth.outcome.failure.code, "repo_capacity_full");
         }
         assert.equal(fifth.localDispatches, 0);
+
+        // At 4/4 active: a person's own turn passes and records why; an agent's message does not.
+        const personRequested = yield* runDelegate({ activeCount: 4, turnStartedBy: "person" });
+        assert.deepEqual(personRequested.dispatchedBypasses, ["user_requested"]);
+        const agentRequested = yield* runDelegate({ activeCount: 4, turnStartedBy: "agent" });
+        assert.equal(agentRequested.outcome._tag, "Failure");
+        if (agentRequested.outcome._tag === "Failure") {
+          assert.equal(agentRequested.outcome.failure.code, "repo_capacity_full");
+        }
+        assert.equal(agentRequested.localDispatches, 0);
+        const exempted = yield* runDelegate({ activeCount: 4, capExemption: "incident" });
+        assert.deepEqual(exempted.dispatchedBypasses, ["incident"]);
+        const underCap = yield* runDelegate({ activeCount: 3, turnStartedBy: "person" });
+        assert.deepEqual(underCap.dispatchedBypasses, [undefined]);
 
         // At 4/4 active: review, research, design bypass the cap AND stamp their role tag.
         for (const role of ["review", "research", "design"] as const) {

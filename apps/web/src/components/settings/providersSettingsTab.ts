@@ -15,7 +15,6 @@ const MODELS_TAB_TARGETS: ReadonlySet<string> = new Set([
   "review-guide-model",
   "account-failover",
   "delegated-task-models",
-  "final-review",
   // Anchors of the sections the Models list replaced, still used by older links.
   "new-thread-models",
   "text-generation",

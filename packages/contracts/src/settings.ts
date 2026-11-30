@@ -1847,13 +1847,6 @@ export const ServerSettings = Schema.Struct({
   autoModeModels: Schema.Record(ProviderDriverKind, AutoModeModel).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
-  /** Threads without their own Final review choice follow this. */
-  finalReviewByDefault: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  /** Each reviews a finished request's changes as its own read-only task. */
-  finalReviewModelSelections: Schema.Array(ModelSelection).pipe(
-    Schema.withDecodingDefault(Effect.succeed([])),
-  ),
-  finalReviewInstructions: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** Model for a task an agent delegates without naming one. Unlisted roles run on the parent's model. */
   delegatedTaskModelSelections: Schema.Record(
     DelegatedTaskRole,
@@ -2404,9 +2397,6 @@ export const ServerSettingsPatch = Schema.Struct({
   autoModeModels: Schema.optionalKey(
     Schema.Record(ProviderDriverKind, Schema.NullOr(AutoModeModel)),
   ),
-  finalReviewByDefault: Schema.optionalKey(Schema.Boolean),
-  finalReviewModelSelections: Schema.optionalKey(Schema.Array(ModelSelection)),
-  finalReviewInstructions: Schema.optionalKey(TrimmedString),
   /** Per role; null clears a role back to the parent's model. */
   delegatedTaskModelSelections: Schema.optionalKey(
     Schema.Record(DelegatedTaskRole, Schema.optionalKey(Schema.NullOr(ModelSelection))),

@@ -154,9 +154,18 @@ install still under way.
 While [`UpdateDrain`](../../apps/server/src/cloud/updateDrain.ts) has one or more active holders,
 the orchestrator also enforces the drain barrier alongside scheduled starts:
 
-- Idle-thread background completion wakes (`t3_command_run` and delegated child deliveries), new user
-  turns, and `mode: "async"` delegations wait for drain to clear (new runs queue with
-  `queueHeldByUpdateDrain: true` rather than `queueHeld`).
+- Idle-thread background completion wakes (`t3_command_run` and delegated child deliveries),
+  agents' messages, automatic retries, and `mode: "async"` delegations wait for drain to clear (new
+  runs queue with `queueHeldByUpdateDrain: true` rather than `queueHeld`).
+- Each drain names what it holds (`DrainHolds`), and the desktop's drain links to its other
+  backends carry it. The automatic update's patience drain holds only those automatic starts: it
+  lasts up to three hours, and holding a person for that long reads as a stuck chat. A message a
+  person types in a client and their Retry still start, and a queued run whose head message a
+  person typed starts when the queue moves. A manual update's drain, the automatic update's
+  handoff and the lease after it hold those too, since the server stops within minutes. When a
+  drain holding everything ends inside an automatic one, the held people's messages start then.
+  Who sent a start is read from the message (`typedByPersonInClient`); commands that carry no
+  author, such as queue commands and answers to a question, count as automatic.
 - Running turns, tool approvals, and `mode: "wait"` child delegations spawned by an active turn are
   never blocked, so in-flight turns can finish cleanly without deadlocking.
 - If a drain clears without restarting, the orchestrator's reactive `watchDraining` watcher releases

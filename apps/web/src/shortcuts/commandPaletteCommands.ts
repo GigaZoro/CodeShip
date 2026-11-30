@@ -123,7 +123,9 @@ export function installCommandPaletteCommands(
               ? t("Appearance: Light")
               : nextMode === "dark"
                 ? t("Appearance: Dark")
-                : t("Appearance: System"),
+                : nextMode === "scheduled"
+                  ? t("Appearance: Day and night")
+                  : t("Appearance: System"),
           timeout: 1500,
         });
       },

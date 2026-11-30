@@ -60,10 +60,12 @@ import { isElectron } from "../../env";
 import { buildHostedChannelSelectionUrl, type HostedAppChannel } from "../../hostedPairing";
 import {
   readAppearanceModePreference,
+  readAppearanceSchedule,
   readThemeHalves,
   readThemePreference,
   useTheme,
 } from "../../hooks/useTheme";
+import { DEFAULT_APPEARANCE_SCHEDULE, type AppearanceSchedule } from "../../themePalette";
 import {
   useScopedSettings,
   useRunScopedSettingsPlan,
@@ -487,12 +489,21 @@ function AboutVersionSection() {
   );
 }
 
+function isDefaultAppearanceSchedule(schedule: AppearanceSchedule): boolean {
+  return (
+    schedule.dayStart === DEFAULT_APPEARANCE_SCHEDULE.dayStart &&
+    schedule.nightStart === DEFAULT_APPEARANCE_SCHEDULE.nightStart
+  );
+}
+
 /** Restores one page's settings, or every page's when `page` is null, on every machine in scope. */
 export function useSettingsRestore(page: string | null, onRestored?: () => void) {
   const {
     theme,
     setTheme,
     setAppearanceMode,
+    appearanceSchedule,
+    setAppearanceSchedule,
     followSystem,
     setFollowSystem,
     setThemeHalf,
@@ -530,13 +541,16 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
         page,
       );
   const includesTheme = page === null || page === "/settings/appearance";
+  const scheduleChanged = !isDefaultAppearanceSchedule(appearanceSchedule);
   const themeChanged =
-    includesTheme && (theme !== "system" || !followSystem || themeHalves !== null);
+    includesTheme &&
+    (theme !== "system" || !followSystem || themeHalves !== null || scheduleChanged);
 
   const changedSettingLabels = [
     ...(includesTheme && theme !== "system" ? [t("Theme")] : []),
     ...(includesTheme && !followSystem ? [t("Follow system")] : []),
     ...(includesTheme && themeHalves !== null ? [t("Theme mix")] : []),
+    ...(includesTheme && scheduleChanged ? [t("Day and night times")] : []),
     ...(projectPlan ? projectPlan.labels : (machinePlan?.labels ?? [])),
   ];
 
@@ -594,6 +608,8 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
       const needsThemeReset = previousTheme !== "system";
       const needsMixReset = liveHalves !== null;
       const needsFollowSystemReset = previousAppearanceMode !== "system";
+      const previousSchedule = readAppearanceSchedule();
+      const needsScheduleReset = !isDefaultAppearanceSchedule(previousSchedule);
       const notifyThemeRestoreFailure = () => {
         toastManager.add(
           stackedThreadToast({
@@ -624,9 +640,16 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
         notifyThemeRestoreFailure();
         return;
       }
-      if (needsThemeReset || needsMixReset || needsFollowSystemReset) {
+      if (needsScheduleReset && !setAppearanceSchedule(DEFAULT_APPEARANCE_SCHEDULE)) {
+        rollbackThemeState();
+        if (needsFollowSystemReset) setAppearanceMode(previousAppearanceMode);
+        notifyThemeRestoreFailure();
+        return;
+      }
+      if (needsThemeReset || needsMixReset || needsFollowSystemReset || needsScheduleReset) {
         undoTheme = () => {
           rollbackThemeState();
+          if (needsScheduleReset) setAppearanceSchedule(previousSchedule);
           if (needsFollowSystemReset) setAppearanceMode(previousAppearanceMode);
         };
       }

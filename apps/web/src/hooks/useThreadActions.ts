@@ -335,9 +335,6 @@ export function useThreadActions() {
   const setThreadLaterMutation = useOrchestrationCommand(threadEnvironment.setLater, {
     reportFailure: false,
   });
-  const updateThreadMetadataMutation = useOrchestrationCommand(threadEnvironment.updateMetadata, {
-    reportFailure: false,
-  });
   const reorderPinnedThreadMutation = useOrchestrationCommand(threadEnvironment.reorderPin, {
     reportFailure: false,
   });
@@ -800,12 +797,6 @@ export function useThreadActions() {
       input: { threadId: target.threadId, later },
     });
 
-  const setThreadFinalReview = (target: ScopedThreadRef, enabled: boolean) =>
-    updateThreadMetadataMutation({
-      environmentId: target.environmentId,
-      input: { threadId: target.threadId, finalReview: enabled },
-    });
-
   const sendPin = async (target: ScopedThreadRef, opts: { orderKey?: string } = {}) => {
     if (opts.orderKey === undefined) return (await pinThreadsAtTop([target]))[0]!;
     return pinThreadWithKey(target, opts.orderKey);
@@ -1176,7 +1167,6 @@ export function useThreadActions() {
     markThreadUnread,
     setThreadAutoSettle,
     setThreadLater,
-    setThreadFinalReview,
     turnThreadIntoProject: (target: ScopedThreadRef) =>
       createProjectFromThread({
         environmentId: target.environmentId,

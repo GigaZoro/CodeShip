@@ -375,6 +375,7 @@ describe("resolveAutoSettlementAt", () => {
       autoSettleOnMerge: true,
       autoSettleKeepPullRequests: false,
     };
+    expect(ThreadSettlementService.resolveAutoSettlement(input)?.reason).toBe("inactivity");
     expect(ThreadSettlementService.resolveAutoSettlementAt(input)).toEqual(at(-4 * DAY_MS));
     expect(
       ThreadSettlementService.resolveAutoSettlementAt({
@@ -490,6 +491,7 @@ describe("resolveAutoSettlementAt", () => {
       autoSettleOnMerge: true,
     };
     expect(ThreadSettlementService.resolveAutoSettlementAt(input)).toEqual(at(-90 * 60 * 1_000));
+    expect(ThreadSettlementService.resolveAutoSettlement(input)?.reason).toBe("pull_request");
     expect(
       ThreadSettlementService.resolveAutoSettlementAt({ ...input, autoSettleOnMerge: false }),
     ).toBeNull();
@@ -1249,9 +1251,9 @@ describe("ThreadSettlementServiceV2 worker", () => {
             expect(
               (yield* Ref.get(fixture.commands)).map((command) => [
                 command.threadId,
-                command.agentStarted,
+                command.settledReason,
               ]),
-            ).toEqual([[clean.id, true]]);
+            ).toEqual([[clean.id, "agent_started_complete"]]);
           }).pipe(Effect.provide(fixture.layer));
         }),
       ),
@@ -3082,9 +3084,10 @@ describe("ThreadSettlementServiceV2 worker", () => {
               threadId: command.threadId,
               settledAt: command.settledAt,
               parentResultKey: command.parentResultKey,
+              settledReason: command.settledReason,
               rule: command.commandId.split(":").slice(0, 2).join(":"),
             }));
-            const onResult = { rule: "server:settle-delivered-child" };
+            const onResult = { rule: "server:settle-delivered-child", settledReason: "delivered" };
             expect(
               settled.toSorted((left, right) => left.threadId.localeCompare(right.threadId)),
             ).toEqual([

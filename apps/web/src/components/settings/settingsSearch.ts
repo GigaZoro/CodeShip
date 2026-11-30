@@ -346,7 +346,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "color-scheme",
     title: msg("Color scheme"),
     to: "/settings/appearance",
-    searchTerms: ["appearance light dark system mode"],
+    searchTerms: ["appearance light dark system mode day night schedule"],
     targetId: "appearance",
   },
   {
@@ -1272,16 +1272,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "environment",
     searchTerms: [
       "account order failover switch accounts usage limit quota multiple accounts priority second account auto mode",
-    ],
-    providerSettingsOnly: true,
-  },
-  {
-    id: "final-review",
-    title: msg("Final review"),
-    to: "/settings/providers",
-    scope: "environment",
-    searchTerms: [
-      "final review reviewer reviewers review instructions cross model second opinion gates checks quality pre-merge code review after request",
     ],
     providerSettingsOnly: true,
   },

@@ -114,8 +114,9 @@ a 1Password service account with only `read_items` on that vault and install
 1Password CLI 2.18 or later at `/usr/bin/op` from the vendor's signed package.
 Keep the CLI executable and its parent directories root-owned and writable only
 by root. A 1Password desktop app and interactive unlock are unnecessary.
-CodeShip checks instances whose secret references all allow unattended reads
-about every five minutes. It applies changed values after the provider has no
+CodeShip reads these secrets when it starts and checks instances whose secret
+references all allow unattended reads once an hour, which keeps each reference
+at 24 reads a day against the account's daily limit. It applies changed values after the provider has no
 live sessions and keeps the last working value if the vault cannot be read.
 A running session keeps the credentials it started with.
 [Install 1Password CLI](https://www.1password.dev/cli/get-started),
@@ -143,8 +144,26 @@ codeship-host-user ALL=(codeship-op) NOPASSWD: NOSETENV: NOLOG_INPUT: NOLOG_OUTP
 List each allowed reference as a separate exact command in the alias. Use stable
 vault, item, section, or field IDs when the names contain spaces or punctuation
 the source does not accept. Escape the colon in sudoers as shown and enter the
-ordinary `op://` reference in T3.CodeShip. Keep this grant free of wildcards,
-extra flags, and `SETENV`. Keep the sudoers fragment root-owned with mode
+ordinary `op://` reference in T3.CodeShip. Keep this grant free of shell
+wildcards, extra flags, and `SETENV`.
+
+To let a new secret in the dedicated vault work without another sudoers edit,
+sudo 1.9.10 or later can allow every field of that one vault with an anchored
+regular expression. Replace `<vault-id>` with the vault's ID, and enter
+references by vault and item ID, such as
+`op://<vault-id>/<item-id>/password`:
+
+```sudoers
+Cmnd_Alias CODESHIP_OP_READ = /usr/bin/op ^--cache\=false read --no-newline op\://<vault-id>/[a-z0-9]{26}(/[A-Za-z0-9_-]+){1\,2}$
+```
+
+Keep the `Defaults!` and user lines from the example above. The pattern admits no
+spaces, so no extra flag fits, and only the vault's own items match. Every
+process running as the T3.CodeShip OS user can then read the whole vault, so
+keep only this host's automation secrets in it. After editing, check that sudo
+still refuses an extra flag, another vault, and other `op` commands. Run the
+check after `sudo -k` and with input closed, so your own sudo rights cannot
+answer for the grant. Keep the sudoers fragment root-owned with mode
 `0440`, run `sudo visudo -c`, and review the effective rules with
 `sudo -l -U codeship-host-user`. Check that the T3.CodeShip user has no broader
 grant to run commands as root or `codeship-op` and that PAM or other sudo

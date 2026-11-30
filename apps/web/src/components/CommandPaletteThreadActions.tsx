@@ -37,6 +37,8 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import { useAtomValue } from "@effect/atom-react";
+import { useNavigate } from "@tanstack/react-router";
+import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import {
   AlarmClockIcon,
@@ -44,6 +46,7 @@ import {
   ArchiveIcon,
   BellIcon,
   CheckCircle2Icon,
+  CornerUpLeftIcon,
   FolderIcon,
   FolderMinusIcon,
   FolderPlusIcon,
@@ -58,7 +61,9 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { readThreadFolderMenuState, useThreadFolderActions } from "../hooks/useThreadFolderActions";
 import { archiveThreadWithConfirm } from "../lib/archiveThreadWithConfirm";
+import { useThreadTitle } from "../state/entities";
 import { environmentServerConfigsAtom } from "../state/server";
+import { buildThreadRouteParams } from "../threadRoutes";
 import { useEnvironmentScope } from "../state/session";
 import { requestCustomSnooze } from "./CustomSnoozeDialog";
 import { ITEM_ICON_CLASS, type CommandPaletteActionItem } from "./CommandPalette.logic";
@@ -115,12 +120,34 @@ export function useActiveThreadPaletteItems(
     threadEnvironment.setPreferences,
     t("Failed to update thread preferences"),
   );
-  if (!thread || !canOperate) return [];
+  const navigate = useNavigate();
+  const parentRef = thread ? chatParentRef(thread) : null;
+  const parentTitle = useThreadTitle(parentRef);
+  if (!thread) return [];
 
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const config = serverConfigs.get(thread.environmentId);
   const now = new Date(`${nowMinute}:00.000Z`);
   const items: CommandPaletteActionItem[] = [];
+
+  if (parentTitle !== null && parentRef !== null) {
+    items.push({
+      kind: "action",
+      value: "action:thread-go-to-parent",
+      searchTerms: ["parent", "origin", "launched", "forked", "from", "go", "thread"],
+      title: t("Go to parent chat"),
+      description: parentTitle,
+      icon: <CornerUpLeftIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: "thread.goToParent",
+      run: async () => {
+        await navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams(parentRef),
+        });
+      },
+    });
+  }
+  if (!canOperate) return items;
 
   if (canSetPreferences) {
     for (const group of threadPreferenceMenuItems(thread, config?.environment.capabilities)) {

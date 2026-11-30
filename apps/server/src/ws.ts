@@ -3026,7 +3026,7 @@ export const layerWsRpc = (
         [WS_METHODS.serverReclaimDatabaseSpace]: () => databaseStorage.requestReclaim,
         [WS_METHODS.serverDrainForUpdate]: () =>
           Stream.unwrap(
-            drainUntilClosed.pipe(
+            drainUntilClosed("everything").pipe(
               Effect.provideService(UpdateDrain, updateDrain),
               Effect.as(
                 runtimeRecovery.watchRestartHold.pipe(

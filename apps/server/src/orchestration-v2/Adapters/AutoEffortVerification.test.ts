@@ -1,0 +1,723 @@
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import {
+  MessageId,
+  NodeId,
+  ProjectId,
+  ProviderSessionId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { AcpProviderCapabilitiesV2, makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
+import {
+  isConfirmedPreSendOptionOrModelRejection,
+  makeProviderFailure,
+  OPTION_NOT_SUPPORTED_FAILURE_CODE,
+  ProviderOptionSelectionError,
+} from "@t3tools/provider-core/server/failure";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import type * as EffectAcpSchema from "effect-acp/compat";
+import * as EffectAcpErrors from "effect-acp/errors";
+
+import { verifyClaudeModelSelection } from "../../claudeModelOptions.ts";
+import * as AccountRouting from "../AccountRouting.ts";
+import { buildCodexTurnStartParams, verifyCodexModelSelection } from "./CodexAdapterV2.ts";
+
+const NEON_DRIVER = ProviderDriverKind.make("antigravity");
+const CUSTOM_DRIVER = ProviderDriverKind.make("custom-acp");
+
+type TranscriptEntry =
+  | {
+      readonly method: "session/set_config_option";
+      readonly configId: string;
+      readonly value: string | boolean;
+    }
+  | { readonly method: "session/prompt"; readonly text: string };
+
+function makeFakeAcpRuntime(input: {
+  readonly initialOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
+  readonly onSetConfigOption?: (
+    configId: string,
+    value: string | boolean,
+    currentOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+  ) => Effect.Effect<ReadonlyArray<EffectAcpSchema.SessionConfigOption>, EffectAcpErrors.AcpError>;
+  readonly transcript: Array<TranscriptEntry>;
+  readonly promptCalled?: Deferred.Deferred<void>;
+}): AcpSessionRuntime.AcpSessionRuntime["Service"] {
+  let liveOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> = input.initialOptions;
+  const noopHandler = () => Effect.void;
+  return {
+    handleRequestPermission: noopHandler as never,
+    handleReadTextFile: noopHandler as never,
+    handleWriteTextFile: noopHandler as never,
+    handleCreateTerminal: noopHandler as never,
+    handleTerminalOutput: noopHandler as never,
+    handleTerminalWaitForExit: noopHandler as never,
+    handleTerminalKill: noopHandler as never,
+    handleTerminalRelease: noopHandler as never,
+    handleSessionUpdate: noopHandler as never,
+    handleElicitation: noopHandler as never,
+    handleElicitationComplete: noopHandler as never,
+    handleUnknownExtRequest: noopHandler as never,
+    handleUnknownExtNotification: noopHandler as never,
+    handleExtRequest: noopHandler as never,
+    handleExtNotification: noopHandler as never,
+    handleMcpConnect: noopHandler as never,
+    handleMcpMessage: noopHandler as never,
+    handleMcpDisconnect: noopHandler as never,
+    handleMcpNotification: noopHandler as never,
+    initialize: () =>
+      Effect.succeed({
+        protocolVersion: 1,
+        agentCapabilities: {},
+      }),
+    start: () =>
+      Effect.succeed({
+        sessionId: "acp-session-1",
+        initializeResult: { protocolVersion: 1, agentCapabilities: {} },
+        sessionSetupResult: {
+          sessionId: "acp-session-1",
+          configOptions: [...liveOptions],
+        },
+        reusedExistingSession: false,
+        modelConfigId: "model",
+      }),
+    getEvents: () => Stream.empty,
+    drainEvents: Effect.void,
+    getModeState: Effect.void as Effect.Effect<undefined>,
+    getConfigOptions: Effect.sync(() => liveOptions),
+    configOptionChanges: Stream.sync(() => liveOptions),
+    loadSession: () => Effect.die("unused"),
+    resumeSession: () => Effect.die("unused"),
+    forkSession: () => Effect.die("unused"),
+    listSessions: () => Effect.succeed({ sessions: [] }),
+    closeSession: () => Effect.succeed({}),
+    deleteSession: () => Effect.succeed({}),
+    listProviders: Effect.succeed({ providers: [] }),
+    setProvider: () => Effect.succeed({}),
+    disableProvider: () => Effect.succeed({}),
+    logout: Effect.succeed({}),
+    prompt: (payload) =>
+      Effect.gen(function* () {
+        const text = payload.prompt.map((part) => (part.type === "text" ? part.text : "")).join("");
+        input.transcript.push({ method: "session/prompt", text });
+        if (input.promptCalled !== undefined) {
+          yield* Deferred.succeed(input.promptCalled, undefined);
+        }
+        return { stopReason: "end_turn" as const };
+      }),
+    cancel: Effect.void,
+    setMode: () => Effect.succeed({}),
+    setSessionModel: () => Effect.succeed({}),
+    setConfigOption: (configId, value) =>
+      Effect.gen(function* () {
+        input.transcript.push({ method: "session/set_config_option", configId, value });
+        if (input.onSetConfigOption !== undefined) {
+          liveOptions = yield* input.onSetConfigOption(configId, value, liveOptions);
+        } else {
+          liveOptions = liveOptions.map((option) =>
+            option.id === configId && option.type === "select" && typeof value === "string"
+              ? { ...option, currentValue: value }
+              : option,
+          );
+        }
+        return { configOptions: [...liveOptions] };
+      }),
+    setModel: () => Effect.void,
+    request: () => Effect.succeed({}),
+    notify: () => Effect.void,
+  };
+}
+
+function makeTestAppThread(
+  threadId: ThreadId,
+  modelSelection: ModelSelection,
+): OrchestrationV2AppThread {
+  const now = DateTime.makeUnsafe("2026-11-29T00:00:00.000Z");
+  return {
+    id: threadId,
+    projectId: ProjectId.make("project-ab7416"),
+    title: "AB#7416 test thread",
+    providerInstanceId: modelSelection.instanceId,
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+    forkedFrom: null,
+    createdBy: "user",
+    creationSource: "web",
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    lastVisitedAt: null,
+    deletedAt: null,
+  };
+}
+
+const adapterTestLayer = Layer.mergeAll(
+  IdAllocator.layer,
+  McpProviderSessions.layer,
+  TestProviderHost.layer(),
+).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+describe("AB#7416 pre-send model and effort verification", () => {
+  it.effect(
+    "Neon ACP transcript verifies exact selected model and xhigh effort before session/prompt",
+    () =>
+      Effect.gen(function* () {
+        const transcript: Array<TranscriptEntry> = [];
+        const promptCalled = yield* Deferred.make<void>();
+        const instanceId = ProviderInstanceId.make("antigravity_neon");
+        const threadId = ThreadId.make("thread-neon-xhigh-ok");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: NEON_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: () =>
+              Effect.succeed(
+                makeFakeAcpRuntime({
+                  transcript,
+                  promptCalled,
+                  initialOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "gemini-3.8-flash",
+                      options: [
+                        { value: "gemini-3.8-flash", name: "Flash" },
+                        { value: "gemini-4-neon", name: "Neon" },
+                      ],
+                    },
+                    {
+                      id: "thought_level",
+                      name: "Thinking",
+                      category: "thought_level",
+                      type: "select",
+                      currentValue: "medium",
+                      options: [
+                        { value: "low", name: "Low" },
+                        { value: "medium", name: "Medium" },
+                        { value: "high", name: "High" },
+                        { value: "xhigh", name: "Extra High" },
+                      ],
+                    },
+                  ],
+                }),
+              ),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = {
+          instanceId,
+          model: "gemini-4-neon",
+          options: [{ id: "thought_level", value: "xhigh" }],
+        } as const;
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("ps-neon-ok"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* session.startTurn({
+          appThread: makeTestAppThread(threadId, modelSelection),
+          threadId,
+          runOrdinal: 1,
+          providerThread,
+          runId: RunId.make("run-neon-ok"),
+          attemptId: RunAttemptId.make("attempt-neon-ok"),
+          rootNodeId: NodeId.make("node-neon-ok"),
+          providerTurnOrdinal: 1,
+          message: {
+            messageId: MessageId.make("msg-neon-ok"),
+            text: "Solve this deeply.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+
+        yield* Deferred.await(promptCalled);
+        assert.equal(transcript.length, 3);
+        assert.deepEqual(transcript.slice(0, 2), [
+          { method: "session/set_config_option", configId: "model", value: "gemini-4-neon" },
+          { method: "session/set_config_option", configId: "thought_level", value: "xhigh" },
+        ]);
+        const promptEntry = transcript[2];
+        assert.isDefined(promptEntry);
+        assert.equal(promptEntry.method, "session/prompt");
+        if (promptEntry.method === "session/prompt") {
+          assert.include(promptEntry.text, "Solve this deeply.");
+        }
+      }).pipe(Effect.provide(adapterTestLayer)),
+  );
+
+  it.effect(
+    "Neon ACP session that loses xhigh after model switch fails pre-send and receives zero prompts",
+    () =>
+      Effect.gen(function* () {
+        const transcript: Array<TranscriptEntry> = [];
+        const instanceId = ProviderInstanceId.make("antigravity_neon_lost");
+        const threadId = ThreadId.make("thread-neon-lost-xhigh");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: NEON_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: () =>
+              Effect.succeed(
+                makeFakeAcpRuntime({
+                  transcript,
+                  initialOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "gemini-3.8-flash",
+                      options: [
+                        { value: "gemini-3.8-flash", name: "Flash" },
+                        { value: "gemini-4-neon", name: "Neon" },
+                      ],
+                    },
+                    {
+                      id: "thought_level",
+                      name: "Thinking",
+                      category: "thought_level",
+                      type: "select",
+                      currentValue: "xhigh",
+                      options: [
+                        { value: "low", name: "Low" },
+                        { value: "high", name: "High" },
+                        { value: "xhigh", name: "Extra High" },
+                      ],
+                    },
+                  ],
+                  // Switching to gemini-4-neon drops xhigh from live advertised thought_level options!
+                  onSetConfigOption: (configId, value, current) =>
+                    Effect.succeed(
+                      configId === "model" && value === "gemini-4-neon"
+                        ? [
+                            {
+                              id: "model",
+                              name: "Model",
+                              category: "model",
+                              type: "select",
+                              currentValue: "gemini-4-neon",
+                              options: [
+                                { value: "gemini-3.8-flash", name: "Flash" },
+                                { value: "gemini-4-neon", name: "Neon" },
+                              ],
+                            },
+                            {
+                              id: "thought_level",
+                              name: "Thinking",
+                              category: "thought_level",
+                              type: "select",
+                              currentValue: "high",
+                              options: [
+                                { value: "low", name: "Low" },
+                                { value: "high", name: "High" },
+                              ],
+                            },
+                          ]
+                        : current,
+                    ),
+                }),
+              ),
+          },
+        });
+        const exit = yield* Effect.exit(
+          adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-neon-lost"),
+            modelSelection: {
+              instanceId,
+              model: "gemini-4-neon",
+              options: [{ id: "thought_level", value: "xhigh" }],
+            },
+            runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: process.cwd(),
+            }),
+          }),
+        );
+
+        if (!Exit.isFailure(exit)) {
+          throw new Error("expected openSession to fail");
+        }
+        const failure = makeProviderFailure({ cause: exit.cause });
+        assert.equal(failure.code, OPTION_NOT_SUPPORTED_FAILURE_CODE);
+        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(exit.cause));
+        assert.equal(
+          transcript.filter((entry) => entry.method === "session/prompt").length,
+          0,
+          "Neon session that lost xhigh must receive zero prompts",
+        );
+      }).pipe(Effect.provide(adapterTestLayer)),
+  );
+
+  it.effect("Neon ACP session that rejects xhigh or fails to apply it receives zero prompts", () =>
+    Effect.gen(function* () {
+      for (const mode of ["rejected", "not_applied"] as const) {
+        const transcript: Array<TranscriptEntry> = [];
+        const instanceId = ProviderInstanceId.make(`antigravity_${mode}`);
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: NEON_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: () =>
+              Effect.succeed(
+                makeFakeAcpRuntime({
+                  transcript,
+                  initialOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "gemini-4-neon",
+                      options: [{ value: "gemini-4-neon", name: "Neon" }],
+                    },
+                    {
+                      id: "thought_level",
+                      name: "Thinking",
+                      category: "thought_level",
+                      type: "select",
+                      currentValue: "high",
+                      options: [
+                        { value: "high", name: "High" },
+                        { value: "xhigh", name: "Extra High" },
+                      ],
+                    },
+                  ],
+                  onSetConfigOption: (configId, value, current) => {
+                    if (configId === "thought_level" && value === "xhigh") {
+                      if (mode === "rejected") {
+                        return Effect.fail(
+                          EffectAcpErrors.AcpRequestError.invalidParams(
+                            "xhigh disabled on account",
+                          ),
+                        );
+                      }
+                      // Silently keeps currentValue = "high" instead of "xhigh"
+                      return Effect.succeed(current);
+                    }
+                    return Effect.succeed(current);
+                  },
+                }),
+              ),
+          },
+        });
+
+        const exit = yield* Effect.exit(
+          adapter.openSession({
+            threadId: ThreadId.make(`thread-${mode}`),
+            providerSessionId: ProviderSessionId.make(`ps-${mode}`),
+            modelSelection: {
+              instanceId,
+              model: "gemini-4-neon",
+              options: [{ id: "thought_level", value: "xhigh" }],
+            },
+            runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: process.cwd(),
+            }),
+          }),
+        );
+
+        if (!Exit.isFailure(exit)) {
+          throw new Error("expected openSession to fail");
+        }
+        assert.equal(
+          makeProviderFailure({ cause: exit.cause }).code,
+          OPTION_NOT_SUPPORTED_FAILURE_CODE,
+        );
+        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(exit.cause));
+        assert.equal(transcript.filter((e) => e.method === "session/prompt").length, 0);
+      }
+    }).pipe(Effect.provide(adapterTestLayer)),
+  );
+
+  it.effect(
+    "arbitrary ACP provider without an effort control or xhigh requirement remains eligible",
+    () =>
+      Effect.gen(function* () {
+        const transcript: Array<TranscriptEntry> = [];
+        const promptCalled = yield* Deferred.make<void>();
+        const instanceId = ProviderInstanceId.make("custom_no_effort");
+        const threadId = ThreadId.make("thread-custom-no-effort");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: CUSTOM_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: () =>
+              Effect.succeed(
+                makeFakeAcpRuntime({
+                  transcript,
+                  promptCalled,
+                  initialOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "acme-frontier",
+                      options: [{ value: "acme-frontier", name: "Acme Frontier" }],
+                    },
+                  ],
+                }),
+              ),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "acme-frontier" } as const;
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("ps-custom-no-effort"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* session.startTurn({
+          appThread: makeTestAppThread(threadId, modelSelection),
+          threadId,
+          runOrdinal: 1,
+          providerThread,
+          runId: RunId.make("run-custom-ok"),
+          attemptId: RunAttemptId.make("attempt-custom-ok"),
+          rootNodeId: NodeId.make("node-custom-ok"),
+          providerTurnOrdinal: 1,
+          message: {
+            messageId: MessageId.make("msg-custom-ok"),
+            text: "Proceed normally.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* Deferred.await(promptCalled);
+        assert.equal(transcript.filter((e) => e.method === "session/prompt").length, 1);
+      }).pipe(Effect.provide(adapterTestLayer)),
+  );
+
+  it.effect("Claude Opus verifies exact effort and rejects unsupported named effort pre-send", () =>
+    Effect.gen(function* () {
+      const claudeId = ProviderInstanceId.make("claude_1");
+      const ok = yield* verifyClaudeModelSelection({
+        instanceId: claudeId,
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "max" }],
+      });
+      assert.equal(ok.effort, "max");
+
+      // Effort-free selection remains eligible
+      const noEffort = yield* verifyClaudeModelSelection({
+        instanceId: claudeId,
+        model: "claude-opus-5-5",
+      });
+      assert.isDefined(noEffort.apiModelId);
+
+      // Unsupported named effort fails pre-send instead of silently downgrading to default
+      const unsupportedExit = yield* Effect.exit(
+        verifyClaudeModelSelection({
+          instanceId: claudeId,
+          model: "claude-opus-5-5",
+          options: [{ id: "effort", value: "unsupported-level" }],
+        }),
+      );
+      if (!Exit.isFailure(unsupportedExit)) {
+        throw new Error("expected unsupportedExit failure");
+      }
+      assert.equal(
+        makeProviderFailure({ cause: unsupportedExit.cause }).code,
+        OPTION_NOT_SUPPORTED_FAILURE_CODE,
+      );
+      assert.isTrue(isConfirmedPreSendOptionOrModelRejection(unsupportedExit.cause));
+    }),
+  );
+
+  it.effect(
+    "Codex Astra verifies exact model and xhigh effort in turn/start params and rejects invalid effort pre-send",
+    () =>
+      Effect.gen(function* () {
+        const codexId = ProviderInstanceId.make("codex_1");
+        const selection = {
+          instanceId: codexId,
+          model: "gpt-6.2-astra",
+          options: [{ id: "reasoningEffort", value: "xhigh" }],
+        } as const;
+        assert.equal(yield* verifyCodexModelSelection(selection), "xhigh");
+
+        const turnParams = yield* buildCodexTurnStartParams({
+          nativeThreadId: "codex-thread-1",
+          codexInput: [{ type: "text", text: "Verify xhigh." }],
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          }),
+          modelSelection: selection,
+        });
+        assert.equal(turnParams.model, "gpt-6.2-astra");
+        assert.equal(turnParams.effort, "xhigh");
+
+        // Unsupported explicit effort fails pre-send with ProviderOptionSelectionError
+        const badExit = yield* Effect.exit(
+          verifyCodexModelSelection({
+            instanceId: codexId,
+            model: "gpt-6.2-astra",
+            options: [{ id: "reasoningEffort", value: "turbo-bogus" }],
+          }),
+        );
+        if (!Exit.isFailure(badExit)) {
+          throw new Error("expected invalid Codex effort to fail");
+        }
+        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(badExit.cause));
+
+        // Effort-free selection remains eligible
+        assert.isUndefined(
+          yield* verifyCodexModelSelection({
+            instanceId: codexId,
+            model: "gpt-6.2-astra",
+          }),
+        );
+      }),
+  );
+
+  it("fresh Auto pre-send exclusion selects next eligible provider and never matches ambiguous timeouts", () => {
+    const projectId = ProjectId.make("proj-auto-presend");
+    const neonId = ProviderInstanceId.make("antigravity_1");
+    const codexId = ProviderInstanceId.make("codex_1");
+    const nowMs = Date.parse("2026-11-03T12:00:00.000Z");
+
+    const providers: ReadonlyArray<ServerProvider> = [
+      {
+        instanceId: neonId,
+        driver: NEON_DRIVER,
+        displayName: "Neon",
+        status: "ready",
+        enabled: true,
+        installed: true,
+        version: null,
+        auth: { status: "authenticated", funding: "included" },
+        checkedAt: "2026-11-03T11:59:00.000Z",
+        models: [{ slug: "gemini-4-neon", name: "Neon", isCustom: false, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+      },
+      {
+        instanceId: codexId,
+        driver: ProviderDriverKind.make("codex"),
+        displayName: "Codex",
+        status: "ready",
+        enabled: true,
+        installed: true,
+        version: null,
+        auth: { status: "authenticated", funding: "included" },
+        checkedAt: "2026-11-03T11:59:00.000Z",
+        models: [{ slug: "gpt-6.2-astra", name: "Astra", isCustom: false, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+      },
+    ];
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      autoModeProvider: NEON_DRIVER,
+      providerInstances: {
+        [neonId]: { driver: NEON_DRIVER, displayName: "Neon", enabled: true },
+        [codexId]: {
+          driver: ProviderDriverKind.make("codex"),
+          displayName: "Codex",
+          enabled: true,
+        },
+      },
+    };
+
+    const route = AccountRouting.failoverLimitedLaunch({
+      settings,
+      providers,
+      recordedLimits: new Map(),
+      nowMs,
+      mcpSignInsNeeded: new Map(),
+      selection: { instanceId: neonId, model: "gemini-4-neon", autoAccount: true },
+      projectId,
+      excludedInstanceIds: [neonId],
+    });
+    assert.equal(route.selection.instanceId, codexId);
+    assert.equal(route.selection.autoAccount, true);
+
+    // Confirmed pre-send rejection vs ambiguous timeout/transport errors
+    assert.isTrue(
+      isConfirmedPreSendOptionOrModelRejection(
+        new ProviderOptionSelectionError({
+          model: "gemini-4-neon",
+          optionId: "thought_level",
+          value: "xhigh",
+          reason: "unsupported_value",
+        }),
+      ),
+    );
+    assert.isFalse(
+      isConfirmedPreSendOptionOrModelRejection({
+        _tag: "ProviderStartStepTimeoutError",
+        message: "Timed out waiting for turn start",
+      }),
+    );
+    assert.isFalse(isConfirmedPreSendOptionOrModelRejection(new Error("ECONNRESET mid-stream")));
+  });
+});

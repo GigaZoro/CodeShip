@@ -3,6 +3,7 @@ import {
   isOrchestrationV2WorkActive,
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2RemoteTaskChild,
   type OrchestrationV2Run,
   type OrchestrationV2TaskCommand,
   type OrchestrationV2ThreadShell,
@@ -207,6 +208,9 @@ type PendingBackgroundWorkTurnItem = {
   readonly monitor?: boolean | undefined;
   readonly prompt?: string | undefined;
   readonly childThreadId?: ThreadId | null;
+  readonly remoteChild?:
+    | Pick<OrchestrationV2RemoteTaskChild, "environmentId" | "threadId" | "label">
+    | undefined;
   readonly command?: OrchestrationV2TaskCommand | undefined;
   readonly startedAt?: OrchestrationV2TurnItem["startedAt"];
 };
@@ -271,6 +275,15 @@ function pendingTaskFromTurnItem(
           ? {}
           : { providerInstanceId: item.owningProviderInstanceId }),
         ...(item.childThreadId == null ? {} : { childThreadId: item.childThreadId }),
+        ...(item.remoteChild === undefined
+          ? {}
+          : {
+              remoteChild: {
+                environmentId: item.remoteChild.environmentId,
+                threadId: item.remoteChild.threadId,
+                label: item.remoteChild.label,
+              },
+            }),
       };
     case "command_execution":
       return { ...named, kind: item.monitor === true ? "monitor" : "command" };

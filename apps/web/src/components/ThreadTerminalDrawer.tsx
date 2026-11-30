@@ -38,6 +38,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabelsCopy";
+import { terminalAnsiVariable } from "../themePalette";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import {
@@ -400,7 +401,10 @@ export function terminalThemeFromApp(mountElement?: HTMLElement | null): Ghostty
       terminalCursor,
       isDark ? { r: 180, g: 203, b: 255 } : { r: 38, g: 56, b: 78 },
     ),
-    palette: TERMINAL_PALETTES[isDark ? "dark" : "light"],
+    palette: TERMINAL_PALETTES[isDark ? "dark" : "light"].map((fallback, index) => {
+      const themed = rootThemeStyles.getPropertyValue(terminalAnsiVariable(index)).trim();
+      return themed ? parseTerminalColor(themed, fallback) : fallback;
+    }),
     selectionBackground: terminalSelection,
   };
 }

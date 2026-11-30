@@ -354,13 +354,22 @@ rename a thread, regenerate its title, or link and unlink a pull request. These 
 appear on web, desktop, and mobile without requiring the originating browser to remain
 open.
 
+### See a chat's running children
+
+When chats a chat started, launched, forked or delegated still work, its row shows
+**↳ N running** on web, desktop and mobile, even after its own run has ended. On web and desktop,
+hover the row to see those chats by title, or click **↳ N running** to pick one and open it. Chats
+the parent is waiting on count under **Waiting on N** instead, so each child is counted once. Only
+direct children count, and a machine you cannot reach right now adds none.
+
 ### Fold working threads (beta)
 
 Threads that are working or waiting on work they will resume from move into a collapsed
 **Working** section below the active list.
 That includes subagents, watched pull requests with checks still running, Claude monitors and `sleep` timers, and background commands or other monitors the agent
 says it is waiting on. A dev server or other process an agent leaves running does not keep a thread
-there. A thread returns to the top of the active list when it finishes or fails, and moves to
+there. To see what a waiting thread still waits on without opening it, hover it on web and desktop,
+or long-press it and choose **Show running work** on iOS and Android. A thread returns to the top of the active list when it finishes or fails, and moves to
 **Needs you** when it needs an approval or answer. The Working section lists the thread you last sent work to first. Pinned threads stay in
 the pinned section.
 
@@ -595,6 +604,12 @@ deleted. A subagent that is pinned, snoozed, set to **Never**, or still working,
 waiting on you or running background work stays active. A settled subagent its parent picks
 up again returns to the active list.
 
+A settled thread says why it settled: by you, by its agent, after no activity, when its pull
+request closed, after handing back its result, or when its agent-started work finished. On web and
+desktop the reason shows in its hover card and in the thread's status line; on mobile, at the top
+of its long-press menu and in thread details. A settled thread that finished work you have not
+opened keeps its unread dot.
+
 To keep one thread out of the settled shelf no matter how long it sits idle, open its menu,
 choose **Auto-settle behavior**, and pick **Never**. The current option is checked. Pick
 **Follow settings** to return to the rules in **Settings → Threads**. While those rules are off,
@@ -814,17 +829,6 @@ Providers & models → Models** on web or desktop. Each role, such as implementa
 have its own model, including Auto. When an agent hands off a task
 without naming a provider or model, the destination uses the role’s configured model when it can run there. An explicit
 effort applies when the destination model supports it. A linked host must support role-based selection to accept a role-only request, and must be able to check an explicitly requested effort. Unset roles follow the thread’s model or Auto setting.
-
-**Final review** has other models check what a request changed. Add reviewers
-under **Final review** in **Settings → Providers & models → Models** on web or desktop, and turn on
-**Review new threads** to review every thread. Turn it on or off for one thread
-from the thread's menu on web and desktop, or its settings sheet on mobile. After
-a request you send changes files, the thread's agent starts one read-only review
-task per reviewer, then checks their findings and fixes the ones that hold up.
-Those fixes are not reviewed again. **Review instructions** are added to every
-reviewer's brief. Reviews use turns on the reviewers' accounts. A reviewer set to
-Auto runs where Auto mode starts a new chat, and on its saved model while Auto mode
-is off.
 
 On web and desktop, use **Agents** to follow work delegated to subagents. Click
 a subagent there or on its conversation card to open it in the right panel,

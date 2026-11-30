@@ -59,8 +59,20 @@ const EMPTY_THREAD_LINK_TITLES_ATOM = Atom.make<ReadonlyMap<string, ThreadLinkTi
   new Map(),
 ).pipe(Atom.withLabel("mobile-thread-link-titles:empty"));
 
+const EMPTY_THREAD_TITLE_ATOM = Atom.make<string | null>(null).pipe(
+  Atom.withLabel("mobile-thread-title:empty"),
+);
+
 const decodeThreadKey = Schema.decodeUnknownSync(Schema.Tuple([EnvironmentId, ThreadId]));
 const threadKey = (ref: ScopedThreadRef) => JSON.stringify([ref.environmentId, ref.threadId]);
+
+// Shell only: chat rows ask this per parent, so it must not start a metadata lookup.
+const loadedThreadTitleAtom = Atom.family((key: string) => {
+  const ref = scopeThreadRef(...decodeThreadKey(JSON.parse(key)));
+  return Atom.make((get) => get(environmentThreadShells.threadShellAtom(ref))?.title ?? null).pipe(
+    Atom.withLabel(`mobile-loaded-thread-title:${key}`),
+  );
+});
 
 // Omitted and archived targets need only a metadata lookup, not their conversation history.
 const threadTitleAtom = Atom.family((key: string) => {
@@ -219,6 +231,17 @@ export function useProject(ref: ScopedProjectRef | null): EnvironmentProject | n
   return useAtomValue(ref === null ? EMPTY_PROJECT_ATOM : environmentProjects.projectAtom(ref));
 }
 
+/** The thread's title, or null while this client has no shell for it. */
+export function useThreadTitle(ref: ScopedThreadRef | null): string | null {
+  return useAtomValue(
+    ref === null ? EMPTY_THREAD_TITLE_ATOM : loadedThreadTitleAtom(threadKey(ref)),
+  );
+}
+
+export function readThreadShell(ref: ScopedThreadRef): EnvironmentThreadShell | null {
+  return appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref));
+}
+
 export function useThreadShell(ref: ScopedThreadRef | null): EnvironmentThreadShell | null {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_SHELL_ATOM : environmentThreadShells.threadShellAtom(ref),
@@ -241,6 +264,11 @@ export function useQuietThreadShellList(
 
 export function useChildThreadInputs(ref: ScopedThreadRef) {
   return useAtomValue(environmentThreadShells.childThreadInputsAtom(ref));
+}
+
+/** Child chats still working that the thread does not already hold as background work. */
+export function useRunningChildThreads(ref: ScopedThreadRef) {
+  return useAtomValue(environmentThreadShells.runningChildThreadsAtom(ref));
 }
 
 export function useSideChats(ref: ScopedThreadRef) {

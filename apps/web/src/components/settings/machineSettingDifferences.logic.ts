@@ -45,7 +45,6 @@ const SHARED_SETTING_PRESENTATION: Record<
   threadTitleInstructions: { id: "thread-title-instructions" },
   sourceControlWriterModelSelection: { id: "source-control-writer-model" },
   reviewGuideModelSelection: { id: "review-guide-model" },
-  finalReviewByDefault: { id: "final-review" },
   defaultRuntimeMode: { id: "default-permissions" },
   defaultThreadEnvMode: { id: "new-threads" },
   responseStreamingMode: { id: "response-streaming" },

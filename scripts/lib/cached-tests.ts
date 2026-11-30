@@ -42,6 +42,11 @@ export const darwinNativeProcessTests = [
 // shebang interpreter instead of continuing PATH search.
 const linuxNativeProcessTests = ["packages/shared/src/processGroup.test.ts"];
 
+/** Host-specific tests kept out of Vite+'s file tracker on macOS or Linux. */
+export const hostUncachedTests: ReadonlyArray<string> = [
+  ...new Set([...darwinNativeProcessTests, ...linuxNativeProcessTests]),
+];
+
 export function missingVitePlusTestEnv() {
   return Object.entries(vitePlusTestDefaults).filter(([name]) => process.env[name] === undefined);
 }
@@ -662,6 +667,110 @@ function loadServerTestWeightsMs(root: string): ReadonlyMap<string, number> {
     return weights;
   }
   return weights;
+}
+
+// Workspaces whose unused exports `knip:check` reports.
+const KNIP_EXPORT_WORKSPACES = [
+  "apps/server",
+  "apps/desktop",
+  "apps/web",
+  "packages/client-runtime",
+  "packages/contracts",
+  "packages/effect-acp",
+  "packages/effect-codex-app-server",
+  "packages/shared",
+  "packages/ssh",
+  "packages/tailscale",
+  "packages/provider-core",
+  "packages/provider-acp",
+  "packages/provider-acp-registry",
+  "packages/provider-testing",
+  "packages/provider-pi",
+  "packages/provider-muse",
+  "packages/provider-opencode",
+  "packages/provider-cursor",
+  "packages/provider-fx",
+  "packages/provider-grok",
+  "packages/provider-kiro",
+  "packages/secret-provider-core",
+  "packages/secret-provider-definitions",
+  "packages/secret-provider-onepassword",
+  "packages/source-control-core",
+  "packages/source-control-cursor-origin",
+  "packages/source-control-definitions",
+  "packages/source-control-azure-devops",
+  "packages/source-control-bitbucket",
+  "packages/source-control-forgejo",
+  "packages/source-control-gitcafe",
+  "packages/source-control-github",
+  "packages/source-control-gitlab",
+  "packages/source-control-testing",
+  "packages/source-control-tanstack-source",
+];
+
+/**
+ * Whether knip may read ignore patterns Vite+ cannot fingerprint: `.git/info/exclude`, under `.git`
+ * which Vite+ skips, or, without a `.git` at the root, the `.gitignore` files above the workspace.
+ * knip caches only while this is false, and anything unreadable here counts as true.
+ */
+export function knipReadsUntrackedIgnores(root: string): boolean {
+  try {
+    const dotGit = NodePath.join(root, ".git");
+    const stat = NodeFS.statSync(dotGit, { throwIfNoEntry: false });
+    let excludePath: string;
+    if (stat?.isDirectory()) {
+      excludePath = NodePath.join(dotGit, "info/exclude");
+    } else if (stat?.isFile()) {
+      const gitDir = /^gitdir:\s*(.+)$/.exec(NodeFS.readFileSync(dotGit, "utf8").trim())?.[1];
+      if (gitDir === undefined) return true;
+      excludePath = NodePath.resolve(root, gitDir, "info/exclude");
+    } else {
+      return true;
+    }
+    if (!NodeFS.statSync(excludePath, { throwIfNoEntry: false })?.isFile()) return false;
+    return NodeFS.readFileSync(excludePath, "utf8")
+      .split(/\r?\n/)
+      .some((line) => line.trim() !== "" && !line.startsWith("#"));
+  } catch {
+    // Failing to read an ignore file must not break every `vp` command's config load.
+    return true;
+  }
+}
+
+/**
+ * The whole-repository checks that `knip:check` and check:changed run. Vite+ learns their inputs by
+ * tracking the files they read, the directories they list and the files they probe for, so a
+ * rebase over commits that touch none of those replays the result. They write nothing to restore.
+ */
+export function repositoryCheckTasks(root = workspaceRoot): Record<string, CachedTestTask> {
+  const check = (
+    command: string,
+    cached: boolean,
+    exclude: Array<string> = [],
+  ): CachedTestTask => ({
+    command,
+    cache: cached
+      ? {
+          env: [],
+          // Both read packages through pnpm's links, and Vite+ hashes what a link points at rather
+          // than the link, so a reinstall that only relinks a package must change a fingerprint.
+          input: [{ auto: true }, "pnpm-lock.yaml", "node_modules/.pnpm/lock.yaml", ...exclude],
+          output: [],
+        }
+      : false,
+  });
+  const knipCached = !knipReadsUntrackedIgnores(root);
+  // Every landing edits the release notes, which the web app imports `?raw`. knip has no Markdown
+  // compiler, so their text and even their presence never change its result.
+  const knip = (args: string) => check(`knip ${args}`, knipCached, ["!docs/release-notes.md"]);
+  const workspaces = KNIP_EXPORT_WORKSPACES.map((workspace) => `--workspace ${workspace}`);
+  return {
+    "licenses:check": check("node scripts/check-third-party-licenses.ts", true),
+    "knip:check:files": knip("--include files,dependencies --no-config-hints"),
+    "knip:check:exports": knip(
+      `${workspaces.join(" ")} --exports --preprocessor ./scripts/knip-schemas.ts --no-config-hints`,
+    ),
+  };
 }
 
 export function cachedTestTasks(

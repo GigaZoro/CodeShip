@@ -77,6 +77,20 @@ export function machineShowsLastKnownState(availability: MachineAvailability): b
   return availability === "reconnecting" || availability === "offline" || availability === "error";
 }
 
+/** A machine the user left switched on that cannot be reached; a switched-off one is not offline. */
+export function connectionShowsLastKnownState(
+  connection:
+    | { readonly isEnabled: boolean; readonly connectionState: EnvironmentConnectionPhase }
+    | null
+    | undefined,
+): boolean {
+  return (
+    connection != null &&
+    connection.isEnabled &&
+    machineShowsLastKnownState(machineAvailability(connection.connectionState))
+  );
+}
+
 export function machineAvailabilityLabel(availability: MachineAvailability): string {
   switch (availability) {
     case "live":

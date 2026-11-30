@@ -1,4 +1,4 @@
-import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_DISPLAY_NAMES, type ProviderOptionSelection } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
@@ -85,6 +85,27 @@ import {
   type EvaluateUsableAllowancesInput,
   type UsableAllowancesResult,
 } from "./AutoQuotaAllowance.ts";
+import {
+  evaluateFreshAutoCandidates,
+  freshAutoLaunchLimit,
+  freshAutoUsageBlock,
+  type FreshAutoCapabilityRequirements,
+  type FreshAutoEvaluation,
+  type FreshAutoSelectionResult,
+} from "./FreshAutoSelector.ts";
+import {
+  CrossProviderWorkflowLedger,
+  type CrossProviderPreservationInput,
+  type DeclareCrossProviderWorkflowInput,
+  type DeclaredCrossProviderWorkflow,
+  type UpdateCrossProviderWorkflowStageInput,
+} from "./CrossProviderReservation.ts";
+import {
+  FreshAutoLaunchLedger,
+  type FreshAutoAttachRunInput,
+  type FreshAutoReconcileInput,
+  type FreshAutoRestartRun,
+} from "./FreshAutoLaunchLedger.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
@@ -1442,6 +1463,8 @@ interface LaunchInput {
   readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
   readonly requestPrompt?: AutoRequestPrompt | undefined;
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  /** Instances already rejected pre-send for this fresh Auto launch and excluded from retries. */
+  readonly excludedInstanceIds?: ReadonlyArray<ProviderInstanceId> | undefined;
 }
 
 export interface LaunchRoute {
@@ -1743,6 +1766,78 @@ function planFirstMove(
 export function failoverLimitedLaunch(
   input: AccountRoutingContext & McpSignIns & LaunchInput,
 ): LaunchRoute {
+  const excludedSet =
+    input.excludedInstanceIds && input.excludedInstanceIds.length > 0
+      ? new Set<ProviderInstanceId>(input.excludedInstanceIds)
+      : undefined;
+  if (excludedSet !== undefined && input.selection.autoAccount === true) {
+    const remainingProviders = input.providers.filter(
+      (provider) => !excludedSet.has(provider.instanceId),
+    );
+    if (remainingProviders.length === 0) {
+      return { selection: input.selection, failover: null };
+    }
+    const filteredInput = {
+      ...input,
+      providers: remainingProviders,
+      excludedInstanceIds: undefined,
+    };
+    const resolved = resolveAutoModelSelection({
+      selection: input.selection,
+      settings: input.settings,
+      accounts: remainingProviders,
+      projectId: input.projectId,
+      started: false,
+      background: isBackgroundContext(input),
+    });
+    if (!excludedSet.has(resolved.instanceId)) {
+      const moved = planFirstMove(filteredInput, resolved, false, { allowWhenFailoverOff: true });
+      const chosen = moved?.selection ?? resolved;
+      return {
+        selection: { ...chosen, autoAccount: true },
+        failover: { reason: "usageLimit", crossProviderFrom: input.selection.instanceId },
+        ...(moved?.degradedReason === undefined ? {} : { degradedReason: moved.degradedReason }),
+      };
+    }
+    const primaryDriver =
+      input.providers.find((provider) => provider.instanceId === input.selection.instanceId)
+        ?.driver ?? activeAutoModeProvider(input.settings);
+    if (primaryDriver !== null) {
+      const picked = pickCrossProviderRoute(
+        filteredInput,
+        crossProviderRoutes(filteredInput, primaryDriver, { allowWhenFailoverOff: true }),
+        false,
+      );
+      if (picked !== null) {
+        return {
+          selection: { ...picked.selection, autoAccount: true },
+          failover: { reason: "usageLimit", crossProviderFrom: input.selection.instanceId },
+          ...(picked.degradedReason === undefined ? {} : { degradedReason: picked.degradedReason }),
+        };
+      }
+    }
+    for (const candidate of remainingProviders) {
+      const candidateModel = candidate.models[0]?.slug;
+      if (!candidateModel) continue;
+      const room = accountsWithRoom({
+        ...filteredInput,
+        driver: candidate.driver,
+        model: candidateModel,
+      });
+      const usable = room.find((entry) => entry.instanceId === candidate.instanceId);
+      if (usable !== undefined) {
+        return {
+          selection: {
+            instanceId: candidate.instanceId,
+            model: usable.model,
+            autoAccount: true,
+          },
+          failover: { reason: "usageLimit", crossProviderFrom: input.selection.instanceId },
+        };
+      }
+    }
+    return { selection: input.selection, failover: null };
+  }
   if (input.selection.quotaAwareAuto === true)
     return { selection: input.selection, failover: null };
   const primary = primaryLaunch(input);
@@ -2067,8 +2162,26 @@ export function usageBlock(
     ...input.delegates,
     ...obligations.strictNamedDrivers,
   ]);
+  const selectionWait =
+    input.selection === null
+      ? null
+      : input.selection.quotaAwareAuto === true
+        ? (() => {
+            const freshBlock = freshAutoUsageBlock({
+              ...input,
+              selection: input.selection,
+              mcpSignInsNeeded: new Map(),
+            });
+            if (freshBlock === null) return null;
+            return {
+              driver: freshBlock.driver,
+              end: freshBlock.until === null ? Infinity : Date.parse(freshBlock.until),
+              accounts: freshBlock.accounts,
+            };
+          })()
+        : launchWait({ ...input, selection: input.selection });
   const waits = [
-    input.selection === null ? null : launchWait({ ...input, selection: input.selection }),
+    selectionWait,
     ...[...delegateDrivers].map((driver) => delegateWait(input, driver)),
   ].filter((wait) => wait !== null);
 
@@ -2303,6 +2416,7 @@ export class AccountRouting extends Context.Service<
       input: LaunchInput &
         CreditRequest & {
           readonly discoverMcpSignIns?: boolean;
+          readonly launchId?: string | undefined;
         },
     ) => Effect.Effect<LaunchRoute>;
     /**
@@ -2339,6 +2453,97 @@ export class AccountRouting extends Context.Service<
         readonly funding?: "verified" | "any";
       } & CreditRequest,
     ) => Effect.Effect<UsableAllowancesResult>;
+    /**
+     * Single destination-server selector for fresh Auto launches (interactive, scheduled, CLI,
+     * MCP, role-Auto delegate, and Auto reviewer). Advances provider-first rotation on selection.
+     */
+    readonly selectFreshAuto?: (
+      input: {
+        readonly selection?: ModelSelection | undefined;
+        readonly projectId: ProjectId;
+        readonly scheduled?: boolean | undefined;
+        readonly background?: boolean | undefined;
+        readonly routingConstraints?: AutoRoutingConstraints | undefined;
+        readonly capabilities?: FreshAutoCapabilityRequirements | undefined;
+        readonly discoverMcpSignIns?: boolean | undefined;
+        readonly funding?: "verified" | "any" | undefined;
+        readonly launchId?: string | undefined;
+        readonly requestWorkflowId?: string | undefined;
+        readonly preservation?: CrossProviderPreservationInput | undefined;
+      } & CreditRequest,
+    ) => Effect.Effect<FreshAutoSelectionResult>;
+    /** Associates a committed threadId/runId with an admitted fresh Auto launch. */
+    readonly attachAutoLaunchRun?: (input: FreshAutoAttachRunInput) => Effect.Effect<void>;
+    /** Reconciles a fresh Auto launch lifecycle transition idempotently. */
+    readonly reconcileAutoLaunch?: (input: FreshAutoReconcileInput) => Effect.Effect<void>;
+    /** Reconciles active Auto runs and releases stale unaccepted reservations after restart. */
+    readonly reconcileAutoRestart?: (
+      activeRuns: ReadonlyArray<FreshAutoRestartRun>,
+    ) => Effect.Effect<void>;
+    /** Declares an active cross-provider workflow and replaces prospective allowance. */
+    readonly declareCrossProviderWorkflow?: (
+      input: Omit<DeclareCrossProviderWorkflowInput, "nowMs"> & {
+        readonly nowMs?: number | undefined;
+      },
+    ) => Effect.Effect<DeclaredCrossProviderWorkflow>;
+    /** Rechecks remaining cross-provider workflow obligations at each stage. */
+    readonly updateCrossProviderWorkflowStage?: (
+      input: Omit<UpdateCrossProviderWorkflowStageInput, "nowMs"> & {
+        readonly nowMs?: number | undefined;
+      },
+    ) => Effect.Effect<DeclaredCrossProviderWorkflow | undefined>;
+    /** Attaches a running child run to a cross-provider workflow. */
+    readonly attachCrossProviderWorkflowChild?: (input: {
+      readonly workflowId: string;
+      readonly runId: RunId;
+      readonly nowMs?: number | undefined;
+    }) => Effect.Effect<boolean>;
+    /** Records a wait timeout without freeing any still-running child obligation. */
+    readonly recordCrossProviderWaitTimeout?: (input: {
+      readonly workflowId: string;
+      readonly childRunId: RunId;
+      readonly nowMs?: number | undefined;
+    }) => Effect.Effect<DeclaredCrossProviderWorkflow | undefined>;
+    /** Reconciles a cross-provider child run when it completes, fails, or is cancelled. */
+    readonly reconcileCrossProviderChildRun?: (input: {
+      readonly runId: RunId;
+      readonly status: "running" | "completed" | "failed" | "cancelled";
+      readonly driver?: ProviderDriverKind | undefined;
+      readonly releaseUnusedOnFailure?: boolean | undefined;
+      readonly nowMs?: number | undefined;
+    }) => Effect.Effect<DeclaredCrossProviderWorkflow | undefined>;
+    /** Releases unused commitments when a cross-provider workflow completes or is cancelled. */
+    readonly releaseCrossProviderWorkflow?: (input: {
+      readonly workflowId: string;
+      readonly outcome: "completed" | "cancelled";
+      readonly nowMs?: number | undefined;
+    }) => Effect.Effect<DeclaredCrossProviderWorkflow | undefined>;
+    /** Durably recovers cross-provider workflow ownership after restart. */
+    readonly reconcileCrossProviderRestart?: (input: {
+      readonly persistedWorkflows: ReadonlyArray<DeclaredCrossProviderWorkflow>;
+      readonly liveOwnerThreadIds: ReadonlySet<ThreadId>;
+      readonly liveRunIds: ReadonlySet<RunId>;
+      readonly nowMs?: number | undefined;
+    }) => Effect.Effect<void>;
+    /** Returns a serializable snapshot of active cross-provider workflows. */
+    readonly getCrossProviderWorkflowSnapshot?: () => Effect.Effect<
+      ReadonlyArray<DeclaredCrossProviderWorkflow>
+    >;
+    /**
+     * Read-only start-eligibility evaluation for fresh Auto launches sharing the exact same
+     * candidate evaluation boundary as selectFreshAuto without mutating rotation state.
+     */
+    readonly checkFreshAutoEligibility?: (
+      input: {
+        readonly selection?: ModelSelection | undefined;
+        readonly projectId: ProjectId;
+        readonly scheduled?: boolean | undefined;
+        readonly background?: boolean | undefined;
+        readonly routingConstraints?: AutoRoutingConstraints | undefined;
+        readonly capabilities?: FreshAutoCapabilityRequirements | undefined;
+        readonly funding?: "verified" | "any" | undefined;
+      } & CreditRequest,
+    ) => Effect.Effect<FreshAutoEvaluation>;
   }
 >()("t3/orchestration-v2/AccountRouting") {}
 
@@ -2601,6 +2806,164 @@ export const layer = Layer.effect(
       return { block, providers, recordedLimits };
     });
     const probedAt = yield* Ref.make(new Map<ProviderInstanceId, number>());
+    const freshAutoLedger = new FreshAutoLaunchLedger();
+    const crossProviderLedger = new CrossProviderWorkflowLedger();
+    const freshAutoLaunchLocks = yield* KeyedLock.make<string>();
+    const admitFreshAuto = (
+      input: Parameters<typeof buildFreshAutoInput>[0] & {
+        readonly launchId?: string | undefined;
+      },
+    ) => {
+      const runAdmit = Effect.gen(function* () {
+        if (input.launchId !== undefined) {
+          const bound = freshAutoLedger.getBound(input.launchId);
+          if (
+            bound !== undefined &&
+            bound.candidate !== undefined &&
+            bound.evaluation !== undefined
+          ) {
+            return {
+              status: "selected" as const,
+              selection: bound.selection,
+              candidate: bound.candidate,
+              evaluation: bound.evaluation,
+              ...(bound.degradedReason === undefined
+                ? {}
+                : { degradedReason: bound.degradedReason }),
+            };
+          }
+        }
+        const freshInput = yield* buildFreshAutoInput(input);
+        const admitted = freshAutoLedger.admit(freshInput, { launchId: input.launchId });
+        if (admitted.status === "no_eligible") {
+          return admitted;
+        }
+        if (admitted.candidate !== undefined && admitted.evaluation !== undefined) {
+          return {
+            status: "selected" as const,
+            selection: admitted.selection,
+            candidate: admitted.candidate,
+            evaluation: admitted.evaluation,
+            ...(admitted.degradedReason === undefined
+              ? {}
+              : { degradedReason: admitted.degradedReason }),
+          };
+        }
+        const evaluation = evaluateFreshAutoCandidates(freshInput);
+        const driver =
+          freshInput.providers.find(
+            (provider) => provider.instanceId === admitted.selection.instanceId,
+          )?.driver ?? ProviderDriverKind.make("codex");
+        const allowance = evaluation.allowances.accounts.find(
+          (account) => account.instanceId === admitted.selection.instanceId,
+        ) ?? {
+          instanceId: admitted.selection.instanceId,
+          driver,
+          model: admitted.selection.model,
+          entitlementKey: `${driver}:${admitted.selection.instanceId}`,
+          executable: true as const,
+          eligibility: "eligible" as const,
+          usableNow: true,
+          onCredits: false,
+          meterStatus: "unknown" as const,
+          windows: [],
+          minRemainingPercent: null,
+          blockers: [],
+          recovery: { kind: "ready" as const },
+        };
+        const candidate = evaluation.eligible.find(
+          (entry) => entry.instanceId === admitted.selection.instanceId,
+        ) ?? {
+          instanceId: admitted.selection.instanceId,
+          driver,
+          model: admitted.selection.model,
+          ...(admitted.selection.options === undefined
+            ? {}
+            : { options: admitted.selection.options }),
+          selection: admitted.selection,
+          allowance,
+          onCredits: false,
+          pendingMcpSignIns: [],
+        };
+        return {
+          status: "selected" as const,
+          selection: admitted.selection,
+          candidate,
+          evaluation,
+          ...(admitted.degradedReason === undefined
+            ? {}
+            : { degradedReason: admitted.degradedReason }),
+        };
+      });
+      return input.launchId === undefined
+        ? runAdmit
+        : freshAutoLaunchLocks.withLock(input.launchId, runAdmit);
+    };
+    const buildFreshAutoInput = Effect.fn("AccountRouting.buildFreshAutoInput")(function* (input: {
+      readonly selection?: ModelSelection | undefined;
+      readonly projectId: ProjectId;
+      readonly scheduled?: boolean | undefined;
+      readonly background?: boolean | undefined;
+      readonly routingConstraints?: AutoRoutingConstraints | undefined;
+      readonly capabilities?: FreshAutoCapabilityRequirements | undefined;
+      readonly discoverMcpSignIns?: boolean | undefined;
+      readonly funding?: "verified" | "any" | undefined;
+      readonly requesterThreadId?: ThreadId | undefined;
+      readonly requestWorkflowId?: string | undefined;
+      readonly preservation?: CrossProviderPreservationInput | undefined;
+    }) {
+      const now = yield* DateTime.now;
+      const nowMs = DateTime.toEpochMillis(now);
+      const providers = yield* providerRegistry.getProviders;
+      const settings = yield* serverSettings.getSettings;
+      const recordedLimits = yield* readLimits(now, providers);
+      const mcpSignInsNeeded = yield* readMcpSignIns(mcp, {
+        settings,
+        providers,
+        nowMs,
+        mode: input.discoverMcpSignIns === true ? "discover" : "loaded",
+      });
+      const creditAccess = yield* readCreditAccess(settings, providers, input.requesterThreadId);
+      freshAutoLedger.pruneStaleAdmitted(nowMs);
+      freshAutoLedger.reconcileUsageReadings(providers);
+      return {
+        ...(input.selection === undefined ? {} : { selection: input.selection }),
+        projectId: input.projectId,
+        settings,
+        providers,
+        recordedLimits,
+        mcpSignInsNeeded,
+        nowMs,
+        creditAccess,
+        ...(input.scheduled === undefined ? {} : { scheduled: input.scheduled }),
+        ...(input.background === undefined ? {} : { background: input.background }),
+        ...(input.routingConstraints === undefined
+          ? {}
+          : { routingConstraints: input.routingConstraints }),
+        ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
+        ...(input.funding === undefined ? {} : { funding: input.funding }),
+        ...(() => {
+          const activeWorkflows =
+            input.preservation?.activeWorkflows ?? crossProviderLedger.activeWorkflows();
+          const requestWorkflowId =
+            input.requestWorkflowId ?? input.preservation?.requestWorkflowId;
+          if (
+            input.preservation === undefined &&
+            activeWorkflows.length === 0 &&
+            requestWorkflowId === undefined
+          ) {
+            return {};
+          }
+          return {
+            preservation: {
+              ...input.preservation,
+              activeWorkflows,
+              ...(requestWorkflowId === undefined ? {} : { requestWorkflowId }),
+            } satisfies CrossProviderPreservationInput,
+          };
+        })(),
+      };
+    });
     // Only a full read after the last refusal can say it no longer holds; a streamed update moves
     // `checkedAt` without reading the permission. A wrong lift costs one refused turn an hour. The
     // provider's own answer outranks its percentages, and the lift ends at the read, so a refusal
@@ -3031,7 +3394,16 @@ export const layer = Layer.effect(
       ),
       launchLimit: Effect.fn("AccountRouting.launchLimit")(
         function* (input) {
-          if (input.selection.quotaAwareAuto === true) return null;
+          if (input.selection.quotaAwareAuto === true) {
+            const freshInput = yield* buildFreshAutoInput({
+              selection: input.selection,
+              projectId: input.projectId,
+              background: input.background,
+              routingConstraints: input.routingConstraints,
+              requesterThreadId: input.requesterThreadId,
+            });
+            return freshAutoLaunchLimit(freshInput);
+          }
           const now = yield* DateTime.now;
           const providers = yield* providerRegistry.getProviders;
           const limited = yield* readLimits(now, providers);
@@ -3066,7 +3438,31 @@ export const layer = Layer.effect(
       failoverLaunch: Effect.fn("AccountRouting.failoverLaunch")(
         function* (input) {
           const stay: LaunchRoute = { selection: input.selection, failover: null };
-          if (input.selection.quotaAwareAuto === true) return stay;
+          const hasExclusions =
+            input.excludedInstanceIds !== undefined && input.excludedInstanceIds.length > 0;
+          if (input.selection.quotaAwareAuto === true) {
+            const picked = yield* admitFreshAuto({
+              selection: input.selection,
+              projectId: input.projectId,
+              scheduled: input.scheduled,
+              background: input.background,
+              routingConstraints: input.routingConstraints,
+              ...(hasExclusions
+                ? { capabilities: { excludedInstanceIds: new Set(input.excludedInstanceIds) } }
+                : {}),
+              discoverMcpSignIns: input.discoverMcpSignIns,
+              requesterThreadId: input.requesterThreadId,
+              ...(input.launchId === undefined ? {} : { launchId: input.launchId }),
+            });
+            if (picked.status === "no_eligible") return stay;
+            return {
+              selection: picked.selection,
+              failover: null,
+              ...(picked.degradedReason === undefined
+                ? {}
+                : { degradedReason: picked.degradedReason }),
+            };
+          }
           const settings = yield* serverSettings.getSettings;
           const now = yield* DateTime.now;
           const providers = yield* providerRegistry.getProviders;
@@ -3098,6 +3494,7 @@ export const layer = Layer.effect(
               input.routingConstraints.capabilityTier !== undefined ||
               input.routingConstraints.minTier !== undefined);
           if (
+            !hasExclusions &&
             !settings.failoverLimitedThreads &&
             !backgroundDisallowed &&
             !billingPriority &&
@@ -3261,6 +3658,151 @@ export const layer = Layer.effect(
                     earliestKnown: null,
                   },
                 } satisfies UsableAllowancesResult;
+              }),
+            ),
+          ),
+      ),
+      selectFreshAuto: Effect.fn("AccountRouting.selectFreshAuto")(
+        function* (input) {
+          return yield* admitFreshAuto(input);
+        },
+        (effect) =>
+          effect.pipe(
+            Effect.catchCause((cause) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning(
+                  "orchestration-v2.account-routing.select-fresh-auto-failed",
+                  { cause },
+                );
+                const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+                const emptyAllowances: UsableAllowancesResult = {
+                  nowMs,
+                  accounts: [],
+                  usableAccounts: [],
+                  distinctEntitlements: [],
+                  byDriver: new Map(),
+                  overall: {
+                    usableNow: false,
+                    usableAccountIds: [],
+                    earliestReported: null,
+                    earliestEstimated: null,
+                    unknownRecoveryAccountIds: [],
+                    earliestKnown: null,
+                  },
+                };
+                return {
+                  status: "no_eligible",
+                  evaluation: {
+                    eligible: [],
+                    ineligible: [],
+                    allowances: emptyAllowances,
+                    recovery: null,
+                  },
+                  recovery: null,
+                } satisfies FreshAutoSelectionResult;
+              }),
+            ),
+          ),
+      ),
+      attachAutoLaunchRun: Effect.fn("AccountRouting.attachAutoLaunchRun")(function* (input) {
+        const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+        freshAutoLedger.attachRun({ ...input, nowMs });
+      }),
+      reconcileAutoLaunch: Effect.fn("AccountRouting.reconcileAutoLaunch")(function* (input) {
+        const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+        freshAutoLedger.reconcile({ ...input, nowMs });
+      }),
+      reconcileAutoRestart: Effect.fn("AccountRouting.reconcileAutoRestart")(
+        function* (activeRuns) {
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          freshAutoLedger.reconcileRestart(activeRuns, nowMs);
+        },
+      ),
+      declareCrossProviderWorkflow: Effect.fn("AccountRouting.declareCrossProviderWorkflow")(
+        function* (input) {
+          const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+          return crossProviderLedger.declare({ ...input, nowMs });
+        },
+      ),
+      updateCrossProviderWorkflowStage: Effect.fn(
+        "AccountRouting.updateCrossProviderWorkflowStage",
+      )(function* (input) {
+        const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+        return crossProviderLedger.updateStage({ ...input, nowMs });
+      }),
+      attachCrossProviderWorkflowChild: Effect.fn(
+        "AccountRouting.attachCrossProviderWorkflowChild",
+      )(function* (input) {
+        const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+        return crossProviderLedger.attachChildRun(input.workflowId, input.runId, nowMs);
+      }),
+      recordCrossProviderWaitTimeout: Effect.fn("AccountRouting.recordCrossProviderWaitTimeout")(
+        function* (input) {
+          const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+          return crossProviderLedger.recordWaitTimeout(input.workflowId, input.childRunId, nowMs);
+        },
+      ),
+      reconcileCrossProviderChildRun: Effect.fn("AccountRouting.reconcileCrossProviderChildRun")(
+        function* (input) {
+          const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+          return crossProviderLedger.reconcileChildRun({ ...input, nowMs });
+        },
+      ),
+      releaseCrossProviderWorkflow: Effect.fn("AccountRouting.releaseCrossProviderWorkflow")(
+        function* (input) {
+          const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+          return crossProviderLedger.release(input.workflowId, input.outcome, nowMs);
+        },
+      ),
+      reconcileCrossProviderRestart: Effect.fn("AccountRouting.reconcileCrossProviderRestart")(
+        function* (input) {
+          const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+          crossProviderLedger.reconcileRestart({ ...input, nowMs });
+        },
+      ),
+      getCrossProviderWorkflowSnapshot: Effect.fn(
+        "AccountRouting.getCrossProviderWorkflowSnapshot",
+      )(function* () {
+        return crossProviderLedger.snapshot();
+      }),
+      checkFreshAutoEligibility: Effect.fn("AccountRouting.checkFreshAutoEligibility")(
+        function* (input) {
+          const freshInput = yield* buildFreshAutoInput({
+            ...input,
+            discoverMcpSignIns: false,
+          });
+          return evaluateFreshAutoCandidates(freshInput);
+        },
+        (effect) =>
+          effect.pipe(
+            Effect.catchCause((cause) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning(
+                  "orchestration-v2.account-routing.check-fresh-auto-failed",
+                  { cause },
+                );
+                const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+                const emptyAllowances: UsableAllowancesResult = {
+                  nowMs,
+                  accounts: [],
+                  usableAccounts: [],
+                  distinctEntitlements: [],
+                  byDriver: new Map(),
+                  overall: {
+                    usableNow: false,
+                    usableAccountIds: [],
+                    earliestReported: null,
+                    earliestEstimated: null,
+                    unknownRecoveryAccountIds: [],
+                    earliestKnown: null,
+                  },
+                };
+                return {
+                  eligible: [],
+                  ineligible: [],
+                  allowances: emptyAllowances,
+                  recovery: null,
+                } satisfies FreshAutoEvaluation;
               }),
             ),
           ),

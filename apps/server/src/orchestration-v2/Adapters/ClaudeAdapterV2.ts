@@ -253,6 +253,7 @@ import {
 import {
   compileClaudeModelSelection,
   type CompiledClaudeModelSelection,
+  verifyClaudeModelSelection,
   withClaudeSelectionSettings,
 } from "../../claudeModelOptions.ts";
 import * as ServerConfig from "../../config.ts";
@@ -5624,6 +5625,12 @@ function isClaudeToolUseContentBlock(
   );
 }
 
+function claudeAssistantStepId(message: SDKMessage): string | undefined {
+  if (message.type !== "assistant" || typeof message.message.id !== "string") return undefined;
+  const id = message.message.id.trim();
+  return id.length === 0 ? undefined : id;
+}
+
 function claudeToolUseBlocksFromAssistantMessage(
   message: SDKMessage,
 ): ReadonlyArray<ClaudeToolUseContentBlock> {
@@ -6618,6 +6625,8 @@ interface ActiveClaudeTurnContext {
   } | null;
   compactionTokens: number | undefined;
   readonly toolCalls: Map<string, ActiveClaudeToolCall>;
+  /** Assistant message id per tool_use id, for calls that start from a permission callback or a bare result. */
+  readonly toolStepIds: Map<string, string>;
   // A successful status can precede the boundary that supplies its token counts.
   compaction: Extract<OrchestrationV2TurnItem, { type: "compaction" }> | null;
   readonly ignoredTaskIds: Set<string>;
@@ -6721,6 +6730,8 @@ interface ActiveClaudeSubagent {
   // Clients group cards by launching turn; later updates can arrive during another turn.
   readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
   readonly runToolUseId: string | null;
+  /** Model step of the call that started the current attempt; kept because background work can fail in a later turn. */
+  readonly providerStepId: string | undefined;
   readonly effort: string | undefined;
   nextChildItemOrdinal: number;
   // Keyed on Claude's per-run id so a resumed run's result never replaces an earlier one.
@@ -6818,6 +6829,8 @@ interface ActiveClaudeToolCall {
   readonly ordinal: number;
   readonly startedAt: DateTime.Utc;
   readonly presentation?: ClaudeToolPresentation;
+  /** Assistant message id; every tool_use block of one model step shares it. */
+  readonly providerStepId?: string;
 }
 
 interface ClaudeSubagentProjectionTarget {
@@ -7539,6 +7552,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           ? yield* adapterOptions.bindUsageLimits
           : undefined;
         yield* assertApiCredit;
+        yield* verifyClaudeModelSelection(input.modelSelection).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderAdapter.ProviderAdapterOpenSessionError({
+                driver: CLAUDE_PROVIDER,
+                providerSessionId: input.providerSessionId,
+                cause,
+              }),
+          ),
+        );
         const sessionScope = yield* Effect.scope;
         const now = yield* DateTime.now;
         const session = providerSession({
@@ -9168,6 +9191,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly startedAt: DateTime.Utc;
           readonly updatedAt: DateTime.Utc;
           readonly presentation: ClaudeToolPresentation | undefined;
+          readonly providerStepId: string | undefined;
           readonly toolNonExecutionKind?: string;
         }) => {
           const completedAt = input.status === "running" ? null : input.updatedAt;
@@ -9220,6 +9244,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(input.toolNonExecutionKind === undefined
               ? {}
               : { toolNonExecutionKind: input.toolNonExecutionKind }),
+            ...(input.providerStepId === undefined ? {} : { providerStepId: input.providerStepId }),
             id: turnItemId,
             threadId: input.threadId,
             runId: input.runId,
@@ -9460,6 +9485,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ),
             providerTurnId: resume.context.providerTurnId,
             runToolUseId: launchToolUseId,
+            // The reopen that follows takes the step of the resuming call.
+            providerStepId: undefined,
             effort: undefined,
             nextChildItemOrdinal: 100,
             resultNativeItemId: `task:${resume.taskId}:result`,
@@ -10165,6 +10192,26 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             completedAt: input.status === "running" ? null : (priorTask?.completedAt ?? now),
             updatedAt: now,
           } satisfies OrchestrationV2Subagent;
+          const runToolUseId =
+            existingSubagent === undefined
+              ? (input.toolUseId ?? null)
+              : (resumeToolUseId ?? existingSubagent.runToolUseId);
+          const stepOf = (toolUseId: string | undefined) =>
+            toolUseId === undefined ? undefined : input.context.toolStepIds.get(toolUseId);
+          const startsFromNewCall =
+            input.reopen === true &&
+            existingSubagent !== undefined &&
+            input.toolUseId !== undefined &&
+            input.toolUseId !== existingSubagent.runToolUseId;
+          // Only the call that starts an attempt binds its step; later updates keep it as stored.
+          // A reopen that names no new call is a new attempt with no known step: carrying the
+          // launch step into it would let the run loop guard skip a genuine retry.
+          const providerStepId =
+            existingSubagent === undefined || startsFromNewCall
+              ? stepOf(input.toolUseId)
+              : isReopen
+                ? undefined
+                : existingSubagent.providerStepId;
           const subagent = {
             task,
             nativeTaskType: input.nativeTaskType ?? existingSubagent?.nativeTaskType,
@@ -10183,10 +10230,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               existingSubagent === undefined || movesToCurrentRun
                 ? input.context.providerTurnId
                 : existingSubagent.providerTurnId,
-            runToolUseId:
-              existingSubagent === undefined
-                ? (input.toolUseId ?? null)
-                : (resumeToolUseId ?? existingSubagent.runToolUseId),
+            runToolUseId,
+            providerStepId,
             childThread: existingSubagent?.childThread ?? null,
             effort,
             nextChildItemOrdinal: existingSubagent?.nextChildItemOrdinal ?? 100,
@@ -10365,6 +10410,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             type: "turn_item.updated",
             driver: CLAUDE_PROVIDER,
             turnItem: {
+              ...(subagent.providerStepId === undefined
+                ? {}
+                : { providerStepId: subagent.providerStepId }),
               id: subagent.turnItemId,
               threadId: task.threadId,
               runId: task.runId,
@@ -10596,6 +10644,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               startedAt: toolCall.startedAt,
               updatedAt,
               presentation: toolCall.presentation,
+              providerStepId: toolCall.providerStepId,
             }),
           );
         });
@@ -10608,13 +10657,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly parentToolUseId: string | null;
           readonly presentation?: ClaudeToolPresentation | undefined;
         }) {
+          const stepId = input.context.toolStepIds.get(input.nativeItemId);
           const existing = findToolCall(input.context, input.nativeItemId);
           if (existing !== undefined) {
-            // Permission callbacks can start calls before assistant frames provide their display name and icon.
-            if (input.presentation === undefined || existing.presentation !== undefined) {
+            // Permission callbacks can start calls before assistant frames provide their display name, icon and step.
+            const presentation = existing.presentation ?? input.presentation;
+            const providerStepId = existing.providerStepId ?? stepId;
+            if (
+              presentation === existing.presentation &&
+              providerStepId === existing.providerStepId
+            ) {
               return existing;
             }
-            const presented = { ...existing, presentation: input.presentation };
+            const presented: ActiveClaudeToolCall = {
+              ...existing,
+              ...(presentation === undefined ? {} : { presentation }),
+              ...(providerStepId === undefined ? {} : { providerStepId }),
+            };
             toolCallsFor(input.context, presented).set(input.nativeItemId, presented);
             const updatedAt = yield* DateTime.now;
             yield* emitToolCallArtifacts(
@@ -10633,7 +10692,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 status: "running",
                 startedAt: presented.startedAt,
                 updatedAt,
-                presentation: input.presentation,
+                presentation: presented.presentation,
+                providerStepId: presented.providerStepId,
               }),
             );
             return presented;
@@ -10647,6 +10707,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             toolName: input.toolName,
             toolInput: input.toolInput,
             presentation: input.presentation,
+            providerStepId: stepId,
             startedAt: yield* DateTime.now,
           };
           if (subagent !== undefined) {
@@ -10669,6 +10730,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly toolName: string;
           readonly toolInput: ClaudeNativeToolInput;
           readonly presentation: ClaudeToolPresentation | undefined;
+          readonly providerStepId?: string | undefined;
           readonly threadId: ThreadId;
           readonly runId: ProviderAdapter.ProviderAdapterV2TurnInput["runId"] | null;
           readonly rootNodeId: OrchestrationV2ExecutionNode["id"];
@@ -10688,6 +10750,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ordinal: input.ordinal,
             startedAt: input.startedAt,
             ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
+            ...(input.providerStepId === undefined ? {} : { providerStepId: input.providerStepId }),
           };
           input.registry.set(input.nativeItemId, toolCall);
           yield* emitToolCallArtifacts(
@@ -10706,7 +10769,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               status: "running",
               startedAt: toolCall.startedAt,
               updatedAt: toolCall.startedAt,
-              presentation: input.presentation,
+              presentation: toolCall.presentation,
+              providerStepId: toolCall.providerStepId,
             }),
           );
           return toolCall;
@@ -10965,6 +11029,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               startedAt: toolCall.startedAt,
               updatedAt: input.completedAt,
               presentation: toolCall.presentation,
+              providerStepId: toolCall.providerStepId,
             }),
           );
           input.registry.delete(toolCall.nativeItemId);
@@ -11464,6 +11529,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 startedAt: toolCall.startedAt,
                 updatedAt: input.completedAt,
                 presentation: toolCall.presentation,
+                providerStepId: toolCall.providerStepId,
               }),
             );
           }
@@ -12283,6 +12349,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   new Map(current).set(message.task_id, {
                     ...registered,
                     confirmedOutcome: undefined,
+                    // The prior run's step is stale; the replayed task_started sets the new one.
+                    providerStepId: undefined,
                     ...(message.run_id === undefined
                       ? {}
                       : { resultNativeItemId: `task:${message.task_id}:result:${message.run_id}` }),
@@ -14454,7 +14522,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           const toolPresentations = claudeToolPresentationsFromAssistantMessage(message);
+          // Only root calls feed the run loop guard; child-thread calls need no step.
+          const providerStepId =
+            parentToolUseIdFromSdkMessage(message) === null
+              ? claudeAssistantStepId(message)
+              : undefined;
           for (const toolUse of claudeToolUseBlocksFromAssistantMessage(message)) {
+            if (providerStepId !== undefined) context.toolStepIds.set(toolUse.id, providerStepId);
             const nativeToolInput = claudeNativeToolInputFromUnknown(toolUse.input);
             if (
               parentToolUseIdFromSdkMessage(message) === null &&
@@ -17306,6 +17380,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           function* (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) {
             modelCatalog = yield* loadModelCatalog;
             yield* assertApiCredit;
+            yield* verifyClaudeModelSelection(turnInput.modelSelection).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapter.ProviderAdapterTurnStartError({
+                    driver: CLAUDE_PROVIDER,
+                    threadId: turnInput.threadId,
+                    providerThreadId: turnInput.providerThread.id,
+                    runId: turnInput.runId,
+                    cause,
+                  }),
+              ),
+            );
             const startedAt = yield* DateTime.now;
             const nativeThreadId = yield* getNativeThreadId(turnInput.providerThread);
             const nativeTurnId = `turn:${turnInput.attemptId}`;
@@ -17510,6 +17596,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               streamUsage: null,
               compactionTokens: undefined,
               toolCalls: new Map(),
+              toolStepIds: new Map(),
               compaction: null,
               ignoredTaskIds: new Set(),
               nativeTaskWait: {

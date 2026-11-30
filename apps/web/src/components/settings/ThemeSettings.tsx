@@ -22,13 +22,13 @@ import {
   serializeThemeFile,
   type ThemeAppearance,
   type ThemeDefinition,
+  type AppearanceSchedule,
   type ThemeHalves,
-  T3_CHAT_THEME,
-  EMBER_THEME,
-  GROVE_THEME,
-  IRIS_THEME,
-  OCEAN_THEME,
+  type ThemePreferenceMode,
+  isScheduleTime,
+  standardThemeForMode,
 } from "../../themePalette";
+import { BUILT_IN_THEMES } from "@t3tools/shared/themePalettes";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -39,6 +39,7 @@ import {
   AlertDialogTitle,
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
+import { Input } from "../ui/input";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { ThemeImportDialog } from "./ThemeImportDialog";
@@ -54,14 +55,6 @@ import {
   type ThemeMode,
 } from "./ThemePreviewCircles";
 import { ThemeWireframe } from "./ThemeWireframe";
-
-const MAINTAINER_THEMES: ReadonlyArray<ThemeDefinition> = [
-  T3_CHAT_THEME,
-  GROVE_THEME,
-  OCEAN_THEME,
-  EMBER_THEME,
-  IRIS_THEME,
-];
 
 function themeUseLabel(themeLabel: string, collectionLabel: string | undefined, isActive: boolean) {
   if (collectionLabel !== undefined) {
@@ -189,7 +182,12 @@ function ThemeLibraryCard({
                   const modeLabel = mode === "light" ? t("Light") : t("Dark");
                   return (
                     <div className="contents" key={mode}>
-                      <ThemeVariantTooltip label={`${modeLabel}: ${selected.option.label}`}>
+                      <ThemeVariantTooltip
+                        label={t("{mode}: {name}", {
+                          mode: modeLabel,
+                          name: selected.option.label,
+                        })}
+                      >
                         <button
                           aria-label={
                             options.length > 1
@@ -526,11 +524,52 @@ function CustomThemeCollectionCard({
   );
 }
 
+function AppearanceScheduleFields({
+  schedule,
+  onChange,
+}: {
+  schedule: AppearanceSchedule;
+  onChange: (schedule: AppearanceSchedule) => void;
+}) {
+  const fields = [
+    { key: "dayStart", label: t("Day starts at"), icon: SunIcon },
+    { key: "nightStart", label: t("Night starts at"), icon: MoonIcon },
+  ] as const;
+  return (
+    <div className="grid w-full grid-cols-1 gap-3 px-3 sm:grid-cols-2 sm:px-4">
+      {fields.map(({ key, label, icon: Icon }) => (
+        <label className="grid gap-1.5 text-xs font-medium text-foreground" key={key}>
+          <span className="flex items-center gap-1.5">
+            <Icon aria-hidden className="size-3.5 text-muted-foreground" />
+            {label}
+          </span>
+          <Input
+            nativeInput
+            onChange={(event) => {
+              const value = event.currentTarget.value;
+              if (isScheduleTime(value)) onChange({ ...schedule, [key]: value });
+            }}
+            required
+            size="sm"
+            type="time"
+            value={schedule[key]}
+          />
+        </label>
+      ))}
+      <p className="text-xs text-muted-foreground sm:col-span-2">
+        {t("Uses this device's clock. Light from day start, dark from night start.")}
+      </p>
+    </div>
+  );
+}
+
 export function ThemeLibrary({
   theme,
   setTheme,
   appearanceMode,
   setAppearanceMode,
+  appearanceSchedule,
+  setAppearanceSchedule,
   customThemes,
   initialAppearance,
   refreshTheme,
@@ -541,8 +580,10 @@ export function ThemeLibrary({
 }: {
   theme: string;
   setTheme: (theme: string) => boolean;
-  appearanceMode: ThemeMode;
-  setAppearanceMode: (mode: ThemeMode) => boolean;
+  appearanceMode: ThemePreferenceMode;
+  setAppearanceMode: (mode: ThemePreferenceMode) => boolean;
+  appearanceSchedule: AppearanceSchedule;
+  setAppearanceSchedule: (schedule: AppearanceSchedule) => boolean;
   customThemes: ReadonlyArray<ThemeDefinition>;
   initialAppearance: ThemeAppearance;
   refreshTheme: () => void;
@@ -609,7 +650,7 @@ export function ThemeLibrary({
     // Read raw halves before persistTheme clears them; themeHalves omits published themes not yet streamed
     // in.
     const storedHalves = readThemeHalvesRaw();
-    if (removesBase && !persistTheme(appearanceMode === "system" ? "system" : appearanceMode)) {
+    if (removesBase && !persistTheme(standardThemeForMode(appearanceMode))) {
       return;
     }
     for (const appearance of ["light", "dark"] as const) {
@@ -641,7 +682,7 @@ export function ThemeLibrary({
       // Read raw before persistTheme clears the mix; unstreamed published halves must not fall back to the
       // base.
       const otherOwner = readThemeHalvesRaw()[otherAppearance] ?? baseCardId;
-      if (!persistTheme(appearanceMode === "system" ? "system" : appearanceMode)) return;
+      if (!persistTheme(standardThemeForMode(appearanceMode))) return;
       if (!setThemeHalf(otherAppearance, otherOwner)) {
         setTheme(theme);
         notifyThemeSaveFailure();
@@ -667,7 +708,7 @@ export function ThemeLibrary({
     return previewColorsOf(card, appearance) ?? card.previews[0]!.colors;
   };
 
-  const setMode = (mode: ThemeMode) => {
+  const setMode = (mode: ThemePreferenceMode) => {
     if (!setAppearanceMode(mode)) notifyThemeSaveFailure();
   };
 
@@ -686,11 +727,11 @@ export function ThemeLibrary({
   const wireframeColors = (appearance: ThemeAppearance) =>
     pickColors(appearance === "light" ? lightOwner : darkOwner, appearance);
 
-  const renderWireframe = (mode: ThemeMode) => (
+  const renderWireframe = (mode: ThemePreferenceMode) => (
     <ThemeWireframe
       className="h-[8.75rem]"
       panes={
-        mode === "system"
+        mode === "system" || mode === "scheduled"
           ? [
               { clip: "left", colors: wireframeColors("light") },
               { clip: "right", colors: wireframeColors("dark") },
@@ -701,8 +742,12 @@ export function ThemeLibrary({
   );
 
   const renderModeTiles = () => (
-    <div aria-label={t("Appearance mode")} className="grid w-full grid-cols-3 gap-3" role="group">
-      {(["system", "light", "dark"] as const).map((mode) => {
+    <div
+      aria-label={t("Appearance mode")}
+      className="grid w-full grid-cols-2 gap-3 sm:grid-cols-4"
+      role="group"
+    >
+      {(["system", "light", "dark", "scheduled"] as const).map((mode) => {
         const isActive = appearanceMode === mode;
         return (
           <button
@@ -711,7 +756,9 @@ export function ThemeLibrary({
                 ? t("Follow the system appearance")
                 : mode === "light"
                   ? t("Use light mode")
-                  : t("Use dark mode")
+                  : mode === "dark"
+                    ? t("Use dark mode")
+                    : t("Day and night: switch between light and dark on a schedule")
             }
             aria-pressed={isActive}
             className={cn(
@@ -732,7 +779,13 @@ export function ThemeLibrary({
                 isActive ? "text-foreground" : "text-muted-foreground",
               )}
             >
-              {mode === "system" ? t("System") : mode === "light" ? t("Light") : t("Dark")}
+              {mode === "system"
+                ? t("System")
+                : mode === "light"
+                  ? t("Light")
+                  : mode === "dark"
+                    ? t("Dark")
+                    : t("Day and night")}
             </span>
           </button>
         );
@@ -772,12 +825,12 @@ export function ThemeLibrary({
               initialAppearance,
             })
           }
-          onUse={() => persistTheme(appearanceMode === "system" ? "system" : appearanceMode)}
+          onUse={() => persistTheme(standardThemeForMode(appearanceMode))}
           onUseMode={handlePairPick(null)}
           theme={standardTheme}
         />
       ))}
-      {MAINTAINER_THEMES.map((maintainerTheme) => {
+      {BUILT_IN_THEMES.map((maintainerTheme) => {
         const card = getThemeCardDefinition(maintainerTheme);
         return (
           <ThemeLibraryCard
@@ -867,6 +920,14 @@ export function ThemeLibrary({
         {searchableSetting("color-scheme").title}
       </h3>
       {renderModeTiles()}
+      {appearanceMode === "scheduled" ? (
+        <AppearanceScheduleFields
+          schedule={appearanceSchedule}
+          onChange={(schedule) => {
+            if (!setAppearanceSchedule(schedule)) notifyThemeSaveFailure();
+          }}
+        />
+      ) : null}
       <div className="flex min-h-8 flex-wrap items-center justify-between gap-3 px-3 pt-5 sm:px-4">
         <h3 className="text-base font-semibold text-foreground">
           {searchableSetting("theme").title}

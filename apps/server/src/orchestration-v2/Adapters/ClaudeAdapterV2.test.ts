@@ -9923,7 +9923,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ["running", "running", isError ? "failed" : "completed"],
       );
       assert.isNull(items[0]?.title);
+      assert.isUndefined(items[0]?.providerStepId);
       for (const item of items.slice(1)) {
+        assert.equal(item.providerStepId, "weather-message");
         assert.equal(item.title, title ?? "get weather");
         assert.deepEqual(item.toolIcon, {
           _tag: "themed-logo",
@@ -11024,6 +11026,120 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             NodeServices.layer,
             NodeCrypto.layer,
           ),
+        ),
+      ),
+    ),
+  );
+
+  // regression: parallel tool calls from one assistant message must read as one model step
+  it.effect("tags each tool call with the assistant message that issued it", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("tool-step"),
+          text: "Launch two chats",
+          attachments: [],
+        }),
+      );
+      for (const [messageId, toolName, ids] of [
+        ["step-one", "mcp__t3-code__t3_thread_launch", ["launch-a", "launch-b"]],
+        ["step-two", "mcp__t3-code__t3_thread_launch", ["launch-c"]],
+        // Agent launches refused before task_started start only from their results.
+        ["step-three", "Agent", ["agent-a", "agent-b"]],
+      ] as const) {
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "assistant",
+            uuid: `${messageId}-assistant`,
+            session_id: WAKE_NATIVE_SESSION,
+            parent_tool_use_id: null,
+            message: {
+              id: messageId,
+              type: "message",
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              content: ids.map((id) => ({ type: "tool_use", id, name: toolName, input: {} })),
+            },
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "user",
+            uuid: `${messageId}-result`,
+            session_id: WAKE_NATIVE_SESSION,
+            parent_tool_use_id: null,
+            message: {
+              role: "user",
+              content: ids.map((id) => ({
+                type: "tool_result",
+                tool_use_id: id,
+                content: "repo_capacity_full",
+                is_error: true,
+              })),
+            },
+          }),
+        );
+      }
+      // A started Agent launch projects as a subagent item, which must carry its step too.
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "assistant",
+          uuid: "step-four-assistant",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            id: "step-four",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [{ type: "tool_use", id: "agent-c", name: "Agent", input: {} }],
+          },
+        }),
+      );
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_started",
+          task_id: "task-agent-c",
+          tool_use_id: "agent-c",
+          description: "Work on tasks",
+          task_type: "local_agent",
+          uuid: "00000000-0000-4000-8000-000000000441",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      yield* Queue.offer(
+        harness.sdkMessages,
+        makeResultFrame({ uuid: "tool-step-terminal", result: "Done" }),
+      );
+      yield* Queue.take(harness.terminalReceipts);
+      const subagentSteps = harness.events.flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "subagent"
+          ? [event.turnItem.providerStepId]
+          : [],
+      );
+      assert.isNotEmpty(subagentSteps);
+      assert.isTrue(subagentSteps.every((stepId) => stepId === "step-four"));
+      const failed = harness.events.flatMap((event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.type !== "subagent" &&
+        event.turnItem.status === "failed"
+          ? [event.turnItem.providerStepId]
+          : [],
+      );
+      assert.deepEqual(failed, ["step-one", "step-one", "step-two", "step-three", "step-three"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
         ),
       ),
     ),
@@ -25291,6 +25407,332 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         "cancelled",
         "the second process exited after a Stop, but its subagent is not cancelled",
       );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("keeps a background subagent's launch step when it fails in a later turn", () =>
+    Effect.gen(function* () {
+      const TASK_ID = "task-bg-step";
+      const TOOL_USE_ID = "toolu-bg-step";
+      const harness = yield* makeWakeHarness;
+      const now = yield* DateTime.now;
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make("attempt-claude-bg-step-1"),
+          text: "Audit in the background.",
+          attachments: [],
+        }),
+      );
+      for (const frame of [
+        claudeSdkFrame({
+          type: "assistant",
+          uuid: "00000000-0000-4000-8000-000000000a01",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            id: "bg-step",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [
+              {
+                type: "tool_use",
+                id: TOOL_USE_ID,
+                name: "Agent",
+                input: { prompt: "Audit the last five commits.", run_in_background: true },
+              },
+            ],
+          },
+        }),
+        makeSubagentTaskStartedFrame({
+          taskId: TASK_ID,
+          toolUseId: TOOL_USE_ID,
+          uuid: "00000000-0000-4000-8000-000000000a02",
+        }),
+        claudeSdkFrame({
+          type: "user",
+          uuid: "00000000-0000-4000-8000-000000000a03",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: TOOL_USE_ID,
+                content: "Async agent launched successfully.",
+              },
+            ],
+          },
+        }),
+        makeResultFrame({
+          uuid: "00000000-0000-4000-8000-000000000a04",
+          result: "Auditing in the background.",
+        }),
+      ]) {
+        yield* Queue.offer(harness.sdkMessages, frame);
+      }
+      yield* harness.awaitTerminal(1);
+      const subagentItems = (from: number) =>
+        harness.events
+          .slice(from)
+          .flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "subagent"
+              ? [event.turnItem]
+              : [],
+          );
+      assert.equal(subagentItems(0).at(-1)?.status, "running");
+
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make("attempt-claude-bg-step-2"),
+          text: "Anything else?",
+          attachments: [],
+          providerTurnOrdinal: 2,
+        }),
+      );
+      const failedNotification = (toolUseId: string, uuid: string) =>
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_notification",
+          task_id: TASK_ID,
+          tool_use_id: toolUseId,
+          status: "failed",
+          output_file: "/tmp/task-bg-step.output",
+          summary: "repo_capacity_full",
+          uuid,
+          session_id: WAKE_NATIVE_SESSION,
+        });
+      const secondTurnStart = harness.events.length;
+      yield* harness.offerAndWait(
+        failedNotification(TOOL_USE_ID, "00000000-0000-4000-8000-000000000a05"),
+      );
+      yield* harness.until(() =>
+        subagentItems(secondTurnStart).some((item) => item.status === "failed"),
+      );
+      // The failure reaches the run loop guard in turn 2, whose own steps never saw this launch.
+      const failedLater = subagentItems(secondTurnStart);
+      assert.deepEqual([...new Set(failedLater.map((item) => item.providerStepId))], ["bg-step"]);
+
+      // Resuming it is a new attempt, so its next failure must not borrow the launch step.
+      const RESUME_TOOL_USE_ID = "toolu-bg-step-resume";
+      const resumeAck = { success: true, resumedAgentId: TASK_ID };
+      const resumeStart = harness.events.length;
+      for (const frame of [
+        claudeSdkFrame({
+          type: "assistant",
+          uuid: "00000000-0000-4000-8000-000000000a06",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            id: "resume-step",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [
+              {
+                type: "tool_use",
+                id: RESUME_TOOL_USE_ID,
+                name: "SendMessage",
+                input: { to: TASK_ID, message: "Try again." },
+              },
+            ],
+          },
+        }),
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_started",
+          task_id: TASK_ID,
+          tool_use_id: RESUME_TOOL_USE_ID,
+          description: "Audit recent commits",
+          is_backgrounded: true,
+          task_type: "local_agent",
+          uuid: "00000000-0000-4000-8000-000000000a07",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+        claudeSdkFrame({
+          type: "user",
+          uuid: "00000000-0000-4000-8000-000000000a08",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: RESUME_TOOL_USE_ID,
+                content: [{ type: "text", text: encodeJsonString(resumeAck) }],
+              },
+            ],
+          },
+          tool_use_result: resumeAck,
+        }),
+        failedNotification(RESUME_TOOL_USE_ID, "00000000-0000-4000-8000-000000000a09"),
+        makeResultFrame({
+          uuid: "00000000-0000-4000-8000-000000000a0a",
+          result: "The auditor failed twice.",
+        }),
+      ]) {
+        yield* Queue.offer(harness.sdkMessages, frame);
+      }
+      yield* harness.awaitTerminal(2);
+      const resumed = subagentItems(resumeStart);
+      assert.isTrue(resumed.some((item) => item.status === "failed"));
+      assert.deepEqual([...new Set(resumed.map((item) => item.providerStepId))], ["resume-step"]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("drops the launch step when a subagent reopens without naming a new call", () =>
+    Effect.gen(function* () {
+      const TASK_ID = "task-stepless-reopen";
+      const TOOL_USE_ID = "toolu-stepless-reopen";
+      const harness = yield* makeWakeHarness;
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-claude-stepless-reopen"),
+          text: "Audit in the background.",
+          attachments: [],
+        }),
+      );
+      const subagentItems = (from: number) =>
+        harness.events
+          .slice(from)
+          .flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "subagent"
+              ? [event.turnItem]
+              : [],
+          );
+      const failedNotification = (uuid: string) =>
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_notification",
+          task_id: TASK_ID,
+          tool_use_id: TOOL_USE_ID,
+          status: "failed",
+          output_file: "/tmp/task-stepless-reopen.output",
+          summary: "repo_capacity_full",
+          uuid,
+          session_id: WAKE_NATIVE_SESSION,
+        });
+      for (const frame of [
+        claudeSdkFrame({
+          type: "assistant",
+          uuid: "00000000-0000-4000-8000-000000000b01",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            id: "launch-step",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [
+              {
+                type: "tool_use",
+                id: TOOL_USE_ID,
+                name: "Agent",
+                input: { prompt: "Audit the last five commits.", run_in_background: true },
+              },
+            ],
+          },
+        }),
+        makeSubagentTaskStartedFrame({
+          taskId: TASK_ID,
+          toolUseId: TOOL_USE_ID,
+          uuid: "00000000-0000-4000-8000-000000000b02",
+        }),
+        claudeSdkFrame({
+          type: "user",
+          uuid: "00000000-0000-4000-8000-000000000b03",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: TOOL_USE_ID,
+                content: "Async agent launched successfully.",
+              },
+            ],
+          },
+        }),
+        failedNotification("00000000-0000-4000-8000-000000000b04"),
+      ]) {
+        yield* harness.offerAndWait(frame);
+      }
+      yield* harness.until(() => subagentItems(0).some((item) => item.status === "failed"));
+      assert.deepEqual(
+        [...new Set(subagentItems(0).map((item) => item.providerStepId))],
+        ["launch-step"],
+      );
+
+      // This reopen names no call, so no step is known; the launch step stays in this turn's map.
+      const reopenStart = harness.events.length;
+      for (const frame of [
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_started",
+          task_id: TASK_ID,
+          description: "Audit recent commits",
+          is_backgrounded: true,
+          task_type: "local_agent",
+          uuid: "00000000-0000-4000-8000-000000000b05",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_progress",
+          task_id: TASK_ID,
+          tool_use_id: TOOL_USE_ID,
+          description: "Retrying",
+          uuid: "00000000-0000-4000-8000-000000000b06",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+        failedNotification("00000000-0000-4000-8000-000000000b07"),
+      ]) {
+        yield* harness.offerAndWait(frame);
+      }
+      yield* harness.until(() =>
+        subagentItems(reopenStart).some((item) => item.status === "failed"),
+      );
+      yield* Queue.offer(
+        harness.sdkMessages,
+        makeResultFrame({
+          uuid: "00000000-0000-4000-8000-000000000b08",
+          result: "The auditor failed twice.",
+        }),
+      );
+      yield* harness.awaitTerminal(1);
+      const reopened = subagentItems(reopenStart);
+      assert.isNotEmpty(reopened);
+      assert.deepEqual([...new Set(reopened.map((item) => item.providerStepId))], [undefined]);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

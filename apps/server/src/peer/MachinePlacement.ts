@@ -34,17 +34,17 @@ import type * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type * as PeerForwarding from "./PeerForwarding.ts";
 import type * as PeerLinks from "./PeerLinks.ts";
+import { isLandingOrCheckCommand, isNonImplementationThread } from "./ThreadIntent.ts";
 
 const GIB = 1024 ** 3;
 const CHECK_SLOT_MEMORY_GIB = 6;
-const LANDING_OR_CHECK_COMMAND_PATTERN = /landing-turn\.cjs|check:changed/i;
-const READ_ONLY_THREAD_TAGS: ReadonlySet<string> = new Set([
-  "plan",
-  "review",
-  "research",
-  "design",
-]);
 const PEER_PLACEMENT_PROBE_TIMEOUT = Duration.seconds(5);
+/** Implementation children that share their landing chat's repo slot; the next one takes its own. */
+export const LANDING_UNIT_SHARED_CHILDREN = 3;
+// Bounds the walk up delegated-child links; real delegation chains are one or two deep.
+const LANDING_UNIT_MAX_DEPTH = 8;
+// `land`, `land-rebased` and `push` each push to main under the landing turn.
+const LAND_COMMAND_PATTERN = /landing-turn\.cjs\s+(?:land|land-rebased|push)(?=[\s;&|)]|$)/i;
 
 export interface MachinePlacementCandidate {
   readonly environmentId: EnvironmentId | "local";
@@ -64,8 +64,11 @@ export interface ReadLocalCapacityDeps {
     >
   >;
   readonly projects: Pick<ProjectService.ProjectService["Service"], "getWithRepositoryIdentity">;
-  /** Left out of the per-repository counts: a thread about to be woken is the slot it asks for. */
-  readonly excludeThreadId?: ThreadId | undefined;
+  /**
+   * A thread about to be woken. It stays out of the per-repository counts, and `wakeSlots` says
+   * how many slots waking it adds: none when it shares the slot of a landing unit already counted.
+   */
+  readonly wakeThreadId?: ThreadId | undefined;
 }
 
 export interface ResolveAutomaticPlacementInput {
@@ -100,10 +103,6 @@ const fallbackOnNonInterrupt = <A, E, R>(
     Effect.catchDefect(() => Effect.sync(fallback)),
   );
 
-function isLandingOrCheckCommand(command: string): boolean {
-  return LANDING_OR_CHECK_COMMAND_PATTERN.test(command);
-}
-
 function computeCheckSlots(cpuCores: number, availableMemoryBytes: number | null): number {
   const cpuBudget = Math.floor(Math.max(0, cpuCores) / 2);
   const memoryBudget =
@@ -118,14 +117,6 @@ function effectiveLoadPressure(capacity: OrchestratorMcpMachineCapacity): number
     (capacity.activeThreads + capacity.activeLandingCommands) / Math.max(1, capacity.checkSlots) +
     capacity.loadPerCore
   );
-}
-
-export function isNonImplementationThread(
-  thread: Pick<OrchestrationV2AppThread, "interactionMode" | "reviewAssignment" | "tags">,
-): boolean {
-  if (thread.interactionMode === "plan") return true;
-  if (thread.reviewAssignment !== undefined) return true;
-  return thread.tags?.some((tag) => READ_ONLY_THREAD_TAGS.has(tag.trim().toLowerCase())) === true;
 }
 
 function finiteNonNegativeOrZero(value: number | undefined): number {
@@ -152,147 +143,299 @@ function readOsFallbackHostMetrics(platform: NodeJS.Platform): {
   };
 }
 
+type LandingUnitThread = Pick<
+  OrchestrationV2AppThread,
+  | "id"
+  | "projectId"
+  | "archivedAt"
+  | "deletedAt"
+  | "lineage"
+  | "interactionMode"
+  | "reviewAssignment"
+  | "tags"
+>;
+
+/** A live implementation thread, which takes or shares a repo slot. */
+export function isLiveImplementationThread(
+  thread: Pick<
+    LandingUnitThread,
+    "archivedAt" | "deletedAt" | "interactionMode" | "reviewAssignment" | "tags"
+  >,
+): boolean {
+  return (
+    thread.archivedAt == null && thread.deletedAt == null && !isNonImplementationThread(thread)
+  );
+}
+
+/**
+ * Whether a command pushes to main under its landing turn. Narrower than
+ * `isLandingOrCheckCommand`: a unit's children still run check:changed before they commit.
+ */
+function isLandCommand(command: string): boolean {
+  // Quotes, escapes and line continuations split words without changing what runs.
+  return LAND_COMMAND_PATTERN.test(command.replace(/\\\r?\n/g, " ").replace(/['"\\]/g, ""));
+}
+
+/**
+ * The landing chat whose repo slot an implementation thread shares: the topmost live
+ * implementation thread of the same project up its delegated-child (`subagent`) links, or `null`
+ * when the thread is no such child and heads its own unit. Remote children (`delegatedFrom`) head
+ * their own, since their parent's slot is counted on its own machine.
+ */
+export const landingUnitHead = Effect.fn("MachinePlacement.landingUnitHead")(function* (
+  thread: LandingUnitThread,
+  getThread: (threadId: ThreadId) => Effect.Effect<LandingUnitThread | null>,
+): Effect.fn.Return<ThreadId | null> {
+  let head = thread;
+  for (let depth = 0; depth < LANDING_UNIT_MAX_DEPTH; depth++) {
+    const parentThreadId = head.lineage?.parentThreadId;
+    if (head.lineage?.relationshipToParent !== "subagent" || parentThreadId == null) break;
+    const parent = yield* getThread(parentThreadId);
+    if (
+      parent === null ||
+      parent.projectId !== thread.projectId ||
+      !isLiveImplementationThread(parent)
+    ) {
+      break;
+    }
+    head = parent;
+  }
+  return head === thread ? null : head.id;
+});
+
+/**
+ * Why a thread may not run a command that takes main's landing turn, or `undefined` when it may.
+ * Only a landing unit's head lands; its children commit and the head lands their work.
+ */
+export const landingTurnRefusal = Effect.fn("MachinePlacement.landingTurnRefusal")(function* (
+  thread: LandingUnitThread,
+  command: string,
+  getThread: (threadId: ThreadId) => Effect.Effect<LandingUnitThread | null>,
+): Effect.fn.Return<string | undefined> {
+  if (!isLandCommand(command) || !isLiveImplementationThread(thread)) return undefined;
+  const head = yield* landingUnitHead(thread, getThread);
+  if (head === null) return undefined;
+  return `This chat belongs to the landing unit of its landing chat (${head}), so it only commits: commit your work on its branch and report the commit; the landing chat lands it on main.`;
+});
+
+/**
+ * Repo slots a set of counted implementation threads takes: one per landing unit, plus one for
+ * each child beyond the {@link LANDING_UNIT_SHARED_CHILDREN} that share it.
+ */
+function landingUnitSlots(childrenByHead: ReadonlyMap<ThreadId, number>): number {
+  let slots = 0;
+  for (const children of childrenByHead.values()) {
+    slots += 1 + Math.max(0, children - LANDING_UNIT_SHARED_CHILDREN);
+  }
+  return slots;
+}
+
+export interface LocalCapacityWithUnits {
+  readonly capacity: OrchestratorMcpMachineCapacity;
+  /** Each counted landing unit on this machine by its landing chat, with its counted children; kept off the wire. */
+  readonly unitChildrenByHead: ReadonlyMap<ThreadId, number>;
+  /** Repository slots waking `wakeThreadId` adds; 0 when no thread is being woken. */
+  readonly wakeSlots: number;
+}
+
 /**
  * Samples live local host load, memory shortage, active/landing thread counts,
  * and per-repository implementation concurrency for `orchestrator_capabilities`
  * and automatic peer placement.
  */
-export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")(function* (
-  deps: ReadLocalCapacityDeps,
-): Effect.fn.Return<OrchestratorMcpMachineCapacity> {
-  const platform = yield* HostProcess.Platform;
+export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalCapacityWithUnits")(
+  function* (deps: ReadLocalCapacityDeps): Effect.fn.Return<LocalCapacityWithUnits> {
+    const platform = yield* HostProcess.Platform;
 
-  const readHostMetrics = Option.isSome(deps.hostResources)
-    ? fallbackOnNonInterrupt(
-        deps.hostResources.value.read.pipe(
-          Effect.map((snapshot) => ({
-            loadAverage1m:
-              snapshot.loadAverage == null ? 0 : finiteNonNegativeOrZero(snapshot.loadAverage[0]),
-            cpuCores: Number.isFinite(snapshot.cpuCount)
-              ? Math.max(0, Math.floor(snapshot.cpuCount))
-              : 0,
-            availableMemoryBytes: finiteNonNegativeOrNull(snapshot.availableMemoryBytes),
-            totalMemoryBytes: finiteNonNegativeOrNull(snapshot.totalMemoryBytes),
-          })),
-        ),
-        () => readOsFallbackHostMetrics(platform),
-      )
-    : Effect.sync(() => readOsFallbackHostMetrics(platform));
-
-  const readShortage = fallbackOnNonInterrupt(deps.memoryAdmission.shortage, () => null);
-
-  const readProjectionCounts = Effect.gen(function* () {
-    let activeThreads = 0;
-    let activeLandingCommands = 0;
-    const activeImplementationThreadsByRepo: Record<string, number> = {};
-
-    if (Option.isNone(deps.projections)) {
-      return { activeThreads, activeLandingCommands, activeImplementationThreadsByRepo };
-    }
-
-    const store = deps.projections.value;
-    const [activeWorkspaces, openCommands, awaitingWake] = yield* Effect.all(
-      [
-        fallbackOnNonInterrupt(store.getActiveTurnWorkspaces(), () => []),
-        fallbackOnNonInterrupt(store.getOpenCommandTasks, () => []),
-        fallbackOnNonInterrupt(store.getWorktreeThreadsAwaitingWake(), () => []),
-      ],
-      { concurrency: "unbounded" },
-    );
-
-    const landingCommands = openCommands.filter(
-      (task) => task.threadClosed === null && isLandingOrCheckCommand(task.command),
-    );
-    activeLandingCommands = landingCommands.length;
-
-    const activeThreadIds = new Set<ThreadId>();
-    for (const workspace of activeWorkspaces) {
-      activeThreadIds.add(workspace.threadId);
-    }
-    for (const command of landingCommands) {
-      activeThreadIds.add(command.parentThreadId);
-    }
-    // Idle between turns, these hold their repository slot but add no host load.
-    const countedThreadIds = new Set(activeThreadIds);
-    for (const thread of awaitingWake) {
-      countedThreadIds.add(thread.threadId);
-    }
-
-    if (countedThreadIds.size > 0) {
-      const threadEntries = yield* Effect.forEach(
-        [...countedThreadIds],
-        (threadId) =>
-          fallbackOnNonInterrupt(store.getThread(threadId), () => null).pipe(
-            Effect.map((thread) => ({ threadId, thread })),
+    const readHostMetrics = Option.isSome(deps.hostResources)
+      ? fallbackOnNonInterrupt(
+          deps.hostResources.value.read.pipe(
+            Effect.map((snapshot) => ({
+              loadAverage1m:
+                snapshot.loadAverage == null ? 0 : finiteNonNegativeOrZero(snapshot.loadAverage[0]),
+              cpuCores: Number.isFinite(snapshot.cpuCount)
+                ? Math.max(0, Math.floor(snapshot.cpuCount))
+                : 0,
+              availableMemoryBytes: finiteNonNegativeOrNull(snapshot.availableMemoryBytes),
+              totalMemoryBytes: finiteNonNegativeOrNull(snapshot.totalMemoryBytes),
+            })),
           ),
+          () => readOsFallbackHostMetrics(platform),
+        )
+      : Effect.sync(() => readOsFallbackHostMetrics(platform));
+
+    const readShortage = fallbackOnNonInterrupt(deps.memoryAdmission.shortage, () => null);
+
+    const readProjectionCounts = Effect.gen(function* () {
+      let activeThreads = 0;
+      let activeLandingCommands = 0;
+      const activeImplementationThreadsByRepo: Record<string, number> = {};
+      const unitChildrenByHead = new Map<ThreadId, number>();
+
+      if (Option.isNone(deps.projections)) {
+        return {
+          activeThreads,
+          activeLandingCommands,
+          activeImplementationThreadsByRepo,
+          unitChildrenByHead,
+          wakeSlots: deps.wakeThreadId === undefined ? 0 : 1,
+        };
+      }
+
+      const store = deps.projections.value;
+      const [activeWorkspaces, openCommands, awaitingWake] = yield* Effect.all(
+        [
+          fallbackOnNonInterrupt(store.getActiveTurnWorkspaces(), () => []),
+          fallbackOnNonInterrupt(store.getOpenCommandTasks, () => []),
+          fallbackOnNonInterrupt(store.getWorktreeThreadsAwaitingWake(), () => []),
+        ],
         { concurrency: "unbounded" },
       );
 
-      // getActiveTurnWorkspaces intentionally includes archived threads; count only live ones.
-      const liveThreads = threadEntries.filter(
-        (
-          entry,
-        ): entry is { readonly threadId: ThreadId; readonly thread: OrchestrationV2AppThread } =>
-          entry.thread != null && entry.thread.archivedAt == null,
+      const landingCommands = openCommands.filter(
+        (task) => task.threadClosed === null && isLandingOrCheckCommand(task.command),
       );
-      activeThreads = liveThreads.filter(({ threadId }) => activeThreadIds.has(threadId)).length;
+      activeLandingCommands = landingCommands.length;
 
-      const implementationCountByProject = new Map<ProjectId, number>();
-      for (const { threadId, thread } of liveThreads) {
-        if (threadId === deps.excludeThreadId || isNonImplementationThread(thread)) {
-          continue;
-        }
-        implementationCountByProject.set(
-          thread.projectId,
-          (implementationCountByProject.get(thread.projectId) ?? 0) + 1,
-        );
+      const activeThreadIds = new Set<ThreadId>();
+      for (const workspace of activeWorkspaces) {
+        activeThreadIds.add(workspace.threadId);
       }
+      const landingThreadIds = new Set(landingCommands.map((command) => command.parentThreadId));
+      for (const threadId of landingThreadIds) {
+        activeThreadIds.add(threadId);
+      }
+      // Idle between turns, these hold their repository slot but add no host load.
+      const countedThreadIds = new Set(activeThreadIds);
+      for (const thread of awaitingWake) {
+        countedThreadIds.add(thread.threadId);
+      }
+      if (deps.wakeThreadId !== undefined) countedThreadIds.add(deps.wakeThreadId);
+      let wakeSlots = 0;
 
-      if (implementationCountByProject.size > 0) {
-        const projectEntries = yield* Effect.forEach(
-          [...implementationCountByProject.entries()],
-          ([projectId, count]) =>
-            fallbackOnNonInterrupt(deps.projects.getWithRepositoryIdentity(projectId), () =>
-              Option.none(),
-            ).pipe(Effect.map((project) => ({ project, count }))),
+      if (countedThreadIds.size > 0) {
+        const threadEntries = yield* Effect.forEach(
+          [...countedThreadIds],
+          (threadId) =>
+            fallbackOnNonInterrupt(store.getThread(threadId), () => null).pipe(
+              Effect.map((thread) => ({ threadId, thread })),
+            ),
           { concurrency: "unbounded" },
         );
 
-        for (const { project, count } of projectEntries) {
-          if (Option.isNone(project) || project.value.repositoryIdentity == null) continue;
-          for (const key of repositoryKeysOf(project.value.repositoryIdentity)) {
-            activeImplementationThreadsByRepo[key] =
-              (activeImplementationThreadsByRepo[key] ?? 0) + count;
+        // getActiveTurnWorkspaces intentionally includes archived threads; count only live ones.
+        const liveThreads = threadEntries.filter(
+          (
+            entry,
+          ): entry is { readonly threadId: ThreadId; readonly thread: OrchestrationV2AppThread } =>
+            entry.thread != null &&
+            entry.thread.archivedAt == null &&
+            entry.thread.deletedAt == null,
+        );
+        activeThreads = liveThreads.filter(
+          ({ threadId }) => activeThreadIds.has(threadId) && threadId !== deps.wakeThreadId,
+        ).length;
+
+        const getThread = (threadId: ThreadId) =>
+          fallbackOnNonInterrupt(store.getThread(threadId), () => null);
+        const implementationThreads = yield* Effect.forEach(
+          // A thread switched to a passive intent mid-landing still lands, so it keeps its slot.
+          liveThreads.filter(
+            ({ threadId, thread }) =>
+              !isNonImplementationThread(thread) || landingThreadIds.has(threadId),
+          ),
+          ({ threadId, thread }) =>
+            landingUnitHead(thread, getThread).pipe(
+              Effect.map((head) => ({ threadId, thread, head })),
+            ),
+          { concurrency: "unbounded" },
+        );
+        const unitsByProject = new Map<ProjectId, Map<ThreadId, number>>();
+        const addToUnit = (threadId: ThreadId, projectId: ProjectId, head: ThreadId | null) => {
+          const units = unitsByProject.get(projectId) ?? new Map<ThreadId, number>();
+          unitsByProject.set(projectId, units);
+          const unit = head ?? threadId;
+          const children = (units.get(unit) ?? 0) + (head === null ? 0 : 1);
+          units.set(unit, children);
+          unitChildrenByHead.set(unit, children);
+        };
+        const woken = implementationThreads.find(({ threadId }) => threadId === deps.wakeThreadId);
+        for (const { threadId, thread, head } of implementationThreads) {
+          if (threadId !== deps.wakeThreadId) addToUnit(threadId, thread.projectId, head);
+        }
+        const implementationCountByProject = new Map<ProjectId, number>(
+          [...unitsByProject].map(([projectId, units]) => [projectId, landingUnitSlots(units)]),
+        );
+        // Counted after the others, so its slot is the difference it makes to its own unit.
+        if (woken !== undefined) {
+          addToUnit(woken.threadId, woken.thread.projectId, woken.head);
+          wakeSlots =
+            landingUnitSlots(unitsByProject.get(woken.thread.projectId) ?? new Map()) -
+            (implementationCountByProject.get(woken.thread.projectId) ?? 0);
+        }
+
+        if (implementationCountByProject.size > 0) {
+          const projectEntries = yield* Effect.forEach(
+            [...implementationCountByProject.entries()],
+            ([projectId, count]) =>
+              fallbackOnNonInterrupt(deps.projects.getWithRepositoryIdentity(projectId), () =>
+                Option.none(),
+              ).pipe(Effect.map((project) => ({ project, count }))),
+            { concurrency: "unbounded" },
+          );
+
+          for (const { project, count } of projectEntries) {
+            if (Option.isNone(project) || project.value.repositoryIdentity == null) continue;
+            for (const key of repositoryKeysOf(project.value.repositoryIdentity)) {
+              activeImplementationThreadsByRepo[key] =
+                (activeImplementationThreadsByRepo[key] ?? 0) + count;
+            }
           }
         }
       }
-    }
 
-    return { activeThreads, activeLandingCommands, activeImplementationThreadsByRepo };
-  });
+      return {
+        activeThreads,
+        activeLandingCommands,
+        activeImplementationThreadsByRepo,
+        unitChildrenByHead,
+        wakeSlots,
+      };
+    });
 
-  const [hostMetrics, shortage, projectionCounts] = yield* Effect.all(
-    [readHostMetrics, readShortage, readProjectionCounts],
-    { concurrency: "unbounded" },
-  );
+    const [hostMetrics, shortage, projectionCounts] = yield* Effect.all(
+      [readHostMetrics, readShortage, readProjectionCounts],
+      { concurrency: "unbounded" },
+    );
 
-  const checkSlots = computeCheckSlots(hostMetrics.cpuCores, hostMetrics.availableMemoryBytes);
-  const freeCheckSlots = Math.max(0, checkSlots - projectionCounts.activeLandingCommands);
-  const loadPerCore = hostMetrics.loadAverage1m / Math.max(1, hostMetrics.cpuCores);
+    const checkSlots = computeCheckSlots(hostMetrics.cpuCores, hostMetrics.availableMemoryBytes);
+    const freeCheckSlots = Math.max(0, checkSlots - projectionCounts.activeLandingCommands);
+    const loadPerCore = hostMetrics.loadAverage1m / Math.max(1, hostMetrics.cpuCores);
 
-  return {
-    loadAverage1m: hostMetrics.loadAverage1m,
-    cpuCores: hostMetrics.cpuCores,
-    loadPerCore,
-    activeThreads: projectionCounts.activeThreads,
-    activeLandingCommands: projectionCounts.activeLandingCommands,
-    checkSlots,
-    freeCheckSlots,
-    availableMemoryBytes: hostMetrics.availableMemoryBytes,
-    totalMemoryBytes: hostMetrics.totalMemoryBytes,
-    memoryShort: shortage !== null,
-    activeImplementationThreadsByRepo: projectionCounts.activeImplementationThreadsByRepo,
-  };
+    return {
+      capacity: {
+        loadAverage1m: hostMetrics.loadAverage1m,
+        cpuCores: hostMetrics.cpuCores,
+        loadPerCore,
+        activeThreads: projectionCounts.activeThreads,
+        activeLandingCommands: projectionCounts.activeLandingCommands,
+        checkSlots,
+        freeCheckSlots,
+        availableMemoryBytes: hostMetrics.availableMemoryBytes,
+        totalMemoryBytes: hostMetrics.totalMemoryBytes,
+        memoryShort: shortage !== null,
+        activeImplementationThreadsByRepo: projectionCounts.activeImplementationThreadsByRepo,
+      },
+      unitChildrenByHead: projectionCounts.unitChildrenByHead,
+      wakeSlots: projectionCounts.wakeSlots,
+    };
+  },
+);
+
+export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")(function* (
+  deps: ReadLocalCapacityDeps,
+): Effect.fn.Return<OrchestratorMcpMachineCapacity> {
+  return (yield* readLocalCapacityWithUnits(deps)).capacity;
 });
 
 /** Orders candidates least-loaded first: healthy memory, free check slots, lower load pressure, then local/lexicographical tie-break. */

@@ -35,6 +35,7 @@ import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type OrchestrationV2AppThread,
   OrchestrationV2Command,
+  type ThreadAutoSettledReason,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ContextSourcePoint,
   type OrchestrationV2ContextTransfer,
@@ -73,6 +74,7 @@ import {
   repositoryRewindCheckpoint,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { isPassiveThreadIntentTag } from "@t3tools/contracts/repoCap";
 import {
   isRuntimeModeAbove,
   ProviderInteractionMode,
@@ -158,9 +160,11 @@ import * as Stream from "effect/Stream";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
   isDrainingRef,
+  type StartedBy,
   tryAdmitStartRef,
   UpdateDrain,
   watchDrainingRef,
+  watchHoldingPeopleRef,
 } from "../cloud/updateDrain.ts";
 import { nextScheduledRunAt } from "../scheduledTasks/Schedule.ts";
 
@@ -1429,6 +1433,27 @@ function guestRunRestriction(
     ? { readOnlyGuestShare: true }
     : {};
 }
+
+// A person waits on the message they typed, so an automatic update's hours-long drain lets it start.
+const drainStartedBy = (
+  message: Pick<
+    OrchestrationV2ConversationMessage,
+    "createdBy" | "creationSource" | "scheduledTaskId"
+  >,
+): StartedBy => (typedByPersonInClient(message) ? "person" : "automatic");
+
+// Queue commands stay automatic: agents send them too, and a queued person's message is admitted
+// by its author when it starts.
+const commandStartedBy = (command: OrchestrationV2ServerCommand): StartedBy => {
+  switch (command.type) {
+    case "message.dispatch":
+      return drainStartedBy(command);
+    case "prepared-run.retry":
+      return command.automatic === true ? "automatic" : "person";
+    default:
+      return "automatic";
+  }
+};
 
 const sameKnownDemand = (left: string | null | undefined, right: string | null | undefined) =>
   left != null && left === right;
@@ -3303,10 +3328,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (storedQueuedRun === undefined) {
         return;
       }
-      if (!(yield* tryAdmitStartRef(updateDrain))) {
-        const storedMessage = projection.messages.find(
-          (candidate) => candidate.id === storedQueuedRun.userMessageId,
-        );
+      const storedMessage = projection.messages.find(
+        (candidate) => candidate.id === storedQueuedRun.userMessageId,
+      );
+      if (
+        !(yield* tryAdmitStartRef(
+          updateDrain,
+          storedMessage === undefined ? "automatic" : drainStartedBy(storedMessage),
+        ))
+      ) {
         if (storedMessage === undefined || !isBufferedProviderNotification(storedMessage)) {
           if (
             storedQueuedRun.queueHeld !== true &&
@@ -5235,6 +5265,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.delegatedFrom !== undefined
         ? {}
         : { launchedFrom: command.launchedFrom }),
+      ...(command.repoCapBypass === undefined ? {} : { repoCapBypass: command.repoCapBypass }),
       lineage: {
         parentThreadId: null,
         relationshipToParent: null,
@@ -5698,7 +5729,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     >,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
-    options?: { readonly cascadeSideChat?: boolean },
+    options?: {
+      readonly cascadeSideChat?: boolean;
+      readonly autoSettledReason?: ThreadAutoSettledReason;
+    },
   ) {
     const thread = yield* projectionStore.getThread(command.threadId).pipe(
       Effect.mapError(
@@ -6340,6 +6374,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             limitRecovery: thread.limitRecovery
               ? { ...thread.limitRecovery, autoResume: false, snooze: false }
               : thread.limitRecovery,
+            settledReason: alreadySettled
+              ? thread.settledReason
+              : (options?.autoSettledReason ?? command.settledReason ?? "user"),
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
             unsettledAt: null,
             pinnedAt: null,
@@ -6364,6 +6401,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : restoredUnsettledAt === undefined
                 ? now
                 : restoredUnsettledAt,
+            settledReason: null,
             updatedAt: alreadyPinnedActive ? thread.updatedAt : now,
           };
         }
@@ -6411,6 +6449,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               thread.settledOverride === "settled" ? "active" : thread.settledOverride,
             settledAt: thread.settledOverride === "settled" ? null : thread.settledAt,
             ...(thread.settledOverride === "settled" ? { unsettledAt: now } : {}),
+            settledReason: thread.settledOverride === "settled" ? null : thread.settledReason,
             snoozedUntil: null,
             snoozedAt: null,
             lastSnoozeWakeAt: thread.snoozedUntil == null ? thread.lastSnoozeWakeAt : now,
@@ -6497,7 +6536,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(command.title === undefined ? {} : { title: command.title, titleRenamed: true }),
             ...(command.branch === undefined ? {} : { branch: command.branch }),
             ...(command.worktreePath === undefined ? {} : { worktreePath: command.worktreePath }),
-            ...(command.finalReview === undefined ? {} : { finalReview: command.finalReview }),
             ...(command.linkedPullRequest === undefined
               ? {}
               : {
@@ -8748,6 +8786,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...updated.thread,
           settledOverride: queued.length === 0 ? "settled" : null,
           settledAt: queued.length === 0 ? now : null,
+          // Only a scheduled chat's recovery is skipped, so it settles as a finished agent-started chat.
+          settledReason: queued.length === 0 ? "agent_started_complete" : null,
           unsettledAt: null,
           pinnedAt: null,
           pinOrderKey: null,
@@ -9110,6 +9150,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...projection.thread,
         settledOverride: null,
         settledAt: null,
+        settledReason: null,
         unsettledAt:
           projection.thread.settledOverride === "active"
             ? (projection.thread.unsettledAt ?? null)
@@ -11927,10 +11968,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         createdBy: command.createdBy,
         creationSource: command.creationSource,
       });
+      // The child's intent is its own, never the parent's.
+      const inheritedTags = baseChildThread.tags?.filter((tag) => !isPassiveThreadIntentTag(tag));
       const mergedTags =
         command.tags === undefined || command.tags.length === 0
-          ? baseChildThread.tags
-          : [...new Set([...(baseChildThread.tags ?? []), ...command.tags])];
+          ? inheritedTags
+          : [...new Set([...(inheritedTags ?? []), ...command.tags])];
       const childThread: OrchestrationV2AppThread = {
         ...baseChildThread,
         runtimeMode: command.runtimeMode,
@@ -11941,6 +11984,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.reviewAssignment === undefined
           ? {}
           : { reviewAssignment: command.reviewAssignment }),
+        ...(command.repoCapBypass === undefined ? {} : { repoCapBypass: command.repoCapBypass }),
       };
       // Matches latestActiveRun in withSenderDemand; the rare stale-credential case is accepted so multi-demand threads stay attributed.
       const childDemand = parentRun.demandId ?? null;
@@ -13899,7 +13943,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const dispatchRuntimeRequestRespond = Effect.fn("Orchestrator.dispatchRuntimeRequestRespond")(
     function* (
-      command: Extract<OrchestrationV2Command, { readonly type: "runtime-request.respond" }>,
+      command: Extract<OrchestrationV2ServerCommand, { readonly type: "runtime-request.respond" }>,
       events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
       effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
       // The server's own replies show as T3.CodeShip's, not the person's.
@@ -14081,6 +14125,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.decision === undefined ? {} : { decision: command.decision }),
         ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
         ...(answers === undefined ? {} : { answers }),
+        ...(answers !== undefined && command.answeredByAgent
+          ? { answeredByAgent: true as const }
+          : {}),
       };
       const emitEvent = emit(events, command);
       const requestNode = context.node;
@@ -14985,7 +15032,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const dispatchQueuedRunEdit = Effect.fn("Orchestrator.dispatchQueuedRunEdit")(function* (
-    command: Extract<OrchestrationV2Command, { readonly type: "queued-run.edit" }>,
+    command: Extract<OrchestrationV2ServerCommand, { readonly type: "queued-run.edit" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
@@ -15091,6 +15138,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const editedAttachments =
       command.attachments === undefined ? {} : { attachments: command.attachments };
     const { followsThreadSelection: _followsThreadSelection, ...pinnedMessage } = queuedMessage;
+    const editor = command.editedBy ?? {};
     yield* emitEvent({
       type: "message.updated",
       threadId: command.threadId,
@@ -15103,6 +15151,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         text: command.text,
         ...editedAttachments,
         ...(command.context ? { context: command.context } : {}),
+        ...editor,
         updatedAt: now,
       }),
     });
@@ -15119,6 +15168,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           text: command.text,
           ...editedAttachments,
           ...(command.context ? { context: command.context } : {}),
+          ...editor,
           updatedAt: now,
         }),
       });
@@ -19048,6 +19098,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           events,
           effects,
+          { autoSettledReason: command.settledReason },
         );
         break;
       }
@@ -19636,7 +19687,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const committedOrResult = yield* Effect.scoped(
       Effect.gen(function* () {
-        const admitted = yield* tryAdmitStartRef(updateDrain);
+        const admitted = yield* tryAdmitStartRef(updateDrain, commandStartedBy(command));
         const decision = yield* dispatchOnce(command, sideChatIds).pipe(
           Effect.provideService(UpdateDrainAdmission, admitted),
           Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
@@ -19819,9 +19870,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     ...(command.parentResultAt === undefined
                       ? {}
                       : { parentResultAt: command.parentResultAt }),
-                    ...(command.agentStarted === undefined
-                      ? {}
-                      : { agentStarted: command.agentStarted }),
+                    ...(command.settledReason === "agent_started_complete"
+                      ? { agentStarted: true as const }
+                      : {}),
                   },
                 }
               : {}),
@@ -20375,6 +20426,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.asVoid,
         Effect.catchCause((cause) =>
           Effect.logWarning("Failed to release work held by update drain", { cause }),
+        ),
+      ),
+    ),
+    Effect.forkScoped,
+  );
+  // A manual drain can end inside an automatic one, which still holds automatic starts only.
+  yield* watchHoldingPeopleRef(updateDrain).pipe(
+    Stream.zipWithPrevious,
+    Stream.filter(([previous, current]) => Option.isSome(previous) && previous.value && !current),
+    Stream.runForEach(() =>
+      Effect.gen(function* () {
+        if (yield* isDrainingRef(updateDrain)) yield* resumeQueuedRuns;
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to release people's messages held by update drain", { cause }),
         ),
       ),
     ),

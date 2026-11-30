@@ -173,7 +173,7 @@ describe("scoped settings writes", () => {
     };
     const plan = planScopedSettingsPatch(named, [legacy], {
       defaultModelSelection: auto,
-      finalReviewByDefault: true,
+      snoozeLimitedThreads: true,
     });
     let held = legacy.serverConfig!.settings;
     await persistScopedSettingsPatch(
@@ -190,7 +190,7 @@ describe("scoped settings writes", () => {
       () => {},
     );
     expect(held.defaultModelSelection).toEqual(previous);
-    expect(held.finalReviewByDefault).toBe(true);
+    expect(held.snoozeLimitedThreads).toBe(true);
   });
   it("edits the effective machine policy without changing other machines' rules", () => {
     const custom = environment("Laptop", {
@@ -1161,12 +1161,12 @@ describe("settings saved for all machines", () => {
     const plan = planScopedSettingsPatch(
       scopeAll,
       everyone,
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       { origin: follower.environmentId },
     );
     expect(plan.share).toEqual({
       authority: follower.environmentId,
-      keys: ["finalReviewByDefault"],
+      keys: ["snoozeLimitedThreads"],
       stampedBy: "server",
     });
     // Only offline machines that are known to follow are told they will catch up.
@@ -1177,12 +1177,12 @@ describe("settings saved for all machines", () => {
     const plan = planScopedSettingsPatch(
       scopeAll,
       everyone,
-      { finalReviewByDefault: true, linkedEnvironmentsEnabled: true },
+      { snoozeLimitedThreads: true, linkedEnvironmentsEnabled: true },
       { origin: laptop.environmentId },
     );
     // A machine outside the group still gets the rest of the change.
     expect(plan.serverWrites.map(({ label, patch }) => ({ label, patch }))).toEqual([
-      { label: "Follower", patch: { finalReviewByDefault: true, linkedEnvironmentsEnabled: true } },
+      { label: "Follower", patch: { snoozeLimitedThreads: true, linkedEnvironmentsEnabled: true } },
       { label: "Laptop", patch: { linkedEnvironmentsEnabled: true } },
     ]);
     expect(plan.share?.authority).toBe(follower.environmentId);
@@ -1191,7 +1191,7 @@ describe("settings saved for all machines", () => {
     const bulk = planScopedSettingsPatch(
       resolveSettingsScope({}, [], noFollower),
       noFollower,
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       { origin: laptop.environmentId },
     );
     expect(bulk.share).toBeNull();
@@ -1207,7 +1207,7 @@ describe("settings saved for all machines", () => {
     const plan = planScopedSettingsPatch(
       resolveSettingsScope({}, [], [cpc, mac]),
       [cpc, mac],
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       { origin: cpc.environmentId },
     );
     expect(plan.serverWrites).toEqual([]);
@@ -1218,7 +1218,7 @@ describe("settings saved for all machines", () => {
 
   it.each([
     ["a setting that belongs to one machine", scopeAll, { linkedEnvironmentsEnabled: true }],
-    ["a write for one machine", named, { finalReviewByDefault: true }],
+    ["a write for one machine", named, { snoozeLimitedThreads: true }],
   ])("does not share %s", (_name, scope, patch) => {
     expect(
       planScopedSettingsPatch(scope, everyone, patch, { origin: laptop.environmentId }).share,
@@ -1227,7 +1227,7 @@ describe("settings saved for all machines", () => {
 
   it("has a connected follower save a change no machine is attributed to", () => {
     expect(
-      planScopedSettingsPatch(scopeAll, everyone, { finalReviewByDefault: true }).share?.authority,
+      planScopedSettingsPatch(scopeAll, everyone, { snoozeLimitedThreads: true }).share?.authority,
     ).toBe(follower.environmentId);
   });
 
@@ -1286,7 +1286,7 @@ describe("settings saved for all machines", () => {
     const plan = planScopedSettingsPatch(
       resolveSettingsScope({}, [], [older, follower]),
       [older, follower],
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       { origin: older.environmentId },
     );
     expect(plan.share).toMatchObject({ authority: follower.environmentId, stampedBy: "server" });
@@ -1297,7 +1297,7 @@ describe("settings saved for all machines", () => {
     const plan = planScopedSettingsPatch(
       resolveSettingsScope({}, [], [follower, older]),
       [follower, older],
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       { origin: follower.environmentId },
     );
     const update = vi.fn(
@@ -1311,7 +1311,7 @@ describe("settings saved for all machines", () => {
     expect(update.mock.calls.map(([request]) => request)).toEqual([
       {
         environmentId: older.environmentId,
-        input: { patch: { finalReviewByDefault: true }, share: STAMP },
+        input: { patch: { snoozeLimitedThreads: true }, share: STAMP },
       },
     ]);
     expect(failedEnvironments).toEqual([]);
@@ -1378,29 +1378,29 @@ describe("settings saved for all machines", () => {
     const plan = planScopedSettingsPatch(
       resolveSettingsScope({}, [], [first, second]),
       [first, second],
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       { origin: first.environmentId },
     );
     const undo = planScopedSettingsUndo(plan, {});
     expect(undo.share).toMatchObject({ authority: first.environmentId, stampedBy: "client" });
     expect(undo.serverWrites.map(({ label, patch }) => ({ label, patch }))).toEqual([
-      { label: "First", patch: { finalReviewByDefault: false } },
-      { label: "Second", patch: { finalReviewByDefault: false } },
+      { label: "First", patch: { snoozeLimitedThreads: false } },
+      { label: "Second", patch: { snoozeLimitedThreads: false } },
     ]);
   });
 
   it("sends no stamp for a write that is not shared", async () => {
-    const plan = planScopedSettingsPatch(named, [laptop, server], { finalReviewByDefault: true });
+    const plan = planScopedSettingsPatch(named, [laptop, server], { snoozeLimitedThreads: true });
     const persistServer = vi.fn(
       async (_request: { environmentId: EnvironmentId; input: unknown }) => ({
         _tag: "Success" as const,
-        value: { ...DEFAULT_SERVER_SETTINGS, finalReviewByDefault: true },
+        value: { ...DEFAULT_SERVER_SETTINGS, snoozeLimitedThreads: true },
       }),
     );
     await persistScopedSettingsPatch(plan, plainly(persistServer), vi.fn());
     expect(persistServer.mock.calls[0]?.[0]).toEqual({
       environmentId: server.environmentId,
-      input: { patch: { finalReviewByDefault: true } },
+      input: { patch: { snoozeLimitedThreads: true } },
     });
   });
 
@@ -1409,7 +1409,7 @@ describe("settings saved for all machines", () => {
     const plan = planScopedSettingsPatch(
       resolveSettingsScope({}, [], [follower, otherFollower]),
       [follower, otherFollower],
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       { origin: follower.environmentId },
     );
     const kept = { ...DEFAULT_SERVER_SETTINGS, followSharedSettings: true };
@@ -1417,7 +1417,7 @@ describe("settings saved for all machines", () => {
       plan,
       {
         update: vi.fn(savedAs(() => kept)),
-        share: vi.fn(stampedOver({ ...kept, finalReviewByDefault: false })),
+        share: vi.fn(stampedOver({ ...kept, snoozeLimitedThreads: false })),
       },
       vi.fn(),
     );
@@ -1434,7 +1434,7 @@ describe("settings saved for all machines", () => {
     const plan = planScopedSettingsPatch(
       resolveSettingsScope({}, [], [follower, otherFollower]),
       [follower, otherFollower],
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       { origin: follower.environmentId },
     );
     const update = vi.fn(savedAs(() => DEFAULT_SERVER_SETTINGS));
@@ -1464,44 +1464,44 @@ describe("settings saved for all machines", () => {
     const same = planScopedSettingsPatch(
       resolveSettingsScope({}, [], [follower, otherFollower]),
       [follower, otherFollower],
-      { finalReviewByDefault: true },
+      { snoozeLimitedThreads: true },
       { origin: follower.environmentId },
     );
     const sharedUndo = planScopedSettingsUndo(same, {});
     expect(sharedUndo.share).toMatchObject({ authority: follower.environmentId });
     expect(sharedUndo.serverWrites.map(({ label, patch }) => ({ label, patch }))).toEqual([
-      { label: "Follower", patch: { finalReviewByDefault: false } },
+      { label: "Follower", patch: { snoozeLimitedThreads: false } },
       { label: "Other", patch: {} },
     ]);
 
     const mixed = environment("Mixed", {
-      settings: { followSharedSettings: true, finalReviewByDefault: true },
+      settings: { followSharedSettings: true, snoozeLimitedThreads: true },
     });
     const different = planScopedSettingsPatch(
       resolveSettingsScope({}, [], [follower, mixed]),
       [follower, mixed],
-      { finalReviewByDefault: false },
+      { snoozeLimitedThreads: false },
       { origin: follower.environmentId },
     );
     const ownUndo = planScopedSettingsUndo(different, {});
     expect(ownUndo.share).toBeNull();
     // Each follower gets back what it held, including the shared key it took from the stamp.
     expect(ownUndo.serverWrites.map(({ label, patch }) => ({ label, patch }))).toEqual([
-      { label: "Follower", patch: { finalReviewByDefault: false } },
-      { label: "Mixed", patch: { finalReviewByDefault: true } },
+      { label: "Follower", patch: { snoozeLimitedThreads: false } },
+      { label: "Mixed", patch: { snoozeLimitedThreads: true } },
     ]);
   });
 
   it("sends a reset to every follower, and undoes it per machine when they held different values", () => {
     const changed = environment("Changed", {
-      settings: { followSharedSettings: true, finalReviewByDefault: true },
+      settings: { followSharedSettings: true, snoozeLimitedThreads: true },
     });
     // Already at the default, so the reset has nothing of its own for it.
     const atDefault = environment("At default", { settings: { followSharedSettings: true } });
     const reset = planPerEnvironmentSettingsPatch(
       resolveSettingsScope({}, [], [changed, atDefault]),
       [changed, atDefault],
-      new Map([[changed.environmentId, { finalReviewByDefault: false }]]),
+      new Map([[changed.environmentId, { snoozeLimitedThreads: false }]]),
       changed.environmentId,
     );
     expect(reset.share).not.toBeNull();
@@ -1509,8 +1509,8 @@ describe("settings saved for all machines", () => {
     const undo = planScopedSettingsUndo(reset, {});
     expect(undo.share).toBeNull();
     expect(undo.serverWrites.map(({ label, patch }) => ({ label, patch }))).toEqual([
-      { label: "Changed", patch: { finalReviewByDefault: true } },
-      { label: "At default", patch: { finalReviewByDefault: false } },
+      { label: "Changed", patch: { snoozeLimitedThreads: true } },
+      { label: "At default", patch: { snoozeLimitedThreads: false } },
     ]);
   });
 

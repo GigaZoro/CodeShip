@@ -130,6 +130,7 @@ import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2M
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
   ContextHandoffBackgroundWorkError,
+  isConfirmedPreSendOptionOrModelRejection,
   knownProviderFailureMessage,
   makeProviderFailure,
   promptNotSentFailure,
@@ -2662,6 +2663,161 @@ export const layer: Layer.Layer<
       const settleWithInitialUsageLimitOr = (fallback: Parameters<typeof settleStartFailure>[0]) =>
         settleStartFailure(failoverState.initialUsageLimitFailure ?? fallback);
 
+      const tryFailoverOnPreSendRejection = Effect.fn(
+        "ProviderTurnStartService.tryFailoverOnPreSendRejection",
+      )(function* (failoverInput: {
+        readonly error: unknown;
+        readonly detachPreviousSession: boolean;
+      }) {
+        // Only fresh Auto launches retry on confirmed pre-send option/model rejections;
+        // manual named efforts stay binding and ambiguous sends never risk duplicate execution.
+        if (activeRun.modelSelection.autoAccount !== true) return false;
+        const hasPriorConversation =
+          providerThread.nativeThreadRef !== null ||
+          projection.runs.some((source) => source.ordinal < run.ordinal);
+        if (hasPriorConversation) return false;
+        if (!isConfirmedPreSendOptionOrModelRejection(failoverInput.error)) return false;
+        if (Option.isNone(accountRouting)) return false;
+        if (failoverState.failoverRetries >= MAX_IN_RUN_USAGE_LIMIT_FAILOVERS) return false;
+        if (!(yield* isCurrentAttemptInStatus("starting"))) return false;
+
+        failoverState.triedInstanceIds.add(activeRun.providerInstanceId);
+        yield* Effect.suspend(() =>
+          accountRouting.value.reconcileAutoLaunch === undefined
+            ? Effect.void
+            : accountRouting.value.reconcileAutoLaunch({
+                runId: run.id,
+                threadId: projection.thread.id,
+                outcome: "superseded_failover",
+              }),
+        ).pipe(Effect.ignoreCause);
+        const failoverLaunchId = `presend-failover:${run.id}:${failoverState.failoverRetries + 1}`;
+        const route = yield* Effect.suspend(() =>
+          accountRouting.value.failoverLaunch({
+            selection: activeRun.modelSelection,
+            projectId: projection.thread.projectId,
+            requesterThreadId: projection.thread.id,
+            background: true,
+            excludedInstanceIds: [...failoverState.triedInstanceIds],
+            discoverMcpSignIns: false,
+            launchId: failoverLaunchId,
+          }),
+        ).pipe(
+          catchNonInterrupt((cause) =>
+            Effect.logWarning("orchestration-v2.provider-turn-start.presend-auto-failover-failed", {
+              threadId: projection.thread.id,
+              runId: run.id,
+              cause,
+            }).pipe(Effect.as({ selection: activeRun.modelSelection, failover: null })),
+          ),
+        );
+
+        const candidate = route.selection;
+        if (
+          candidate.instanceId === activeRun.providerInstanceId ||
+          failoverState.triedInstanceIds.has(candidate.instanceId)
+        ) {
+          return false;
+        }
+
+        const targetMetadata = Option.getOrUndefined(
+          yield* getAdapterMetadata(candidate.instanceId),
+        );
+        const supportsMultipleThreads =
+          targetMetadata?.capabilities.sessions.supportsMultipleProviderThreadsPerSession === true;
+        const nextProviderSessionId = supportsMultipleThreads
+          ? idAllocator.derive.providerSession({ providerInstanceId: candidate.instanceId })
+          : yield* idAllocator.allocate
+              .providerSession({
+                providerInstanceId: candidate.instanceId,
+                threadId: projection.thread.id,
+              })
+              .pipe(Effect.orElseSucceed(() => activeProviderSessionId));
+
+        const nowFailover = yield* DateTime.now;
+        const targetDriver = targetMetadata?.driver ?? activeProviderThread.driver;
+        const nextProviderThread: OrchestrationV2ProviderThread = {
+          id: idAllocator.derive.providerThread({
+            driver: targetDriver,
+            nativeThreadId: `pending:${run.id}:presend-auto:${candidate.instanceId}`,
+          }),
+          driver: targetDriver,
+          providerInstanceId: candidate.instanceId,
+          providerSessionId: nextProviderSessionId,
+          appThreadId: projection.thread.id,
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "not_loaded",
+          firstRunOrdinal: run.ordinal,
+          lastRunOrdinal: run.ordinal,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: nowFailover,
+          updatedAt: nowFailover,
+        };
+        const nextModelSelection: OrchestrationV2Run["modelSelection"] = {
+          ...candidate,
+          autoAccount: true,
+        };
+        const nextRun: OrchestrationV2Run = {
+          ...run,
+          providerInstanceId: candidate.instanceId,
+          providerThreadId: nextProviderThread.id,
+          modelSelection: nextModelSelection,
+        };
+        const nextPolicy = yield* runtimePolicy
+          .resolve({
+            thread: {
+              ...basePolicyThread,
+              providerInstanceId: candidate.instanceId,
+              modelSelection: nextModelSelection,
+            },
+            modelSelection: nextModelSelection,
+            run: nextRun,
+          })
+          .pipe(Effect.result);
+        if (nextPolicy._tag === "Failure") {
+          failoverState.triedInstanceIds.add(candidate.instanceId);
+          return false;
+        }
+
+        if (failoverInput.detachPreviousSession) {
+          const previousSessionId = activeProviderSessionId;
+          if (openedAlternateSessionId === previousSessionId) {
+            openedAlternateSessionId = null;
+          }
+          yield* detachSupersededSession(
+            previousSessionId,
+            `Switched fresh Auto target after confirmed pre-send rejection on ${activeRun.providerInstanceId}.`,
+          );
+        }
+
+        const failedFrom = activeRun.providerInstanceId;
+        failoverState.triedInstanceIds.add(candidate.instanceId);
+        failoverState.failoverRetries += 1;
+        activeRun = nextRun;
+        activeAttempt = {
+          ...attempt,
+          providerInstanceId: candidate.instanceId,
+          providerThreadId: nextProviderThread.id,
+        };
+        activeProviderSessionId = nextProviderSessionId;
+        activeProviderThread = nextProviderThread;
+        activeRuntimePolicy = nextPolicy.success;
+        activeCanResumeNatively = false;
+
+        yield* Effect.logInfo("orchestration-v2.provider-turn-start.presend-auto-failover", {
+          threadId: projection.thread.id,
+          runId: run.id,
+          fromProviderInstanceId: failedFrom,
+          toProviderInstanceId: candidate.instanceId,
+          model: candidate.model,
+          attempt: failoverState.failoverRetries,
+        });
+        return true;
+      });
+
       const startAttempt = Effect.fn("ProviderTurnStartService.startAttempt")(function* () {
         const existingSessionProjection = projection.providerSessions.find(
           (candidate) => candidate.id === activeProviderSessionId,
@@ -2702,6 +2858,14 @@ export const layer: Layer.Layer<
         if (sessionResult._tag === "Failure") {
           const failure = sessionResult.failure;
           if (failure._tag !== "ProviderStartStepTimeoutError") {
+            if (
+              yield* tryFailoverOnPreSendRejection({
+                error: failure,
+                detachPreviousSession: false,
+              })
+            ) {
+              return { _tag: "retry_failover" as const };
+            }
             if (
               yield* tryFailoverOnUsageLimit({
                 signal: "provider-session-open-failure",
@@ -2836,6 +3000,14 @@ export const layer: Layer.Layer<
             return { _tag: "loaded" as const, providerThread: loaded.success };
           }
           if (loaded.failure._tag !== "ProviderStartStepTimeoutError") {
+            if (
+              yield* tryFailoverOnPreSendRejection({
+                error: loaded.failure,
+                detachPreviousSession: true,
+              })
+            ) {
+              return { _tag: "retry_failover" as const };
+            }
             if (
               yield* tryFailoverOnUsageLimit({
                 signal: "provider-thread-load-failure",
@@ -4572,48 +4744,83 @@ export const layer: Layer.Layer<
               ...(text === userText ? {} : { inlineContextLength: text.length - userText.length }),
             },
             // Failed delivery bookkeeping must not stop live ingestion.
-            accepted: inlineDeliveryLock.withPermits(1)(
-              Effect.suspend(() =>
-                promptDroppedOnTerminal
-                  ? Effect.void
-                  : Effect.forEach(
-                      [
-                        delivery.delivered,
-                        ...(sideChatContext === "" ||
-                        sideChatHandoff === undefined ||
-                        nativeThreadId == null
-                          ? []
-                          : [
-                              persistHandoff({
-                                ...sideChatHandoff,
-                                toProviderThreadId: runningProviderThread.id,
-                                delivery: {
-                                  nativeThreadId,
-                                  status: "inline" as const,
-                                  itemIds: [],
+            // The provider took the launch even when a terminal dropped its inline prompt.
+            accepted: Effect.andThen(
+              Option.isSome(accountRouting) && activeRun.modelSelection.autoAccount === true
+                ? Effect.suspend(() =>
+                    accountRouting.value.reconcileAutoLaunch === undefined
+                      ? Effect.void
+                      : accountRouting.value.reconcileAutoLaunch({
+                          runId: run.id,
+                          threadId: projection.thread.id,
+                          outcome: "accepted",
+                        }),
+                  ).pipe(Effect.ignoreCause)
+                : Effect.void,
+              inlineDeliveryLock.withPermits(1)(
+                Effect.suspend(() =>
+                  promptDroppedOnTerminal
+                    ? Effect.void
+                    : Effect.forEach(
+                        [
+                          delivery.delivered,
+                          ...(sideChatContext === "" ||
+                          sideChatHandoff === undefined ||
+                          nativeThreadId == null
+                            ? []
+                            : [
+                                persistHandoff({
+                                  ...sideChatHandoff,
+                                  toProviderThreadId: runningProviderThread.id,
+                                  delivery: {
+                                    nativeThreadId,
+                                    status: "inline" as const,
+                                    itemIds: [],
+                                  },
+                                }),
+                              ]),
+                        ],
+                        (record) =>
+                          record.pipe(
+                            Effect.catchCause(() =>
+                              Effect.logWarning(
+                                "Failed to record accepted context handoff delivery",
+                                {
+                                  runId: run.id,
+                                  deliveryStatus: "pending",
                                 },
-                              }),
-                            ]),
-                      ],
-                      (record) =>
-                        record.pipe(
-                          Effect.catchCause(() =>
-                            Effect.logWarning(
-                              "Failed to record accepted context handoff delivery",
-                              {
-                                runId: run.id,
-                                deliveryStatus: "pending",
-                              },
+                              ),
                             ),
                           ),
-                        ),
-                      { discard: true },
-                    ),
+                        { discard: true },
+                      ),
+                ),
               ),
             ),
             // Clear pending handoff markers for a prompt never sent so the next turn retains the native session.
-            notAccepted: (error) =>
-              error === undefined || refusedBeforePrompt(error) ? unsent : Effect.void,
+            notAccepted: (error) => {
+              const reconcileEffect =
+                Option.isSome(accountRouting) && activeRun.modelSelection.autoAccount === true
+                  ? Effect.suspend(() =>
+                      accountRouting.value.reconcileAutoLaunch === undefined
+                        ? Effect.void
+                        : accountRouting.value.reconcileAutoLaunch({
+                            runId: run.id,
+                            threadId: projection.thread.id,
+                            outcome:
+                              error === undefined
+                                ? "cancelled"
+                                : refusedBeforePrompt(error)
+                                  ? "failed_start"
+                                  : "uncertain_acceptance",
+                          }),
+                    ).pipe(Effect.ignoreCause)
+                  : Effect.void;
+              return Effect.andThen(
+                reconcileEffect,
+                error === undefined || refusedBeforePrompt(error) ? unsent : Effect.void,
+              );
+            },
           } satisfies RunExecutionService.RunExecutionServiceV2PreparedTurn;
         },
         Effect.mapError((cause) =>
@@ -4756,6 +4963,22 @@ export const layer: Layer.Layer<
               }),
             ),
           );
+        if (Option.isSome(accountRouting) && run.modelSelection.autoAccount === true) {
+          yield* Effect.suspend(() =>
+            accountRouting.value.reconcileAutoLaunch === undefined
+              ? Effect.void
+              : accountRouting.value.reconcileAutoLaunch({
+                  runId: run.id,
+                  threadId: projection.thread.id,
+                  outcome: "accepted",
+                  adopted: {
+                    driver: providerThread.driver,
+                    selection: run.modelSelection,
+                    isNativeSubagent: false,
+                  },
+                }),
+          ).pipe(Effect.ignoreCause);
+        }
         const runControls = makeRunControls({
           threadId: projection.thread.id,
           runId: run.id,

@@ -104,7 +104,6 @@ import { useSelectedThreadWorktree } from "../../state/use-selected-thread-workt
 import { providerWorkspaceSnapshotRefresh } from "../../state/provider-workspace-snapshot-refresh";
 import { threadAllowsProviderSwitch } from "../../state/thread-provider-switching";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
-import { threadEnvironment } from "../../state/threads";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useNewTaskFlow } from "./new-task-flow-provider";
@@ -310,11 +309,6 @@ type ThreadSettingsSessionProps = {
   readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
   /** Auto: runs its provider's Auto model from settings, on an account the server picks. */
   readonly auto?: AutoSwitch;
-  /** An existing thread's Final review switch, where its server runs Final review. */
-  readonly finalReview?: {
-    readonly checked: boolean;
-    readonly onCheckedChange: (enabled: boolean) => void;
-  };
 };
 
 /** The composer draft the sheet edits: the thread's own, or a queued message being edited. */
@@ -330,7 +324,6 @@ type ThreadSettingsSessionValue = {
   readonly providerGroups: ReadonlyArray<ProviderGroup>;
   readonly appliedModelSelection: ModelSelection | null;
   readonly auto: AutoSwitch | undefined;
-  readonly finalReview: ThreadSettingsSessionProps["finalReview"];
   readonly favoriteKeys: ReadonlySet<string>;
   readonly favoritesLoaded: boolean;
   readonly toggleFavorite: (option: ModelOption) => void;
@@ -669,7 +662,6 @@ function ThreadSettingsSessionProvider(
     providerGroups,
     appliedModelSelection: props.selectedModel,
     auto: props.auto,
-    finalReview: props.finalReview,
     manageHidden,
     setManageHidden,
     toggleHidden,
@@ -1072,15 +1064,6 @@ function ThreadSettingsOptionsItem(props: {
               label={auto.modelLabel ? t("Auto · {model}", { model: auto.modelLabel }) : t("Auto")}
               value={auto.checked}
               onValueChange={auto.onCheckedChange}
-            />
-          </Animated.View>
-        ) : null}
-        {session.finalReview ? (
-          <Animated.View layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}>
-            <SwitchRow
-              label={t("Final review")}
-              value={session.finalReview.checked}
-              onValueChange={session.finalReview.onCheckedChange}
             />
           </Animated.View>
         ) : null}
@@ -1589,7 +1572,6 @@ export function ExistingThreadSettingsRouteScreen({
   const draftSettings = useComposerDraftSettings(draftKey);
   const threadDraftSettings = useComposerDraftSettings(threadKey);
   const prompt = useComposerDraft(draftKey).text;
-  const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata);
 
   if (!selectedThread) {
     return <View className="flex-1 bg-sheet" />;
@@ -1631,17 +1613,6 @@ export function ExistingThreadSettingsRouteScreen({
     selectThreadModel(route.params, selection);
     setStickyComposerModelSelection(selection);
   };
-  const finalReview =
-    serverConfig?.environment.capabilities.finalReview === true
-      ? {
-          checked: selectedThread.finalReview ?? serverConfig.settings.finalReviewByDefault,
-          onCheckedChange: (enabled: boolean) =>
-            void updateThreadMetadata({
-              environmentId: selectedThread.environmentId,
-              input: { threadId: selectedThread.id, finalReview: enabled },
-            }),
-        }
-      : undefined;
 
   return (
     <ThreadSettingsPickerScreen
@@ -1670,7 +1641,6 @@ export function ExistingThreadSettingsRouteScreen({
         started,
         onChange: updateModelSelection,
       })}
-      {...(finalReview === undefined ? {} : { finalReview })}
       restoreSelection={withRememberedModelOptions}
       optionDescriptors={resolveProviderOptionDescriptors({
         capabilities: currentModelOption?.capabilities,

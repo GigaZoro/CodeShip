@@ -683,7 +683,8 @@ describe("Detached session host broker (__session-host)", () => {
 
       await handle.terminate();
       const exit = await handle.waitForExit();
-      assert.equal(exit.signal, "SIGTERM");
+      // Windows ends the tree with Stop-Process, which reports no signal.
+      assert.equal(exit.signal, isWindowsHost ? null : "SIGTERM");
       assert.isFalse(isProcessAlive(childPid));
       await host.exited;
     } finally {

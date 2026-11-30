@@ -4,6 +4,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 
 const {
   CHECK_METRICS_FILE_ENV,
@@ -12,7 +13,7 @@ const {
   overlappingWorktrees,
   main,
   pushChecked,
-  testing: { release, runCheck, tryAcquire, withPrivateCheckout },
+  testing: { rebaseOnto, release, runCheck, tryAcquire, withPrivateCheckout },
 } = require("./landing-turn.cjs");
 const { startLandingRecord } = require("./landing-record.cjs");
 const { setup, watchPushRecord } = require("./landing-turn.testkit.cjs");
@@ -151,6 +152,53 @@ test("a command given an argument it does not take is refused before it takes th
   }
 });
 
+test("a landing below the free-space floor ends at once, naming the volume and its free space", async (t) => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    commit(dir, "change.txt");
+    const main_ = git(origin, "rev-parse", "main");
+    const errors = [];
+    const logs = [];
+    t.mock.method(console, "error", (line) => errors.push(line));
+    t.mock.method(console, "log", (line) => logs.push(line));
+    // The clone has room; the cache folder the warm checkouts go in, not yet made, is on a nearly full volume.
+    const cache = path.join(root, "cache");
+    fs.mkdirSync(cache);
+    const statfs = (folder) => ({ bavail: (folder === cache ? 5.7 : 50) * 1024 ** 2, bsize: 1024 });
+    const cacheBefore = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = cache;
+    let code;
+    try {
+      code = await main(["land", "--local"], {
+        cwd: dir,
+        statfs,
+        check: () => assert.fail("a landing without the space to finish must not start its check"),
+      });
+    } finally {
+      if (cacheBefore === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = cacheBefore;
+    }
+
+    assert.equal(code, 1);
+    assert.ok(
+      errors.includes(
+        `landing: only 5.7 GiB free on the volume of ${cache}, below the 10.0 GiB a landing needs; free space first (remove finished worktrees with /cleanup) and land again`,
+      ),
+      errors.join("\n"),
+    );
+    assert.deepEqual(JSON.parse(logs.at(-1)), {
+      status: "low-disk",
+      folder: cache,
+      freeBytes: 5.7 * 1024 ** 3,
+    });
+    assert.equal(git(origin, "rev-parse", "main"), main_);
+    assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("`push` reports the commit it names as landed only once main holds it", async (t) => {
   const { root, origin, git, clone, commit } = setup();
   try {
@@ -226,6 +274,75 @@ test("a rebase that conflicts is aborted after the overlap listing, and a worktr
     });
     assert.equal(stopped.status, "rebase-in-progress");
     assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a partial clone fetches the file versions its rebase merges before the rebase starts, so the rebase fetches none", async () => {
+  const { root, origin, git } = setup();
+  try {
+    git(origin, "config", "uploadpack.allowFilter", "true");
+    const seed = path.join(root, "seed");
+    const edit = (dir, file, change, message = file) => {
+      const target = path.join(dir, file);
+      const lines = fs.existsSync(target)
+        ? fs.readFileSync(target, "utf8").split("\n")
+        : Array.from({ length: 12 }, (_, line) => `${file} line ${line}`);
+      change(lines);
+      fs.writeFileSync(target, lines.join("\n"));
+      git(dir, "add", file);
+      git(dir, "commit", "-qm", message);
+    };
+    for (const file of ["shared.txt", "reverted.txt", "moved.txt"]) edit(seed, file, () => {});
+    git(seed, "push", "-q", "origin", "HEAD:main");
+
+    // The topic is cloned at its tip, so neither the merge base's file versions nor its own earlier ones are here.
+    edit(seed, "shared.txt", (lines) => (lines[0] = "topic"));
+    edit(seed, "reverted.txt", (lines) => (lines[0] = "topic"), "edit");
+    edit(seed, "reverted.txt", (lines) => (lines[0] = "reverted.txt line 0"), "revert");
+    edit(seed, "moved.txt", (lines) => (lines[0] = "topic"));
+    git(seed, "push", "-q", "origin", "HEAD:topic");
+    const lander = path.join(root, "lander");
+    git(
+      root,
+      "clone",
+      "-q",
+      "--filter=blob:none",
+      "--branch",
+      "topic",
+      pathToFileURL(origin).href,
+      lander,
+    );
+
+    git(seed, "reset", "-q", "--hard", "origin/main");
+    // The rebase compares each topic change with main's changes to the same files, so it reads both of main's.
+    edit(seed, "shared.txt", (lines) => (lines[10] = "main"));
+    edit(seed, "shared.txt", (lines) => (lines[11] = "main"));
+    edit(seed, "reverted.txt", (lines) => (lines[11] = "main"));
+    git(seed, "mv", "moved.txt", "renamed.txt");
+    edit(seed, "renamed.txt", (lines) => (lines[11] = "main"));
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    git(lander, "fetch", "-q", "origin", "main");
+    const base = git(lander, "rev-parse", "origin/main");
+
+    // A fetch from inside the rebase fails outright, as origin's refusal of a just-merged blob did.
+    process.env.GIT_NO_LAZY_FETCH = "1";
+    try {
+      await rebaseOnto(lander, base, { remote: pathToFileURL(origin).href });
+    } finally {
+      delete process.env.GIT_NO_LAZY_FETCH;
+    }
+
+    assert.equal(git(lander, "rev-parse", "HEAD~4"), base);
+    const lines = (file) => {
+      const text = fs.readFileSync(path.join(lander, file), "utf8").split("\n");
+      return [text[0], text[11]];
+    };
+    assert.deepEqual(lines("shared.txt"), ["topic", "main"]);
+    assert.deepEqual(lines("reverted.txt"), ["reverted.txt line 0", "main"]);
+    assert.deepEqual(lines("renamed.txt"), ["topic", "main"]);
+    assert.equal(fs.existsSync(path.join(lander, "moved.txt")), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -327,6 +444,7 @@ test("a landing records one line with its status, commits and the time each phas
         status: "landed",
         stage: "under-turn",
         releaseConfirmed: true,
+        tree: git(dir, "rev-parse", "HEAD^{tree}"),
         durationMs: 6000,
         phases: { preWaitCheck: 1000, waitForTurn: 5000, push: 0, leaseHold: 0 },
       },
@@ -372,6 +490,81 @@ test("a landing records a check that failed under the turn apart from one that f
       leaseHold: 3000,
     });
     assert.equal(records[1].head, git(dir, "rev-parse", "HEAD"));
+    assert.equal(records[1].tree, git(dir, "rev-parse", "HEAD^{tree}"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a landing refuses a third check:changed of code that failed it twice, naming the failures, until the code or main changes", async () => {
+  const { root, git, origin, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    commit(dir, "change.txt");
+    const helper = path.join(root, "fail-check.cjs");
+    fs.writeFileSync(
+      helper,
+      [
+        'const fs = require("node:fs");',
+        `const metricsPath = process.env[${JSON.stringify(CHECK_METRICS_FILE_ENV)}];`,
+        'const failedSteps = JSON.parse(Buffer.from(process.argv[2], "base64").toString("utf8"));',
+        "if (metricsPath && failedSteps) fs.writeFileSync(metricsPath, JSON.stringify({ schema: 1, slotWaitMs: 0, failedSteps }));",
+        "process.exit(failedSteps === true ? 0 : 1);",
+      ].join("\n"),
+    );
+    // As main() runs check:changed: the landing's own context reaches runCheck, which reports what failed.
+    const checkReporting =
+      (failedSteps) => (turn, base, budgetSeconds, directory, signal, checkoutContext) =>
+        runCheck(directory, turn, base, budgetSeconds, signal, {
+          ...checkoutContext,
+          installCommand: `"${process.execPath}" -e "process.exit(0)"`,
+          checkCommand: `"${process.execPath}" "${helper}" ${Buffer.from(JSON.stringify(failedSteps)).toString("base64")}`,
+          stdio: "pipe",
+        });
+    const reports = [];
+    const landWith = (check) =>
+      land({ cwd: dir, remote: origin, check, report: (text) => reports.push(text) });
+    const lint = [{ name: "lint", outcome: "FAIL" }];
+    const tests = [
+      { name: "test (2 files)", outcome: "FAIL" },
+      { name: "typecheck @t3tools/web", outcome: "TIMEOUT" },
+    ];
+
+    // A run that only timed out, or failed outside check:changed's steps, says nothing about the code.
+    for (const steps of [[{ name: "lint", outcome: "TIMEOUT" }], null, lint, tests]) {
+      assert.equal((await landWith(checkReporting(steps))).status, "check-failed");
+    }
+    // A new commit of the same code, as a rebase onto the same main or a reworded message makes, is no reason to check.
+    git(dir, "commit", "-q", "--amend", "-m", "reworded");
+    const refused = await landWith(() => assert.fail("checked a third time"));
+
+    const head = git(dir, "rev-parse", "HEAD");
+    assert.deepEqual(
+      [refused.status, refused.head, refused.failures.map((failure) => failure.failedSteps)],
+      ["check-backoff", head, [lint, tests]],
+    );
+    assert.match(
+      reports.at(-1),
+      /failed 2 times[\s\S]*: FAIL lint\n[\s\S]*: FAIL test \(2 files\), TIMEOUT typecheck @t3tools\/web\n/,
+    );
+    const tree = git(dir, "rev-parse", "HEAD^{tree}");
+    assert.deepEqual(
+      recordsOf(dir).map((record) => [record.status, record.tree === tree, record.failedSteps]),
+      [
+        ["check-failed", true, [{ name: "lint", outcome: "TIMEOUT" }]],
+        ["check-failed", true, undefined],
+        ["check-failed", true, lint],
+        ["check-failed", true, tests],
+        ["check-backoff", true, undefined],
+      ],
+    );
+    // Changed code is checked again; so is the same code against a main that moved, here to the commit below it.
+    commit(dir, "fix.txt");
+    for (let run = 0; run < 2; run += 1) {
+      assert.equal((await landWith(checkReporting(lint))).status, "check-failed");
+    }
+    git(dir, "push", "-q", "origin", "HEAD~1:main");
+    assert.equal((await landWith(checkReporting(true))).status, "landed");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -623,7 +816,6 @@ test("land() accumulates inner check:changed slotWaitMs across preWaitCheck and 
           installCommand: noopInstall,
           checkCommand: `"${process.execPath}" "${helper}" ${waitMs}`,
           stdio: "pipe",
-          onCheckMetrics: ({ slotWaitMs }) => checkoutContext?.recordSlotWait?.(slotWaitMs),
         });
       },
     });

@@ -21,6 +21,7 @@ import {
   gitEnvironment,
   gitPaths,
   installFingerprint,
+  knipReadsUntrackedIgnores,
   matchesTestPath,
   MAX_SERVER_CHAINS,
   readRunSummary,
@@ -923,7 +924,8 @@ describe("cachedTestTasks", () => {
           VITE_CACHE_PATH: NodePath.join(directory, "cache"),
           PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
         },
-        timeout: 30_000,
+        // Cap a single hung subprocess while giving loaded hosts headroom.
+        timeout: isWindowsHost ? 120_000 : 50_000,
       });
     const packageTest = (cwd: string, ...args: Array<string>) =>
       subprocess(NodePath.join(directory, cwd), [
@@ -1414,36 +1416,44 @@ describe("cachedTestTasks", () => {
       },
     ));
 
-  it("loads the package config with the same runtime environment as vp test", () =>
-    withTestPackage(
-      "vp test run",
-      async ({ directory, runtimeEnv, write, packageTest, cli, hits }) => {
-        await write(
-          "pkg/vite.config.ts",
-          `import {writeFileSync} from "node:fs";
+  const runtimeConfigSource = `import {writeFileSync} from "node:fs";
         const {JS_RUNTIME_NAME, JS_RUNTIME_VERSION, NODE_PACKAGE_MANAGER} = process.env;
         writeFileSync("runtime.json", JSON.stringify([JS_RUNTIME_NAME, JS_RUNTIME_VERSION, NODE_PACKAGE_MANAGER]));
         const ready = NODE_PACKAGE_MANAGER !== undefined && process.env.TEST === "true" && process.env.VITEST === "true" && process.env.NODE_ENV === "test";
-        export default {test:{include:ready ? ["*.test.ts"] : []}};`,
-        );
+        export default {test:{include:ready ? ["*.test.ts"] : []}};`;
+
+  it("loads the package config with the same runtime environment as vp test", () =>
+    withTestPackage("vp test run", async ({ directory, write, packageTest, cli }) => {
+      await write("pkg/vite.config.ts", runtimeConfigSource);
+      await write("pkg/Selected.test.ts", recordExecution);
+      const runtimeFile = NodePath.join(directory, "pkg/runtime.json");
+      const ordinary = packageTest("pkg", "Selected.test.ts");
+      expect(ordinary.status, ordinary.stdout + ordinary.stderr).toBe(0);
+      const runtime = JSON.parse(await NodeFSP.readFile(runtimeFile, "utf8"));
+      expect(runtime).toEqual(["node", expect.stringMatching(/^\d+\./), "vite-plus"]);
+      await NodeFSP.unlink(runtimeFile);
+      await NodeFSP.unlink(NodePath.join(directory, "pkg/Selected.test.ts.ran"));
+      const result = await cli("pkg/Selected.test.ts");
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(JSON.parse(await NodeFSP.readFile(runtimeFile, "utf8"))).toEqual(runtime);
+      expect(await executionReceipt(directory, "Selected.test.ts")).toBe("ran");
+      const shardReport = NodePath.join(directory, "shard-report.json");
+      const shard = await cli("--shard", "1/1", "pkg", "--report", shardReport);
+      expect(shard.status, shard.stdout + shard.stderr).toBe(0);
+      expect(JSON.parse(await NodeFSP.readFile(shardReport, "utf8")).files).toEqual([
+        "pkg/Selected.test.ts",
+      ]);
+    }));
+
+  it("passes overridden runtime environment variables into package config loading", () =>
+    withTestPackage(
+      "vp test run",
+      async ({ directory, runtimeEnv, write, packageTest, cli, hits }) => {
+        await write("pkg/vite.config.ts", runtimeConfigSource);
         await write("pkg/Selected.test.ts", recordExecution);
         const runtimeFile = NodePath.join(directory, "pkg/runtime.json");
-        const ordinary = packageTest("pkg", "Selected.test.ts");
-        expect(ordinary.status, ordinary.stdout + ordinary.stderr).toBe(0);
-        const runtime = JSON.parse(await NodeFSP.readFile(runtimeFile, "utf8"));
-        expect(runtime).toEqual(["node", expect.stringMatching(/^\d+\./), "vite-plus"]);
-        await NodeFSP.unlink(runtimeFile);
-        await NodeFSP.unlink(NodePath.join(directory, "pkg/Selected.test.ts.ran"));
-        const result = await cli("pkg/Selected.test.ts");
-        expect(result.status, result.stdout + result.stderr).toBe(0);
-        expect(JSON.parse(await NodeFSP.readFile(runtimeFile, "utf8"))).toEqual(runtime);
-        expect(await executionReceipt(directory, "Selected.test.ts")).toBe("ran");
-        const shardReport = NodePath.join(directory, "shard-report.json");
-        const shard = await cli("--shard", "1/1", "pkg", "--report", shardReport);
-        expect(shard.status, shard.stdout + shard.stderr).toBe(0);
-        expect(JSON.parse(await NodeFSP.readFile(shardReport, "utf8")).files).toEqual([
-          "pkg/Selected.test.ts",
-        ]);
+        const initial = await cli("pkg/Selected.test.ts");
+        expect(initial.status, initial.stdout + initial.stderr).toBe(0);
         runtimeEnv.JS_RUNTIME_NAME = "";
         runtimeEnv.JS_RUNTIME_VERSION = "custom version";
         runtimeEnv.NODE_PACKAGE_MANAGER = "custom manager";
@@ -1999,6 +2009,119 @@ describe("readsCheckoutGit", () => {
       ).toBe(false);
     } finally {
       NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("repositoryCheckTasks", () => {
+  it.each([
+    ["no .git, so knip reads the .gitignore files above it", {}, true],
+    ["an exclude file of comments", { ".git/info/exclude": "# git init\n" }, false],
+    ["an exclude pattern", { ".git/info/exclude": "# git init\nsrc/local.ts\n" }, true],
+    ["a worktree's .git file", { ".git": "gitdir: ../main/.git/worktrees/x\n" }, false],
+    [
+      "an exclude pattern a worktree's .git file leads to",
+      { ".git": "gitdir: gitdir\n", "gitdir/info/exclude": "src/local.ts\n" },
+      true,
+    ],
+    ["a .git file that names no gitdir", { ".git": "not a gitdir\n" }, true],
+    ["a gitdir it cannot read", { ".git": "gitdir: a\0b\n" }, true],
+  ] as const)("knip reads untracked ignores with %s", (_name, files, expected) => {
+    const directory = NodeFS.mkdtempSync(NodePath.join(tracedTempDir(), "knip-ignores-"));
+    try {
+      for (const [file, content] of Object.entries(files)) {
+        NodeFS.mkdirSync(NodePath.dirname(NodePath.join(directory, file)), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(directory, file), content);
+      }
+      expect(knipReadsUntrackedIgnores(directory)).toBe(expected);
+    } finally {
+      NodeFS.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("replays knip after a rebase over release notes and reruns it for every input that matters", () => {
+    const root = NodePath.resolve(import.meta.dirname, "../..");
+    const directory = NodeFS.realpathSync(
+      NodeFS.mkdtempSync(NodePath.join(tracedTempDir(), "repository-checks-")),
+    );
+    try {
+      const write = (file: string, content: string) => {
+        NodeFS.mkdirSync(NodePath.dirname(NodePath.join(directory, file)), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(directory, file), content);
+      };
+      const env = Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")),
+      );
+      Object.assign(env, { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" });
+      const git = (...args: Array<string>) =>
+        NodeChildProcess.execFileSync(
+          "git",
+          ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args],
+          { cwd: directory, env, stdio: "pipe" },
+        );
+      const knip = () =>
+        NodeChildProcess.spawnSync(
+          process.execPath,
+          [NodeURL.fileURLToPath(import.meta.resolve("vite-plus/bin")), "run", "knip:check:files"],
+          {
+            cwd: directory,
+            encoding: "utf8",
+            env: {
+              ...env,
+              NODE_OPTIONS: "",
+              VP_REMOTE_CACHE: "off",
+              VITE_CACHE_PATH: NodePath.join(directory, "cache"),
+              PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
+            },
+            timeout: 60_000,
+          },
+        );
+      write(".gitignore", "node_modules/\ncache/\n");
+      write("package.json", JSON.stringify({ name: "fixture", type: "module" }));
+      write("knip.json", JSON.stringify({ entry: ["src/index.ts"], project: ["src/**/*.ts"] }));
+      write(
+        "vite.config.mjs",
+        `import { repositoryCheckTasks } from ${JSON.stringify(
+          NodeURL.pathToFileURL(NodePath.join(import.meta.dirname, "cached-tests.ts")).href,
+        )};
+          const { "knip:check:files": files } = repositoryCheckTasks(${JSON.stringify(directory)});
+          export default { run: { tasks: { "knip:check:files": files } } };`,
+      );
+      write("src/index.ts", 'export { default } from "../docs/release-notes.md?raw";\n');
+      write("docs/release-notes.md", "## First\n");
+      write("node_modules/.pnpm/lock.yaml", "lockfileVersion: '9.0'\n");
+      git("init", "-q");
+      git("add", ".");
+      git("commit", "-q", "-m", "fixture");
+
+      const first = knip();
+      expect(first.status, first.stdout + first.stderr).toBe(0);
+
+      write("docs/release-notes.md", "## Second\n\n## First\n");
+      git("commit", "-q", "-am", "an unrelated commit on main");
+      const rebased = knip();
+      expect(rebased.status, rebased.stdout + rebased.stderr).toBe(0);
+      expect(rebased.stdout + rebased.stderr).toContain("cache hit");
+
+      write("node_modules/.pnpm/lock.yaml", "lockfileVersion: '9.0'\n\nsettings: {}\n");
+      const relinked = knip();
+      expect(relinked.status, relinked.stdout + relinked.stderr).toBe(0);
+      expect(relinked.stdout + relinked.stderr).toContain("cache miss");
+
+      write("src/unused.ts", "export const unused = 1;\n");
+      const added = knip();
+      expect(added.status, added.stdout + added.stderr).toBe(1);
+      expect(added.stdout).toContain("src/unused.ts");
+
+      write(".git/info/exclude", "src/unused.ts\n");
+      const excluded = knip();
+      expect(excluded.status, excluded.stdout + excluded.stderr).toBe(0);
+      write(".git/info/exclude", "# no patterns\n");
+      const included = knip();
+      expect(included.status, included.stdout + included.stderr).toBe(1);
+      expect(included.stdout).toContain("src/unused.ts");
+    } finally {
+      NodeFS.rmSync(directory, { recursive: true, force: true });
     }
   });
 });

@@ -18,6 +18,8 @@ import { useThreadPreferenceMenu } from "./useThreadPreferenceMenu";
 export function ThreadHeader(props: {
   readonly thread?: Parameters<typeof useThreadPreferenceMenu>[0];
   readonly onOpenStarred?: () => void;
+  /** Opens the chat this one was launched or forked from. */
+  readonly onOpenParent?: () => void;
   readonly title: string;
   readonly subtitle: string;
   readonly gitControls: ThreadGitControlsProps;
@@ -34,18 +36,24 @@ export function ThreadHeader(props: {
   const gitMenu = useThreadGitMenuDefinition(props.gitControls);
   const terminalMenu = useThreadTerminalMenu(props.gitControls);
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
-  const actions: AppBarAction[] = props.hasThreadCwd
-    ? [
-        {
-          accessibilityLabel: filesVisible ? t("Close files") : t("Open files"),
-          icon: "folder",
-          selected: filesVisible,
-          disabled: !props.gitControls.canOpenFiles,
-          separateBackground: false,
-          onPress: filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector,
-        },
-      ]
-    : [];
+  const actions: AppBarAction[] = [];
+  if (props.onOpenParent) {
+    actions.push({
+      accessibilityLabel: t("Go to parent chat"),
+      icon: "arrow.turn.left.up",
+      onPress: props.onOpenParent,
+    });
+  }
+  if (props.hasThreadCwd) {
+    actions.push({
+      accessibilityLabel: filesVisible ? t("Close files") : t("Open files"),
+      icon: "folder",
+      selected: filesVisible,
+      disabled: !props.gitControls.canOpenFiles,
+      separateBackground: false,
+      onPress: filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector,
+    });
+  }
   if (props.pin) {
     actions.push({
       accessibilityLabel: props.pin.pinned ? t("Unpin thread") : t("Pin thread"),

@@ -5,11 +5,6 @@ import { enableCliCompileCache } from "./cliCompileCache.ts";
 // paths dispatch before the full CLI module graph (seconds of evaluation) loads.
 export async function runCliCommand() {
   const command = process.argv[2];
-  if (command === "__command-log") {
-    const { runPosixLogWriter } = await import("./commandRunner/posixLogWriter.ts");
-    await runPosixLogWriter(process.argv.slice(3));
-    return;
-  }
   if (command === "__session-host") {
     const { runSessionHostBroker } = await import("./sessionHost/broker.ts");
     await runSessionHostBroker(process.argv.slice(3));

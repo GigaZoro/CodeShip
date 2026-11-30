@@ -41,6 +41,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { getThemeRoleLabel, ThemeColorField } from "./ThemeColorPicker";
 import { ThemeCssEditor } from "./ThemeCssEditor";
+import { ThemeContrastChecks } from "./ThemeContrastChecks";
 import {
   clearThemeInspectorHover,
   clearThemeInspectorHighlights,
@@ -259,6 +260,16 @@ function themeEditorFamilyLabel(role: ThemeColorRole): string {
 
 type ThemeEditorColors = ThemeColors;
 type ThemeEditorColorsByAppearance = Record<ThemeAppearance, ThemeEditorColors>;
+type ContrastFix = Readonly<{
+  appearance: ThemeAppearance;
+  after: ThemeEditorColors;
+  before: Readonly<{
+    colors: ThemeEditorColors;
+    isAdvanced: boolean;
+    simpleColorsDirty: boolean;
+    shouldRegenerateGuidedColors: boolean;
+  }>;
+}>;
 
 function getThemeEditorDefaults(appearance: ThemeAppearance): ThemeEditorColors {
   return { ...getStandardThemeColors(appearance) };
@@ -366,6 +377,8 @@ export function ThemeEditorPanel({
   const [isInspecting, setIsInspecting] = useState(false);
   const [selectedRole, setSelectedRole] = useState<ThemeColorRole | null>(null);
   const [usageCount, setUsageCount] = useState<number | null>(null);
+  const [contrastFix, setContrastFix] = useState<ContrastFix | null>(null);
+  const [greyscale, setGreyscale] = useState(false);
   // The rendered width is CSS-sized unless the user resized the panel, so the position
   // remembers the width measured at the last drag or resize.
   const [position, setPosition] = useState<{ x: number; y: number; width: number } | null>(null);
@@ -414,6 +427,8 @@ export function ThemeEditorPanel({
       setColorsByAppearance(nextColors);
       setCss(sourceTheme?.css ?? "");
       setCssOpen(Boolean(sourceTheme?.css));
+      setContrastFix(null);
+      setGreyscale(false);
       setSelectedRole(null);
       setUsageCount(null);
       setIsInspecting(false);
@@ -481,6 +496,57 @@ export function ThemeEditorPanel({
       restoreTheme();
     };
   }, [open, restoreTheme]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the greyscale preview filters the whole document, outside React
+  useEffect(() => {
+    if (!open || !greyscale) return;
+    const root = document.documentElement;
+    const previous = root.style.filter;
+    root.style.filter = "grayscale(1)";
+    return () => {
+      root.style.filter = previous;
+    };
+  }, [open, greyscale]);
+
+  // Undo applies only while the colours are still the ones the fix produced; any other edit,
+  // reset or appearance switch retires it without each path having to clear it.
+  const undoableContrastFix =
+    contrastFix &&
+    contrastFix.appearance === activeAppearance &&
+    contrastFix.after === colorsByAppearance[activeAppearance]
+      ? contrastFix
+      : null;
+
+  // A fix sets individual roles, which only Advanced mode keeps: saving in simple mode would
+  // re-derive them from the background and accent and drop the fix.
+  const fixContrast = (colors: ThemeEditorColors) => {
+    setContrastFix({
+      appearance: activeAppearance,
+      after: colors,
+      before: undoableContrastFix?.before ?? {
+        colors: colorsByAppearance[activeAppearance],
+        isAdvanced,
+        simpleColorsDirty: simpleColorsDirtyByAppearance[activeAppearance],
+        shouldRegenerateGuidedColors,
+      },
+    });
+    setColorsByAppearance((current) => ({ ...current, [activeAppearance]: colors }));
+    setIsAdvanced(true);
+    setShouldRegenerateGuidedColors(true);
+  };
+
+  const undoContrastFix = () => {
+    if (!undoableContrastFix) return;
+    const { appearance, before } = undoableContrastFix;
+    setColorsByAppearance((current) => ({ ...current, [appearance]: before.colors }));
+    setIsAdvanced(before.isAdvanced);
+    setSimpleColorsDirtyByAppearance((current) => ({
+      ...current,
+      [appearance]: before.simpleColorsDirty,
+    }));
+    setShouldRegenerateGuidedColors(before.shouldRegenerateGuidedColors);
+    setContrastFix(null);
+  };
 
   const updateColor = (role: ThemeColorRole, value: string) => {
     setColorsByAppearance((current) => {
@@ -1273,6 +1339,13 @@ export function ThemeEditorPanel({
               {renderColorsHeader()}
               {renderColorFields()}
             </div>
+            <ThemeContrastChecks
+              colors={colorsByAppearance[activeAppearance]}
+              greyscale={greyscale}
+              onFix={fixContrast}
+              onGreyscaleChange={setGreyscale}
+              onUndo={undoableContrastFix ? undoContrastFix : null}
+            />
             <div className="space-y-2">
               <Button
                 aria-expanded={cssOpen}

@@ -37,7 +37,7 @@ describe("MACHINE_SHARED_SETTING_KEYS", () => {
   });
 
   it.each([
-    ["a shared key", { finalReviewByDefault: true }, ["finalReviewByDefault"]],
+    ["a shared key", { snoozeLimitedThreads: true }, ["snoozeLimitedThreads"]],
     [
       "the legacy idle compaction flag, as the mode",
       { compactIdleThreads: true },
@@ -96,9 +96,9 @@ describe("the settings update payload", () => {
 
   it("is still read by a server that does not know the share field", () => {
     const decoded = decodeOlderPayload({
-      patch: { finalReviewByDefault: true },
+      patch: { snoozeLimitedThreads: true },
       share: { updatedAt: "2026-11-11T12:00:00.000Z", origin: HERE },
     });
-    expect(decoded).toEqual({ patch: { finalReviewByDefault: true } });
+    expect(decoded).toEqual({ patch: { snoozeLimitedThreads: true } });
   });
 });

@@ -64,11 +64,13 @@ import {
   tempDirEnv,
   testStepTimeoutSeconds,
   type Step,
+  invalidUncachedTests,
+  parseTreeEntries,
   testsReaching,
   uncachedTests,
 } from "./check-changed.ts";
 import { localVitePlusCommand } from "./check-changed-command.ts";
-import { cachedTestTasks, changedTestRequestEnv } from "./lib/cached-tests.ts";
+import { cachedTestTasks, changedTestRequestEnv, hostUncachedTests } from "./lib/cached-tests.ts";
 import { stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { workingTree } from "../.github/scripts/check-changed-receipt.cjs";
@@ -146,6 +148,48 @@ describe("check:changed", () => {
       );
     expect(tests).toContain("apps/server/src/project/ProjectSetupScriptRunner.test.ts");
     expect(tests.filter((file) => !uncachedTests.includes(file))).toEqual([]);
+  });
+
+  it("parses git ls-tree modes and rejects symlinks, gitlinks, missing paths, and non-regular files in uncached lists", () => {
+    const { files, regularFiles } = parseTreeEntries([
+      "100644 blob 1111111111111111111111111111111111111111\tapps/a.test.ts",
+      "100755 blob 2222222222222222222222222222222222222222\tscripts/b.test.ts",
+      "120000 blob 3333333333333333333333333333333333333333\tapps/link.test.ts",
+      "160000 commit 4444444444444444444444444444444444444444\tapps/sub.test.ts",
+      "100644 blob 5555555555555555555555555555555555555555\tapps/dir.test.ts/child.ts",
+    ]);
+    expect([...files]).toEqual([
+      "apps/a.test.ts",
+      "scripts/b.test.ts",
+      "apps/link.test.ts",
+      "apps/sub.test.ts",
+      "apps/dir.test.ts/child.ts",
+    ]);
+    expect([...regularFiles]).toEqual([
+      "apps/a.test.ts",
+      "scripts/b.test.ts",
+      "apps/dir.test.ts/child.ts",
+    ]);
+    expect(
+      invalidUncachedTests(
+        [
+          "apps/a.test.ts",
+          "scripts/b.test.ts",
+          "apps/link.test.ts",
+          "apps/sub.test.ts",
+          "apps/dir.test.ts",
+          "apps/missing.test.ts",
+        ],
+        regularFiles,
+        (file) => file !== "scripts/b.test.ts",
+      ),
+    ).toEqual([
+      "scripts/b.test.ts",
+      "apps/link.test.ts",
+      "apps/sub.test.ts",
+      "apps/dir.test.ts",
+      "apps/missing.test.ts",
+    ]);
   });
 
   const slotDirectory = Effect.gen(function* () {
@@ -3718,10 +3762,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     JSON.stringify({
       type: "module",
       engines: { node: process.versions.node },
-      scripts: {
-        "knip:check:files": "knip --include files",
-        "knip:check:exports": "knip --exports",
-      },
+      scripts: { "knip:check": "vp run knip:check:files && vp run knip:check:exports" },
     }),
   );
   write(
@@ -3831,6 +3872,9 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     );
   };
   for (const name of linkedPackages) linkPackage(NodePath.join(root, "node_modules"), name);
+  for (const file of new Set([...uncachedTests, ...hostUncachedTests])) {
+    write(file, "export {};\n");
+  }
   const git = (...args: Array<string>) =>
     NodeChildProcess.execFileSync("git", args, { cwd: root, stdio: "pipe", env });
   git("init");
@@ -4049,6 +4093,9 @@ it("checks changed source paths through the Windows launcher with a fixed step b
   expect(calls.some(({ args }) => args[0] === "fmt" && args.includes(project.source))).toBe(true);
   expect(calls.some(({ args }) => args[0] === "run" && args.includes("typecheck"))).toBe(true);
   expect(calls.some(({ args }) => args.join(" ") === "run licenses:check")).toBe(true);
+  for (const task of ["knip:check:files", "knip:check:exports"]) {
+    expect(calls.some(({ args }) => args.join(" ") === `run ${task}`)).toBe(true);
+  }
   expect(calls.filter(({ args }) => args[0] === "install")).toEqual([
     { args: ["install", "--frozen-lockfile", "--prefer-offline"], cwd: project.root },
   ]);
@@ -4070,8 +4117,8 @@ it("lints an Astro component and runs knip when only it changed", () => {
     page,
   ]);
   const commands = calls.map(({ args }) => args);
-  expect(commands).toContainEqual(["exec", "knip", "--include", "files"]);
-  expect(commands).toContainEqual(["exec", "knip", "--exports"]);
+  expect(commands).toContainEqual(["run", "knip:check:files"]);
+  expect(commands).toContainEqual(["run", "knip:check:exports"]);
 });
 
 it("routes a manifest-only change to the repository command guard through the launcher", () => {
@@ -5477,9 +5524,10 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
     expect(JSON.parse(NodeFS.readFileSync(secondMetrics, "utf8"))).toEqual({
       schema: 1,
       slotWaitMs: 0,
+      failedSteps: [],
     });
 
-    // Failing runs still emit metrics.
+    // Failing runs still emit metrics, naming the steps that failed for the landing turn's back-off.
     project.write(project.source, "export const value = 3;\n");
     const failedMetrics = NodePath.join(metricsRoot, "failed.json");
     const failed = project.run("lint", "", project.source, [], {
@@ -5489,6 +5537,7 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
     expect(JSON.parse(NodeFS.readFileSync(failedMetrics, "utf8"))).toEqual({
       schema: 1,
       slotWaitMs: 0,
+      failedSteps: [{ name: "lint", outcome: "FAIL" }],
     });
 
     // When rename fails (destination is an existing directory), warn without failing and remove the *.tmp file.
@@ -5752,4 +5801,44 @@ it("narrows runtime importer fan-out for provably erased type-only edits while r
   expect(mixedRun.status, mixedRun.stdout + mixedRun.stderr).toBe(0);
   expect(mixedRun.stdout).not.toContain("skipping runtime importer fan-out");
   expect(mixedRun.stdout).toContain("pass  test (3 files)");
+});
+
+it("refuses to run when an uncached test entry is missing, replaced by a directory, gitignored, or missing from hostUncachedTests", () => {
+  using project = launcherFixture();
+  const missingEntry = "apps/server/src/cli/uninstall.test.ts";
+  const dirEntry = "apps/desktop/scripts/browser-secret-native.test.mjs";
+  const hostEntry = "apps/server/src/cli/triage.test.ts";
+
+  NodeFS.rmSync(NodePath.join(project.root, missingEntry));
+  const missing = project.run();
+  expect(missing.status, missing.stdout + missing.stderr).toBe(1);
+  expect(missing.stdout + missing.stderr).toContain(missingEntry);
+  expect(project.calls()).toEqual([]);
+
+  project.write(missingEntry, "export {};\n");
+  NodeFS.rmSync(NodePath.join(project.root, dirEntry));
+  project.write(`${dirEntry}/case.test.mjs`, "export {};\n");
+  const directory = project.run();
+  expect(directory.status, directory.stdout + directory.stderr).toBe(1);
+  expect(directory.stdout + directory.stderr).toContain(dirEntry);
+  expect(project.calls()).toEqual([]);
+
+  NodeFS.rmSync(NodePath.join(project.root, dirEntry), { recursive: true, force: true });
+  project.write(dirEntry, "export {};\n");
+  NodeFS.rmSync(NodePath.join(project.root, hostEntry));
+  const missingHost = project.run();
+  expect(missingHost.status, missingHost.stdout + missingHost.stderr).toBe(1);
+  expect(missingHost.stdout + missingHost.stderr).toContain(hostEntry);
+  expect(project.calls()).toEqual([]);
+
+  project.write(hostEntry, "export {};\n");
+  project.git("rm", "--cached", missingEntry);
+  project.write(
+    ".gitignore",
+    `node_modules/\nrecords/\n.generated/\n.astro/\n.env*\n${missingEntry}\n`,
+  );
+  const ignored = project.run();
+  expect(ignored.status, ignored.stdout + ignored.stderr).toBe(1);
+  expect(ignored.stdout + ignored.stderr).toContain(missingEntry);
+  expect(project.calls()).toEqual([]);
 });

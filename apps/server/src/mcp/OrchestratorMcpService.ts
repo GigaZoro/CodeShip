@@ -105,6 +105,7 @@ import {
   type ScheduledTaskUpsertInput,
 } from "@t3tools/contracts/scheduledTask";
 import { SECRET_REQUEST_UNSAVED_NOTE } from "@t3tools/contracts/secretRequest";
+import { type RepoCapBypass, passiveIntentOf } from "@t3tools/contracts/repoCap";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   isProviderInstanceBackgroundAllowed,
@@ -169,6 +170,7 @@ import * as ApiCreditUsage from "../provider/ApiCreditUsage.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import { withRepoSlotOrUserRequest } from "../peer/RepoCapUserRequest.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -1507,12 +1509,13 @@ function threadTitle(input: {
 }
 
 function threadSettlement(
-  thread: Pick<OrchestrationV2ThreadShell, "settledOverride" | "settledAt">,
-): Pick<OrchestratorMcpThreadDetail, "settled" | "settledAt"> {
+  thread: Pick<OrchestrationV2ThreadShell, "settledOverride" | "settledAt" | "settledReason">,
+): Pick<OrchestratorMcpThreadDetail, "settled" | "settledAt" | "settledReason"> {
   const settled = thread.settledOverride === "settled";
   return {
     settled,
     settledAt: settled && thread.settledAt !== null ? DateTime.formatIso(thread.settledAt) : null,
+    settledReason: settled ? (thread.settledReason ?? null) : null,
   };
 }
 
@@ -1618,6 +1621,7 @@ function listItemFromShell(
     model: shell.modelSelection.model,
     updatedAt: DateTime.formatIso(shell.updatedAt),
     parentThreadId: shell.lineage.parentThreadId,
+    ...(shell.launchedFrom ? { launchedFrom: shell.launchedFrom } : {}),
     ...(shell.folder ? { folder: shell.folder } : {}),
     ...(shell.queueHeld === true ? { queueHeld: true } : {}),
     ...(shape.full || shape.withProject ? { projectId: shell.projectId } : {}),
@@ -1694,6 +1698,7 @@ function threadDetail(
     ...(projection.thread.delegatedFrom == null
       ? {}
       : { delegatedFrom: projection.thread.delegatedFrom }),
+    ...(projection.thread.launchedFrom ? { launchedFrom: projection.thread.launchedFrom } : {}),
     runCount,
     itemCount,
     pendingRequestCount: projection.runtimeRequests.filter(
@@ -4580,6 +4585,29 @@ const make = Effect.gen(function* () {
         .getThreadRecords(scope.thread.threadId, ["runs", "subagents"], { subagentIds: taskIds })
         .pipe(Effect.mapError(threadManagementFailure));
       if (
+        input.role === "review" &&
+        parent.thread.lineage?.relationshipToParent === "subagent" &&
+        parent.thread.lineage.parentThreadId !== null
+      ) {
+        const isReviewTagged =
+          parent.thread.reviewAssignment !== undefined ||
+          (parent.thread.tags ?? []).includes("review");
+        const grandparent = isReviewTagged
+          ? null
+          : yield* threadManagement
+              .getThreadRecords(parent.thread.lineage.parentThreadId, ["subagents"])
+              .pipe(Effect.orElseSucceed(() => null));
+        const callerSubagent = grandparent?.subagents.find(
+          (candidate) => candidate.childThreadId === parent.thread.id,
+        );
+        if (isReviewTagged || callerSubagent?.review !== undefined) {
+          return yield* failure(
+            "invalid_request",
+            "A delegated review returns its critique once and cannot recursively delegate another review.",
+          );
+        }
+      }
+      if (
         reviewAssignment !== undefined &&
         input.target?.projectId !== undefined &&
         input.target.projectId !== parent.thread.projectId
@@ -4685,11 +4713,13 @@ const make = Effect.gen(function* () {
         !isRetryOfAcceptedDelegation &&
         reviewAssignment === undefined &&
         nonImplementationRole === undefined &&
-        !isPlanInteractionMode &&
-        input.capExemption === undefined;
-      const dispatchDelegation = Effect.gen(function* () {
+        !isPlanInteractionMode;
+      const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(function* (
+        repoCapBypass: RepoCapBypass | undefined,
+        sharesParentSlot = false,
+      ) {
         if (explicitEnvironmentId !== undefined) {
-          return yield* delegateToEnvironment(explicitEnvironmentId);
+          return { taskId: yield* delegateToEnvironment(explicitEnvironmentId) };
         }
         const providers = yield* loadProviders;
         const cwd =
@@ -4713,9 +4743,13 @@ const make = Effect.gen(function* () {
           committedThread === null && input.auto !== true
             ? yield* delegatedTaskRoleSelection(input)
             : undefined;
+        // A person's request passed this machine's cap; another machine's cap never saw it.
+        // A child sharing its landing chat's slot is free only on that chat's machine.
         const automaticEnvironmentId =
+          !sharesParentSlot &&
           original === undefined &&
           !isRetryOfAcceptedDelegation &&
+          repoCapBypass !== "user_requested" &&
           input.target?.environmentId === undefined &&
           Option.isSome(peerForwarding)
             ? yield* MachinePlacement.resolveAutomaticPlacement({
@@ -4741,7 +4775,7 @@ const make = Effect.gen(function* () {
               })
             : undefined;
         if (automaticEnvironmentId !== undefined) {
-          return yield* delegateToEnvironment(automaticEnvironmentId);
+          return { taskId: yield* delegateToEnvironment(automaticEnvironmentId) };
         }
         // The child runs in its own project, so that project's accounts and Auto settings apply.
         const projectId = foreignProjectId ?? parent.thread.projectId;
@@ -4765,27 +4799,119 @@ const make = Effect.gen(function* () {
             },
             recheckBy,
           );
+        const targetPinsProviderOrModel =
+          input.target?.providerInstanceId !== undefined ||
+          input.target?.driverKind !== undefined ||
+          input.target?.model !== undefined;
+        const optionsOnlyRequired =
+          !targetPinsProviderOrModel && input.target?.options !== undefined
+            ? Array.isArray(input.target.options)
+              ? input.target.options.flatMap((entry) =>
+                  typeof entry?.id === "string" &&
+                  (typeof entry.value === "string" || typeof entry.value === "boolean")
+                    ? [{ id: entry.id, value: entry.value }]
+                    : [],
+                )
+              : Object.entries(input.target.options).flatMap(([id, value]) =>
+                  typeof value === "string" || typeof value === "boolean" ? [{ id, value }] : [],
+                )
+            : undefined;
+        const usesQuotaAwareFreshAuto =
+          committedThread === null &&
+          !isRetryOfAcceptedDelegation &&
+          input.auto !== false &&
+          !targetPinsProviderOrModel &&
+          Option.isSome(accountRouting) &&
+          accountRouting.value.selectFreshAuto !== undefined &&
+          (roleSelection?.quotaAwareAuto === true ||
+            (input.auto === true &&
+              (currentSettings.defaultModelSelection?.quotaAwareAuto === true ||
+                parent.thread.modelSelection.quotaAwareAuto === true)) ||
+            (input.auto === undefined &&
+              roleSelection === undefined &&
+              input.role === "review" &&
+              reviewAssignment === undefined &&
+              parent.thread.modelSelection.autoAccount === true &&
+              currentSettings.defaultModelSelection?.quotaAwareAuto === true));
+        const freshAutoResult = usesQuotaAwareFreshAuto
+          ? yield* Effect.gen(function* () {
+              const baseCapabilities = {
+                ...(optionsOnlyRequired !== undefined && optionsOnlyRequired.length > 0
+                  ? { requiredOptions: optionsOnlyRequired }
+                  : {}),
+                ...(reviewAssignment !== undefined
+                  ? { requiredDrivers: RESTRICTED_REVIEW_DRIVERS }
+                  : {}),
+              };
+              const baseRequest = {
+                ...(roleSelection?.quotaAwareAuto === true ? { selection: roleSelection } : {}),
+                projectId,
+                background: true,
+                discoverMcpSignIns: false,
+                requesterThreadId: parent.thread.id,
+                launchId: commandId,
+                ...(input.routing !== undefined ? { routingConstraints: input.routing } : {}),
+              };
+              const parentDriver = providers.find(
+                (provider) => provider.instanceId === parent.thread.modelSelection.instanceId,
+              )?.driver;
+              const preferOtherProviderForReview =
+                input.role === "review" &&
+                reviewAssignment === undefined &&
+                parentDriver !== undefined &&
+                input.routing?.excludeVendorFamily === undefined;
+              if (preferOtherProviderForReview) {
+                const crossProvider = yield* accountRouting.value.selectFreshAuto!({
+                  ...baseRequest,
+                  capabilities: {
+                    ...baseCapabilities,
+                    excludedDrivers: new Set([parentDriver]),
+                  },
+                });
+                if (crossProvider.status === "selected") {
+                  return crossProvider;
+                }
+              }
+              return yield* accountRouting.value.selectFreshAuto!({
+                ...baseRequest,
+                ...(Object.keys(baseCapabilities).length > 0
+                  ? { capabilities: baseCapabilities }
+                  : {}),
+              });
+            })
+          : undefined;
+        if (freshAutoResult?.status === "no_eligible") {
+          const until =
+            freshAutoResult.recovery === null
+              ? " until an account reports available usage again"
+              : ` until ${freshAutoResult.recovery.resetsAt}`;
+          return yield* failure(
+            "provider_unavailable",
+            `Auto has no eligible provider account${until}. The thread was not created. Retry when usage is available, or name another provider's model.`,
+          );
+        }
+        const freshAutoPick =
+          freshAutoResult?.status === "selected" ? freshAutoResult.selection : undefined;
         // A role's model set to Auto runs where Auto mode starts a new chat, and on its saved model
         // while Auto mode cannot run, as the Settings picker shows it.
         const autoPick =
           committedThread !== null
             ? undefined
-            : input.auto === true
-              ? yield* requireAutoModePick(currentSettings, providers, projectId)
-              : input.auto === undefined && roleSelection?.autoAccount === true
-                ? (autoModePick({
-                    settings: currentSettings,
-                    accounts: providers,
-                    projectId,
-                    background: true,
-                  }) ?? undefined)
-                : undefined;
-        const targetPinsModel =
-          input.target?.providerInstanceId !== undefined ||
-          input.target?.driverKind !== undefined ||
-          input.target?.model !== undefined ||
-          input.target?.options !== undefined;
+            : freshAutoPick !== undefined
+              ? freshAutoPick
+              : input.auto === true
+                ? yield* requireAutoModePick(currentSettings, providers, projectId)
+                : input.auto === undefined && roleSelection?.autoAccount === true
+                  ? (autoModePick({
+                      settings: currentSettings,
+                      accounts: providers,
+                      projectId,
+                      background: true,
+                    }) ?? undefined)
+                  : undefined;
+        const targetPinsModel = targetPinsProviderOrModel || input.target?.options !== undefined;
         const autoRoutingBase =
+          freshAutoPick === undefined &&
           !isRetryOfAcceptedDelegation &&
           committedThread === null &&
           reviewAssignment === undefined &&
@@ -4985,6 +5111,7 @@ const make = Effect.gen(function* () {
           }
         }
         const route =
+          freshAutoPick !== undefined ||
           constrainedRoute !== undefined ||
           isRetryOfAcceptedDelegation ||
           input.target !== undefined ||
@@ -5004,7 +5131,10 @@ const make = Effect.gen(function* () {
           constrainedRoute?.crossProviderFailoverFrom ??
           routeCrossProviderFailoverFrom ??
           prefailoverCrossProviderFrom;
-        const degradedReason = constrainedRoute?.degradedReason ?? route?.degradedReason;
+        const degradedReason =
+          (freshAutoResult?.status === "selected" ? freshAutoResult.degradedReason : undefined) ??
+          constrainedRoute?.degradedReason ??
+          route?.degradedReason;
         const target =
           route !== null && routeCrossProviderFailoverFrom !== undefined
             ? {
@@ -5014,7 +5144,7 @@ const make = Effect.gen(function* () {
                 )?.supportedRuntimeModes,
               }
             : primaryTarget;
-        if (!isRetryOfAcceptedDelegation) {
+        if (!isRetryOfAcceptedDelegation && freshAutoPick === undefined) {
           yield* requireAccountWithRoom(
             {
               selection: target.modelSelection,
@@ -5124,6 +5254,7 @@ const make = Effect.gen(function* () {
             ...(review === undefined ? {} : { review }),
             ...(reviewAssignment === undefined ? {} : { reviewAssignment }),
             ...(nonImplementationRole === undefined ? {} : { tags: [nonImplementationRole] }),
+            ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
           })
           .pipe(
             Effect.mapError((error) =>
@@ -5153,18 +5284,19 @@ const make = Effect.gen(function* () {
           (stored) =>
             stored.event.type === "run.created" && stored.event.threadId === childThreadId,
         );
-        if (
+        // The child's preparing run already counts against the repo cap, so its checkout is
+        // prepared after the admission reservation ends rather than counted twice meanwhile.
+        const prepareChildRun =
           childThreadId !== null &&
           childRunEvent?.event.type === "run.created" &&
           childRunEvent.event.payload.workspacePreparation !== undefined
-        ) {
-          yield* threadLaunch.prepareRun({
-            commandId,
-            threadId: childThreadId,
-            runId: childRunEvent.event.payload.id,
-          });
-        }
-        return taskId;
+            ? threadLaunch.prepareRun({
+                commandId,
+                threadId: childThreadId,
+                runId: childRunEvent.event.payload.id,
+              })
+            : undefined;
+        return { taskId, prepareChildRun };
       });
 
       // The command commits the child's preparing run, which only this call
@@ -5172,13 +5304,24 @@ const make = Effect.gen(function* () {
       // before awaitTask registers its wake-policy upgrade on interrupt.
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const taskId = needsRepoSlot
-            ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-                admission: repoConcurrencyAdmission,
-                projectId: input.target?.projectId ?? parent.thread.projectId,
-                use: () => dispatchDelegation,
-              })
-            : yield* dispatchDelegation;
+          const { taskId, prepareChildRun } = !needsRepoSlot
+            ? yield* dispatchDelegation(undefined)
+            : input.capExemption !== undefined
+              ? yield* dispatchDelegation(input.capExemption)
+              : yield* withRepoSlotOrUserRequest({
+                  admission: repoConcurrencyAdmission,
+                  projections,
+                  projectId: input.target?.projectId ?? parent.thread.projectId,
+                  // A child on another machine is counted there, apart from its parent's unit.
+                  ...(explicitEnvironmentId === undefined
+                    ? { delegatingThreadId: parent.thread.id }
+                    : {}),
+                  caller: parent.thread,
+                  runId: parentRun.id,
+                  use: (bypass, decision) =>
+                    dispatchDelegation(bypass, decision?.sharesSlotOf !== undefined),
+                });
+          if (prepareChildRun !== undefined) yield* prepareChildRun;
 
           return yield* input.mode === "wait"
             ? awaitTask(scope, taskId, parentRun, input.timeoutMs, restore)
@@ -5472,6 +5615,15 @@ const make = Effect.gen(function* () {
         const providers = yield* loadProviders;
         const cwd = yield* parentWorkspaceCwd(parent);
         const key = yield* requestKey(input.clientRequestId);
+        const holdsNoSlot = (request: (typeof input.threads)[number]) =>
+          passiveIntentOf(request.intent) !== undefined ||
+          request.interactionMode === "plan" ||
+          ((request.interactionMode === undefined || request.interactionMode === "inherit") &&
+            parent.thread.interactionMode === "plan");
+        const intentTags = (request: (typeof input.threads)[number]) => {
+          const passive = passiveIntentOf(request.intent);
+          return passive === undefined ? {} : { tags: [passive] };
+        };
         let requestedImplementationCount = 0;
         if (input.capExemption === undefined) {
           for (const [index, request] of input.threads.entries()) {
@@ -5482,16 +5634,14 @@ const make = Effect.gen(function* () {
               index,
             });
             if (yield* threadManagement.hasReceipt(itemCommandId)) continue;
-            const isPlan =
-              request.interactionMode === "plan" ||
-              ((request.interactionMode === undefined || request.interactionMode === "inherit") &&
-                parent.thread.interactionMode === "plan");
-            if (!isPlan) {
+            if (!holdsNoSlot(request)) {
               requestedImplementationCount += 1;
             }
           }
         }
-        const createBatch = Effect.gen(function* () {
+        const createBatch = Effect.fn("OrchestratorMcpService.createThreadsBatch")(function* (
+          repoCapBypass: RepoCapBypass | undefined,
+        ) {
           // Every thread's provider re-check shares the request's one wait.
           const recheckBy = yield* recheckDeadline;
           return yield* Effect.forEach(
@@ -5521,14 +5671,43 @@ const make = Effect.gen(function* () {
                       .getThreadShell(threadId)
                       .pipe(Effect.mapError(threadManagementFailure))
                   : null;
-                const autoPick =
-                  request.auto === true && committedThread === null
-                    ? yield* requireAutoModePick(
-                        yield* readSettings,
-                        providers,
-                        parent.thread.projectId,
-                      )
-                    : undefined;
+                let autoPick: ModelSelection | undefined = undefined;
+                let autoPickFromFreshSelector = false;
+                if (request.auto === true && committedThread === null) {
+                  const batchSettings = yield* readSettings;
+                  if (
+                    Option.isSome(accountRouting) &&
+                    accountRouting.value.selectFreshAuto !== undefined &&
+                    (batchSettings.defaultModelSelection?.quotaAwareAuto === true ||
+                      parent.thread.modelSelection.quotaAwareAuto === true)
+                  ) {
+                    const selected = yield* accountRouting.value.selectFreshAuto({
+                      projectId: parent.thread.projectId,
+                      background: true,
+                      discoverMcpSignIns: false,
+                      requesterThreadId: parent.thread.id,
+                      launchId: commandId,
+                    });
+                    if (selected.status === "no_eligible") {
+                      const until =
+                        selected.recovery === null
+                          ? " until an account reports available usage again"
+                          : ` until ${selected.recovery.resetsAt}`;
+                      return yield* failure(
+                        "provider_unavailable",
+                        `Auto has no eligible provider account${until}. The thread was not created. Retry when usage is available, or name another provider's model.`,
+                      );
+                    }
+                    autoPick = selected.selection;
+                    autoPickFromFreshSelector = true;
+                  } else {
+                    autoPick = yield* requireAutoModePick(
+                      batchSettings,
+                      providers,
+                      parent.thread.projectId,
+                    );
+                  }
+                }
                 // An accepted entry answers from its committed thread: its provider instance may be gone by now.
                 const resolved: ResolvedTarget =
                   committedThread !== null
@@ -5571,7 +5750,7 @@ const make = Effect.gen(function* () {
                   request.interactionMode,
                 );
                 yield* assertTargetEnabledForProject(parent, commandId, target);
-                if (!isRetryOfAcceptedCreation)
+                if (!isRetryOfAcceptedCreation && !autoPickFromFreshSelector)
                   yield* requireAccountWithRoom(
                     {
                       selection: target.modelSelection,
@@ -5624,6 +5803,10 @@ const make = Effect.gen(function* () {
                       : { linkOrigin: parent.thread.linkOrigin }),
                     ...(initialMessage === undefined ? {} : { initialMessage }),
                     launchedFrom: { threadId: scope.thread.threadId },
+                    ...intentTags(request),
+                    ...(repoCapBypass === undefined || holdsNoSlot(request)
+                      ? {}
+                      : { repoCapBypass }),
                   })
                   .pipe(
                     Effect.mapError((error) =>
@@ -5750,14 +5933,19 @@ const make = Effect.gen(function* () {
           );
         });
         const created =
-          requestedImplementationCount > 0
-            ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-                admission: repoConcurrencyAdmission,
-                projectId: parent.thread.projectId,
-                requestedCount: requestedImplementationCount,
-                use: () => createBatch,
-              })
-            : yield* createBatch;
+          input.capExemption !== undefined
+            ? yield* createBatch(input.capExemption)
+            : requestedImplementationCount > 0
+              ? yield* withRepoSlotOrUserRequest({
+                  admission: repoConcurrencyAdmission,
+                  projections,
+                  projectId: parent.thread.projectId,
+                  requestedCount: requestedImplementationCount,
+                  caller: parent.thread,
+                  runId: parentRun.id,
+                  use: createBatch,
+                })
+              : yield* createBatch(undefined);
         return { threads: created };
       },
     ),

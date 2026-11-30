@@ -46,6 +46,77 @@ export class ContextHandoffBackgroundWorkError extends Schema.TaggedError<Contex
 /** The failure code of a turn a provider refused because this account's login cannot run the model. */
 export const MODEL_NOT_SUPPORTED_FAILURE_CODE = "model_not_supported";
 
+/** The failure code when a provider rejects or cannot apply a binding model option (e.g. effort) before sending a prompt. */
+export const OPTION_NOT_SUPPORTED_FAILURE_CODE = "option_not_supported";
+
+/**
+ * Raised before any prompt is sent when a provider does not expose, rejects, or fails to apply
+ * a binding option selection (such as an explicitly requested effort level like `xhigh`).
+ */
+export class ProviderOptionSelectionError extends Schema.TaggedError<ProviderOptionSelectionError>()(
+  "ProviderOptionSelectionError",
+  {
+    model: Schema.String,
+    optionId: Schema.String,
+    value: Schema.String,
+    reason: Schema.Literals(["missing_option", "unsupported_value", "rejected", "not_applied"]),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    switch (this.reason) {
+      case "missing_option":
+        return `The provider did not expose option "${this.optionId}" required for "${this.optionId}=${this.value}" on model "${this.model}".`;
+      case "unsupported_value":
+        return `The model "${this.model}" does not support "${this.optionId}=${this.value}".`;
+      case "rejected":
+        return `The provider rejected "${this.optionId}=${this.value}" for model "${this.model}".`;
+      case "not_applied":
+        return `The provider did not apply "${this.optionId}=${this.value}" for model "${this.model}".`;
+    }
+  }
+}
+
+/**
+ * True only when the error chain proves the provider rejected a requested model or binding option
+ * strictly before a prompt was sent. Never matches timeouts or ambiguous transport errors.
+ */
+export function isConfirmedPreSendOptionOrModelRejection(cause: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = cause;
+  for (let depth = 0; depth < 16 && current != null && !seen.has(current); depth++) {
+    seen.add(current);
+    if (Cause.isCause(current)) {
+      current = Cause.squash(current);
+      continue;
+    }
+    if (typeof current !== "object") break;
+    const record = current as Record<string, unknown>;
+    const tag = record._tag;
+    if (tag === "ProviderStartStepTimeoutError" || tag === "AcpProcessExitedError") {
+      return false;
+    }
+    if (
+      tag === "ProviderOptionSelectionError" ||
+      tag === "AcpModelSelectionError" ||
+      tag === "CursorModelUnavailableError"
+    ) {
+      return true;
+    }
+    const failure = record.failure;
+    if (isProviderFailure(failure)) {
+      if (
+        failure.code === OPTION_NOT_SUPPORTED_FAILURE_CODE ||
+        failure.code === MODEL_NOT_SUPPORTED_FAILURE_CODE
+      ) {
+        return true;
+      }
+    }
+    current = record.cause;
+  }
+  return false;
+}
+
 /** The words a model slug is matched by in a model-scoped hold: `gpt-6.2-astra` is `gpt_6_2_astra`. */
 export function modelHoldScope(model: string): string {
   return model
@@ -175,7 +246,24 @@ function curatedCauseMessages(cause: unknown): {
             known: new ContextHandoffBackgroundWorkError().message,
             category: categoryMessage(),
           };
-        case "AcpModelSelectionError":
+        case "ProviderOptionSelectionError": {
+          const failure = makeProviderFailure({
+            message: stringField(cause, "message"),
+            class: "provider_error",
+            code: OPTION_NOT_SUPPORTED_FAILURE_CODE,
+            retryable: false,
+          });
+          return { known: failure.message, category: categoryMessage(), failure };
+        }
+        case "AcpModelSelectionError": {
+          const failure = makeProviderFailure({
+            message: stringField(cause, "message"),
+            class: "provider_error",
+            code: MODEL_NOT_SUPPORTED_FAILURE_CODE,
+            retryable: false,
+          });
+          return { known: failure.message, category: categoryMessage(), failure };
+        }
         // Setup errors carry text written for the user, never provider output.
         case "ProviderSetupError":
         case "ClaudeBackgroundWorkBlocksQueryReplacementError":

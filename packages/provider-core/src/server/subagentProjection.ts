@@ -65,8 +65,13 @@ export function makeSubagentChildThread(input: {
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }): OrchestrationV2AppThread {
-  // The remote parent delegated the parent thread, not its subagents.
-  const { delegatedFrom: _delegatedFrom, ...inherited } = input.parentThread;
+  // The remote parent delegated the parent thread, not its subagents, and a cap bypass belongs
+  // to the launch that took it.
+  const {
+    delegatedFrom: _delegatedFrom,
+    repoCapBypass: _launchBypass,
+    ...inherited
+  } = input.parentThread;
   return {
     ...inherited,
     createdBy: input.createdBy,
@@ -78,6 +83,8 @@ export function makeSubagentChildThread(input: {
     linkedPullRequest: null,
     pullRequests: [],
     historyOrigin: undefined,
+    // The launch started the parent, not its subagents.
+    launchedFrom: undefined,
     starredMessageIds: undefined,
     providerInstanceId: input.providerInstanceId,
     modelSelection: input.modelSelection,

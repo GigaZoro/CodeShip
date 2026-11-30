@@ -1,3 +1,176 @@
+## 2026-11-30 — The theme editor checks contrast
+
+- The theme editor lists every text or control color that falls below WCAG AA on its background, with its ratio and the one it needs. **Fix** changes only that color's lightness until it passes, **Fix all** does that for every listed pair, **Undo contrast fix** restores the colors, and **Greyscale preview** shows the app without color.
+- Every built-in theme is checked against the same list in CI, in both appearances, including Paper & Graphite's terminal colors.
+
+## 2026-11-30 — Windows landings survive a briefly held lock file and git 2.43
+
+- For people who work on T3.CodeShip: on Windows, a landing crashed with `EPERM` when something such as a virus scan held its lock file open at the moment it replaced it. It now retries that replacement for up to 2 seconds. The hook tests no longer expect `git checkout -b` to be refused on a git, such as 2.43, that never tells the hook about a branch switch. A landing now checks the branch as well as the commit, so switching to a new branch at the same commit during its wait stops it with `head-moved` instead of rebasing the wrong branch.
+
+## 2026-11-30 — Preserve cross-provider combinations for brainstorms and reviews
+
+- Fresh Auto launches now softly steer unrelated flexible work away from scarce cross-provider participants while another included provider has proven room, and replace prospective preservation with exact remaining obligations once a brainstorm or review workflow is declared.
+- Active workflow commitments recheck at each stage, release unused capacity on completion or cancellation, survive server restart reconciliation without prematurely releasing still-running children on wait timeouts, and work across any N eligible providers without promising unknown capacity.
+
+## 2026-11-30 — Background commands no longer keep a helper process each
+
+- On macOS and Linux, a command an agent starts with `t3_command_run` now writes its output straight to its log. It no longer starts a `t3 __command-log` helper that stayed in memory (about 75 MB each) for as long as anything the command started was still running. While the server runs, it cuts a log that passes 8 MB down to its last 4 MB: at once for a running command, and hourly for one that finished but left processes writing to it. On Linux, a command that writes to `/dev/stdout` or `/dev/stderr` by path, such as `echo warn >/dev/stderr`, now clears its earlier output from the log; use `>&2` instead.
+- Finished command logs are kept for 7 days, and the oldest go sooner once they add up to more than 2 GB. Records of lost commands stay the full 7 days.
+
+## 2026-11-30 — The mobile theme generator test runs on Windows
+
+- Maintainers: the generate-uniwind-themes test no longer fails on Windows with `Cannot find package 'tailwindcss'`. pnpm links packages with relative symlinks, which dangle when reached through a junction, so the test's temp copy now junctions each package to its real folder.
+
+## 2026-11-30 — Day and night appearance and the Paper & Graphite theme
+
+- **Settings → Appearance** has a **Day and night** mode that switches between light and dark at the times you set (07:00 and 19:00 by default, on this device's clock), without reloading. The command palette and the appearance shortcut offer it too. System stays the default.
+- New built-in theme **Paper & Graphite**: warm paper for the day, based on the MIT-licensed Flexoki palette, and calm graphite for the night. Text, inputs, focus and all 16 terminal colours meet WCAG AA contrast in both.
+- In Windows high-contrast (forced colours) mode, your message bubbles keep a visible edge.
+
+## 2026-11-30 — Settled threads say why they settled
+
+- Each settled thread now records why it settled: by you, by its agent, after no activity, when its pull request closed, after handing back its result, or when its agent-started work finished. Web and desktop show the reason in the row's hover card and the thread's status line; mobile shows it at the top of the row's long-press menu and in thread details. `t3_thread_read` returns it as `settledReason`.
+- A settled thread whose finished work you have not opened keeps its unread dot on the Settled shelf, on web, desktop and mobile.
+
+## 2026-11-30 — A parent chat shows its running child chats
+
+- A chat whose child chats still work (subagents, chats it launched, run forks and work delegated to a linked machine) now shows **↳ N running** in its sidebar row on web and desktop and in the mobile thread list, so a quiet parent no longer looks finished while its children work.
+- On web and desktop, hovering the row lists those children by title, and clicking **↳ N running** opens a menu of them to jump to. Children the parent already waits on keep counting under **Waiting on N**, and a machine that cannot be reached adds none, so no child is counted twice or shown running from stale state.
+
+## 2026-11-30 — Bind Auto launches at dispatch with lifecycle reconciliation
+
+- Fresh Auto launches are now bound once per logical launch at dispatch time on the destination server, spreading burst concurrent starts evenly across eligible providers and accounts without double-charging duplicate retries or native subagents.
+- Failed starts, cancellations, and pre-send failovers release their reservation once, uncertain provider acceptances stay pinned to their bound owner so retries return to that owner once, late usage readings reconcile cleanly, and server restart adoption hydrates active Auto runs idempotently.
+
+## 2026-11-30 — The repo cap counts landing units, not chats
+
+- An implementation chat delegated with `delegate_task` from a chat that already holds a repository slot now shares that slot instead of taking its own, for up to 3 such children; a 4th child takes a slot of its own. A chat and its sharing children count as one landing unit in `orchestrator_capabilities`' `activeImplementationThreadsByRepo`, and memory admission still applies to each child.
+- Implementation children of a landing chat only commit: `t3_command_run` refuses their `landing-turn.cjs land`, `land-rebased` and `push` with the new `landing_not_allowed` error, and the landing chat lands their work.
+
+## 2026-11-30 — Landings renumber a branch's new migration when main took its number
+
+- Maintainers: when two branches each add the next server migration, the one that lands second no longer fails its landing on the conflict in `Migrations.ts`. The landing renumbers its new migrations after main's last one, renaming their files and updating the imports, registry entries and their tests' `toMigrationInclusive`, then reports `renumbered migration 127 -> 128` and goes on. Any other conflict in that file still stops the landing.
+
+## 2026-11-30 — Chats show where they came from
+
+- A chat that another chat launched or forked shows "from <parent title>" in its sidebar hover card (and under its title in search results as "↳ <parent title>"). A scheduled run shows "scheduled: <task name>". Mobile shows the same line in the chat header.
+- New "Go to parent chat" command opens the chat's parent. It is in the command palette, the thread menu and sidebar context menu, and bound to `mod+alt+p`. On mobile it is a button in the chat header.
+
+## 2026-11-30 — Auto cross-provider coordination across all eligible providers
+
+- Auto mode now delivers its coordination brief to Antigravity and any orchestration-capable provider (not only Claude and Codex), trims long model catalogs fairly across providers under the 4000-byte budget, prefers another eligible provider for generic `role: "review"` delegations with same-provider fallback while preserving explicit, role-configured and skill-effort targets, and prevents review subagents from recursively delegating another review.
+
+## 2026-11-30 — A waiting chat says why its children are stuck
+
+- Each subagent a waiting chat lists, in the sidebar hover card, the waiting line at the end of the chat and the mobile background work sheet, now says what it needs: Needs approval, Needs input, Failed or Stalled.
+- Work running on a linked machine that is offline reads "<machine> offline", and when all the held work is stuck on one offline machine the chat reads "Waiting on <machine> · offline".
+
+## 2026-11-30 — Landing docs put one sentence on each line
+
+- Maintainers: the "Landing on main" section of the development guide keeps one sentence per line, so parallel landings that each change a sentence there stop conflicting on the same giant paragraph. The rendered text is unchanged.
+
+## 2026-11-30 — Background subagents that fail later keep their launch step
+
+- A background Claude subagent that fails in a later turn keeps `providerStepId` from the message that launched it, so the thrash breaker still counts its failure with the rest of that parallel launch instead of as a new retry.
+
+## 2026-11-30 — Final review removed
+
+- Removed **Final review**. Agents already ask other models to review their changes, so the setting, the thread menu switch and the follow-up review message are gone.
+
+## 2026-11-30 — API credit bars share the standard quota warning thresholds
+
+- Claude API credit bars on web and mobile now use the shared `usageLimitTone` warning and critical thresholds instead of a separate 20% cutoff, keeping credit and subscription meters consistent across surfaces.
+
+## 2026-11-30 — Claude API credits read at a glance
+
+- Usage now opens Claude API credits with one line: how much credit is left across all linked accounts and which account is spent first and when it expires. Each account gets one row with a bar, the amount left of its grant and a countdown to expiry, in the order CodeShip spends them, with spent accounts last.
+- Plans with no linked API account share one "Not linked" line with the claim steps folded under it, in place of a card of "Unknown" values for each plan. The mobile app shows the same summary.
+
+## 2026-11-30 — Agents check UI changes in the running app
+
+- Maintainers: agent instructions now require every user-visible change to be used in a real client before it lands, as a usability test as well as a render check, with screenshots kept as evidence.
+
+## 2026-11-30 — Parallel tool calls that fail alike no longer trip the thrash breaker
+
+- The run loop's thrash circuit breaker ends a run after 3 identical tool errors in a row. It counted each call of one parallel batch as a retry, so an agent that sent 3 or 4 calls at once and had all of them refused the same way (for example `t3_thread_launch` at a full repository cap) was aborted although it never retried. Calls the model sends in one step now count as one attempt; the same failure across 3 separate steps still ends the run.
+- Claude tool and subagent turn items carry `providerStepId`, the assistant message that issued them.
+
+## 2026-11-30 — Windows landing checks stop failing on a mismatched process id
+
+- Maintainers: a landing-turn test that stalls origin's receive-pack now records the stalled shell's Windows process id instead of Git Bash's MSYS id, so its "transport still runs" check no longer fails a Windows check whenever an unrelated process happens to have that number.
+
+## 2026-11-30 — See what a waiting chat still waits on
+
+- Hovering a waiting chat in the sidebar lists the subagents and tasks it still waits on, up to five with a count of the rest. A failed chat that left work running reads "Failed · N still running".
+- On mobile, long-press a waiting chat in the chat list and choose Show running work to open its background work.
+- The waiting line at the end of a chat lists each subagent and task on its own row, with its own Open and, for subagents, its own Stop; Stop all still stops everything. The mobile background work sheet gets the same per-subagent Stop.
+
+## 2026-11-29 — Landings no longer spend most of their time resetting a kept checkout
+
+- For people who work on T3.CodeShip: before each check, a landing reset its kept checkout with `git clean -x`, which reads every file under each `node_modules` it keeps. On Windows, with a full pnpm install, that one step took longer than the landing allows and kept other landings waiting for the slot. The reset now lists leftovers with `git ls-files --others --directory`, which never enters those folders, and deletes the rest itself.
+
+## 2026-11-29 — Landings stop re-checking a commit that failed twice
+
+- Maintainers: `check:changed` now names the steps that failed or timed out in its metrics file, and `landing-turn.cjs land` records them as `failedSteps` in `t3-landing/landings.jsonl`. Once `check:changed` has failed steps twice on the same code (the same tree, so a rebase onto the same main or a reworded commit does not reset it), `land` refuses a third run on it (`check-backoff`), lists the failed runs with their steps, and asks for a fix; a change to the code or a move of main resets the count. The ship skill now runs targeted `vp test run` and package typechecks before `land`, so the landing is no longer the first test run.
+
+## 2026-11-29 — Your messages start during the automatic update's wait
+
+- Fixed chats that looked stuck for hours overnight. While an automatic update waited up to three hours for running chats to finish, it also held every new message, so a message you sent sat queued until the restart. Now only automatic starts wait: scheduled runs, agents' wakes and messages, and automatic retries. Your own messages and Retry start right away. A manual update and the last minutes before the restart still hold everything, on every backend of the desktop app.
+
+## 2026-11-29 — Pre-send model and effort verification for Auto launches
+
+- ACP, Claude, and Codex adapters now verify the requested model and binding reasoning effort strictly before sending a prompt, failing with a typed pre-send option/model rejection instead of silently downgrading when an effort level is missing, unsupported, rejected, or unapplied; fresh Auto launches retry the next eligible provider with zero prompts sent to the rejected target while manual named efforts remain binding and ambiguous errors never duplicate execution.
+
+## 2026-11-29 — A failed landing brings its worktree's dependencies up to main
+
+- Maintainers: when `landing-turn.cjs land` stops without landing after its rebase changed `pnpm-lock.yaml`, it runs `vp i --frozen-lockfile --prefer-offline` in the lander's worktree. It reports the local and gate vite-plus versions, so `vp fmt` and the commit hooks there no longer format with an older vite-plus than the gate does.
+
+## 2026-11-29 — Fit scripts tests within loaded-machine timeout budgets
+
+- Maintainers: `scripts` package tests (`cli-external-packages`, `knip-schemas`, and `cached-tests`) now run concurrently and within bounded fixtures so `cd scripts && vp run test` fits its timeout budget on loaded machines (AB#5511).
+
+## 2026-11-29 — Validate uncached test lists in check:changed
+
+- Maintainers: `check:changed` now fails fast before running checks if any entry in `uncachedTests` or `hostUncachedTests` is no longer a regular file listed by Git, preventing renamed or replaced tests from silently running cached (AB#6058).
+
+## 2026-11-29 — Landings from partial clones fetch before they rebase
+
+- Maintainers: before each rebase, `landing-turn.cjs` in a partial clone fetches, in one call from the landing remote, the file versions it lacks among main's version of each file the two tips differ in, both sides of every change the rebase replays, and both sides of each main change to the same files, which the rebase reads to drop changes main already has. A failed prefetch only logs, leaving the rebase to fetch as before. Git then has nothing to fetch mid-rebase, where origin once refused a fetch naming a blob the rebase had just merged and the landing failed before any check.
+
+## 2026-11-29 — Destination-server fresh Auto selector (AB#7420)
+
+- Routed fresh Auto launches across interactive, scheduled, CLI, MCP, role-Auto delegate, and Auto reviewer entry points through one destination-server selection boundary so start eligibility and dispatch always agree.
+- Balanced fresh Auto across all project-enabled provider instances from the destination registry regardless of the started-thread failover setting, with provider-first rotation on equally eligible unknown meters and full preservation of project permissions, capabilities, options-only targets, pins, named destinations, and native child affinity.
+
+## 2026-11-29 — Landings refuse to start on a nearly full disk
+
+- Maintainers: `landing-turn.cjs land` now stops at once, naming the volume and its free space, when the clone's Git folder or its warm checkouts have less than 10 GiB free. Before, a landing on a full disk failed halfway through a git write and lost its status.
+
+## 2026-11-29 — Agents and clients can see which chat launched a chat
+
+- `t3_thread_list` and `t3_thread_read` now show `launchedFrom` for a chat another chat's agent started, so an agent can follow a launched chat back to the chat that started it.
+- A subagent working inside a launched chat no longer counts as that chat's own launched chat, so it no longer holds the launching chat from settling on its own. Subagents that already copied the link lose it on upgrade.
+- The web and mobile apps now receive the link, ready for the chat list to show it.
+
+## 2026-11-29 — Passive launch intent and a server-derived user exemption for the repository cap
+
+- `t3_thread_launch` and `create_threads` take an `intent` (`implementation`, `research`, `review`, `plan`, `design` or `brainstorm`). A passive intent stamps its tag on the new thread, holds no repository slot, and so is not refused at the cap; `t3_command_run` refuses the landing turn and `check:changed` from such a thread with `passive_intent_cannot_land`. `t3_thread_configure` reads and switches a thread's `intent`; switching to `implementation` takes a slot, and a review assignment's thread stays a review.
+- `t3_thread_launch`, `create_threads`, local `delegate_task`, and switching a thread to `implementation` now pass a full repository cap when the calling turn holds only messages a person typed, in a thread that no scheduled task started directly or through the threads that launched or delegated it. A message another thread steered into the turn, a delegate's result, a queued message an agent edited, or an agent's answer to a question the turn asked withdraws it: an edit of a queued message now records its editor as the message's author, so a person's later rewrite makes it theirs again. A delegated task keeps neither its parent's passive intent tag nor its parent's cap bypass, and a person-requested `delegate_task` past the cap stays on this machine. The server derives this from recorded provenance, so agents cannot claim it, and the new thread records `repoCapBypass: "user_requested"`. `capExemption` stays limited to `broken_main` and `incident`, and is now recorded on the thread too.
+- A thread switched to a passive intent while it is landing keeps its repository slot until the landing ends.
+
+## 2026-11-29 — knip and the license check replay across rebases in `check:changed`
+
+- Maintainers: `vp run check:changed` now runs knip's two passes and the third-party license check as Vite+ tasks (`knip:check:files`, `knip:check:exports`, `licenses:check` in `vite.config.ts`) that replay their last result while none of the files they read changed, so the recheck after a rebase over unrelated commits skips them instead of running them cold. `vp run knip:check` runs the same tasks.
+
+## 2026-11-29 — Landers free their warm checkout while they wait on Windows
+
+- Maintainers: a landing gives its warm checkout back as soon as its local `check:changed` passes, instead of holding it through the Windows check, so other landers on the same machine start their checks without queueing behind it. The landing now prints a line when it starts waiting on the Windows check.
+
+## 2026-11-29 — Unattended 1Password reads stay within the daily limit
+
+- CodeShip read each unattended 1Password secret every 5 minutes, which is 288 reads a day per secret. 1Password Individual and Families accounts allow 1,000 service-account reads a day for the whole account, so a handful of secrets could exhaust it and stop every machine at once. CodeShip now reads them at start and checks for changes once an hour, so a rotated value can take up to an hour to arrive.
+- The background service guide shows how to allow every field of one dedicated vault with a single anchored sudo rule, so adding a secret needs no sudoers edit, and how to check the rule still refuses everything else.
+
 ## 2026-11-29 — A Claude thread keeps the account that wrote its saved thinking
 
 - Claude accepts saved thinking only from the account that produced it. CodeShip no longer resumes or forks a Claude conversation with another account's thinking, which failed with "can't use thinking from another organization"; the thread continues in a fresh Claude session that gets a text summary of the conversation instead.

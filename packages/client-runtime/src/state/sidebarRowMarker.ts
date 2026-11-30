@@ -11,6 +11,7 @@ export const ROW_MARKER_PRIORITY = [
   "failed",
   "pr",
   "machineOffline",
+  "runningChildren",
   "draft",
   "queued",
   "terminal",

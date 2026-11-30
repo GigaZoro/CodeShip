@@ -74,6 +74,7 @@ function makeDynamicToolItem(input: {
   readonly toolName: string;
   readonly status?: OrchestrationV2TurnItem["status"];
   readonly output?: unknown;
+  readonly providerStepId?: string;
 }): ProviderAdapter.ProviderAdapterV2Event {
   return {
     type: "turn_item.updated",
@@ -90,6 +91,7 @@ function makeDynamicToolItem(input: {
       ordinal: 1,
       status: input.status ?? "completed",
       title: input.toolName,
+      ...(input.providerStepId === undefined ? {} : { providerStepId: input.providerStepId }),
       startedAt: now,
       completedAt: input.status === "running" ? null : now,
       updatedAt: now,
@@ -304,6 +306,58 @@ describe("RunLoopGuard", () => {
     assert.equal(tripped.limit, 3);
     assert.include(tripped.reason, "thrash circuit breaker");
     assert.include(tripped.reason, tripped.errorSignature ?? "");
+  });
+
+  it("counts parallel calls from one model step as a single attempt", () => {
+    const state = makeRunLoopGuardState({ role: "interactive" });
+    const capacityFull = {
+      isError: true,
+      content: [{ type: "text", text: '{"code":"repo_capacity_full","message":"11/4 active"}' }],
+    };
+    const step = (stepId: string, id: string) =>
+      stepRunLoopGuard(state, {
+        event: makeDynamicToolItem({
+          id,
+          toolName: "mcp__t3-code__t3_thread_launch",
+          status: "failed",
+          output: capacityFull,
+          providerStepId: stepId,
+        }),
+        attemptId,
+        rootThreadId: threadId,
+        rootProviderThreadId,
+      });
+
+    for (const id of ["p:1", "p:2", "p:3", "p:4"]) {
+      assert.isNull(step("msg:1", id));
+    }
+    assert.equal(state.consecutiveErrorCount, 1);
+
+    assert.isNull(step("msg:2", "r:1"));
+    const tripped = step("msg:3", "r:2");
+    assert.isNotNull(tripped);
+    assert.equal(tripped.code, "thrash_circuit_breaker");
+    assert.equal(tripped.observedCount, 3);
+  });
+
+  it("still counts each identical failure that carries no model step", () => {
+    const state = makeRunLoopGuardState({ role: "interactive" });
+    const step = (id: string) =>
+      stepRunLoopGuard(state, {
+        event: makeDynamicToolItem({
+          id,
+          toolName: "t3.query",
+          status: "failed",
+          output: { isError: true, content: [{ type: "text", text: "ECONNREFUSED" }] },
+        }),
+        attemptId,
+        rootThreadId: threadId,
+        rootProviderThreadId,
+      });
+
+    assert.isNull(step("c:1"));
+    assert.isNull(step("c:2"));
+    assert.equal(step("c:3")?.code, "thrash_circuit_breaker");
   });
 
   it("resets consecutive error counter on distinct error, successful tool, or completed root turn", () => {

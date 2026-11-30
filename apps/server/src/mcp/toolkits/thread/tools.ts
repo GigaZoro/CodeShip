@@ -16,7 +16,11 @@ import {
   OrchestrationV2DispatchCommandResult,
   OrchestrationV2ThreadForkSourcePoint,
 } from "@t3tools/contracts/orchestrationV2";
-import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import {
+  OrchestratorMcpFailure,
+  OrchestratorMcpThreadIntent,
+} from "@t3tools/contracts/orchestratorMcp";
+import { ThreadIntent } from "@t3tools/contracts/repoCap";
 import {
   ProviderInteractionMode,
   ProviderUserInputAnswers,
@@ -168,15 +172,22 @@ const threadConfiguration = Schema.Struct({
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  intent: ThreadIntent,
 });
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,
   description:
-    "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`.",
+    "Read a thread's provider, model, modes, and intent, or set its provider, model, and options with `modelSelection`, or its `intent`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
     modelSelection: Schema.optional(ModelSelection),
+    intent: Schema.optional(
+      OrchestratorMcpThreadIntent.annotate({
+        description:
+          "Any intent but implementation holds no repository slot and cannot land or run check:changed. Switching to implementation takes a slot, so it is refused at the repo cap.",
+      }),
+    ),
   }),
   success: Schema.Union([threadConfiguration, OrchestrationV2DispatchCommandResult]),
   dependencies: [...commandTool.dependencies, ProviderRegistry.ProviderRegistry],

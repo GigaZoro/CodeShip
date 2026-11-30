@@ -1,6 +1,9 @@
 import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
-import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2ServerCommand,
+} from "@t3tools/contracts/orchestrationV2";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
 import { appendUserInputAttachmentPaths } from "../provider/userInputAttachments.ts";
 import * as Effect from "effect/Effect";
@@ -99,7 +102,7 @@ const withGuestAttachments = Effect.fn("ThreadMessageIntake.withGuestAttachments
  */
 export const withQueuedAttachmentsOnSignOutText = Effect.fn(
   "ThreadMessageIntake.withQueuedAttachmentsOnSignOutText",
-)(function* (command: Extract<OrchestrationV2Command, { readonly type: "queued-run.edit" }>) {
+)(function* (command: Extract<OrchestrationV2ServerCommand, { readonly type: "queued-run.edit" }>) {
   if (
     command.attachments !== undefined ||
     !isProviderSignOutPrompt({ text: command.text, attachments: [] })
@@ -129,7 +132,7 @@ export const withQueuedAttachmentsOnSignOutText = Effect.fn(
  * that keeps its attachments is the one case decided here.
  */
 export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(function* (
-  incoming: OrchestrationV2Command,
+  incoming: OrchestrationV2ServerCommand,
   sender: { readonly managesProviders: boolean },
 ) {
   const command =

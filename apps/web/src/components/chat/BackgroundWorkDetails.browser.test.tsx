@@ -68,9 +68,12 @@ it("opens full command details for short labels and keeps pending tasks current"
             ordinal: 2,
           },
         ],
+        subagents: [],
         stopDisabled: false,
         stopping: false,
         onStop: async () => undefined,
+        stoppingTaskId: null,
+        onStopTask: () => {},
         onOpenThread: () => undefined,
       })}
     />
@@ -114,9 +117,12 @@ it("gives a subagent the same status as the background work line", async () => {
           },
         ],
         turnItems: [],
+        subagents: [],
         stopDisabled: false,
         stopping: false,
         onStop: async () => undefined,
+        stoppingTaskId: null,
+        onStopTask: () => {},
         onOpenThread: () => undefined,
       })}
     />,

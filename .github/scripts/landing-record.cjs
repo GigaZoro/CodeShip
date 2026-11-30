@@ -8,6 +8,9 @@ const SCHEMA = 1;
 const FILE_MAX_LINES = 1000;
 // A rotation takes milliseconds, so a lock this old was left by a lander that died in one.
 const STALE_LOCK_MS = 60 * 1000;
+const RECORDS_FOLDER = "t3-landing";
+// Oldest first: the rotated file, then the current one.
+const RECORD_FILES = ["landings.1.jsonl", "landings.jsonl"];
 
 function warn(what, error) {
   const [reason] = String(error?.message ?? error).split("\n");
@@ -89,6 +92,8 @@ function startLandingRecord({ now, clock, carried }) {
     releaseConfirmed: null,
     speculativeReused: null,
     remote: null,
+    tree: null,
+    failedSteps: null,
   };
 
   /** Starts timing the phase `name`; the function it returns ends it. A phase that runs twice adds up. */
@@ -118,9 +123,9 @@ function startLandingRecord({ now, clock, carried }) {
       }
     },
     /**
-     * `branch`, `base`, `head`, `stage` ("before-wait", "waiting", "under-turn" or "remote"), `releaseConfirmed`
-     * (null while no turn was taken), `speculativeReused` (boolean when a speculative pre-check ran, null otherwise),
-     * or `remote` (boolean when landing ran on a remote host, null otherwise — never a host name or path).
+     * `branch`, `base`, `head`, `tree`, `stage` ("before-wait", "waiting", "under-turn" or "remote"), `releaseConfirmed`
+     * (null while no turn was taken), `speculativeReused` (null unless a speculative pre-check ran), `remote` (null unless
+     * landing ran on a remote host; never a host name or path), or `failedSteps` (a failed check's `{ name, outcome }`).
      */
     note: (values) => Object.assign(fields, values),
     carry: () => JSON.stringify({ startedAt, elapsedMs: elapsed(), phases }),
@@ -132,7 +137,17 @@ function startLandingRecord({ now, clock, carried }) {
       let file;
       try {
         for (const end of open) end();
-        const { branch, base, head, stage, releaseConfirmed, speculativeReused, remote } = fields;
+        const {
+          branch,
+          base,
+          head,
+          stage,
+          releaseConfirmed,
+          speculativeReused,
+          remote,
+          tree,
+          failedSteps,
+        } = fields;
         const record = {
           schema: SCHEMA,
           startedAt,
@@ -144,12 +159,14 @@ function startLandingRecord({ now, clock, carried }) {
           releaseConfirmed,
           ...(typeof speculativeReused === "boolean" ? { speculativeReused } : {}),
           ...(typeof remote === "boolean" ? { remote } : {}),
+          ...(typeof tree === "string" ? { tree } : {}),
+          ...(Array.isArray(failedSteps) ? { failedSteps } : {}),
           durationMs: Math.round(elapsed()),
           phases: Object.fromEntries(
             Object.entries(phases).map(([name, ms]) => [name, Math.round(ms)]),
           ),
         };
-        file = path.join(gitDir(), "t3-landing", "landings.jsonl");
+        file = path.join(gitDir(), RECORDS_FOLDER, RECORD_FILES[1]);
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.appendFileSync(file, `${JSON.stringify(record)}\n`);
       } catch (error) {
@@ -165,4 +182,44 @@ function startLandingRecord({ now, clock, carried }) {
   };
 }
 
-module.exports = { startLandingRecord };
+/**
+ * The landings in the clone's Git folder `gitDir` whose check:changed run of `tree` against `base` failed a step, oldest
+ * first. The tree, not the commit: each rebase onto the same main makes a new commit of the same code. A run that only
+ * timed out, or failed outside check:changed's steps (an install), says nothing about the code.
+ */
+function failedChecksOf(gitDir, tree, base) {
+  const failures = [];
+  for (const name of RECORD_FILES) {
+    let text;
+    try {
+      text = fs.readFileSync(path.join(gitDir, RECORDS_FOLDER, name), "utf8");
+    } catch (error) {
+      if (error.code !== "ENOENT") warn(`read the landing records in ${name}`, error);
+      continue;
+    }
+    for (const line of text.split("\n")) {
+      let record;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        // The empty last line, or one a lander that died cut short.
+        continue;
+      }
+      if (
+        record?.tree === tree &&
+        record.base === base &&
+        record.status === "check-failed" &&
+        Array.isArray(record.failedSteps) &&
+        record.failedSteps.some(
+          (step) =>
+            typeof step?.name === "string" && step.name.length > 0 && step.outcome === "FAIL",
+        )
+      ) {
+        failures.push(record);
+      }
+    }
+  }
+  return failures;
+}
+
+module.exports = { failedChecksOf, startLandingRecord };

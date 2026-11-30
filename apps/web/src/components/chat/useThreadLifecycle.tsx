@@ -30,6 +30,7 @@ import {
 import {
   canSnooze,
   effectiveSnoozed,
+  settledReasonLabel,
   snoozeWakeLabel,
   threadWokeAt,
 } from "@t3tools/client-runtime/state/thread-settled";
@@ -65,6 +66,8 @@ import { buildThreadRouteParams } from "../../threadRoutes";
 import { composerDraftHasUserContent, useComposerDraftStore } from "../../composerDraftStore";
 import { useEnvironmentScope, useEnvironmentScopeDenied } from "~/state/session";
 import { threadEnvironment } from "../../state/threads";
+import { orchestrationEnvironment } from "../../state/orchestration";
+import type { SubagentStopTarget } from "@t3tools/client-runtime/state/subagentRuntime";
 import { vcsEnvironment } from "../../state/vcs";
 import { useChildThreadInputs, readThreadShell, waitForThreadShell } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
@@ -130,6 +133,7 @@ interface ThreadLifecycleInput {
   readonly runIsLive: boolean;
   readonly pendingBackgroundTasks: Parameters<typeof backgroundWorkNowItem>[0]["tasks"];
   readonly turnItems: Parameters<typeof backgroundWorkNowItem>[0]["turnItems"];
+  readonly subagents: Parameters<typeof backgroundWorkNowItem>[0]["subagents"];
   readonly activePendingApproval: PendingThreadRequests["activePendingApproval"];
   readonly activePendingUserInput: PendingThreadRequests["activePendingUserInput"];
   readonly localCheckoutBranchMismatch: {
@@ -183,6 +187,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     runIsLive,
     pendingBackgroundTasks,
     turnItems,
+    subagents,
     activePendingApproval,
     activePendingUserInput,
     localCheckoutBranchMismatch,
@@ -482,6 +487,39 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     }
   };
   const handleStopBackgroundWorkStable = useStableCallback(handleStopBackgroundWork);
+  const stopWorkflow = useAtomCommand(orchestrationEnvironment.stopWorkflow, {
+    reportFailure: false,
+  });
+  // By thread: the chat view stays mounted across threads, so one thread's Stop must not block another's.
+  const [stoppingTaskIds, setStoppingTaskIds] = useState<Record<string, string | undefined>>({});
+  const stoppingTaskId = stoppingTaskIds[`${environmentId}:${activeThreadId}`] ?? null;
+  const handleStopBackgroundTask = async (taskId: string, target: SubagentStopTarget) => {
+    const threadKey = `${environmentId}:${activeThreadId}`;
+    if (
+      stoppingTaskIds[threadKey] !== undefined ||
+      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+    )
+      return;
+    setStoppingTaskIds((current) => ({ ...current, [threadKey]: taskId }));
+    const result =
+      target.kind === "workflow"
+        ? await stopWorkflow({ environmentId, input: target.input })
+        : await interruptThreadTurn({ environmentId, input: target.input });
+    setStoppingTaskIds((current) =>
+      current[threadKey] === taskId ? { ...current, [threadKey]: undefined } : current,
+    );
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      toastManager.add({
+        type: "error",
+        title:
+          target.kind === "workflow" ? t("Could not stop workflow") : t("Could not stop subagent"),
+        data: { source: "user-action" },
+      });
+    }
+  };
+  const handleStopBackgroundTaskStable = useStableCallback(
+    (taskId: string, target: SubagentStopTarget) => void handleStopBackgroundTask(taskId, target),
+  );
   const openRelatedThreadGenerationRef = useRef(0);
   // A task delegated to a linked environment opens there; the default is this thread's own.
   // `intent` comes from the rows that open a subagent, and says the thread is one.
@@ -647,10 +685,13 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
           threadId: activeThread.id,
           tasks: activeBackgroundTasks,
           turnItems,
+          subagents,
           // Interrupt stops the active run first, not this work; the composer owns that Stop.
           stopDisabled: runIsLive || !canOperateThread || isStoppingBackgroundWork,
           stopping: isStoppingBackgroundWork,
           onStop: handleStopBackgroundWorkStable,
+          stoppingTaskId,
+          onStopTask: handleStopBackgroundTaskStable,
           onOpenThread: onOpenRelatedThreadStable,
         },
         t,
@@ -664,6 +705,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   // The relative times read the clock; nowMinute re-renders them on the minute.
   const snoozedUntil = activeThreadShell?.snoozedUntil ?? null;
   const settledAt = activeThreadShell?.settledAt ?? null;
+  const settledReason = settledReasonLabel(activeThreadShell?.settledReason);
   // Same rounding as the sidebar's snoozed shelf, so both read the same hour.
   const snoozeNow = `${nowMinute}:00.000Z`;
   const snoozeWake =
@@ -685,9 +727,14 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     <ThreadStatusLine
       icon={<CheckCircle2Icon />}
       label={
-        settledAt
-          ? t("Settled {time}", { time: formatRelativeTimeLabel(settledAt, undefined, t) })
-          : t("Settled")
+        settledAt === null
+          ? (settledReason ?? t("Settled"))
+          : settledReason === null
+            ? t("Settled {time}", { time: formatRelativeTimeLabel(settledAt, undefined, t) })
+            : t("{reason} · {time}", {
+                reason: settledReason,
+                time: formatRelativeTimeLabel(settledAt, undefined, t),
+              })
       }
       clockMinute={nowMinute}
       actionLabel={isUnsettling ? t("Un-settling...") : t("Un-settle")}

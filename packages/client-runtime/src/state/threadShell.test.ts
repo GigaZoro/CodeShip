@@ -36,6 +36,7 @@ function makeHarness(
     Atom.make<OrchestrationV2ShellSnapshot | null>(v2ShellSnapshot),
   );
   const stalledAfterMsAtom = Atom.make<number | null>(null);
+  const showsLastKnownStateAtom = Atom.family((_environmentId: EnvironmentId) => Atom.make(false));
   const catalogValueAtom = Atom.make({
     isReady: true,
     entries: new Map(
@@ -59,11 +60,13 @@ function makeHarness(
     snapshotAtom,
     catalogValueAtom,
     stalledAfterMsAtom,
+    showsLastKnownStateAtom,
     threads: createEnvironmentThreadShellAtoms({
       catalogValueAtom,
       snapshotAtom,
       hiddenThreadTagsAtom: () => Atom.make(null),
       stalledAfterMsAtom: () => stalledAfterMsAtom,
+      showsLastKnownStateAtom,
     }),
   };
 }
@@ -906,6 +909,34 @@ describe("v2 thread shell lists", () => {
     disposeParent();
     disposeTags();
     disposeNavigation();
+    registry.dispose();
+  });
+
+  it("drops a delegated child's run from its parent while the child's machine is unreachable", () => {
+    const { registry, threads, snapshotAtom, showsLastKnownStateAtom } = makeHarness([
+      environmentId,
+      remoteEnvironmentId,
+    ]);
+    const parent = { ...v2ThreadShell, status: "idle" as const };
+    const task = {
+      ...v2ThreadShell,
+      id: ThreadId.make("remote-task"),
+      status: "running" as const,
+      activityRunStatus: "running" as const,
+      delegatedFrom: { environmentId, threadId: parent.id, title: parent.title },
+    };
+    registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [parent] });
+    registry.set(snapshotAtom(remoteEnvironmentId), { ...v2ShellSnapshot, threads: [task] });
+    const children = threads.runningChildThreadsAtom({ environmentId, threadId: parent.id });
+    const dispose = registry.mount(children);
+    expect(registry.get(children).map((child) => child.threadId)).toEqual([task.id]);
+
+    registry.set(showsLastKnownStateAtom(remoteEnvironmentId), true);
+    expect(registry.get(children)).toEqual([]);
+
+    registry.set(showsLastKnownStateAtom(remoteEnvironmentId), false);
+    expect(registry.get(children).map((child) => child.threadId)).toEqual([task.id]);
+    dispose();
     registry.dispose();
   });
 

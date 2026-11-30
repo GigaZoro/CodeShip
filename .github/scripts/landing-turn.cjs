@@ -11,7 +11,7 @@ const path = require("node:path");
 const { StringDecoder } = require("node:string_decoder");
 const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
 const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
-const { startLandingRecord } = require("./landing-record.cjs");
+const { failedChecksOf, startLandingRecord } = require("./landing-record.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
 const { STOP_TREE_MS, endGroup, probeGroup, spawnChild, spawnTree } = require("./process-tree.cjs");
 const { MERGE_DRIVER_CONFIG, notesMergeProblem } = require("./release-notes.cjs");
@@ -80,6 +80,13 @@ const MAX_WAIT_MS = TURN_MAX_MS + LEASE_TTL_MS + QUEUE_STALE_MS + LEASE_CALL_MS;
 // One fetch or push of main. Renewals go on through it, so a call that hangs would otherwise hold main until the
 // turn's end.
 const MAIN_CALL_MS = 10 * 60 * 1000;
+// A check slot is the scarcest thing landers share, and a third run of code that failed check:changed twice almost
+// always fails again: the lander fixes it first.
+const CHECK_FAILURES_MAX = 2;
+// What a check:changed metrics file may name, so a mangled one cannot fill the landing record.
+const FAILED_STEPS_MAX = 20;
+const STEP_NAME_MAX = 200;
+const FAILED_OUTCOMES = new Set(["FAIL", "TIMEOUT"]);
 const BOUNDED_GIT = path.join(__dirname, "bounded-git.cjs");
 // How long past a call's limit the landing waits for bounded-git.cjs to end the call: its stop's limit, and the start
 // of its processes. A bounded-git.cjs it ends after that still has the call's processes ended.
@@ -137,13 +144,14 @@ function gitCommand(cwd, args, { env, config = [] }) {
   return [["-C", cwd, ...flags, ...args], { env: mergedEnv, windowsHide: true }];
 }
 
-function gitResult(args, { status, stdout, stderr, timeoutMs, allowFailure }) {
+function gitResult(args, { status, stdout, stderr, timeoutMs, allowFailure, trimOutput = true }) {
   // A call that ran out of time is a failed one; like any failed push, it may still have changed origin.
   const timedOut = timeoutMs !== undefined;
   const ok = !timedOut && status === 0;
   const message = timedOut ? `did not finish within ${timeoutMs / 1000} seconds.` : stderr.trim();
   if (!ok && !allowFailure) throw new Error(`git ${args[0]} failed: ${message}`);
-  return { ok, timedOut, status, stdout: stdout.trim(), stderr: message };
+  // NUL-separated output keeps its edges: an entry may begin with a space.
+  return { ok, timedOut, status, stdout: trimOutput ? stdout.trim() : stdout, stderr: message };
 }
 
 function git(cwd, args, { allowFailure = false, timeoutMs, ...options } = {}) {
@@ -179,7 +187,16 @@ function runAfter(ms, run) {
 async function gitAsync(
   cwd,
   args,
-  { allowFailure = false, timeoutMs, after = runAfter, trackChild, signal, ...options } = {},
+  {
+    allowFailure = false,
+    timeoutMs,
+    after = runAfter,
+    trackChild,
+    signal,
+    input,
+    trimOutput,
+    ...options
+  } = {},
 ) {
   if (signal?.aborted) {
     if (allowFailure) {
@@ -206,6 +223,9 @@ async function gitAsync(
   };
   child.stdout.on("data", collect(output.stdout));
   child.stderr.on("data", collect(output.stderr));
+  // A git that exits before reading it all closes the pipe; its exit status reports why.
+  child.stdin.on("error", () => {});
+  child.stdin.end(input);
   const cancel = limited ? after(timeoutMs, stop) : () => {};
   try {
     const { code, stopped } = await done;
@@ -228,7 +248,14 @@ async function gitAsync(
       throw new Error(`git ${args[0]} aborted`);
     }
     const ranOut = stopped ? timeoutMs : undefined;
-    return gitResult(args, { status: code, stdout, stderr, timeoutMs: ranOut, allowFailure });
+    return gitResult(args, {
+      status: code,
+      stdout,
+      stderr,
+      timeoutMs: ranOut,
+      allowFailure,
+      trimOutput,
+    });
   } finally {
     cancel();
     signal?.removeEventListener("abort", stop);
@@ -343,7 +370,7 @@ function recordHolder(cwd, turn, { pushing = false } = {}) {
   const record = { pid: process.pid, host: processHost() ?? os.hostname(), checkout: cwd, pushing };
   // Renamed into place, so a waiter never reads half a record.
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(record));
-  fs.renameSync(`${file}.tmp`, file);
+  renameReplacing(`${file}.tmp`, file);
 }
 
 /** Recursive, so whatever stands at the record's path, a folder included, cannot keep a lease from being taken. */
@@ -1344,27 +1371,327 @@ function keepAwake({
   holder.unref();
 }
 
+// The paths and object ids of a raw diff's `:<mode> <mode> <id> <id> <status>` lines; absent files and submodules have
+// no blob.
+function rawDiff(output) {
+  const header = /^\n*:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) [A-Z]\d*$/;
+  const fields = output.split("\0");
+  const paths = [];
+  const blobs = [];
+  for (let index = 0; index < fields.length; index += 1) {
+    const match = header.exec(fields[index]);
+    if (!match) continue;
+    index += 1;
+    paths.push(fields[index]);
+    for (const [mode, oid] of [
+      [match[1], match[3]],
+      [match[2], match[4]],
+    ]) {
+      if (mode !== "000000" && mode !== "160000") blobs.push(oid);
+    }
+  }
+  return { paths: paths.sort().join("\0"), blobs };
+}
+
+// The promisor remote `remote` names, by name or by URL, as callers pass either.
+function promisorRemote(cwd, remote) {
+  const { stdout } = git(cwd, ["config", "--get-regexp", "^remote\\..*\\.(promisor|url)$"], {
+    allowFailure: true,
+  });
+  const remotes = new Map();
+  for (const line of stdout.split("\n")) {
+    const match = /^remote\.(.+)\.(promisor|url) (.*)$/.exec(line);
+    if (!match) continue;
+    const entry = remotes.get(match[1]) ?? {};
+    entry[match[2]] = match[3];
+    remotes.set(match[1], entry);
+  }
+  for (const [name, entry] of remotes) {
+    if (
+      (name === remote || entry.url === remote) &&
+      /^(true|yes|on|1)$/i.test(entry.promisor ?? "")
+    )
+      return name;
+  }
+  return null;
+}
+
+/**
+ * A partial clone fetches the file versions a rebase needs while it runs, and one such fetch once asked origin for a
+ * blob the rebase had just merged and was refused (AB#7170). Fetching them first leaves the rebase none to fetch:
+ * main's version of each file the two tips differ in, both sides of every change the rebase replays, and both sides of
+ * each main change whose paths match one, which the rebase reads to drop changes main already has.
+ */
+async function prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild }) {
+  const promisor = promisorRemote(cwd, remote);
+  if (!promisor) return;
+  const bounded = { signal, trackChild, timeoutMs: MAIN_CALL_MS };
+  const raw = ["--raw", "--no-abbrev", "--no-renames", "--no-relative", "-z"];
+  try {
+    const [tips, commits] = await Promise.all([
+      gitAsync(cwd, ["diff-tree", "-r", ...raw, "HEAD", base], bounded),
+      gitAsync(cwd, ["log", "--no-merges", "--format=%x01%m", ...raw, `${base}...HEAD`], bounded),
+    ]);
+    const changes = commits.stdout
+      .split("\x01")
+      .filter(Boolean)
+      .map((chunk) => ({ picked: chunk[0] === ">", ...rawDiff(chunk.slice(1)) }));
+    const pickedPaths = new Set(
+      changes.filter((change) => change.picked).map((change) => change.paths),
+    );
+    const wanted = new Set(rawDiff(tips.stdout).blobs);
+    for (const change of changes) {
+      if (change.picked || pickedPaths.has(change.paths))
+        for (const oid of change.blobs) wanted.add(oid);
+    }
+    if (wanted.size === 0) return;
+    const present = await gitAsync(cwd, ["cat-file", "--batch-check=%(objectname)"], {
+      ...bounded,
+      env: { GIT_NO_LAZY_FETCH: "1" },
+      input: `${[...wanted].join("\n")}\n`,
+    });
+    const missing = present.stdout
+      .split("\n")
+      .filter((line) => line.endsWith(" missing"))
+      .map((line) => line.slice(0, -" missing".length));
+    if (missing.length === 0) return;
+    await gitAsync(
+      cwd,
+      [
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--recurse-submodules=no",
+        "--filter=blob:none",
+        "--stdin",
+        promisor,
+      ],
+      {
+        ...bounded,
+        config: [["fetch.negotiationAlgorithm", "noop"]],
+        input: `${missing.join("\n")}\n`,
+      },
+    );
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    // The rebase still fetches what it lacks on its own, as it did before this prefetch.
+    console.error(`landing: could not fetch the rebase's file versions first: ${error.message}`);
+  }
+}
+
+const MIGRATIONS_FILE = "apps/server/src/persistence/Migrations.ts";
+const MIGRATIONS_DIR = "apps/server/src/persistence/Migrations";
+// Kept apart from the template below so fixture copying does not read it as a module this script imports.
+const MIGRATION_SPECIFIER = "./Migrations";
+const MIGRATION_IMPORT = /^import Migration\d+ from "\.\/Migrations\/(\d+)_(\w+)\.ts";$/;
+const MIGRATION_ENTRY = /^ {2}\[(\d+), "(\w+)", Migration\d+\],$/;
+
+const migrationName = (id, name) => `${String(id).padStart(3, "0")}_${name}`;
+
+/**
+ * Migrations.ts's migrations, or null unless its imports and then its registry list the same ones, with rising ids and
+ * distinct names.
+ */
+function parseMigrations(text) {
+  const lines = text.split("\n");
+  const found = (pattern) =>
+    lines.flatMap((line, index) => {
+      const match = pattern.exec(line);
+      return match ? [{ index, id: Number(match[1]), name: match[2] }] : [];
+    });
+  const [imports, entries] = [found(MIGRATION_IMPORT), found(MIGRATION_ENTRY)];
+  const same =
+    entries.length > 0 &&
+    imports.length === entries.length &&
+    imports.at(-1).index < entries[0].index &&
+    entries.every(
+      ({ id, name }, i) =>
+        imports[i].id === id && imports[i].name === name && (i === 0 || id > entries[i - 1].id),
+    ) &&
+    new Set(entries.map(({ name }) => name)).size === entries.length;
+  return same ? { lines, imports, entries } : null;
+}
+
+/** `text` with `added` appended to its imports and its registry, as the server writes them. */
+function appendMigrations(text, added) {
+  const { lines, imports, entries } = parseMigrations(text);
+  const variable = (id) => `Migration${String(id).padStart(4, "0")}`;
+  lines.splice(
+    entries.at(-1).index + 1,
+    0,
+    ...added.map(({ id, name }) => `  [${id}, "${name}", ${variable(id)}],`),
+  );
+  lines.splice(
+    imports.at(-1).index + 1,
+    0,
+    ...added.map(
+      ({ id, name }) =>
+        `import ${variable(id)} from "${MIGRATION_SPECIFIER}/${migrationName(id, name)}.ts";`,
+    ),
+  );
+  return lines.join("\n");
+}
+
+/**
+ * Resolves a rebase stop where main and the picked commit only appended migrations: the commit's new ones move after
+ * main's last, with their files, and their tests' `toMigrationInclusive`. Across the rebase's picks, `state.ids` maps a
+ * branch's migration id to its new one, `state.final` each moved name to its id, and `state.tests` each rewritten test
+ * to the blob staged for it. Returns what it renumbered, or null for any other conflict.
+ */
+function renumberMigrations(cwd, state) {
+  if (git(cwd, ["diff", "--name-only", "--diff-filter=U"]).stdout !== MIGRATIONS_FILE) return null;
+  const stages = [1, 2, 3].map((stage) =>
+    git(cwd, ["show", `:${stage}:${MIGRATIONS_FILE}`], { allowFailure: true }),
+  );
+  if (!stages.every(({ ok }) => ok)) return null;
+  const [base, ours, theirs] = stages.map(({ stdout }) => parseMigrations(stdout));
+  if (!base || !ours || !theirs) return null;
+  const key = (id, name) => `${id}_${name}`;
+  const inBase = new Set(base.entries.map(({ id, name }) => key(id, name)));
+  const added = theirs.entries.filter(({ id, name }) => !inBase.has(key(id, name)));
+  if (added.length === 0 || appendMigrations(stages[0].stdout, added) !== stages[2].stdout) {
+    return null;
+  }
+  const inOurs = new Set(ours.entries.map(({ id, name }) => key(id, name)));
+  const kept = base.entries.every(({ id, name }) => inOurs.has(key(state.ids.get(id) ?? id, name)));
+  // A migration main already has under the same name, such as one a stacked branch landed, is not the branch's to move.
+  const oursNames = new Set(ours.entries.map(({ name }) => name));
+  if (!kept || added.some(({ name }) => oursNames.has(name))) return null;
+  let next = ours.entries.at(-1).id + 1;
+  const moved = added.map(({ id, name }) => {
+    const to = Math.max(id, next);
+    next = to + 1;
+    return { from: id, id: to, name };
+  });
+  // Tracked files only: an ignored or untracked file beside them is not the branch's to move.
+  const files = git(cwd, ["ls-files", "--", `${MIGRATIONS_DIR}/`])
+    .stdout.split("\n")
+    .filter((file) => path.posix.dirname(file) === MIGRATIONS_DIR)
+    .map((file) => path.posix.basename(file));
+  // A migration's files share its `NNN_Name` stem: `.ts`, `.test.ts`, and suffixed tests such as `.events.test.ts`.
+  const filesOf = (id, name) =>
+    files
+      .filter((file) => file.startsWith(`${migrationName(id, name)}.`))
+      .map((file) => file.slice(migrationName(id, name).length));
+  const renames = moved
+    .filter(({ from, id }) => from !== id)
+    .flatMap(({ from, id, name }) =>
+      filesOf(from, name).map((extension) =>
+        [from, id].map((n) => `${MIGRATIONS_DIR}/${migrationName(n, name)}${extension}`),
+      ),
+    );
+  if (renames.some(([, to]) => fs.existsSync(path.join(cwd, to)))) return null;
+  for (const { from, id, name } of moved) {
+    if (from !== id) state.ids.set(from, id);
+    state.final.set(name, id);
+  }
+  for (const [from, to] of renames) git(cwd, ["mv", from, to]);
+  const tests = moved.flatMap(({ from, id, name }) =>
+    filesOf(from, name)
+      .filter((extension) => extension.endsWith(".test.ts"))
+      .map((extension) => `${MIGRATIONS_DIR}/${migrationName(id, name)}${extension}`),
+  );
+  for (const test of tests) {
+    const text = fs.readFileSync(path.join(cwd, test), "utf8");
+    fs.writeFileSync(
+      path.join(cwd, test),
+      text.replace(
+        /toMigrationInclusive: (\d+)/g,
+        (_, id) => `toMigrationInclusive: ${state.ids.get(Number(id)) ?? id}`,
+      ),
+    );
+  }
+  fs.writeFileSync(
+    path.join(cwd, MIGRATIONS_FILE),
+    `${appendMigrations(stages[1].stdout, moved)}\n`,
+  );
+  git(cwd, ["add", "--", MIGRATIONS_FILE, ...renames.map(([, to]) => to), ...tests]);
+  for (const test of tests) state.tests.set(test, git(cwd, ["rev-parse", `:${test}`]).stdout);
+  return moved.filter(({ from, id }) => from !== id);
+}
+
+/**
+ * What a finished rebase that renumbered got wrong. Git follows a renamed migration's file by its content, so a later
+ * commit's change can land in a look-alike main file, or keep the old number: the branch then changes a path it never
+ * changed. A later commit can also change a test after its numbers were rewritten, and may name the old ones again.
+ */
+function staleMigrations(cwd, state, { forkPoint, tip, base }) {
+  const paths = (from, to) =>
+    git(cwd, ["diff", "--name-only", "--no-renames", from, to]).stdout.split("\n").filter(Boolean);
+  const renamed = (file) =>
+    file.replace(/^(.*\/)(\d+)_(\w+)(\..+)$/, (whole, dir, id, name, extension) =>
+      dir === `${MIGRATIONS_DIR}/` && state.final.has(name)
+        ? `${dir}${migrationName(state.final.get(name), name)}${extension}`
+        : whole,
+    );
+  const own = new Set(paths(forkPoint, tip).map(renamed));
+  const strays = paths(base, "HEAD").filter((file) => !own.has(file));
+  const changed = [...state.tests].filter(
+    ([test, blob]) =>
+      git(cwd, ["rev-parse", `HEAD:${test}`], { allowFailure: true }).stdout !== blob,
+  );
+  return [...strays, ...changed.map(([test]) => test)];
+}
+
 /**
  * Rebases HEAD onto `base` unless HEAD holds it already. A conflict must not leave the worktree in the middle of the
- * rebase: the next landing would refuse it.
+ * rebase: the next landing would refuse it. Two branches that each appended a migration conflict in Migrations.ts
+ * alone; the later one's migrations are renumbered after main's and the rebase goes on.
  */
-async function rebaseOnto(cwd, base, { signal, trackChild } = {}) {
+async function rebaseOnto(
+  cwd,
+  base,
+  { remote = "origin", signal, trackChild, report = () => {} } = {},
+) {
   throwIfAborted(signal);
   if (holds(cwd, base)) return;
-  try {
-    // Main gains release notes and tool text while a lander waits; the drivers merge them, whatever git config says.
-    await gitAsync(cwd, ["rebase", base], {
-      config: [...MERGE_DRIVER_CONFIG, ...BUDGET_MERGE_CONFIG],
-      signal,
-      trackChild,
-    });
-  } catch (error) {
-    if (stoppedRebase(cwd)) {
+  await prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild });
+  const tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
+  const state = { ids: new Map(), final: new Map(), tests: new Map() };
+  const moves = [];
+  let args = ["rebase", base];
+  for (;;) {
+    try {
+      // Main gains release notes and tool text while a lander waits; the drivers merge them, whatever git config says.
+      await gitAsync(cwd, args, {
+        // Without autostash the rebase refuses a dirty worktree, so undoing it below cannot lose an edit.
+        config: [...MERGE_DRIVER_CONFIG, ...BUDGET_MERGE_CONFIG, ["rebase.autoStash", "false"]],
+        env: { GIT_EDITOR: "true" },
+        signal,
+        trackChild,
+      });
+      break;
+    } catch (error) {
+      if (!stoppedRebase(cwd)) throw error;
+      let moved = null;
+      try {
+        if (!signal?.aborted) moved = renumberMigrations(cwd, state);
+      } catch (renumberError) {
+        await gitAsync(cwd, ["rebase", "--abort"], { allowFailure: true, trackChild });
+        throw renumberError;
+      }
+      if (moved) {
+        moves.push(...moved);
+        args = ["rebase", "--continue"];
+        continue;
+      }
       if (!signal?.aborted) error.landingStatus = "conflict";
       await gitAsync(cwd, ["rebase", "--abort"], { allowFailure: true, trackChild });
+      throw error;
     }
+  }
+  if (state.ids.size === 0) return;
+  const forkPoint = git(cwd, ["merge-base", tip, base]).stdout;
+  const stale = staleMigrations(cwd, state, { forkPoint, tip, base });
+  if (stale.length > 0) {
+    git(cwd, ["reset", "-q", "--keep", tip]);
+    const error = new Error(
+      `git rebase stopped: renumbering migrations would leave old numbers in ${stale.join(", ")}`,
+    );
+    error.landingStatus = "conflict";
     throw error;
   }
+  for (const { from, id } of moves) report(`renumbered migration ${from} -> ${id}`);
 }
 
 /**
@@ -1572,6 +1899,24 @@ function checkoutsFolder(common) {
   const clone = createHash("sha256").update(common).digest("hex").slice(0, 16);
   return path.join(cache, CHECKOUTS_FOLDER, clone);
 }
+
+// A landing writes a checkout, its node_modules and git objects; running out halfway lost a landing's status (AB#6941).
+const MIN_FREE_BYTES = 10 * 1024 ** 3;
+
+/** The first of `folders` whose volume has less than the floor free, with what it has, or null. */
+function lowDiskSpace(folders, { statfs = fs.statfsSync, minFree = MIN_FREE_BYTES } = {}) {
+  for (const folder of folders) {
+    let existing = path.resolve(folder);
+    while (!fs.existsSync(existing) && path.dirname(existing) !== existing)
+      existing = path.dirname(existing);
+    const { bavail, bsize } = statfs(existing);
+    const freeBytes = Number(bavail) * Number(bsize);
+    if (freeBytes < minFree) return { folder: existing, freeBytes, minFree };
+  }
+  return null;
+}
+
+const gib = (bytes) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 
 /** Whether `worktree` is a checkout a landing checks a commit in, not one holding work. */
 function landingCheckout(worktree) {
@@ -1808,7 +2153,7 @@ function readDirtyMarker(dirtyPath) {
 function writeDirtyMarker(dirtyPath, data) {
   const tmpPath = `${dirtyPath}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(data));
-  fs.renameSync(tmpPath, dirtyPath);
+  renameReplacing(tmpPath, dirtyPath);
 }
 
 function removeDirtyMarker(dirtyPath) {
@@ -1922,27 +2267,32 @@ async function resetCheckout(directory, commit, { trackChild, signal, isStopping
     signal,
   });
   if (isStopping?.() || signal?.aborted) return;
-  // A package the commit removed leaves its node_modules alone in its folder; that goes too.
-  // Force C locale so git's "Would remove " prefix is never translated.
-  const listed = await gitAsync(directory, ["-c", "core.quotePath=false", "clean", "-ffdxn"], {
-    env: { LC_ALL: "C", LANG: "C", LANGUAGE: "" },
+  // `git clean -x` reads every file under each node_modules, even one excluded with -e, and a pnpm install's took longer
+  // than the landing's whole budget. `ls-files --directory` names an untracked folder without entering it.
+  const listed = await gitAsync(directory, ["ls-files", "-z", "--others", "--directory"], {
     trackChild,
     signal,
+    trimOutput: false,
   });
-  if (isStopping?.() || signal?.aborted) return;
-  const kept = listed.stdout
-    .split("\n")
-    .filter((line) => line.startsWith("Would remove "))
-    .map((line) => line.slice("Would remove ".length).replace(/\/$/, ""))
-    .filter(
-      (entry) =>
-        path.posix.basename(entry) === "node_modules" &&
-        fs.existsSync(path.join(directory, path.posix.dirname(entry), "package.json")),
-    );
-  await gitAsync(directory, ["clean", "-ffdxq", ...kept.flatMap((entry) => ["-e", `/${entry}/`])], {
-    trackChild,
-    signal,
-  });
+  for (const entry of listed.stdout.split("\0").filter(Boolean)) {
+    if (isStopping?.() || signal?.aborted) return;
+    const relative = entry.replace(/\/$/, "");
+    const target = path.resolve(directory, relative);
+    const inside = path.relative(directory, target);
+    const escapes =
+      inside === ".." || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside);
+    if (!inside || escapes || inside === ".git") {
+      throw new Error(
+        `git listed ${JSON.stringify(entry)}, which is not a leftover in ${directory}.`,
+      );
+    }
+    // A package the commit removed leaves its node_modules alone in its folder; that goes too.
+    const keep =
+      entry.endsWith("/") &&
+      path.posix.basename(relative) === "node_modules" &&
+      fs.existsSync(path.join(directory, path.posix.dirname(relative), "package.json"));
+    if (!keep) await fs.promises.rm(target, RM_OPTIONS);
+  }
 }
 
 async function rebuildCheckout(cwd, directory, commit, { trackChild, signal, isStopping } = {}) {
@@ -2434,11 +2784,32 @@ function worktreeLockPath(cwd, env = process.env) {
   return gitDir ? path.join(gitDir, WORKTREE_LOCK_FILE) : null;
 }
 
+// Windows refuses to replace a file another process holds open without delete sharing, such as a virus scan
+// of the lock just written; that ends within moments, and a landing failing on it loses its whole check.
+const RENAME_BUSY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RENAME_RETRY_MS = 2_000;
+const RENAME_PAUSE_MS = 50;
+
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
+function renameReplacing(from, to, platform = process.platform) {
+  const deadline = performance.now() + RENAME_RETRY_MS;
+  for (;;) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const busy = platform === "win32" && RENAME_BUSY_CODES.has(error?.code);
+      if (!busy || performance.now() >= deadline) throw error;
+      sleepSync(RENAME_PAUSE_MS);
+    }
+  }
+}
+
 function writeJsonAtomic(filePath, data) {
   const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
     fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`);
-    fs.renameSync(tmp, filePath);
+    renameReplacing(tmp, filePath);
   } catch (error) {
     try {
       fs.unlinkSync(tmp);
@@ -2663,6 +3034,8 @@ function parseRefTransactionEntries(stdin) {
   return entries;
 }
 
+// An older git, such as 2.43, never passes a symbolic HEAD change to this hook, so `git checkout -b` gets through;
+// runLanding compares the branch as well as the commit, so it stops with head-moved instead of rebasing the new branch.
 function refTransactionTargetsLockedWorktree(entries, marker, context = {}) {
   const { gitDir = null, commonDir = null } = context;
   const filesBackend = isFilesRefBackend(gitDir, commonDir);
@@ -2977,6 +3350,36 @@ async function runManagedWindowsCheck({
   }
 }
 
+/** The steps a check:changed metrics file names as failed or timed out, as `{ name, outcome }`. */
+function parseFailedSteps(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      (step) =>
+        typeof step?.name === "string" &&
+        step.name.length > 0 &&
+        step.name.length <= STEP_NAME_MAX &&
+        FAILED_OUTCOMES.has(step.outcome),
+    )
+    .slice(0, FAILED_STEPS_MAX)
+    .map(({ name, outcome }) => ({ name, outcome }));
+}
+
+/** Why `land` does not check `head` again: the failed runs, each with its steps, and the way on. */
+function formatCheckBackoff(head, failures) {
+  const lines = [
+    `landing turn: check:changed failed ${failures.length} times on the code of ${head.slice(0, 12)}, so this landing does not run it again:`,
+  ];
+  for (const { startedAt, stage, failedSteps } of failures) {
+    const steps = failedSteps.map(({ name, outcome }) => `${outcome} ${name}`).join(", ");
+    lines.push(`- ${startedAt} (${stage}): ${steps}`);
+  }
+  lines.push(
+    "Reproduce with `vp test run <files>` or `vp run check:changed`, fix the cause and commit: a change to the code, or a move of main, resets this.",
+  );
+  return lines.join("\n");
+}
+
 async function runLanding(
   {
     cwd,
@@ -3005,7 +3408,23 @@ async function runLanding(
   // Read first, so the checks below, these on the working tree included, are for this commit.
   let tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
   const { stdout: topic } = git(cwd, ["branch", "--show-current"], { allowFailure: true });
-  record.note({ branch: topic || null, head: tip });
+  let tipTree;
+  const noteHead = () => {
+    tipTree = git(cwd, ["rev-parse", `${tip}^{tree}`]).stdout;
+    record.note({ head: tip, tree: tipTree });
+  };
+  record.note({ branch: topic || null });
+  noteHead();
+  // The commit alone misses a `git checkout -b` onto it, which git 2.43 lets past the hooks; a rebase then moves that branch.
+  const movedFrom = (expected) => {
+    const head = git(cwd, ["rev-parse", "HEAD"], { allowFailure: true });
+    const current = git(cwd, ["branch", "--show-current"], { allowFailure: true });
+    if (head.ok && head.stdout === expected && current.ok && current.stdout === topic) return null;
+    const moved = { status: "head-moved", expected, actual: head.ok ? head.stdout : null };
+    return current.stdout === topic
+      ? moved
+      : { ...moved, expectedBranch: topic, actualBranch: current.stdout };
+  };
   if (rebased && tip !== rebased.head) return { status: "head-moved" };
   const preflightIssue = checkLocalWorktree(cwd);
   if (preflightIssue) return preflightIssue;
@@ -3024,13 +3443,23 @@ async function runLanding(
       if (overlap) report(overlap);
     }
     // Another process can move the checkout at any moment; each check below covers what it is now.
-    if (git(cwd, ["rev-parse", "HEAD"]).stdout !== tip) return { status: "head-moved" };
+    if (movedFrom(tip)) return { status: "head-moved" };
     if (!holds(cwd, checked)) {
       if (rebased) return { status: "head-moved" };
-      await record.time("rebase", () => rebaseOnto(cwd, checked));
+      await record.time("rebase", () => rebaseOnto(cwd, checked, { remote, report }));
       const rebasedHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
       worktreeLock.updateHead(rebasedHead);
       return { status: "rebased", base: checked, head: rebasedHead };
+    }
+    const failures = failedChecksOf(commonGitDir(cwd), tipTree, checked);
+    if (failures.length >= CHECK_FAILURES_MAX) {
+      const named = failures.map(({ startedAt, stage, failedSteps }) => ({
+        startedAt,
+        stage,
+        failedSteps: parseFailedSteps(failedSteps),
+      }));
+      report(formatCheckBackoff(tip, named));
+      return { status: "check-backoff", head: tip, failures: named };
     }
     // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
     let endSlotWait = null;
@@ -3052,9 +3481,10 @@ async function runLanding(
     }
     let preTurnWindowsChecked = null;
     const recordSlotWait = (ms) => record.add("checkSlotWait", ms);
+    const recordFailedSteps = (failedSteps) => record.note({ failedSteps });
     try {
       if (preSlot.waited) {
-        if (git(cwd, ["rev-parse", "HEAD"]).stdout !== tip) return { status: "head-moved" };
+        if (movedFrom(tip)) return { status: "head-moved" };
         if (stoppedRebase(cwd)) return { status: "rebase-in-progress" };
         const uncommittedAfterWait = git(cwd, ["status", "--porcelain"]).stdout;
         if (uncommittedAfterWait) {
@@ -3063,14 +3493,14 @@ async function runLanding(
         const markedAfterWait = markedFiles(cwd);
         if (markedAfterWait.length > 0) return { status: "marked-files", files: markedAfterWait };
         const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
-        if (git(cwd, ["rev-parse", "HEAD"]).stdout !== tip) return { status: "head-moved" };
+        if (movedFrom(tip)) return { status: "head-moved" };
         if (latestBase !== checked) {
           record.note({ base: latestBase });
           if (!holds(cwd, latestBase)) {
-            await record.time("rebase", () => rebaseOnto(cwd, latestBase));
+            await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
             tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
             worktreeLock.updateHead(tip);
-            record.note({ head: tip });
+            noteHead();
             const problemAfterRebase = notesMergeProblem(cwd);
             if (problemAfterRebase) throw new Error(problemAfterRebase);
             const scriptsChanged = git(cwd, [
@@ -3113,19 +3543,28 @@ async function runLanding(
             plan: preWinPlan,
           });
         }
-        const preWaitPassed = await record.time("preWaitCheck", () =>
-          runInCheckoutSlot(preSlot, tip, (directory, checkoutContext) =>
-            check(null, checked, undefined, directory, undefined, {
-              ...checkoutContext,
-              recordSlotWait,
-            }),
-          ),
-        );
+        let preWaitPassed;
+        try {
+          preWaitPassed = await record.time("preWaitCheck", () =>
+            runInCheckoutSlot(preSlot, tip, (directory, checkoutContext) =>
+              check(null, checked, undefined, directory, undefined, {
+                ...checkoutContext,
+                recordSlotWait,
+                recordFailedSteps,
+              }),
+            ),
+          );
+        } finally {
+          // Nothing after the local check reads the checkout, so other landers on this machine can use it while this
+          // one waits on Windows or stops it.
+          preSlot.release();
+        }
         if (!preWaitPassed) {
           if (preWinController) preWinController.abort();
           return { status: "check-failed" };
         }
         if (preWinPromise) {
+          report("landing: local check passed; waiting for the Windows check");
           preWinResult = await record.time("preWaitWindowsCheck", () => preWinPromise);
           preWinPromise = null;
         }
@@ -3146,13 +3585,7 @@ async function runLanding(
     } finally {
       preSlot.release();
     }
-    const checkHeadDrift = () => {
-      const res = git(cwd, ["rev-parse", "HEAD"], { allowFailure: true });
-      if (!res.ok || res.stdout !== tip) {
-        return { status: "head-moved", expected: tip, actual: res.ok ? res.stdout : null };
-      }
-      return null;
-    };
+    const checkHeadDrift = () => movedFrom(tip);
     const checkUnderTurn = (turn, base, budgetSeconds, signal) =>
       withPrivateCheckout(
         { cwd, commit: tip, role: "underTurn", warmLimit, now },
@@ -3160,6 +3593,7 @@ async function runLanding(
           check(turn, base, budgetSeconds, directory, signal, {
             ...checkoutContext,
             recordSlotWait,
+            recordFailedSteps,
           }),
       );
     let specTask = null;
@@ -3270,6 +3704,7 @@ async function runLanding(
                 async (directory, checkoutContext) => {
                   if (specSignal.aborted || checkHeadDrift()) return false;
                   await rebaseOnto(directory, candidate, {
+                    remote,
                     signal: specSignal,
                     trackChild: checkoutContext.trackChild,
                   });
@@ -3379,10 +3814,10 @@ async function runLanding(
               await stopSpeculative("base does not match speculative candidate");
             }
             if (rebasedUnderTurn) {
-              await record.time("rebase", () => rebaseOnto(cwd, base));
+              await record.time("rebase", () => rebaseOnto(cwd, base, { remote, report }));
               tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
               worktreeLock.updateHead(tip);
-              record.note({ head: tip });
+              noteHead();
             }
             if (signal.aborted) {
               await stopSpeculative("turn lost");
@@ -3398,7 +3833,6 @@ async function runLanding(
               let candidatePublished = false;
               if (rebasedUnderTurn && specTask && specTask.candidate === base) {
                 const activeSpec = specTask;
-                const tipTree = git(cwd, ["rev-parse", "HEAD^{tree}"]).stdout;
                 if (activeSpec.passed && activeSpec.settled && activeSpec.specTree === tipTree) {
                   specTask = null;
                   await activeSpec.promise;
@@ -3498,10 +3932,8 @@ async function runLanding(
                 if (signal.aborted) return lostTurn();
               }
               const verifyUnchanged = async (expectedTip, expectedBase) => {
-                const currentHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
-                if (currentHead !== expectedTip) {
-                  return { status: "head-moved", expected: expectedTip, actual: currentHead };
-                }
+                const moved = movedFrom(expectedTip);
+                if (moved) return moved;
                 const currentBase = await remoteBranchSha(cwd, remote, branch, mainCall);
                 if (signal.aborted) return lostTurn();
                 if (currentBase !== expectedBase) {
@@ -3600,6 +4032,76 @@ const FINAL_COMMIT_ENV = "T3_LANDING_FINAL_COMMIT";
 const FINAL_BASE_ENV = "T3_LANDING_FINAL_BASE";
 const FINAL_REBASED_ENV = "T3_LANDING_REBASED";
 const INSTALL_COMMAND = "vp i --frozen-lockfile --prefer-offline";
+const LOCKFILE = "pnpm-lock.yaml";
+const REFRESH_INSTALL_TIMEOUT_MS = 20 * 60_000;
+
+function lockfileBlob(cwd) {
+  const { ok, stdout } = git(cwd, ["rev-parse", `HEAD:${LOCKFILE}`], { allowFailure: true });
+  return ok ? stdout : null;
+}
+
+function installedVitePlus(cwd) {
+  try {
+    return JSON.parse(
+      fs.readFileSync(path.join(cwd, "node_modules/vite-plus/package.json"), "utf8"),
+    ).version;
+  } catch {
+    return null;
+  }
+}
+
+function lockedVitePlus(cwd) {
+  const locked = git(cwd, ["show", `HEAD:${LOCKFILE}`], { allowFailure: true }).stdout;
+  // Under `packages:`, not `overrides:`, whose keys are ranges.
+  const at = locked.search(/^packages:$/m);
+  const packages = at < 0 ? "" : locked.slice(at);
+  return /^ {2}'?vite-plus@([^:(']+)/m.exec(packages)?.[1] ?? null;
+}
+
+/**
+ * A landing that stops after rebasing leaves the worktree on main's lockfile with the old dependencies installed, so
+ * its own `vp fmt` and hooks no longer match the gate, which installs fresh. Brings them up to the rebased lockfile.
+ * A worktree with nothing installed has nothing stale, as a remote landing's throwaway one.
+ */
+async function refreshRebasedDependencies(
+  cwd,
+  lockBefore,
+  { installCommand = INSTALL_COMMAND, timeoutMs = REFRESH_INSTALL_TIMEOUT_MS, report },
+) {
+  const lockAfter = lockfileBlob(cwd);
+  if (!lockAfter || lockAfter === lockBefore || !fs.existsSync(path.join(cwd, "node_modules"))) {
+    return { refreshed: false };
+  }
+  const before = installedVitePlus(cwd);
+  report(
+    `landing: the rebase changed ${LOCKFILE}; installing it here so local format and hooks match the gate`,
+  );
+  const timeout = new AbortController();
+  const cancelTimer = runAfter(timeoutMs, () => timeout.abort());
+  let install;
+  try {
+    // stderr, so the CLI's last stdout line stays its JSON result.
+    install = await runTreeCommand(installCommand, {
+      cwd,
+      stdio: ["ignore", 2, 2],
+      signal: timeout.signal,
+      onSpawn: () => {},
+    });
+  } finally {
+    cancelTimer();
+  }
+  const after = installedVitePlus(cwd);
+  const versions = `vite-plus here ${after ?? "missing"}${before === after ? "" : ` (was ${before ?? "missing"})`}, gate ${lockedVitePlus(cwd) ?? "unknown"}`;
+  if (!install.ok) {
+    const how = install.stopped ? `timed out after ${timeoutMs / 60_000} minutes` : "failed";
+    report(
+      `landing: \`${installCommand}\` ${how} here (${versions}); run it before formatting or committing`,
+    );
+    return { refreshed: false, failed: true };
+  }
+  report(`landing: dependencies match the rebased ${LOCKFILE} (${versions})`);
+  return { refreshed: true };
+}
 
 async function runTreeCommand(
   command,
@@ -3659,7 +4161,10 @@ async function runCheck(
     checkCommand = `vp run check:changed ${base}`,
     stdio = "inherit",
     onSpawn = () => {},
-    onCheckMetrics,
+    // What check:changed's metrics file reports goes to the landing record: the time it waited for a test slot, and
+    // the steps that failed or timed out.
+    recordSlotWait,
+    recordFailedSteps,
     reused = false,
     rebuild,
     trackChild,
@@ -3690,7 +4195,8 @@ async function runCheck(
     try {
       return (await runStep(step, { ...env, [CHECK_METRICS_FILE_ENV]: metricsFile })).ok;
     } finally {
-      let metrics = null;
+      let slotWaitMs = 0;
+      let failedSteps = [];
       try {
         const parsed = JSON.parse(fs.readFileSync(metricsFile, "utf8"));
         if (
@@ -3698,8 +4204,9 @@ async function runCheck(
           Number.isFinite(parsed.slotWaitMs) &&
           parsed.slotWaitMs > 0
         ) {
-          metrics = { slotWaitMs: parsed.slotWaitMs };
+          slotWaitMs = parsed.slotWaitMs;
         }
+        failedSteps = parseFailedSteps(parsed?.failedSteps);
       } catch {
         // Best-effort: ENOENT, unreadable, or malformed JSON never changes check outcome.
       }
@@ -3708,17 +4215,17 @@ async function runCheck(
       } catch {
         // Best-effort temp directory cleanup (sweeps both metrics.json and any leftover *.tmp).
       }
-      if (metrics !== null) {
-        try {
-          onCheckMetrics?.(metrics);
-        } catch {
-          // Best-effort: metrics callback errors must never mask the check result.
-        }
+      try {
+        if (slotWaitMs > 0) recordSlotWait?.(slotWaitMs);
+        if (failedSteps.length > 0) recordFailedSteps?.(failedSteps);
+      } catch {
+        // Best-effort: metrics callback errors must never mask the check result.
       }
     }
   };
+  const measured = recordSlotWait !== undefined || recordFailedSteps !== undefined;
   if (command !== undefined) {
-    return onCheckMetrics ? await runMeasuredCheck(command) : (await runStep(command)).ok;
+    return measured ? await runMeasuredCheck(command) : (await runStep(command)).ok;
   }
   let installed = await runStep(installCommand);
   if (
@@ -3737,7 +4244,7 @@ async function runCheck(
     installed = await runStep(installCommand);
   }
   if (!installed.ok || signal?.aborted || isStopping?.()) return false;
-  return onCheckMetrics ? await runMeasuredCheck(checkCommand) : (await runStep(checkCommand)).ok;
+  return measured ? await runMeasuredCheck(checkCommand) : (await runStep(checkCommand)).ok;
 }
 
 /**
@@ -4146,6 +4653,8 @@ const REMOTE_TERMINAL_STATUSES = new Set([
   "marked-files",
   "rebase-in-progress",
   "windows-check-failed",
+  "low-disk",
+  "check-backoff",
 ]);
 
 function isValidRemoteLandingResult(parsed) {
@@ -4882,6 +5391,7 @@ async function main(
     runRemote,
     probeTimeoutMs,
     stdin,
+    statfs,
   } = {},
 ) {
   const [command, ...rest] = argv;
@@ -4923,40 +5433,60 @@ async function main(
         return remoteResult.status === "landed" && remoteResult.releaseConfirmed !== false ? 0 : 1;
       }
     }
+    if (command === "land") {
+      // Git writes objects, FETCH_HEAD and rebase state in the clone's Git folder, and checks install in the warm
+      // checkouts; the worktree takes little, and a remote landing's lives in a temporary folder that may be small.
+      const common = fs.realpathSync.native(commonGitDir(cwd));
+      const low = lowDiskSpace([common, checkoutsFolder(common)], statfs ? { statfs } : {});
+      if (low) {
+        console.error(
+          `landing: only ${gib(low.freeBytes)} free on the volume of ${low.folder}, below the ${gib(low.minFree)} a landing needs; free space first (remove finished worktrees with /cleanup) and land again`,
+        );
+        console.log(
+          JSON.stringify({ status: "low-disk", folder: low.folder, freeBytes: low.freeBytes }),
+        );
+        return 1;
+      }
+    }
+    // Only the first process: a relaunch after a rebase starts on the rebased lockfile.
+    const firstProcess = command === "land";
+    const lockBefore = firstProcess ? lockfileBlob(cwd) : null;
     // Taken out of the environment, so no child process inherits it.
     const carried = rebased ? process.env[RECORD_ENV] : undefined;
     delete process.env[RECORD_ENV];
     let carry;
-    const result = await land({
-      cwd,
-      remote: "origin",
-      ...(failingMs === undefined ? {} : { failingMs }),
-      rebased,
-      carried,
-      onRebased: (state) => (carry = state),
-      finalize:
-        finalize ??
-        (finalizeCommand
-          ? (details) =>
-              runFinalize(details.directory, details, {
-                command: finalizeCommand,
-                trackChild: details.trackChild,
-                isStopping: details.isStopping,
-                env,
-              })
-          : undefined),
-      check:
-        check ??
-        ((turn, base, budgetSeconds, directory, signal, checkoutContext) =>
-          runCheck(directory, turn, base, budgetSeconds, signal, {
-            ...checkoutContext,
-            env,
-            onCheckMetrics: ({ slotWaitMs }) => checkoutContext?.recordSlotWait?.(slotWaitMs),
-          })),
-    });
-    if (result.status === "rebased") {
-      return (
-        spawnSync(
+    // A landed worktree is retired, and a relaunch stopped by a signal is being cancelled; any other stays for the
+    // next fix to be formatted and committed in, a landing that threw included.
+    let staysForWork = true;
+    try {
+      const result = await land({
+        cwd,
+        remote: "origin",
+        ...(failingMs === undefined ? {} : { failingMs }),
+        rebased,
+        carried,
+        onRebased: (state) => (carry = state),
+        finalize:
+          finalize ??
+          (finalizeCommand
+            ? (details) =>
+                runFinalize(details.directory, details, {
+                  command: finalizeCommand,
+                  trackChild: details.trackChild,
+                  isStopping: details.isStopping,
+                  env,
+                })
+            : undefined),
+        check:
+          check ??
+          ((turn, base, budgetSeconds, directory, signal, checkoutContext) =>
+            runCheck(directory, turn, base, budgetSeconds, signal, {
+              ...checkoutContext,
+              env,
+            })),
+      });
+      if (result.status === "rebased") {
+        const relaunch = spawnSync(
           process.execPath,
           [
             __filename,
@@ -4972,11 +5502,26 @@ async function main(
             stdio: "inherit",
             env: { ...process.env, [RECORD_ENV]: carry },
           },
-        ).status ?? 1
-      );
+        );
+        if (relaunch.status === 0 || relaunch.signal) staysForWork = false;
+        return relaunch.status ?? 1;
+      }
+      console.log(JSON.stringify(result));
+      if (result.status === "landed") staysForWork = false;
+      return result.status === "landed" && result.releaseConfirmed !== false ? 0 : 1;
+    } finally {
+      if (firstProcess && staysForWork) {
+        try {
+          await refreshRebasedDependencies(cwd, lockBefore, {
+            report: (line) => console.error(line),
+          });
+        } catch (error) {
+          console.error(
+            `landing: could not refresh this worktree's dependencies: ${error?.message ?? error}`,
+          );
+        }
+      }
     }
-    console.log(JSON.stringify(result));
-    return result.status === "landed" && result.releaseConfirmed !== false ? 0 : 1;
   }
   if (command === "check-worktree-lock") {
     if (rest.length > 1 || (rest.length === 1 && rest[0] !== "--ref-transaction")) {
@@ -5097,6 +5642,8 @@ module.exports = {
   processHost,
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
+    rebaseOnto,
+    refreshRebasedDependencies,
     tryAcquire,
     runManagedWindowsCheck,
     acquire,
@@ -5107,6 +5654,7 @@ module.exports = {
     runFinalize,
     worktreeGitDir,
     worktreeLockPath,
+    writeJsonAtomic,
     inspectWorktreeLock,
     checkWorktreeLock,
     acquireWorktreeLock,

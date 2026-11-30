@@ -287,6 +287,10 @@
       "types": "./src/runLoopGuard.ts",
       "import": "./src/runLoopGuard.ts"
     },
+    "./repoCap": {
+      "types": "./src/repoCap.ts",
+      "import": "./src/repoCap.ts"
+    },
     "./scheduledTask": {
       "types": "./src/scheduledTask.ts",
       "import": "./src/scheduledTask.ts"

@@ -57,6 +57,16 @@ const EMPTY_THREAD_REFS_ATOM = Atom.make(EMPTY_THREAD_REFS).pipe(
 const EMPTY_THREAD_SHELLS_ATOM = Atom.make<ReadonlyArray<EnvironmentThreadShell>>(
   Object.freeze([]),
 ).pipe(Atom.withLabel("web-thread-shells:empty"));
+const EMPTY_THREAD_TITLE_ATOM = Atom.make<string | null>(null).pipe(
+  Atom.withLabel("web-thread-title:empty"),
+);
+// A string, so a row that shows only a thread's title ignores its streaming updates.
+const threadTitleAtom = Atom.family((key: string) => {
+  const ref = parseThreadKey(key);
+  return Atom.make((get) => get(environmentThreadShells.threadShellAtom(ref))?.title ?? null).pipe(
+    Atom.withLabel(`web-thread-title:${key}`),
+  );
+});
 const EMPTY_THREAD_SHELL_ATOM = Atom.make<EnvironmentThreadShell | null>(null).pipe(
   Atom.withLabel("web-thread-shell:empty"),
 );
@@ -160,6 +170,11 @@ export function useProject(ref: ScopedProjectRef | null): EnvironmentProject | n
   return useAtomValue(ref === null ? EMPTY_PROJECT_ATOM : environmentProjects.projectAtom(ref));
 }
 
+/** The thread's title, or null while this client has no shell for it. */
+export function useThreadTitle(ref: ScopedThreadRef | null): string | null {
+  return useAtomValue(ref === null ? EMPTY_THREAD_TITLE_ATOM : threadTitleAtom(threadKey(ref)));
+}
+
 export function useThreadShell(ref: ScopedThreadRef | null): EnvironmentThreadShell | null {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_SHELL_ATOM : environmentThreadShells.threadShellAtom(ref),
@@ -189,6 +204,11 @@ export function useChildThreadInputs(ref: ScopedThreadRef | null) {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_SHELLS_ATOM : environmentThreadShells.childThreadInputsAtom(ref),
   );
+}
+
+/** Child chats still working that the thread does not already hold as background work. */
+export function useRunningChildThreads(ref: ScopedThreadRef) {
+  return useAtomValue(environmentThreadShells.runningChildThreadsAtom(ref));
 }
 
 export function useThreadProjection(ref: ScopedThreadRef | null): EnvironmentThread | null {
@@ -432,14 +452,6 @@ export function readEnvironmentSupportsThreadFolders(environmentId: EnvironmentI
   return environmentSupportsThreadFolders(
     appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId),
   );
-}
-
-/** Null where the server cannot run Final review; otherwise its default for threads without a choice. */
-export function readEnvironmentFinalReviewDefault(environmentId: EnvironmentId): boolean | null {
-  const config = appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId);
-  return config?.environment.capabilities.finalReview === true
-    ? config.settings.finalReviewByDefault
-    : null;
 }
 
 export function readEnvironmentSupportsUnmergedWork(environmentId: EnvironmentId): boolean {

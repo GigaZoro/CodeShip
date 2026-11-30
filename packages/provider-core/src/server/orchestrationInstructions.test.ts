@@ -746,3 +746,255 @@ it("labels non-Claude/Codex providers accurately and keeps shared slugs across d
   expect(brief).toContain("Gemini Pro (`default`)");
   expect(brief).toContain("Muse Default (`default`)");
 });
+
+describe("AB#7422 cross-provider coordination instructions", () => {
+  const peer = (
+    id: string,
+    driver: string,
+    displayName: string,
+    slug: string,
+    name: string,
+    optionId?: string,
+  ) => ({
+    providerInstanceId: id,
+    displayName,
+    driver: ProviderDriverKind.make(driver),
+    models: [
+      {
+        slug,
+        name,
+        ...(optionId === undefined
+          ? {}
+          : {
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: optionId,
+                    label: "Effort",
+                    type: "select" as const,
+                    options: ["low", "high", "xhigh"].map((v) => ({ id: v, label: v })),
+                  },
+                ],
+              },
+            }),
+      },
+    ],
+  });
+
+  const coordinators = [
+    {
+      name: "Neon",
+      driver: ProviderDriverKind.make("antigravity"),
+      model: "gemini-4-neon",
+      modelName: "Gemini 4 Neon",
+      optionId: "thinking_level",
+      nativeTool: "Antigravity `invoke_subagent`",
+      peers: [
+        peer("claude_main", "claudeAgent", "Claude", "claude-opus-5-5", "Opus", "effort"),
+        peer("codex_main", "codex", "Codex", "gpt-6.2-astra", "Astra", "reasoningEffort"),
+      ],
+    },
+    {
+      name: "Opus",
+      driver: ProviderDriverKind.make("claudeAgent"),
+      model: "claude-opus-5-5",
+      modelName: "Opus",
+      optionId: "effort",
+      nativeTool: "Claude `Agent` with `model`",
+      peers: [
+        peer("codex_main", "codex", "Codex", "gpt-6.2-astra", "Astra", "reasoningEffort"),
+        peer(
+          "ag_main",
+          "antigravity",
+          "Antigravity",
+          "gemini-4-neon",
+          "Gemini 4 Neon",
+          "thinking_level",
+        ),
+      ],
+    },
+    {
+      name: "Astra",
+      driver: ProviderDriverKind.make("codex"),
+      model: "gpt-6.2-astra",
+      modelName: "Astra",
+      optionId: "reasoningEffort",
+      nativeTool: "Codex `spawn_agent`",
+      peers: [
+        peer("claude_main", "claudeAgent", "Claude", "claude-opus-5-5", "Opus", "effort"),
+        peer(
+          "ag_main",
+          "antigravity",
+          "Antigravity",
+          "gemini-4-neon",
+          "Gemini 4 Neon",
+          "thinking_level",
+        ),
+      ],
+    },
+  ] as const;
+
+  it.each(
+    coordinators.flatMap((coord) =>
+      ([0, 1, 2] as const).map((peerCount) => ({ coord, peerCount })),
+    ),
+  )("coordinates as $coord.name with $peerCount available peers", ({ coord, peerCount }) => {
+    const activePeers = coord.peers.slice(0, peerCount);
+    const firstPeer = activePeers[0];
+    const brief = autoCoordinatorInstructions({
+      driver: coord.driver,
+      model: coord.model,
+      primary: {
+        model: coord.model,
+        options: [{ id: coord.optionId, value: "xhigh" }],
+      },
+      models: [
+        {
+          slug: coord.model,
+          name: coord.modelName,
+          ...(coord.driver === "claudeAgent" ? { aliases: ["opus"] } : {}),
+        },
+      ],
+      otherProviders: activePeers,
+      ...(firstPeer === undefined
+        ? {}
+        : {
+            otherReviewer: {
+              providerInstanceId: firstPeer.providerInstanceId,
+              model: firstPeer.models[0]!.slug,
+            },
+          }),
+      ownReviewer: {
+        providerInstanceId: `${coord.driver}_own`,
+        model: coord.model,
+      },
+    });
+    expect(brief).not.toBeNull();
+    expect(brief).toContain(`Auto: coordinate as ${coord.modelName}.`);
+    expect(brief).toContain(coord.nativeTool);
+    expect(brief).toContain(
+      "A review returns its critique once and does not spawn another review.",
+    );
+    if (coord.driver === "antigravity" && peerCount === 0) {
+      expect(brief).toContain("from Antigravity.");
+      expect(brief).not.toContain("either Claude or Codex");
+    }
+    for (const activePeer of activePeers) {
+      expect(brief).toContain(activePeer.providerInstanceId);
+      expect(brief).toContain(activePeer.models[0]!.slug);
+    }
+    if (peerCount > 0) {
+      expect(brief).toContain("Also obtain an independent review from another provider");
+    } else {
+      expect(brief).toContain("No other provider can review now");
+    }
+  });
+
+  it("keeps every eligible peer provider visible even when one peer has a very long catalog", () => {
+    const longModels = Array.from({ length: 30 }, (_, index) => ({
+      slug: `mega-provider-very-long-model-slug-identifier-for-stress-budget-${index + 1}`,
+      name: `Mega Provider Super Verbose Model Edition Number ${index + 1}`,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "thinking_level",
+            label: "Thinking",
+            type: "select" as const,
+            options: ["low", "medium", "high", "xhigh"].map((id) => ({ id, label: id })),
+          },
+        ],
+      },
+    }));
+    const brief = autoCoordinatorInstructions({
+      driver: ProviderDriverKind.make("antigravity"),
+      model: "gemini-4-neon",
+      primary: { model: "gemini-4-neon", options: [{ id: "thinking_level", value: "xhigh" }] },
+      models: [{ slug: "gemini-4-neon", name: "Gemini 4 Neon" }],
+      otherReviewer: { providerInstanceId: "claude_main", model: "claude-opus-5-5" },
+      otherProviders: [
+        {
+          providerInstanceId: "mega_main",
+          displayName: "Mega",
+          driver: ProviderDriverKind.make("codex"),
+          models: longModels,
+        },
+        peer("claude_main", "claudeAgent", "Claude", "claude-opus-5-5", "Opus", "effort"),
+        peer("fixture4_main", "fixture4", "Fixture Four", "fixture4-pro", "Fixture Pro", "effort"),
+      ],
+    })!;
+    expect(new TextEncoder().encode(autoModePromptBlock(brief)).length).toBeLessThanOrEqual(4000);
+    expect(brief).toContain("mega_main");
+    expect(brief).toContain("claude_main");
+    expect(brief).toContain("fixture4_main");
+    expect(brief).toContain("More accounts and models: call `orchestrator_capabilities`.");
+    expect(brief).toContain('role "review", target `{"model":"claude-opus-5-5"');
+  });
+
+  it("supports a 4th fixture driver as coordinator via delegate_task when canDelegate is true", () => {
+    const brief = autoCoordinatorInstructions({
+      driver: ProviderDriverKind.make("fixture4"),
+      model: "fixture4-pro",
+      primary: { model: "fixture4-pro" },
+      canDelegate: true,
+      models: [{ slug: "fixture4-pro", name: "Fixture Pro" }],
+      otherProviders: [
+        peer("ag_main", "antigravity", "Antigravity", "gemini-4-neon", "Gemini 4 Neon"),
+      ],
+      otherReviewer: { providerInstanceId: "ag_main", model: "gemini-4-neon" },
+    });
+    expect(brief).not.toBeNull();
+    expect(brief).toContain("Auto: coordinate as Fixture Pro.");
+    expect(brief).toContain("Use `delegate_task` for delegated work and independent review.");
+    expect(brief).toContain("ag_main");
+    expect(brief).toContain("from either fixture4 or Antigravity.");
+  });
+
+  it("delivers Auto instructions through t3AcpPromptWithInstructions, preserves slash commands, and restores after reset", () => {
+    const baseState = {
+      interactionMode: "default" as const,
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      autoModeInstructions: "Auto: coordinate as Gemini 4 Neon.",
+    };
+    // Turn 1 delivers both base T3 instructions and Auto brief.
+    const first = t3AcpPromptWithInstructions({ prompt: "Ship it.", state: baseState });
+    expect(first).toContain("<t3_code_instructions>");
+    expect(first).toContain("<t3_auto_mode>\nAuto: coordinate as Gemini 4 Neon.\n</t3_auto_mode>");
+    expect(first).toContain("<user_request>\nShip it.\n</user_request>");
+
+    // Unchanged turn 2 sends raw prompt without duplicating either block.
+    expect(
+      t3AcpPromptWithInstructions({
+        prompt: "Next step.",
+        state: baseState,
+        previousState: baseState,
+      }),
+    ).toBe("Next step.");
+
+    // Mid-thread Auto brief update delivers only the updated Auto block.
+    const updatedState = {
+      ...baseState,
+      autoModeInstructions: "Auto: coordinate as Gemini 4 Neon (peer recovered).",
+    };
+    const updated = t3AcpPromptWithInstructions({
+      prompt: "Continue.",
+      state: updatedState,
+      previousState: baseState,
+    });
+    expect(updated).not.toContain("<t3_code_instructions>");
+    expect(updated).toContain(
+      "<t3_auto_mode>\nAuto: coordinate as Gemini 4 Neon (peer recovered).\n</t3_auto_mode>",
+    );
+    expect(updated).toContain("Continue.");
+
+    // Native slash commands stay verbatim at the start of the prompt.
+    expect(t3AcpPromptWithInstructions({ prompt: "/compact", state: baseState })).toBe("/compact");
+
+    // Restore / compaction (previousState omitted) re-delivers both base and Auto instructions.
+    const restored = t3AcpPromptWithInstructions({ prompt: "Resume.", state: updatedState });
+    expect(restored).toContain("<t3_code_instructions>");
+    expect(restored).toContain(
+      "<t3_auto_mode>\nAuto: coordinate as Gemini 4 Neon (peer recovered).\n</t3_auto_mode>",
+    );
+  });
+});

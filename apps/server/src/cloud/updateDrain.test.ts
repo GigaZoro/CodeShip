@@ -15,6 +15,7 @@ import {
   holdInBackgroundRef,
   isDraining,
   tryAdmitStart,
+  tryAdmitStartRef,
   UpdateDrain,
   watchDraining,
   whileDraining,
@@ -23,17 +24,17 @@ import {
 describe("update drain barrier", () => {
   it.effect("keeps overlapping drain holders active until all release", () =>
     Effect.gen(function* () {
-      const ref = yield* SubscriptionRef.make({ holders: 0, admitting: 0 });
+      const ref = yield* SubscriptionRef.make({ holders: 0, peopleHolders: 0, admitting: 0 });
       const drainLayer = Layer.succeed(UpdateDrain, ref);
 
       expect(yield* isDraining().pipe(Effect.provide(drainLayer))).toBe(false);
 
       const scope1 = yield* Scope.make();
-      yield* drainUntilClosed.pipe(Scope.provide(scope1), Effect.provide(drainLayer));
+      yield* drainUntilClosed("everything").pipe(Scope.provide(scope1), Effect.provide(drainLayer));
       expect(yield* isDraining().pipe(Effect.provide(drainLayer))).toBe(true);
 
       const scope2 = yield* Scope.make();
-      yield* drainUntilClosed.pipe(Scope.provide(scope2), Effect.provide(drainLayer));
+      yield* drainUntilClosed("everything").pipe(Scope.provide(scope2), Effect.provide(drainLayer));
       expect(yield* isDraining().pipe(Effect.provide(drainLayer))).toBe(true);
 
       yield* Scope.close(scope1, Exit.void);
@@ -46,7 +47,7 @@ describe("update drain barrier", () => {
 
   it.effect("streams draining transitions reactively and deduplicates overlapping holders", () =>
     Effect.gen(function* () {
-      const ref = yield* SubscriptionRef.make({ holders: 0, admitting: 0 });
+      const ref = yield* SubscriptionRef.make({ holders: 0, peopleHolders: 0, admitting: 0 });
       const drainLayer = Layer.succeed(UpdateDrain, ref);
       const events = yield* Queue.unbounded<boolean>();
 
@@ -60,11 +61,11 @@ describe("update drain barrier", () => {
       expect(yield* Queue.take(events)).toBe(false);
 
       const scope1 = yield* Scope.make();
-      yield* drainUntilClosed.pipe(Scope.provide(scope1), Effect.provide(drainLayer));
+      yield* drainUntilClosed("everything").pipe(Scope.provide(scope1), Effect.provide(drainLayer));
       expect(yield* Queue.take(events)).toBe(true);
 
       const scope2 = yield* Scope.make();
-      yield* drainUntilClosed.pipe(Scope.provide(scope2), Effect.provide(drainLayer));
+      yield* drainUntilClosed("everything").pipe(Scope.provide(scope2), Effect.provide(drainLayer));
 
       yield* Scope.close(scope1, Exit.void);
       expect(yield* Queue.size(events)).toBe(0);
@@ -80,20 +81,28 @@ describe("update drain barrier", () => {
     "releases whileDraining on success, failure, and interruption and blocks tryAdmitStart",
     () =>
       Effect.gen(function* () {
-        const ref = yield* SubscriptionRef.make({ holders: 0, admitting: 0 });
+        const ref = yield* SubscriptionRef.make({ holders: 0, peopleHolders: 0, admitting: 0 });
         const drainLayer = Layer.succeed(UpdateDrain, ref);
 
         const value = yield* whileDraining(
           Effect.gen(function* () {
             expect(yield* isDraining()).toBe(true);
             expect(yield* Effect.scoped(tryAdmitStart)).toBe(false);
+            expect(yield* Effect.scoped(tryAdmitStartRef(ref, "person"))).toBe(true);
             return "done";
           }),
+          "automatic",
         ).pipe(Effect.provide(drainLayer));
         expect(value).toBe("done");
         expect(yield* isDraining().pipe(Effect.provide(drainLayer))).toBe(false);
 
-        const failed = yield* whileDraining(Effect.fail("boom")).pipe(
+        const heldPerson = yield* whileDraining(
+          Effect.scoped(tryAdmitStartRef(ref, "person")),
+          "everything",
+        ).pipe(Effect.provide(drainLayer));
+        expect(heldPerson).toBe(false);
+
+        const failed = yield* whileDraining(Effect.fail("boom"), "everything").pipe(
           Effect.provide(drainLayer),
           Effect.flip,
         );
@@ -103,6 +112,7 @@ describe("update drain barrier", () => {
         const entered = yield* Deferred.make<void>();
         const fiber = yield* whileDraining(
           Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+          "everything",
         ).pipe(Effect.provide(drainLayer), Effect.forkChild);
         yield* Deferred.await(entered);
         expect(yield* isDraining().pipe(Effect.provide(drainLayer))).toBe(true);
@@ -115,13 +125,16 @@ describe("update drain barrier", () => {
     "holdInBackgroundRef acquires immediately, bridges closing outer drains, and releases on expiry or scope close",
     () =>
       Effect.gen(function* () {
-        const ref = yield* SubscriptionRef.make({ holders: 0, admitting: 0 });
+        const ref = yield* SubscriptionRef.make({ holders: 0, peopleHolders: 0, admitting: 0 });
         const drainLayer = Layer.succeed(UpdateDrain, ref);
         const outerScope = yield* Scope.make();
         const serviceScope = yield* Scope.make();
         let expired = 0;
 
-        yield* drainUntilClosed.pipe(Scope.provide(outerScope), Effect.provide(drainLayer));
+        yield* drainUntilClosed("everything").pipe(
+          Scope.provide(outerScope),
+          Effect.provide(drainLayer),
+        );
         expect((yield* SubscriptionRef.get(ref)).holders).toBe(1);
 
         yield* holdInBackgroundRef(

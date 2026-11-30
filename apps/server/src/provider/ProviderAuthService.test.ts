@@ -435,37 +435,37 @@ const observeAuth = Effect.fn("ProviderAuthService.test.observeAuth")(function* 
 });
 
 describe("ProviderAuthService", () => {
-  it.effect(
-    "periodically reserves a disconnected account before applying unattended credentials",
-    () =>
-      Effect.gen(function* () {
-        const refreshed = yield* Deferred.make<boolean>();
-        const instance = makeInstance({ instanceId, enabled: true });
-        const providers = Layer.mergeAll(
-          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
-            listInstances: Effect.succeed([instance]),
-          }),
-          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-            reserveIdleCredentialBinding: (ids, options) =>
-              Effect.succeed(ids.includes(instanceId) && options?.requireDisconnected === true),
-          }),
-          Layer.mock(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator)({
-            refreshUnattendedSecrets: (reserve) =>
-              Effect.scoped(reserve(instanceId)).pipe(
-                Effect.flatMap((reserved) => Deferred.succeed(refreshed, reserved)),
-                Effect.asVoid,
-              ),
-          }),
-        );
-        yield* Effect.gen(function* () {
-          yield* TestClock.adjust("5 minutes");
-          assert.isTrue(yield* Deferred.await(refreshed));
-        }).pipe(
-          Effect.provide(
-            ProviderAuthService.layerUnattendedSecretRefresh.pipe(Layer.provide(providers)),
-          ),
-        );
-      }),
+  it.effect("hourly reserves a disconnected account before applying unattended credentials", () =>
+    Effect.gen(function* () {
+      const refreshed = yield* Deferred.make<boolean>();
+      const instance = makeInstance({ instanceId, enabled: true });
+      const providers = Layer.mergeAll(
+        Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+          listInstances: Effect.succeed([instance]),
+        }),
+        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          reserveIdleCredentialBinding: (ids, options) =>
+            Effect.succeed(ids.includes(instanceId) && options?.requireDisconnected === true),
+        }),
+        Layer.mock(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator)({
+          refreshUnattendedSecrets: (reserve) =>
+            Effect.scoped(reserve(instanceId)).pipe(
+              Effect.flatMap((reserved) => Deferred.succeed(refreshed, reserved)),
+              Effect.asVoid,
+            ),
+        }),
+      );
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust("59 minutes");
+        assert.isFalse(yield* Deferred.isDone(refreshed));
+        yield* TestClock.adjust("1 minute");
+        assert.isTrue(yield* Deferred.await(refreshed));
+      }).pipe(
+        Effect.provide(
+          ProviderAuthService.layerUnattendedSecretRefresh.pipe(Layer.provide(providers)),
+        ),
+      );
+    }),
   );
   it.effect("a limits sign-in and its sign-out leave the account's sessions running", () =>
     Effect.gen(function* () {

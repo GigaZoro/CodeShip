@@ -490,14 +490,12 @@ describe("serverSettings helpers", () => {
     expect(resolveSourceControlWriterModelSelection(writers, [], null)).toEqual(auto);
     expect(resolveReviewGuideModelSelection(writers, [], null)).toEqual(auto);
     const manual = applyServerSettingsPatch(
-      { ...settings, scheduledTaskModelSelection: auto, finalReviewModelSelections: [auto] },
+      { ...settings, scheduledTaskModelSelection: auto },
       {
         scheduledTaskModelSelection: pin,
-        finalReviewModelSelections: [pin],
       },
     );
     expect(manual.scheduledTaskModelSelection).toEqual(pin);
-    expect(manual.finalReviewModelSelections).toEqual([pin]);
   });
 
   it("replaces text generation selection across providers without leaking stale options", () => {

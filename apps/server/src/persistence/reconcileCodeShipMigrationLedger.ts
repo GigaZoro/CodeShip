@@ -54,6 +54,8 @@ export const legacyCodeShipMigrationNames = [
   "DetachedSessionHosts",
   "ApiCreditBalances",
   "LaunchedThreadIndex",
+  "SubagentsDropLaunchedFrom",
+  "OpeningUserMessageIndex",
 ] as const;
 
 /** Resumable fork migrations whose cursor released builds kept in `migration_progress`. */

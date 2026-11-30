@@ -25,6 +25,7 @@ import { randomUUID } from "../lib/utils";
 
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
+import { readLoadedChatParentRef } from "../lib/chatParent";
 import { attachSidebarTree } from "../lib/sidebarTree";
 import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
 import { type EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
@@ -189,7 +190,6 @@ import {
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import {
-  readEnvironmentFinalReviewDefault,
   readThreadNeedsYou,
   readThreadShell,
   useAllEnvironmentProjectSnapshotsReady,
@@ -1604,7 +1604,6 @@ export default function Sidebar({
     confirmAndUnpinThread,
     setThreadAutoSettle,
     setThreadLater,
-    setThreadFinalReview,
     turnThreadIntoProject,
     reorderPinnedThread,
     reorderActiveThread,
@@ -3992,7 +3991,6 @@ export default function Sidebar({
         const supportsAutoSettleOptOut =
           serverConfigs.get(thread.environmentId)?.environment.capabilities
             .threadAutoSettleOptOut === true;
-        const finalReviewDefault = readEnvironmentFinalReviewDefault(thread.environmentId);
         const isRegeneratingTitle = thread.titleRegeneration != null;
         const isSettled = settledThreadKeysRef.current.has(threadKey);
         const isSnoozed = snoozedThreadKeysRef.current.has(threadKey);
@@ -4002,6 +4000,7 @@ export default function Sidebar({
           timestampFormat,
           thread.environmentId,
         );
+        const parentRef = readLoadedChatParentRef(thread);
         const threadProjectGroup =
           projectGroupsRef.current.find((project) =>
             project.memberProjectRefs.some(
@@ -4013,6 +4012,7 @@ export default function Sidebar({
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             buildThreadActionMenuItems({
+              canGoToParent: parentRef !== null,
               canOpenInSidePanel: routeThreadKey !== null && routeThreadKey !== threadKey,
               canOperate: readEnvironmentScope(
                 threadRef.environmentId,
@@ -4031,7 +4031,6 @@ export default function Sidebar({
               isPinned,
               isSettled,
               autoSettleEnabled: thread.autoSettleDisabledAt == null,
-              finalReviewEnabled: thread.finalReview ?? finalReviewDefault === true,
               isSnoozed,
               canSnoozeNow: canSnooze(thread, { now: new Date().toISOString() }),
               needsYou: readThreadNeedsYou(threadRef),
@@ -4056,7 +4055,6 @@ export default function Sidebar({
               supports: {
                 settlement: configLoaded,
                 autoSettleOptOut: supportsAutoSettleOptOut,
-                finalReview: finalReviewDefault !== null,
                 snooze: configLoaded,
                 later:
                   serverConfigs.get(thread.environmentId)?.environment.capabilities.threadLater ===
@@ -4103,6 +4101,9 @@ export default function Sidebar({
           return;
         }
         switch (clicked.value) {
+          case "go-to-parent":
+            if (parentRef !== null) void navigateToThread(parentRef);
+            return;
           case "open-in-side-panel":
             openThreadInSidePanel(threadRef);
             return;
@@ -4179,24 +4180,6 @@ export default function Sidebar({
                   type: "error",
                   title: t("Could not turn thread into a project"),
                   description: thrownErrorMessage(error, t) ?? t("An error occurred."),
-                }),
-              );
-            }
-            return;
-          }
-          case "final-review:on":
-          case "final-review:off": {
-            const result = await setThreadFinalReview(
-              threadRef,
-              clicked.value === "final-review:on",
-            );
-            if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-              const error = squashAtomCommandFailure(result);
-              toastManager.add(
-                stackedThreadToast({
-                  type: "error",
-                  title: t("Failed to update final review"),
-                  description: error instanceof Error ? error.message : t("An error occurred."),
                 }),
               );
             }

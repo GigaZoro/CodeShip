@@ -107,7 +107,7 @@ describe("SettingScope", () => {
   // Offline, no connected machine may support it either: the pill still has to lead back.
   it.each([
     ["lacks it", primaryId, "autoMode"],
-    ["is offline", offlineId, "finalReview"],
+    ["is offline", offlineId, "delegatedTaskModels"],
   ] as const)("keeps the pill when the scoped machine %s", async (_, machine, capability) => {
     await using _screen = await render(
       <SettingsScopeProvider search={{ machine }} onChange={() => {}}>

@@ -480,4 +480,35 @@ describe("SidebarThreadRow marker priority", () => {
       ),
     ).toEqual(["failed"]);
   });
+
+  it("keeps the unseen marker on an auto-settled slim row nobody opened", async () => {
+    using env = setup();
+    const thread = makeShell(localEnvId, {
+      id: ThreadId.make("thread-slim-unseen"),
+      title: "Settled unseen",
+      status: "completed",
+      latestRunId: RunId.make("run-unseen"),
+      latestRunCompletedAt: DateTime.makeUnsafe("2026-11-27T02:00:00.000Z"),
+      lastVisitedAt: DateTime.makeUnsafe("2026-11-27T01:00:00.000Z"),
+      settledOverride: "settled",
+      settledAt: DateTime.makeUnsafe("2026-11-27T02:00:00.000Z"),
+      settledReason: "agent_started_complete",
+    });
+
+    await using screen = await render(
+      <RegistryContext.Provider value={env.registry}>
+        <TooltipProvider delay={0}>
+          <ul>
+            <SortableThreadRow
+              {...makeRowProps({ thread, variant: "slim", variantAction: "unsettle" })}
+            />
+          </ul>
+        </TooltipProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await expect
+      .element(screen.getByRole("img", { name: "Finished, not yet opened" }))
+      .toBeInTheDocument();
+  });
 });

@@ -231,13 +231,13 @@ describe("mobile settings saved for all machines", () => {
       targets,
       allSelected,
       projectSelected,
-      patch: { finalReviewByDefault: true },
+      patch: { snoozeLimitedThreads: true },
     });
 
   it("writes a shared setting only to the machines that follow, saved first by one of them", () => {
     const plan = planned(true);
     expect(plan.writes.map(({ environmentId, patch }) => ({ environmentId, patch }))).toEqual([
-      { environmentId: followerId, patch: { finalReviewByDefault: true } },
+      { environmentId: followerId, patch: { snoozeLimitedThreads: true } },
     ]);
     expect(plan.share?.authority).toBe(followerId);
     expect(plan.offlineFollowers).toEqual(["Asleep"]);

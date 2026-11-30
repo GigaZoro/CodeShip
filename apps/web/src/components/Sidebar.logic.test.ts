@@ -519,13 +519,19 @@ describe("resolveThreadStatusPill", () => {
       pendingBackgroundTasks: children,
       runtime: { ...baseThread.runtime, status: "failed" as const, activeRunId: null },
     };
+    const seen = { ...failed, lastVisitedAt: "2026-03-09T10:06:00.000Z" };
+    const limitedSeen = {
+      ...seen,
+      runtime: { ...seen.runtime, lastErrorClass: "usage_limit" as const },
+    };
     expect(
-      [failed, { ...failed, lastVisitedAt: "2026-03-09T10:06:00.000Z" }].map((thread) => {
+      [failed, seen, limitedSeen].map((thread) => {
         const pill = resolveThreadStatusPill({ thread });
         return [pill?.label, pill?.waitingOn];
       }),
     ).toEqual([
       ["Failed", undefined],
+      ["Waiting", 1],
       ["Waiting", 1],
     ]);
   });

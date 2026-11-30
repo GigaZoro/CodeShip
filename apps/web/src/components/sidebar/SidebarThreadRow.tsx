@@ -8,7 +8,16 @@ import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
 import { threadPreferenceLabels } from "@t3tools/client-runtime/thread-preferences";
 import type { ThreadColor } from "@t3tools/contracts";
-import { threadWaitingOnCount } from "@t3tools/client-runtime/state/thread-status";
+import {
+  failedHoldingWorkLabel,
+  isFailedThreadHoldingWork,
+  threadWaitingLabel,
+  threadWaitingOnCount,
+} from "@t3tools/client-runtime/state/thread-status";
+import {
+  backgroundWorkKindLabel,
+  previewHeldBackgroundWork,
+} from "@t3tools/client-runtime/state/thread-execution";
 import { ThreadHoverCard } from "../ThreadHoverCard";
 import { resolveThreadRowStatus, ThreadRowStatusContent } from "./threadRowStatus";
 import { useThreadMachineNamedByIncident } from "../../state/threadIncidents";
@@ -33,6 +42,7 @@ import {
   canSnooze,
   hasQueuedTurnStart,
   QUEUED_TURN_START_GRACE_MS,
+  settledReasonLabel,
 } from "@t3tools/client-runtime/state/thread-settled";
 import {
   resolveSettledThreadTimestamp,
@@ -65,7 +75,9 @@ import {
   CheckIcon,
   CircleAlertIcon,
   CircleCheckIcon,
+  CircleDashedIcon,
   ClockIcon,
+  CornerUpLeftIcon,
   FolderGit2Icon,
   GitBranchIcon,
   PinIcon,
@@ -103,6 +115,7 @@ import {
 } from "../../state/session";
 import { threadEnvironment } from "../../state/threads";
 import { useEnvironmentConnectionSummary, usePrimaryEnvironmentId } from "../../state/environments";
+import { HeldWorkHeadline, HeldWorkStateText } from "../HeldWorkState";
 import {
   machineAvailability,
   machineAvailabilityLabel,
@@ -111,6 +124,10 @@ import {
 import { formatRelativeElapsed, formatRelativeTime } from "../../timestampFormat";
 import type { SidebarThreadSummary } from "../../types";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import {
+  runningChildrenSummary,
+  type RunningChildThread,
+} from "@t3tools/client-runtime/state/threads";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
@@ -152,7 +169,10 @@ import {
   type RowMarkerKind,
 } from "./SidebarThreadRow.logic";
 import { pickSnoozePreset, resolveSnoozePresets, type SnoozePreset } from "../Sidebar.snooze";
-import { useThreadShell } from "../../state/entities";
+import { useRunningChildThreads, useThreadShell, useThreadTitle } from "../../state/entities";
+import { useChatOrigin } from "../../state/chatOrigin";
+import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
+import { RunningChildrenChip, SidebarThreadRunningChildren } from "./SidebarRunningChildren";
 import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
 import { ThreadSearchMatchExcerpt } from "../ThreadSearchMatch";
 import { makeWorkspaceFileDropHandlers } from "../chat/workspaceFileDrop";
@@ -312,6 +332,82 @@ function SidebarProviderStack(props: {
   );
 }
 
+/** The child threads and tasks a quiet thread still holds, in its hover card. */
+function SidebarThreadHeldWork({ thread }: { thread: SidebarThreadSummary }) {
+  const count = threadWaitingOnCount(thread);
+  if (count === 0) return null;
+  const preview = previewHeldBackgroundWork(thread.pendingBackgroundTasks ?? []);
+  return (
+    <div className="flex min-w-0 items-start gap-2">
+      <CircleDashedIcon aria-hidden className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="text-foreground/75">
+          {isFailedThreadHoldingWork(thread) ? (
+            failedHoldingWorkLabel(count)
+          ) : (
+            <HeldWorkHeadline items={preview.held} fallback={threadWaitingLabel(count)} />
+          )}
+        </div>
+        <ul className="space-y-0.5">
+          {preview.items.map((item) => (
+            <li key={item.taskId} className="flex min-w-0 items-baseline gap-1.5">
+              <span className="min-w-0 truncate text-foreground/85">{item.label}</span>
+              <span className="shrink-0 text-muted-foreground">
+                {backgroundWorkKindLabel(item.kind)}
+              </span>
+              <HeldWorkStateText
+                item={item}
+                environmentId={thread.environmentId}
+                childThreadId={item.childThreadId}
+                className="shrink-0 text-foreground/75"
+              />
+            </li>
+          ))}
+        </ul>
+        {preview.overflow > 0 ? (
+          <div className="text-muted-foreground">
+            {tn(preview.overflow, "+{count} more", "+{count} more")}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** Where a chat came from, in its hover card; text only, so it never competes for the row marker. */
+function SidebarThreadOrigin({
+  thread,
+  scheduledTasks,
+}: {
+  thread: SidebarThreadSummary;
+  scheduledTasks: ReadonlyArray<ScheduledTask>;
+}) {
+  const { kind, text } = useChatOrigin(thread);
+  if (text === null) return null;
+  // The scheduled row above already names the task.
+  if (kind === "scheduled" && scheduledTasks.some((task) => task.id === thread.scheduledTaskId)) {
+    return null;
+  }
+  const Icon = kind === "scheduled" ? CalendarClockIcon : CornerUpLeftIcon;
+  return (
+    <div className="flex min-w-0 items-center gap-2">
+      <Icon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+      <div className="min-w-0 truncate text-foreground/75">{text}</div>
+    </div>
+  );
+}
+
+/** The parent's title after a search result, once the parent's shell is loaded. */
+function SearchResultParentSuffix({ thread }: { thread: SidebarThreadSummary }) {
+  const title = useThreadTitle(chatParentRef(thread));
+  if (title === null) return null;
+  return (
+    <span className="min-w-0 truncate text-xs text-muted-foreground/70">
+      {t("↳ {title}", { title })}
+    </span>
+  );
+}
+
 function SidebarThreadTooltip({
   thread,
   project,
@@ -332,6 +428,7 @@ function SidebarThreadTooltip({
   prStatus = null,
   prNumber = null,
   scheduledTasks = EMPTY_SCHEDULED_TASKS,
+  runningChildThreads = EMPTY_RUNNING_CHILDREN,
   preferenceLabels,
 }: {
   thread: SidebarThreadSummary;
@@ -360,6 +457,7 @@ function SidebarThreadTooltip({
   prStatus?: PrStatusIndicator | null;
   prNumber?: number | null;
   scheduledTasks?: ReadonlyArray<ScheduledTask>;
+  runningChildThreads?: ReadonlyArray<RunningChildThread>;
   preferenceLabels: ReturnType<typeof threadPreferenceLabels>;
 }) {
   const driverKind = providerEntry?.driverKind ?? null;
@@ -368,6 +466,8 @@ function SidebarThreadTooltip({
     .filter((instanceId) => instanceId !== modelInstanceId)
     .map((instanceId) => providerEntryByInstanceId.get(instanceId)?.displayName ?? instanceId);
   const supportsMultiplePullRequests = useSupportsMultiplePullRequests(thread.environmentId);
+  const settledReason =
+    thread.settledOverride === "settled" ? settledReasonLabel(thread.settledReason) : null;
 
   const renderProjectRow = (hoverMarker?: RowMarkerKind) =>
     projectDisplayName ? (
@@ -508,6 +608,14 @@ function SidebarThreadTooltip({
         );
       case "failed":
         return renderErrorRow(kind);
+      case "runningChildren":
+        return (
+          <SidebarThreadRunningChildren
+            key={kind}
+            threads={runningChildThreads}
+            hoverMarker={kind}
+          />
+        );
       case "pr": {
         const PrIcon = prStatus?.Icon ?? PullRequestGlyph.pullRequest;
         const label =
@@ -621,6 +729,12 @@ function SidebarThreadTooltip({
           ) : null
         }
       >
+        {settledReason ? (
+          <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
+            <CircleCheckIcon aria-hidden className="size-3 shrink-0" />
+            <div className="min-w-0 truncate">{settledReason}</div>
+          </div>
+        ) : null}
         {overflowMarkers.map(renderOverflowMarker)}
         {!overflowMarkers.includes("project") ? renderProjectRow() : null}
         {!overflowMarkers.includes("machine") ? renderMachineRow() : null}
@@ -654,14 +768,20 @@ function SidebarThreadTooltip({
             </div>
           </div>
         ) : null}
+        <SidebarThreadOrigin thread={thread} scheduledTasks={scheduledTasks} />
         {!overflowMarkers.includes("scheduled") ? renderScheduledRow() : null}
         {!overflowMarkers.includes("failed") && thread.runtime?.lastError ? renderErrorRow() : null}
+        <SidebarThreadHeldWork thread={thread} />
+        {!overflowMarkers.includes("runningChildren") ? (
+          <SidebarThreadRunningChildren threads={runningChildThreads} />
+        ) : null}
       </ThreadHoverCard>
     </>
   );
 }
 
 const EMPTY_SCHEDULED_TASKS: ReadonlyArray<ScheduledTask> = [];
+const EMPTY_RUNNING_CHILDREN: ReadonlyArray<RunningChildThread> = [];
 
 function SnoozeMenuButton(props: {
   open: boolean;
@@ -1146,6 +1266,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     : thread.modelSelection.model;
 
   const scheduledTasks = useThreadScheduledTasks(thread.environmentId, thread.id);
+  const runningChildThreads = useRunningChildThreads(threadRef);
   const prBadgeShape = supportsMultiplePullRequests
     ? resolveThreadPullRequestBadge(thread.pullRequests)
     : null;
@@ -1170,6 +1291,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   const pickedMarkers = resolveSidebarRowMarkers(
     {
       status,
+      hasRunningChildren: runningChildThreads.length > 0,
       hasPr,
       machineUnreachable,
       hasUnsentDraft,
@@ -1234,6 +1356,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       prStatus={prStatus}
       prNumber={pr?.number ?? currentLinkedPr?.number ?? null}
       scheduledTasks={scheduledTasks}
+      runningChildThreads={runningChildThreads}
       preferenceLabels={preferenceLabels}
     />
   );
@@ -1332,6 +1455,13 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     onSnooze(threadRef, preset);
   };
   const [snoozeMenuOpenRaw, setSnoozeMenuOpen] = useState(false);
+  const [runningChildrenMenuOpenRaw, setRunningChildrenMenuOpen] = useState(false);
+  const showsRunningChildrenChip = renderedMarkerKind === "runningChildren";
+  // Closing here, not just masking, keeps the menu from reopening when the chip returns.
+  if (runningChildrenMenuOpenRaw && !showsRunningChildrenChip) setRunningChildrenMenuOpen(false);
+  const runningChildrenMenuOpen = runningChildrenMenuOpenRaw && showsRunningChildrenChip;
+  const runningChildrenLabel =
+    runningChildThreads.length > 0 ? runningChildrenSummary(runningChildThreads.length) : null;
   // The React Compiler caches render results on their inputs, so a clock read
   // here would stay frozen until `thread` changes and a queued-turn gate would
   // never reopen. The gate's clock is state, reset with the thread.
@@ -1702,6 +1832,14 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             )}
           </span>
         );
+      case "runningChildren":
+        return (
+          <RunningChildrenChip
+            threads={runningChildThreads}
+            open={runningChildrenMenuOpen}
+            onOpenChange={setRunningChildrenMenuOpen}
+          />
+        );
       case "pr":
         return prBadge ? (
           <span data-row-marker="pr" className="inline-flex shrink-0 items-center">
@@ -1869,7 +2007,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       >
         <ThreadHoverCardTrigger
           card={detailsTooltip}
-          disabled={isRenaming || sortable?.isDragging}
+          disabled={isRenaming || runningChildrenMenuOpen || sortable?.isDragging}
           render={
             <div
               ref={rowRef}
@@ -1879,6 +2017,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               data-sidebar-parent={props.navigationParent}
               aria-label={[
                 accessibility.label,
+                runningChildrenLabel,
                 preferenceLabels.color,
                 preferenceLabels.notifications,
               ]
@@ -2001,7 +2140,12 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                       ) : null}
                     </span>
                   ) : (
-                    <span className="text-xs">
+                    <span className="inline-flex items-center gap-1.5 text-xs">
+                      {topStatus?.unseen ? (
+                        <span className={cn("inline-flex", topStatus.className)}>
+                          <ThreadRowStatusContent status={topStatus} iconClassName="size-3" />
+                        </span>
+                      ) : null}
                       <RelativeTimeLabel
                         timestamp={
                           variantAction === "unsettle"
@@ -2094,7 +2238,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     >
       <ThreadHoverCardTrigger
         card={detailsTooltip}
-        disabled={isRenaming || snoozeMenuOpen || sortable?.isDragging}
+        disabled={isRenaming || snoozeMenuOpen || runningChildrenMenuOpen || sortable?.isDragging}
         render={
           <div
             ref={rowRef}
@@ -2104,6 +2248,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             data-sidebar-parent={props.navigationParent}
             aria-label={[
               accessibility.label,
+              runningChildrenLabel,
               preferenceLabels.color,
               preferenceLabels.notifications,
             ]
@@ -2401,6 +2546,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
   const pickedMarkers = resolveSidebarRowMarkers(
     {
       status,
+      hasRunningChildren: false,
       hasPr: false,
       machineUnreachable: false,
       hasUnsentDraft: false,
@@ -2518,6 +2664,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
             />
           </span>
         );
+      case "runningChildren":
       case "pr":
       case "machineOffline":
       case "draft":
@@ -2641,6 +2788,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
               <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />
             </span>
           </span>
+          <SearchResultParentSuffix thread={thread} />
           {props.searchMatch ? (
             <ThreadSearchMatchExcerpt
               match={{

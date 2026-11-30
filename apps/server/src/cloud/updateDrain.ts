@@ -9,28 +9,57 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 /**
  * Shared drain state for automatic and manual updates. `holders` counts active drains so
- * overlapping waits stay draining until all finish; `admitting` counts starts mid-dispatch so
- * drains wait until any admitted start has registered.
+ * overlapping waits stay draining until all finish; `peopleHolders` counts the ones that also hold
+ * a message a person sends. `admitting` counts starts mid-dispatch so drains wait until any
+ * admitted start has registered.
  */
 export interface DrainState {
   readonly holders: number;
+  readonly peopleHolders: number;
   readonly admitting: number;
 }
 
+/**
+ * What a drain holds. An automatic update drains for hours, so it holds only automatic starts
+ * (scheduled runs, wakes, async delegations) and a person's message still starts. A manual update
+ * and the minutes after a handoff, before the server stops, hold everything.
+ */
+export type DrainHolds = "automatic" | "everything";
+
+export const isDrainHolds = (value: unknown): value is DrainHolds =>
+  value === "automatic" || value === "everything";
+
+/** Who asks for a start: a person by hand (a message, Retry, Send now) or anything automatic. */
+export type StartedBy = "automatic" | "person";
+
 export class UpdateDrain extends Context.Reference<SubscriptionRef.SubscriptionRef<DrainState>>(
   "t3/cloud/UpdateDrain",
-  { defaultValue: () => Effect.runSync(SubscriptionRef.make({ holders: 0, admitting: 0 })) },
+  {
+    defaultValue: () =>
+      Effect.runSync(SubscriptionRef.make({ holders: 0, peopleHolders: 0, admitting: 0 })),
+  },
 ) {}
 
 export const layer = Layer.effect(
   UpdateDrain,
-  SubscriptionRef.make<DrainState>({ holders: 0, admitting: 0 }),
+  SubscriptionRef.make<DrainState>({ holders: 0, peopleHolders: 0, admitting: 0 }),
 );
 
-const take = (drain: SubscriptionRef.SubscriptionRef<DrainState>) =>
-  SubscriptionRef.update(drain, (state) => ({ ...state, holders: state.holders + 1 }));
-const give = (drain: SubscriptionRef.SubscriptionRef<DrainState>) =>
-  SubscriptionRef.update(drain, (state) => ({ ...state, holders: Math.max(0, state.holders - 1) }));
+const take = (drain: SubscriptionRef.SubscriptionRef<DrainState>, holds: DrainHolds) =>
+  SubscriptionRef.update(drain, (state) => ({
+    ...state,
+    holders: state.holders + 1,
+    peopleHolders: state.peopleHolders + (holds === "everything" ? 1 : 0),
+  }));
+const give = (drain: SubscriptionRef.SubscriptionRef<DrainState>, holds: DrainHolds) =>
+  SubscriptionRef.update(drain, (state) => ({
+    ...state,
+    holders: Math.max(0, state.holders - 1),
+    peopleHolders: Math.max(0, state.peopleHolders - (holds === "everything" ? 1 : 0)),
+  }));
+
+const holdsStart = (state: DrainState, startedBy: StartedBy) =>
+  (startedBy === "person" ? state.peopleHolders : state.holders) > 0;
 
 const awaitAdmissions = (drain: SubscriptionRef.SubscriptionRef<DrainState>) =>
   SubscriptionRef.changes(drain).pipe(
@@ -39,10 +68,13 @@ const awaitAdmissions = (drain: SubscriptionRef.SubscriptionRef<DrainState>) =>
   );
 
 // Registration and the final drain check must agree even if a holder arrives during dispatch.
-export const tryAdmitStartRef = (drain: SubscriptionRef.SubscriptionRef<DrainState>) =>
+export const tryAdmitStartRef = (
+  drain: SubscriptionRef.SubscriptionRef<DrainState>,
+  startedBy: StartedBy = "automatic",
+) =>
   Effect.acquireRelease(
     SubscriptionRef.modify(drain, (state) =>
-      state.holders > 0
+      holdsStart(state, startedBy)
         ? ([false, state] as const)
         : ([true, { ...state, admitting: state.admitting + 1 }] as const),
     ),
@@ -75,10 +107,10 @@ export const holdInBackgroundRef = (
         Effect.suspend(() => {
           if (released) return Effect.void;
           released = true;
-          return give(drain);
+          return give(drain, "everything");
         }),
       );
-      yield* take(drain);
+      yield* take(drain, "everything");
       yield* Scope.addFinalizer(scope, releaseOnce).pipe(Effect.onError(() => releaseOnce));
       const fiber = yield* Effect.sleep(duration).pipe(
         Effect.andThen(onExpired),
@@ -90,22 +122,25 @@ export const holdInBackgroundRef = (
     }),
   );
 
-/** Holds new turns, idle wakes, and scheduled starts for the life of `effect`, however it ends. */
+/** Holds what `holds` names for the life of `effect`, however it ends. */
 export const whileDraining = Effect.fn("cloud.update_drain.while_draining")(function* <A, E, R>(
   effect: Effect.Effect<A, E, R>,
+  holds: DrainHolds,
 ) {
   const drain = yield* UpdateDrain;
   return yield* Effect.acquireUseRelease(
-    take(drain),
+    take(drain, holds),
     () => awaitAdmissions(drain).pipe(Effect.andThen(effect)),
-    () => give(drain),
+    () => give(drain, holds),
   );
 });
 
-/** Holds new turns, idle wakes, and scheduled starts until the scope closes. */
-export const drainUntilClosed = Effect.gen(function* () {
+/** Holds what `holds` names until the scope closes. */
+export const drainUntilClosed = Effect.fn("cloud.update_drain.drain_until_closed")(function* (
+  holds: DrainHolds,
+) {
   const drain = yield* UpdateDrain;
-  yield* Effect.acquireRelease(take(drain), () => give(drain));
+  yield* Effect.acquireRelease(take(drain, holds), () => give(drain, holds));
   yield* awaitAdmissions(drain);
 });
 
@@ -121,6 +156,15 @@ export const watchDrainingRef = (
 ): Stream.Stream<boolean> =>
   SubscriptionRef.changes(drain).pipe(
     Stream.map((state) => state.holders > 0),
+    Stream.changes,
+  );
+
+/** Whether a drain holds a person's starts too, on each change. */
+export const watchHoldingPeopleRef = (
+  drain: SubscriptionRef.SubscriptionRef<DrainState>,
+): Stream.Stream<boolean> =>
+  SubscriptionRef.changes(drain).pipe(
+    Stream.map((state) => state.peopleHolders > 0),
     Stream.changes,
   );
 

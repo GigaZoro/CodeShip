@@ -37,6 +37,18 @@ import {
   threadKey,
   threadRefsEqual,
 } from "./entities.ts";
+import {
+  collectHeldChildKeys,
+  collectRunningChildThreads,
+  EMPTY_HELD_CHILD_KEYS,
+  EMPTY_RUNNING_CHILD_INDEX,
+  EMPTY_RUNNING_CHILDREN,
+  heldChildKeysEqual,
+  mergeRunningChildIndexes,
+  runningChildIndexesEqual,
+  runningChildThreadsEqual,
+  type RunningChildThread,
+} from "./runningChildThreads.ts";
 
 const EMPTY_THREADS: ReadonlyArray<OrchestrationV2ThreadShell> = Object.freeze([]);
 const EMPTY_SCOPED_THREAD_REFS: ReadonlyArray<ScopedThreadRef> = Object.freeze([]);
@@ -321,6 +333,8 @@ export function createEnvironmentThreadShellAtoms(input: {
   ) => Atom.Atom<ReadonlyArray<string> | null>;
   /** How long a working thread may go quiet before it reads as Stalled; null is off. */
   readonly stalledAfterMsAtom: (environmentId: EnvironmentId) => Atom.Atom<number | null>;
+  /** True while a machine's threads are only what was last seen; absent treats every machine as live. */
+  readonly showsLastKnownStateAtom?: (environmentId: EnvironmentId) => Atom.Atom<boolean>;
 }) {
   // Point reads and aggregate lists share values without keeping an atom alive
   // for every listed thread. Replaced source objects can be collected.
@@ -647,6 +661,61 @@ export function createEnvironmentThreadShellAtoms(input: {
       previous = next;
       return next;
     }).pipe(Atom.withLabel(`environment-child-thread-inputs:${key}`));
+  });
+
+  // Running children are indexed once per environment's shell change and kept while equal, so
+  // streaming ticks stop here and each row reads only its own entry.
+  const environmentRunningChildrenAtom = Atom.family((environmentId: EnvironmentId) => {
+    let previous = EMPTY_RUNNING_CHILD_INDEX;
+    return Atom.make((get) => {
+      const next = collectRunningChildThreads(
+        environmentId,
+        get(environmentThreadsAtom(environmentId)),
+      );
+      if (runningChildIndexesEqual(previous, next)) return previous;
+      previous = next;
+      return next;
+    }).pipe(Atom.withLabel(`environment-running-children:${environmentId}`));
+  });
+
+  const environmentHeldChildKeysAtom = Atom.family((environmentId: EnvironmentId) => {
+    let previous = EMPTY_HELD_CHILD_KEYS;
+    return Atom.make((get) => {
+      const next = collectHeldChildKeys(environmentId, get(environmentThreadsAtom(environmentId)));
+      if (heldChildKeysEqual(previous, next)) return previous;
+      previous = next;
+      return next;
+    }).pipe(Atom.withLabel(`environment-held-child-keys:${environmentId}`));
+  });
+
+  // Across environments, since a delegated child runs in another one than its parent. A machine
+  // that cannot be reached only shows its last-known runs, so its children do not count.
+  let previousRunningChildIndex = EMPTY_RUNNING_CHILD_INDEX;
+  const runningChildIndexAtom = Atom.make((get) => {
+    const showsLastKnownState = input.showsLastKnownStateAtom;
+    const environmentIds = [...enabledEnvironmentIds(get(input.catalogValueAtom))].filter(
+      (environmentId) =>
+        showsLastKnownState === undefined || !get(showsLastKnownState(environmentId)),
+    );
+    const next = mergeRunningChildIndexes(
+      environmentIds.map((environmentId) => get(environmentRunningChildrenAtom(environmentId))),
+      environmentIds.map((environmentId) => get(environmentHeldChildKeysAtom(environmentId))),
+    );
+    if (runningChildIndexesEqual(previousRunningChildIndex, next)) {
+      return previousRunningChildIndex;
+    }
+    previousRunningChildIndex = next;
+    return next;
+  }).pipe(Atom.withLabel("environment-running-child-index"));
+
+  const runningChildThreadsAtomFamily = Atom.family((key: string) => {
+    let previous: ReadonlyArray<RunningChildThread> = EMPTY_RUNNING_CHILDREN;
+    return Atom.make((get) => {
+      const next = get(runningChildIndexAtom).get(key) ?? EMPTY_RUNNING_CHILDREN;
+      if (runningChildThreadsEqual(previous, next)) return previous;
+      previous = next;
+      return next;
+    }).pipe(Atom.withLabel(`environment-running-child-threads:${key}`));
   });
 
   // A parent's side chats. Rows read only ids, titles and whether one needs the user, so
@@ -996,5 +1065,8 @@ export function createEnvironmentThreadShellAtoms(input: {
       ),
     childThreadInputsAtom: (ref: ScopedThreadRef) => childThreadInputsAtomFamily(threadKey(ref)),
     sideChatsAtom: (ref: ScopedThreadRef) => sideChatsAtomFamily(threadKey(ref)),
+    /** Child chats still working that the thread does not hold as background work. */
+    runningChildThreadsAtom: (ref: ScopedThreadRef) =>
+      runningChildThreadsAtomFamily(threadKey(ref)),
   };
 }

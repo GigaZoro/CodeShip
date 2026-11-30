@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const {
@@ -31,10 +32,17 @@ const {
     tryAcquire,
     withoutManagedCheckEnv,
     worktreeLockPath,
+    writeJsonAtomic,
   },
 } = require("./landing-turn.cjs");
 const { recordPass } = require("./check-changed-receipt.cjs");
-const { QUEUE_PREFIX, readLandings, setup, setupGatedRepo } = require("./landing-turn.testkit.cjs");
+const {
+  QUEUE_PREFIX,
+  gitReportsSymrefUpdates,
+  readLandings,
+  setup,
+  setupGatedRepo,
+} = require("./landing-turn.testkit.cjs");
 
 const FIXED_NOW = Date.parse("2026-11-28T12:00:00Z");
 
@@ -315,12 +323,14 @@ test("AB#7681: git hooks refuse foreign commits, --no-verify commits, resets, br
       // Git updates index/worktree before the aborted ref transaction; restore them to HEAD for subsequent checks.
       git(dir, "read-tree", "--reset", "-u", "HEAD");
 
-      // 4. Foreign branch switch refused by reference-transaction
-      const checkoutRes = runGitRaw(dir, ["checkout", "-b", "stray-branch"]);
-      assert.notEqual(checkoutRes.status, 0, "foreign git checkout -b must be refused");
-      assert.match(checkoutRes.stderr, /refusing to modify worktree while a landing is active/);
-      assert.equal(git(dir, "rev-parse", "HEAD"), headBefore);
-      assert.equal(git(dir, "branch", "--show-current"), branchBefore);
+      // 4. Foreign branch switch refused by reference-transaction, on a git that reports it there
+      if (gitReportsSymrefUpdates()) {
+        const checkoutRes = runGitRaw(dir, ["checkout", "-b", "stray-branch"]);
+        assert.notEqual(checkoutRes.status, 0, "foreign git checkout -b must be refused");
+        assert.match(checkoutRes.stderr, /refusing to modify worktree while a landing is active/);
+        assert.equal(git(dir, "rev-parse", "HEAD"), headBefore);
+        assert.equal(git(dir, "branch", "--show-current"), branchBefore);
+      }
 
       // 5. Foreign git fetch origin (remote-tracking ref update) is ALLOWED
       const fetchRes = runGitRaw(dir, ["fetch", "origin"]);
@@ -652,6 +662,48 @@ test("AB#7681: waiter detects worktree HEAD drift early during wait, leaves queu
   }
 });
 
+test("a waiter stops with head-moved when the checkout switches to a new branch at the same commit", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const holder = clone("holder");
+    const waiter = clone("waiter");
+    commit(waiter, "waiter.txt");
+    const head = git(waiter, "rev-parse", "HEAD");
+    const topic = git(waiter, "branch", "--show-current");
+    const mainBefore = git(origin, "rev-parse", "main");
+    const held = tryAcquire({ cwd: holder, remote: origin, runId: "holder" });
+    assert.ok(held);
+
+    let sleeps = 0;
+    const result = await land({
+      cwd: waiter,
+      remote: origin,
+      pollMs: 10,
+      maxWaitMs: 60_000,
+      check: () => true,
+      sleep: () => {
+        sleeps += 1;
+        // Plain clones carry no lock hook, as on a git that never reports the HEAD switch to it.
+        if (sleeps === 1) git(waiter, "checkout", "-q", "-b", "stray");
+        assert.ok(sleeps <= 2, `expected early abort on next poll, saw ${sleeps} sleeps`);
+      },
+    });
+
+    assert.deepEqual(result, {
+      status: "head-moved",
+      expected: head,
+      actual: head,
+      expectedBranch: topic,
+      actualBranch: "stray",
+    });
+    assert.equal(git(waiter, "rev-parse", "stray"), head, "the new branch must not be rebased");
+    assert.equal(git(origin, "rev-parse", "main"), mainBefore);
+    release({ cwd: holder, remote: origin }, held);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("AB#7681: CLI `check-worktree-lock` enforces lock exit codes and ref-transaction filtering", async (t) => {
   const { root, git, clone, commit } = setup();
   try {
@@ -761,11 +813,17 @@ test("AB#7681: git worktree add (-b and --detach) succeeds from locked primary a
         assert.equal(git(dir, "branch", "--show-current"), branchBefore);
         assert.equal(git(dir, "rev-parse", "HEAD"), headBefore);
 
-        const branchSelf = runGitRaw(dir, ["checkout", "-b", `stray-${label}`]);
-        assert.notEqual(branchSelf.status, 0, `git checkout -b in locked ${label} must be refused`);
-        assert.match(branchSelf.stderr, /refusing to modify worktree while a landing is active/);
-        assert.equal(git(dir, "branch", "--show-current"), branchBefore);
-        assert.equal(git(dir, "rev-parse", "HEAD"), headBefore);
+        if (gitReportsSymrefUpdates()) {
+          const branchSelf = runGitRaw(dir, ["checkout", "-b", `stray-${label}`]);
+          assert.notEqual(
+            branchSelf.status,
+            0,
+            `git checkout -b in locked ${label} must be refused`,
+          );
+          assert.match(branchSelf.stderr, /refusing to modify worktree while a landing is active/);
+          assert.equal(git(dir, "branch", "--show-current"), branchBefore);
+          assert.equal(git(dir, "rev-parse", "HEAD"), headBefore);
+        }
       } finally {
         lock.release();
       }
@@ -1327,3 +1385,40 @@ test("AB#7681: acquireWorktreeLock publishes lock atomically under tight multi-r
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// oxlint-disable-next-line t3code/no-global-process-runtime -- a plain node test, with no Effect runtime
+const WINDOWS_ONLY = { skip: process.platform !== "win32" };
+
+test(
+  "the worktree lock is replaced even while another process briefly holds it open without delete sharing",
+  WINDOWS_ONLY,
+  async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "landing-turn-rename-"));
+    try {
+      const file = path.join(root, WORKTREE_LOCK_FILE);
+      fs.writeFileSync(file, "{}\n");
+      // A virus scan of a just-written file opens it this way: readers may share it, nobody may replace it.
+      const holder = spawn(
+        "powershell",
+        [
+          "-NoProfile",
+          "-Command",
+          `$f = [IO.File]::Open('${file}', 'Open', 'Read', 'Read'); 'held'; Start-Sleep -Milliseconds 400; $f.Close()`,
+        ],
+        { stdio: ["ignore", "pipe", "inherit"] },
+      );
+      const exited = new Promise((resolve) => holder.on("exit", resolve));
+      await new Promise((resolve, reject) => {
+        holder.stdout.on("data", (chunk) => String(chunk).includes("held") && resolve());
+        holder.on("exit", () => reject(new Error("the holder exited before it held the file")));
+      });
+
+      writeJsonAtomic(file, { head: "next" });
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { head: "next" });
+      assert.deepEqual(fs.readdirSync(root), [WORKTREE_LOCK_FILE]);
+      await exited;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

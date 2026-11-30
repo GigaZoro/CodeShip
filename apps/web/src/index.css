@@ -2865,3 +2865,12 @@ code {
     }
   }
 }
+
+/* Forced colours drop background fills, so surfaces drawn only by their fill would lose
+   their edges. A transparent outline is repainted in a system colour and takes no layout. */
+@media (forced-colors: active) {
+  .bg-message {
+    outline: 1px solid transparent;
+    outline-offset: -1px;
+  }
+}
