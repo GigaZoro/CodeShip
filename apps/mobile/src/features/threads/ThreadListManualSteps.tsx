@@ -314,6 +314,24 @@ const SignInAllRow = memo(function SignInAllRow(props: {
   );
 });
 
+function SameCauseHeading(props: { readonly pane: "screen" | "sidebar" }) {
+  const theme = useUniwindTheme();
+  const sidebarPane = props.pane === "sidebar";
+  const appearance = getThreadListV2RowAppearance(theme, sidebarPane, false);
+  return (
+    <Text
+      accessibilityRole="header"
+      className={cn(
+        "pb-1 pt-2 text-xs font-t3-medium",
+        sidebarPane ? "px-3" : "px-5",
+        appearance.mutedForegroundClassName,
+      )}
+    >
+      {t("Same cause")}
+    </Text>
+  );
+}
+
 /** Steps that share a root cause: one row that unfolds into its steps. */
 function ManualStepClassRows(props: {
   readonly entry: ManualStepClass;
@@ -450,6 +468,9 @@ export function ThreadListManualSteps(props: {
             : t("Expands the manual steps."),
         }}
       />
+      {expanded && state.view.status === "listed" && state.view.classes.length > 0 ? (
+        <SameCauseHeading pane={props.pane} />
+      ) : null}
       {expanded && state.view.status === "listed"
         ? state.view.classes.map((entry) => (
             <ManualStepClassRows

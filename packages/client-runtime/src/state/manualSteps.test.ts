@@ -157,6 +157,11 @@ describe("combineManualSteps", () => {
           step("tray", "Zoro-PC"),
         ],
       },
+      // Another machine lists the same thread: it is still one step, not a class of two.
+      {
+        status: "listed",
+        steps: [step("gpu", "Mac", { classKey: "hardware", reason: "hardware" })],
+      },
     ]);
     assert(view.status === "listed");
     expect(view.classes).toEqual([

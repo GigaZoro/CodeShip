@@ -7297,6 +7297,7 @@ const catalog: MessageCatalog = {
   "Legacy models": "Застарілі моделі",
   legal: "юридичне",
   Legal: "Правова інформація",
+  "Legal requirement": "Юридична вимога",
   "Less often": "Рідше",
   "Let a guest watch a shared thread live and send it messages; turning it off ends every guest link.":
     "Дозвольте гостю наживо стежити за спільним чатом і надсилати йому повідомлення; вимкнення завершує всі гостьові посилання.",

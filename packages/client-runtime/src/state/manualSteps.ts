@@ -226,12 +226,10 @@ export const listedManualSteps = (
 const REASON_LABELS: Record<ManualStepReason, Message> = {
   money: msg("Money"),
   "bot-check": msg("Bot check"),
-  legal: msg("Legal"),
+  legal: msg("Legal requirement"),
   hardware: msg("Hardware"),
   "break-glass": msg("Break-glass"),
 };
-
-export const manualStepReasonLabel = (reason: ManualStepReason) => t(REASON_LABELS[reason]);
 
 /** A class key is data the filer writes, such as `host-admin`; it reads as "Host admin". */
 export function manualStepClassName(classKey: string): string {
@@ -242,7 +240,7 @@ export function manualStepClassName(classKey: string): string {
 /** The line under a class's name: why it needs a person, its steps and machines, and its root cause. */
 export function manualStepClassDetails(entry: ManualStepClass): ReadonlyArray<string> {
   return [
-    ...(entry.reason === undefined ? [] : [manualStepReasonLabel(entry.reason)]),
+    ...(entry.reason === undefined ? [] : [t(REASON_LABELS[entry.reason])]),
     tn(entry.steps.length, "{count} step", "{count} steps"),
     entry.machines.join(", "),
     ...(entry.blockedBy === undefined ? [] : [t("Blocked by {item}", { item: entry.blockedBy })]),
@@ -365,9 +363,6 @@ function latestByThread(steps: ReadonlyArray<ManualStep>): ReadonlyArray<ManualS
   return [...byThread.values()];
 }
 
-/** Identifies a ThreadPage step's class, the way `detectedManualStepKey` identifies a finding. */
-export const manualStepClassKey = (step: ManualStep) => step.classKey ?? null;
-
 /**
  * Steps of one class share a root cause, so two or more of them, from any machine, collapse into
  * one item. A class of one stays with its machine.
@@ -378,8 +373,8 @@ function classifyManualSteps(steps: ReadonlyArray<ManualStep>): {
 } {
   const byClass = new Map<string, ManualStep[]>();
   for (const step of steps) {
-    const key = manualStepClassKey(step);
-    if (key === null) continue;
+    const key = step.classKey;
+    if (key === undefined) continue;
     byClass.set(key, [...(byClass.get(key) ?? []), step]);
   }
   const classes: ManualStepClass[] = [];
@@ -413,7 +408,7 @@ function classifyManualSteps(steps: ReadonlyArray<ManualStep>): {
         right.steps.length - left.steps.length ||
         left.classKey.localeCompare(right.classKey),
     ),
-    unclassed: steps.filter((step) => !collapsed.has(manualStepClassKey(step) ?? "")),
+    unclassed: steps.filter((step) => !collapsed.has(step.classKey ?? "")),
   };
 }
 
