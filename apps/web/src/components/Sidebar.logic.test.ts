@@ -1178,6 +1178,52 @@ describe("Working shelf (beta)", () => {
       },
     );
 
+    describe("with child chats nested under their parent", () => {
+      const nested: readonly SidebarListItem[] = [
+        marker("pinned-header"),
+        row("p1", "pinned"),
+        marker("pinned-divider"),
+        row("a1", "active"),
+        row("c1", "active"),
+        row("a2", "active"),
+      ];
+      const plan = (activeKey: string, activeSection: SidebarSection, overId: string) =>
+        planSidebarThreadDrop({
+          activeKey,
+          activeSection,
+          target: resolveSidebarDropTarget(nested, activeKey, overId)!,
+          pinnedOrder: ["p1"],
+          pinnedKeysById: new Map([["p1", "m"]]),
+          activeOrder: ["c1", "a1", "a2"],
+          activeKeysById: new Map([
+            ["c1", "c"],
+            ["a1", "f"],
+            ["a2", "t"],
+          ]),
+          topLevelKeys: new Set(["p1", "a1", "a2"]),
+        });
+
+      it.each([
+        ["a top-level row dropped between a parent and its child", "a2", "c1"],
+        ["a child dropped inside its own section", "c1", "a2"],
+      ] as const)("leaves the order alone for %s", (_, activeKey, overId) => {
+        expect(plan(activeKey, "active", overId)).toEqual({ kind: "none" });
+      });
+
+      it("orders top-level rows only, so a child keeps following its parent", () => {
+        const moved = plan("a2", "active", "a1");
+        expect(moved.kind === "move-active" && moved.order).toEqual(["a2", "a1"]);
+        expect(moved.kind === "move-active" && moved.assignments.map(({ id }) => id)).toEqual([
+          "a2",
+        ]);
+      });
+
+      it("still pins a child dragged out of its section", () => {
+        const pinned = plan("c1", "active", "p1");
+        expect(pinned.kind === "pin" && pinned.order).toEqual(["c1", "p1"]);
+      });
+    });
+
     it("arranges the rows it can write when another row's server cannot store an order", () => {
       const plan = planSidebarThreadDrop({
         activeKey: "a2",
@@ -2027,6 +2073,22 @@ describe("capSidebarFolderThreads", () => {
       overflow: ["c", "d"],
     });
     expect(capSidebarFolderThreads(ids, 1, keep, 4)).toEqual({ visible: ids, overflow: [] });
+  });
+
+  it("counts a parent and the chats under it as one row, and pages in chats", () => {
+    // "a1" and "c1" sit under "a", "d1" under "d"; each family moves as one row.
+    const ids = ["a", "a1", "c1", "b", "c", "d", "d1", "e"];
+    const familyOf = (id: string) => (id === "a1" || id === "c1" ? "a" : id === "d1" ? "d" : id);
+    const keep = (id: string) => id === "d1";
+
+    expect(capSidebarFolderThreads(ids, 2, keep, undefined, familyOf)).toEqual({
+      visible: ["a", "a1", "c1", "b", "d", "d1"],
+      overflow: ["c", "e"],
+    });
+    expect(capSidebarFolderThreads(ids, 1, () => false, 4, familyOf)).toEqual({
+      visible: ["a", "a1", "c1", "b"],
+      overflow: ["c", "d", "d1", "e"],
+    });
   });
 });
 

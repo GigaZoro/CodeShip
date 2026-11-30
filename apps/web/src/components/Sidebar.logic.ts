@@ -502,21 +502,35 @@ export function planSidebarThreadDrop(input: {
   readonly activeKeysById: ReadonlyMap<string, string | null | undefined>;
   readonly activeReorderableKeys?: ReadonlySet<string>;
   readonly activeTimeOrdered?: boolean;
+  /** With chats nested, the rows not under a parent; a child follows its parent, so only these order. */
+  readonly topLevelKeys?: ReadonlySet<string> | undefined;
 }): SidebarThreadDropPlan {
   const {
     activeKey,
     activeSection,
     activePinned = activeSection === "pinned",
     activeSettled = activeSection === "settled",
-    target,
-    pinnedOrder,
     pinnedKeysById,
     reorderableKeys,
-    activeOrder,
     activeKeysById,
     activeReorderableKeys,
+    topLevelKeys,
   } = input;
   if (activeSection === "working") return { kind: "none" };
+  if (topLevelKeys?.has(activeKey) === false && input.target.section === activeSection) {
+    return { kind: "none" };
+  }
+  const topLevel = (order: readonly string[]) =>
+    topLevelKeys === undefined
+      ? order
+      : order.filter((key) => key === activeKey || topLevelKeys.has(key));
+  const target: SidebarDropTarget = {
+    section: input.target.section,
+    pinnedOrder: topLevel(input.target.pinnedOrder),
+    activeOrder: topLevel(input.target.activeOrder),
+  };
+  const pinnedOrder = topLevel(input.pinnedOrder);
+  const activeOrder = topLevel(input.activeOrder);
   if (input.supportsSettlement === false && (target.section === "settled" || activeSettled)) {
     return { kind: "none" };
   }
@@ -1046,28 +1060,42 @@ export function keepsSidebarFolderPreviewPlace(thread: ThreadRowStatusInput): bo
 export const SIDEBAR_FOLDER_PREVIEW_COUNT = 5;
 
 /**
- * An open folder's rows: its first `limit` threads, plus any later one `keep`
- * holds, so folding the rest never hides work that needs the user. A single
- * leftover stays listed, since a "Show 1 more" row would take its place anyway.
+ * An open folder's rows: its first `limit` rows, plus any later one `keep` holds, so folding the
+ * rest never hides work that needs the user. A single leftover row stays listed, since a "Show 1
+ * more" row would take its place. `familyOf` folds a nested parent with its chats as one row;
+ * `revealTo` and the overflow count chats.
  */
 export function capSidebarFolderThreads<T>(
   threads: readonly T[],
   limit: number,
   keep: (thread: T) => boolean,
   revealTo?: number,
+  familyOf?: (thread: T) => unknown,
 ): { readonly visible: readonly T[]; readonly overflow: readonly T[] } {
   const all = { visible: threads, overflow: [] };
-  if (threads.length <= limit + 1) return all;
-  const visible: T[] = [];
-  const overflow: T[] = [];
-  for (const [index, thread] of threads.entries()) {
-    (index < limit || keep(thread) ? visible : overflow).push(thread);
+  const families = new Map<unknown, T[]>();
+  for (const thread of threads) {
+    const family = familyOf === undefined ? thread : familyOf(thread);
+    const members = families.get(family);
+    if (members === undefined) families.set(family, [thread]);
+    else members.push(thread);
+  }
+  if (families.size <= limit + 1) return all;
+  let visibleCount = 0;
+  const overflow: T[][] = [];
+  for (const [index, members] of [...families.values()].entries()) {
+    if (index < limit || members.some(keep)) visibleCount += members.length;
+    else overflow.push(members);
   }
   if (overflow.length <= 1) return all;
-  const reveal = Math.max(0, (revealTo ?? limit) - visible.length);
-  if (reveal === 0) return { visible, overflow };
-  if (reveal >= overflow.length - 1) return all;
-  const folded = overflow.slice(reveal);
+  let reveal = revealTo === undefined ? 0 : revealTo - visibleCount;
+  let revealed = 0;
+  while (reveal > 0 && revealed < overflow.length) {
+    reveal -= overflow[revealed]!.length;
+    revealed += 1;
+  }
+  if (revealed >= overflow.length - 1) return all;
+  const folded = overflow.slice(revealed).flat();
   const foldedSet = new Set(folded);
   return { visible: threads.filter((thread) => !foldedSet.has(thread)), overflow: folded };
 }

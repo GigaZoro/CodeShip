@@ -135,6 +135,7 @@ import {
   threadHasUnseenCompletion,
   resolveThreadListV2ProviderDrivers,
   resolveThreadListV2SwipeActions,
+  threadListChatKey,
   type ThreadListV2Folder,
 } from "./threadListV2";
 import { QueuedMessageIcon } from "./queued-message-icon";
@@ -1226,10 +1227,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     ? t("Hide child chats")
     : t("Show child chats");
   const toggleNestedChildren = () =>
-    props.onSetNestedChildrenOpen?.(
-      `${thread.environmentId}:${thread.id}`,
-      !nestedChildrenExpanded,
-    );
+    props.onSetNestedChildrenOpen?.(threadListChatKey(thread), !nestedChildrenExpanded);
   const rowAccessibilityLabel = [
     threadRowAccessibilityLabel(
       variant === "card"

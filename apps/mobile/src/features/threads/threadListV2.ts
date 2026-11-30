@@ -305,11 +305,23 @@ export interface ThreadListV2Item {
   readonly nestedChildrenExpanded?: boolean;
 }
 
+const NO_OPEN_CHAT_PARENTS: ChatParentOpenState = new Map();
+
+/** The key a chat's parent open state and the selected thread are stored under. */
+export function threadListChatKey(thread: {
+  readonly environmentId: string;
+  readonly id: string;
+}): string {
+  return `${thread.environmentId}:${thread.id}`;
+}
+
 const THREAD_LIST_CHAT_NESTING: ChatNestingAccessors<EnvironmentThreadShell> = {
-  keyOf: (thread) => `${thread.environmentId}:${thread.id}`,
+  keyOf: threadListChatKey,
   parentKeyOf: (thread) => {
     const parent = chatParentRef(thread);
-    return parent === null ? null : `${parent.environmentId}:${parent.threadId}`;
+    return parent === null
+      ? null
+      : threadListChatKey({ environmentId: parent.environmentId, id: parent.threadId });
   },
 };
 
@@ -1210,6 +1222,13 @@ export function buildThreadListV2Items(input: {
     for (const row of rows) into.set(row.thread, row);
     return rows.map((row) => row.thread);
   };
+  // A child follows its parent, so moves step between rows not nested under one.
+  const topLevelRows = (list: ReadonlyArray<EnvironmentThreadShell>) =>
+    input.chatNesting == null
+      ? list
+      : nestChatRows(list, THREAD_LIST_CHAT_NESTING, { openState: NO_OPEN_CHAT_PARENTS }).map(
+          (row) => row.thread,
+        );
   const nestFields = (thread: EnvironmentThreadShell, from: NestedRows = nestedRows) => {
     const row = from.get(thread);
     return row === undefined
@@ -1477,6 +1496,10 @@ export function buildThreadListV2Items(input: {
     settledShelfHeaderIndex,
     nextSnoozeWakeAt,
     contentOnlyThreadKeys,
-    listedSections: { pinned: orderedPinned, active: orderedActive, activeManualOrder },
+    listedSections: {
+      pinned: topLevelRows(orderedPinned),
+      active: topLevelRows(orderedActive),
+      activeManualOrder,
+    },
   };
 }

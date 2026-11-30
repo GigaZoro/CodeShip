@@ -47,6 +47,7 @@ import {
   useSidebarChatFamilyFocus,
 } from "./sidebar/sidebarChatFamilyFilter";
 import {
+  type ChatParentOpenState,
   chatParentOpenStateAtom,
   type NestedChatRow,
   nestChatRows,
@@ -502,6 +503,8 @@ function threadShellKey(thread: Pick<SidebarThreadSummary, "environmentId" | "id
 }
 
 const NO_DRAGGED_ORDER: readonly string[] = [];
+const NO_OPEN_CHAT_PARENTS: ChatParentOpenState = new Map();
+
 const NO_DRAGGED_ORDERS: {
   readonly settledOrder: readonly string[];
   readonly activeOrder: readonly string[] | undefined;
@@ -567,6 +570,8 @@ interface SidebarFolderContents {
   readonly expansionKeys: readonly string[];
   readonly collapsed: boolean;
   readonly threads: readonly EnvironmentThreadShell[];
+  /** The chats an open folder lists, children of closed parents included; paging counts these. */
+  readonly shownChatCount: number;
   readonly hiddenThreads: readonly EnvironmentThreadShell[];
   /** Older threads past the listed ones: not loaded, or not listed yet. */
   readonly olderCount: number;
@@ -669,6 +674,19 @@ export function useSidebarThreads(input: {
     });
     for (const row of rows) into.set(row.key, row);
     return rows.map((row) => row.thread);
+  };
+  // Every chat in display order with its family's root, so a folder caps whole families.
+  const chatFamilies = (list: readonly EnvironmentThreadShell[]) => {
+    if (!nestChildChats) return null;
+    const allOpen = new Map(list.map((thread) => [SIDEBAR_CHAT_NESTING.keyOf(thread), true]));
+    const rootOf = new Map<EnvironmentThreadShell, string>();
+    let rootKey = "";
+    const rows = nestChatRows(list, SIDEBAR_CHAT_NESTING, { openState: allOpen });
+    for (const row of rows) {
+      if (row.depth === 0) rootKey = row.key;
+      rootOf.set(row.thread, rootKey);
+    }
+    return { threads: rows.map((row) => row.thread), rootOf };
   };
   const environmentConnections = useEnvironmentConnectionSummaries();
   const liveShellEnvironmentIds = useAtomValue(liveShellEnvironmentIdsAtom);
@@ -892,6 +910,7 @@ export function useSidebarThreads(input: {
         expansionKeys,
         collapsed: true,
         threads: routeThreadOnly(threads, routeRowThreadKey),
+        shownChatCount: 0,
         hiddenThreads: threads.filter((thread) => threadShellKey(thread) !== routeRowThreadKey),
         olderCount,
         more: null,
@@ -899,11 +918,13 @@ export function useSidebarThreads(input: {
     }
     const target = targets?.folders?.get(key);
     const batchFolder = filtered && older !== null;
+    const families = chatFamilies(threads);
     const preview = capSidebarFolderThreads(
-      threads,
+      families?.threads ?? threads,
       SIDEBAR_FOLDER_PREVIEW_COUNT,
       keepInFolderPreview,
       batchFolder ? target : undefined,
+      families === null ? undefined : (thread) => families.rootOf.get(thread),
     );
     const showingAll =
       !batchFolder &&
@@ -920,8 +941,8 @@ export function useSidebarThreads(input: {
       key,
       expansionKeys,
       collapsed: false,
-      // Nests after the cap, so paging counts the folder's threads, not its visible rows.
       threads: nest(showingAll ? threads : preview.visible),
+      shownChatCount: showingAll ? threads.length : preview.visible.length,
       hiddenThreads: EMPTY_THREADS,
       olderCount,
       more: older?.shelf.loading
@@ -1104,6 +1125,16 @@ export function useSidebarThreads(input: {
     chatFamilyFiltered,
     nestedRows,
     workingNestedRows,
+    // Every child sits closed here, so only the rows not under a parent list.
+    topLevelDropKeys: nestChildChats
+      ? new Set(
+          [partition.pinnedThreads, partition.activeThreads].flatMap((list) =>
+            nestChatRows(list, SIDEBAR_CHAT_NESTING, { openState: NO_OPEN_CHAT_PARENTS }).map(
+              (row) => row.key,
+            ),
+          ),
+        )
+      : undefined,
     settledThreads,
     userFolders,
     allFolderList,
@@ -1197,7 +1228,7 @@ export function useSidebarThreads(input: {
     toggleFolderOverflow: (key: string) => {
       const folder = userFolders.find((candidate) => candidate.key === key);
       if (filtered && folder?.more?.state === "show") {
-        const count = folder.shelf.showMoreFiltered(folder.threads.length, folder.listedCount);
+        const count = folder.shelf.showMoreFiltered(folder.shownChatCount, folder.listedCount);
         setViewTargets((current) => ({
           ...current,
           folders: new Map(current.folders).set(key, count),
@@ -2124,6 +2155,7 @@ export default function Sidebar({
     chatFamilyFiltered,
     nestedRows,
     workingNestedRows,
+    topLevelDropKeys,
   } = useSidebarThreads({
     statusFilter,
     tagFilter,
@@ -3361,6 +3393,7 @@ export default function Sidebar({
             activeKeysById,
             activeReorderableKeys: activeReorderableThreadKeys,
             activeTimeOrdered,
+            topLevelKeys: topLevelDropKeys,
           }).kind !== "none"
         );
       },
@@ -3392,6 +3425,7 @@ export default function Sidebar({
       activeKeysById,
       activeReorderableKeys: activeReorderableThreadKeys,
       activeTimeOrdered,
+      topLevelKeys: topLevelDropKeys,
     });
     if (plan.kind === "none") return;
     if (plan.kind === "settle" && settlingThreadKeysRef.current.has(activeKey)) return;

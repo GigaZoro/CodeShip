@@ -288,6 +288,33 @@ describe("listedSections", () => {
     expect(listedSections(false).activeManualOrder).toBe(true);
     expect(listedSections(true).activeManualOrder).toBe(false);
   });
+
+  it("moves only the rows not nested under a parent, so a child follows its parent", () => {
+    const pinned = (id: string, pinOrderKey: string, parent?: string) =>
+      makeThread({
+        id: ThreadId.make(id),
+        title: id,
+        pinnedAt: NOW,
+        pinOrderKey,
+        ...(parent === undefined ? {} : { launchedFrom: { threadId: ThreadId.make(parent) } }),
+      });
+    const { listedSections, items } = buildThreadListV2Items({
+      threads: [pinned("a", "a"), pinned("c", "b", "a"), pinned("b", "c")],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      chatNesting: { openState: new Map([[`${environmentId}:a`, true]]) },
+    });
+
+    expect(listedSections.pinned.map((thread) => thread.id)).toEqual(["a", "b"]);
+    expect(
+      items.map((item) => [item.thread.id, item.nestDepth, item.nestedChildCount] as const),
+    ).toEqual([
+      ["a", 0, 1],
+      ["c", 1, 0],
+      ["b", 0, 0],
+    ]);
+  });
 });
 
 describe("buildThreadListV2Items", () => {
