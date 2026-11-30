@@ -507,6 +507,18 @@ const StarredMessageIds = Schema.Array(MessageId).check(
   Schema.isMaxLength(MAX_THREAD_STARRED_MESSAGES),
 );
 
+const OrchestrationV2OrganizeAfterRunRequest = Schema.Struct({
+  /** The run the agent asked from; it identifies the request. */
+  runId: RunId,
+  action: Schema.Literals(["settle", "archive"]),
+});
+export const OrchestrationV2OrganizeAfterRun = Schema.Struct({
+  ...OrchestrationV2OrganizeAfterRunRequest.fields,
+  /** An automatic run that continues the same work, which the request now waits for. */
+  waitingOnRunId: Schema.optional(RunId),
+});
+export type OrchestrationV2OrganizeAfterRun = typeof OrchestrationV2OrganizeAfterRun.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
   id: ThreadId,
@@ -586,6 +598,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
       }),
     ),
   ),
+  /** A settle or archive the thread's own agent asked for, applied when that run ends. */
+  organizeAfterRun: Schema.optional(Schema.NullOr(OrchestrationV2OrganizeAfterRun)),
   rollbackRequestId: Schema.optional(CommandId),
   rollbackFailure: Schema.optional(
     Schema.NullOr(
@@ -4044,6 +4058,15 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     projectId: ProjectId,
+  }),
+  /** Persists an agent's turn-end settle or archive so a server restart cannot drop it. */
+  Schema.Struct({
+    type: Schema.Literal("thread.organize-after-run.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    organizeAfterRun: Schema.NullOr(OrchestrationV2OrganizeAfterRun),
+    /** Applies only while this request is still the stored one, so a newer request survives. */
+    onlyIfCurrent: Schema.optional(OrchestrationV2OrganizeAfterRunRequest),
   }),
   /** Records a usage-limit stop's recovery as the settings choose it; a snooze it sets is `snoozeBySettings`. */
   Schema.Struct({
