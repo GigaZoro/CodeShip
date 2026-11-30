@@ -4197,7 +4197,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         case "thread.snooze": {
           // Re-snoozing acknowledges the latest wake even at the same time; commandId deduplicates retries.
-          const snoozed = { ...thread, snoozedUntil, snoozedAt: now, updatedAt: now };
+          // A snooze hides the thread until later, which outranks its agent's turn-end request.
+          const snoozed = {
+            ...thread,
+            snoozedUntil,
+            snoozedAt: now,
+            organizeAfterRun: null,
+            updatedAt: now,
+          };
           if (!thread.limitRecovery) return { ...snoozed, limitRecovery: null };
           // The person's snooze replaces a limit stop's hide.
           const { snoozeBySettings: _replacedHide, ...recovery } = thread.limitRecovery;

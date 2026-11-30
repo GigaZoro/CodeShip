@@ -5292,7 +5292,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect.each(["completed", "failed", "unsettled", "pinned"] as const)(
+  it.effect.each(["completed", "failed", "unsettled", "pinned", "snoozed"] as const)(
     "keeps an agent's turn-end settle across a server restart, applying it only if the run %s",
     (status) =>
       Effect.gen(function* () {
@@ -5354,7 +5354,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* Scope.close(before.scope, Exit.void);
         const after = yield* startThreadManagement;
 
-        if (status === "unsettled" || status === "pinned") {
+        if (status === "unsettled" || status === "pinned" || status === "snoozed") {
           // Keeping the thread in view outranks the settle its agent asked for.
           yield* orchestrator.dispatch(
             status === "unsettled"
@@ -5364,11 +5364,20 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                   threadId,
                   reason: "user",
                 }
-              : {
-                  type: "thread.pin",
-                  commandId: CommandId.make(`settle-across-restart-${status}-keep`),
-                  threadId,
-                },
+              : status === "pinned"
+                ? {
+                    type: "thread.pin",
+                    commandId: CommandId.make(`settle-across-restart-${status}-keep`),
+                    threadId,
+                  }
+                : {
+                    type: "thread.snooze",
+                    commandId: CommandId.make(`settle-across-restart-${status}-keep`),
+                    threadId,
+                    snoozedUntil: DateTime.formatIso(
+                      DateTime.add(yield* DateTime.now, { hours: 1 }),
+                    ),
+                  },
           );
           const projection = yield* orchestrator.getThreadProjection(threadId);
           assert.isNull(projection.thread.organizeAfterRun);

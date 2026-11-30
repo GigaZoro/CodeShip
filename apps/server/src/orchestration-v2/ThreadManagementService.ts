@@ -1447,6 +1447,19 @@ const make = Effect.gen(function* () {
       ),
     );
     let runId = input.waitingOnRunId ?? input.runId;
+    // A restart while waiting for the next run must resume it, not the one that already completed.
+    const follow = Effect.fnUntraced(function* (nextRunId: RunId) {
+      runId = nextRunId;
+      yield* orchestrator.dispatch({
+        type: "thread.organize-after-run.set",
+        commandId: CommandId.make(
+          `server:organize-after-run-follow:${input.threadId}:${input.runId}:${nextRunId}`,
+        ),
+        threadId: input.threadId,
+        organizeAfterRun: { ...request, waitingOnRunId: nextRunId },
+        onlyIfCurrent: request,
+      });
+    });
     for (;;) {
       const { run } = yield* waitForThread({
         projectId: input.projectId,
@@ -1456,10 +1469,15 @@ const make = Effect.gen(function* () {
       });
       if (run?.status !== "completed") return;
       if (!(yield* stillRequested)) return;
-      // Someone's newer message (a restart can resume after it) is work the agent did not see.
-      const later = (yield* getProjectThreadRecords(input, ["runs"])).runs.filter(
-        (candidate) => candidate.ordinal > run.ordinal,
-      );
+      // A restart can resume after newer runs: someone's message is work the agent did not see,
+      // and a started automatic run is waited on like one that refuses the command below.
+      const later = (yield* getProjectThreadRecords(input, ["runs"])).runs
+        .filter(
+          (candidate) =>
+            candidate.ordinal > run.ordinal &&
+            !(candidate.status === "cancelled" && candidate.startedAt === null),
+        )
+        .toSorted((left, right) => left.ordinal - right.ordinal);
       if (later.length > 0) {
         const { messages } = yield* getProjectThreadRecords(input, ["messages"], {
           messageRoles: ["user"],
@@ -1474,6 +1492,11 @@ const make = Effect.gen(function* () {
             .map((message) => message.id),
         );
         if (later.some((candidate) => !automatic.has(candidate.userMessageId))) return;
+        const started = later.filter((candidate) => candidate.status !== "queued").at(-1);
+        if (started !== undefined) {
+          yield* follow(started.id);
+          continue;
+        }
       }
       if (runId !== input.runId) {
         // The agent did not see this work when it asked to settle, so work that holds completion keeps the thread active.
@@ -1507,17 +1530,7 @@ const make = Effect.gen(function* () {
         ),
       );
       if (next === undefined) return;
-      runId = next.id;
-      // A restart while waiting for this run must resume it, not the one that already completed.
-      yield* orchestrator.dispatch({
-        type: "thread.organize-after-run.set",
-        commandId: CommandId.make(
-          `server:organize-after-run-follow:${input.threadId}:${input.runId}:${runId}`,
-        ),
-        threadId: input.threadId,
-        organizeAfterRun: { ...request, waitingOnRunId: runId },
-        onlyIfCurrent: request,
-      });
+      yield* follow(next.id);
     }
   });
 
