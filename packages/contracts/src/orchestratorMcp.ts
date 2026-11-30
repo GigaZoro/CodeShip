@@ -489,6 +489,56 @@ export const OrchestratorMcpRunCommandResult = Schema.Struct({
 });
 export type OrchestratorMcpRunCommandResult = typeof OrchestratorMcpRunCommandResult.Type;
 
+export const OrchestratorMcpCommandRunStatus = Schema.Literals([
+  "queued",
+  "running",
+  "exited",
+  "timed_out",
+  "lost",
+  "stopped",
+  "unstarted",
+]);
+export type OrchestratorMcpCommandRunStatus = typeof OrchestratorMcpCommandRunStatus.Type;
+
+/** What the server itself recorded about one `t3_command_run` command, not what an agent said. */
+export const OrchestratorMcpCommandReceipt = Schema.Struct({
+  taskId: NodeId,
+  label: Schema.NullOr(Schema.String),
+  command: Schema.String,
+  cwd: Schema.String,
+  worktree: Schema.NullOr(Schema.String).annotate({
+    description: "The git checkout `cwd` was in when the command started; null outside git.",
+  }),
+  head: Schema.NullOr(Schema.String).annotate({
+    description: "The commit checked out there when the command started.",
+  }),
+  status: OrchestratorMcpCommandRunStatus,
+  exitCode: Schema.NullOr(Schema.Int),
+  startedAt: IsoDateTime,
+  endedAt: Schema.NullOr(IsoDateTime),
+  outputTailSha256: Schema.NullOr(Schema.String).annotate({
+    description:
+      "SHA-256 of the UTF-8 last output its end reported; null until that report. A quoted tail that hashes otherwise was changed.",
+  }),
+  logPath: Schema.String,
+});
+export type OrchestratorMcpCommandReceipt = typeof OrchestratorMcpCommandReceipt.Type;
+
+export const OrchestratorMcpCommandReceiptsInput = Schema.Struct({
+  environmentId: OrchestratorMcpEnvironmentTarget,
+  threadId: Schema.optional(ThreadId).annotate({ description: "Default: this thread." }),
+  limit: Schema.optional(clampedPositiveInt(100)).annotate({
+    description: "Newest first, 1 to 100. Default 20.",
+  }),
+});
+export type OrchestratorMcpCommandReceiptsInput = typeof OrchestratorMcpCommandReceiptsInput.Type;
+
+export const OrchestratorMcpCommandReceiptsResult = Schema.Struct({
+  receipts: Schema.Array(OrchestratorMcpCommandReceipt),
+});
+export type OrchestratorMcpCommandReceiptsResult =
+  typeof OrchestratorMcpCommandReceiptsResult.Type;
+
 export const OrchestratorMcpThreadIntent = ThreadIntent.annotate({
   description:
     "Default implementation. Any other intent holds no repository slot, so it is not refused at the repo cap, and cannot land or run check:changed.",

@@ -11,6 +11,8 @@ import {
   ORCHESTRATOR_MCP_COMMAND_DEFAULT_TIMEOUT_MINUTES,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   type OrchestratorMcpCommandCleanup,
+  type OrchestratorMcpCommandReceipt,
+  type OrchestratorMcpCommandRunStatus,
   OrchestratorMcpFailure,
   type OrchestratorMcpRunCommandInput,
   type OrchestratorMcpRunCommandResult,
@@ -130,6 +132,9 @@ const WAVE_WINDOW = Duration.minutes(1);
  * record it holds, which is RETENTION after its command's end was delivered.
  */
 export const LOSS_LOG_FILE = "command-losses.ndjson";
+const CHECKOUT_READ_TIMEOUT = Duration.seconds(10);
+const GIT_OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const sha256Hex = (text: string) => NodeCrypto.createHash("sha256").update(text, "utf8").digest("hex");
 const COMMAND_DRIVER = ProviderDriverKind.make("command");
 // Win32_ProcessStartup's Create_Unicode_Environment (without it the block is ANSI).
 const CREATE_UNICODE_ENVIRONMENT = 0x400;
@@ -217,14 +222,7 @@ type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
  * runner stopped it. `unstarted`: its gate closed before it ran, since its launch failed or the
  * server stopped during it.
  */
-type CommandRunStatus =
-  | "queued"
-  | "running"
-  | "exited"
-  | "timed_out"
-  | "lost"
-  | "stopped"
-  | "unstarted";
+type CommandRunStatus = OrchestratorMcpCommandRunStatus;
 
 interface CommandRunRow {
   readonly task_id: string;
@@ -269,6 +267,11 @@ interface CommandRunRow {
    * lines name them. The next stop starts from them, since their parents may have ended.
    */
   readonly stop_leftovers: string | null;
+  /** The git checkout its folder was in as it started, and the commit checked out there. */
+  readonly worktree: string | null;
+  readonly head_commit: string | null;
+  /** SHA-256 of the output tail its end reported, set with `reported_at`. */
+  readonly output_tail_sha256: string | null;
 }
 
 /** Why a queued command could not start, for its task. */
@@ -439,6 +442,11 @@ export class CommandRunner extends Context.Service<
       readonly taskId: NodeId;
       readonly reason: string | undefined;
     }) => Effect.Effect<OrchestratorMcpCommandCleanup | undefined, OrchestratorMcpFailure>;
+    /** The receipts of a thread's commands, newest first: what the server recorded, not the agent. */
+    readonly receipts: (
+      threadId: ThreadId,
+      limit: number,
+    ) => Effect.Effect<ReadonlyArray<OrchestratorMcpCommandReceipt>, OrchestratorMcpFailure>;
   }
 >()("t3/commandRunner/CommandRunner") {}
 
@@ -1282,7 +1290,8 @@ const make = Effect.gen(function* () {
         probe_error = ${row.probe_error}, lost_reason = ${row.lost_reason},
         lost_output = ${row.lost_output}, launch_error = ${row.launch_error}, reported_at = ${row.reported_at},
         windows_created_at = ${row.windows_created_at}, exit_status_error = ${row.exit_status_error},
-        stop_leftovers = ${row.stop_leftovers}
+        stop_leftovers = ${row.stop_leftovers}, worktree = ${row.worktree},
+        head_commit = ${row.head_commit}, output_tail_sha256 = ${row.output_tail_sha256}
       WHERE task_id = ${row.task_id}
     `;
 
@@ -1304,6 +1313,30 @@ const make = Effect.gen(function* () {
     yield* writeRow(row);
     remember(row);
     if (row.delivered_at !== null) yield* releaseHolder(row.directory);
+  });
+
+  /** The git checkout `cwd` is in and its HEAD commit; nulls outside git or when git fails. */
+  const checkoutOf = Effect.fn("CommandRunner.checkoutOf")(function* (cwd: string) {
+    const none = { worktree: null, head_commit: null };
+    const read = yield* processRunner
+      .run({
+        command: "git",
+        args: ["rev-parse", "--show-toplevel", "--verify", "HEAD"],
+        cwd,
+        timeout: CHECKOUT_READ_TIMEOUT,
+        maxOutputBytes: 16_384,
+      })
+      .pipe(Effect.result);
+    if (read._tag === "Failure") {
+      yield* Effect.logWarning("command-runner.checkout-read-failed", { cwd, cause: read.failure });
+      return none;
+    }
+    // Exit 128 outside a repository or before its first commit; that is a folder with no commit.
+    if (read.success.code !== 0) return none;
+    const [worktree, head] = read.success.stdout.trim().split(/\r?\n/);
+    return worktree === undefined || head === undefined || !GIT_OBJECT_ID.test(head)
+      ? none
+      : { worktree: path.normalize(worktree), head_commit: head };
   });
 
   const readTail = (row: CommandRunRow, maxChars: number = RESULT_FAILURE_TAIL_CHARS) =>
@@ -1367,7 +1400,7 @@ const make = Effect.gen(function* () {
       .slice(0, LEFTOVERS_SHOWN)
       .map((process) => `process ${process.pid} (${process.reason})`)
       .join("; ");
-    return [
+    const text = [
       ending,
       ...(row.exit_status_error === null
         ? []
@@ -1381,6 +1414,7 @@ const make = Effect.gen(function* () {
       output === "" ? "No output." : `Last output:\n${output}`,
       `Full output: ${logPath}`,
     ].join("\n");
+    return { text, outputTailSha256: sha256Hex(output) };
   });
 
   /** What a report of this row tells a cancel it did; nothing when the command ended by itself. */
@@ -1467,9 +1501,15 @@ const make = Effect.gen(function* () {
       : row.status === "stopped"
         ? "cancelled"
         : "failed";
-    if (yield* completeTask(row, status, yield* resultText(row, cleanup))) {
+    const report = yield* resultText(row, cleanup);
+    if (yield* completeTask(row, status, report.text)) {
       const now = yield* nowIso;
-      yield* settle({ ...row, reported_at: now, delivered_at: cleanupPending ? null : now });
+      yield* settle({
+        ...row,
+        output_tail_sha256: report.outputTailSha256,
+        reported_at: now,
+        delivered_at: cleanupPending ? null : now,
+      });
       yield* reportedTo(row, cleanup);
     }
   });
@@ -2601,6 +2641,8 @@ const make = Effect.gen(function* () {
     commandEnv: Readonly<Record<string, string>>,
   ) {
     const taskId = row.task_id;
+    // Before the command can change it, as a build or a landing does.
+    const checkout = yield* checkoutOf(row.cwd);
     const started = yield* Effect.gen(function* () {
       const launched = yield* launch(row, commandEnv).pipe(
         Effect.catchCause((cause) => {
@@ -2627,8 +2669,8 @@ const make = Effect.gen(function* () {
             if (current === undefined) return;
             const next: CommandRunRow =
               launched._tag === "Success"
-                ? { ...current, ...launched.success, last_alive_at: yield* nowIso }
-                : { ...current, launch_error: launched.failure.message };
+                ? { ...current, ...checkout, ...launched.success, last_alive_at: yield* nowIso }
+                : { ...current, ...checkout, launch_error: launched.failure.message };
             watched.set(taskId, next);
             if (launched._tag === "Success" && next.process_identity !== null)
               verified.set(taskId, {
@@ -2962,6 +3004,9 @@ const make = Effect.gen(function* () {
                       launch_error: null,
                       exit_status_error: null,
                       stop_leftovers: null,
+                      worktree: null,
+                      head_commit: null,
+                      output_tail_sha256: null,
                     };
                     // Recorded before it starts, so a server that stops in between leaves the next
                     // one a record to adopt it by, never a command nothing watches. A queued command
@@ -3364,7 +3409,52 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
-  return CommandRunner.of({ run, start, cancel });
+  const receipts: CommandRunner["Service"]["receipts"] = Effect.fn("CommandRunner.receipts")(
+    function* (threadId, limit) {
+      const rows = yield* sql<
+        Pick<
+          CommandRunRow,
+          | "task_id"
+          | "label"
+          | "command"
+          | "cwd"
+          | "directory"
+          | "worktree"
+          | "head_commit"
+          | "status"
+          | "exit_code"
+          | "started_at"
+          | "ended_at"
+          | "output_tail_sha256"
+        >
+      >`
+        SELECT task_id, label, command, cwd, directory, worktree, head_commit, status, exit_code,
+          started_at, ended_at, output_tail_sha256
+        FROM command_runs WHERE thread_id = ${threadId} ORDER BY rowid DESC LIMIT ${limit}
+      `.pipe(
+        Effect.tapError((cause) => Effect.logWarning("command-runner.receipts-failed", { cause })),
+        Effect.mapError(() => failure("orchestration_error", "Unable to read command receipts.")),
+      );
+      return rows.map(
+        (row): OrchestratorMcpCommandReceipt => ({
+          taskId: NodeId.make(row.task_id),
+          label: row.label,
+          command: row.command,
+          cwd: row.cwd,
+          worktree: row.worktree,
+          head: row.head_commit,
+          status: row.status,
+          exitCode: row.exit_code,
+          startedAt: row.started_at,
+          endedAt: row.ended_at,
+          outputTailSha256: row.output_tail_sha256,
+          logPath: logPathOf(row),
+        }),
+      );
+    },
+  );
+
+  return CommandRunner.of({ run, start, cancel, receipts });
 });
 
 export const layer = Layer.effect(CommandRunner, make);
