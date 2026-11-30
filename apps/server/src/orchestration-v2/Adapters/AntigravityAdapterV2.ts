@@ -41,8 +41,7 @@ import {
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import {
-  watchAntigravityPendingTimer,
-  watchAntigravityPromptAnswer,
+  watchAntigravityPromptLog,
   watchAntigravityPromptOutcome,
 } from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
@@ -448,16 +447,7 @@ export function makeAntigravityAcpAdapterFlavor(
             const promptLog =
               profileDirectory === undefined || activeSessionId === undefined
                 ? undefined
-                : {
-                    answered: yield* watchAntigravityPromptAnswer(
-                      profileDirectory,
-                      activeSessionId,
-                    ),
-                    pendingTimer: yield* watchAntigravityPendingTimer(
-                      profileDirectory,
-                      activeSessionId,
-                    ),
-                  };
+                : yield* watchAntigravityPromptLog(profileDirectory, activeSessionId);
             const promptFiber = yield* runtime
               .prompt(attemptPayload, attempt === 0 ? promptOptions : undefined)
               .pipe(Effect.forkIn(scope));

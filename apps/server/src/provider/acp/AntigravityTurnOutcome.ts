@@ -269,41 +269,47 @@ const isFinishedAnswer = (payload: Uint8Array) => {
 // CORTEX_STEP_STATUS_ERROR: a failed step, which leaves no work running.
 const STEP_STATUS_ERROR = 7;
 
-// Unfinished steps read to find background work; more than this counts as some.
+// Unfinished steps read to find background work; this many counts as some.
 const MAX_UNFINISHED_ROWS = 16;
 
-const unfinishedPayloads = (
+const unfinishedSteps = (
   database: NodeSqlite.DatabaseSync,
-  sql: string,
+  where: string,
   ...params: ReadonlyArray<number>
 ) =>
   database
-    .prepare(sql)
+    .prepare(
+      `SELECT idx, step_format AS format,
+              CASE WHEN length(step_payload) <= ? THEN step_payload END AS payload
+       FROM steps WHERE status NOT IN (?, ?) ${where}
+       ORDER BY idx DESC LIMIT ?`,
+    )
     .all(MAX_STEP_BYTES, STEP_STATUS_DONE, STEP_STATUS_ERROR, ...params, MAX_UNFINISHED_ROWS)
-    .map((row) =>
-      row.format === 0 && row.payload instanceof Uint8Array ? row.payload : undefined,
-    );
+    .map((row) => ({
+      index: Number(row.idx),
+      deadline:
+        row.format === 0 && row.payload instanceof Uint8Array
+          ? antigravityTimerDeadline(row.payload)
+          : undefined,
+    }));
 
 const endsOnFinishedAnswer =
   (now: number) => (startIndex: number) => (database: NodeSqlite.DatabaseSync) => {
     // A reply that says it is waiting looks finished too. Background commands stay unfinished
     // in the log and subagents report back into the open prompt, so either keeps it running.
-    // A timer whose prompt was cancelled stays unfinished after it is due; it holds nothing.
-    const unfinished = unfinishedPayloads(
+    // So does the prompt's own timer, even past due: one that never fired is a stall. A timer
+    // an earlier, cancelled prompt left unfinished holds nothing once it is due.
+    const unfinished = unfinishedSteps(
       database,
-      `SELECT step_format AS format,
-              CASE WHEN length(step_payload) <= ? THEN step_payload END AS payload
-       FROM steps WHERE status NOT IN (?, ?) OR (idx > ? AND step_type = ?)
-       LIMIT ?`,
+      "OR (idx > ? AND step_type = ?)",
       startIndex,
       INVOKE_SUBAGENT_STEP_TYPE,
     );
     const backgroundWork =
       unfinished.length >= MAX_UNFINISHED_ROWS ||
-      unfinished.some((payload) => {
-        const deadline = payload === undefined ? undefined : antigravityTimerDeadline(payload);
-        return deadline === undefined || deadline > now;
-      });
+      unfinished.some(
+        ({ index, deadline }) => index > startIndex || deadline === undefined || deadline > now,
+      );
     if (backgroundWork) return false;
     const row = database
       .prepare(
@@ -321,46 +327,28 @@ const endsOnFinishedAnswer =
     );
   };
 
-/**
- * Antigravity can hold `session/prompt` open after its final reply. Returns a check of
- * whether the steps a prompt added end on a finished reply with no tool calls left, the
- * agent's own record that the turn is over. Without a readable log it never reports one.
- */
-export const watchAntigravityPromptAnswer = Effect.fn("AntigravityTurnOutcome.watchAnswer")(
-  function* (profileDirectory: string, sessionId: string) {
-    const log = yield* openSessionLog(profileDirectory, sessionId);
-    if (log === undefined) return Effect.succeed(false);
-    return Clock.currentTimeMillis.pipe(
-      Effect.flatMap((now) => readPromptSteps(log, endsOnFinishedAnswer(now))),
-      Effect.map((answered) => answered === true),
-    );
-  },
-);
-
 const latestTimerDeadline = (startIndex: number) => (database: NodeSqlite.DatabaseSync) => {
-  const deadlines = unfinishedPayloads(
-    database,
-    `SELECT step_format AS format,
-            CASE WHEN length(step_payload) <= ? THEN step_payload END AS payload
-     FROM steps WHERE status NOT IN (?, ?) AND idx > ?
-     ORDER BY idx DESC LIMIT ?`,
-    startIndex,
-  ).flatMap((payload) => {
-    const deadline = payload === undefined ? undefined : antigravityTimerDeadline(payload);
-    return deadline === undefined ? [] : [deadline];
-  });
+  const deadlines = unfinishedSteps(database, "AND idx > ?", startIndex).flatMap(({ deadline }) =>
+    deadline === undefined ? [] : [deadline],
+  );
   return deadlines.length === 0 ? undefined : Math.max(...deadlines);
 };
 
 /**
- * Antigravity's native `schedule` tool holds `session/prompt` open with no ACP updates until
- * its timer fires. Returns a read of when the latest timer the prompt started and has not yet
- * finished is due, in epoch milliseconds, or undefined when none is pending or readable; no
- * read at all without a log of the session's own.
+ * Reads a prompt's own steps: `answered` when they end on a finished reply with nothing left
+ * running, which Antigravity can hold `session/prompt` open past; `pendingTimer` as the epoch ms
+ * its latest unfinished native `schedule` timer is due, silent on ACP until then.
  */
-export const watchAntigravityPendingTimer = Effect.fn("AntigravityTurnOutcome.watchTimer")(
+export const watchAntigravityPromptLog = Effect.fn("AntigravityTurnOutcome.watchPromptLog")(
   function* (profileDirectory: string, sessionId: string) {
     const log = yield* openSessionLog(profileDirectory, sessionId);
-    return log === undefined ? undefined : readPromptSteps(log, latestTimerDeadline);
+    if (log === undefined) return { answered: Effect.succeed(false), pendingTimer: undefined };
+    return {
+      answered: Clock.currentTimeMillis.pipe(
+        Effect.flatMap((now) => readPromptSteps(log, endsOnFinishedAnswer(now))),
+        Effect.map((answered) => answered === true),
+      ),
+      pendingTimer: readPromptSteps(log, latestTimerDeadline),
+    };
   },
 );
