@@ -1,3 +1,8 @@
+## 2026-11-30 — Antigravity turns that wait on a timer no longer fail as stalled
+
+- When an Antigravity model sets one of its own timers (its `schedule` tool) and waits in the turn, T3.CodeShip now waits for the timer instead of aborting the turn after 10 silent minutes with "Antigravity model request stalled with no stream progress". A turn that stays silent for 10 minutes after its timer was due still counts as stalled and is retried once.
+- A timer left behind by a cancelled turn no longer stops later turns that have already answered from finishing when the agent holds them open.
+
 ## 2026-11-30 — Chats that wait on a launched chat or a follow-up settle right away
 
 - With "Settle agent-started chats" on, a chat that was held only by a chat it launched now settles as soon as that chat finishes, settles, is archived or is deleted, instead of up to a minute later. A chat held by a scheduled follow-up settles as soon as the follow-up is turned off, deleted or runs out.
