@@ -144,6 +144,7 @@ import Migration0134 from "./Migrations/134_AutoQuotaRequestTime.ts";
 import Migration0135 from "./Migrations/135_CommandRunReceipts.ts";
 import Migration0136 from "./Migrations/136_ApiCreditGrantStop.ts";
 import Migration0137 from "./Migrations/137_LiveWorktreeIndex.ts";
+import Migration0138 from "./Migrations/138_ServerUpdateReceipts.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -284,6 +285,7 @@ const migrationEntries = [
   [135, "CommandRunReceipts", Migration0135],
   [136, "ApiCreditGrantStop", Migration0136],
   [137, "LiveWorktreeIndex", Migration0137],
+  [138, "ServerUpdateReceipts", Migration0138],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

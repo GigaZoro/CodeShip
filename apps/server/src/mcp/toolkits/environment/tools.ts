@@ -1,8 +1,12 @@
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
-import { OrchestratorMcpEnvironmentTarget } from "@t3tools/contracts/baseSchemas";
+import {
+  clampedPositiveInt,
+  OrchestratorMcpEnvironmentTarget,
+} from "@t3tools/contracts/baseSchemas";
 import { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { SERVER_UPDATE_RECEIPTS_MAX, ServerUpdateReceipt } from "@t3tools/contracts/serverUpdate";
 import {
   BackgroundActivityProfile,
   BackgroundActivityProfileSelection,
@@ -13,6 +17,7 @@ import {
 } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
+import * as UpdateReceipts from "../../../cloud/updateReceipts.ts";
 import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -116,4 +121,23 @@ const EnvironmentPreferencesTool = Tool.make("t3_environment_preferences_update"
   }),
   success: Schema.Struct({ ...PreferenceFields, providerAccounts: ProviderAccounts }),
 }).annotate(Tool.Destructive, true);
-export const EnvironmentToolkit = Toolkit.make(EnvironmentReadTool, EnvironmentPreferencesTool);
+const EnvironmentUpdateReceiptsTool = Tool.make("t3_environment_update_receipts", {
+  ...shared,
+  dependencies: [...shared.dependencies, UpdateReceipts.UpdateReceipts],
+  description:
+    "Read this server's update receipts, newest first: versions, drain time, turns cut per provider, lost commands, installer outcome and log, and each warm thread's first-turn cache-read ratio after the update.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    limit: Schema.optional(clampedPositiveInt(SERVER_UPDATE_RECEIPTS_MAX)).annotate({
+      description: "Default 10.",
+    }),
+  }),
+  success: Schema.Struct({ receipts: Schema.Array(ServerUpdateReceipt) }),
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false);
+export const EnvironmentToolkit = Toolkit.make(
+  EnvironmentReadTool,
+  EnvironmentPreferencesTool,
+  EnvironmentUpdateReceiptsTool,
+);
