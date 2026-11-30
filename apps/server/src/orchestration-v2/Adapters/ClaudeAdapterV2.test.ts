@@ -16365,6 +16365,125 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
+  it.effect("keeps a background subagent's launch step when it fails in a later turn", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const TASK_ID = "task-bg-step";
+        const TOOL_USE_ID = "toolu-bg-step";
+        const harness = yield* makeWakeHarness;
+        const now = yield* DateTime.now;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-claude-bg-step-1"),
+            text: "Audit in the background.",
+            attachments: [],
+          }),
+        );
+        for (const frame of [
+          claudeSdkFrame({
+            type: "assistant",
+            uuid: "00000000-0000-4000-8000-000000000a01",
+            session_id: WAKE_NATIVE_SESSION,
+            parent_tool_use_id: null,
+            message: {
+              id: "bg-step",
+              type: "message",
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              content: [
+                {
+                  type: "tool_use",
+                  id: TOOL_USE_ID,
+                  name: "Agent",
+                  input: { prompt: "Audit the last five commits.", run_in_background: true },
+                },
+              ],
+            },
+          }),
+          makeSubagentTaskStartedFrame({
+            taskId: TASK_ID,
+            toolUseId: TOOL_USE_ID,
+            uuid: "00000000-0000-4000-8000-000000000a02",
+          }),
+          claudeSdkFrame({
+            type: "user",
+            uuid: "00000000-0000-4000-8000-000000000a03",
+            session_id: WAKE_NATIVE_SESSION,
+            parent_tool_use_id: null,
+            message: {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: TOOL_USE_ID,
+                  content: "Launched in background.",
+                },
+              ],
+            },
+          }),
+          makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000a04",
+            result: "Auditing in the background.",
+          }),
+        ]) {
+          yield* Queue.offer(harness.sdkMessages, frame);
+        }
+        yield* harness.awaitTerminal(1);
+
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-claude-bg-step-2"),
+            text: "Anything else?",
+            attachments: [],
+            providerTurnOrdinal: 2,
+          }),
+        );
+        const secondTurnStart = harness.events.length;
+        for (const frame of [
+          claudeSdkFrame({
+            type: "system",
+            subtype: "task_notification",
+            task_id: TASK_ID,
+            tool_use_id: TOOL_USE_ID,
+            status: "failed",
+            output_file: "/tmp/task-bg-step.output",
+            summary: "repo_capacity_full",
+            uuid: "00000000-0000-4000-8000-000000000a05",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+          makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000a06",
+            result: "The auditor failed.",
+          }),
+        ]) {
+          yield* Queue.offer(harness.sdkMessages, frame);
+        }
+        yield* harness.awaitTerminal(2);
+
+        // The failure reaches the run loop guard in turn 2, whose own steps never saw this launch.
+        const laterItems = harness.events
+          .slice(secondTurnStart)
+          .flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "subagent"
+              ? [event.turnItem]
+              : [],
+          );
+        assert.isTrue(laterItems.some((item) => item.status === "failed"));
+        assert.deepEqual([...new Set(laterItems.map((item) => item.providerStepId))], ["bg-step"]);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+    ),
+  );
+
   it.effect("streams a background subagent's work while the root turn is idle", () =>
     Effect.scoped(
       Effect.gen(function* () {

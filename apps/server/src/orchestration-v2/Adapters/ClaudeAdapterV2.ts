@@ -5088,6 +5088,8 @@ interface ActiveClaudeSubagent {
   readonly turnItemId: OrchestrationV2TurnItem["id"];
   readonly turnItemOrdinal: number;
   readonly runToolUseId: string | null;
+  /** Model step that issued runToolUseId; kept because background work can fail in a later turn. */
+  readonly providerStepId: string | undefined;
   readonly effort: string | undefined;
   nextChildItemOrdinal: number;
   resultItemOrdinal: number | null;
@@ -7080,6 +7082,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               `task:${resume.taskId}:subagent`,
             ),
             runToolUseId: launchToolUseId,
+            providerStepId: resume.context.toolStepIds.get(launchToolUseId),
             effort: undefined,
             nextChildItemOrdinal: 100,
             resultItemOrdinal: null,
@@ -7700,6 +7703,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             completedAt: input.status === "running" ? null : (priorTask?.completedAt ?? now),
             updatedAt: now,
           } satisfies OrchestrationV2Subagent;
+          const runToolUseId =
+            existingSubagent === undefined
+              ? (input.toolUseId ?? null)
+              : (resumeToolUseId ?? existingSubagent.runToolUseId);
+          const providerStepId =
+            (runToolUseId === existingSubagent?.runToolUseId
+              ? existingSubagent.providerStepId
+              : undefined) ??
+            (runToolUseId === null ? undefined : input.context.toolStepIds.get(runToolUseId));
           const subagent = {
             task,
             nativeTaskType: input.nativeTaskType ?? existingSubagent?.nativeTaskType,
@@ -7714,10 +7726,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             childRootNodeId,
             turnItemId: existingSubagent?.turnItemId ?? derivedIds.turnItemId,
             turnItemOrdinal,
-            runToolUseId:
-              existingSubagent === undefined
-                ? (input.toolUseId ?? null)
-                : (resumeToolUseId ?? existingSubagent.runToolUseId),
+            runToolUseId,
+            providerStepId,
             childThread: existingSubagent?.childThread ?? null,
             effort,
             nextChildItemOrdinal: existingSubagent?.nextChildItemOrdinal ?? 100,
@@ -7886,15 +7896,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             });
             if ((yield* Ref.get(sessionSubagentsByTaskId)).get(input.taskId) !== subagent) return;
           }
-          const providerStepId =
-            subagent.runToolUseId === null
-              ? undefined
-              : input.context.toolStepIds.get(subagent.runToolUseId);
           yield* emitProviderEvent({
             type: "turn_item.updated",
             driver: CLAUDE_PROVIDER,
             turnItem: {
-              ...(providerStepId === undefined ? {} : { providerStepId }),
+              ...(subagent.providerStepId === undefined
+                ? {}
+                : { providerStepId: subagent.providerStepId }),
               id: subagent.turnItemId,
               threadId: task.threadId,
               runId: task.runId,

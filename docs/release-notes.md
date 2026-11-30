@@ -1,3 +1,7 @@
+## 2026-11-30 — Background subagents that fail later keep their launch step
+
+- A background Claude subagent that fails in a later turn keeps `providerStepId` from the message that launched it, so the thrash breaker still counts its failure with the rest of that parallel launch instead of as a new retry.
+
 ## 2026-11-30 — Final review removed
 
 - Removed **Final review**. Agents already ask other models to review their changes, so the setting, the thread menu switch and the follow-up review message are gone.
