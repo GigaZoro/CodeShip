@@ -429,6 +429,11 @@ export class CommandRunner extends Context.Service<
      */
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
     /**
+     * Succeeds once the commands an earlier server left are adopted and the lost ones recorded.
+     * Fails while an adoption try fails; start() tries again.
+     */
+    readonly adopted: Effect.Effect<void, OrchestratorMcpFailure>;
+    /**
      * Stops a command its caller cancelled, then reports what happened to its task: its end once
      * it has stopped, or, after CANCEL_REPORT_WAIT, that cleanup is still pending. A task whose
      * command is not recorded yet ends at once, and run() then never starts it. Returns what the
@@ -3364,7 +3369,7 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
-  return CommandRunner.of({ run, start, cancel });
+  return CommandRunner.of({ run, start, cancel, adopted });
 });
 
 export const layer = Layer.effect(CommandRunner, make);

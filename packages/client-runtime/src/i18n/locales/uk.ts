@@ -14317,6 +14317,7 @@ const catalog: MessageCatalog = {
   "Update queued message": "Оновити повідомлення в черзі",
   "Update ready": "Оновлення готове",
   "Update ready to download": "Оновлення готове до завантаження",
+  "update receipts {times}": "квитанції оновлень {times}",
   "Update release notes": "Примітки до випуску оновлення",
   "Update required": "Потрібне оновлення",
   "Update required.": "Потрібне оновлення.",

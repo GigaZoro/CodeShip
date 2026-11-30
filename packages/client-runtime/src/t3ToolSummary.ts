@@ -443,6 +443,9 @@ export function summarizeT3ToolCalls(
     case "environment-read":
       label = phrase(t("Checked"), t("check"), t("environment preferences {times}", { times }));
       break;
+    case "update-receipts":
+      label = phrase(t("Read"), t("read"), t("update receipts {times}", { times }));
+      break;
     case "environment-update":
       label = phrase(t("Updated"), t("update"), t("environment preferences {times}", { times }));
       break;
