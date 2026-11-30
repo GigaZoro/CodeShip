@@ -12015,18 +12015,10 @@ const catalog: MessageCatalog = {
   "Stop the current turn and send it instead": "Зупинити поточний хід і надіслати замість нього",
   "Stop the provider from automatically merging this {term}.":
     "Вимкнути автоматичне злиття провайдером: {term}.",
-  "Stop them and archive": {
-    one: "Зупинити його і архівувати",
-    few: "Зупинити їх і архівувати",
-    many: "Зупинити їх і архівувати",
-    other: "Зупинити їх і архівувати",
-  },
-  "Stop them and settle": {
-    one: "Зупинити його і завершити",
-    few: "Зупинити їх і завершити",
-    many: "Зупинити їх і завершити",
-    other: "Зупинити їх і завершити",
-  },
+  "Stop it and archive": "Зупинити його і архівувати",
+  "Stop it and settle": "Зупинити його і завершити",
+  "Stop them and archive": "Зупинити їх і архівувати",
+  "Stop them and settle": "Зупинити їх і завершити",
   "Stop waiting": "Не чекати",
   "stop watching": "припинити стеження",
   "Stop watching": "Припинити стеження",

@@ -3,6 +3,8 @@ import { t, tn } from "@t3tools/shared/i18n";
 import { threadKey } from "./entities.ts";
 import type { RunningChildThread } from "./runningChildThreads.ts";
 
+export type { RunningChildThread };
+
 export type ParentDismissalAction = "settle" | "archive";
 
 export type RunningChildrenChoice = "stop" | "keep" | "cancel";
@@ -61,10 +63,15 @@ export function runningChildrenWarning(
             "Archive while {count} child chats are still running?",
           ),
     message: names,
+    // Plain keys, not plural forms: a language's "one" form can cover 21, 31 and so on.
     stopLabel:
       action === "settle"
-        ? tn(count, "Stop it and settle", "Stop them and settle")
-        : tn(count, "Stop it and archive", "Stop them and archive"),
+        ? count === 1
+          ? t("Stop it and settle")
+          : t("Stop them and settle")
+        : count === 1
+          ? t("Stop it and archive")
+          : t("Stop them and archive"),
     keepLabel: action === "settle" ? t("Keep running and settle") : t("Keep running and archive"),
     cancelLabel: t("Cancel"),
   };
@@ -104,4 +111,23 @@ export async function stopRunningChildren(
 ): Promise<boolean> {
   const stopped = await Promise.all(children.map(stopChild));
   return stopped.every(Boolean);
+}
+
+/**
+ * The order settling or archiving follows: the running-children question, then the caller's other
+ * `checks` (such as unmerged work), then stopping the chosen children. A cancelled question or a
+ * declined check stops nothing; a failed stop returns false, so the parent stays put. Synchronous
+ * when there is nothing to ask or stop and `checks` answers at once.
+ */
+export function confirmThenStop(input: {
+  readonly decision: RunningChildrenDecision | Promise<RunningChildrenDecision | null>;
+  readonly checks?: () => boolean | Promise<boolean>;
+  readonly stop: (children: ReadonlyArray<RunningChildThread>) => Promise<boolean>;
+}): boolean | Promise<boolean> {
+  const checks = input.checks ?? (() => true);
+  if (!(input.decision instanceof Promise) && input.decision.stop.length === 0) return checks();
+  return Promise.resolve(input.decision).then(async (decision) => {
+    if (decision === null || !(await checks())) return false;
+    return decision.stop.length === 0 || input.stop(decision.stop);
+  });
 }

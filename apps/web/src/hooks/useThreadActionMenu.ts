@@ -376,7 +376,7 @@ export function useThreadActionMenu(input: {
           return;
         case "archive": {
           // Archiving a thread with running children asks about them instead.
-          if (confirmThreadArchive && !threadsHaveRunningChildren([threadRef])) {
+          if (confirmThreadArchive && !threadsHaveRunningChildren([threadRef], "archive")) {
             const confirmed = await settlePromise(() =>
               api.dialogs.confirm(t('Archive thread "{title}"?', { title: thread.title })),
             );

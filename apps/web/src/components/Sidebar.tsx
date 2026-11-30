@@ -3762,7 +3762,7 @@ export default function Sidebar({
           scopeThreadRef(thread.environmentId, thread.id),
         );
         // The running-children question asks before archiving, so it stands in for this one.
-        if (confirmThreadArchive && !threadsHaveRunningChildren(archiveRefs)) {
+        if (confirmThreadArchive && !threadsHaveRunningChildren(archiveRefs, "archive")) {
           const confirmed = await settlePromise(() =>
             api.dialogs.confirm(
               tn(archivableThreads.length, "Archive {count} thread?", "Archive {count} threads?"),

@@ -345,21 +345,18 @@ hover the row to see those chats by title, or click **↳ N running** to pick on
 the parent is waiting on count under **Waiting on N** instead, so each child is counted once. Only
 direct children count, and a machine you cannot reach right now adds none.
 
-A thread whose run waits on child chats or background tasks it started shows **Waiting on N**
-instead of finishing, and says when one of them needs an approval or an answer, failed, went quiet
-or runs on a machine that is offline.
-
 Settling or archiving a chat whose children still run asks first, with their count and titles:
 stop them and go on, keep them running and go on, or cancel. If a child cannot be stopped, the
-chat stays where it is. Selecting several chats asks once for all of them. An agent that settles or archives such a chat goes ahead and is told which children
-keep running.
+chat stays where it is. Selecting several chats asks once for all of them. An agent that settles
+or archives such a chat goes ahead and is told which children keep running.
 
 ### Go back to a chat's parent
 
 A chat another chat started, launched, forked or delegated shows **from <parent>** in its row's
 hover card, and search results add **↳ <parent>** after its title. To open the parent, choose
 **Go to parent chat** from the thread menu, the row's context menu or the command palette, or press
-`mod+alt+p` on web and desktop. On iOS and Android, use the parent button in the chat's header or the row's long-press menu.
+`mod+alt+p` on web and desktop. On iOS and Android, use the parent button in the chat's header or
+the row's long-press menu.
 
 ### Fold working threads (beta)
 

@@ -18,7 +18,7 @@ export async function archiveThreadWithConfirm(input: {
   readonly archiveThread: ReturnType<typeof useThreadActions>["archiveThread"];
 }): Promise<void> {
   // Archiving a thread with running children asks about them instead.
-  if (input.confirm && !threadsHaveRunningChildren([input.threadRef])) {
+  if (input.confirm && !threadsHaveRunningChildren([input.threadRef], "archive")) {
     const api = readLocalApi();
     if (!api) return;
     const confirmed = await settlePromise(() =>

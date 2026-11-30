@@ -270,7 +270,7 @@ function runningChildrenWarning(
   return {
     count,
     children: children.map((child) => ({ threadId: child.id, title: child.title })),
-    message: `${outcome}, but ${chats} still running and will keep running. If their work is no longer wanted, stop a delegate with task_cancel and a launched or forked chat with t3_thread_interrupt and stop: true.`,
+    message: `${outcome}, but ${chats} still running and will keep running. If their work is no longer wanted, stop each with t3_thread_interrupt (its threadId, stop: true), or task_cancel for a delegate whose taskId you hold.`,
   };
 }
 

@@ -14,8 +14,10 @@ import {
 import {
   type ParentDismissalAction,
   type RunningChildrenChoice,
+  type RunningChildThread,
   type RunningChildrenDecision,
   type RunningChildrenWarning,
+  confirmThenStop,
   decideRunningChildren,
   runningChildrenOfParents,
   stopRunningChildren,
@@ -124,6 +126,24 @@ function runningChildrenOf(threads: ReadonlyArray<EnvironmentThreadShell>) {
   );
 }
 
+/** The chosen children each batch parent stops, each child once, under the first parent listing it. */
+export function assignStopsToParents(
+  stop: ReadonlyArray<RunningChildThread>,
+  childrenByParent: ReadonlyMap<string, ReadonlyArray<RunningChildThread>>,
+): ReadonlyMap<string, ReadonlyArray<RunningChildThread>> {
+  const remaining = new Set(
+    stop.map((child) => scopedThreadKey(child.environmentId, child.threadId)),
+  );
+  const byParent = new Map<string, ReadonlyArray<RunningChildThread>>();
+  for (const [parentKey, children] of childrenByParent) {
+    const own = children.filter((child) =>
+      remaining.delete(scopedThreadKey(child.environmentId, child.threadId)),
+    );
+    if (own.length > 0) byParent.set(parentKey, own);
+  }
+  return byParent;
+}
+
 function chooseForRunningChildren(warning: RunningChildrenWarning) {
   return new Promise<RunningChildrenChoice>((resolve) => {
     Dialog.alert(
@@ -131,8 +151,8 @@ function chooseForRunningChildren(warning: RunningChildrenWarning) {
       warning.message,
       [
         { text: warning.cancelLabel, style: "cancel", onPress: () => resolve("cancel") },
-        // Not "destructive": Android draws that as a delete, with a trash icon and a second
-        // filled button. Stopping is undoable, so keeping them running stays the primary choice.
+        // Not "destructive": Android draws any alert with a destructive button as a delete, with
+        // a trash icon and a second filled button, so this one keeps the plain style.
         { text: warning.stopLabel, onPress: () => resolve("stop") },
         { text: warning.keepLabel, onPress: () => resolve("keep") },
       ],
@@ -298,20 +318,10 @@ export function useThreadListActions(): {
   const titleRegenerationInFlightThreadKeys = useRef(new Set<string>());
 
   const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn, { reportFailure: false });
-  /** Null when the user cancels; synchronous when no child chat runs, so the action stays so. */
-  const decideRunningChildrenOf = (
-    threads: ReadonlyArray<EnvironmentThreadShell>,
-    action: ParentDismissalAction,
-  ) =>
-    decideRunningChildren({
-      action,
-      children: runningChildrenOf(threads),
-      choose: chooseForRunningChildren,
-    });
-  /** Whether every child chat the user chose to stop has stopped; one alert lists the failures. */
-  const stopChosenChildren = async (decision: RunningChildrenDecision) => {
+  /** Whether every child chat stopped; one alert lists the failures, none for an interrupt. */
+  const stopChildren = async (children: ReadonlyArray<RunningChildThread>) => {
     const failures: string[] = [];
-    const stopped = await stopRunningChildren(decision.stop, async (child) => {
+    const stopped = await stopRunningChildren(children, async (child) => {
       const result = await interruptTurn({
         environmentId: child.environmentId,
         input: { threadId: child.threadId },
@@ -340,22 +350,25 @@ export function useThreadListActions(): {
   };
   /**
    * Asks about running children unless a batch `decided` already, runs `checks`, then stops the
-   * chosen children. False when the user cancels or a stop fails. Synchronous when nothing runs
-   * and `checks` answers at once.
+   * chosen children. False when the user cancels or a stop fails.
    */
   const confirmRunningChildren = (
     threads: ReadonlyArray<EnvironmentThreadShell>,
     action: ParentDismissalAction,
-    checks: () => boolean | Promise<boolean> = () => true,
+    checks?: () => boolean | Promise<boolean>,
     decided?: RunningChildrenDecision,
-  ): boolean | Promise<boolean> => {
-    const decision = decided ?? decideRunningChildrenOf(threads, action);
-    if (!(decision instanceof Promise) && decision.stop.length === 0) return checks();
-    return Promise.resolve(decision).then(async (chosen) => {
-      if (chosen === null || !(await checks())) return false;
-      return chosen.stop.length === 0 || stopChosenChildren(chosen);
+  ) =>
+    confirmThenStop({
+      decision:
+        decided ??
+        decideRunningChildren({
+          action,
+          children: runningChildrenOf(threads),
+          choose: chooseForRunningChildren,
+        }),
+      ...(checks === undefined ? {} : { checks }),
+      stop: stopChildren,
     });
-  };
   const archiveThread = async (thread: EnvironmentThreadShell) => {
     if (!checkThreadOperationPermission(thread, actionFailureTitle("archive"))) return false;
     // A thread that cannot archive yet gets its own alert from the executor instead.
@@ -461,7 +474,7 @@ export function useThreadListActions(): {
   /** Settles one thread. The caller offers the undo, from the returned claim and plan. */
   const settleWithoutNotice = async (
     thread: EnvironmentThreadShell,
-    batchStopsChildren?: boolean,
+    batchStop?: ReadonlyArray<RunningChildThread>,
   ) => {
     if (!checkThreadOperationPermission(thread, actionFailureTitle("settle"))) return null;
     // Without a loaded config the executor reports that settling is unsupported, before any question.
@@ -474,9 +487,7 @@ export function useThreadListActions(): {
         [thread],
         "settle",
         confirmUnmerged,
-        batchStopsChildren === undefined
-          ? undefined
-          : { stop: batchStopsChildren ? runningChildrenOf([thread]) : [] },
+        batchStop === undefined ? undefined : { stop: batchStop },
       );
       if (confirmed !== true && !(await confirmed)) return null;
     }
@@ -506,18 +517,31 @@ export function useThreadListActions(): {
     }[] = [];
     // One question about running children for the whole batch, about the threads it can settle.
     // Each thread stops its own after its unmerged-work question, so declining one keeps them.
-    const decision = decideRunningChildrenOf(
-      threads.filter(
-        (thread) =>
-          readEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope) &&
-          environmentConfigLoaded(thread.environmentId),
-      ),
-      "settle",
+    const childrenByParent = new Map(
+      threads
+        .filter(
+          (thread) =>
+            readEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope) &&
+            environmentConfigLoaded(thread.environmentId),
+        )
+        .map((thread) => [
+          scopedThreadKey(thread.environmentId, thread.id),
+          readRunningChildThreads(scopeThreadRef(thread.environmentId, thread.id)),
+        ]),
     );
+    const decision = decideRunningChildren({
+      action: "settle",
+      children: runningChildrenOfParents(childrenByParent.values()),
+      choose: chooseForRunningChildren,
+    });
     const chosen = decision instanceof Promise ? await decision : decision;
     if (chosen === null) return;
+    const stopByParent = assignStopsToParents(chosen.stop, childrenByParent);
     for (const thread of threads) {
-      const result = await settleWithoutNotice(thread, chosen.stop.length > 0);
+      const result = await settleWithoutNotice(
+        thread,
+        stopByParent.get(scopedThreadKey(thread.environmentId, thread.id)) ?? [],
+      );
       if (result) settled.push({ thread, ...result });
     }
     if (settled.length === 0) return;
