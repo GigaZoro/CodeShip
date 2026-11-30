@@ -1,0 +1,423 @@
+import {
+  CommandId,
+  type NodeId,
+  type ProjectId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
+import type {
+  AutoRouteDecision,
+  OrchestrationV2AppThread,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ExecutionNode,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2Run,
+  OrchestrationV2RunAttempt,
+  OrchestrationV2Subagent,
+} from "@t3tools/contracts/orchestrationV2";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ProviderWorkflowParticipation } from "@t3tools/contracts/providerWorkflow";
+import type { IdAllocatorV2 } from "@t3tools/provider-core/server/IdAllocator";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
+import * as Schema from "effect/Schema";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Option from "effect/Option";
+import type { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
+import type { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import type { AccountRouting } from "./AccountRouting.ts";
+import {
+  autoQuotaAccountBinding,
+  autoQuotaCapacities,
+  autoQuotaEntitlementKey,
+} from "./autoQuotaCapacity.ts";
+import type { AutoQuotaRouting } from "./AutoQuotaRouting.ts";
+import type { EventSinkV2 } from "./EventSink.ts";
+
+export class AutoQuotaFundingUnverified extends Schema.TaggedError<AutoQuotaFundingUnverified>()(
+  "AutoQuotaFundingUnverified",
+  { message: Schema.String },
+) {}
+
+export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInitializedRoute")(
+  function* (input: {
+    readonly decision: AutoRouteDecision;
+    readonly projectId: ProjectId;
+    readonly threadId: ThreadId;
+    readonly cwd: string | null;
+    readonly registered: ReadonlySet<AutoRouteDecision["selection"]["instanceId"]>;
+    readonly registry: Pick<
+      ProviderRegistry["Service"],
+      "observeAutoStartAccount" | "fundingForWorkspace" | "confirmAutoCredentialOwner"
+    >;
+    readonly accounts: Pick<AccountRouting["Service"], "quotaCandidateContext">;
+  }) {
+    const { decision, cwd } = input;
+    const { instanceId, model } = decision.selection;
+    if (!cwd)
+      return yield* new AutoQuotaFundingUnverified({
+        message: "The initialized provider workspace is unknown.",
+      });
+    const observed = input.registry.observeAutoStartAccount
+      ? yield* input.registry.observeAutoStartAccount(instanceId)
+      : null;
+    if (!observed)
+      return yield* new AutoQuotaFundingUnverified({
+        message: "Auto could not verify the active provider account.",
+      });
+    const context = yield* input.accounts.quotaCandidateContext({
+      projectId: input.projectId,
+      cwd,
+      requesterThreadId: input.threadId,
+      registered: input.registered,
+      seats: [{ id: "auto-start", targets: [{ providerInstanceId: instanceId, model }] }],
+      cachedOnly: true,
+      refreshWorkspaceInstanceId: instanceId,
+    });
+    const current = context.providers.find((p) => p.instanceId === instanceId);
+    if (
+      !current ||
+      current.driver !== decision.driver ||
+      !Equal.equals(current.auth, observed.auth) ||
+      !context.executableInstanceIds.has(instanceId)
+    ) {
+      return yield* new AutoQuotaFundingUnverified({
+        message: "The selected account is no longer available.",
+      });
+    }
+    const peers = context.providers.filter(
+      (provider) =>
+        context.executableInstanceIds.has(provider.instanceId) &&
+        provider.instanceId !== instanceId,
+    );
+    const matchesEntitlement =
+      autoQuotaEntitlementKey(observed, [...peers, observed]) === decision.entitlement;
+    const observedBinding = autoQuotaAccountBinding(observed, context.settings);
+    const fingerprint = observed.usageLimits?.credentialFingerprint;
+    // Earlier decisions named only the allowance; a shared account key cannot identify its login.
+    const legacyCredential =
+      decision.accountBinding === undefined &&
+      decision.entitlement !== null &&
+      observed.usageLimits?.accountKey === undefined &&
+      fingerprint !== undefined &&
+      current.usageLimits?.credentialFingerprint === fingerprint;
+    const owner =
+      matchesEntitlement &&
+      (decision.accountBinding !== undefined || legacyCredential) &&
+      input.registry.confirmAutoCredentialOwner
+        ? yield* input.registry.confirmAutoCredentialOwner(observed)
+        : undefined;
+    const binding =
+      legacyCredential && owner === true ? observedBinding : (decision.accountBinding ?? null);
+    const modelIncludesFunding =
+      current.models.find((entry) => entry.slug === model)?.funding === "included";
+    if (
+      owner === false ||
+      observedBinding !== binding ||
+      autoQuotaAccountBinding(current, context.settings) !== binding ||
+      (binding === null &&
+        (current.auth.fundingScope === "workspace" ||
+          ((decision.accountBinding === undefined || current.auth.status === "authenticated") &&
+            !modelIncludesFunding))) ||
+      !matchesEntitlement
+    ) {
+      return yield* new AutoQuotaFundingUnverified({
+        message:
+          "The selected provider login could not be confirmed. Start a new run with Auto to select a provider again.",
+      });
+    }
+    const funding = new Map(context.workspaceFundingByModel);
+    if (current.auth.fundingScope === "workspace") {
+      const actual =
+        input.registry.fundingForWorkspace === undefined
+          ? "unknown"
+          : yield* input.registry.fundingForWorkspace({ provider: current, cwd, model });
+      funding.set(instanceId, new Map([[model, actual]]));
+    }
+    const allowed = autoQuotaCapacities({
+      ...context,
+      selections: [decision.selection],
+      workspaceFundingByModel: funding,
+    }).some(
+      (entitlement) =>
+        entitlement.driver === decision.driver &&
+        entitlement.key === decision.entitlement &&
+        entitlement.routes.some(
+          (route) =>
+            route.recovery.kind === "ready" &&
+            route.onCredits === (decision.onCredits === true) &&
+            modelSelectionsEqual(route.selection, decision.selection),
+        ),
+    );
+    if (!allowed)
+      return yield* new AutoQuotaFundingUnverified({
+        message: "Auto could not confirm the selected login and funding for this workspace.",
+      });
+    return current.auth.fundingScope === "workspace"
+      ? {
+          auth: current.auth,
+          checkedAt: current.checkedAt,
+          ...(current.usageLimits === undefined ? {} : { usageLimits: current.usageLimits }),
+        }
+      : null;
+  },
+);
+
+export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")(function* (input: {
+  readonly run: OrchestrationV2Run;
+  readonly attempt: OrchestrationV2RunAttempt;
+  readonly thread: OrchestrationV2AppThread;
+  readonly root: OrchestrationV2ExecutionNode;
+  readonly previousThread: OrchestrationV2ProviderThread;
+  readonly cwd: string;
+  readonly routes: Pick<AutoQuotaRouting["Service"], "withAdmission" | "select">;
+  readonly adapters: Pick<ProviderAdapterRegistryV2["Service"], "get">;
+  readonly parentTask?: OrchestrationV2Subagent;
+  readonly role?: DelegatedTaskRole;
+  readonly workflow?: ProviderWorkflowParticipation;
+  readonly declarationTaskId?: NodeId;
+  readonly runtimeMode: RuntimeMode;
+  readonly sink: Pick<EventSinkV2["Service"], "writeIfRunCurrent" | "workflowRetryFingerprint">;
+  readonly ids: IdAllocatorV2["Service"];
+}) {
+  const { run, attempt, root, thread, previousThread, ids } = input;
+  const current = run.autoRoute;
+  const expectedStatus = run.status;
+  if (
+    current === undefined ||
+    current.linkedBinding !== undefined ||
+    (expectedStatus !== "running" && expectedStatus !== "starting")
+  )
+    return false;
+  const parent = input.parentTask;
+  const ownerTaskId =
+    run.delegatedTaskId ??
+    (thread.lineage.relationshipToParent === "subagent" &&
+    thread.forkedFrom?.type === "node" &&
+    run.ordinal === 1
+      ? thread.forkedFrom.nodeId
+      : undefined);
+  if (
+    current.workClass === "delegated" &&
+    (!parent ||
+      parent.id !== ownerTaskId ||
+      parent.childThreadId !== thread.id ||
+      parent.threadId !== thread.lineage.parentThreadId ||
+      parent.remoteChild ||
+      !parent.runId ||
+      parent.origin !== "app_owned" ||
+      parent.driver !== current.driver ||
+      !parent.modelSelection ||
+      !modelSelectionsEqual(parent.modelSelection, current.selection))
+  )
+    return false;
+  const refused = [...(run.autoRouteRefusals ?? []), current];
+  const excluded = new Set(refused.map((decision) => decision.selection.instanceId));
+  const commandId = CommandId.make(`auto-refusal:${attempt.id}`);
+  if (input.role !== undefined && current.role !== undefined && input.role !== current.role)
+    return false;
+  if (current.workClass === "delegated" && current.runtimeMode === undefined) return false;
+  const role = input.role ?? current.role;
+  if (role === "review" && current.reviewOfInstanceId === undefined) return false;
+  return yield* input.routes.withAdmission(
+    Effect.gen(function* () {
+      const declarationId =
+        parent?.workflowParticipation && (parent.workflowParticipation.declaredBy ?? parent.id);
+      const snapshot =
+        declarationId && input.sink.workflowRetryFingerprint
+          ? yield* input.sink.workflowRetryFingerprint(thread.projectId, declarationId)
+          : null;
+      if (declarationId && !snapshot) return false;
+      const replacement = yield* input.routes
+        .select({
+          requestId: commandId,
+          retryOfRunId: run.id,
+          ...(parent?.workflowParticipation
+            ? { retryWorkflowAssignment: { taskId: parent.id, expectedDriver: parent.driver } }
+            : {}),
+          projectId: thread.projectId,
+          cwd: input.cwd,
+          requesterThreadId: thread.id,
+          workClass: current.workClass,
+          ...(current.requiredOptions === undefined
+            ? {}
+            : { requiredOptions: current.requiredOptions }),
+          ...(role === undefined ? {} : { role }),
+          ...(current.runtimeMode === undefined ? {} : { runtimeMode: current.runtimeMode }),
+          ...(current.reviewOfInstanceId === undefined
+            ? {}
+            : { reviewOfInstanceId: current.reviewOfInstanceId }),
+          ...(current.routingConstraints === undefined
+            ? {}
+            : { routingConstraints: current.routingConstraints }),
+          ...(input.workflow === undefined ? {} : { workflow: input.workflow }),
+          ...(input.declarationTaskId === undefined
+            ? {}
+            : { declarationTaskId: input.declarationTaskId }),
+          accepts: (provider) =>
+            !excluded.has(provider.instanceId) &&
+            (!provider.supportedRuntimeModes?.length ||
+              (provider.supportedRuntimeModes.includes(input.runtimeMode) &&
+                (current.runtimeMode === undefined ||
+                  provider.supportedRuntimeModes.includes(current.runtimeMode)))),
+        })
+        .pipe(Effect.option);
+      if (Option.isNone(replacement)) return false;
+      const choice = replacement.value;
+      if (excluded.has(choice.selection.instanceId)) return false;
+      const now = yield* DateTime.now;
+      const ordinal = attempt.attemptOrdinal + 1;
+      const nextAttemptId = ids.derive.runAttempt({ runId: run.id, attemptOrdinal: ordinal });
+      const providerThreadId = ids.derive.providerThread({
+        driver: choice.driver,
+        nativeThreadId: `pending:${run.id}:${ordinal}`,
+      });
+      const adapter = yield* input.adapters.get(choice.selection.instanceId);
+      const capabilities = yield* adapter.getCapabilities();
+      const nextSessionId = capabilities.sessions.supportsMultipleProviderThreadsPerSession
+        ? ids.derive.providerSession({ providerInstanceId: choice.selection.instanceId })
+        : yield* ids.allocate.providerSession({
+            providerInstanceId: choice.selection.instanceId,
+            threadId: thread.id,
+          });
+      const destination: OrchestrationV2ProviderThread = {
+        id: providerThreadId,
+        appThreadId: thread.id,
+        providerInstanceId: choice.selection.instanceId,
+        driver: choice.driver,
+        providerSessionId: nextSessionId,
+        ownerNodeId: null,
+        firstRunOrdinal: run.ordinal,
+        lastRunOrdinal: run.ordinal,
+        handoffIds: [],
+        forkedFrom: null,
+        nativeThreadRef: null,
+        nativeConversationHeadRef: null,
+        status: "not_loaded",
+        createdAt: now,
+        updatedAt: now,
+      };
+      const oldThread = {
+        ...previousThread,
+        status:
+          previousThread.nativeThreadRef === null ? ("not_loaded" as const) : ("idle" as const),
+        updatedAt: now,
+      };
+      const nextAttempt: OrchestrationV2RunAttempt = {
+        id: nextAttemptId,
+        runId: run.id,
+        attemptOrdinal: ordinal,
+        rootNodeId: root.id,
+        providerInstanceId: choice.selection.instanceId,
+        providerThreadId,
+        providerTurnId: null,
+        reason: "retry",
+        status: "pending",
+        startedAt: null,
+        completedAt: null,
+      };
+      const rows = [
+        {
+          type: "run-attempt.updated",
+          payload: { ...attempt, status: "superseded", completedAt: now },
+        },
+        { type: "provider-thread.updated", payload: oldThread },
+        { type: "provider-thread.updated", payload: destination },
+        { type: "run-attempt.created", payload: nextAttempt },
+        {
+          type: "node.updated",
+          payload: {
+            ...root,
+            providerThreadId,
+            providerTurnId: null,
+            status: "pending",
+            startedAt: null,
+            completedAt: null,
+          },
+        },
+        {
+          type: "run.updated",
+          payload: {
+            ...run,
+            providerInstanceId: choice.selection.instanceId,
+            modelSelection: choice.selection,
+            providerThreadId,
+            activeAttemptId: nextAttemptId,
+            status: "starting",
+            startedAt: null,
+            completedAt: null,
+            autoRoute: choice,
+            autoRouteRefusals: refused,
+          },
+        },
+      ] as const;
+      const events: OrchestrationV2DomainEvent[] = [];
+      for (const event of rows) {
+        events.push({
+          ...event,
+          id: yield* ids.allocate.event(),
+          threadId: thread.id,
+          runId: run.id,
+          occurredAt: now,
+        });
+      }
+      const threadRouteEvent = {
+        id: yield* ids.allocate.event(),
+        threadId: thread.id,
+        runId: run.id,
+        occurredAt: now,
+        type: "thread.model-selection-updated" as const,
+        payload: {
+          ...thread,
+          providerInstanceId: choice.selection.instanceId,
+          modelSelection: choice.selection,
+          activeProviderThreadId: providerThreadId,
+          updatedAt: now,
+        },
+      };
+      const written = yield* input.sink.writeIfRunCurrent({
+        threadId: thread.id,
+        runId: run.id,
+        activeAttemptId: attempt.id,
+        expectedStatus,
+        commandId,
+        events: [threadRouteEvent, ...events],
+        rebindThreadSelectionFrom: current.selection,
+        ...(parent === undefined
+          ? {}
+          : {
+              rebindParentTask: {
+                observed: parent,
+                driver: choice.driver,
+                selection: choice.selection,
+                childProviderThreadId: providerThreadId,
+                ...(declarationId && snapshot
+                  ? {
+                      workflow: {
+                        declarationId,
+                        projectId: thread.projectId,
+                        fingerprint: snapshot,
+                      },
+                    }
+                  : {}),
+                taskEventId: yield* ids.allocate.event(),
+                itemEventId: yield* ids.allocate.event(),
+                nodeEventId: yield* ids.allocate.event(),
+                at: now,
+              },
+            }),
+        effects: [
+          {
+            id: `effect:${commandId}:provider-turn.start:${run.id}`,
+            commandId,
+            threadId: thread.id,
+            request: { type: "provider-turn.start", runId: run.id },
+          },
+        ],
+      });
+      // A stale refusal's attempt has already lost ownership and must not finalize its replacement.
+      return written.parentTaskDeclined !== true;
+    }),
+  );
+});

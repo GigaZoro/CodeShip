@@ -1,6 +1,7 @@
 import type { EnvironmentId, ModelSelection, ProviderInstanceId } from "@t3tools/contracts";
 import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
 import {
+  isAutoModePickSelected,
   autoModePick,
   resolveAutoModelSelection,
   resolveReviewGuideModelSelection,
@@ -57,7 +58,9 @@ function useProviderSetupLink(environmentId: EnvironmentId | null) {
       };
 }
 
-function useEveryEnvironmentSupports(capability: "lastPickedModel" | "scheduledTaskDefaultModel") {
+function useEveryEnvironmentSupports(
+  capability: "lastPickedModel" | "scheduledTaskDefaultModel" | "quotaAwareAuto",
+) {
   const { connectedEnvironments } = useSettingsScope();
   return (
     connectedEnvironments.length > 0 &&
@@ -93,7 +96,8 @@ function useDefaultModelState() {
           settings.defaultModelSelection ?? inheritedSelection,
         );
   const projectId = target?.projectId ?? null;
-  const autoPick = autoModePick({ settings, accounts: providers, projectId });
+  const quotaAwareAuto = useEveryEnvironmentSupports("quotaAwareAuto");
+  const autoPick = autoModePick({ settings, accounts: providers, projectId, quotaAwareAuto });
   // An Auto pick shows the model and account Auto starts threads on.
   const resolveAuto = (stored: ModelSelection) =>
     resolveAutoModelSelection({
@@ -105,7 +109,9 @@ function useDefaultModelState() {
     });
   const selection = storedSelection
     ? resolveEffectiveDefaultModelSelection(settings, providers, resolveAuto(storedSelection))
-    : null;
+    : autoPick?.quotaAwareAuto
+      ? autoPick
+      : null;
   const entries = providerInstanceEntriesFor(providers, settings, target?.projectId ?? null);
   const modelDisabledReason = useScopedModelDisabledReason(settings, entries);
   return {
@@ -173,10 +179,9 @@ function DefaultModelUnit() {
     state.targets.every((candidate) => candidate.settings.defaultModelSelection === null);
   const modelSource = useScopedSettingSource(["defaultModelSelection"]);
   const unavailable = state.connectedEnvironments.length === 0;
-  const storedAuto = state.storedSelection?.autoAccount === true && autoPick !== null;
-  const effortDisabledReason = selection
-    ? modelDisabledReason(selection.instanceId, selection.model)
-    : null;
+  const storedAuto = isAutoModePickSelected(state.storedSelection, autoPick);
+  const effortDisabledReason =
+    selection && !storedAuto ? modelDisabledReason(selection.instanceId, selection.model) : null;
   const setModel = (value: ModelSelection | null) =>
     updateSettings({ defaultModelSelection: value });
 
@@ -212,7 +217,7 @@ function DefaultModelUnit() {
         ) : null
       }
       control={
-        selection && entries.length > 0 ? (
+        selection && (entries.length > 0 || autoPick?.quotaAwareAuto) ? (
           <ModelSelectionControl
             environmentId={representative?.environmentId ?? null}
             label={t("Default model")}
@@ -288,7 +293,7 @@ function FallbackModelRow() {
   const mixedFallback = useScopedSettingsMixed(["fallbackModelSelection"]);
   if (isProjectScope) return null;
   const storedFallback = settings.fallbackModelSelection;
-  const fallbackAuto = storedFallback?.autoAccount === true && autoPick !== null;
+  const fallbackAuto = isAutoModePickSelected(storedFallback, autoPick);
   const fallbackSelection = storedFallback ? resolveAuto(storedFallback) : selection;
   return (
     <SettingsRow
@@ -306,7 +311,7 @@ function FallbackModelRow() {
         ) : null
       }
       control={
-        fallbackSelection && entries.length > 0 ? (
+        fallbackSelection && (entries.length > 0 || autoPick?.quotaAwareAuto) ? (
           <ModelSelectionControl
             environmentId={representative?.environmentId ?? null}
             label={t("Fallback model")}
@@ -347,7 +352,7 @@ function ScheduledTaskModelRow() {
   if (state.isProjectScope || !supported) return null;
   const stored = settings.scheduledTaskModelSelection;
   const inheritance = scheduledTaskModelInheritance(settings);
-  const taskAuto = stored?.autoAccount === true && autoPick !== null;
+  const taskAuto = isAutoModePickSelected(stored, autoPick);
   // Empty follows the new-thread model, so it shows that model.
   const shown = stored ? resolveAuto(stored) : selection;
 
@@ -371,7 +376,7 @@ function ScheduledTaskModelRow() {
           ) : null
         }
         control={
-          shown && entries.length > 0 ? (
+          shown && (entries.length > 0 || autoPick?.quotaAwareAuto) ? (
             <ModelSelectionControl
               environmentId={state.representative?.environmentId ?? null}
               label={t("Scheduled tasks model")}

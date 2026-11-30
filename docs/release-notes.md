@@ -1,3 +1,14 @@
+## 2026-11-30 — Usage meters keep one warning threshold
+
+- Maintainers: the check that every web and mobile usage meter reads the shared warning threshold now also catches a cutoff compared against a variable named `percent`, the form the mobile API credit bar used.
+
+## 2026-11-30 — Quota-aware Auto for new work
+
+- On environments participating in the canary, choose **Auto** to let the destination pick an eligible account and model for a new thread, delegation or scheduled task. It checks funding, remaining allowance and the providers needed for upcoming workflow rounds. An established conversation keeps its provider. When Auto has no eligible route, a launch is refused before any thread is created, and an assignment-isolated review routes only among Claude accounts.
+- Usage meters exposed through MCP now include the percentage remaining and the time until a reported reset. When every candidate is limited, a one-time scheduled task can wait for the earliest known recovery.
+- A scheduled task's `excludeVendorFamily` constraint also steers quota-aware Auto. When no other vendor family has room, the task still runs on an excluded one. Tier constraints don't change quota-aware picks, which always use each provider's top Auto profile.
+- Maintainers: every fresh quota-aware Auto launch (chat, delegation, `t3_thread_launch`, scheduled task and Auto reviewer) goes through `AutoQuotaRouting`. It keeps the AB#7420 guarantees (project permissions, runtime modes, required options, pins, named targets, child affinity, provider-then-account rotation when meters are unknown) and reads its rotation from recorded starts, so it survives a restart. It commits each decision on the run inside its admission permit and a retried command keeps its first route, so it replaces the in-memory `FreshAutoLaunchLedger` from the entry below, which has no reservations left to release. Removed the duplicate `FreshAutoSelector`, the unwired `AutoQuotaAllowance` evaluator with `AccountRouting.usableAllowances`, and the `ProviderWorkflowRequirements` stage model with `@t3tools/shared/providerWorkflow`.
+
 ## 2026-11-30 — A parent chat shows its running child chats
 
 - A chat whose child chats still work (subagents, chats it launched, run forks and work delegated to a linked machine) now shows **↳ N running** in its sidebar row on web and desktop and in the mobile thread list, so a quiet parent no longer looks finished while its children work.
@@ -70,6 +81,14 @@
 - Hovering a waiting chat in the sidebar lists the subagents and tasks it still waits on, up to five with a count of the rest. A failed chat that left work running reads "Failed · N still running".
 - On mobile, long-press a waiting chat in the chat list and choose Show running work to open its background work.
 - The waiting line at the end of a chat lists each subagent and task on its own row, with its own Open and, for subagents, its own Stop; Stop all still stops everything. The mobile background work sheet gets the same per-subagent Stop.
+
+## 2026-11-29 — Maintenance: ACP Registry tar test no longer times out on macOS
+
+- Maintainers: the ACP Registry tar-archive test now reaches its 1 MiB listing with 1,450 files under long nested paths instead of 5,000, and builds the archive with `COPYFILE_DISABLE=1`. On macOS tar otherwise read Mac metadata for each file, and each extra file cost disk time, which pushed the test past its timeout.
+
+## 2026-11-29 — Maintenance: the slot-contention test now runs on macOS
+
+- Maintainers: the `SQLITE_NOTADB` slot test in `scripts/check-changed.test.ts` matched the slot by its unresolved temp path, which never equals the resolved path macOS reports, so it injected no failure there.
 
 ## 2026-11-29 — Landings stop re-checking a commit that failed twice
 

@@ -842,6 +842,12 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         ...snapshot,
         refresh: snapshot.refresh.pipe(Effect.tap(() => controller.refreshMethods ?? Effect.void)),
       },
+      autoCatalogForCwd: (cwd) =>
+        provideAcpManagementServices(
+          checkAcpRegistryProviderStatus({ ...readinessInput, cwd }, (input) =>
+            probeAcpRegistryConfiguration({ ...input, catalogOnly: true }),
+          ),
+        ),
       orchestrationAdapter,
       textGeneration: makeUnsupportedTextGeneration(),
       acpSessionManagement: {

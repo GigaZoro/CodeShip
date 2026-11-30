@@ -67,6 +67,7 @@ import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import { linkedQuotaProof } from "../orchestration-v2/AutoQuotaRouting.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
@@ -99,6 +100,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
+import * as ReviewAssignmentRegistry from "./ReviewAssignmentRegistry.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { resolveRuntimeMode } from "./delegatedTaskModes.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -6992,6 +6994,166 @@ describe("OrchestratorMcpService provider resolution", () => {
   );
 
   it.effect(
+    "previews a quota-aware reviewer under assignment isolation among Claude accounts and leaves the pick to dispatch",
+    () =>
+      Effect.gen(function* () {
+        const claudeInstanceId = ProviderInstanceId.make("claude_work");
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        const codexDriver = ProviderDriverKind.make("codex");
+        const commands: Array<{ readonly modelSelection?: unknown }> = [];
+        const previewed: Array<{ readonly runtimeMode?: unknown; readonly codex: boolean }> = [];
+        let ready = true;
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId,
+          providerInstanceId: claudeInstanceId,
+          model: "claude-opus",
+          status: "running",
+          result: null,
+        };
+        const providers = [
+          providerSnapshot({ instanceId: codexInstanceId, driver: codexDriver, model: "gpt-5.4" }),
+          providerSnapshot({
+            instanceId: claudeInstanceId,
+            driver: claudeDriver,
+            model: "claude-opus",
+            modelCapabilities: {
+              optionDescriptors: [
+                {
+                  id: "effort",
+                  label: "Effort",
+                  type: "select",
+                  options: [{ id: "high", label: "High" }],
+                },
+              ],
+            },
+          }),
+        ];
+        const pick = { instanceId: claudeInstanceId, model: "claude-opus" };
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(commands.length > 0 ? [task] : [])
+                  : childProjection,
+              ),
+            previewQuotaRoute: (request) =>
+              Effect.sync(() => {
+                previewed.push({
+                  runtimeMode: request.runtimeMode,
+                  codex: request.accepts(providers[0]!, {
+                    instanceId: codexInstanceId,
+                    model: "gpt-5.4",
+                  }),
+                });
+                // As AutoQuotaRouting, a profile that lacks a required option is not a route.
+                const offered = (request.requiredOptions ?? []).every(
+                  (option) => option.id === "effort",
+                );
+                return ready && offered
+                  ? {
+                      kind: "ready" as const,
+                      selection: {
+                        ...pick,
+                        ...(request.requiredOptions === undefined
+                          ? {}
+                          : { options: request.requiredOptions }),
+                        autoAccount: true,
+                        quotaAwareAuto: true,
+                      },
+                      driver: claudeDriver,
+                      entitlement: null,
+                      onCredits: false,
+                    }
+                  : { kind: "unknown" as const };
+              }),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command as { readonly modelSelection?: unknown });
+                return {
+                  sequence: 1,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            providerInstances: {
+              [claudeInstanceId]: { driver: claudeDriver },
+              [codexInstanceId]: { driver: codexDriver },
+            },
+            delegatedTaskModelSelections: {
+              review: {
+                instanceId: codexInstanceId,
+                model: "gpt-5.4",
+                autoAccount: true,
+                quotaAwareAuto: true,
+              },
+            },
+          }),
+          providerRegistryLayer(providers),
+          adapterRegistryLayer([codexInstanceId, claudeInstanceId]),
+          Layer.mock(ReviewAssignmentRegistry.ReviewAssignmentRegistry)({
+            isRegistered: () => Effect.succeed(true),
+          }),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const review = (
+            clientRequestId: string,
+            options?: ReadonlyArray<{ readonly id: string; readonly value: string }>,
+          ) =>
+            service.delegateTask(scope, {
+              task: "Review the diff.",
+              role: "review",
+              isolation: { type: "assignment", handle: "assignment-1" },
+              ...(options === undefined ? {} : { target: { options } }),
+              mode: "async",
+              clientRequestId,
+            });
+          yield* review("restricted-ready");
+          const effort = [{ id: "effort", value: "high" }];
+          yield* review("restricted-effort", effort);
+          // Dispatch picks the account in its admission permit, among Claude ones only.
+          const standIn = { instanceId: codexInstanceId, model: "gpt-5.4", quotaAwareAuto: true };
+          assert.deepEqual(
+            commands.map((command) => command.modelSelection),
+            [standIn, { ...standIn, options: effort }],
+          );
+          const badOption = yield* review("restricted-bad-option", [
+            { id: "reasoningEffort", value: "xhigh" },
+          ]).pipe(Effect.flip);
+          assert.equal(badOption.code, "restricted_review_unsupported");
+          assert.include(badOption.message, "that offers the requested options");
+          ready = false;
+          const refused = yield* review("restricted-unknown").pipe(Effect.flip);
+          assert.equal(refused.code, "restricted_review_unsupported");
+          assert.notInclude(refused.message, "requested options");
+          assert.equal(commands.length, 2);
+          assert.deepEqual(
+            previewed.map((entry) => entry.runtimeMode),
+            Array(previewed.length).fill("approval-required"),
+          );
+          assert.isFalse(previewed.some((entry) => entry.codex));
+        }).pipe(
+          Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))),
+          Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+        );
+      }),
+  );
+
+  it.effect(
     "starts a role set to Auto where Auto mode starts, and on its saved model while Auto is off",
     () =>
       Effect.gen(function* () {
@@ -7092,6 +7254,90 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
+  it.effect.each([
+    { parent: "has no Auto route", owner: false, quotaAware: false },
+    { parent: "is on a later turn of a quota-aware Auto thread", owner: true, quotaAware: true },
+  ])(
+    "a review from a parent that $parent runs quota-aware Auto: $quotaAware",
+    ({ owner, quotaAware }) =>
+      Effect.gen(function* () {
+        const commands: Array<{ readonly modelSelection?: ModelSelection }> = [];
+        const parentSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId,
+          providerInstanceId: codexInstanceId,
+          model: "gpt-5.4",
+          status: "running",
+          result: null,
+        };
+        const parent = (subagents: ReadonlyArray<unknown>) => {
+          const projection = parentProjection(subagents, parentSelection);
+          // Only the run that started the thread carries its route; later turns name its owner.
+          return {
+            ...projection,
+            thread: {
+              ...projection.thread,
+              ...(owner ? { autoRouteOwnerRunId: RunId.make("run:mcp-parent:first") } : {}),
+            },
+          } as OrchestrationV2ThreadProjection;
+        };
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parent(commands.length > 0 ? [task] : [])
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command as { readonly modelSelection?: ModelSelection });
+                return {
+                  sequence: 1,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            providerInstances: { [codexInstanceId]: { driver: ProviderDriverKind.make("codex") } },
+          }),
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              model: "gpt-5.4",
+            }),
+          ]),
+          adapterRegistryLayer([codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(scope, {
+            task: "Review the diff.",
+            role: "review",
+            mode: "async",
+            clientRequestId: "later-turn-review",
+          });
+          assert.strictEqual(commands[0]?.modelSelection?.quotaAwareAuto === true, quotaAware);
+        }).pipe(
+          Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))),
+          Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+        );
+      }),
+  );
+
   it.effect(
     "applies capabilityTier, minTier, excludeVendorFamily, graceful degradation, and concrete target bypass in delegateTask",
     () =>
@@ -7100,6 +7346,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const commands: Array<{
           readonly modelSelection?: unknown;
           readonly degradedReason?: unknown;
+          readonly routingConstraints?: unknown;
         }> = [];
         const claudeModels: ServerProvider["models"] = [
           {
@@ -7354,11 +7601,31 @@ describe("OrchestratorMcpService provider resolution", () => {
             model: "claude-opus-5-5",
           });
         }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))));
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const routing = { excludeVendorFamily: "anthropic" };
+          yield* service.delegateTask(scope, {
+            task: "Review the authentication change.",
+            auto: true,
+            routing,
+            mode: "async",
+            clientRequestId: "routing-quota-aware",
+          });
+          const quotaAware = commands.at(-1);
+          assert.strictEqual(
+            (quotaAware?.modelSelection as ModelSelection | undefined)?.quotaAwareAuto,
+            true,
+          );
+          assert.deepEqual(quotaAware?.routingConstraints, routing);
+        }).pipe(
+          Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))),
+          Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+        );
       }),
   );
 
   it.effect(
-    "AB#7422: prefers another eligible provider for generic Auto review (Neon, Opus, Astra, and 4th driver), falls back to same provider, preserves explicit/role/skill targets, and refuses recursive review",
+    "AB#7422: a review keeps explicit and configured role targets, and a review subagent cannot delegate another review",
     () =>
       Effect.gen(function* () {
         const antigravityId = ProviderInstanceId.make("antigravity_neon");
@@ -7387,9 +7654,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                   })),
                 },
         });
-        let limitPeers = false;
-        let onlyLimitedPeer = false;
-        let activeParentSelection: ModelSelection = {
+        const activeParentSelection: ModelSelection = {
           instanceId: antigravityId,
           model: "gemini-4-neon",
           autoAccount: true,
@@ -7398,19 +7663,6 @@ describe("OrchestratorMcpService provider resolution", () => {
         let callerIsReviewSubagent = false;
 
         const buildProviders = (): ReadonlyArray<ServerProvider> => {
-          const limited = {
-            checkedAt: "2026-11-30T00:00:00.000Z",
-            usageAllowed: false,
-            windows: [
-              {
-                id: "weekly",
-                kind: "weekly" as const,
-                label: "Weekly",
-                usedPercent: 100,
-                resetsAt: "2026-12-01T00:00:00.000Z",
-              },
-            ],
-          };
           const available = {
             checkedAt: "2026-11-30T00:00:00.000Z",
             usageAllowed: true,
@@ -7451,7 +7703,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 ]),
               ],
               auth: { status: "authenticated", funding: "included" },
-              usageLimits: limitPeers || onlyLimitedPeer ? limited : available,
+              usageLimits: available,
             },
             {
               ...providerSnapshot({
@@ -7469,7 +7721,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 ]),
               ],
               auth: { status: "authenticated", funding: "included" },
-              usageLimits: limitPeers || onlyLimitedPeer ? limited : available,
+              usageLimits: available,
             },
             {
               ...providerSnapshot({
@@ -7480,7 +7732,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               // Limited-capability 4th driver: no effort/reasoning options, still eligible for general review.
               models: [makeModel("cursor-basic-1", "Cursor Basic 1")],
               auth: { status: "authenticated", funding: "included" },
-              usageLimits: limitPeers ? limited : available,
+              usageLimits: available,
             },
           ];
         };
@@ -7623,68 +7875,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
 
-          // 1. Generic Auto review from Neon prefers another eligible provider (not antigravity).
-          const neonReview = yield* service.delegateTask(scope, {
-            task: "Review the diff.",
-            role: "review",
-            mode: "async",
-            clientRequestId: "ab7422-neon-review",
-          });
-          assert.notEqual(neonReview.providerInstanceId, antigravityId);
-
-          // 2. Generic Auto review from Opus prefers another eligible provider (not claudeAgent).
-          activeParentSelection = {
-            instanceId: claudeId,
-            model: "claude-opus-4-6",
-            autoAccount: true,
-          };
-          const opusReview = yield* service.delegateTask(scope, {
-            task: "Review the diff.",
-            role: "review",
-            mode: "async",
-            clientRequestId: "ab7422-opus-review",
-          });
-          assert.notEqual(opusReview.providerInstanceId, claudeId);
-
-          // 3. Limited-capability 4th driver is eligible when primary peers are limited.
-          activeParentSelection = {
-            instanceId: antigravityId,
-            model: "gemini-4-neon",
-            autoAccount: true,
-          };
-          onlyLimitedPeer = true;
-          const fourthDriverReview = yield* service.delegateTask(scope, {
-            task: "Review the diff.",
-            role: "review",
-            mode: "async",
-            clientRequestId: "ab7422-fourth-driver-review",
-          });
-          assert.equal(fourthDriverReview.providerInstanceId, customId);
-          assert.equal(fourthDriverReview.model, "cursor-basic-1");
-
-          // 4. Skill effort option restricts selection to accounts that support that option.
-          onlyLimitedPeer = false;
-          const skillEffortReview = yield* service.delegateTask(scope, {
-            task: "Deep review with high effort.",
-            role: "review",
-            target: yield* decodeTarget({ options: { effort: "high" } }),
-            mode: "async",
-            clientRequestId: "ab7422-skill-effort",
-          });
-          assert.equal(skillEffortReview.providerInstanceId, claudeId);
-
-          // 5. Same-provider fallback when all peer providers are exhausted.
-          limitPeers = true;
-          const fallbackReview = yield* service.delegateTask(scope, {
-            task: "Review the diff.",
-            role: "review",
-            mode: "async",
-            clientRequestId: "ab7422-same-provider-fallback",
-          });
-          assert.equal(fallbackReview.providerInstanceId, antigravityId);
-          limitPeers = false;
-
-          // 6. Explicit reviewer target overrides cross-provider Auto preference.
+          // 1. An explicit reviewer target is binding.
           const explicitReview = yield* service.delegateTask(scope, {
             task: "Review explicitly on Neon.",
             role: "review",
@@ -7697,7 +7888,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
           assert.equal(explicitReview.providerInstanceId, antigravityId);
 
-          // 7. Configured role target overrides generic cross-provider preference.
+          // 2. A configured role target is binding.
           roleReviewSelection = {
             instanceId: antigravityId,
             model: "gemini-4-neon",
@@ -7711,7 +7902,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.equal(configuredRoleReview.providerInstanceId, antigravityId);
           roleReviewSelection = undefined;
 
-          // 8. Non-recursive review: a review subagent cannot delegate another review.
+          // 3. A review subagent cannot delegate another review.
           callerIsReviewSubagent = true;
           const recursiveError = yield* service
             .delegateTask(scope, {
@@ -7863,12 +8054,25 @@ describe("OrchestratorMcpService provider resolution", () => {
     Effect.gen(function* () {
       const claudeInstanceId = ProviderInstanceId.make("claude_work");
       const created: Array<ModelSelection> = [];
+      let routeReady = true;
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+          previewQuotaRoute: () =>
+            Effect.succeed(
+              routeReady
+                ? {
+                    kind: "ready" as const,
+                    selection: { instanceId: claudeInstanceId, model: "claude-opus" },
+                    driver: ProviderDriverKind.make("claudeAgent"),
+                    entitlement: null,
+                    onCredits: false,
+                  }
+                : { kind: "unknown" as const },
+            ),
           getThreadRecords: (threadId) =>
             Effect.succeed(
               threadId === parentThreadId
@@ -7939,6 +8143,130 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.include(off.message, "Auto mode is off");
         assert.equal(created.length, 2);
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))));
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({ autoModeProvider: null });
+        const options = [{ id: "reasoningEffort", value: "xhigh" }];
+        yield* service.createThreads(scope, {
+          threads: [{ title: "Quota-aware Auto", auto: true, target: { options } }],
+          clientRequestId: "fresh-canary",
+        });
+        assert.strictEqual(created.at(-1)?.quotaAwareAuto, true);
+        assert.deepEqual(created.at(-1)?.options, options);
+        routeReady = false;
+        const count = created.length;
+        const unroutable = yield* service
+          .createThreads(scope, { threads: [{ auto: true }], clientRequestId: "no-route" })
+          .pipe(Effect.flip);
+        assert.equal(unroutable.code, "auto_mode_unavailable");
+        assert.include(unroutable.message, "The thread was not created.");
+        assert.equal(created.length, count);
+      }).pipe(
+        Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))),
+        Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+      );
+    }),
+  );
+
+  it.effect("keeps a quota-aware role at a linked destination for the quota router", () =>
+    Effect.gen(function* () {
+      const codexDriver = ProviderDriverKind.make("codex");
+      const review = {
+        instanceId: ProviderInstanceId.make("codex_placeholder"),
+        model: "gpt-5.4",
+        autoAccount: true,
+        quotaAwareAuto: true,
+      };
+      const resolve = (input: {
+        readonly quotaAware: boolean;
+        readonly auto?: false;
+        readonly explicitOptions?: ReadonlyArray<{ readonly id: string; readonly value: string }>;
+        readonly configured?: ModelSelection;
+      }) =>
+        OrchestratorMcpService.resolveLinkedDelegatedTaskModel({
+          role: "review",
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: { [codexInstanceId]: { driver: codexDriver } },
+            autoModeProvider: codexDriver,
+            delegatedTaskModelSelections: { review: input.configured ?? review },
+          },
+          projectId,
+          providers: [
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: codexDriver,
+              model: "gpt-5.4",
+            }),
+          ],
+          adapterIds: [codexInstanceId],
+          quotaAware: input.quotaAware,
+          ...(input.auto === undefined ? {} : { auto: input.auto }),
+          ...(input.explicitOptions === undefined
+            ? {}
+            : { explicitOptions: input.explicitOptions }),
+        });
+      const options = [{ id: "reasoningEffort", value: "xhigh" }];
+      assert.deepEqual(yield* resolve({ quotaAware: true }), review);
+      assert.deepEqual(yield* resolve({ quotaAware: true, explicitOptions: options }), {
+        ...review,
+        options,
+      });
+      assert.isUndefined(yield* resolve({ quotaAware: true, auto: false }));
+      assert.isUndefined(yield* resolve({ quotaAware: false }));
+      // A role saved before quota-aware Auto rides it once the rollout is on, as delegate_task does.
+      const older = { instanceId: codexInstanceId, model: "gpt-5.4", autoAccount: true };
+      assert.isTrue(
+        (yield* resolve({ quotaAware: true, configured: older }))?.quotaAwareAuto === true,
+      );
+      assert.notStrictEqual(
+        (yield* resolve({ quotaAware: false, configured: older }))?.quotaAwareAuto,
+        true,
+      );
+    }),
+  );
+
+  it.effect("launches a linked Auto profile only while its accepted allowance still holds", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:linked-launch");
+      const codexDriver = ProviderDriverKind.make("codex");
+      const profile = { instanceId: codexInstanceId, model: "gpt-5.4", quotaAwareAuto: true };
+      const receipt = { entitlement: "verified-workspace", onCredits: false } as const;
+      const launcher = ThreadId.make("thread:linked-launcher");
+      const requesters: Array<ThreadId | undefined> = [];
+      const launch = (proof: string, launchedThread: ThreadId | null = threadId) =>
+        OrchestratorMcpService.requireAccountWithRoom(
+          {
+            selection: { ...profile, quotaBinding: { driver: codexDriver, proof } },
+            projectId,
+            requesterThreadId: launcher,
+            ...(launchedThread === null ? {} : { threadId: launchedThread }),
+          },
+          Option.none(),
+          (request) =>
+            Effect.sync(() => requesters.push(request.requesterThreadId)).pipe(
+              Effect.as({
+                kind: "ready" as const,
+                selection: profile,
+                driver: codexDriver,
+                ...receipt,
+              }),
+            ),
+        );
+      const proof = linkedQuotaProof(projectId, threadId, receipt);
+      yield* launch(proof);
+      const otherPayer = linkedQuotaProof(projectId, threadId, {
+        entitlement: "previous-workspace",
+        onCredits: false,
+      });
+      for (const refused of [launch(otherPayer), launch(proof, null)]) {
+        const error = yield* refused.pipe(Effect.flip);
+        assert.strictEqual(error.code, "auto_mode_unavailable");
+        assert.include(error.message, "The thread was not created.");
+      }
+      // The launched thread routes as itself; only a launch with no thread of its own asks as the launcher.
+      assert.deepEqual(requesters, [threadId, threadId, launcher]);
     }),
   );
 
@@ -8029,6 +8357,35 @@ describe("OrchestratorMcpService thread lookup", () => {
         assert.include(error.message, `mcp:${bareId}`);
       }
       assert.equal(sends, 0);
+    }),
+  );
+
+  it.effect("refuses a send Auto has no route for as auto_mode_unavailable", () =>
+    Effect.gen(function* () {
+      const sent = yield* Ref.make(0);
+      const error = yield* Effect.gen(function* () {
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* mcp
+          .sendToThread(client, { threadId: launched.id, message: "hello" })
+          .pipe(Effect.flip);
+      }).pipe(
+        Effect.provide(
+          service([launched], sent, {
+            getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(launched)),
+            sendToThread: (command) =>
+              Effect.fail(
+                new Orchestrator.OrchestratorAutoRouteUnavailableError({
+                  commandId: command.commandId,
+                  detail: "No eligible route.",
+                }),
+              ),
+          }),
+        ),
+      );
+      assert.deepEqual(
+        [error.code, error.message],
+        ["auto_mode_unavailable", "No eligible route."],
+      );
     }),
   );
 

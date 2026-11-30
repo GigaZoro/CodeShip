@@ -6,11 +6,49 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   autoCoordinatorInstructions,
+  activeAutoCoordinatorBlock,
   autoModePromptBlock,
   t3AcpPromptWithInstructions,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
+
+it("keeps distinct provider targets and their required options in a short coordination brief", () => {
+  const peers = [
+    ...Array.from({ length: 10 }, (_, n) => ({
+      driver: ProviderDriverKind.make("pi"),
+      providerInstanceId: `pi-${n}`,
+      model: "shared-name",
+    })),
+    {
+      driver: ProviderDriverKind.make("future"),
+      providerInstanceId: "other",
+      model: "shared-name",
+      options: [{ id: "nativeEffort", value: "max" }],
+    },
+  ];
+  const brief = autoCoordinatorInstructions({
+    driver: ProviderDriverKind.make("antigravity"),
+    model: "neon",
+    primary: null,
+    models: [],
+    quotaPeers: peers,
+  })!;
+  const targets = brief
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map(
+      (line: string) =>
+        JSON.parse(line) as { providerInstanceId: string; options?: Record<string, string> },
+    );
+  expect(targets).toHaveLength(8);
+  expect(targets.slice(0, 2)).toEqual([
+    { providerInstanceId: "pi-0", model: "shared-name" },
+    { providerInstanceId: "other", model: "shared-name", options: { nativeEffort: "max" } },
+  ]);
+  expect(activeAutoCoordinatorBlock(brief, false)).toBeUndefined();
+  expect(activeAutoCoordinatorBlock(brief, true)).toContain("delegate_task");
+});
 
 it("sends a command the agent waits on to t3_command_run, which outlives a restart", () => {
   const section = T3_CODE_ORCHESTRATION_INSTRUCTIONS.split("### Background work you wait on")[1];

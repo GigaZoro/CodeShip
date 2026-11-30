@@ -173,7 +173,7 @@ import {
 } from "@t3tools/contracts";
 import { withAutoAccount } from "@t3tools/shared/model";
 import { resolvePastedPath } from "@t3tools/shared/path";
-import { autoModePick } from "@t3tools/shared/serverSettings";
+import { isAutoModePickSelected, autoModePick } from "@t3tools/shared/serverSettings";
 import { useManagedPolicy } from "~/state/managedPolicy";
 import { ManagedNotice } from "../ManagedPolicy";
 import { readEnvironmentScope } from "~/state/session";
@@ -3013,7 +3013,10 @@ function ScheduledTaskEditorForm({
     });
   const ownSelection =
     draftSelection &&
-    instanceEntries.some((entry) => entry.instanceId === draftSelection.instanceId && entry.enabled)
+    (draftSelection.quotaAwareAuto === true ||
+      instanceEntries.some(
+        (entry) => entry.instanceId === draftSelection.instanceId && entry.enabled,
+      ))
       ? draftSelection
       : defaultSelection;
   const activeSelection = followsDefaultModel ? defaultSelection : ownSelection;
@@ -3027,6 +3030,7 @@ function ScheduledTaskEditorForm({
       ? activeSelection
       : draft.baseModelSelection;
   const autoPick = autoModePick({
+    quotaAwareAuto: targetCapabilities?.quotaAwareAuto === true,
     settings,
     accounts: providers,
     projectId: selectedProject?.id ?? null,
@@ -3920,7 +3924,7 @@ function ScheduledTaskEditorForm({
                 }
                 auto={{
                   pick: autoPick,
-                  checked: chosenSelection?.autoAccount === true,
+                  checked: isAutoModePickSelected(chosenSelection, autoPick),
                   onSelect: () => {
                     if (autoPick === null) return;
                     setDraft((current) => ({

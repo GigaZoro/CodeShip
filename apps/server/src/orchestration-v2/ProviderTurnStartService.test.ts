@@ -99,6 +99,7 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { AutoQuotaRouting, QuotaRouteUnavailable } from "./AutoQuotaRouting.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { withInlineContext } from "./ContextHandoffDelivery.ts";
 import {
@@ -422,6 +423,7 @@ function makeLocalCommandHarness(input: {
   readonly openFailure?: unknown;
   readonly skillFailure?: ProviderSkills.ProviderSkillInvocationError;
   readonly ensureThreadFailure?: unknown;
+  readonly retryAuto?: AutoQuotaRouting["Service"]["select"];
   readonly historyReadFailureAfterFallback?: unknown;
   readonly resumeThread?: () => Effect.Effect<never>;
   readonly hostLoadPerCpu?: number;
@@ -1011,7 +1013,9 @@ function makeLocalCommandHarness(input: {
             driver: providerThread.driver,
             providerSession,
             ensureThread: () => Effect.succeed(providerThread),
-            resumeThread: () => Effect.succeed(providerThread),
+            resumeThread: (
+              input: Parameters<ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"]>[0],
+            ) => Effect.succeed(input.providerThread),
             startTurn,
           } as never)
         : input.interruptOpen === true
@@ -1244,6 +1248,12 @@ function makeLocalCommandHarness(input: {
         Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
           list: () => Effect.succeed([ProviderInstanceId.make("claude_work")]),
         }),
+        input.retryAuto === undefined
+          ? Layer.empty
+          : Layer.mock(AutoQuotaRouting)({
+              select: input.retryAuto,
+              withAdmission: (effect) => effect,
+            }),
         input.creditRefusal === undefined
           ? Layer.empty
           : Layer.mock(AccountRouting.AccountRouting)({
@@ -4010,6 +4020,116 @@ effectIt.effect.each([
           },
         },
       ]);
+    }),
+);
+
+effectIt.effect.each(["owned", "restored", "pinned"] as const)(
+  "prepares a subsequent %s turn from the durable thread owner",
+  (kind) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({ text: "Next question", nativeTurn: true });
+      const projection = harness.projection();
+      const current = projection.runs.at(-1)!;
+      const owner = {
+        ...current,
+        id: RunId.make("original-auto-owner"),
+        ordinal: current.ordinal - 1,
+        status: "completed" as const,
+        autoRoute: {
+          version: 1 as const,
+          selection: current.modelSelection,
+          driver: ProviderDriverKind.make("codex"),
+          entitlement: null,
+          workClass: "interactive" as const,
+          decidedAt: "2026-11-01T00:00:00Z",
+          reason: "only_available" as const,
+          alternative: null,
+          observedAt: null,
+          resetsAt: null,
+          inventory: "unknown" as const,
+        },
+      };
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          ...(kind === "pinned" ? {} : { autoRouteOwnerRunId: owner.id }),
+        },
+        providerThreads: projection.providerThreads.map((thread) =>
+          kind === "restored"
+            ? {
+                ...thread,
+                nativeThreadRef: {
+                  driver: thread.driver,
+                  nativeId: "restored",
+                  strength: "strong",
+                },
+              }
+            : thread,
+        ),
+        runs: [owner, current],
+      });
+      yield* harness.start;
+      const sent = harness.startTurn.mock.calls[0]![0];
+      expect(sent.expectedExecutionProfile).toEqual(
+        kind === "pinned"
+          ? undefined
+          : {
+              ...current.modelSelection,
+              options: [],
+            },
+      );
+      expect(sent.verifyAutoFunding !== undefined).toBe(kind !== "pinned");
+      if (kind === "restored")
+        expect(sent.providerThread.nativeThreadRef?.nativeId).toBe("restored");
+    }),
+);
+
+effectIt.effect.each([
+  { step: "open", known: true, tag: "CursorModelUnavailableError" },
+  { step: "load", known: true, tag: "CursorModelUnavailableError" },
+  { step: "open", known: true, tag: "ProviderOptionSelectionError" },
+  { step: "open", known: false, tag: undefined },
+])(
+  "records a native $step initialization refusal only when the provider identifies it ($tag)",
+  (row) =>
+    Effect.gen(function* () {
+      const local = row.tag ? { _tag: row.tag } : new Error("transport disconnected");
+      const retryAuto = vi.fn(() =>
+        Effect.fail(new QuotaRouteUnavailable({ message: "No alternative" })),
+      );
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        retryAuto,
+        ...(row.step === "open" ? { openFailure: local } : { ensureThreadFailure: local }),
+      });
+      const projection = harness.projection();
+      const run = projection.runs.at(-1)!;
+      const decision = {
+        version: 1 as const,
+        driver: ProviderDriverKind.make("codex"),
+        selection: run.modelSelection,
+        entitlement: null,
+        workClass: "interactive" as const,
+        decidedAt: "2026-11-01T00:00:00Z",
+        reason: "only_available" as const,
+        alternative: null,
+        observedAt: null,
+        resetsAt: null,
+        inventory: "unknown" as const,
+      };
+      harness.setProjection({
+        ...projection,
+        runs: projection.runs.map((current) =>
+          current.id === run.id ? { ...current, autoRoute: decision } : current,
+        ),
+      });
+      yield* harness.start;
+      expect(retryAuto).toHaveBeenCalledTimes(row.known ? 1 : 0);
+      expect(harness.projection().runs.at(-1)?.autoRouteRefusals).toEqual(
+        row.known ? [decision] : undefined,
+      );
+      expect(harness.startTurn).not.toHaveBeenCalled();
     }),
 );
 

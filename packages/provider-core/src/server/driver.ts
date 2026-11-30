@@ -79,14 +79,19 @@ export interface ProviderInstance {
   readonly snapshot: ManagedServerProvider;
   /** Set by the registry from its driver's `privateAccountHomes`; clients read it on the snapshot. */
   readonly sharesAddedAccounts?: boolean;
+  /** Workspace-funded Auto turns also verify the payer on their active native session. */
   readonly fundingForWorkspace?: (input: {
     readonly cwd: string;
     readonly model: string;
     readonly provider: ServerProvider;
   }) => Effect.Effect<NonNullable<ServerProvider["auth"]["funding"]>>;
+  /** Confirms the active credential itself owns this fingerprint, independently of cached quota telemetry. */
+  readonly confirmCredentialOwner?: (fingerprint: string) => Effect.Effect<boolean>;
   readonly snapshotForCwd?: (
     cwd: string,
   ) => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>;
+  /** A private catalog from a session opened in this cwd, used only for quota-aware admission. */
+  readonly autoCatalogForCwd?: ProviderInstance["snapshotForCwd"];
   readonly refreshModels?: () => Effect.Effect<void, ProviderDriverError>;
   readonly invalidateCaches?: Effect.Effect<void>;
   /**

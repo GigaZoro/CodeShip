@@ -145,7 +145,12 @@ export function modelPicksEqual(left: ModelSelection, right: ModelSelection): bo
 
 /** `selection` with the server picking its account, or pinned to the account it names. */
 export function withAutoAccount(selection: ModelSelection, autoAccount: boolean): ModelSelection {
-  const { autoAccount: _autoAccount, quotaAwareAuto: _quotaAwareAuto, ...pinned } = selection;
+  const {
+    autoAccount: _autoAccount,
+    quotaAwareAuto: _quotaAwareAuto,
+    quotaBinding: _quotaBinding,
+    ...pinned
+  } = selection;
   return autoAccount ? { ...pinned, autoAccount: true } : pinned;
 }
 

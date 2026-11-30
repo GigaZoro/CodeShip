@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts";
 import {
   autoModePick,
+  isAutoModePickSelected,
   effectiveAutoModeModelFor,
   resolveAutoModelSelection,
   supportsAutoCoordinator,
@@ -64,6 +65,7 @@ interface MachineModels {
   readonly readOnly: boolean;
   readonly supportsAccountFailover: boolean;
   readonly supportsAutoMode: boolean;
+  readonly supportsQuotaAwareAuto: boolean;
   readonly supportsDelegatedTaskModels: boolean;
 }
 
@@ -72,7 +74,7 @@ const MachineModelsContext = createContext<MachineModels | null>(null);
 
 function useCapability(
   environmentId: EnvironmentId,
-  key: "usageLimitAccountFailover" | "autoMode" | "delegatedTaskModels",
+  key: "usageLimitAccountFailover" | "autoMode" | "quotaAwareAuto" | "delegatedTaskModels",
 ) {
   return useAtomValue(
     serverEnvironment.configValueAtom(environmentId),
@@ -98,6 +100,7 @@ function ConnectedMachineModels({
     readOnly: !canWriteSettings,
     supportsAccountFailover: useCapability(environmentId, "usageLimitAccountFailover"),
     supportsAutoMode: useCapability(environmentId, "autoMode"),
+    supportsQuotaAwareAuto: useCapability(environmentId, "quotaAwareAuto"),
     supportsDelegatedTaskModels: useCapability(environmentId, "delegatedTaskModels"),
   };
   return <MachineModelsContext value={value}>{children}</MachineModelsContext>;
@@ -176,7 +179,12 @@ function MachineModelControl({
   const fallbackEntry = entries.find(isProviderInstancePickerReady);
   const autoPick = autoModeModel
     ? null
-    : autoModePick({ settings, accounts: providers, projectId: null });
+    : autoModePick({
+        settings,
+        accounts: providers,
+        projectId: null,
+        quotaAwareAuto: machine.supportsQuotaAwareAuto,
+      });
   const resolved =
     selection &&
     resolveAutoModelSelection({
@@ -211,7 +219,7 @@ function MachineModelControl({
       {...(autoModeModel
         ? {}
         : {
-            auto: { pick: autoPick, checked: selection?.autoAccount === true && autoPick !== null },
+            auto: { pick: autoPick, checked: isAutoModePickSelected(selection, autoPick) },
           })}
       onChange={onChange}
     />
@@ -222,6 +230,16 @@ function MachineModelControl({
 export function AutoModeModelRow() {
   const machine = use(MachineModelsContext);
   const updateSettings = useUpdateEnvironmentSettings(machine?.environmentId ?? null);
+  if (machine?.supportsQuotaAwareAuto)
+    return (
+      <SettingsRow
+        {...searchableSetting("auto-mode")}
+        title={t("Auto")}
+        description={t(
+          "Auto chooses a provider when work starts, using available allowance and reset times.",
+        )}
+      />
+    );
   if (!machine || !machine.supportsAccountFailover || !machine.supportsAutoMode) return null;
   const { settings, providers, readOnly } = machine;
   const groups = accountGroups(settings.providerInstanceFailoverOrder, providers);

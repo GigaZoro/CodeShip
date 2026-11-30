@@ -170,11 +170,13 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   const showInstanceBadge =
     activeEntry !== null && shouldShowInstanceBadge(activeEntry, props.instanceEntries);
   const autoMode = useAtomValue(serverEnvironment.configValueAtom(props.environmentId), (config) =>
-    config?.environment.capabilities.autoMode !== true
-      ? "unsupported"
-      : activeAutoModeProvider(config.settings) === null
-        ? "off"
-        : "on",
+    config?.environment.capabilities.quotaAwareAuto === true
+      ? "quota"
+      : config?.environment.capabilities.autoMode !== true
+        ? "unsupported"
+        : activeAutoModeProvider(config.settings) === null
+          ? "off"
+          : "on",
   );
   const switchesAccounts = useAtomValue(
     serverEnvironment.configValueAtom(props.environmentId),
@@ -186,16 +188,26 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     ? props.instanceEntries.find((entry) => entry.instanceId === autoPick.instanceId)
     : undefined;
   const auto =
-    props.auto && autoPick && autoEntry
+    props.auto && autoPick?.quotaAwareAuto === true && autoMode === "quota"
       ? {
           checked: props.auto.checked,
           onSelect: props.auto.onSelect,
-          detail: describeModelPick(autoPick, autoEntry.models),
-          providerName: PROVIDER_DISPLAY_NAMES[autoEntry.driverKind] ?? autoEntry.driverKind,
-          coordinates: supportsAutoCoordinator(autoEntry.driverKind),
-          switchesAccounts,
+          quotaAware: true,
+          detail: t("Choose a provider automatically"),
+          providerName: "",
+          coordinates: false,
+          switchesAccounts: false,
         }
-      : null;
+      : props.auto && autoPick && autoEntry && !autoPick.quotaAwareAuto
+        ? {
+            checked: props.auto.checked,
+            onSelect: props.auto.onSelect,
+            detail: describeModelPick(autoPick, autoEntry.models),
+            providerName: PROVIDER_DISPLAY_NAMES[autoEntry.driverKind] ?? autoEntry.driverKind,
+            coordinates: supportsAutoCoordinator(autoEntry.driverKind),
+            switchesAccounts,
+          }
+        : null;
   // Off, the Auto tab stays where Auto could run here, so the picker shows how to turn it on.
   const autoSetup =
     offersAuto &&
@@ -283,7 +295,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     : undefined;
   const triggerTooltipContent = [
     autoLabel,
-    props.triggerLabel ?? allModelNames ?? triggerLabel,
+    auto?.checked && auto.quotaAware ? null : (props.triggerLabel ?? allModelNames ?? triggerLabel),
     props.triggerDetail,
     shortcutLabel,
   ]
@@ -377,7 +389,10 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           <ComposerControl
             ref={triggerRef}
             aria-label={[
-              props.triggerAriaLabel ?? props.triggerLabel ?? allModelNames ?? triggerLabel,
+              props.triggerAriaLabel ??
+                (auto?.checked && auto.quotaAware
+                  ? null
+                  : (props.triggerLabel ?? allModelNames ?? triggerLabel)),
               autoLabel,
               props.triggerDetail,
             ]
@@ -439,7 +454,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                 </span>
               ) : null}
             </span>
-          ) : activeEntry && props.triggerLabel === undefined ? (
+          ) : activeEntry &&
+            props.triggerLabel === undefined &&
+            !(auto?.checked && auto.quotaAware) ? (
             // Narrow compacted composers hide the provider icon before truncating the name.
             <span data-chat-provider-model-picker-icon className="contents">
               <ProviderInstanceIcon
@@ -468,7 +485,10 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             </Tooltip>
           )}
           {props.triggerSuffix}
-          {selectedModel?.isUnavailable && !selectedEntries && props.triggerLabel === undefined ? (
+          {selectedModel?.isUnavailable &&
+          !(auto?.checked && auto.quotaAware) &&
+          !selectedEntries &&
+          props.triggerLabel === undefined ? (
             <Badge variant="outline" size="sm">
               {t("Unavailable")}
             </Badge>

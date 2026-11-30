@@ -141,6 +141,13 @@ describe("pending context handoff", () => {
   );
 
   it("appears on selection, updates the destination, and disappears on returning", () => {
+    expect(
+      resolvePendingHandoff(
+        projection,
+        { instanceId: to, model: "placeholder", quotaAwareAuto: true },
+        [],
+      ),
+    ).toBeNull();
     expect(resolvePendingHandoff(projection, { instanceId: to, model: "first" }, [])).toEqual({
       from: [{ instanceId: from, model: "source" }],
       to: { instanceId: to, model: "first" },

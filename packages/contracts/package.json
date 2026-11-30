@@ -239,6 +239,10 @@
       "types": "./src/providerUsageLimits.ts",
       "import": "./src/providerUsageLimits.ts"
     },
+    "./providerWorkflow": {
+      "types": "./src/providerWorkflow.ts",
+      "import": "./src/providerWorkflow.ts"
+    },
     "./pullRequest": {
       "types": "./src/pullRequest.ts",
       "import": "./src/pullRequest.ts"
@@ -382,10 +386,6 @@
     "./wsMethods": {
       "types": "./src/wsMethods.ts",
       "import": "./src/wsMethods.ts"
-    },
-    "./providerWorkflow": {
-      "types": "./src/providerWorkflow.ts",
-      "import": "./src/providerWorkflow.ts"
     }
   },
   "scripts": {

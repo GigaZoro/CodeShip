@@ -189,15 +189,31 @@ export const recordCreditBalances = Effect.fn("PrepaidCreditSpend.record")(funct
   }
 });
 
-/** Credits counted against each allowed account; an account absent has no balance read yet. */
+/** A preview counts a cached decline against the last durable balance without changing its baseline. */
 export const readCreditSpend = Effect.fn("PrepaidCreditSpend.read")(function* (
   sql: SqlClient.SqlClient,
+  preview?: ReadonlyArray<ServerProvider>,
 ) {
   const rows = yield* sql<{
     readonly instance_id: string;
+    readonly account_key: string | null;
+    readonly last_balance: number;
     readonly spent_credits: number;
-  }>`SELECT instance_id, spent_credits FROM prepaid_credit_spend`;
-  return new Map<ProviderInstanceId, number>(
-    rows.map((row) => [ProviderInstanceId.make(row.instance_id), row.spent_credits]),
-  ) as ReadonlyMap<ProviderInstanceId, number>;
+  }>`SELECT instance_id, account_key, last_balance, spent_credits FROM prepaid_credit_spend`;
+  const observed = preview && new Map(preview.map((provider) => [provider.instanceId, provider]));
+  const spend = new Map<ProviderInstanceId, number>();
+  for (const row of rows) {
+    const id = ProviderInstanceId.make(row.instance_id);
+    let total = row.spent_credits;
+    if (observed) {
+      const provider = observed.get(id);
+      if (!provider || provider.usageLimits?.unavailable) continue;
+      if ((provider.usageLimits?.accountKey ?? null) !== row.account_key) continue;
+      const balance = countableBalance(provider);
+      if (balance === null) continue;
+      total += Math.max(0, row.last_balance - balance);
+    }
+    spend.set(id, total);
+  }
+  return spend as ReadonlyMap<ProviderInstanceId, number>;
 });

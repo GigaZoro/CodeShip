@@ -107,10 +107,22 @@ const config = {
   environment: { capabilities: { autoMode: true } },
   settings: { ...DEFAULT_SERVER_SETTINGS, autoModeProvider: driver },
 };
-function Controls(overrides: Partial<ComponentProps<typeof ComposerControlsBar>>) {
+function Controls({
+  quotaAware = false,
+  ...overrides
+}: Partial<ComponentProps<typeof ComposerControlsBar>> & { quotaAware?: boolean }) {
   const [open, setOpen] = useState(false);
   return (
-    <RegistryProvider initialValues={[[serverEnvironment.configValueAtom(environmentId), config]]}>
+    <RegistryProvider
+      initialValues={[
+        [
+          serverEnvironment.configValueAtom(environmentId),
+          quotaAware
+            ? { ...config, environment: { capabilities: { quotaAwareAuto: true } } }
+            : config,
+        ],
+      ]}
+    >
       <ComposerControlsBar
         environmentId={environmentId}
         routeKind="server"
@@ -218,6 +230,32 @@ it("keeps Auto's displayed model and effort in sync with its settings instead of
   await expect
     .element(page.getByRole("radio", { name: "Medium" }))
     .toHaveAttribute("aria-checked", "true");
+
+  const placeholder = {
+    instanceId: ProviderInstanceId.make("missing"),
+    model: "not-loaded",
+    quotaAwareAuto: true,
+  };
+  await screen.rerender(
+    <Controls
+      key="fresh-auto"
+      quotaAware
+      providerCatalogPending
+      selectedModelSelection={placeholder}
+      autoPick={placeholder}
+      selectedModel={placeholder.model}
+      providerInstanceEntries={[]}
+      selectedProviderModels={[]}
+      modelOptionsByInstance={new Map()}
+      lockedProvider={null}
+    />,
+  );
+  const destination = screen.getByRole("button", { name: "Auto, Permissions: Auto", exact: true });
+  await expect.element(destination).toBeEnabled();
+  await destination.click();
+  await expect
+    .element(page.getByRole("option", { name: /Auto Choose a provider automatically/ }))
+    .toBeVisible();
 });
 
 const permissionOptions = runtimeModeOptions.map((mode) => ({ mode, ...runtimeModeConfig[mode] }));

@@ -1,130 +1,180 @@
 import * as Schema from "effect/Schema";
-import { NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, NodeId, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { DelegatedTaskRole } from "./delegatedTaskRole.ts";
+import { ProviderOptionSelection } from "./model.ts";
+import type { ModelSelection } from "./modelSelection.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
-/**
- * Target constraint for one participant slot in a workflow stage.
- * - "named": requires a specific provider driver (and optionally instance, model, and effort).
- * - "any_compatible": accepts any eligible provider/account from the caller-supplied roster
- *   (optionally filtered by driver allow/exclude lists, model, or effort).
- */
-export const NamedWorkflowParticipantTarget = Schema.Struct({
-  kind: Schema.Literal("named"),
-  driver: ProviderDriverKind,
-  instanceId: Schema.optional(ProviderInstanceId),
+const Name = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
+const Target = Schema.Struct({
+  anyCompatible: Schema.optional(Schema.Literal(true)),
+  driverKind: Schema.optional(ProviderDriverKind),
+  providerInstanceId: Schema.optional(ProviderInstanceId),
+  /** An instance ID belongs to its environment. Omit this field for a local instance. */
+  environmentId: Schema.optional(EnvironmentId),
   model: Schema.optional(TrimmedNonEmptyString),
-  effort: Schema.optional(TrimmedNonEmptyString),
+  options: Schema.optional(Schema.Array(ProviderOptionSelection).check(Schema.isMaxLength(32))),
+  /** Earlier declared participants whose adapter must differ for this choice. */
+  differentDriverFrom: Schema.optional(Schema.Array(Name).check(Schema.isMaxLength(32))),
+}).check(
+  Schema.makeFilter(
+    (target) =>
+      target.anyCompatible === true ||
+      target.driverKind !== undefined ||
+      target.providerInstanceId !== undefined ||
+      target.model !== undefined ||
+      target.environmentId !== undefined ||
+      (target.options?.length ?? 0) > 0 ||
+      (target.differentDriverFrom?.length ?? 0) > 0 ||
+      "An unrestricted fallback must explicitly use anyCompatible: true.",
+  ),
+);
+const Participant = Schema.Struct({
+  id: Name,
+  role: Schema.optional(DelegatedTaskRole),
+  maySkip: Schema.optional(Schema.Boolean),
+  /** In preference order. An omitted list accepts any otherwise compatible route. */
+  targets: Schema.optional(Schema.NonEmptyArray(Target).check(Schema.isMaxLength(32))),
 });
-export type NamedWorkflowParticipantTarget = typeof NamedWorkflowParticipantTarget.Type;
+export type ProviderWorkflowParticipant = typeof Participant.Type;
 
-export const AnyCompatibleWorkflowParticipantTarget = Schema.Struct({
-  kind: Schema.Literal("any_compatible"),
-  allowedDrivers: Schema.optional(Schema.Array(ProviderDriverKind)),
-  excludedDrivers: Schema.optional(Schema.Array(ProviderDriverKind)),
-  excludedInstanceIds: Schema.optional(Schema.Array(ProviderInstanceId)),
-  model: Schema.optional(TrimmedNonEmptyString),
-  effort: Schema.optional(TrimmedNonEmptyString),
+const Round = Schema.Struct({
+  id: Name,
+  participants: Schema.NonEmptyArray(Participant).check(Schema.isMaxLength(64)),
+  minimumDistinctDrivers: Schema.optional(PositiveInt),
 });
-export type AnyCompatibleWorkflowParticipantTarget =
-  typeof AnyCompatibleWorkflowParticipantTarget.Type;
+export const ProviderWorkflowRounds = Schema.NonEmptyArray(Round).check(
+  Schema.isMaxLength(32),
+  Schema.makeFilter((rounds) => {
+    const ids = new Set<string>();
+    const roundIds = new Set<string>();
+    for (const round of rounds) {
+      if (roundIds.has(round.id)) return "Workflow round IDs must be unique.";
+      roundIds.add(round.id);
+      if ((round.minimumDistinctDrivers ?? 0) > round.participants.length)
+        return "Provider diversity exceeds the number of participants in a round.";
+      for (const participant of round.participants) {
+        if (ids.has(participant.id))
+          return "Workflow participant IDs must be unique across rounds.";
+        for (const target of participant.targets ?? []) {
+          if (target.differentDriverFrom?.some((id) => !ids.has(id)))
+            return "An independent participant must refer to an earlier participant.";
+          const options = target.options ?? [];
+          if (new Set(options.map((option) => option.id)).size !== options.length)
+            return "A participant target may specify each model option once.";
+        }
+        ids.add(participant.id);
+      }
+    }
+    return true;
+  }),
+);
+export type ProviderWorkflowRounds = typeof ProviderWorkflowRounds.Type;
 
-export const WorkflowParticipantTarget = Schema.Union([
-  NamedWorkflowParticipantTarget,
-  AnyCompatibleWorkflowParticipantTarget,
-]);
-export type WorkflowParticipantTarget = typeof WorkflowParticipantTarget.Type;
+export const ProviderWorkflowParticipation = Schema.Struct({
+  participant: Name,
+  rounds: Schema.optional(ProviderWorkflowRounds),
+  declaredBy: Schema.optional(NodeId),
+}).check(
+  Schema.makeFilter((value) => {
+    if ((value.rounds === undefined) === (value.declaredBy === undefined))
+      return "Declare rounds or refer to the original declaration task ID.";
+    return (
+      !value.rounds ||
+      workflowParticipant(value.rounds, value.participant) !== undefined ||
+      "The current participant must be in the declared rounds."
+    );
+  }),
+);
+export type ProviderWorkflowParticipation = typeof ProviderWorkflowParticipation.Type;
 
-/**
- * Permitted fallback behavior when a participant slot cannot be filled on its primary target.
- * No provider pair or fixed seat count is hard-coded here; callers declare what may degrade.
- */
-export const WorkflowParticipantFallback = Schema.Struct({
-  /** Whether this participant may be dropped when no eligible route is available. */
-  allowDropParticipant: Schema.Boolean,
-  /**
-   * Whether a slot that normally prefers a distinct provider (e.g. independent review or
-   * multi-provider brainstorm) may fall back to the same provider driver as another participant.
-   */
-  allowSameProviderFallback: Schema.Boolean,
-  /** Ordered explicit fallback targets if the primary target is unavailable. */
-  fallbackTargets: Schema.optional(Schema.Array(WorkflowParticipantTarget)),
+export function workflowParticipant(rounds: ProviderWorkflowRounds, id: string) {
+  for (const round of rounds) {
+    const participant = round.participants.find((member) => member.id === id);
+    if (participant) return participant;
+  }
+  return undefined;
+}
+
+export function workflowTargetRank(
+  participant: ProviderWorkflowParticipant,
+  driver: ProviderDriverKind | undefined,
+  selection: ModelSelection,
+  acceptedDrivers: ReadonlyMap<string, ProviderDriverKind>,
+  remoteEnvironmentId?: EnvironmentId,
+): number | null {
+  const rank = (participant.targets ?? [{}]).findIndex(
+    (target) =>
+      (target.driverKind === undefined || target.driverKind === driver) &&
+      ((target.environmentId === undefined && target.providerInstanceId === undefined) ||
+        target.environmentId === remoteEnvironmentId) &&
+      (target.providerInstanceId === undefined ||
+        target.providerInstanceId === selection.instanceId) &&
+      (target.model === undefined || target.model === selection.model) &&
+      (target.options ?? []).every((required) =>
+        selection.options?.some(
+          (chosen) => chosen.id === required.id && chosen.value === required.value,
+        ),
+      ) &&
+      (target.differentDriverFrom ?? []).every(
+        (id) =>
+          driver !== undefined && acceptedDrivers.has(id) && acceptedDrivers.get(id) !== driver,
+      ),
+  );
+  return rank >= 0 ? rank : null;
+}
+
+export const LinkedWorkflowSeat = Schema.Struct({
+  participant: Participant,
+  assignments: Schema.Array(Schema.Tuple([Name, ProviderDriverKind])).check(
+    Schema.isMaxLength(1024),
+  ),
+  excludedDrivers: Schema.Array(ProviderDriverKind).check(Schema.isMaxLength(64)),
 });
-export type WorkflowParticipantFallback = typeof WorkflowParticipantFallback.Type;
+export type LinkedWorkflowSeat = typeof LinkedWorkflowSeat.Type;
 
-export const WorkflowParticipantRole = Schema.Literals([
-  "coordinator",
-  "ideator",
-  "critic",
-  "reviewer",
-  "author",
-  "synthesizer",
-  "delegate",
-  "participant",
-]);
-export type WorkflowParticipantRole = typeof WorkflowParticipantRole.Type;
+export function linkedWorkflowSeat(
+  rounds: ProviderWorkflowRounds,
+  participantId: string,
+  assignments: ReadonlyMap<string, ProviderDriverKind>,
+  environmentId: EnvironmentId,
+): LinkedWorkflowSeat | undefined {
+  const round = rounds.find((r) => r.participants.some((p) => p.id === participantId));
+  const participant = round?.participants.find((p) => p.id === participantId);
+  if (!round || !participant || assignments.has(participantId)) return undefined;
+  const choices = participant.targets?.flatMap((target) => {
+    if (
+      target.environmentId !== undefined
+        ? target.environmentId !== environmentId
+        : target.providerInstanceId !== undefined
+    )
+      return [];
+    const { environmentId: _origin, ...local } = target;
+    return [{ ...local, anyCompatible: true as const }];
+  });
+  if (choices && !choices.length) return undefined;
+  const pending = round.participants.filter((p) => !assignments.has(p.id)).length;
+  const used = new Set(
+    round.participants.flatMap((p) => {
+      const d = assignments.get(p.id);
+      return d ? [d] : [];
+    }),
+  );
+  const depends = new Set(choices?.flatMap((c) => c.differentDriverFrom ?? []));
+  const [first, ...later] = choices ?? [];
+  return {
+    participant: { ...participant, ...(first ? { targets: [first, ...later] } : {}) },
+    assignments: [...assignments].filter(([id]) => depends.has(id)),
+    excludedDrivers: used.size + pending - 1 < (round.minimumDistinctDrivers ?? 0) ? [...used] : [],
+  };
+}
 
-export const WorkflowParticipantRequirement = Schema.Struct({
-  id: TrimmedNonEmptyString,
-  role: WorkflowParticipantRole,
-  target: WorkflowParticipantTarget,
-  fallback: WorkflowParticipantFallback,
-  /**
-   * Whether this participant actually requires its own separate model run / capacity slot.
-   * Defaults to true; set false for inline synthesis performed inside an existing coordinator turn.
-   */
-  separateRun: Schema.optional(Schema.Boolean),
-});
-export type WorkflowParticipantRequirement = typeof WorkflowParticipantRequirement.Type;
-
-export const WorkflowStageKind = Schema.Literals([
-  "coordinator",
-  "ideas",
-  "critique",
-  "review",
-  "synthesis",
-  "delegate",
-  "custom",
-]);
-export type WorkflowStageKind = typeof WorkflowStageKind.Type;
-
-export const WorkflowStageRequirement = Schema.Struct({
-  id: TrimmedNonEmptyString,
-  kind: WorkflowStageKind,
-  participants: Schema.Array(WorkflowParticipantRequirement),
-  /** Minimum filled separate-run participants required for this stage to proceed. */
-  minParticipants: NonNegativeInt,
-  /**
-   * Whether filled participants within this stage should use distinct provider drivers
-   * (or distinct from `distinctFromDrivers`) unless fallback allows same-provider reuse.
-   */
-  distinctProviders: Schema.Boolean,
-  /**
-   * Optional provider drivers this stage must stay distinct from (e.g. author driver in an
-   * independent review) unless a participant permits `allowSameProviderFallback`.
-   */
-  distinctFromDrivers: Schema.optional(Schema.Array(ProviderDriverKind)),
-});
-export type WorkflowStageRequirement = typeof WorkflowStageRequirement.Type;
-
-export const ProviderWorkflowKind = Schema.Literals([
-  "brainstorm",
-  "independent-review",
-  "scheduled-delegates",
-  "custom",
-]);
-export type ProviderWorkflowKind = typeof ProviderWorkflowKind.Type;
-
-/**
- * Declarative representation of a provider workflow's rounds, participant requirements,
- * and permitted fallbacks. Independent of any hard-coded Auto coordinator defaults.
- */
-export const ProviderWorkflowRequirements = Schema.Struct({
-  version: Schema.Literal(1),
-  workflowKind: ProviderWorkflowKind,
-  stages: Schema.Array(WorkflowStageRequirement),
-  /** Stage IDs that have already completed and therefore no longer reserve capacity. */
-  completedStageIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
-  /** Optional minimum distinct providers desired across the workflow when not degrading. */
-  desiredDistinctProviders: Schema.optional(PositiveInt),
-});
-export type ProviderWorkflowRequirements = typeof ProviderWorkflowRequirements.Type;
+export function scheduledWorkflowParticipants(drivers: readonly ProviderDriverKind[]) {
+  return [...new Set(drivers)].map(
+    (driverKind) =>
+      ({
+        id: driverKind,
+        targets: [{ driverKind }] as const,
+      }) satisfies ProviderWorkflowParticipant,
+  );
+}

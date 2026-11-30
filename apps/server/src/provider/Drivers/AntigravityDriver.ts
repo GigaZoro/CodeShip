@@ -35,7 +35,6 @@ import {
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
-  antigravityTokenFileName,
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
   makeAntigravityLoginProfiles,
@@ -61,7 +60,7 @@ import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeL
 import { ProviderDriverError } from "../Errors.ts";
 import { makeAntigravityProvider } from "../AntigravityProvider.ts";
 import {
-  makeAntigravityCredentialFingerprintResolver,
+  makeAntigravityUsageProbe,
   readAntigravityAcpQuota,
   supportsAntigravityAcpQuota,
   unavailableAntigravityLimits,
@@ -488,37 +487,34 @@ export const AntigravityDriver: ProviderDriver<
     >(
       quotaOnly: boolean,
       use: (runtime: AcpSessionRuntime.AcpSessionRuntime["Service"]) => Effect.Effect<A, E>,
+      profileDirectory?: string,
     ) {
       const processScope = yield* Scope.make();
       yield* Effect.addFinalizer((exit) => Scope.close(processScope, exit));
       return yield* authFlow
         .withProcess(
           Scope.close(processScope, Exit.void),
-          makeDisposableRuntime({ quotaOnly }).pipe(Effect.flatMap(use)),
+          makeDisposableRuntime({
+            quotaOnly,
+            ...(profileDirectory !== undefined ? { profileDirectory } : {}),
+          }).pipe(Effect.flatMap(use)),
         )
         .pipe(Effect.provideService(Scope.Scope, processScope));
     }, Effect.scoped);
 
-    const credentialFingerprint = yield* makeAntigravityCredentialFingerprintResolver();
-    const readUsage = Effect.fn("AntigravityDriver.readUsage")(function* () {
+    const readUsage = Effect.fn("AntigravityDriver.readUsage")(function* (
+      profileDirectory: string,
+    ) {
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
-      if (!antigravityAuthUsesBrowser(auth.authMethod))
-        return unavailableAntigravityLimits(checkedAt, "unsupported");
       const installed = yield* installation.resolve(settings.binaryPath, processEnvironment);
       if (installed.source !== "managed" || !supportsAntigravityAcpQuota(installed.version)) {
         return unavailableAntigravityLimits(checkedAt, "unsupported");
       }
-      const tokenPath = path.join(
-        profiles.active,
-        "antigravity-acp",
-        antigravityTokenFileName(auth.authMethod),
-      );
-      // The managed runtime stores the active profile's login here. A probe must never initiate sign-in.
-      if (!(yield* fileSystem.exists(tokenPath))) {
-        return unavailableAntigravityLimits(checkedAt, "unsupported");
-      }
+      // Probes share one permit across accounts; the timeout starts once this probe holds it.
       const limits = yield* installation.withQuotaProbePermit(
-        withDisposableRuntime(true, readAntigravityAcpQuota).pipe(Effect.timeout("90 seconds")),
+        withDisposableRuntime(true, readAntigravityAcpQuota, profileDirectory).pipe(
+          Effect.timeout("90 seconds"),
+        ),
       );
       if (limits.unavailable?.reason === "probeFailed") {
         return yield* new ProviderDriverError({
@@ -527,33 +523,33 @@ export const AntigravityDriver: ProviderDriver<
           detail: "Antigravity quota probe returned no usable limits.",
         });
       }
-      if (limits.unavailable !== undefined) return limits;
-      const fingerprint = yield* credentialFingerprint.resolve(tokenPath);
-      return fingerprint === undefined ? limits : { ...limits, credentialFingerprint: fingerprint };
+      return limits;
     });
-    // An ACP launch unpacks the runtime; repeated status refreshes share the same recent read.
-    const [cachedProbeUsage, invalidateUsage] = yield* Effect.cachedInvalidateWithTTL(
-      readUsage(),
-      "5 minutes",
-    );
-    const probeUsage = cachedProbeUsage.pipe(
-      Effect.onExit((exit) => (Exit.isFailure(exit) ? invalidateUsage : Effect.void)),
-      Effect.catch((error) =>
-        Effect.logWarning("Antigravity quota probe failed", {
-          instanceId,
-          errorTag: error._tag,
-        }).pipe(
-          Effect.andThen(DateTime.now),
-          Effect.map((now) => unavailableAntigravityLimits(DateTime.formatIso(now), "probeFailed")),
+    const usage = yield* makeAntigravityUsageProbe({
+      get profileDirectory() {
+        return profiles.active;
+      },
+      authMethod: auth.authMethod,
+      readQuota: (profileDirectory) =>
+        readUsage(profileDirectory).pipe(
+          Effect.tapError((error) =>
+            Effect.logWarning("Antigravity quota probe failed", {
+              instanceId,
+              errorTag: error._tag,
+            }),
+          ),
         ),
-      ),
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(Crypto.Crypto, crypto),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
     );
-    const clearUsage = invalidateUsage.pipe(Effect.andThen(credentialFingerprint.clear));
     const provider = yield* makeAntigravityProvider(settings, {
       stampIdentity: classifyModels,
       probe,
-      probeUsage: authFlow.awaitProfilePublication.pipe(Effect.andThen(probeUsage)),
-      clearUsage,
+      probeUsage: authFlow.awaitProfilePublication.pipe(Effect.andThen(usage.probe)),
+      clearUsage: usage.clear,
       resolveMaintenance,
       enrichVersionAdvisory: (snapshot, enableProviderUpdateChecks) =>
         resolveMaintenance().pipe(
@@ -666,6 +662,10 @@ export const AntigravityDriver: ProviderDriver<
       accentColor,
       enabled,
       snapshot: provider.snapshot,
+      confirmCredentialOwner: (expected) =>
+        authFlow.awaitProfilePublication.pipe(
+          Effect.andThen(usage.confirmCredentialOwner(expected)),
+        ),
       snapshotForCwd: (cwd) =>
         !enabled
           ? provider.snapshot.getSnapshot

@@ -25,6 +25,7 @@ import {
   buildCodexInitializeParams,
   codexAppServerEnvironment,
   codexDefaultReasoningEffortOverride,
+  codexWorkspaceFunding,
 } from "../../provider/CodexProvider.ts";
 import {
   codexRateLimitsToUpdate,
@@ -1675,6 +1676,7 @@ const CODEX_T3_DIRECT_MCP_SERVER = "t3-code-direct";
 const CODEX_DIRECT_ONLY_T3_TOOL = "t3_thread_wait";
 
 function codexThreadRuntimeParams(input: {
+  readonly expectedExecutionProfile?: ProviderAdapter.ProviderExecutionProfile | undefined;
   readonly threadId: ThreadId | null;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly modelSelection?: { readonly model: string };
@@ -1685,6 +1687,9 @@ function codexThreadRuntimeParams(input: {
   readonly config: Readonly<Record<string, Schema.Json>>;
 } {
   const { mcpSession } = input;
+  const effort = input.expectedExecutionProfile?.options.find(
+    ({ id }) => id === "reasoningEffort",
+  )?.value;
   const t3Server =
     mcpSession === undefined
       ? undefined
@@ -1698,6 +1703,7 @@ function codexThreadRuntimeParams(input: {
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      ...(typeof effort === "string" ? { model_reasoning_effort: effort } : {}),
       // One app-server serves many threads, so the id goes in per-thread shell config, not its env.
       ...(input.threadId === null
         ? {}
@@ -7695,7 +7701,88 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ),
         };
 
+        const startTurn: ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"] = (
+          turnInput,
+        ) => {
+          const goalCommand =
+            turnInput.restartContinuationOfRunId === undefined
+              ? parseGoalCommand(turnInput.message)
+              : null;
+          if (goalCommand !== null) return runGoalCommand(turnInput, goalCommand);
+          return Effect.gen(function* () {
+            yield* startNativeTurn(
+              turnInput,
+              turnInput.restartContinuationOfRunId === undefined
+                ? yield* toCodexInput(turnInput)
+                : [],
+            );
+          }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver: CODEX_PROVIDER,
+                  threadId: turnInput.threadId,
+                  providerThreadId: turnInput.providerThread.id,
+                  runId: turnInput.runId,
+                  cause,
+                }),
+            ),
+          );
+        };
+        const confirmExecutionProfile = Effect.fn("CodexAdapterV2.confirmExecutionProfile")(
+          function* (
+            turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+            expected: ProviderAdapter.ProviderExecutionProfile,
+          ) {
+            const threadId = yield* getNativeThreadId(turnInput.providerThread);
+            const { thread } = yield* client.request("thread/read", {
+              threadId,
+              includeTurns: false,
+            });
+            const account = turnInput.workspaceFundingAccount;
+            if (account) {
+              const cwd = turnInput.runtimePolicy.cwd;
+              const sameCwd =
+                cwd !== null &&
+                (thread.cwd === cwd ||
+                  (yield* Effect.all([
+                    fileSystem.realPath(cwd),
+                    fileSystem.realPath(thread.cwd),
+                  ]).pipe(
+                    Effect.map(([requested, initialized]) => requested === initialized),
+                    Effect.orElseSucceed(() => false),
+                  )));
+              if (
+                !cwd ||
+                !sameCwd ||
+                thread.modelProvider !== "openai" ||
+                (yield* codexWorkspaceFunding(
+                  client,
+                  { provider: account, cwd },
+                  resolvedRuntime?.environment ?? adapterOptions.environment,
+                )) !== "included"
+              ) {
+                return yield* Effect.fail(
+                  "Codex could not verify the payer of the loaded native thread.",
+                );
+              }
+            }
+            if (
+              thread.id !== threadId ||
+              (thread.status.type !== "idle" && thread.status.type !== "active") ||
+              !ProviderAdapter.executionProfileMatches(expected, thread.model, [
+                { id: "reasoningEffort", value: thread.reasoningEffort },
+              ])
+            ) {
+              return yield* Effect.fail(
+                "Codex did not acknowledge the required model and options.",
+              );
+            }
+          },
+        );
         const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+          confirmsExecutionProfile: true,
+          confirmsWorkspaceFunding: true,
           instanceId: adapterOptions.instanceId,
           driver: CODEX_PROVIDER,
           providerSessionId: input.providerSessionId,
@@ -7756,6 +7843,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 client.request(
                   "thread/start",
                   codexThreadRuntimeParams({
+                    expectedExecutionProfile: threadInput.expectedExecutionProfile,
                     threadId: threadInput.threadId,
                     mcpSession,
                     modelSelection: threadInput.modelSelection,
@@ -7791,6 +7879,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 threadId: nativeThreadId,
                 excludeTurns: true,
                 ...codexThreadRuntimeParams({
+                  expectedExecutionProfile: threadInput.expectedExecutionProfile,
                   threadId: appThreadId,
                   mcpSession: yield* readMcpSession(appThreadId),
                   ...(threadInput.modelSelection === undefined
@@ -7866,6 +7955,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ),
           compactThread: Effect.fn("CodexAdapterV2.compactThread")(
             function* (turnInput) {
+              if (turnInput.expectedExecutionProfile && !turnInput.workspaceFundingAccount)
+                return yield* ProviderAdapter.executionProfileRefusal(
+                  CODEX_PROVIDER,
+                  turnInput,
+                  "Codex could not confirm the native compaction payer.",
+                );
+              if (turnInput.expectedExecutionProfile)
+                yield* confirmExecutionProfile(turnInput, turnInput.expectedExecutionProfile).pipe(
+                  Effect.mapError((cause) =>
+                    ProviderAdapter.executionProfileRefusal(CODEX_PROVIDER, turnInput, cause),
+                  ),
+                );
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
               yield* Ref.update(pendingRootTurns, (current) =>
                 new Map(current).set(threadId, turnInput),
@@ -7883,15 +7984,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             },
             (effect, turnInput) =>
               effect.pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderAdapter.ProviderAdapterTurnStartError({
-                      driver: CODEX_PROVIDER,
-                      threadId: turnInput.threadId,
-                      providerThreadId: turnInput.providerThread.id,
-                      runId: turnInput.runId,
-                      cause,
-                    }),
+                Effect.mapError((cause) =>
+                  ProviderAdapter.isTurnStartError(cause)
+                    ? cause
+                    : new ProviderAdapter.ProviderAdapterTurnStartError({
+                        driver: CODEX_PROVIDER,
+                        threadId: turnInput.threadId,
+                        providerThreadId: turnInput.providerThread.id,
+                        runId: turnInput.runId,
+                        cause,
+                      }),
                 ),
               ),
           ),
@@ -7922,29 +8024,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             ),
           ),
           startTurn: (turnInput) => {
-            const goalCommand =
-              turnInput.restartContinuationOfRunId === undefined
-                ? parseGoalCommand(turnInput.message)
-                : null;
-            if (goalCommand !== null) return runGoalCommand(turnInput, goalCommand);
-            return Effect.gen(function* () {
-              yield* startNativeTurn(
-                turnInput,
-                turnInput.restartContinuationOfRunId === undefined
-                  ? yield* toCodexInput(turnInput)
-                  : [],
-              );
-            }).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver: CODEX_PROVIDER,
-                    threadId: turnInput.threadId,
-                    providerThreadId: turnInput.providerThread.id,
-                    runId: turnInput.runId,
-                    cause,
-                  }),
+            const expected = turnInput.expectedExecutionProfile;
+            if (expected === undefined) return startTurn(turnInput);
+            return confirmExecutionProfile(turnInput, expected).pipe(
+              Effect.mapError((cause) =>
+                ProviderAdapter.executionProfileRefusal(CODEX_PROVIDER, turnInput, cause),
               ),
+              Effect.andThen(() => startTurn(turnInput)),
             );
           },
           adoptTurn: Effect.fn("CodexAdapterV2.adoptTurn")(

@@ -104,7 +104,7 @@ it.effect("verifies Claude's funding for the actual destination and active login
             email,
             subscriptionType: "max",
             tokenSource: "claude.ai",
-            apiKeySource: "none",
+            apiKeySource: undefined,
             apiProvider: "firstParty",
             slashCommands: [],
             usage: {

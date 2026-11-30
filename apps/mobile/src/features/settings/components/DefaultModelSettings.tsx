@@ -4,7 +4,11 @@ import { useAtomValue } from "@effect/atom-react";
 import type { ModelSelection, ServerSettingsPatch } from "@t3tools/contracts";
 import { describeModelPick } from "@t3tools/client-runtime/model-traits";
 import { modelPicksEqual, withAutoAccount } from "@t3tools/shared/model";
-import { autoModePick, resolveAutoModelSelection } from "@t3tools/shared/serverSettings";
+import {
+  isAutoModePickSelected,
+  autoModePick,
+  resolveAutoModelSelection,
+} from "@t3tools/shared/serverSettings";
 
 import { ListRowLayout } from "../../../components/ui/ListRowLayout";
 import { Menu } from "../../../components/ui/Menu";
@@ -80,10 +84,20 @@ export function DefaultModelSettings(props: {
     : [];
   const accountSettings = props.targets[0]?.settings;
   const projectId = props.targets[0]?.projectId ?? null;
+  const quotaAwareAuto =
+    props.targets.length > 0 &&
+    props.targets.every(
+      (target) => target.environment.serverConfig.environment.capabilities.quotaAwareAuto === true,
+    );
   const autoPick = accountSettings
-    ? autoModePick({ settings: accountSettings, accounts: accountProviders, projectId })
+    ? autoModePick({
+        settings: accountSettings,
+        accounts: accountProviders,
+        projectId,
+        quotaAwareAuto,
+      })
     : null;
-  const autoChecked = selection?.autoAccount === true && autoPick !== null;
+  const autoChecked = isAutoModePickSelected(selection, autoPick);
   // An Auto default shows the model and account Auto starts threads on.
   const shown =
     selection && accountSettings
@@ -104,16 +118,18 @@ export function DefaultModelSettings(props: {
   const selectedOption = findOption(shown);
   const label = mixed
     ? t("Mixed")
-    : shown === null
-      ? t(copy.unsetLabel)
-      : selectedOption
-        ? autoChecked
-          ? t("Auto · {model}", { model: selectedOption.label })
-          : t("{provider} · {model}", {
-              provider: selectedOption.providerLabel,
-              model: selectedOption.label,
-            })
-        : shown.model;
+    : quotaAwareAuto && selection?.quotaAwareAuto === true
+      ? t("Auto")
+      : shown === null
+        ? t(copy.unsetLabel)
+        : selectedOption
+          ? autoChecked
+            ? t("Auto · {model}", { model: selectedOption.label })
+            : t("{provider} · {model}", {
+                provider: selectedOption.providerLabel,
+                model: selectedOption.label,
+              })
+          : shown.model;
   const actions: MenuAction[] = [
     {
       id: "automatic",
@@ -133,9 +149,12 @@ export function DefaultModelSettings(props: {
   const row = <ListRowLayout label={t("Model")} detail={label} disabled={props.disabled} />;
   const showAuto =
     !mixed &&
-    props.targets.every(
-      (target) => target.environment.serverConfig.environment.capabilities.autoMode === true,
-    ) &&
+    (quotaAwareAuto ||
+      props.targets.every(
+        (target) =>
+          target.environment.serverConfig.environment.capabilities.autoMode === true &&
+          target.environment.serverConfig.environment.capabilities.quotaAwareAuto !== true,
+      )) &&
     autoPick !== null;
   const autoDetail = autoPick
     ? describeModelPick(
@@ -182,14 +201,21 @@ export function DefaultModelSettings(props: {
       {showAuto ? (
         <SettingsSwitchRow
           label={t("Auto")}
-          subtitle={t("Runs {model}. Set Auto mode in Settings › Providers on web or desktop.", {
-            model: autoDetail ?? "",
-          })}
+          subtitle={
+            quotaAwareAuto
+              ? t(
+                  "Auto chooses a provider when work starts, using available allowance and reset times.",
+                )
+              : t("Runs {model}. Set Auto mode in Settings › Providers on web or desktop.", {
+                  model: autoDetail ?? "",
+                })
+          }
           value={autoChecked}
           disabled={props.disabled}
           onValueChange={(value) => {
             if (value && autoPick) write(autoPick);
-            else if (!value && shown) write(withAutoAccount(shown, false));
+            else if (!value && shown)
+              write(quotaAwareAuto && !findOption(shown) ? null : withAutoAccount(shown, false));
           }}
         />
       ) : null}
