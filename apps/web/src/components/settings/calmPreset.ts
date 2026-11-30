@@ -3,6 +3,7 @@ import {
   type ClientSettings,
   type FoldFinishedWork,
   type InterfaceDensity,
+  type MotionLevel,
   type StatusColors,
 } from "@t3tools/contracts/settings";
 
@@ -19,7 +20,7 @@ import { toastManager } from "../ui/toast";
 
 /**
  * One-switch "make it quiet" client settings bundle: compact spacing, Essentials thread details,
- * folding older finished turns, and calm status colors. Notifications are intentionally excluded
+ * folding older finished turns, calm status colors, and calm motion. Notifications are intentionally excluded
  * so alerts stay reachable without forcing the user to check more often.
  */
 export const CALM_PRESET_SETTINGS = {
@@ -27,11 +28,12 @@ export const CALM_PRESET_SETTINGS = {
   threadDetailsItems: RESET_THREAD_DETAILS_ITEMS.threadDetailsItems,
   foldFinishedWork: "older",
   statusColors: "calm",
+  motionLevel: "calm",
 } as const satisfies Partial<ClientSettings>;
 
 export type CalmPresetKey = keyof typeof CALM_PRESET_SETTINGS;
 export type CalmPresetSettingsInput = Pick<ClientSettings, CalmPresetKey>;
-export type CalmPresetPatch = Partial<Pick<ClientSettings, CalmPresetKey>>;
+export type CalmPresetPatch = { -readonly [K in CalmPresetKey]?: ClientSettings[K] };
 
 export interface CalmPresetChange {
   readonly key: CalmPresetKey;
@@ -69,29 +71,26 @@ const STATUS_COLORS_LABELS: Record<StatusColors, Message> = {
   vivid: msg("Vivid"),
 };
 
+const MOTION_LEVEL_LABELS: Record<MotionLevel, Message> = {
+  off: msg("Off"),
+  calm: msg("Calm"),
+  expressive: msg("Expressive"),
+};
+
 export function selectCalmPresetSettings(settings: ClientSettings): CalmPresetSettingsInput {
   return {
     interfaceDensity: settings.interfaceDensity,
     threadDetailsItems: settings.threadDetailsItems,
     foldFinishedWork: settings.foldFinishedWork,
     statusColors: settings.statusColors,
+    motionLevel: settings.motionLevel,
   };
 }
 
 export function planCalmPreset(settings: CalmPresetSettingsInput): CalmPresetPlan {
   const changes: CalmPresetChange[] = [];
-  const patch: {
-    interfaceDensity?: InterfaceDensity;
-    threadDetailsItems?: ClientSettings["threadDetailsItems"];
-    foldFinishedWork?: FoldFinishedWork;
-    statusColors?: StatusColors;
-  } = {};
-  const undoPatch: {
-    interfaceDensity?: InterfaceDensity;
-    threadDetailsItems?: ClientSettings["threadDetailsItems"];
-    foldFinishedWork?: FoldFinishedWork;
-    statusColors?: StatusColors;
-  } = {};
+  const patch: CalmPresetPatch = {};
+  const undoPatch: CalmPresetPatch = {};
 
   if (settings.interfaceDensity !== CALM_PRESET_SETTINGS.interfaceDensity) {
     changes.push({
@@ -140,6 +139,18 @@ export function planCalmPreset(settings: CalmPresetSettingsInput): CalmPresetPla
     });
     patch.statusColors = CALM_PRESET_SETTINGS.statusColors;
     undoPatch.statusColors = settings.statusColors;
+  }
+
+  // Off is already quieter than Calm, so only Expressive changes.
+  if (settings.motionLevel === "expressive") {
+    changes.push({
+      key: "motionLevel",
+      label: t("Motion"),
+      from: t(MOTION_LEVEL_LABELS[settings.motionLevel]),
+      to: t(MOTION_LEVEL_LABELS[CALM_PRESET_SETTINGS.motionLevel]),
+    });
+    patch.motionLevel = CALM_PRESET_SETTINGS.motionLevel;
+    undoPatch.motionLevel = settings.motionLevel;
   }
 
   return {

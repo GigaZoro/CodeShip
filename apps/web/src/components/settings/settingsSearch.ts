@@ -415,9 +415,16 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["collapse fold tool calls rows worked for turn summary hide noise"],
   },
   {
-    id: "panel-animations",
-    title: msg("Panel animations"),
+    id: "motion",
+    title: msg("Motion"),
     to: "/settings/appearance",
+    searchTerms: ["panel animations speed reduce motion calm expressive off"],
+  },
+  {
+    id: "pause-continuous-indicators",
+    title: msg("Pause continuous indicators"),
+    to: "/settings/appearance",
+    searchTerms: ["stop spinner pulse shimmer loop animation reduce motion"],
   },
   {
     id: "environment-identification",

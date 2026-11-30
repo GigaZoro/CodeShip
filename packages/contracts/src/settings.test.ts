@@ -414,6 +414,23 @@ describe("ClientSettings quit confirmation", () => {
   });
 });
 
+describe("motion level", () => {
+  it.each([
+    [{}, "calm"],
+    [{ panelAnimationDurationMs: 0 }, "off"],
+    [{ panelAnimationDurationMs: 25 }, "calm"],
+    [{ panelAnimationDurationMs: 200 }, "calm"],
+    [{ panelAnimationDurationMs: 225 }, "expressive"],
+    [{ panelAnimationDurationMs: 400 }, "expressive"],
+    [{ panelAnimationDurationMs: 0, motionLevel: "expressive" }, "expressive"],
+  ] as const)("reads stored %j as %s", (stored, motionLevel) => {
+    const migrated = decodeStoredClientSettings(stored);
+    expect(migrated.motionLevel).toBe(motionLevel);
+    expect(migrated).not.toHaveProperty("panelAnimationDurationMs");
+    expect(decodeStoredClientSettings(migrated)).toEqual(migrated);
+  });
+});
+
 describe("resolveSidebarGrouping", () => {
   it.each([
     [{}, { project: false, machine: false }],

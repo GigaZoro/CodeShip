@@ -19,6 +19,32 @@
   }
 }
 
+/* Continuous indicators (spinners, pulses, shimmer) repeat --continuous-iterations times; 0 shows
+   their static frame. The motion level (data-motion), the pause setting (data-indicators) and
+   reduced motion set it; at Calm only the focused chat (data-motion-scope="focus") loops.
+   Portaled menus and dialogs sit outside every scope, so at Calm they stay still too.
+   motionGate.test.ts fails a loop that does not use it. */
+:root {
+  --continuous-iterations: infinite;
+}
+:root[data-motion="calm"],
+:root[data-motion="calm"] [data-motion-scope="background"] {
+  --continuous-iterations: 0;
+}
+:root[data-motion="calm"] [data-motion-scope="focus"] {
+  --continuous-iterations: infinite;
+}
+:root:is([data-motion="off"], [data-indicators="paused"]),
+:root:is([data-motion="off"], [data-indicators="paused"]) [data-motion-scope] {
+  --continuous-iterations: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  :root [data-motion-scope] {
+    --continuous-iterations: 0;
+  }
+}
+
 /* On mobile, morph the expanded hero composer into the compact docked
    composer while it moves; the rest of the app remains visually stationary. */
 html[data-mobile-composer-route-transition="true"]::view-transition-old(root),
@@ -223,11 +249,12 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
       transparent calc(var(--chat-composer-attachment-overlap) + 10px)
     );
   --color-zinc-25: oklch(99.2% 0 0);
-  --animate-skeleton: skeleton 2.4s infinite;
+  --animate-skeleton: skeleton 2.4s var(--continuous-iterations);
+  --animate-spin: spin 1s linear var(--continuous-iterations);
   /* Duty-cycled indicator animations: long holds with stepped ramps, so the
      compositor updates discrete frames instead of every vsync. */
-  --animate-status-pulse: status-pulse 2s infinite;
-  --animate-status-ping: status-ping 2s infinite;
+  --animate-status-pulse: status-pulse 2s var(--continuous-iterations);
+  --animate-status-ping: status-ping 2s var(--continuous-iterations);
   /* Stash pulses hold a highlight for 1.2s; the row then eases back over 200ms, the count snaps.
      The row alternates two identical keyframes so each stash restarts it without a remount. */
   --animate-stash-pulse-row: stash-pulse-row 1400ms;
@@ -334,6 +361,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     }
     100% {
       opacity: 1;
+    }
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
     }
   }
   @keyframes stash-pulse-row {
@@ -574,7 +606,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 }
 
 @utility visible-animate-spin {
-  animation: var(--animate-spin);
+  /* Inline, not var(--animate-spin): that resolves its iterations once on :root, so a chat's
+     scope could not change them. */
+  animation: spin 1s linear var(--continuous-iterations);
   animation-play-state: var(--visible-animation-state, paused);
   will-change: var(--visible-animation-will-change, auto);
 }
@@ -594,7 +628,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 
   @media (prefers-reduced-motion: no-preference) {
     :root:not([data-status-colors="calm"]) & {
-      animation: working-spark 660ms steps(6, jump-none) infinite alternate;
+      animation: working-spark 660ms steps(6, jump-none) var(--continuous-iterations) alternate;
       animation-play-state: var(--visible-animation-state, paused);
       will-change: var(--visible-animation-will-change, auto);
     }
@@ -649,7 +683,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     transparent 100%
   );
   mask-repeat: no-repeat;
-  animation: live-activity-focus 2.2s steps(30) infinite;
+  animation: live-activity-focus 2.2s steps(30) var(--continuous-iterations);
   animation-play-state: var(--visible-animation-state, paused);
   will-change: var(--visible-animation-will-change, auto);
 
@@ -669,7 +703,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 
 @utility live-activity-focus-counter {
   width: 100%;
-  animation: live-activity-focus-counter 2.2s steps(30) infinite;
+  animation: live-activity-focus-counter 2.2s steps(30) var(--continuous-iterations);
   animation-play-state: var(--visible-animation-state, paused);
   will-change: var(--visible-animation-will-change, auto);
 

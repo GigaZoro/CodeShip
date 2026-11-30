@@ -6,14 +6,14 @@ import {
   type ChatWidth,
   type EffortDisplay,
   type InterfaceDensity,
+  type MotionLevel,
   type StatusColors,
   type EnvironmentIdentificationMode,
   MAX_APPEARANCE_CONTRAST,
   MAX_GLASS_OPACITY,
-  MAX_PANEL_ANIMATION_DURATION_MS,
   MIN_APPEARANCE_CONTRAST,
   MIN_GLASS_OPACITY,
-  MIN_PANEL_ANIMATION_DURATION_MS,
+  MOTION_LEVEL_PANEL_DURATION_MS,
 } from "@t3tools/contracts/settings";
 import {
   resolveSidebarStageBackdropVariant,
@@ -21,6 +21,7 @@ import {
   useEnvironmentStageLabel,
 } from "../SidebarStageBackdrop";
 import { useCustomThemes } from "../../hooks/useCustomThemes";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { msg, t, type Message } from "~/i18n";
 import { useClientSettings, useEnvironmentIdentificationMode } from "../../hooks/useSettings";
 import { usePrimaryEnvironment } from "../../state/environments";
@@ -95,6 +96,14 @@ const STATUS_COLORS_LABELS: Record<StatusColors, Message> = {
   calm: msg("Calm"),
   vivid: msg("Vivid"),
 };
+
+const MOTION_LEVEL_LABELS: Record<MotionLevel, Message> = {
+  off: msg("Off"),
+  calm: msg("Calm"),
+  expressive: msg("Expressive"),
+};
+const isMotionLevel = (value: unknown): value is MotionLevel =>
+  typeof value === "string" && Object.hasOwn(MOTION_LEVEL_LABELS, value);
 
 const EFFORT_DISPLAY_LABELS: Record<EffortDisplay, Message> = {
   label: msg("Word"),
@@ -205,13 +214,7 @@ export function AppearanceSettingsPanel() {
     "--settings-slider-progress": `${appearanceContrastRatio * 100}%`,
     "--settings-slider-fill-offset": `${0.5 - appearanceContrastRatio}rem`,
   } as CSSProperties;
-  const panelAnimationDurationRatio =
-    (settings.panelAnimationDurationMs - MIN_PANEL_ANIMATION_DURATION_MS) /
-    (MAX_PANEL_ANIMATION_DURATION_MS - MIN_PANEL_ANIMATION_DURATION_MS);
-  const panelAnimationDurationSliderStyle = {
-    "--settings-slider-progress": `${panelAnimationDurationRatio * 100}%`,
-    "--settings-slider-fill-offset": `${0.5 - panelAnimationDurationRatio}rem`,
-  } as CSSProperties;
+  const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
 
   return (
     <SettingsPageContainer>
@@ -439,6 +442,68 @@ export function AppearanceSettingsPanel() {
           }
         />
         <SettingsRow
+          {...searchableSetting("motion")}
+          description={t(
+            "Off keeps panels and indicators still. Calm animates panels briefly and loops indicators only in the chat in front of you. Expressive animates everything.",
+          )}
+          resetAction={
+            settings.motionLevel !== DEFAULT_UNIFIED_SETTINGS.motionLevel ? (
+              <SettingResetButton
+                label={t("motion")}
+                onClick={() =>
+                  updateSettings({ motionLevel: DEFAULT_UNIFIED_SETTINGS.motionLevel })
+                }
+              />
+            ) : null
+          }
+          control={
+            <div className="grid w-full grid-cols-[5rem_minmax(0,1fr)] items-center gap-3 sm:w-auto sm:grid-cols-[7rem_10rem] sm:gap-4">
+              <PanelAnimationsPreview
+                durationMs={MOTION_LEVEL_PANEL_DURATION_MS[settings.motionLevel]}
+              />
+              <Select
+                value={settings.motionLevel}
+                onValueChange={(value) => {
+                  if (isMotionLevel(value)) updateSettings({ motionLevel: value });
+                }}
+              >
+                <SelectTrigger size="sm" className="w-full min-w-0" aria-label={t("Motion")}>
+                  <SelectValue>{t(MOTION_LEVEL_LABELS[settings.motionLevel])}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  <SelectItem value="off">{t("Off")}</SelectItem>
+                  <SelectItem value="calm">{t("Calm (default)")}</SelectItem>
+                  <SelectItem value="expressive">{t("Expressive")}</SelectItem>
+                </SelectPopup>
+              </Select>
+            </div>
+          }
+        />
+        <SettingsRow
+          {...searchableSetting("pause-continuous-indicators")}
+          description={t(
+            "Stop spinners, pulses, and shimmer from repeating. Always on while your system reduces motion.",
+          )}
+          resetAction={
+            settings.pauseContinuousIndicators ? (
+              <SettingResetButton
+                label={t("pause continuous indicators")}
+                onClick={() => updateSettings({ pauseContinuousIndicators: false })}
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.pauseContinuousIndicators || prefersReducedMotion}
+              disabled={prefersReducedMotion}
+              onCheckedChange={(checked) =>
+                updateSettings({ pauseContinuousIndicators: Boolean(checked) })
+              }
+              aria-label={t("Pause continuous indicators")}
+            />
+          }
+        />
+        <SettingsRow
           {...searchableSetting("accent-color")}
           description={t(
             "Color buttons, selections, and focus rings. Theme keeps the theme's own.",
@@ -501,63 +566,11 @@ export function AppearanceSettingsPanel() {
         />
         <AdvancedSettings
           targetIds={[
-            searchableSetting("panel-animations").id,
             searchableSetting("environment-identification").id,
             // Environment identification's search result lands on this section.
             "appearance-interface",
           ]}
         >
-          <SettingsRow
-            {...searchableSetting("panel-animations")}
-            description={t("Set how fast panels open and close.")}
-            control={
-              <div className="grid w-full grid-cols-[5rem_minmax(0,1fr)] items-center gap-3 sm:w-auto sm:grid-cols-[7rem_13rem] sm:gap-4">
-                <PanelAnimationsPreview durationMs={settings.panelAnimationDurationMs} />
-                <div className="flex w-full items-center gap-3">
-                  <output
-                    className="min-w-16 rounded-md bg-muted px-2 py-1 text-center font-mono text-xs font-medium tabular-nums text-foreground"
-                    htmlFor="panel-animation-duration"
-                  >
-                    {t("{value} ms", { value: settings.panelAnimationDurationMs })}
-                  </output>
-                  <input
-                    aria-label={t("Panel animation duration")}
-                    className="settings-slider min-w-0 flex-1"
-                    id="panel-animation-duration"
-                    max={MAX_PANEL_ANIMATION_DURATION_MS}
-                    min={MIN_PANEL_ANIMATION_DURATION_MS}
-                    onChange={(event) => {
-                      const panelAnimationDurationMs = Number(event.currentTarget.value);
-                      if (
-                        Number.isInteger(panelAnimationDurationMs) &&
-                        panelAnimationDurationMs >= MIN_PANEL_ANIMATION_DURATION_MS &&
-                        panelAnimationDurationMs <= MAX_PANEL_ANIMATION_DURATION_MS
-                      ) {
-                        updateSettings({ panelAnimationDurationMs });
-                      }
-                    }}
-                    step={25}
-                    style={panelAnimationDurationSliderStyle}
-                    type="range"
-                    value={settings.panelAnimationDurationMs}
-                  />
-                </div>
-              </div>
-            }
-            resetAction={
-              settings.panelAnimationDurationMs !==
-              DEFAULT_UNIFIED_SETTINGS.panelAnimationDurationMs ? (
-                <SettingResetButton
-                  label={t("panel animations")}
-                  onClick={() =>
-                    updateSettings({
-                      panelAnimationDurationMs: DEFAULT_UNIFIED_SETTINGS.panelAnimationDurationMs,
-                    })
-                  }
-                />
-              ) : null
-            }
-          />
           <SettingsRow
             {...searchableSetting("environment-identification")}
             description={environmentIdentificationDescription}

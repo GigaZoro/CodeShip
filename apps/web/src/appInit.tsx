@@ -88,6 +88,13 @@ function startClientAppearance(): void {
     if (previous?.statusColors !== settings.statusColors) {
       root.dataset.statusColors = settings.statusColors;
     }
+    if (previous?.motionLevel !== settings.motionLevel) {
+      root.dataset.motion = settings.motionLevel;
+    }
+    if (previous?.pauseContinuousIndicators !== settings.pauseContinuousIndicators) {
+      if (settings.pauseContinuousIndicators) root.dataset.indicators = "paused";
+      else delete root.dataset.indicators;
+    }
     if (previous?.accentColor !== settings.accentColor) {
       applyAccentColor(root, settings.accentColor);
     }
