@@ -1,31 +1,46 @@
-import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { PROVIDER_DISPLAY_NAMES, type ProviderOptionSelection } from "@t3tools/contracts/model";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  PROVIDER_DISPLAY_NAMES,
+  type ProviderOptionSelection,
+  type ServerProviderFunding,
+} from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import {
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
-  defaultInstanceIdForDriver,
   ProviderDriverKind,
   ProviderInstanceId,
+  defaultInstanceIdForDriver,
 } from "@t3tools/contracts/providerInstance";
-import type { ProviderWorkflowRequirements } from "@t3tools/contracts/providerWorkflow";
 import type {
   ProviderCreditGrant,
   ProviderCreditUse,
   ProviderRetryUsageLimitResult,
   ProviderUsageHold,
 } from "@t3tools/contracts/providerUsageLimits";
+import {
+  scheduledWorkflowParticipants,
+  type ProviderWorkflowParticipant,
+} from "@t3tools/contracts/providerWorkflow";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   type AutoModeModel,
   CodexSettings,
   isProviderInstanceBackgroundAllowed,
+  type ServerSettingsError,
   type ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts/settings";
-import { fullReadAt, creditsReadAt } from "@t3tools/provider-core/server/usageLimits";
+import {
+  fullReadAt,
+  creditsReadAt,
+  usageWindowCapacity,
+  usageObservationFresh,
+} from "@t3tools/provider-core/server/usageLimits";
 import { mergedProviderInstanceEnvironmentName } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { usageHistoryForRoutingMs } from "./AutoQuotaHistory.ts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   acceptedOptionSelections,
@@ -34,11 +49,6 @@ import {
   withModelSelectionOptions,
 } from "@t3tools/shared/model";
 import {
-  evaluateWorkflowAgainstRoster,
-  remainingWorkflowObligations,
-  workflowFromScheduledDelegates,
-} from "@t3tools/shared/providerWorkflow";
-import {
   activeAutoModeProvider,
   autoModeModelFor,
   autoModeProfileSelections,
@@ -46,6 +56,7 @@ import {
   effectiveAutoModeModelFor,
   orderProviderInstancesForFailover,
   resolveAutoModelSelection,
+  resolveQuotaAwareAutoProfiles,
   supportsAccountFailover,
 } from "@t3tools/shared/serverSettings";
 import {
@@ -80,32 +91,6 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ApiCreditRecovery from "../provider/ApiCreditRecovery.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import {
-  evaluateUsableAllowances,
-  type EvaluateUsableAllowancesInput,
-  type UsableAllowancesResult,
-} from "./AutoQuotaAllowance.ts";
-import {
-  evaluateFreshAutoCandidates,
-  freshAutoLaunchLimit,
-  freshAutoUsageBlock,
-  type FreshAutoCapabilityRequirements,
-  type FreshAutoEvaluation,
-  type FreshAutoSelectionResult,
-} from "./FreshAutoSelector.ts";
-import {
-  CrossProviderWorkflowLedger,
-  type CrossProviderPreservationInput,
-  type DeclareCrossProviderWorkflowInput,
-  type DeclaredCrossProviderWorkflow,
-  type UpdateCrossProviderWorkflowStageInput,
-} from "./CrossProviderReservation.ts";
-import {
-  FreshAutoLaunchLedger,
-  type FreshAutoAttachRunInput,
-  type FreshAutoReconcileInput,
-  type FreshAutoRestartRun,
-} from "./FreshAutoLaunchLedger.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
@@ -143,6 +128,10 @@ export interface AccountRoutingContext {
   /** Who asks and what is spent, for the prepaid credits the user allowed; absent: none spend. */
   readonly creditAccess?: PrepaidCreditSpend.CreditAccess;
   /** The adapters' verdict for this destination and requested model, evaluated for this search only. */
+  readonly workspaceFundingByModel?: ReadonlyMap<
+    ProviderInstanceId,
+    ReadonlyMap<string, ServerProviderFunding>
+  >;
   readonly workspaceFunding?: ReadonlyMap<
     ProviderInstanceId,
     NonNullable<ServerProvider["auth"]["funding"]>
@@ -452,10 +441,16 @@ function usableModel(provider: ServerProvider, input: ModelAdmissionInput): stri
     : null;
 }
 
+/** A limit whose end is known; Infinity marks a refusal or lapsed grant with no reset. */
+const knownLimitEnd = (limit: LimitEnd | null) =>
+  limit !== null && Number.isFinite(limit.end) ? limit : null;
+
 /** Checks a proposed automatic pick before ranking it or waiting for its usage to reset. */
 export function automaticAccountEligibility(
   provider: ServerProvider,
-  input: LimitInput & ModelAdmissionInput & Pick<AccountRoutingContext, "workspaceFunding">,
+  input: LimitInput &
+    ModelAdmissionInput &
+    Pick<AccountRoutingContext, "workspaceFunding" | "workspaceFundingByModel">,
 ) {
   const model = runnableModel(provider, input);
   if (
@@ -469,7 +464,9 @@ export function automaticAccountEligibility(
     provider.auth.fundingScope === "workspace"
       ? modelFunding === "metered" || modelFunding === "unknown"
         ? modelFunding
-        : input.workspaceFunding?.get(provider.instanceId)
+        : input.workspaceFundingByModel === undefined
+          ? input.workspaceFunding?.get(provider.instanceId)
+          : input.workspaceFundingByModel.get(provider.instanceId)?.get(model)
       : (modelFunding ?? provider.auth.funding);
   if (isPayPerUseAccount(provider)) {
     const limit = accountLimitDetail(provider, input, model);
@@ -477,7 +474,7 @@ export function automaticAccountEligibility(
       kind: limit === null ? "eligible" : "usage_limited",
       model,
       onCredits: false,
-      limitedUntilMs: limit?.end ?? null,
+      limitedUntilMs: knownLimitEnd(limit)?.end ?? null,
     } as const;
   }
   if (funding !== "included")
@@ -485,11 +482,17 @@ export function automaticAccountEligibility(
   const limit = usageLimitDetail(provider, input, model);
   const onCredits = runsOnCredits(provider, input, model);
   const usageAllowed = onCredits || provider.usageLimits?.usageAllowed !== false;
+  // A scoped reset cannot lift a separate account refusal whose end is unknown.
+  const recovery =
+    usageAllowed || knownLimitEnd(usageLimitDetail(provider, input)) !== null
+      ? knownLimitEnd(limit)
+      : null;
   return {
     kind: limit === null && usageAllowed ? "eligible" : "usage_limited",
     model,
     onCredits,
-    limitedUntilMs: limit?.end ?? null,
+    limitedUntilMs: recovery?.end ?? null,
+    ...(recovery?.estimated ? { limitedUntilEstimated: true as const } : {}),
   } as const;
 }
 
@@ -543,6 +546,31 @@ interface AccountSearch extends AccountRoutingContext {
   /** Automatic picks require a payer declaration. Explicit account routing retains its policy. */
   readonly funding?: "verified";
   readonly background?: boolean | undefined;
+}
+
+export interface AutoQuotaCandidateRequest {
+  readonly projectId: ProjectId;
+  readonly requesterThreadId?: ThreadId;
+  readonly cwd: string | null;
+  readonly registered: ReadonlySet<ProviderInstanceId>;
+  readonly acceptsAccount?: (provider: ServerProvider) => boolean;
+  readonly requiredOptions?: ModelSelection["options"];
+  readonly acceptsSelection?: (provider: ServerProvider, selection: ModelSelection) => boolean;
+  readonly seats: readonly ProviderWorkflowParticipant[];
+  /** A pending first prompt re-probes its own destination while using cached observations for peers. */
+  readonly refreshWorkspaceInstanceId?: ProviderInstanceId;
+  readonly cachedOnly?: boolean;
+  readonly background?: boolean;
+}
+
+export interface AutoQuotaCandidateContext extends AccountRoutingContext {
+  readonly fundingEvidence?: "known" | "unknown";
+  readonly settings: AccountRoutingContext["settings"] &
+    Pick<ServerSettingsValue, "delegatedTaskModelSelections">;
+  readonly projectId: ProjectId;
+  readonly selections: ReadonlyArray<ModelSelection>;
+  readonly executableInstanceIds: ReadonlySet<ProviderInstanceId>;
+  readonly mcpSignInsNeeded: McpSignInsNeeded;
 }
 
 export type ObserveAccount = (id: ProviderInstanceId, reason: AccountEligibility) => void;
@@ -2148,72 +2176,20 @@ export function usageBlock(
     readonly selection: ModelSelection | null;
     readonly projectId: ProjectId;
     readonly delegates: ReadonlyArray<ProviderDriverKind>;
-    readonly workflow?: ProviderWorkflowRequirements | undefined;
     readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
     readonly routingConstraints?: AutoRoutingConstraints | undefined;
     readonly background?: boolean | undefined;
     readonly scheduled?: boolean | undefined;
   },
 ): UsageBlock | null {
-  const effectiveWorkflow =
-    input.workflow ?? workflowFromScheduledDelegates({ delegates: input.delegates });
-  const obligations = remainingWorkflowObligations(effectiveWorkflow);
-  const delegateDrivers = new Set<ProviderDriverKind>([
-    ...input.delegates,
-    ...obligations.strictNamedDrivers,
-  ]);
-  const selectionWait =
-    input.selection === null
-      ? null
-      : input.selection.quotaAwareAuto === true
-        ? (() => {
-            const freshBlock = freshAutoUsageBlock({
-              ...input,
-              selection: input.selection,
-              mcpSignInsNeeded: new Map(),
-            });
-            if (freshBlock === null) return null;
-            return {
-              driver: freshBlock.driver,
-              end: freshBlock.until === null ? Infinity : Date.parse(freshBlock.until),
-              accounts: freshBlock.accounts,
-            };
-          })()
-        : launchWait({ ...input, selection: input.selection });
   const waits = [
-    selectionWait,
-    ...[...delegateDrivers].map((driver) => delegateWait(input, driver)),
+    input.selection === null || input.selection.quotaAwareAuto
+      ? null
+      : launchWait({ ...input, selection: input.selection }),
+    ...scheduledWorkflowParticipants(input.delegates).map(({ targets }) =>
+      delegateWait(input, targets[0].driverKind),
+    ),
   ].filter((wait) => wait !== null);
-
-  if (input.workflow !== undefined) {
-    const candidateDrivers = [
-      ...new Set([
-        ...input.providers.map((provider) => provider.driver),
-        ...obligations.referencedNamedDrivers,
-      ]),
-    ];
-    const driverWaits = new Map<ProviderDriverKind, NonNullable<ReturnType<typeof delegateWait>>>();
-    const roster = candidateDrivers.map((driver) => {
-      const wait = delegateWait(input, driver);
-      if (wait !== null) {
-        driverWaits.set(driver, wait);
-      }
-      return {
-        driver,
-        available: wait === null && input.providers.some((provider) => provider.driver === driver),
-      };
-    });
-    const evaluation = evaluateWorkflowAgainstRoster(input.workflow, roster);
-    if (!evaluation.feasible && driverWaits.size > 0) {
-      const relevantWaits = obligations.referencedNamedDrivers
-        .map((driver) => driverWaits.get(driver))
-        .filter((wait): wait is NonNullable<typeof wait> => wait !== undefined);
-      const pool = relevantWaits.length > 0 ? relevantWaits : [...driverWaits.values()];
-      const earliest = pool.reduce((best, wait) => (wait.end < best.end ? wait : best));
-      waits.push(earliest);
-    }
-  }
-
   if (waits.length === 0) return null;
   const last = waits.reduce((latest, wait) => (wait.end > latest.end ? wait : latest));
   return {
@@ -2325,6 +2301,13 @@ export class AccountRouting extends Context.Service<
         readonly routingConstraints?: AutoRoutingConstraints | undefined;
       } & CreditRequest,
     ) => Effect.Effect<AutoRouteResult>;
+    /** Accounts and observations available for a fresh quota-aware selection at its destination. */
+    readonly quotaCandidateContext: (
+      input: AutoQuotaCandidateRequest,
+    ) => Effect.Effect<
+      AutoQuotaCandidateContext,
+      ServerSettingsError | ProjectionStore.ProjectionStoreV2Error
+    >;
     /**
      * Subscription accounts that can run this model: plan usage before prepaid credits, signed-in
      * MCP before pending sign-in, then healthy with live usage, unread, and soft-draining; within
@@ -2416,7 +2399,6 @@ export class AccountRouting extends Context.Service<
       input: LaunchInput &
         CreditRequest & {
           readonly discoverMcpSignIns?: boolean;
-          readonly launchId?: string | undefined;
         },
     ) => Effect.Effect<LaunchRoute>;
     /**
@@ -2428,7 +2410,6 @@ export class AccountRouting extends Context.Service<
       readonly selection: ModelSelection | null;
       readonly projectId: ProjectId;
       readonly delegates: ReadonlyArray<ProviderDriverKind>;
-      readonly workflow?: ProviderWorkflowRequirements | undefined;
       readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
       readonly routingConstraints?: AutoRoutingConstraints | undefined;
     }) => Effect.Effect<UsageBlock | null>;
@@ -2438,112 +2419,6 @@ export class AccountRouting extends Context.Service<
      * leaves the hold to its reset.
      */
     readonly releaseAllowedHolds: Effect.Effect<boolean>;
-    /**
-     * Single-account usable allowance and earliest credible recovery across executable accounts,
-     * deduplicating duplicate local/remote/hub sightings per distinct entitlement.
-     */
-    readonly usableAllowances: (
-      input: {
-        readonly projectId: ProjectId;
-        readonly modelForProvider: EvaluateUsableAllowancesInput["modelForProvider"];
-        readonly observations?: EvaluateUsableAllowancesInput["observations"];
-        readonly workspaceFunding?: EvaluateUsableAllowancesInput["workspaceFunding"];
-        readonly background?: boolean | undefined;
-        readonly scheduled?: boolean | undefined;
-        readonly funding?: "verified" | "any";
-      } & CreditRequest,
-    ) => Effect.Effect<UsableAllowancesResult>;
-    /**
-     * Single destination-server selector for fresh Auto launches (interactive, scheduled, CLI,
-     * MCP, role-Auto delegate, and Auto reviewer). Advances provider-first rotation on selection.
-     */
-    readonly selectFreshAuto?: (
-      input: {
-        readonly selection?: ModelSelection | undefined;
-        readonly projectId: ProjectId;
-        readonly scheduled?: boolean | undefined;
-        readonly background?: boolean | undefined;
-        readonly routingConstraints?: AutoRoutingConstraints | undefined;
-        readonly capabilities?: FreshAutoCapabilityRequirements | undefined;
-        readonly discoverMcpSignIns?: boolean | undefined;
-        readonly funding?: "verified" | "any" | undefined;
-        readonly launchId?: string | undefined;
-        readonly requestWorkflowId?: string | undefined;
-        readonly preservation?: CrossProviderPreservationInput | undefined;
-      } & CreditRequest,
-    ) => Effect.Effect<FreshAutoSelectionResult>;
-    /** Associates a committed threadId/runId with an admitted fresh Auto launch. */
-    readonly attachAutoLaunchRun?: (input: FreshAutoAttachRunInput) => Effect.Effect<void>;
-    /** Reconciles a fresh Auto launch lifecycle transition idempotently. */
-    readonly reconcileAutoLaunch?: (input: FreshAutoReconcileInput) => Effect.Effect<void>;
-    /** Reconciles active Auto runs and releases stale unaccepted reservations after restart. */
-    readonly reconcileAutoRestart?: (
-      activeRuns: ReadonlyArray<FreshAutoRestartRun>,
-    ) => Effect.Effect<void>;
-    /** Declares an active cross-provider workflow and replaces prospective allowance. */
-    readonly declareCrossProviderWorkflow?: (
-      input: Omit<DeclareCrossProviderWorkflowInput, "nowMs"> & {
-        readonly nowMs?: number | undefined;
-      },
-    ) => Effect.Effect<DeclaredCrossProviderWorkflow>;
-    /** Rechecks remaining cross-provider workflow obligations at each stage. */
-    readonly updateCrossProviderWorkflowStage?: (
-      input: Omit<UpdateCrossProviderWorkflowStageInput, "nowMs"> & {
-        readonly nowMs?: number | undefined;
-      },
-    ) => Effect.Effect<DeclaredCrossProviderWorkflow | undefined>;
-    /** Attaches a running child run to a cross-provider workflow. */
-    readonly attachCrossProviderWorkflowChild?: (input: {
-      readonly workflowId: string;
-      readonly runId: RunId;
-      readonly nowMs?: number | undefined;
-    }) => Effect.Effect<boolean>;
-    /** Records a wait timeout without freeing any still-running child obligation. */
-    readonly recordCrossProviderWaitTimeout?: (input: {
-      readonly workflowId: string;
-      readonly childRunId: RunId;
-      readonly nowMs?: number | undefined;
-    }) => Effect.Effect<DeclaredCrossProviderWorkflow | undefined>;
-    /** Reconciles a cross-provider child run when it completes, fails, or is cancelled. */
-    readonly reconcileCrossProviderChildRun?: (input: {
-      readonly runId: RunId;
-      readonly status: "running" | "completed" | "failed" | "cancelled";
-      readonly driver?: ProviderDriverKind | undefined;
-      readonly releaseUnusedOnFailure?: boolean | undefined;
-      readonly nowMs?: number | undefined;
-    }) => Effect.Effect<DeclaredCrossProviderWorkflow | undefined>;
-    /** Releases unused commitments when a cross-provider workflow completes or is cancelled. */
-    readonly releaseCrossProviderWorkflow?: (input: {
-      readonly workflowId: string;
-      readonly outcome: "completed" | "cancelled";
-      readonly nowMs?: number | undefined;
-    }) => Effect.Effect<DeclaredCrossProviderWorkflow | undefined>;
-    /** Durably recovers cross-provider workflow ownership after restart. */
-    readonly reconcileCrossProviderRestart?: (input: {
-      readonly persistedWorkflows: ReadonlyArray<DeclaredCrossProviderWorkflow>;
-      readonly liveOwnerThreadIds: ReadonlySet<ThreadId>;
-      readonly liveRunIds: ReadonlySet<RunId>;
-      readonly nowMs?: number | undefined;
-    }) => Effect.Effect<void>;
-    /** Returns a serializable snapshot of active cross-provider workflows. */
-    readonly getCrossProviderWorkflowSnapshot?: () => Effect.Effect<
-      ReadonlyArray<DeclaredCrossProviderWorkflow>
-    >;
-    /**
-     * Read-only start-eligibility evaluation for fresh Auto launches sharing the exact same
-     * candidate evaluation boundary as selectFreshAuto without mutating rotation state.
-     */
-    readonly checkFreshAutoEligibility?: (
-      input: {
-        readonly selection?: ModelSelection | undefined;
-        readonly projectId: ProjectId;
-        readonly scheduled?: boolean | undefined;
-        readonly background?: boolean | undefined;
-        readonly routingConstraints?: AutoRoutingConstraints | undefined;
-        readonly capabilities?: FreshAutoCapabilityRequirements | undefined;
-        readonly funding?: "verified" | "any" | undefined;
-      } & CreditRequest,
-    ) => Effect.Effect<FreshAutoEvaluation>;
   }
 >()("t3/orchestration-v2/AccountRouting") {}
 
@@ -2584,6 +2459,11 @@ const USAGE_PROBE_TIMEOUT = "20 seconds";
 // Codex spends credits as soon as the plan runs out, so a turn start does not trust an older reading.
 const CREDIT_READING_MAX_AGE_MS = 2 * 60_000;
 
+function creditObservationFresh(at: string | undefined, nowMs: number): boolean {
+  const age = nowMs - Date.parse(at ?? "");
+  return age >= 0 && age <= CREDIT_READING_MAX_AGE_MS;
+}
+
 /** A Codex account with prepaid credits whose reading is too old to judge spending them from. */
 function creditReadingIsStale(provider: ServerProvider | undefined, model: string, nowMs: number) {
   if (
@@ -2600,10 +2480,7 @@ function creditReadingIsStale(provider: ServerProvider | undefined, model: strin
       usageWindowAppliesToModel(provider, window, canonicalModel(provider, model)),
   );
   return [full, creditsReadAt(limits), ...relevant.map((window) => window.observedAt ?? full)].some(
-    (at) => {
-      const age = nowMs - Date.parse(at ?? "");
-      return !(age >= 0 && age <= CREDIT_READING_MAX_AGE_MS);
-    },
+    (at) => !creditObservationFresh(at, nowMs),
   );
 }
 const MCP_LIST_CONCURRENCY = 4;
@@ -2621,11 +2498,13 @@ export const readMcpSignIns = Effect.fn("AccountRouting.readMcpSignIns")(functio
     readonly providers: ReadonlyArray<ServerProvider>;
     readonly nowMs: number;
     readonly mode: "discover" | "loaded";
+    readonly automatic?: boolean;
     /** Only this provider's accounts, when the choice is among them. */
     readonly driver?: ProviderDriverKind;
   },
 ) {
   if (
+    !input.automatic &&
     !input.settings.failoverLimitedThreads &&
     !input.providers.some(
       (provider) =>
@@ -2640,7 +2519,7 @@ export const readMcpSignIns = Effect.fn("AccountRouting.readMcpSignIns")(functio
       : mcp.discover(instanceId);
   const accounts = input.providers.filter(
     (provider) =>
-      providerKnowsModelRoom(provider, input) &&
+      (input.automatic || providerKnowsModelRoom(provider, input)) &&
       (input.driver === undefined || provider.driver === input.driver) &&
       ProviderMcp.canListMcpServers(provider, input.nowMs),
   );
@@ -2738,14 +2617,21 @@ export const layer = Layer.effect(
         settings: LimitInput["settings"],
         providers: ReadonlyArray<ServerProvider>,
         requesterThreadId: ThreadId | undefined,
+        previewAtMs?: number,
       ) {
         const grants = PrepaidCreditSpend.creditGrants(settings);
         if (grants.size === 0 || ledger === undefined) return PrepaidCreditSpend.NO_CREDIT_ACCESS;
-        // The reading this decision is made from counts first, so the cap holds against it.
-        yield* PrepaidCreditSpend.recordCreditBalances(ledger, providers, settings);
+        const preview =
+          previewAtMs === undefined
+            ? undefined
+            : providers.filter((provider) =>
+                creditObservationFresh(creditsReadAt(provider.usageLimits), previewAtMs),
+              );
+        if (preview === undefined)
+          yield* PrepaidCreditSpend.recordCreditBalances(ledger, providers, settings);
         const scoped = [...grants.values()].some((grant) => grant.threadIds !== undefined);
         return {
-          spent: yield* PrepaidCreditSpend.readCreditSpend(ledger),
+          spent: yield* PrepaidCreditSpend.readCreditSpend(ledger, preview),
           requesters:
             requesterThreadId === undefined
               ? []
@@ -2784,7 +2670,6 @@ export const layer = Layer.effect(
       readonly selection: ModelSelection | null;
       readonly projectId: ProjectId;
       readonly delegates: ReadonlyArray<ProviderDriverKind>;
-      readonly workflow?: ProviderWorkflowRequirements | undefined;
       readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
       readonly routingConstraints?: AutoRoutingConstraints | undefined;
       readonly background?: boolean | undefined;
@@ -2806,164 +2691,6 @@ export const layer = Layer.effect(
       return { block, providers, recordedLimits };
     });
     const probedAt = yield* Ref.make(new Map<ProviderInstanceId, number>());
-    const freshAutoLedger = new FreshAutoLaunchLedger();
-    const crossProviderLedger = new CrossProviderWorkflowLedger();
-    const freshAutoLaunchLocks = yield* KeyedLock.make<string>();
-    const admitFreshAuto = (
-      input: Parameters<typeof buildFreshAutoInput>[0] & {
-        readonly launchId?: string | undefined;
-      },
-    ) => {
-      const runAdmit = Effect.gen(function* () {
-        if (input.launchId !== undefined) {
-          const bound = freshAutoLedger.getBound(input.launchId);
-          if (
-            bound !== undefined &&
-            bound.candidate !== undefined &&
-            bound.evaluation !== undefined
-          ) {
-            return {
-              status: "selected" as const,
-              selection: bound.selection,
-              candidate: bound.candidate,
-              evaluation: bound.evaluation,
-              ...(bound.degradedReason === undefined
-                ? {}
-                : { degradedReason: bound.degradedReason }),
-            };
-          }
-        }
-        const freshInput = yield* buildFreshAutoInput(input);
-        const admitted = freshAutoLedger.admit(freshInput, { launchId: input.launchId });
-        if (admitted.status === "no_eligible") {
-          return admitted;
-        }
-        if (admitted.candidate !== undefined && admitted.evaluation !== undefined) {
-          return {
-            status: "selected" as const,
-            selection: admitted.selection,
-            candidate: admitted.candidate,
-            evaluation: admitted.evaluation,
-            ...(admitted.degradedReason === undefined
-              ? {}
-              : { degradedReason: admitted.degradedReason }),
-          };
-        }
-        const evaluation = evaluateFreshAutoCandidates(freshInput);
-        const driver =
-          freshInput.providers.find(
-            (provider) => provider.instanceId === admitted.selection.instanceId,
-          )?.driver ?? ProviderDriverKind.make("codex");
-        const allowance = evaluation.allowances.accounts.find(
-          (account) => account.instanceId === admitted.selection.instanceId,
-        ) ?? {
-          instanceId: admitted.selection.instanceId,
-          driver,
-          model: admitted.selection.model,
-          entitlementKey: `${driver}:${admitted.selection.instanceId}`,
-          executable: true as const,
-          eligibility: "eligible" as const,
-          usableNow: true,
-          onCredits: false,
-          meterStatus: "unknown" as const,
-          windows: [],
-          minRemainingPercent: null,
-          blockers: [],
-          recovery: { kind: "ready" as const },
-        };
-        const candidate = evaluation.eligible.find(
-          (entry) => entry.instanceId === admitted.selection.instanceId,
-        ) ?? {
-          instanceId: admitted.selection.instanceId,
-          driver,
-          model: admitted.selection.model,
-          ...(admitted.selection.options === undefined
-            ? {}
-            : { options: admitted.selection.options }),
-          selection: admitted.selection,
-          allowance,
-          onCredits: false,
-          pendingMcpSignIns: [],
-        };
-        return {
-          status: "selected" as const,
-          selection: admitted.selection,
-          candidate,
-          evaluation,
-          ...(admitted.degradedReason === undefined
-            ? {}
-            : { degradedReason: admitted.degradedReason }),
-        };
-      });
-      return input.launchId === undefined
-        ? runAdmit
-        : freshAutoLaunchLocks.withLock(input.launchId, runAdmit);
-    };
-    const buildFreshAutoInput = Effect.fn("AccountRouting.buildFreshAutoInput")(function* (input: {
-      readonly selection?: ModelSelection | undefined;
-      readonly projectId: ProjectId;
-      readonly scheduled?: boolean | undefined;
-      readonly background?: boolean | undefined;
-      readonly routingConstraints?: AutoRoutingConstraints | undefined;
-      readonly capabilities?: FreshAutoCapabilityRequirements | undefined;
-      readonly discoverMcpSignIns?: boolean | undefined;
-      readonly funding?: "verified" | "any" | undefined;
-      readonly requesterThreadId?: ThreadId | undefined;
-      readonly requestWorkflowId?: string | undefined;
-      readonly preservation?: CrossProviderPreservationInput | undefined;
-    }) {
-      const now = yield* DateTime.now;
-      const nowMs = DateTime.toEpochMillis(now);
-      const providers = yield* providerRegistry.getProviders;
-      const settings = yield* serverSettings.getSettings;
-      const recordedLimits = yield* readLimits(now, providers);
-      const mcpSignInsNeeded = yield* readMcpSignIns(mcp, {
-        settings,
-        providers,
-        nowMs,
-        mode: input.discoverMcpSignIns === true ? "discover" : "loaded",
-      });
-      const creditAccess = yield* readCreditAccess(settings, providers, input.requesterThreadId);
-      freshAutoLedger.pruneStaleAdmitted(nowMs);
-      freshAutoLedger.reconcileUsageReadings(providers);
-      return {
-        ...(input.selection === undefined ? {} : { selection: input.selection }),
-        projectId: input.projectId,
-        settings,
-        providers,
-        recordedLimits,
-        mcpSignInsNeeded,
-        nowMs,
-        creditAccess,
-        ...(input.scheduled === undefined ? {} : { scheduled: input.scheduled }),
-        ...(input.background === undefined ? {} : { background: input.background }),
-        ...(input.routingConstraints === undefined
-          ? {}
-          : { routingConstraints: input.routingConstraints }),
-        ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
-        ...(input.funding === undefined ? {} : { funding: input.funding }),
-        ...(() => {
-          const activeWorkflows =
-            input.preservation?.activeWorkflows ?? crossProviderLedger.activeWorkflows();
-          const requestWorkflowId =
-            input.requestWorkflowId ?? input.preservation?.requestWorkflowId;
-          if (
-            input.preservation === undefined &&
-            activeWorkflows.length === 0 &&
-            requestWorkflowId === undefined
-          ) {
-            return {};
-          }
-          return {
-            preservation: {
-              ...input.preservation,
-              activeWorkflows,
-              ...(requestWorkflowId === undefined ? {} : { requestWorkflowId }),
-            } satisfies CrossProviderPreservationInput,
-          };
-        })(),
-      };
-    });
     // Only a full read after the last refusal can say it no longer holds; a streamed update moves
     // `checkedAt` without reading the permission. A wrong lift costs one refused turn an hour. The
     // provider's own answer outranks its percentages, and the lift ends at the read, so a refusal
@@ -3169,6 +2896,291 @@ export const layer = Layer.effect(
             ),
           ),
       ),
+      quotaCandidateContext: Effect.fn("AccountRouting.quotaCandidateContext")(function* (input) {
+        const settings = yield* serverSettings.getSettings;
+        const targets = input.seats.flatMap((seat) => {
+          if (seat.targets) return Array.from(seat.targets);
+          const pin = settings.delegatedTaskModelSelections[seat.role ?? "general"];
+          return pin && !pin.autoAccount && !pin.quotaAwareAuto
+            ? [{ providerInstanceId: pin.instanceId, model: pin.model }]
+            : [];
+        });
+        const catalog = (provider: ServerProvider) => {
+          const bySlug = new Map(provider.models.map((model) => [model.slug, model]));
+          const allowed = (slug: string) => {
+            const model = bySlug.get(slug);
+            return (
+              !!model &&
+              (provider.auth.fundingScope === "workspace"
+                ? model.funding !== "metered" && model.funding !== "unknown"
+                : (model.funding ?? provider.auth.funding) === "included")
+            );
+          };
+          const models = new Set<string>();
+          const groups: ModelSelection[][] = [];
+          const addProfiles = (
+            options: ModelSelection["options"],
+            accepts?: typeof input.acceptsSelection,
+          ) => {
+            const profiles = resolveQuotaAwareAutoProfiles(provider, allowed, options).filter(
+              (profile) => !accepts || accepts(provider, profile),
+            );
+            if (profiles.length) groups.push(profiles);
+            for (const profile of profiles) models.add(profile.model);
+            return profiles[0];
+          };
+          const required = addProfiles(input.requiredOptions, input.acceptsSelection);
+          const standard = input.seats.length ? addProfiles([]) : undefined;
+          const base = standard ?? required;
+          const named = new Set<string>();
+          for (const target of targets) {
+            if (
+              target.environmentId ||
+              (target.driverKind && target.driverKind !== provider.driver) ||
+              (target.providerInstanceId && target.providerInstanceId !== provider.instanceId)
+            )
+              continue;
+            if (target.model) {
+              if (allowed(target.model)) {
+                models.add(target.model);
+                named.add(target.model);
+              }
+            } else if (target.options?.length) {
+              addProfiles(target.options);
+              if (input.requiredOptions?.length) {
+                addProfiles([
+                  ...new Map(
+                    [...target.options, ...input.requiredOptions].map((o) => [o.id, o]),
+                  ).values(),
+                ]);
+              }
+            }
+          }
+          return { provider, base, models, groups, named, bySlug };
+        };
+        const local = (provider: ServerProvider) =>
+          input.registered.has(provider.instanceId) &&
+          (input.acceptsAccount?.(provider) ?? true) &&
+          canAccountRun(provider, settings, input.projectId, { background: input.background });
+        const unverifiedCatalogs = new Set<ProviderInstanceId>();
+        const workspaceCatalogs = Effect.fn("AccountRouting.workspaceCatalogs")(function* (
+          rows: ReadonlyArray<ServerProvider>,
+          cachedOnly: boolean,
+          refresh?: ProviderInstanceId,
+        ) {
+          const read = providerRegistry.autoWorkspaceModels;
+          const cwd = input.cwd;
+          if (!read) return rows;
+          return yield* Effect.forEach(
+            rows,
+            (provider) =>
+              local(provider)
+                ? read({
+                    provider,
+                    cwd,
+                    cachedOnly: cachedOnly && provider.instanceId !== refresh,
+                  }).pipe(
+                    Effect.map((models) => {
+                      if (models === undefined) return provider;
+                      if (models === null || models.some((model) => model.funding === "unknown"))
+                        unverifiedCatalogs.add(provider.instanceId);
+                      else unverifiedCatalogs.delete(provider.instanceId);
+                      return { ...provider, models: models ?? [] };
+                    }),
+                  )
+                : Effect.succeed(provider),
+            { concurrency: 4 },
+          );
+        });
+        const initial = yield* workspaceCatalogs(
+          yield* providerRegistry.getProviders,
+          input.cachedOnly === true,
+          input.refreshWorkspaceInstanceId,
+        );
+        const started = DateTime.toEpochMillis(yield* DateTime.now);
+        const availableById = new Map(
+          initial.map((provider) => [provider.instanceId, catalog(provider).models]),
+        );
+        const providers = input.cachedOnly
+          ? initial
+          : yield* providerRegistry
+              .refreshUsageIfStale({
+                instanceIds: initial
+                  .filter(local)
+                  .filter((p) => availableById.get(p.instanceId)!.size > 0)
+                  .map((p) => p.instanceId),
+                waitMs: 750,
+                staleObservations: (provider) => {
+                  const models = availableById.get(provider.instanceId) ?? new Set<string>();
+                  const limits = provider.usageLimits;
+                  const stale = usageObservationFresh(fullReadAt(limits), started)
+                    ? []
+                    : ["account"];
+                  for (const window of limits?.windows ?? []) {
+                    if (
+                      [...models].some((model) =>
+                        usageWindowAppliesToModel(provider, window, model),
+                      ) &&
+                      usageWindowCapacity(limits!, window, started).evidence === "unknown"
+                    )
+                      stale.push(`window:${window.id}`);
+                  }
+                  return stale;
+                },
+              })
+              .pipe(Effect.flatMap((rows) => workspaceCatalogs(rows, true)));
+        const candidates = providers.filter(local).map(catalog);
+        const proofs = new Map<ProviderInstanceId, Map<string, ServerProviderFunding>>();
+        const verify = input.cachedOnly
+          ? providerRegistry.observedWorkspaceFunding
+          : providerRegistry.fundingForWorkspace;
+        const cwd = input.cwd;
+        const readAdmission = Effect.fn("AccountRouting.readAutoAdmission")(function* () {
+          const now = yield* DateTime.now;
+          return {
+            nowMs: DateTime.toEpochMillis(now),
+            recordedLimits: yield* projections.getUsageLimitedProviderInstances(
+              now,
+              runLiftsScope(providers),
+            ),
+          };
+        });
+        if (
+          verify &&
+          cwd &&
+          candidates.some(({ provider }) => provider.auth.fundingScope === "workspace")
+        ) {
+          const initialAdmission = yield* readAdmission();
+          const scoped = candidates.filter(
+            ({ provider }) => provider.auth.fundingScope === "workspace",
+          );
+          const history =
+            input.seats.length && ledger
+              ? yield* ledger<{ driver: string; model: string }>`
+            SELECT json_extract(r.payload_json, '$.autoRoute.driver') AS driver, json_extract(r.payload_json, '$.modelSelection.model') AS model
+            FROM orchestration_v2_projection_runs r
+            WHERE r.provider_instance_id IN ${ledger.in(scoped.map(({ provider }) => provider.instanceId))}
+              AND r.requested_at >= ${DateTime.formatIso(DateTime.makeUnsafe(initialAdmission.nowMs - usageHistoryForRoutingMs))}
+              AND r.status = 'completed' AND json_type(r.payload_json, '$.autoRoute.entitlement') = 'text'
+              AND EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts a JOIN orchestration_v2_projection_provider_turns p ON p.run_attempt_id = a.attempt_id
+                WHERE a.run_id = r.run_id AND p.completed_at IS NOT NULL)
+            GROUP BY 1, 2 HAVING count(*) >= 3
+          `.pipe(
+                  NodeSqliteClient.readOnly,
+                  Effect.orElseSucceed(() => []),
+                )
+              : [];
+          const previouslyUsed = Map.groupBy(history, (row) => row.driver);
+          yield* Effect.forEach(
+            candidates,
+            ({ provider, groups, named, bySlug }) =>
+              Effect.gen(function* () {
+                if (provider.auth.fundingScope !== "workspace") return;
+                const byModel = new Map<string, ServerProviderFunding>();
+                proofs.set(provider.instanceId, byModel);
+                const check = Effect.fn("AccountRouting.checkAutoModelFunding")(function* (
+                  model: string,
+                ) {
+                  const cached = byModel.get(model);
+                  if (cached) return cached;
+                  const funding = yield* verify({ provider, model, cwd });
+                  byModel.set(model, funding);
+                  return funding;
+                });
+                for (const model of named) yield* check(model);
+                const previouslyPriced = new Set(
+                  previouslyUsed.get(provider.driver)?.map((row) => row.model),
+                );
+                const peerMayShareAllowance = candidates.some(
+                  (c) =>
+                    c.provider.driver === provider.driver &&
+                    c.provider.instanceId !== provider.instanceId,
+                );
+                for (const profiles of groups) {
+                  const covered: string[][] = [];
+                  for (const [index, profile] of profiles.entries()) {
+                    const slug = profile.model;
+                    const pools = (provider.usageLimits?.windows ?? [])
+                      .filter((w) => usageWindowAppliesToModel(provider, w, slug))
+                      .map((w) => w.id);
+                    if (
+                      !peerMayShareAllowance &&
+                      !previouslyPriced.has(slug) &&
+                      covered.some(
+                        (seen) =>
+                          seen.length === pools.length && seen.every((p, i) => p === pools[i]),
+                      )
+                    )
+                      continue;
+
+                    if (
+                      index &&
+                      provider.auth.status !== "authenticated" &&
+                      !byModel.has(slug) &&
+                      (bySlug.get(slug)?.funding ?? provider.auth.funding) !== "included"
+                    ) {
+                      // An unknown login's unclassified catalog may be entirely paid. An existing per-model proof still counts.
+                      const cached = providerRegistry.observedWorkspaceFunding
+                        ? yield* providerRegistry.observedWorkspaceFunding({
+                            provider,
+                            model: slug,
+                            cwd,
+                          })
+                        : "unknown";
+                      if (cached !== "included") continue;
+                    }
+                    if ((yield* check(slug)) !== "included") continue;
+                    const admission = automaticAccountEligibility(provider, {
+                      model: slug,
+                      projectId: input.projectId,
+                      settings,
+                      ...initialAdmission,
+                      workspaceFundingByModel: proofs,
+                    });
+                    if (admission.kind === "eligible" && !admission.onCredits) covered.push(pools);
+                  }
+                }
+              }),
+            { concurrency: 4, discard: true },
+          );
+        }
+        const { nowMs, recordedLimits } = yield* readAdmission();
+        const creditAccess = yield* readCreditAccess(
+          settings,
+          providers,
+          input.requesterThreadId,
+          input.cachedOnly && input.refreshWorkspaceInstanceId === undefined ? nowMs : undefined,
+        );
+        return {
+          providers,
+          settings,
+          nowMs,
+          projectId: input.projectId,
+          selections: candidates.flatMap(({ base }) => (base ? [base] : [])),
+          executableInstanceIds: new Set(candidates.map(({ provider }) => provider.instanceId)),
+          workspaceFundingByModel: proofs,
+          fundingEvidence: candidates.some(
+            ({ provider }) =>
+              unverifiedCatalogs.has(provider.instanceId) ||
+              (provider.auth.fundingScope === "workspace" &&
+                (!proofs.has(provider.instanceId) ||
+                  [...proofs.get(provider.instanceId)!.values()].some(
+                    (funding) => funding === "unknown",
+                  ))),
+          )
+            ? "unknown"
+            : "known",
+          creditAccess,
+          recordedLimits,
+          mcpSignInsNeeded: yield* readMcpSignIns(mcp, {
+            settings,
+            providers,
+            nowMs,
+            mode: "loaded",
+            automatic: true,
+          }),
+        };
+      }),
       accountsWithRoom: Effect.fn("AccountRouting.accountsWithRoom")(
         function* (input) {
           const now = yield* DateTime.now;
@@ -3394,16 +3406,7 @@ export const layer = Layer.effect(
       ),
       launchLimit: Effect.fn("AccountRouting.launchLimit")(
         function* (input) {
-          if (input.selection.quotaAwareAuto === true) {
-            const freshInput = yield* buildFreshAutoInput({
-              selection: input.selection,
-              projectId: input.projectId,
-              background: input.background,
-              routingConstraints: input.routingConstraints,
-              requesterThreadId: input.requesterThreadId,
-            });
-            return freshAutoLaunchLimit(freshInput);
-          }
+          if (input.selection.quotaAwareAuto === true) return null;
           const now = yield* DateTime.now;
           const providers = yield* providerRegistry.getProviders;
           const limited = yield* readLimits(now, providers);
@@ -3440,29 +3443,7 @@ export const layer = Layer.effect(
           const stay: LaunchRoute = { selection: input.selection, failover: null };
           const hasExclusions =
             input.excludedInstanceIds !== undefined && input.excludedInstanceIds.length > 0;
-          if (input.selection.quotaAwareAuto === true) {
-            const picked = yield* admitFreshAuto({
-              selection: input.selection,
-              projectId: input.projectId,
-              scheduled: input.scheduled,
-              background: input.background,
-              routingConstraints: input.routingConstraints,
-              ...(hasExclusions
-                ? { capabilities: { excludedInstanceIds: new Set(input.excludedInstanceIds) } }
-                : {}),
-              discoverMcpSignIns: input.discoverMcpSignIns,
-              requesterThreadId: input.requesterThreadId,
-              ...(input.launchId === undefined ? {} : { launchId: input.launchId }),
-            });
-            if (picked.status === "no_eligible") return stay;
-            return {
-              selection: picked.selection,
-              failover: null,
-              ...(picked.degradedReason === undefined
-                ? {}
-                : { degradedReason: picked.degradedReason }),
-            };
-          }
+          if (input.selection.quotaAwareAuto === true) return stay;
           const settings = yield* serverSettings.getSettings;
           const now = yield* DateTime.now;
           const providers = yield* providerRegistry.getProviders;
@@ -3609,201 +3590,6 @@ export const layer = Layer.effect(
               Effect.logWarning("orchestration-v2.account-routing.failed", { cause }).pipe(
                 Effect.as({ selection: input.selection, move: null }),
               ),
-            ),
-          ),
-      ),
-      usableAllowances: Effect.fn("AccountRouting.usableAllowances")(
-        function* (input) {
-          const now = yield* DateTime.now;
-          const providers = yield* providerRegistry.getProviders;
-          const settings = yield* serverSettings.getSettings;
-          return evaluateUsableAllowances({
-            providers,
-            settings,
-            projectId: input.projectId,
-            modelForProvider: input.modelForProvider,
-            recordedLimits: yield* readLimits(now, providers),
-            nowMs: DateTime.toEpochMillis(now),
-            creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
-            ...(input.observations === undefined ? {} : { observations: input.observations }),
-            ...(input.workspaceFunding === undefined
-              ? {}
-              : { workspaceFunding: input.workspaceFunding }),
-            ...(input.background === undefined ? {} : { background: input.background }),
-            ...(input.scheduled === undefined ? {} : { scheduled: input.scheduled }),
-            ...(input.funding === undefined ? {} : { funding: input.funding }),
-          });
-        },
-        (effect) =>
-          effect.pipe(
-            Effect.catchCause((cause) =>
-              Effect.gen(function* () {
-                yield* Effect.logWarning(
-                  "orchestration-v2.account-routing.usable-allowances-failed",
-                  { cause },
-                );
-                const now = yield* DateTime.now;
-                return {
-                  nowMs: DateTime.toEpochMillis(now),
-                  accounts: [],
-                  usableAccounts: [],
-                  distinctEntitlements: [],
-                  byDriver: new Map(),
-                  overall: {
-                    usableNow: false,
-                    usableAccountIds: [],
-                    earliestReported: null,
-                    earliestEstimated: null,
-                    unknownRecoveryAccountIds: [],
-                    earliestKnown: null,
-                  },
-                } satisfies UsableAllowancesResult;
-              }),
-            ),
-          ),
-      ),
-      selectFreshAuto: Effect.fn("AccountRouting.selectFreshAuto")(
-        function* (input) {
-          return yield* admitFreshAuto(input);
-        },
-        (effect) =>
-          effect.pipe(
-            Effect.catchCause((cause) =>
-              Effect.gen(function* () {
-                yield* Effect.logWarning(
-                  "orchestration-v2.account-routing.select-fresh-auto-failed",
-                  { cause },
-                );
-                const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-                const emptyAllowances: UsableAllowancesResult = {
-                  nowMs,
-                  accounts: [],
-                  usableAccounts: [],
-                  distinctEntitlements: [],
-                  byDriver: new Map(),
-                  overall: {
-                    usableNow: false,
-                    usableAccountIds: [],
-                    earliestReported: null,
-                    earliestEstimated: null,
-                    unknownRecoveryAccountIds: [],
-                    earliestKnown: null,
-                  },
-                };
-                return {
-                  status: "no_eligible",
-                  evaluation: {
-                    eligible: [],
-                    ineligible: [],
-                    allowances: emptyAllowances,
-                    recovery: null,
-                  },
-                  recovery: null,
-                } satisfies FreshAutoSelectionResult;
-              }),
-            ),
-          ),
-      ),
-      attachAutoLaunchRun: Effect.fn("AccountRouting.attachAutoLaunchRun")(function* (input) {
-        const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-        freshAutoLedger.attachRun({ ...input, nowMs });
-      }),
-      reconcileAutoLaunch: Effect.fn("AccountRouting.reconcileAutoLaunch")(function* (input) {
-        const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-        freshAutoLedger.reconcile({ ...input, nowMs });
-      }),
-      reconcileAutoRestart: Effect.fn("AccountRouting.reconcileAutoRestart")(
-        function* (activeRuns) {
-          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-          freshAutoLedger.reconcileRestart(activeRuns, nowMs);
-        },
-      ),
-      declareCrossProviderWorkflow: Effect.fn("AccountRouting.declareCrossProviderWorkflow")(
-        function* (input) {
-          const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-          return crossProviderLedger.declare({ ...input, nowMs });
-        },
-      ),
-      updateCrossProviderWorkflowStage: Effect.fn(
-        "AccountRouting.updateCrossProviderWorkflowStage",
-      )(function* (input) {
-        const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-        return crossProviderLedger.updateStage({ ...input, nowMs });
-      }),
-      attachCrossProviderWorkflowChild: Effect.fn(
-        "AccountRouting.attachCrossProviderWorkflowChild",
-      )(function* (input) {
-        const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-        return crossProviderLedger.attachChildRun(input.workflowId, input.runId, nowMs);
-      }),
-      recordCrossProviderWaitTimeout: Effect.fn("AccountRouting.recordCrossProviderWaitTimeout")(
-        function* (input) {
-          const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-          return crossProviderLedger.recordWaitTimeout(input.workflowId, input.childRunId, nowMs);
-        },
-      ),
-      reconcileCrossProviderChildRun: Effect.fn("AccountRouting.reconcileCrossProviderChildRun")(
-        function* (input) {
-          const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-          return crossProviderLedger.reconcileChildRun({ ...input, nowMs });
-        },
-      ),
-      releaseCrossProviderWorkflow: Effect.fn("AccountRouting.releaseCrossProviderWorkflow")(
-        function* (input) {
-          const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-          return crossProviderLedger.release(input.workflowId, input.outcome, nowMs);
-        },
-      ),
-      reconcileCrossProviderRestart: Effect.fn("AccountRouting.reconcileCrossProviderRestart")(
-        function* (input) {
-          const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-          crossProviderLedger.reconcileRestart({ ...input, nowMs });
-        },
-      ),
-      getCrossProviderWorkflowSnapshot: Effect.fn(
-        "AccountRouting.getCrossProviderWorkflowSnapshot",
-      )(function* () {
-        return crossProviderLedger.snapshot();
-      }),
-      checkFreshAutoEligibility: Effect.fn("AccountRouting.checkFreshAutoEligibility")(
-        function* (input) {
-          const freshInput = yield* buildFreshAutoInput({
-            ...input,
-            discoverMcpSignIns: false,
-          });
-          return evaluateFreshAutoCandidates(freshInput);
-        },
-        (effect) =>
-          effect.pipe(
-            Effect.catchCause((cause) =>
-              Effect.gen(function* () {
-                yield* Effect.logWarning(
-                  "orchestration-v2.account-routing.check-fresh-auto-failed",
-                  { cause },
-                );
-                const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-                const emptyAllowances: UsableAllowancesResult = {
-                  nowMs,
-                  accounts: [],
-                  usableAccounts: [],
-                  distinctEntitlements: [],
-                  byDriver: new Map(),
-                  overall: {
-                    usableNow: false,
-                    usableAccountIds: [],
-                    earliestReported: null,
-                    earliestEstimated: null,
-                    unknownRecoveryAccountIds: [],
-                    earliestKnown: null,
-                  },
-                };
-                return {
-                  eligible: [],
-                  ineligible: [],
-                  allowances: emptyAllowances,
-                  recovery: null,
-                } satisfies FreshAutoEvaluation;
-              }),
             ),
           ),
       ),

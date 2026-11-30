@@ -381,6 +381,7 @@ describe("acpRegistrySnapshotReadiness", () => {
       const settings = decodeSettings({ agentId: "test-agent" });
       const environment = { PATH: "/provider/bin" };
       let receivedEnvironment: NodeJS.ProcessEnv | undefined;
+      let receivedCwd: string | undefined;
       const snapshot = yield* checkAcpRegistryProviderStatus(
         {
           ...identity,
@@ -391,6 +392,7 @@ describe("acpRegistrySnapshotReadiness", () => {
         (input) =>
           Effect.sync(() => {
             receivedEnvironment = input.environment;
+            receivedCwd = input.cwd;
             return {
               probe: {
                 instanceId: identity.instanceId,
@@ -419,6 +421,7 @@ describe("acpRegistrySnapshotReadiness", () => {
       );
 
       expect(receivedEnvironment).toBe(environment);
+      expect(receivedCwd).toBe("/workspace");
       expect(snapshot).toMatchObject({
         auth: { status: "unknown" },
         models: [{ slug: "agent-model" }],

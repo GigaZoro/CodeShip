@@ -1,24 +1,38 @@
 import {
+  OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderThread,
+  OrchestrationV2StoredEvent,
+  isOrchestrationV2TerminalRunStatus,
+  type OrchestrationV2Subagent,
+  OrchestrationV2SubagentJson,
+  OrchestrationV2TurnItemJson,
+  OrchestrationV2ExecutionNodeJson,
+  OrchestrationV2AppThreadJson,
+  type OrchestrationV2Run,
+  OrchestrationV2RunStatus,
+} from "@t3tools/contracts/orchestrationV2";
+import {
   CommandId,
+  EnvironmentId,
+  type EventId,
   CheckpointId,
   ProviderThreadId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
   NodeId,
-  type ProjectId,
+  ProjectId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
-import {
-  isOrchestrationV2TerminalRunStatus,
-  type OrchestrationV2Run,
-  OrchestrationV2RunStatus,
-  OrchestrationV2DomainEvent,
-  type OrchestrationV2ProviderThread,
-  OrchestrationV2StoredEvent,
-} from "@t3tools/contracts/orchestrationV2";
+import { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { ProviderWorkflowRounds, workflowTargetRank } from "@t3tools/contracts/providerWorkflow";
+import { readAcceptedQuotaWorkflows } from "./AutoWorkflowDemand.ts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -34,12 +48,179 @@ import { projectDomainEventForWire } from "./WireProjection.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import { nodePayloadSql } from "./NodePayloadColumns.ts";
+import { turnItemPayloadSql } from "./TurnItemPayloadColumns.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
 import { agentStartedSettlementBlockers } from "./agentStartedSettlement.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+
+const decodeAutoRouteThread = Schema.decodeEffect(
+  Schema.fromJsonString(OrchestrationV2AppThreadJson),
+);
+
+interface ParentTaskRebind {
+  readonly observed: OrchestrationV2Subagent;
+  readonly workflow?: {
+    readonly projectId: ProjectId;
+    readonly declarationId: NodeId;
+    readonly fingerprint: string;
+  };
+  readonly driver: ProviderDriverKind;
+  readonly selection: ModelSelection;
+  readonly childProviderThreadId: ProviderThreadId;
+  readonly taskEventId: EventId;
+  readonly itemEventId: EventId;
+  readonly nodeEventId: EventId;
+  readonly at: DateTime.Utc;
+}
+const decodeReboundTask = Schema.decodeEffect(Schema.fromJsonString(OrchestrationV2SubagentJson));
+const decodeReboundItem = Schema.decodeEffect(Schema.fromJsonString(OrchestrationV2TurnItemJson));
+const decodeReboundNode = Schema.decodeEffect(
+  Schema.fromJsonString(OrchestrationV2ExecutionNodeJson),
+);
+const encodeWorkflowRetrySnapshot = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Tuple([
+      ProviderWorkflowRounds,
+      Schema.Array(
+        Schema.Tuple([
+          Schema.String,
+          Schema.Struct({
+            taskId: NodeId,
+            driver: ProviderDriverKind,
+            status: Schema.String,
+            childThreadId: Schema.NullOr(ThreadId),
+            childProjectId: Schema.NullOr(ProjectId),
+            role: Schema.optional(DelegatedTaskRole),
+            selection: Schema.optional(ModelSelection),
+            environmentId: Schema.optional(EnvironmentId),
+          }),
+        ]),
+      ),
+    ]),
+  ),
+);
+const workflowRetryFingerprint = Effect.fn("EventSink.workflowRetryFingerprint")(function* (
+  projectId: ProjectId,
+  declarationId: NodeId,
+) {
+  const plans = yield* readAcceptedQuotaWorkflows(projectId, declarationId);
+  const plan = plans.find((entry) => entry.declarationTaskId === declarationId);
+  return plan
+    ? yield* encodeWorkflowRetrySnapshot([
+        plan.rounds,
+        [...plan.members].sort(([left], [right]) => left.localeCompare(right)),
+      ])
+    : null;
+});
+const reboundParentEvents = Effect.fn("EventSink.reboundParentEvents")(function* (
+  binding: ParentTaskRebind,
+  childThreadId: ThreadId,
+  childTaskId: string | null,
+) {
+  const before = binding.observed;
+  if (before.id !== childTaskId || before.runId === null || !before.modelSelection) return null;
+  if (
+    binding.workflow &&
+    (yield* workflowRetryFingerprint(
+      binding.workflow.projectId,
+      binding.workflow.declarationId,
+    )) !== binding.workflow.fingerprint
+  )
+    return null;
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ task: string; item: string; node: string }>`
+    SELECT task.payload_json AS task, ${sql.literal(turnItemPayloadSql("item"))} AS item, ${sql.literal(nodePayloadSql("node"))} AS node
+    FROM orchestration_v2_projection_subagents task
+    JOIN orchestration_v2_projection_runs owner ON owner.run_id = task.run_id AND owner.thread_id = task.thread_id
+    JOIN orchestration_v2_projection_nodes node ON node.node_id = task.subagent_id AND node.thread_id = task.thread_id AND node.run_id = task.run_id
+    JOIN orchestration_v2_projection_turn_items item ON item.thread_id = task.thread_id AND item.node_id = task.subagent_id AND item.run_id = task.run_id AND item.type = 'subagent'
+    WHERE task.thread_id = ${before.threadId} AND task.run_id = ${before.runId} AND task.subagent_id = ${before.id}
+      AND task.child_thread_id = ${childThreadId}
+      AND owner.status NOT IN ('cancelled', 'rolled_back')
+      AND COALESCE(json_extract(owner.payload_json, '$.delegatedCompletion.disposition'), 'open') != 'stopped'
+    LIMIT 2
+  `;
+  const row = rows[0];
+  if (rows.length !== 1 || !row) return null;
+  const task = yield* decodeReboundTask(row.task);
+  const item = yield* decodeReboundItem(row.item);
+  const node = yield* decodeReboundNode(row.node);
+  if (
+    !["running", "pending"].includes(task.status) ||
+    task.status !== before.status ||
+    task.origin !== "app_owned" ||
+    task.remoteChild ||
+    task.command ||
+    task.completedAt !== null ||
+    task.driver !== before.driver ||
+    task.providerInstanceId !== before.providerInstanceId ||
+    task.providerThreadId !== before.providerThreadId ||
+    !task.modelSelection ||
+    !modelSelectionsEqual(task.modelSelection, before.modelSelection) ||
+    task.model !== before.model ||
+    task.workflowRole !== before.workflowRole ||
+    !Equal.equals(task.workflowParticipation, before.workflowParticipation) ||
+    node.kind !== "subagent" ||
+    !["running", "pending"].includes(node.status) ||
+    (node.providerThreadId !== null && node.providerThreadId !== before.providerThreadId) ||
+    node.completedAt !== null ||
+    node.providerTurnId !== null ||
+    item.type !== "subagent" ||
+    item.subagentId !== task.id ||
+    item.childThreadId !== childThreadId ||
+    item.origin !== "app_owned" ||
+    !["running", "pending"].includes(item.status) ||
+    item.driver !== before.driver ||
+    item.providerInstanceId !== before.providerInstanceId ||
+    item.completedAt !== null
+  )
+    return null;
+  const common = {
+    threadId: task.threadId,
+    runId: before.runId,
+    nodeId: task.id,
+    occurredAt: binding.at,
+    driver: binding.driver,
+    providerInstanceId: binding.selection.instanceId,
+  };
+  return [
+    {
+      ...common,
+      id: binding.taskEventId,
+      type: "subagent.updated",
+      payload: {
+        ...task,
+        driver: binding.driver,
+        providerInstanceId: binding.selection.instanceId,
+        providerThreadId: binding.childProviderThreadId,
+        model: binding.selection.model,
+        modelSelection: binding.selection,
+        updatedAt: binding.at,
+      },
+    },
+    {
+      ...common,
+      id: binding.itemEventId,
+      type: "turn-item.updated",
+      payload: {
+        ...item,
+        driver: binding.driver,
+        providerInstanceId: binding.selection.instanceId,
+        updatedAt: binding.at,
+      },
+    },
+    {
+      ...common,
+      id: binding.nodeEventId,
+      type: "node.updated",
+      payload: { ...node, providerThreadId: binding.childProviderThreadId },
+    },
+  ] satisfies OrchestrationV2DomainEvent[];
+});
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
   "EventSinkWriteError",
@@ -110,7 +291,13 @@ export interface EventSinkV2Shape {
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
+  readonly workflowRetryFingerprint?: (
+    projectId: ProjectId,
+    declarationId: NodeId,
+  ) => Effect.Effect<string | null, EventSinkV2Error>;
   readonly writeIfRunCurrent: (input: {
+    readonly rebindThreadSelectionFrom?: ModelSelection;
+    readonly rebindParentTask?: ParentTaskRebind;
     readonly guardPendingUserInputCancellations?: boolean;
     readonly commandId?: CommandId;
     readonly threadId: ThreadId;
@@ -122,6 +309,7 @@ export interface EventSinkV2Shape {
   }) => Effect.Effect<
     {
       readonly committed: boolean;
+      readonly parentTaskDeclined?: true;
       readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
     },
     EventSinkV2Error
@@ -566,13 +754,25 @@ const layerBase: Layer.Layer<
             const rows = yield* sql<{
               readonly status: string;
               readonly active_attempt_id: string | null;
+              readonly delegated_task_id: string | null;
             }>`
             SELECT
-              status,
-              json_extract(payload_json, '$.activeAttemptId') AS active_attempt_id
-            FROM orchestration_v2_projection_runs
-            WHERE run_id = ${input.runId}
-              AND thread_id = ${input.threadId}
+              r.status,
+              json_extract(r.payload_json, '$.activeAttemptId') AS active_attempt_id,
+              COALESCE(
+                json_extract(r.payload_json, '$.delegatedTaskId'),
+                CASE
+                  WHEN r.ordinal = 1
+                   AND json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                   AND json_extract(t.payload_json, '$.forkedFrom.type') = 'node'
+                  THEN json_extract(t.payload_json, '$.forkedFrom.nodeId')
+                END
+              ) AS delegated_task_id
+            FROM orchestration_v2_projection_runs r
+            LEFT JOIN orchestration_v2_projection_threads t
+              ON t.thread_id = r.thread_id
+            WHERE r.run_id = ${input.runId}
+              AND r.thread_id = ${input.threadId}
             LIMIT 1
           `;
             const current = rows[0];
@@ -587,10 +787,53 @@ const layerBase: Layer.Layer<
               };
             }
 
+            let events = input.events;
+            if (input.rebindThreadSelectionFrom !== undefined) {
+              const [row] = yield* sql<{ readonly payload_json: string }>`
+                SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${input.threadId}
+              `;
+              if (row === undefined) return { committed: false as const, storedEvents: [] };
+              const currentThread = yield* decodeAutoRouteThread(row.payload_json);
+              const from = input.rebindThreadSelectionFrom;
+              events = events.flatMap((event): ReadonlyArray<OrchestrationV2DomainEvent> => {
+                if (event.type !== "thread.model-selection-updated") return [event];
+                if (
+                  currentThread.autoRouteOwnerRunId !== input.runId ||
+                  !modelSelectionsEqual(currentThread.modelSelection, from)
+                )
+                  return [];
+                return [
+                  {
+                    ...event,
+                    payload: {
+                      ...currentThread,
+                      providerInstanceId: event.payload.providerInstanceId,
+                      modelSelection: event.payload.modelSelection,
+                      activeProviderThreadId: event.payload.activeProviderThreadId,
+                      updatedAt: event.payload.updatedAt,
+                    },
+                  },
+                ];
+              });
+            }
+            if (input.rebindParentTask) {
+              const parentEvents = yield* reboundParentEvents(
+                input.rebindParentTask,
+                input.threadId,
+                current.delegated_task_id,
+              ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+              if (parentEvents === null)
+                return {
+                  committed: false as const,
+                  parentTaskDeclined: true as const,
+                  storedEvents: [],
+                };
+              events = [...parentEvents, ...events];
+            }
             const normalized = yield* normalizeEvents(
               input.guardPendingUserInputCancellations === true
-                ? yield* guardUserInputCancellations(input.events)
-                : input.events,
+                ? yield* guardUserInputCancellations(events)
+                : events,
               input.commandId,
             );
             const storedEvents = yield* eventStore.append({
@@ -764,12 +1007,67 @@ const layerBase: Layer.Layer<
       return null;
     });
 
+    const workflowParticipantRefusal = Effect.fn("EventSink.workflowParticipantRefusal")(function* (
+      task: OrchestrationV2Subagent,
+    ) {
+      const membership = task.workflowParticipation;
+      if (!membership) return;
+      const members =
+        membership.declaredBy === undefined
+          ? []
+          : (yield* projectionStore.getThreadRecords(task.threadId, ["subagents"], {
+              workflowDeclarationId: membership.declaredBy,
+            })).subagents;
+      const rounds =
+        membership.declaredBy === undefined
+          ? membership.rounds
+          : members.find((member) => member.id === membership.declaredBy)?.workflowParticipation
+              ?.rounds;
+      const round = rounds?.find((candidate) =>
+        candidate.participants.some((p) => p.id === membership.participant),
+      );
+      const slot = round?.participants.find((p) => p.id === membership.participant);
+      if (!round || !slot)
+        return "The workflow declaration or participant does not exist in this parent thread.";
+      if (slot.role !== undefined && slot.role !== (task.workflowRole ?? "general"))
+        return "The delegated role does not match the workflow participant.";
+      const drivers = new Map<string, ProviderDriverKind>();
+      for (const member of members) {
+        if (
+          member.workflowParticipation &&
+          !["cancelled", "failed", "interrupted"].includes(member.status)
+        )
+          drivers.set(member.workflowParticipation.participant, member.driver);
+      }
+      if (drivers.has(slot.id)) return "This workflow participant has already been accepted.";
+      if (
+        !task.modelSelection ||
+        workflowTargetRank(
+          slot,
+          task.driver,
+          task.modelSelection,
+          drivers,
+          task.remoteChild?.environmentId,
+        ) === null
+      )
+        return "The selected provider, model, or options are outside the participant's permitted choices.";
+      drivers.set(slot.id, task.driver);
+      if (round.minimumDistinctDrivers !== undefined) {
+        const assigned = round.participants.flatMap((participant) =>
+          drivers.has(participant.id) ? [drivers.get(participant.id)!] : [],
+        );
+        const remaining = round.participants.length - assigned.length;
+        if (new Set(assigned).size + remaining < round.minimumDistinctDrivers)
+          return "This choice prevents the workflow round from reaching its required provider diversity.";
+      }
+    });
+
     const commitCommandEffect = Effect.fn("orchestrationV2.EventSink.commitCommand")(function* (
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
     ) {
       const result = yield* commitThenPublish(
         Effect.gen(function* () {
-          const reserved = yield* commandReceipts.insertIfAbsent({
+          const reserved: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,
             threadId: input.threadId,
             commandType: input.commandType,
@@ -777,8 +1075,8 @@ const layerBase: Layer.Layer<
             resultSequence: 0,
             status: "accepted",
             error: null,
-          });
-          if (!reserved) {
+          };
+          if (!(yield* commandReceipts.insertIfAbsent(reserved))) {
             const existing = yield* existingCommandResult(input.commandId);
             return {
               ...existing,
@@ -814,6 +1112,30 @@ const layerBase: Layer.Layer<
             };
           }
 
+          // A local pre-send retry can rebind a participant without taking the parent's dispatch lock.
+          if (
+            input.commandType === "delegated_task.request" ||
+            input.commandType === "delegated_task.remote.request"
+          ) {
+            for (const event of input.events) {
+              if (event.type !== "subagent.updated" || !event.payload.workflowParticipation)
+                continue;
+              const error = yield* workflowParticipantRefusal(event.payload);
+              if (error !== undefined) {
+                const receipt = { ...reserved, status: "rejected" as const, error };
+                yield* commandReceipts.upsert(receipt);
+                return {
+                  receipt,
+                  storedEvents: [],
+                  outcomes: [],
+                  committed: true as const,
+                  rejectedByGuard: false as const,
+                  cancelledEffectIds: [],
+                };
+              }
+            }
+          }
+
           const normalized = yield* normalizeEvents(input.events, input.commandId);
           const storedEvents = yield* eventStore.append({
             commandId: input.commandId,
@@ -832,15 +1154,7 @@ const layerBase: Layer.Layer<
           }
           const outcomes = yield* applyStoredEvents(storedEvents);
           yield* effectOutbox.enqueue(input.effects);
-          const receipt: CommandReceiptStore.CommandReceiptV2 = {
-            commandId: input.commandId,
-            threadId: input.threadId,
-            commandType: input.commandType,
-            acceptedAt: input.acceptedAt,
-            resultSequence: sequence,
-            status: "accepted",
-            error: null,
-          };
+          const receipt = { ...reserved, resultSequence: sequence };
           yield* commandReceipts.upsert(receipt);
           const cancelledEffectIds =
             input.cancelUnsettledEffects === undefined
@@ -860,6 +1174,7 @@ const layerBase: Layer.Layer<
         }),
         (result) =>
           Effect.gen(function* () {
+            if (result.receipt.status === "rejected") return;
             yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
             if (result.committed && input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
@@ -1066,6 +1381,11 @@ const layerBase: Layer.Layer<
                 cause,
               }),
           ),
+        ),
+      workflowRetryFingerprint: (projectId, declarationId) =>
+        workflowRetryFingerprint(projectId, declarationId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
         ),
       writeIfRunCurrent: (input) =>
         writeIfRunCurrentEffect(input).pipe(

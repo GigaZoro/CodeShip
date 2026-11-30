@@ -128,6 +128,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { resolveAutoModelSelection } from "@t3tools/shared/serverSettings";
+import { describeAutoRoute, threadAutoRouteDecision } from "@t3tools/client-runtime/model-traits";
 import { projectScriptCwd, resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveThreadReferenceCopyTarget } from "@t3tools/client-runtime/thread-reference";
@@ -1258,6 +1259,7 @@ export default function ChatView(props: ChatViewProps) {
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
+  const autoReceipt = threadAutoRouteDecision(serverProjection);
   const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
     ?.environmentId;
   const providerStatuses =
@@ -1748,7 +1750,15 @@ export default function ChatView(props: ChatViewProps) {
     null,
     DismissedFallbackWindowSchema,
   );
-  const providerStatusNoticeKey = getProviderStatusNoticeKey(activeProviderStatus);
+  const awaitingAutoSelection =
+    activeLatestRun == null &&
+    (
+      composerSelectedModelSelection ??
+      activeThread?.modelSelection ??
+      activeProjectDefaultModelSelection
+    )?.quotaAwareAuto === true;
+  const noticeProviderStatus = awaitingAutoSelection ? null : activeProviderStatus;
+  const providerStatusNoticeKey = getProviderStatusNoticeKey(noticeProviderStatus);
   const [dismissedProviderStatusNoticeKey, setDismissedProviderStatusNoticeKey] = useState<
     string | null
   >(null);
@@ -1756,10 +1766,10 @@ export default function ChatView(props: ChatViewProps) {
     setDismissedProviderStatusNoticeKey(null);
   }
   const visibleProviderStatus = shouldShowProviderStatusNotice(
-    activeProviderStatus,
+    noticeProviderStatus,
     dismissedProviderStatusNoticeKey,
   )
-    ? activeProviderStatus
+    ? noticeProviderStatus
     : null;
   const hasTimelineTopBanner = Boolean(timelineThreadError);
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
@@ -2668,7 +2678,7 @@ export default function ChatView(props: ChatViewProps) {
         ? [
             modelFallbackBannerItem({
               fallbackModelName:
-                fallbackSelection.autoAccount === true
+                fallbackSelection.autoAccount === true || fallbackSelection.quotaAwareAuto === true
                   ? "Auto"
                   : (providerStatuses
                       .find((provider) => provider.instanceId === fallbackSelection.instanceId)
@@ -2689,6 +2699,7 @@ export default function ChatView(props: ChatViewProps) {
               onUseDefault: () =>
                 onProviderModelSelectStable(defaultSelection.instanceId, defaultSelection.model, {
                   autoAccount: defaultSelection.autoAccount === true,
+                  ...(defaultSelection.quotaAwareAuto ? { quotaAwareAuto: true } : {}),
                   ...(defaultSelection.autoAccount === true
                     ? { modelOptions: defaultSelection.options }
                     : {}),
@@ -3864,6 +3875,11 @@ export default function ChatView(props: ChatViewProps) {
                     }
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
+                    {autoReceipt ? (
+                      <p className="px-3 pb-1 text-xs text-muted-foreground">
+                        {describeAutoRoute(autoReceipt, providerStatuses)}
+                      </p>
+                    ) : null}
                     <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                       <ComposerSurface.Host
                         inert={queuedRunEdit.isSaving}

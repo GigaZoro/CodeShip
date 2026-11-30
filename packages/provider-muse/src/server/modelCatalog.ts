@@ -1,4 +1,4 @@
-import type { SendUserTurnOptions } from "@muse-code/sdk";
+import { MspError, type SendUserTurnOptions } from "@muse-code/sdk";
 import { ModelCapabilities } from "@t3tools/contracts/model";
 import { ServerProviderModel } from "@t3tools/contracts/provider";
 import { MuseSettings } from "../settings.ts";
@@ -50,9 +50,44 @@ const decodeModelList = Schema.decodeUnknownEffect(
 );
 // Muse serves its compiled-in catalog when the server rejects its login, so only this one proves the login works.
 const LIVE_CATALOG_SOURCE = "providerCatalog";
-const decodeUsage = Schema.decodeUnknownEffect(
-  Schema.Struct({ usage: Schema.optionalKey(MuseSubscriptionUsage) }),
+const decodeSubscription = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    subscriptionActive: Schema.optionalKey(Schema.Boolean),
+    usage: Schema.optionalKey(MuseSubscriptionUsage),
+  }),
 );
+
+export const hasMuseApiKey = (environment: NodeJS.ProcessEnv | undefined) =>
+  Object.entries(environment ?? {}).some(
+    ([name, value]) => name.toUpperCase() === "META_API_KEY" && Boolean(value),
+  );
+
+export const probeMuseSubscription = Effect.fn("Muse.probeSubscription")(function* (
+  host: MuseSdkHost,
+  hostStartedAt: number,
+) {
+  const raw = yield* Effect.tryPromise(() => host.connection.request("usage/refresh", {})).pipe(
+    Effect.catchIf(
+      (error) => error.cause instanceof MspError && error.cause.code === -32601,
+      () => Effect.tryPromise(() => host.connection.request("usage/read", {})),
+    ),
+    Effect.flatMap(decodeSubscription),
+    Effect.timeout("2 seconds"),
+    Effect.option,
+  );
+  if (raw._tag === "None" || raw.value.subscriptionActive === false)
+    return { included: false, usage: undefined };
+  const now = DateTime.toEpochMillis(yield* DateTime.now);
+  const observation = raw.value.usage;
+  const usage =
+    observation &&
+    observation.tier.trim() &&
+    observation.observedAtMs >= hostStartedAt &&
+    observation.observedAtMs <= now
+      ? observation
+      : undefined;
+  return { included: raw.value.subscriptionActive === true || usage !== undefined, usage };
+});
 
 export function museModelCapabilities(
   model?: Pick<
@@ -151,23 +186,9 @@ export const discoverMuseModels = Effect.fn("discoverMuseModels")(function* (
     ];
   });
   const live = catalog.source === LIVE_CATALOG_SOURCE;
-  const observation =
-    live && !environment?.META_API_KEY
-      ? yield* Effect.tryPromise(() => host.connection.request("usage/read", {})).pipe(
-          Effect.flatMap(decodeUsage),
-          Effect.map((read) => read.usage),
-          Effect.timeout("500 millis"),
-          Effect.orElseSucceed(() => undefined),
-        )
-      : undefined;
-  // A cached observation may belong to an earlier credential on this machine.
-  const now = DateTime.toEpochMillis(yield* DateTime.now);
-  const usage =
-    observation &&
-    observation.tier.trim() &&
-    observation.observedAtMs >= startedAt &&
-    observation.observedAtMs <= now
-      ? observation
-      : undefined;
-  return { models, live, usage };
+  const subscription =
+    live && !hasMuseApiKey(environment)
+      ? yield* probeMuseSubscription(host, startedAt)
+      : { included: false, usage: undefined };
+  return { models, live, ...subscription };
 });

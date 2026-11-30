@@ -1,17 +1,3 @@
-import {
-  CheckpointId,
-  MessageId,
-  NodeId,
-  PositiveInt,
-  ProviderSessionId,
-  ProviderThreadId,
-  ProviderTurnId,
-  RuntimeRequestId,
-  RunAttemptId,
-  RunId,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts/baseSchemas";
 import { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
@@ -36,14 +22,29 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
+  RuntimeRequestId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+  CheckpointId,
+  MessageId,
+  NodeId,
+  PositiveInt,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   ProviderApprovalDecision,
   ProviderInteractionMode,
   ProviderUserInputAnswers,
   RuntimeMode,
 } from "@t3tools/contracts/providerPolicy";
+import { ServerProvider } from "@t3tools/contracts/server";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
@@ -323,6 +324,8 @@ export class ProviderAdapterTurnStartError extends Schema.TaggedError<ProviderAd
   }
 }
 
+export const isTurnStartError = Schema.is(ProviderAdapterTurnStartError);
+
 export class ProviderAdapterSteerRunUnsupportedError extends Schema.TaggedError<ProviderAdapterSteerRunUnsupportedError>()(
   "ProviderAdapterSteerRunUnsupportedError",
   {
@@ -481,6 +484,7 @@ export interface ProviderAdapterV2AdoptTurnInput {
 }
 
 export interface ProviderAdapterV2EnsureThreadInput {
+  readonly expectedExecutionProfile?: ProviderExecutionProfile;
   readonly threadId: ThreadId;
   readonly title?: string;
   readonly modelSelection: ModelSelection;
@@ -490,7 +494,145 @@ export interface ProviderAdapterV2EnsureThreadInput {
   readonly forceNewNativeThread?: boolean;
 }
 
+export type ProviderWorkspaceFundingAccount = Pick<
+  ServerProvider,
+  "auth" | "usageLimits" | "checkedAt"
+>;
+
+export interface ProviderExecutionProfile {
+  readonly instanceId: ProviderInstanceId;
+  readonly model: string;
+  readonly options: NonNullable<ModelSelection["options"]>;
+}
+
+export function executionProfileMatches(
+  expected: ProviderExecutionProfile,
+  observedModel: unknown,
+  observedOptions: ReadonlyArray<{ readonly id: string; readonly value: unknown }>,
+): boolean {
+  return (
+    expected.model === observedModel &&
+    new Set(expected.options.map(({ id }) => id)).size === expected.options.length &&
+    expected.options.every(({ id, value }) => {
+      const matches = observedOptions.filter((option) => option.id === id);
+      return matches.length === 1 && matches[0]?.value === value;
+    })
+  );
+}
+
+export function executionProfileRefusal(
+  driver: ProviderDriverKind,
+  input: ProviderAdapterV2TurnInput,
+  cause: unknown,
+) {
+  return new ProviderAdapterTurnStartError({
+    driver,
+    threadId: input.threadId,
+    providerThreadId: input.providerThread.id,
+    runId: input.runId,
+    beforePrompt: true,
+    cause,
+  });
+}
+
+export function dispatchProviderTurn(
+  runtime: ProviderAdapterV2SessionRuntime,
+  input: ProviderAdapterV2TurnInput,
+  operation: "start" | "compact" = "start",
+): Effect.Effect<void, ProviderAdapterV2Error> {
+  const send = operation === "compact" ? runtime.compactThread : runtime.startTurn;
+  if (!send)
+    return Effect.fail(
+      executionProfileRefusal(runtime.driver, input, "Compaction is unavailable."),
+    );
+  const admission = verifyProviderPrompt(runtime, input);
+  if (
+    operation === "start" &&
+    runtime.resolvesBufferedTurns &&
+    input.message.createdBy === "agent" &&
+    input.message.creationSource === "provider"
+  ) {
+    return send({ ...input, admitUnbufferedTurn: admission });
+  }
+  return admission.pipe(
+    Effect.flatMap((account) =>
+      send(account === null ? input : { ...input, workspaceFundingAccount: account }),
+    ),
+  );
+}
+
+function verifyProviderPrompt(
+  runtime: ProviderAdapterV2SessionRuntime,
+  input: ProviderAdapterV2TurnInput,
+) {
+  const expected = input.expectedExecutionProfile;
+  const selection = input.modelSelection;
+  if (
+    selection.quotaAwareAuto === true ||
+    (input.verifyAutoFunding !== undefined && expected === undefined) ||
+    (expected !== undefined &&
+      (runtime.confirmsExecutionProfile !== true ||
+        expected.instanceId !== runtime.instanceId ||
+        expected.instanceId !== input.providerThread.providerInstanceId ||
+        expected.instanceId !== selection.instanceId ||
+        expected.options.length !== (selection.options?.length ?? 0) ||
+        !executionProfileMatches(expected, selection.model, selection.options ?? [])))
+  ) {
+    return Effect.fail(
+      executionProfileRefusal(
+        runtime.driver,
+        input,
+        "The selected provider cannot confirm this execution profile.",
+      ),
+    );
+  }
+  return (input.verifyAutoFunding ?? Effect.succeed(null)).pipe(
+    Effect.filterOrFail(
+      (account) => account === null || runtime.confirmsWorkspaceFunding === true,
+      () =>
+        executionProfileRefusal(
+          runtime.driver,
+          input,
+          "The provider cannot confirm billing on its active session.",
+        ),
+    ),
+  );
+}
+
+/** Called after the native session has determined whether this delivery will submit a prompt. */
+export function resolveBufferedTurnInput(input: ProviderAdapterV2TurnInput, buffered: boolean) {
+  if (!buffered && !input.admitUnbufferedTurn) return Effect.succeed(input);
+  const { admitUnbufferedTurn, ...turn } = input;
+  if (buffered) {
+    const {
+      expectedExecutionProfile: _profile,
+      workspaceFundingAccount: _payer,
+      verifyAutoFunding: _verify,
+      ...delivery
+    } = turn;
+    return Effect.succeed<ProviderAdapterV2TurnInput>(delivery);
+  }
+  return admitUnbufferedTurn!.pipe(
+    Effect.map((account) =>
+      account === null ? turn : { ...turn, workspaceFundingAccount: account },
+    ),
+  );
+}
+
 export interface ProviderAdapterV2TurnInput {
+  readonly admitUnbufferedTurn?: Effect.Effect<
+    ProviderWorkspaceFundingAccount | null,
+    ProviderAdapterTurnStartError
+  >;
+  /** The manager runs this after locking the selected account against credential changes. */
+  readonly verifyAutoFunding?: Effect.Effect<
+    ProviderWorkspaceFundingAccount | null,
+    ProviderAdapterTurnStartError
+  >;
+  /** A workspace-scoped adapter confirms this payer on the actual native session before sending. */
+  readonly workspaceFundingAccount?: ProviderWorkspaceFundingAccount;
+  /** The concrete profile approved by the destination for this automatic dispatch. */
+  readonly expectedExecutionProfile?: ProviderExecutionProfile;
   readonly appThread: OrchestrationV2AppThread;
   readonly threadId: ThreadId;
   readonly runId: RunId;
@@ -627,6 +769,10 @@ export type ProviderAdapterV2SubagentOutcome = {
 };
 
 export interface ProviderAdapterV2SessionRuntime {
+  readonly confirmsExecutionProfile?: true;
+  readonly confirmsWorkspaceFunding?: true;
+  /** The adapter resolves pending admission at its native wake-versus-prompt decision. */
+  readonly resolvesBufferedTurns?: true;
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
   readonly providerSessionId: ProviderSessionId;
@@ -659,6 +805,7 @@ export interface ProviderAdapterV2SessionRuntime {
     input: ProviderAdapterV2EnsureThreadInput,
   ) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
   readonly resumeThread: (input: {
+    readonly expectedExecutionProfile?: ProviderExecutionProfile;
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly threadId?: ThreadId;
     readonly modelSelection?: ModelSelection;

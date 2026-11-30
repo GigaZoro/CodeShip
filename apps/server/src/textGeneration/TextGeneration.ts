@@ -148,7 +148,8 @@ export const make = Effect.gen(function* () {
     if (selection.quotaAwareAuto === true)
       return yield* new TextGenerationError({
         operation,
-        detail: "Auto needs a provider selection before starting text generation.",
+        detail:
+          "Quota-aware Auto is unavailable for background text generation. Choose a model under Settings → Models.",
         retryable: false,
       });
     const instances = yield* registry.listInstances;

@@ -26,6 +26,7 @@ import {
   snoozeWakeLabel,
 } from "@t3tools/client-runtime/state/thread-settled";
 import type { WorktreeSetupCardProps } from "./worktree-setup-card";
+import { describeAutoRoute, threadAutoRouteDecision } from "@t3tools/client-runtime/model-traits";
 import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
 import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -94,6 +95,7 @@ import {
 } from "react";
 import {
   AppState,
+  Text,
   Keyboard,
   Platform,
   useWindowDimensions,
@@ -378,6 +380,23 @@ const COMPOSER_HEIGHT_SETTLE_MS = 220;
 const NO_RUN_STOP_ATOM = Atom.make<RunStopPresentation | null>(null).pipe(
   Atom.withLabel("mobile-thread-run-stop:empty"),
 );
+
+function AutoRouteReceipt({
+  threadRef,
+  config,
+}: {
+  readonly threadRef: NonNullable<ThreadDetailScreenProps["selectedThreadDetailRef"]>;
+  readonly config: T3ServerConfig;
+}) {
+  const decision = useAtomValue(environmentThreadDetails.quietThreadAtom(threadRef), (thread) =>
+    threadAutoRouteDecision(thread?.projection),
+  );
+  return decision ? (
+    <Text className="px-3 pb-1 text-xs text-foreground-muted">
+      {describeAutoRoute(decision, config.providers)}
+    </Text>
+  ) : null;
+}
 
 // Connection failures survive retries and app suspension.
 const RECONNECT_ERROR_DELAY_MS = 5_000;
@@ -1857,6 +1876,14 @@ function ThreadDetailBody(
                 </View>
 
                 <View style={composerSlotHidden ? { display: "none" } : undefined}>
+                  {props.serverConfig &&
+                  props.selectedThreadDetailRef &&
+                  props.selectedThread.latestRun ? (
+                    <AutoRouteReceipt
+                      threadRef={props.selectedThreadDetailRef}
+                      config={props.serverConfig}
+                    />
+                  ) : null}
                   {archivedAt !== null || isProviderSubagent ? (
                     <View
                       className="self-center px-3 pt-1.5"

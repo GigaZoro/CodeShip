@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DocumentText from "../provider/DocumentText.ts";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -16,13 +17,16 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import {
+  OrchestratorMcpDelegateTaskResult,
+  type OrchestratorMcpThreadReadInput,
+} from "@t3tools/contracts/orchestratorMcp";
 import {
   ENVIRONMENT_DESCRIPTOR_PATH,
   type RepositoryIdentity,
 } from "@t3tools/contracts/environment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
-import type { OrchestratorMcpThreadReadInput } from "@t3tools/contracts/orchestratorMcp";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
@@ -329,6 +333,10 @@ const laptopProviders = [
 
 /** What the box offers: its providers, its project tools and its settings. */
 interface BoxSetup {
+  readonly previewQuotaRoute?: NonNullable<
+    ThreadManagement.ThreadManagementService["Service"]["previewQuotaRoute"]
+  >;
+  readonly beforeLaunch?: (input: ThreadLaunch.ThreadLaunchInput) => Effect.Effect<void>;
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly projectRegistration?: typeof McpHttpServer.layerProjectRegistration;
   readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
@@ -391,6 +399,8 @@ const boxToolkitLayer = (
   launches: Map<ThreadId, BoxLaunch>,
   {
     providers = boxProviders,
+    previewQuotaRoute,
+    beforeLaunch,
     projectRegistration = McpHttpServer.layerProjectRegistration,
     settings = {},
     checkWorktreeBase = () => Effect.void,
@@ -483,6 +493,7 @@ const boxToolkitLayer = (
       }
     });
   const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
+    ...(previewQuotaRoute ? { previewQuotaRoute } : {}),
     getThreadShell: shellOf,
     getProjectThreadRecords: (input) => projectionOf(input.threadId),
     getThreadRecords: (threadId) => projectionOf(threadId),
@@ -705,6 +716,7 @@ const boxToolkitLayer = (
             return yield* Effect.die("A different command already launched this box thread");
           return { threadId, projection: yield* projectionOf(threadId), resumed: true };
         }
+        if (beforeLaunch) yield* beforeLaunch(input);
         const state = launches.size === 0 ? thread : yield* makeBoxThread;
         launches.set(threadId, {
           state,
@@ -825,6 +837,7 @@ const adapter = {
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 
 const isProjectOperationError = Schema.is(ProjectService.ProjectOperationError);
+const decodeDelegation = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskResult);
 const isRepositoryLookupError = Schema.is(RepositoryIdentityResolver.RepositoryIdentityLookupError);
 
 /**
@@ -1941,6 +1954,162 @@ it.effect(
         });
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([false, true])(
+  "linked Auto records the destination's constrained choice before each prompt; legacy=%s",
+  (legacy) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        let a: Effect.Success<ReturnType<typeof makeLaptop>>;
+        const firstDriver = ProviderDriverKind.make("custom-one"),
+          secondDriver = ProviderDriverKind.make("custom-two");
+        const chosen = (d: ProviderDriverKind) => ({
+          instanceId: ProviderInstanceId.make(d + "-box"),
+          model: "native",
+          options: [{ id: "effort", value: "high" }],
+        });
+        let previews = 0;
+        const legacyRegistration = McpHttpServer.toolkitRegistration(
+          Toolkit.make(
+            ...Object.values({
+              ...ProjectToolkit.tools,
+              t3_thread_launch: ProjectToolkit.tools.t3_thread_launch.setParameters(
+                Schema.Struct({
+                  ...ProjectToolkit.tools.t3_thread_launch.parametersSchema.fields,
+                  auto: Schema.optional(
+                    Schema.Union([
+                      Schema.Boolean,
+                      Schema.Struct({ quotaAware: Schema.Literal(true) }),
+                    ]),
+                  ),
+                }),
+              ),
+            }),
+          ) as unknown as typeof ProjectToolkit,
+          ProjectHandlers.layer,
+        );
+        const b = yield* serveBox(thread, boxProjects, {
+          ...(legacy ? { projectRegistration: legacyRegistration } : {}),
+          // The verified profile must win over the box's configured role models.
+          settings: {
+            providerInstances: { [boxCodex]: { driver, enabled: true } },
+            delegatedTaskModelSelections: { general: boxImplementation, review: boxImplementation },
+          },
+          providers: boxProviders.map((provider) =>
+            provider.instanceId === boxCodex
+              ? { ...provider, models: boxModelsWithOptions }
+              : provider,
+          ),
+          previewQuotaRoute: (req) =>
+            Effect.sync(() => {
+              const seat = req.linkedSeat!;
+              // The launch confirms the accepted profile on its own pinned seat.
+              const accepted = seat.participant.id === "accepted";
+              const selected = accepted
+                ? seat.participant.targets![0]!.driverKind!
+                : previews++
+                  ? secondDriver
+                  : firstDriver;
+              if (!accepted && selected === secondDriver) {
+                expect(seat.assignments).toEqual([["first", firstDriver]]);
+                expect(seat.excludedDrivers).toEqual([firstDriver]);
+                expect(seat.participant.targets?.[1]?.model).toBe("native");
+              }
+              return {
+                kind: "ready" as const,
+                selection: chosen(selected),
+                driver: selected,
+                entitlement: "verified-box-entitlement",
+                onCredits: false,
+              };
+            }),
+          beforeLaunch: (input) =>
+            Effect.gen(function* () {
+              const accepted = (yield* a.orchestrator.getThreadProjection(
+                parentThreadId,
+              )).subagents.find((task) => task.remoteChild?.threadId === input.threadId);
+              expect(accepted?.driver).toBe(input.modelSelection.quotaBinding?.driver);
+              expect(accepted?.providerInstanceId).toBe(input.modelSelection.instanceId);
+              expect(input.modelSelection).toMatchObject({
+                quotaAwareAuto: true,
+                model: "native",
+                options: [{ id: "effort", value: "high" }],
+              });
+            }).pipe(Effect.orDie),
+        });
+        a = yield* makeLaptop(yield* SqlitePersistence.layerMemory.pipe(Layer.build), offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a, ProjectId.make("project:laptop"), {
+          ...modelSelection,
+          quotaAwareAuto: true,
+        });
+        const first = yield* a.call("delegate_task", {
+          task: "First contribution",
+          target: { environmentId: box.environmentId },
+          mode: "async",
+          clientRequestId: "linked-auto-first",
+          workflowParticipation: {
+            participant: "first",
+            rounds: [
+              {
+                id: "exchange",
+                minimumDistinctDrivers: 2,
+                participants: [
+                  { id: "first", targets: [{ driverKind: firstDriver }] },
+                  {
+                    id: "second",
+                    role: "review",
+                    targets: [
+                      { driverKind: firstDriver, differentDriverFrom: ["first"] },
+                      {
+                        environmentId: box.environmentId,
+                        driverKind: secondDriver,
+                        model: "native",
+                        options: [{ id: "effort", value: "high" }],
+                        differentDriverFrom: ["first"],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        });
+        if (legacy) {
+          expect(first.isError).toBe(true);
+          expect(previews).toBe(0);
+          expect(b.launches.size).toBe(0);
+          expect(
+            (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents,
+          ).toHaveLength(0);
+          return;
+        }
+        expect(first.isError, JSON.stringify(first.content)).toBe(false);
+        const { taskId: owner } = decodeDelegation(first.structuredContent);
+        const ask = {
+          task: "Independent review",
+          target: { environmentId: box.environmentId },
+          mode: "async",
+          clientRequestId: "linked-auto-second",
+          workflowParticipation: { participant: "second", declaredBy: owner },
+        } as const;
+        const second = yield* a.call("delegate_task", ask);
+        expect(second.isError, JSON.stringify(second.content)).toBe(false);
+        expect((yield* a.call("delegate_task", ask)).isError).toBe(false);
+        expect(previews).toBe(2);
+        expect(
+          [...b.launches.values()].map((row) => row.input.modelSelection.quotaBinding?.driver),
+        ).toEqual([firstDriver, secondDriver]);
+      }),
+    ).pipe(
+      Effect.provide(NodeHttpServer.layerTest),
+      Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+    ),
 );
 
 it.effect("a task from a No-project chat runs in the box's No project", () =>

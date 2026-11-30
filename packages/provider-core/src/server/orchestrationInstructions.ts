@@ -19,11 +19,12 @@ export const T3_CODE_ORCHESTRATION_SECTIONS: ReadonlyArray<string> = [
 
 Ordinary coding tasks need no T3 tools.
 
-- Subagents: use your native tool when the child uses your provider, a model it offers, and no settings beyond yours, and it finishes in this turn (Claude \`Agent\` always with \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), background work, or \`delegate_task\` by name. A native type running another provider's model counts too. Workflow only when asked.
-- Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked, or fall back to native tools, Workflow, or CLIs. Never make a child's checkout in the shell or in \`task\`. Another local repository: \`isolation:"worktree"\` plus its \`target.projectId\`.
-- Every new delegate review or re-check is a new \`delegate_task\` (brief, findings, objections), never a \`t3_thread_send\`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, \`task_cancel\` the extras. Start no replacement.
-- Follow a running delegate's \`next\`. Do not poll it (\`task_status\`, \`sleep\`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.
-- If you are a subagent or child, do the work yourself. Start no subagents unless your task says to.`,
+- Subagents: use your native tool when the child uses your provider and an offered model at inherited settings and finishes this turn (Claude \`Agent\` with \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider, requested settings, worktrees (\`isolation:"worktree"\`), background work or when named. A native type running another provider's model counts too. Workflow only when asked.
+- Call \`orchestrator_capabilities\` before each thread's first \`delegate_task\`. Repeat only on error or user-named provider change. Settings: \`target.options\`. Report unavailable models or providers. Never switch unasked or fall back to native tools, Workflow or CLIs. No child checkout in shell or \`task\`. For another local repo, pass \`isolation:"worktree"\` and \`target.projectId\`.
+- If \`delegate_task\` offers \`workflowParticipation\`, for a requested multi-round panel pass \`participant\` on every task. First declare its known delegated \`rounds\`, roles and allowed fallbacks. Later pass the first task ID as \`declaredBy\`.
+- Every new delegate review or re-check is a new \`delegate_task\` (brief, findings, objections), never a \`t3_thread_send\`. Fix small findings yourself. Asked for fewer or none: \`task_cancel\` extras without replacements.
+- Follow a delegate's \`next\`. Never poll (\`task_status\`, \`sleep\`, watchers, Monitor, ScheduleWakeup). Stop replaced or unneeded runs with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.
+- Children and subagents delegate only if their task asks.`,
   `- \`t3_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`; shell worktrees do not bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
 - Given a thread id, \`t3_thread_read\` it before you answer about it.
 - Another machine: \`t3_environment_links\` lists linked ones. Pass its \`environmentId\` to a T3 tool to act there. Ids are then that machine's, so pass \`threadId\`.
@@ -155,6 +156,15 @@ export function autoModePromptBlock(brief: string): string {
   return `<${AUTO_MODE_CONTEXT_KEY}>\n${brief}\n</${AUTO_MODE_CONTEXT_KEY}>`;
 }
 
+export function activeAutoCoordinatorBlock(
+  instructions: string | undefined,
+  orchestrationAvailable: boolean,
+): string | undefined {
+  return orchestrationAvailable && instructions !== undefined
+    ? autoModePromptBlock(instructions)
+    : undefined;
+}
+
 /** A provider's Settings primary, else its Auto profile, on an account with room to run it as a `delegate_task` reviewer. */
 interface AutoReviewer {
   readonly providerInstanceId: string;
@@ -169,6 +179,7 @@ export function autoCoordinatorInstructions(input: {
   readonly workerPolicy?: "established" | "task-aware";
   readonly nativeClaudeEfforts?: ReadonlyArray<string>;
   readonly configuredWorkerRoles?: ReadonlyArray<DelegatedTaskRole>;
+  readonly quotaPeers?: ReadonlyArray<AutoReviewer & { readonly driver: ProviderDriverKind }>;
   readonly primary: {
     readonly model: string;
     readonly options?: ReadonlyArray<ProviderOptionSelection>;
@@ -187,6 +198,42 @@ export function autoCoordinatorInstructions(input: {
   /** True when this coordinator adapter can delegate via T3 MCP tools even without a native subagent tool. */
   readonly canDelegate?: boolean | undefined;
 }): string | null {
+  if (input.quotaPeers !== undefined) {
+    const counts = new Map<ProviderDriverKind, number>();
+    const ranked = input.quotaPeers
+      .map((peer) => {
+        const ordinal = counts.get(peer.driver) ?? 0;
+        counts.set(peer.driver, ordinal + 1);
+        return { peer, ordinal };
+      })
+      .sort((a, b) => a.ordinal - b.ordinal);
+    const listed = ranked.slice(0, MAX_AUTO_COORDINATOR_MODELS);
+    const targets = listed.map(({ peer }) =>
+      JSON.stringify({
+        providerInstanceId: peer.providerInstanceId,
+        model: peer.model,
+        ...(peer.options?.length
+          ? { options: Object.fromEntries(peer.options.map(({ id, value }) => [id, value])) }
+          : {}),
+      }),
+    );
+    const review =
+      targets.length === 0
+        ? "After implementation, review the diff and request an independent review. No other provider currently has a verified default available. Check orchestrator_capabilities. If the workflow allows, delegate a fresh review on this provider. If no reviewer can run, report that."
+        : "After implementation, review the diff and delegate an independent review to a different provider. If a target becomes unavailable, use another eligible provider allowed by the requested workflow.";
+    return [
+      `Coordinate this Auto turn on ${input.model}. Handle simple requests directly.`,
+      "For cross-provider work use delegate_task. Follow the requested roles and independent rounds. Keep any named model, provider or effort. When the role supplies its model and no target was requested, pass the role without a target.",
+      ...(targets.length === 0
+        ? []
+        : [
+            `Eligible peer targets, in this driver order: ${listed.map(({ peer }) => peer.driver).join(", ")}.`,
+            ...targets,
+          ]),
+      "Use orchestrator_capabilities to search for other models and their native options. Wait for the delegated results before using them.",
+      review,
+    ].join("\n");
+  }
   const tool = AUTO_COORDINATOR_SUBAGENT_TOOLS.get(input.driver);
   const canCoordinate =
     (tool !== undefined && supportsAutoCoordinator(input.driver)) || input.canDelegate === true;

@@ -31,6 +31,7 @@ function dispatchWasNotAccepted(
     case "OrchestratorRuntimeModeAboveCeilingError":
     case "OrchestratorContinuationSnoozedError":
     case "OrchestratorReviewRoundLimitError":
+    case "OrchestratorAutoRouteUnavailableError":
     case "ThreadManagementThreadArchivedError":
     case "ThreadManagementProviderInstanceDisabledError":
       return true;

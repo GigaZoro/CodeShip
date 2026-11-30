@@ -1,3 +1,4 @@
+import * as Struct from "effect/Struct";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
@@ -65,6 +66,7 @@ import { ThreadTitleRegeneration } from "./threadTitle.ts";
 import {
   DelegatedReviewNewPartReason,
   OrchestrationV2Actor,
+  AutoRouteDecision,
   OrchestrationV2CreationSource,
   OrchestrationV2LaunchedFrom,
   ThreadSettledReason,
@@ -73,6 +75,7 @@ import {
   OrchestrationV2TurnItemStatus,
   ReviewAssignmentHandle,
 } from "./orchestrationV2.ts";
+import { ProviderWorkflowParticipation } from "./providerWorkflow.ts";
 import {
   AutoRoutingConstraints,
   AutoRoutingDegradationReason,
@@ -195,7 +198,7 @@ export type OrchestratorMcpInteractionMode = typeof OrchestratorMcpInteractionMo
 
 const OrchestratorMcpAuto = Schema.Boolean.annotate({
   description:
-    "true: Auto mode, on the model and account Settings pick. Not with `target`. Omit to inherit.",
+    "Omit to inherit. true uses destination Auto. Use target for a specific provider or model.",
 });
 
 export const OrchestratorMcpTaskRole = DelegatedTaskRole;
@@ -322,6 +325,10 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     description:
       "Role 'review' only. One line on how the change was re-planned or split since its last review. Starts round 1 of a new part. Required after 3 review rounds in this chat.",
   }),
+  workflowParticipation: Schema.optional(ProviderWorkflowParticipation).annotate({
+    description:
+      "First task declares participant and rounds. Later tasks use participant and declaredBy (first task ID). Targets are ordered fallbacks. Exclude the parent's own work.",
+  }),
   auto: Schema.optional(OrchestratorMcpAuto),
   routing: Schema.optional(AutoRoutingConstraints).annotate({
     description:
@@ -359,7 +366,42 @@ export const ORCHESTRATOR_MCP_RUNNING_TASK_NEXT =
   "Completion wakes this thread, so end your turn. Do not wait on it or poll it.";
 const OrchestratorMcpRunningTaskNext = Schema.Literal(ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
 
+const autoRouteEvidenceFields = [
+  "version",
+  "driver",
+  "reason",
+  "alternative",
+  "decidedAt",
+  "observedAt",
+  "resetsAt",
+  "inventory",
+  "effort",
+  "poolScope",
+  "poolMinutes",
+  "onCredits",
+  "protectedTurns",
+  "comparisonUnavailable",
+  "role",
+] as const;
+const OrchestratorMcpAutoRoute = Schema.Struct({
+  ...Struct.pick(AutoRouteDecision.fields, autoRouteEvidenceFields),
+  model: Schema.String,
+});
+
+/** Only publish dispatch evidence. The stored receipt also contains account identifiers and private model options. */
+export function mcpAutoRouteEvidence(decision: AutoRouteDecision | undefined) {
+  return decision
+    ? {
+        autoRoute: {
+          ...Struct.pick(decision, autoRouteEvidenceFields),
+          model: decision.selection.model,
+        },
+      }
+    : {};
+}
+
 export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
+  autoRoute: Schema.optional(OrchestratorMcpAutoRoute),
   taskId: NodeId,
   /** Null for a task that runs in a linked environment; see `remoteChild`. */
   childThreadId: Schema.NullOr(ThreadId),
@@ -687,6 +729,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
 export type OrchestratorMcpThreadDetail = typeof OrchestratorMcpThreadDetail.Type;
 
 export const OrchestratorMcpThreadRun = Schema.Struct({
+  autoRoute: Schema.optional(OrchestratorMcpAutoRoute),
   runId: RunId,
   ordinal: PositiveInt,
   status: OrchestrationV2RunStatus,
@@ -834,6 +877,9 @@ export const OrchestratorMcpUsageMeter = Schema.Struct({
   model: Schema.NullOr(Schema.String),
   scope: Schema.optional(ServerProviderUsageScope),
   observedAt: Schema.optional(IsoDateTime),
+  /** Current headroom, or null when the reading is stale or its window reset. */
+  remainingPercent: Schema.optional(Schema.NullOr(Schema.Number)),
+  timeToResetMs: Schema.optional(Schema.NullOr(Schema.Number)),
   usedPercent: Schema.Number,
   windowMinutes: Schema.NullOr(Schema.Number),
   resetsAt: Schema.NullOr(Schema.String),
@@ -1142,8 +1188,7 @@ const scheduledTaskModelFields = {
       "Ordered alternatives for new-thread runs whose primary provider is out of usage. Omit to keep the saved list; [] clears it.",
   }),
   modelSelection: Schema.optional(CanonicalModelSelection).annotate({
-    description:
-      "Own model for new-thread runs; autoAccount:true selects Auto. Not for a bound task.",
+    description: "New threads only. quotaAwareAuto:true uses destination Auto.",
   }),
   followsDefaultModel: Schema.optional(Schema.Boolean).annotate({
     description:

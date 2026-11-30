@@ -1,0 +1,737 @@
+import type { NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
+import { REASONING_EFFORT_OPTION_IDS } from "@t3tools/contracts/model";
+import { ModelSelection, type AutoRoutingConstraints } from "@t3tools/contracts/modelSelection";
+import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
+import {
+  type ProviderWorkflowParticipation,
+  type LinkedWorkflowSeat,
+  type ProviderWorkflowParticipant,
+  workflowParticipant,
+  workflowTargetRank,
+} from "@t3tools/contracts/providerWorkflow";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
+import {
+  resolveQuotaAwareAutoProfiles,
+  supportsNativeAutoOptions,
+} from "@t3tools/shared/serverSettings";
+import { usageWindowAppliesToModel } from "@t3tools/shared/usageLimits";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import type { AutoQuotaCandidateContext } from "./AccountRouting.ts";
+import { excludedVendorFamilies, vendorFamilyOfDriver } from "./AutoComplexityRouting.ts";
+import {
+  autoQuotaAccountBinding,
+  autoQuotaCapacities,
+  earliestAutoQuotaRecovery,
+  type AutoQuotaEntitlement,
+  type AutoQuotaRoute,
+} from "./autoQuotaCapacity.ts";
+import {
+  autoQuotaChargeIntervals,
+  autoQuotaSeriesKey,
+  estimateAutoQuotaConsumption,
+  observedAutoQuotaRefill,
+} from "./autoQuotaCalibration.ts";
+import {
+  chooseAutoQuotaRoute,
+  prepareAutoQuotaCandidates,
+  rotatedAutoQuotaRoute,
+  type AutoQuotaCandidate,
+  type AutoQuotaPoolFacts,
+} from "./autoQuotaPolicy.ts";
+import {
+  captureQuotaSamples,
+  readQuotaRotationStarts,
+  readQuotaRuns,
+  readQuotaSamples,
+  usageHistoryForRoutingMs,
+} from "./AutoQuotaHistory.ts";
+
+import { readAcceptedQuotaWorkflows, type WorkflowAssignmentRetry } from "./AutoWorkflowDemand.ts";
+import {
+  autoWorkflowPressure,
+  prospectiveProviderExchange,
+  type QuotaWorkflow,
+  type WorkflowChargeRoute,
+  type WorkflowQuotaClaim,
+} from "./autoWorkflowProtection.ts";
+
+interface DestinationOptions {
+  readonly retryWorkflowAssignment?: WorkflowAssignmentRetry;
+  readonly requesterThreadId?: ThreadId;
+  readonly linkedSeat?: LinkedWorkflowSeat;
+  readonly workflow?: ProviderWorkflowParticipation;
+  readonly declarationTaskId?: NodeId;
+  readonly role?: DelegatedTaskRole;
+  readonly reviewOfInstanceId?: ServerProvider["instanceId"];
+  readonly accepts?: (provider: ServerProvider, selection: ModelSelection) => boolean;
+  readonly requiredOptions?: ModelSelection["options"];
+  readonly routingConstraints?: AutoRoutingConstraints | undefined;
+}
+
+const workSeries = (workClass: string, role?: DelegatedTaskRole | null) =>
+  workClass === "delegated" && role ? workClass + "/" + role : workClass;
+
+const acceptedDemand = Effect.fn("AutoQuota.acceptedDemand")(function* (
+  projectId: ProjectId,
+  options: DestinationOptions,
+) {
+  const workflow = options.workflow;
+  const id = workflow?.declaredBy ?? options.declarationTaskId;
+  const stored = yield* readAcceptedQuotaWorkflows(projectId, id);
+  const plans: QuotaWorkflow[] = stored.filter((plan) => plan.projectId === projectId);
+  const retry = options.retryWorkflowAssignment;
+  if (!workflow) return retry ? null : { plans };
+  if (!id || options.linkedSeat) return null;
+  const source = stored.find((p) => p.declarationTaskId === id);
+  const member = source?.members.get(workflow.participant);
+  if (retry) {
+    if (
+      !source ||
+      !member ||
+      member.taskId !== retry.taskId ||
+      member.driver !== retry.expectedDriver ||
+      !member.childThreadId ||
+      member.childThreadId !== options.requesterThreadId ||
+      member.childProjectId !== projectId ||
+      member.environmentId ||
+      member.status === "completed" ||
+      (member.role && member.role !== options.role)
+    )
+      return null;
+  } else if (
+    source &&
+    (member ||
+      (options.requesterThreadId && source.parentThreadId !== options.requesterThreadId) ||
+      (source.projectId !== projectId && !options.requesterThreadId))
+  )
+    return null;
+  const rounds = source?.rounds ?? (!workflow.declaredBy && !retry ? workflow.rounds : undefined);
+  const round = rounds?.find((r) => r.participants.some((p) => p.id === workflow.participant));
+  const seat = round?.participants.find((p) => p.id === workflow.participant);
+  if (!rounds || !round || !seat || (seat.role && options.role && seat.role !== options.role))
+    return null;
+  const assignments = new Map(source?.assignments);
+  assignments.delete(seat.id);
+  const plan: QuotaWorkflow = {
+    declarationTaskId: id,
+    projectId: source?.projectId ?? projectId,
+    rounds,
+    assignments,
+  };
+  if (plan.projectId === projectId) {
+    const index = plans.findIndex((p) => p.declarationTaskId === id);
+    if (index === -1) plans.push(plan);
+    else plans[index] = plan;
+  }
+  // A reassignment must preserve the original target accepted by a later participant.
+  const dependent =
+    retry && source
+      ? rounds.flatMap((r) =>
+          r.participants.flatMap((p) => {
+            const accepted = source.members.get(p.id);
+            if (
+              !accepted ||
+              !p.targets?.some((target) => target.differentDriverFrom?.includes(seat.id))
+            )
+              return [];
+            if (!accepted.selection) return [{ driver: accepted.driver, unknown: true }];
+            const rank = workflowTargetRank(
+              p,
+              accepted.driver,
+              accepted.selection,
+              source.assignments,
+              accepted.environmentId,
+            );
+            return rank === null || p.targets[rank]?.differentDriverFrom?.includes(seat.id)
+              ? [{ driver: accepted.driver, unknown: rank === null }]
+              : [];
+          }),
+        )
+      : [];
+  const used = new Set(
+    round.participants.flatMap((p) => (assignments.has(p.id) ? [assignments.get(p.id)!] : [])),
+  );
+  const remaining = round.participants.filter((p) => !assignments.has(p.id)).length;
+  const needsNewDriver = used.size + remaining - 1 < (round.minimumDistinctDrivers ?? 0);
+  const allowedDriver = (driver: ServerProvider["driver"]) =>
+    (!needsNewDriver || !used.has(driver)) &&
+    (driver === retry?.expectedDriver ||
+      !dependent.some((peer) => peer.unknown || peer.driver === driver));
+  return {
+    plans,
+    plan,
+    seat,
+    allowedDriver,
+    claim: { declarationTaskId: id, participant: seat.id },
+  };
+});
+
+export const quotaWorkflowSeats = Effect.fn("AutoQuota.workflowSeats")(function* (
+  projectId: ProjectId,
+  options: DestinationOptions,
+) {
+  const demand = yield* acceptedDemand(projectId, options);
+  if (!demand) return [];
+  const local = demand.plans.flatMap((plan) =>
+    plan.rounds.flatMap((round) =>
+      round.participants.filter((member) => !plan.assignments.has(member.id)),
+    ),
+  );
+  // A parent may explicitly delegate across projects. Only this seat is being priced in the destination.
+  return demand.seat && demand.plan?.projectId !== projectId ? [...local, demand.seat] : local;
+});
+
+function mapNonEmpty<A, B>(items: readonly [A, ...A[]], map: (item: A) => B): readonly [B, ...B[]] {
+  return [map(items[0]), ...items.slice(1).map(map)];
+}
+
+// A workspace funding proof belongs to the exact model queried at this destination.
+function selectionsForSeat(
+  context: AutoQuotaCandidateContext,
+  seat?: ProviderWorkflowParticipant,
+  required: NonNullable<ModelSelection["options"]> = [],
+) {
+  const selections: ModelSelection[] = [];
+  if (new Set(required.map((option) => option.id)).size !== required.length) return selections;
+  const append = (selection: ModelSelection) => {
+    if (!selections.some((s) => modelSelectionsEqual(s, selection))) selections.push(selection);
+  };
+  for (const account of context.providers) {
+    if (!context.executableInstanceIds.has(account.instanceId)) continue;
+    const base = context.selections.find((s) => s.instanceId === account.instanceId);
+    const models = new Map(account.models.map((model) => [model.slug, model]));
+    const funded = (slug: string) => {
+      const model = models.get(slug);
+      if (!model) return false;
+      if (account.auth.fundingScope !== "workspace")
+        return (model.funding ?? account.auth.funding) === "included";
+      if (model.funding === "unknown" || model.funding === "metered") return false;
+      return context.workspaceFundingByModel
+        ? context.workspaceFundingByModel.get(account.instanceId)?.get(slug) === "included"
+        : slug === base?.model && context.workspaceFunding?.get(account.instanceId) === "included";
+    };
+    for (const target of seat?.targets ?? [{}]) {
+      if (
+        target.environmentId !== undefined ||
+        (target.driverKind && target.driverKind !== account.driver) ||
+        (target.providerInstanceId && target.providerInstanceId !== account.instanceId) ||
+        required.some((o) => target.options?.some((t) => t.id === o.id && t.value !== o.value))
+      )
+        continue;
+      const requested = new Map([...(target.options ?? []), ...required].map((o) => [o.id, o]));
+      const options = [...requested.values()];
+      if (target.model === undefined) {
+        if (!base && !options.length) continue;
+        for (const profile of resolveQuotaAwareAutoProfiles(account, funded, options))
+          append(profile);
+        continue;
+      }
+      const model = models.get(target.model);
+      if (!model || !funded(model.slug) || !supportsNativeAutoOptions(model, options)) continue;
+      const defaults =
+        model.slug === base?.model
+          ? resolveQuotaAwareAutoProfiles(account, (slug) => slug === model.slug)[0]?.options
+          : undefined;
+      const merged = new Map((defaults ?? []).map((o) => [o.id, o]));
+      for (const option of options) merged.set(option.id, option);
+      append({
+        instanceId: account.instanceId,
+        model: model.slug,
+        ...(merged.size ? { options: [...merged.values()] } : {}),
+      });
+    }
+  }
+  return selections;
+}
+
+// Within an instance use the first catalog model when the policy cannot distinguish the choices.
+function preferredInstanceRoutes(
+  candidates: readonly AutoQuotaCandidate[],
+  ordered: readonly ModelSelection[],
+  equivalent: (a: AutoQuotaCandidate, b: AutoQuotaCandidate) => boolean,
+) {
+  const byInstance = Map.groupBy(candidates, (c) => c.route.selection.instanceId);
+  const preferred = new Map<ServerProvider["instanceId"], AutoQuotaCandidate[]>();
+  for (const selection of ordered) {
+    const next = byInstance
+      .get(selection.instanceId)
+      ?.find((c) => modelSelectionsEqual(c.route.selection, selection));
+    if (!next) continue;
+    const kept = preferred.get(selection.instanceId) ?? [];
+    if (!kept.some((prior) => equivalent(prior, next))) {
+      kept.push(next);
+      preferred.set(selection.instanceId, kept);
+    }
+  }
+  return [...preferred.values()].flat();
+}
+
+const spendsLastTurn = (c: AutoQuotaCandidate) => c.budgets?.some((w) => w.remaining < 1) ?? false;
+const sameProtectedChoice = (a: AutoQuotaCandidate, b: AutoQuotaCandidate) =>
+  a.route.onCredits === b.route.onCredits &&
+  a.facts.acceptedContributionsLost === b.facts.acceptedContributionsLost &&
+  a.facts.prospectiveContributionsLost === b.facts.prospectiveContributionsLost &&
+  spendsLastTurn(a) === spendsLastTurn(b);
+const sameFuturePools = (a: AutoQuotaCandidate, b: AutoQuotaCandidate) =>
+  a.route.onCredits === b.route.onCredits &&
+  a.route.windows.length === b.route.windows.length &&
+  a.route.windows.every((window, i) => {
+    const other = b.route.windows[i];
+    if (!other || window.id !== other.id) return false;
+    const cost = (candidate: AutoQuotaCandidate, key: string | null) =>
+      key === null ? undefined : candidate.facts.pools.get(key)?.calibration?.percentPerTurn;
+    return cost(a, window.definitionKey) === cost(b, other.definitionKey);
+  });
+
+function chargeRoute(
+  projectId: ProjectId,
+  candidate: AutoQuotaCandidate,
+  role?: DelegatedTaskRole,
+): WorkflowChargeRoute {
+  const meters =
+    candidate.budgets?.map((b, i) => {
+      const key = candidate.route.windows[i]!.definitionKey!;
+      const percentPerTurn = candidate.facts.pools.get(key)!.calibration!.percentPerTurn;
+      return { key, percentPerTurn, remainingPercent: b.remaining * percentPerTurn };
+    }) ?? null;
+  return {
+    projectId,
+    ...(role ? { role } : {}),
+    driver: candidate.entitlement.driver,
+    selection: candidate.route.selection,
+    entitlementKey: candidate.entitlement.key,
+    meters,
+  };
+}
+
+function protectQuotaCandidates(
+  projectId: ProjectId,
+  candidates: readonly AutoQuotaCandidate[],
+  future: readonly WorkflowChargeRoute[],
+  plans: readonly QuotaWorkflow[],
+  claim?: WorkflowQuotaClaim,
+) {
+  const charges = candidates.map((c) => chargeRoute(projectId, c));
+  const pressure = autoWorkflowPressure(
+    charges,
+    future,
+    plans,
+    prospectiveProviderExchange(projectId, future),
+    claim,
+  );
+  return candidates.map((candidate, i): AutoQuotaCandidate => {
+    const p = pressure.get(charges[i]!)!;
+    const reserved = p.protectedTurns;
+    return {
+      ...candidate,
+      facts: {
+        ...candidate.facts,
+        acceptedContributionsLost: p.acceptedContributionsLost,
+        prospectiveContributionsLost: p.prospectiveContributionsLost,
+        pools: new Map(
+          [...candidate.facts.pools].map(([key, f]) => [
+            key,
+            { ...f, protectedTurns: reserved === null ? null : (reserved.get(key) ?? 0) },
+          ]),
+        ),
+      },
+      budgets:
+        reserved === null
+          ? null
+          : (candidate.budgets?.map((b, j) => ({
+              ...b,
+              reserved: reserved.get(candidate.route.windows[j]!.definitionKey!) ?? 0,
+            })) ?? null),
+    };
+  });
+}
+
+const decodeSelection = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
+const hourMs = 3_600_000;
+
+/** Whether `constraints` exclude the vendor family of `model` on `driver`. */
+export function excludesQuotaVendor(
+  constraints: AutoRoutingConstraints | undefined,
+  driver: ServerProvider["driver"],
+  model: string,
+): boolean {
+  return excludedVendorFamilies(constraints).has(vendorFamilyOfDriver(driver, model));
+}
+
+/**
+ * Chooses among routes outside excluded vendor families first. Like classic Auto, an excluded
+ * family still runs the work when no other family has room.
+ */
+export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(function* (
+  context: AutoQuotaCandidateContext,
+  workClass: AutoRouteDecision["workClass"],
+  options: DestinationOptions = {},
+) {
+  const { routingConstraints, ...unconstrained } = options;
+  if (excludedVendorFamilies(routingConstraints).size > 0) {
+    const dissimilar = yield* chooseRoute(context, workClass, {
+      ...unconstrained,
+      accepts: (provider, selection) =>
+        !excludesQuotaVendor(routingConstraints, provider.driver, selection.model) &&
+        (!options.accepts || options.accepts(provider, selection)),
+    });
+    if (dissimilar.kind === "selected") return dissimilar;
+  }
+  return yield* chooseRoute(context, workClass, unconstrained);
+});
+
+const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
+  context: AutoQuotaCandidateContext,
+  workClass: AutoRouteDecision["workClass"],
+  options: Omit<DestinationOptions, "routingConstraints">,
+) {
+  const demand = yield* acceptedDemand(context.projectId, options);
+  const unavailable = {
+    kind: "unavailable" as const,
+    recovery: { kind: "unknown" as const, selection: null },
+  };
+  if (!demand) return unavailable;
+  const { plans, plan, claim } = demand;
+  const role =
+    options.role ??
+    options.linkedSeat?.participant.role ??
+    demand.seat?.role ??
+    (workClass === "delegated" ? "general" : undefined);
+  const defaults = context.settings.delegatedTaskModelSelections;
+  const applyRolePin = (member: ProviderWorkflowParticipant): ProviderWorkflowParticipant => {
+    const pin = defaults[member.role ?? "general"];
+    if (!pin || pin.autoAccount || pin.quotaAwareAuto || member.targets) return member;
+    return {
+      ...member,
+      targets: [{ providerInstanceId: pin.instanceId, model: pin.model, options: pin.options }],
+    };
+  };
+  const futurePlans = plans.map((p) => ({
+    ...p,
+    rounds: mapNonEmpty(p.rounds, (round) => ({
+      ...round,
+      participants: mapNonEmpty(round.participants, applyRolePin),
+    })),
+  }));
+  const effectivePlan =
+    claim && futurePlans.find((p) => p.declarationTaskId === claim.declarationTaskId);
+  const seat =
+    (options.linkedSeat ? applyRolePin(options.linkedSeat.participant) : undefined) ??
+    (claim && effectivePlan
+      ? workflowParticipant(effectivePlan.rounds, claim.participant)
+      : undefined) ??
+    (demand.seat ? applyRolePin(demand.seat) : undefined);
+  const futureSeats = futurePlans
+    .flatMap((p) => p.rounds.flatMap((r) => r.participants.filter((s) => !p.assignments.has(s.id))))
+    .slice(0, 128);
+  const currentSelections = selectionsForSeat(context, seat, options.requiredOptions).filter(
+    (s) => {
+      const provider = context.providers.find((p) => p.instanceId === s.instanceId)!;
+      return !options.accepts || options.accepts(provider, s);
+    },
+  );
+  const future: readonly ProviderWorkflowParticipant[] = futureSeats.length
+    ? futureSeats
+    : [{ id: "prospective" }];
+  const futureChoices = future.flatMap((member) =>
+    (member.targets ?? [undefined]).map((target) => ({
+      role: member.role ?? "general",
+      profiles: selectionsForSeat(context, target ? { ...member, targets: [target] } : member),
+    })),
+  );
+  const selections = [...currentSelections];
+  for (const { profiles } of futureChoices)
+    for (const s of profiles)
+      if (!selections.some((p) => modelSelectionsEqual(p, s))) selections.push(s);
+  const accounts = autoQuotaCapacities({ ...context, selections });
+  const now = context.nowMs;
+  const since = now - usageHistoryForRoutingMs;
+  const epochStartMs = Math.floor(now / hourMs) * hourMs;
+  yield* captureQuotaSamples(accounts, now);
+  const rows = yield* readQuotaRuns(
+    [...context.executableInstanceIds],
+    DateTime.formatIso(DateTime.makeUnsafe(since)),
+  );
+  const history = yield* readQuotaSamples(accounts, since);
+  const samples = Map.groupBy(
+    history.map((row) => ({
+      definitionKey: row.meter,
+      atMs: row.observed_ms,
+      resetAtMs: row.reset_ms,
+      usedPercent: row.percent_used,
+    })),
+    (row) => row.definitionKey,
+  );
+  const runs = rows.map((row) => ({
+    ...row,
+    modelSelection: Option.getOrNull(decodeSelection(row.selection)),
+  }));
+  const current = new Map(context.providers.map((provider) => [provider.instanceId, provider]));
+  const byRun = [...new Map(runs.map((run) => [run.run_id, run])).values()];
+  const decisions = byRun
+    .filter((run) => run.auto_decided !== null)
+    .map((run) => ({
+      ...run,
+      at: Date.parse(run.auto_decided!),
+    }));
+  const observedStarts = decisions.filter((run) => run.at >= now - 24 * hourMs);
+  const arrivals = observedStarts.length >= 3 ? observedStarts.length / 24 : null;
+  const nativeStarts = yield* readQuotaRotationStarts(
+    [...context.executableInstanceIds],
+    DateTime.formatIso(DateTime.makeUnsafe(since)),
+    DateTime.formatIso(DateTime.makeUnsafe(now)),
+  );
+  const providerRotation = new Map<string, number>();
+  const entitlementRotation = new Map<string, number>();
+  const instanceRotation = new Map<ModelSelection["instanceId"], number>();
+  const latest = <K>(rotation: Map<K, number>, key: K, at: number) =>
+    rotation.set(key, Math.max(rotation.get(key) ?? -Infinity, at));
+  // A decision commits inside the admission permit, before its native turn starts, so the next
+  // request in a burst already rotates past it.
+  const rotationEvents = [
+    ...decisions.flatMap((run) => (run.driver === null ? [] : [{ ...run, driver: run.driver }])),
+    ...nativeStarts.map((start) => ({ ...start, at: Date.parse(start.started) })),
+  ];
+  for (const event of rotationEvents) {
+    if (current.get(event.account)?.driver !== event.driver || !Number.isFinite(event.at)) continue;
+    latest(providerRotation, event.driver, event.at);
+    latest(instanceRotation, event.account, event.at);
+    const entitlement = accounts.find(
+      (account) =>
+        account.driver === event.driver &&
+        (event.owner === null || event.owner === account.key) &&
+        account.routes.some((route) => route.selection.instanceId === event.account),
+    );
+    if (entitlement?.key != null) latest(entitlementRotation, entitlement.key, event.at);
+  }
+  const facts = (account: AutoQuotaEntitlement, route: AutoQuotaRoute, seriesClass: string) => {
+    const sameAccount = accounts.find((a) => a.driver === account.driver && a.key === account.key)!;
+    const aliases = new Set(sameAccount.routes.map((member) => member.selection.instanceId));
+    const matching = runs.filter((run) =>
+      run.owner !== null ? run.owner === account.key : aliases.has(run.account),
+    );
+    const entitlementStarts = decisions.filter(
+      (run) => run.driver === account.driver && run.owner === account.key,
+    );
+    const pools = new Map<string, AutoQuotaPoolFacts>();
+    const provider = current.get(route.selection.instanceId)!;
+    for (const window of route.windows) {
+      const definition = window.definitionKey;
+      if (definition === null) continue;
+      const readings = samples.get(definition) ?? [];
+      const declaredWindow = provider.usageLimits?.windows.find((w) => w.id === window.id);
+      const applies = (selection: ModelSelection | null, owner: ServerProvider | undefined) =>
+        !selection ||
+        !owner ||
+        !declaredWindow ||
+        usageWindowAppliesToModel(owner, declaredWindow, selection.model);
+      const relevant = matching.filter((run) =>
+        applies(run.modelSelection, current.get(run.account)),
+      );
+      const charges = relevant.flatMap((run) => {
+        if (!run.native_start || !run.native_id) return [];
+        return [
+          {
+            id: run.native_id,
+            series:
+              run.modelSelection && run.owner === account.key
+                ? autoQuotaSeriesKey(
+                    definition,
+                    run.modelSelection,
+                    workSeries(run.work_class, run.delegated_role),
+                  )
+                : null,
+            flexible: run.auto_decided !== null,
+            startedAtMs: Date.parse(run.native_start),
+            endedAtMs: run.native_end === null ? null : Date.parse(run.native_end),
+          },
+        ];
+      });
+      const series = autoQuotaSeriesKey(definition, route.selection, seriesClass);
+      const intervals = autoQuotaChargeIntervals({
+        definitionKey: definition,
+        series,
+        samples: readings,
+        turns: charges,
+        coveredSinceMs: since,
+        nowMs: now,
+      });
+      const calibration = estimateAutoQuotaConsumption(series, intervals, since, now);
+      const refill = observedAutoQuotaRefill(series, intervals, since, now);
+      const measuredAt = Date.parse(window.observedAt ?? "");
+      const outstanding = new Set(
+        relevant.flatMap((run) => {
+          if (run.native_id !== null) {
+            return run.native_end === null ||
+              Date.parse(run.native_end) + (calibration?.chargeDelayMs ?? 0) > measuredAt
+              ? [run.native_id]
+              : [];
+          }
+          return run.completed === null ? [run.run_id] : [];
+        }),
+      );
+      pools.set(definition, {
+        calibration,
+        outstandingTurns: outstanding.size,
+        protectedTurns: 0,
+        refill: refill === null ? null : { kind: "add", percent: refill },
+      });
+    }
+    return {
+      pools,
+      knownChargePath: account.key !== null && !route.onCredits,
+      needsSignIn: (context.mcpSignInsNeeded.get(route.selection.instanceId)?.length ?? 0) > 0,
+      acceptedContributionsLost: 0,
+      prospectiveContributionsLost: 0,
+      flexibleStartsInEpoch: entitlementStarts.filter((run) => run.at >= epochStartMs).length,
+      lastProviderStart: providerRotation.get(account.driver) ?? null,
+      lastEntitlementStart:
+        account.key === null ? null : (entitlementRotation.get(account.key) ?? null),
+      lastInstanceStart: instanceRotation.get(route.selection.instanceId) ?? null,
+    };
+  };
+  const prepare = (selections: readonly ModelSelection[], seriesClass: string) => {
+    const allowed = accounts.map((a) => ({
+      ...a,
+      routes: a.routes.filter((r) => selections.some((s) => modelSelectionsEqual(s, r.selection))),
+    }));
+    return prepareAutoQuotaCandidates(allowed, seriesClass, (a, r) => facts(a, r, seriesClass));
+  };
+  const linked = options.linkedSeat;
+  const assigned = linked ? new Map(linked.assignments) : plan?.assignments;
+  const rank = (a: AutoQuotaEntitlement, r: AutoQuotaRoute) =>
+    (linked && (a.key === null || linked.excludedDrivers.includes(a.driver))) ||
+    (demand.allowedDriver && !demand.allowedDriver(a.driver))
+      ? null
+      : seat && assigned
+        ? workflowTargetRank(seat, a.driver, r.selection, assigned)
+        : 0;
+  const admitted = prepare(currentSelections, workSeries(workClass, role)).flatMap((c) => {
+    const score = rank(c.entitlement, c.route);
+    return score === null ? [] : [{ c, score }];
+  });
+  const best = Math.min(...admitted.map((a) => a.score));
+  const ranked = admitted.filter((a) => a.score === best).map((a) => a.c);
+  const eligibleFuture: WorkflowChargeRoute[] = [];
+  for (const [futureRole, choices] of Map.groupBy(futureChoices, (choice) => choice.role)) {
+    const profiles = choices.flatMap((choice) => choice.profiles);
+    const priced = prepare(profiles, workSeries("delegated", futureRole));
+    const preferred = new Set(
+      choices.flatMap((choice) =>
+        preferredInstanceRoutes(priced, choice.profiles, sameFuturePools),
+      ),
+    );
+    for (const c of preferred) eligibleFuture.push(chargeRoute(context.projectId, c, futureRole));
+  }
+  const protectedRoutes = protectQuotaCandidates(
+    context.projectId,
+    ranked,
+    eligibleFuture,
+    futurePlans,
+    claim,
+  );
+  const candidates = preferredInstanceRoutes(
+    protectedRoutes,
+    currentSelections,
+    sameProtectedChoice,
+  );
+  const result = chooseAutoQuotaRoute(
+    candidates,
+    {
+      nowMs: now,
+      epochStartMs,
+      expiryHorizonMs: 24 * hourMs,
+      flexibleArrivalsPerHour: arrivals,
+    },
+    context.providers.find((p) => p.instanceId === options.reviewOfInstanceId)?.driver,
+  );
+  if (!result)
+    return {
+      kind: "unavailable" as const,
+      recovery: earliestAutoQuotaRecovery(
+        accounts.map((a) => ({
+          ...a,
+          routes: a.routes.filter(
+            (r) =>
+              currentSelections.some((s) => modelSelectionsEqual(s, r.selection)) &&
+              rank(a, r) !== null,
+          ),
+        })),
+      ),
+    };
+  const { winner, alternative, effectiveResetAtMs } = result;
+  const observed = winner.route.windows
+    .flatMap((window) =>
+      window.observedAt && Date.parse(window.observedAt) <= now ? [window.observedAt] : [],
+    )
+    .sort();
+  const binding = winner.budgets
+    ?.map((budget, i) => ({ budget, window: winner.route.windows[i]! }))
+    .sort(
+      (a, b) =>
+        Number(b.budget.resetAtMs === effectiveResetAtMs && effectiveResetAtMs !== null) -
+          Number(a.budget.resetAtMs === effectiveResetAtMs && effectiveResetAtMs !== null) ||
+        a.budget.remaining - a.budget.reserved - (b.budget.remaining - b.budget.reserved),
+    )[0];
+  const winnerProvider = current.get(winner.route.selection.instanceId);
+  const model = winnerProvider?.models.find((m) => m.slug === winner.route.selection.model);
+  const effortOption = model?.capabilities?.optionDescriptors?.find(
+    (d) =>
+      d.type === "select" && (d.role === "reasoning" || REASONING_EFFORT_OPTION_IDS.includes(d.id)),
+  );
+  const selectedEffort = winner.route.selection.options?.find(
+    (o) => o.id === effortOption?.id,
+  )?.value;
+  const effort =
+    effortOption?.type === "select"
+      ? effortOption.options.find((o) => o.id === selectedEffort)?.label
+      : undefined;
+  const poolMinutes = binding?.window.windowDurationMins;
+  const scope = binding?.window.scope;
+  const poolScope =
+    scope === "account" || scope === "model"
+      ? scope
+      : typeof scope === "object" && scope.models.length === 1
+        ? "model"
+        : scope !== undefined && scope !== "unknown" && scope !== "spending-cap"
+          ? "shared"
+          : undefined;
+  const decision: AutoRouteDecision = {
+    version: 1,
+    selection: winner.route.selection,
+    driver: winner.entitlement.driver,
+    entitlement: winner.entitlement.key,
+    accountBinding: autoQuotaAccountBinding(winnerProvider!, context.settings),
+    decidedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+    workClass,
+    onCredits: winner.route.onCredits,
+    ...(effort && effort.length <= 64 ? { effort } : {}),
+    ...(poolScope ? { poolScope } : {}),
+    ...(poolMinutes !== undefined && Number.isSafeInteger(poolMinutes) && poolMinutes > 0
+      ? { poolMinutes }
+      : {}),
+    ...(role ? { role } : {}),
+    ...(binding?.window.definitionKey
+      ? { pool: binding.window.definitionKey, protectedTurns: binding.budget.reserved }
+      : {}),
+    ...(result.comparisonUnavailable ? { comparisonUnavailable: true } : {}),
+    reason: result.reason,
+    alternative: alternative?.entitlement.driver ?? null,
+    resetsAt:
+      effectiveResetAtMs === null
+        ? null
+        : DateTime.formatIso(DateTime.makeUnsafe(effectiveResetAtMs)),
+    observedAt: binding?.window.observedAt ?? observed[0] ?? null,
+    inventory: winner.route.inventory,
+  };
+  return {
+    kind: "selected" as const,
+    decision,
+    rotation: rotatedAutoQuotaRoute(candidates).route.selection,
+  };
+});

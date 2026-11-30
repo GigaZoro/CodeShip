@@ -111,6 +111,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
+import { AutoQuotaRouting } from "../orchestration-v2/AutoQuotaRouting.ts";
 import * as NetworkRecoveryWorker from "../orchestration-v2/NetworkRecoveryWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -1178,6 +1179,7 @@ export const layer = Layer.effect(
     const repoConcurrencyAdmission = yield* Effect.serviceOption(
       RepoConcurrencyAdmission.RepoConcurrencyAdmission,
     );
+    const quotaRouting = Option.getOrUndefined(yield* Effect.serviceOption(AutoQuotaRouting));
     const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
     const journal = yield* LaunchJournal.LaunchJournal;
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
@@ -1599,7 +1601,7 @@ export const layer = Layer.effect(
               { ...task, modelUnavailableHere: true }
             : task;
     const launchModelSelection = (settings: ServerSettingsValue, task: ScheduledTask) =>
-      task.modelUnavailableHere === true
+      task.modelSelection.quotaAwareAuto !== true && task.modelUnavailableHere === true
         ? (resolveScheduledTaskDefaultModelSelection(settings, task.projectId) ??
           task.modelSelection)
         : task.modelSelection;
@@ -2562,7 +2564,6 @@ export const layer = Layer.effect(
     // Settings decide the launch model, and a limited account can hand the launch to another.
     const launchSelectionFor = Effect.fn("ScheduledTaskService.launchSelectionFor")(function* (
       task: ScheduledTask,
-      launchId?: string,
     ) {
       const own: ModelSelection = launchModelSelection(yield* readSettings, task);
       const route: AccountRouting.LaunchRoute = Option.isNone(accountRouting)
@@ -2571,7 +2572,6 @@ export const layer = Layer.effect(
             selection: own,
             projectId: task.projectId,
             scheduled: true,
-            ...(launchId === undefined ? {} : { launchId }),
             ...(task.fallbackModelSelections === undefined
               ? {}
               : { fallbackModelSelections: task.fallbackModelSelections }),
@@ -2581,6 +2581,7 @@ export const layer = Layer.effect(
           });
       return {
         selection: route.selection,
+        requestedModelSelection: route.failover && own.autoAccount === true ? own : undefined,
         crossProviderFailoverFrom:
           route.failover?.reason === "usageLimit" ? route.failover.crossProviderFrom : undefined,
         ...(route.degradedReason === undefined ? {} : { degradedReason: route.degradedReason }),
@@ -2819,7 +2820,7 @@ export const layer = Layer.effect(
         if (trigger !== "manual" && (yield* isUpdateDraining())) return yield* holdAutomaticStart;
         const selectTarget = Effect.gen(function* () {
           return active.threadId === null
-            ? { type: "launch" as const, ...(yield* launchSelectionFor(active, runRecordId)) }
+            ? { type: "launch" as const, ...(yield* launchSelectionFor(active)) }
             : { type: "bound" as const, threadId: ThreadId.make(active.threadId) };
         });
         // A prompt fetch or account lookup can outlast the initial admission check.
@@ -3051,6 +3052,7 @@ export const layer = Layer.effect(
                   }
                   const launched = yield* threadLaunch.launch({
                     commandId,
+                    requestedAtMs: DateTime.toEpochMillis(startedAt),
                     onMilestone: (name, threadId) =>
                       journal.record({
                         taskId: active.id,
@@ -3069,6 +3071,9 @@ export const layer = Layer.effect(
                       messageId,
                       scheduledTaskId: active.id,
                       ...demand,
+                      ...(target.requestedModelSelection === undefined
+                        ? {}
+                        : { requestedModelSelection: target.requestedModelSelection }),
                       ...(target.crossProviderFailoverFrom === undefined
                         ? {}
                         : { crossProviderFailoverFrom: target.crossProviderFailoverFrom }),
@@ -3632,6 +3637,53 @@ export const layer = Layer.effect(
     );
 
     /**
+     * Why a run of `task` must wait for usage, or null when it can start. A due run and a waiting
+     * one are judged alike; `cachedOnly` judges without probing providers.
+     */
+    const usageBlockFor = Effect.fn("ScheduledTaskService.usageBlockFor")(function* (
+      task: ScheduledTask,
+      options: { readonly cachedOnly: boolean },
+    ) {
+      if (Option.isNone(accountRouting)) return null;
+      const delegates = task.delegateProviders ?? [];
+      if (task.threadId !== null && delegates.length === 0) return null;
+      const selection =
+        task.threadId === null ? launchModelSelection(yield* readSettings, task) : null;
+      const block = yield* accountRouting.value.scheduledRunBlock({
+        selection,
+        projectId: task.projectId,
+        delegates,
+        ...(task.fallbackModelSelections === undefined
+          ? {}
+          : { fallbackModelSelections: task.fallbackModelSelections }),
+        ...(task.routingConstraints == null ? {} : { routingConstraints: task.routingConstraints }),
+      });
+      if (!selection?.quotaAwareAuto || !quotaRouting) return block;
+      const recovery = yield* quotaRouting.availability({
+        projectId: task.projectId,
+        workClass: "scheduled",
+        ...(task.routingConstraints == null ? {} : { routingConstraints: task.routingConstraints }),
+        ...(task.workspaceStrategy.type === "existing_worktree"
+          ? { cwd: task.workspaceStrategy.worktreePath }
+          : {}),
+        requiredOptions: selection.options,
+        accepts: (provider) =>
+          !provider.supportedRuntimeModes?.length ||
+          provider.supportedRuntimeModes.includes(task.runtimeMode),
+        cachedOnly: options.cachedOnly,
+      });
+      return (recovery.kind === "measured" || recovery.kind === "estimated") &&
+        // An unknown end outlasts any measured recovery.
+        (!block || (block.until !== null && Date.parse(block.until) < recovery.atMs))
+        ? {
+            driver: recovery.driver,
+            until: DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs)),
+            accounts: [recovery.selection.instanceId],
+          }
+        : block;
+    });
+
+    /**
      * Skips an occurrence while every account it could start on, or every account of a delegate
      * provider it needs, is out of usage. Like a no-work skip, nothing ran, so the run columns
      * stay. A one-time task waits for the room instead, since its only occurrence would be lost.
@@ -3639,24 +3691,10 @@ export const layer = Layer.effect(
      */
     const skippedForUsage = Effect.fn("ScheduledTaskService.skippedForUsage")(
       function* (task: ScheduledTask, fire: ScheduledFire) {
-        if (Option.isNone(accountRouting)) return false;
         // Due rows come without the default model or delegate providers, so read the task afresh.
         const current = yield* findTask(task.id);
         if (current === null) return false;
-        const delegates = current.delegateProviders ?? [];
-        if (current.threadId !== null && delegates.length === 0) return false;
-        const block = yield* accountRouting.value.scheduledRunBlock({
-          selection:
-            current.threadId === null ? launchModelSelection(yield* readSettings, current) : null,
-          projectId: current.projectId,
-          delegates,
-          ...(current.fallbackModelSelections === undefined
-            ? {}
-            : { fallbackModelSelections: current.fallbackModelSelections }),
-          ...(current.routingConstraints == null
-            ? {}
-            : { routingConstraints: current.routingConstraints }),
-        });
+        const block = yield* usageBlockFor(current, { cachedOnly: false });
         if (block === null) return false;
         const now = yield* localNow;
         const following = nextRunAt(current, now);
@@ -7712,19 +7750,7 @@ export const layer = Layer.effect(
         for (const row of rows) {
           const task = yield* findTask(row.task_id);
           if (task === null || task.updatedAt !== row.updated_at) continue;
-          const block = yield* accountRouting.value.scheduledRunBlock({
-            selection:
-              task.threadId === null ? launchModelSelection(yield* readSettings, task) : null,
-            projectId: task.projectId,
-            delegates: task.delegateProviders ?? [],
-            ...(task.fallbackModelSelections === undefined
-              ? {}
-              : { fallbackModelSelections: task.fallbackModelSelections }),
-            ...(task.routingConstraints == null
-              ? {}
-              : { routingConstraints: task.routingConstraints }),
-          });
-          if (block !== null) continue;
+          if ((yield* usageBlockFor(task, { cachedOnly: true })) !== null) continue;
           const now = iso(yield* localNow);
           const moved = yield* sql`
             UPDATE scheduled_tasks SET next_run_at = ${now}, updated_at = ${now}

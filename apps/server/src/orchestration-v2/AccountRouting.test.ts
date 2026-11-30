@@ -1,7 +1,3 @@
-import {
-  brainstormWorkflowRequirements,
-  independentReviewWorkflowRequirements,
-} from "@t3tools/shared/providerWorkflow";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
@@ -17,8 +13,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import type * as SqlClient from "effect/sql/SqlClient";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as AccountRouting from "./AccountRouting.ts";
+import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -2682,6 +2679,118 @@ describe("verified funding for automatic admission", () => {
   const custom = ProviderDriverKind.make("custom-local-agent");
   const weeklyReset = "2026-11-06T00:00:00.000Z";
 
+  it.effect(
+    "discovers a project-only model and rechecks devReplay/showcase after a cold registry restart",
+    () => {
+      const id = ProviderInstanceId.make("devReplay");
+      const machine = provider(id, { driver: ProviderDriverKind.make("acpRegistry"), models: [] });
+      const native = (slug: string, funded: boolean) => ({
+        slug,
+        name: slug,
+        isDefault: true,
+        isCustom: false,
+        capabilities: null,
+        funding: funded ? ("included" as const) : ("metered" as const),
+      });
+      const cache = new Map<string, ServerProvider["models"]>();
+      const probes: string[] = [];
+      let revoked = false;
+      const layer = Layer.mergeAll(
+        ServerSettings.layerTest({
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: { [id]: { driver: "acpRegistry", enabled: true } },
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+        }),
+        Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([machine]),
+          refreshUsageIfStale: () => Effect.succeed([machine]),
+          autoWorkspaceModels: ({ cwd, cachedOnly }) =>
+            Effect.sync(() => {
+              if (!cwd) return null;
+              if (!cachedOnly) {
+                probes.push(cwd);
+                cache.set(
+                  cwd,
+                  cwd === "/empty"
+                    ? []
+                    : [
+                        cwd === "/project-a"
+                          ? native("showcase", !revoked)
+                          : native("other", false),
+                      ],
+                );
+              }
+              return cache.get(cwd) ?? null;
+            }),
+        }),
+      );
+      return Effect.gen(function* () {
+        const accounts = yield* AccountRouting.AccountRouting;
+        const registered = new Set([id]);
+        const request = { projectId, cwd: "/project-a", registered, seats: [] };
+        const shadow = yield* accounts.quotaCandidateContext({ ...request, cachedOnly: true });
+        assert.deepEqual(shadow.selections, []);
+        assert.equal(shadow.fundingEvidence, "unknown");
+        assert.deepEqual(probes, []);
+        const first = yield* accounts.quotaCandidateContext(request);
+        const selection = { instanceId: id, model: "showcase" };
+        assert.deepEqual(first.selections, [selection]);
+        assert.equal(first.fundingEvidence, "known");
+        const empty = { ...request, cwd: "/empty" };
+        const confirmed = yield* accounts.quotaCandidateContext(empty);
+        assert.deepEqual(confirmed.selections, []);
+        assert.equal(confirmed.fundingEvidence, "known");
+        assert.equal(
+          (yield* accounts.quotaCandidateContext({ ...empty, cachedOnly: true })).fundingEvidence,
+          "known",
+        );
+        assert.deepEqual(
+          (yield* accounts.quotaCandidateContext({ ...request, cwd: "/project-b" })).selections,
+          [],
+        );
+        assert.deepEqual(
+          (yield* accounts.quotaCandidateContext({ ...request, cachedOnly: true })).selections,
+          [selection],
+        );
+        assert.deepEqual(probes, ["/project-a", "/empty", "/project-b"]);
+        const recheck = verifyInitializedAutoRoute({
+          ...request,
+          threadId: ThreadId.make("cold-replay"),
+          accounts,
+          registry: { observeAutoStartAccount: () => Effect.succeed(machine) },
+          decision: {
+            version: 1,
+            driver: machine.driver,
+            entitlement: null,
+            selection,
+            decidedAt: machine.checkedAt,
+            workClass: "interactive",
+            reason: "only_available",
+            alternative: null,
+            resetsAt: null,
+            observedAt: null,
+            inventory: "unknown",
+          },
+        });
+        cache.clear();
+        assert.isNull(yield* recheck);
+        revoked = true;
+        assert.equal((yield* Effect.result(recheck))._tag, "Failure");
+        assert.deepEqual(probes, [
+          "/project-a",
+          "/empty",
+          "/project-b",
+          "/project-a",
+          "/project-a",
+        ]);
+        assert.deepEqual(machine.models, []);
+      }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(layer))));
+    },
+  );
+
   it.effect("verifies the resolved model in the launch worktree before selecting the account", () =>
     Effect.gen(function* () {
       const routing = yield* AccountRouting.AccountRouting;
@@ -3376,7 +3485,7 @@ describe("prepaid Codex credits", () => {
     AccountRouting.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
-          Layer.mock(ProviderMcp.ProviderMcp)({}),
+          Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
           ServerSettings.layerTest({
             providerInstances: instancesFor(input.optedIn, input.allowance),
           }),
@@ -3407,6 +3516,7 @@ describe("prepaid Codex credits", () => {
                   ),
           }),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
+            autoWorkspaceModels: ({ provider }) => Effect.succeed(provider.models),
             getProviders: Ref.get(input.reading).pipe(Effect.map((reading) => [reading])),
             refreshInstance: () =>
               input.fresh === undefined
@@ -3486,6 +3596,71 @@ describe("prepaid Codex credits", () => {
           assert.equal(refusal?.limitedUntil, report.limitedUntil);
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect("previews cached credit declines without changing the live spending ledger", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const reading = yield* Ref.make(codexAccount(paid));
+      const layer = routingLayer({
+        optedIn: [paid],
+        reading,
+        allowance: { capCredits: 5 },
+      });
+      yield* Effect.gen(function* () {
+        const routing = yield* AccountRouting.AccountRouting;
+        const sql = yield* SqlClient.SqlClient;
+        const ledger = sql`SELECT last_balance, spent_credits FROM prepaid_credit_spend WHERE instance_id = ${paid}`;
+        const request = {
+          projectId,
+          cwd: null,
+          registered: new Set([paid]),
+          seats: [],
+          cachedOnly: true,
+        };
+        const original = yield* ledger;
+        assert.deepEqual(original, [{ last_balance: 25, spent_credits: 0 }]);
+        for (const [balance, expected] of [
+          ["22", 3],
+          ["19", 6],
+          [null, undefined],
+        ] as const) {
+          const provider = codexAccount(paid, { balance });
+          yield* Ref.set(reading, provider);
+          const preview = yield* routing.quotaCandidateContext(request);
+          assert.equal(preview.creditAccess?.spent.get(paid), expected);
+          if (expected !== undefined)
+            assert.equal(
+              AccountRouting.creditUse(provider, preview),
+              expected < 5 ? "spending" : "cap_reached",
+            );
+          assert.deepEqual(yield* ledger, original);
+        }
+        yield* Ref.set(
+          reading,
+          codexAccount(paid, { balance: "24", checkedAt: "2026-11-03T11:50:00Z" }),
+        );
+        assert.isFalse(
+          (yield* routing.quotaCandidateContext(request)).creditAccess!.spent.has(paid),
+        );
+        const replacement = codexAccount(paid, { balance: "22" });
+        yield* Ref.set(reading, {
+          ...replacement,
+          usageLimits: { ...replacement.usageLimits!, accountKey: "different-login" },
+        });
+        assert.isFalse(
+          (yield* routing.quotaCandidateContext(request)).creditAccess!.spent.has(paid),
+        );
+        yield* Ref.set(reading, codexAccount(paid, { balance: "22" }));
+        yield* routing.quotaCandidateContext({ ...request, refreshWorkspaceInstanceId: paid });
+        assert.deepEqual(yield* ledger, [{ last_balance: 22, spent_credits: 3 }]);
+        yield* sql`DELETE FROM prepaid_credit_spend WHERE instance_id = ${paid}`;
+        assert.isFalse(
+          (yield* routing.quotaCandidateContext(request)).creditAccess!.spent.has(paid),
+        );
+        assert.deepEqual(yield* ledger, []);
+      }).pipe(Effect.provide(Layer.merge(SqlitePersistence.layerMemory, layer)));
+    }),
   );
 
   it.effect("stops admitting once the balance has fallen by the cap, counting no top-up", () =>
@@ -5295,152 +5470,4 @@ describe("Operator Quota Firewall (allowBackground: false)", () => {
         }).pipe(Effect.provide(layerHealthy));
       }),
   );
-});
-
-describe("usageBlock with declarative ProviderWorkflowRequirements (AB#7423)", () => {
-  const projectId = ProjectId.make("project-workflow");
-  const claude = ProviderDriverKind.make("claudeAgent");
-  const codex = ProviderDriverKind.make("codex");
-  const neon = ProviderDriverKind.make("antigravity");
-  const custom = ProviderDriverKind.make("acme-custom");
-  const nowMs = Date.parse("2026-11-03T12:00:00.000Z");
-
-  const makeAccount = (id: string, driver: ProviderDriverKind, model: string): ServerProvider => ({
-    instanceId: ProviderInstanceId.make(id),
-    driver,
-    displayName: id,
-    status: "ready",
-    enabled: true,
-    installed: true,
-    version: null,
-    auth: { status: "authenticated", funding: "included" },
-    checkedAt: "2026-11-03T11:59:00.000Z",
-    models: [
-      {
-        slug: model,
-        name: model,
-        isCustom: false,
-        capabilities: null,
-      },
-    ],
-    slashCommands: [],
-    skills: [],
-  });
-
-  const makeSettings = (providers: ReadonlyArray<ServerProvider>) => ({
-    ...DEFAULT_SERVER_SETTINGS,
-    providerInstances: Object.fromEntries(
-      providers.map((p) => [
-        p.instanceId,
-        {
-          driver: p.driver,
-          displayName: p.displayName,
-          enabled: true,
-        },
-      ]),
-    ),
-  });
-
-  it("allows an adaptive brainstorm to proceed when one seat is limited, but blocks a strict named pair", () => {
-    const claudeAcct = makeAccount("claude_1", claude, "claude-opus-5-5");
-    const codexAcct = makeAccount("codex_1", codex, "gpt-6.2-astra");
-    const neonAcct = makeAccount("neon_1", neon, "gemini-4-neon");
-    const providers = [claudeAcct, codexAcct, neonAcct];
-    const recordedLimits = new Map([
-      [
-        codexAcct.instanceId,
-        [{ refusedAt: "2026-11-03T11:55:00.000Z", resetAt: "2026-11-03T14:00:00.000Z" }],
-      ],
-    ]);
-
-    const adaptiveWorkflow = brainstormWorkflowRequirements({
-      seats: [
-        { driver: neon, allowDropParticipant: true },
-        { driver: claude, allowDropParticipant: true },
-        { driver: codex, allowDropParticipant: true },
-      ],
-      separateSynthesisRun: false,
-    });
-    assert.isNull(
-      AccountRouting.usageBlock({
-        settings: makeSettings(providers),
-        providers,
-        recordedLimits,
-        nowMs,
-        selection: null,
-        projectId,
-        delegates: [],
-        workflow: adaptiveWorkflow,
-      }),
-    );
-
-    const strictPair = brainstormWorkflowRequirements({
-      seats: [
-        { driver: claude, allowDropParticipant: false },
-        { driver: codex, allowDropParticipant: false },
-      ],
-      separateSynthesisRun: false,
-    });
-    const blocked = AccountRouting.usageBlock({
-      settings: makeSettings(providers),
-      providers,
-      recordedLimits,
-      nowMs,
-      selection: null,
-      projectId,
-      delegates: [],
-      workflow: strictPair,
-    });
-    assert.deepEqual(blocked, {
-      driver: codex,
-      until: "2026-11-03T14:00:00.000Z",
-      accounts: [codexAcct.instanceId],
-    });
-  });
-
-  it("blocks an independent review only when no eligible non-author provider remains and respects arbitrary 4th drivers", () => {
-    const claudeAcct = makeAccount("claude_1", claude, "claude-opus-5-5");
-    const customAcct = makeAccount("acme_1", custom, "acme-frontier");
-    const providers = [claudeAcct, customAcct];
-    const review = independentReviewWorkflowRequirements({
-      authorDrivers: [claude],
-      allowSameProviderFallback: false,
-    });
-
-    // Custom 4th driver is healthy -> independent review is NOT blocked
-    assert.isNull(
-      AccountRouting.usageBlock({
-        settings: makeSettings(providers),
-        providers,
-        recordedLimits: new Map(),
-        nowMs,
-        selection: null,
-        projectId,
-        delegates: [],
-        workflow: review,
-      }),
-    );
-
-    // Custom 4th driver limited -> independent review waits for it
-    const blocked = AccountRouting.usageBlock({
-      settings: makeSettings(providers),
-      providers,
-      recordedLimits: new Map([
-        [
-          customAcct.instanceId,
-          [{ refusedAt: "2026-11-03T11:55:00.000Z", resetAt: "2026-11-03T13:30:00.000Z" }],
-        ],
-      ]),
-      nowMs,
-      selection: null,
-      projectId,
-      delegates: [],
-      workflow: review,
-    });
-    assert.deepEqual(blocked, {
-      driver: custom,
-      until: "2026-11-03T13:30:00.000Z",
-      accounts: [customAcct.instanceId],
-    });
-  });
 });

@@ -137,7 +137,15 @@ describe("providerUsageFields", () => {
     const window = { ...claudeLimits.windows[0]!, id: "shared-pool", scope, observedAt };
     const usage = publish({ ...custom, usageLimits: { ...claudeLimits, windows: [window] } }).usage;
     const meters = decodeMeters(usage?.meters);
-    expect(meters).toMatchObject([{ id: "shared-pool", scope, observedAt }]);
+    expect(meters).toMatchObject([
+      {
+        id: "shared-pool",
+        scope,
+        observedAt,
+        remainingPercent: null,
+        timeToResetMs: 2 * 60 * 60_000,
+      },
+    ]);
   });
 
   it("publishes meters by stable id with the reset rule's decision for each limit", () => {
@@ -154,6 +162,8 @@ describe("providerUsageFields", () => {
             model: null,
             scope: "account",
             usedPercent: 40,
+            remainingPercent: 60,
+            timeToResetMs: 2 * 60 * 60_000,
             windowMinutes: 300,
             resetsAt: "2026-09-03T14:00:00.000Z",
             rateLimit: true,
@@ -165,6 +175,8 @@ describe("providerUsageFields", () => {
             model: null,
             scope: "account",
             usedPercent: 70,
+            remainingPercent: 30,
+            timeToResetMs: 60 * 60 * 60_000,
             windowMinutes: 10080,
             resetsAt: "2026-09-06T00:00:00.000Z",
             rateLimit: true,
@@ -176,6 +188,8 @@ describe("providerUsageFields", () => {
             model: "Fable",
             scope: "model",
             usedPercent: 100,
+            remainingPercent: 0,
+            timeToResetMs: 60 * 60 * 60_000,
             windowMinutes: 10080,
             resetsAt: "2026-09-06T00:00:00.000Z",
             rateLimit: true,
@@ -186,6 +200,8 @@ describe("providerUsageFields", () => {
             model: null,
             scope: "spending-cap",
             usedPercent: 100,
+            remainingPercent: 0,
+            timeToResetMs: null,
             windowMinutes: null,
             resetsAt: null,
             rateLimit: false,

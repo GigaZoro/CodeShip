@@ -1,3 +1,4 @@
+import { EnvironmentId } from "./baseSchemas.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
@@ -8,11 +9,103 @@ import {
   OrchestratorMcpDelegateTaskResult,
 } from "./orchestratorMcp.ts";
 
+import {
+  ProviderWorkflowRounds,
+  workflowParticipant,
+  workflowTargetRank,
+} from "./providerWorkflow.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+
+const decodeWorkflowRounds = Schema.decodeSync(ProviderWorkflowRounds);
 const decodeScheduledTask = Schema.decodeUnknownSync(OrchestratorMcpScheduledTask);
 const decodeDelegateTaskInput = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskInput);
 const decodeDelegateTaskResult = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskResult);
 
 describe("orchestrator MCP contracts", () => {
+  it("keeps declared provider, effort, fallback and round requirements independent from the coordinator", () => {
+    const rounds = decodeWorkflowRounds([
+      {
+        id: "design",
+        participants: [
+          {
+            id: "architect",
+            role: "design",
+            targets: [
+              { driverKind: "custom-a", model: "large", options: [{ id: "depth", value: "deep" }] },
+            ],
+          },
+        ],
+      },
+      {
+        id: "review",
+        minimumDistinctDrivers: 1,
+        participants: [
+          {
+            id: "independent",
+            role: "review",
+            targets: [
+              { driverKind: "custom-b", differentDriverFrom: ["architect"] },
+              { differentDriverFrom: ["architect"] },
+            ],
+          },
+          { id: "optional", maySkip: true },
+        ],
+      },
+    ]);
+    const selection = { instanceId: ProviderInstanceId.make("local-account"), model: "large" };
+    const first = ProviderDriverKind.make("custom-a");
+    const second = ProviderDriverKind.make("custom-b");
+    const prior = new Map([["architect", first]]);
+    const architect = workflowParticipant(rounds, "architect")!;
+    const reviewer = workflowParticipant(rounds, "independent")!;
+    expect(workflowTargetRank(architect, first, selection, prior)).toBeNull();
+    expect(
+      workflowTargetRank(
+        architect,
+        first,
+        { ...selection, options: [{ id: "depth", value: "deep" }] },
+        prior,
+      ),
+    ).toBe(0);
+    expect(
+      workflowTargetRank(
+        { id: "local", targets: [{ providerInstanceId: selection.instanceId }] },
+        first,
+        selection,
+        prior,
+        EnvironmentId.make("peer"),
+      ),
+    ).toBeNull();
+    expect(() =>
+      decodeWorkflowRounds([{ id: "bad", participants: [{ id: "typo", targets: [{}] }] }]),
+    ).toThrow();
+    expect(workflowTargetRank(reviewer, first, selection, prior)).toBeNull();
+    expect(workflowTargetRank(reviewer, second, selection, prior)).toBe(0);
+    expect(
+      workflowTargetRank(reviewer, ProviderDriverKind.make("fourth-adapter"), selection, prior),
+    ).toBe(1);
+    expect(workflowTargetRank(reviewer, second, selection, new Map())).toBeNull();
+    const single = decodeDelegateTaskInput({
+      task: "Review",
+      workflowParticipation: {
+        participant: "review",
+        rounds: [{ id: "only", minimumDistinctDrivers: 1, participants: [{ id: "review" }] }],
+      },
+    });
+    expect(single.workflowParticipation?.rounds).toHaveLength(1);
+    expect(() =>
+      decodeDelegateTaskInput({
+        task: "Review",
+        workflowParticipation: { participant: "missing", rounds },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeWorkflowRounds([
+        { id: "invalid", minimumDistinctDrivers: 2, participants: [{ id: "solo" }] },
+      ]),
+    ).toThrow();
+  });
+
   it("decodes cross-provider delegated task requests and durable results", () => {
     const request = decodeDelegateTaskInput({
       task: "Inspect the workspace and report the result.",

@@ -735,8 +735,30 @@ describe("orchestrator MCP toolkit", () => {
           expect(yield* orchestrator.getThreadEventSequence(parentThreadId)).toBe(
             delegationStartSequence,
           );
+          const rounds = [
+            {
+              id: "research",
+              participants: [
+                {
+                  id: "investigator",
+                  targets: [{ providerInstanceId: codexInstanceId, model: codexModel }],
+                },
+              ],
+            },
+            {
+              id: "critique",
+              participants: [
+                {
+                  id: "critic",
+                  role: "review",
+                  targets: [{ differentDriverFrom: ["investigator"] }],
+                },
+              ],
+            },
+          ];
           const delegatedCall = yield* invoke("delegate_task", {
             task: delegatedPrompt,
+            workflowParticipation: { participant: "investigator", rounds },
             target: {
               providerInstanceId: codexInstanceId,
               model: codexModel,
@@ -764,6 +786,25 @@ describe("orchestrator MCP toolkit", () => {
               ),
             }),
           ]);
+          const acceptedWorkflow = (yield* orchestrator.getThreadProjection(
+            parentThreadId,
+          )).subagents.find((task) => task.id === delegatedStart.taskId);
+          expect(acceptedWorkflow?.workflowParticipation).toEqual({
+            participant: "investigator",
+            rounds,
+          });
+          expect(acceptedWorkflow?.modelSelection?.model).toBe(codexModel);
+          const wrongReviewer = yield* invoke("delegate_task", {
+            task: "Review independently",
+            role: "review",
+            target: { providerInstanceId: codexInstanceId, model: codexModel },
+            workflowParticipation: { declaredBy: delegatedStart.taskId, participant: "critic" },
+            clientRequestId: "review-on-same-driver",
+          });
+          expect(wrongReviewer.isError).toBe(true);
+          expect((yield* orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(
+            1,
+          );
           // Nor a task accepted in another environment, where no read broker holds the assignment.
           const remoteCall = yield* invoke("delegate_task", {
             task: delegatedPrompt,

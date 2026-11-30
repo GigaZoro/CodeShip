@@ -22,6 +22,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { formatSharedSkillPrompt, SharedSkillInstructions } from "@t3tools/shared/providerSkills";
 import {
   AutoModeModel,
+  ModelSelection,
   ComposerContextRecord,
   DEFAULT_RUN_CONDITION_TIMEOUT_SECONDS,
   DeviceOperationError,
@@ -384,6 +385,15 @@ export const McpToolUseCase = Schema.Struct({
     autoMode: Schema.optional(Schema.Boolean),
     /** Opt in to a plaintext mock of `spawn_agent.message` for this authored, commit-safe case. */
     plainTextNativeWorkerBrief: Schema.optional(Schema.Literal(true)),
+    quotaCoordinator: Schema.optional(
+      Schema.Struct({
+        driver: ProviderDriverKind,
+        selection: ModelSelection,
+        peers: Schema.Array(
+          Schema.Struct({ driver: ProviderDriverKind, selection: ModelSelection }),
+        ),
+      }),
+    ),
     autoModeModels: Schema.optional(Schema.Record(Schema.String, AutoModeModel)),
     otherAutoProviders: Schema.optional(
       Schema.Array(
@@ -1175,19 +1185,33 @@ export const buildMessages = (sample: Sample) => {
     isRecord(nativeClaudeEffort) && Array.isArray(nativeClaudeEffort.enum)
       ? nativeClaudeEffort.enum.filter((value): value is string => typeof value === "string")
       : [];
-  const autoBrief = testCase.setup.autoMode
+  const coordinator = testCase.setup.quotaCoordinator;
+  const autoBrief = coordinator
     ? autoCoordinatorInstructions({
-        driver: ProviderDriverKind.make(driver),
-        model: base.model,
-        nativeClaudeEfforts,
-        ...(base.workerPolicy === undefined ? {} : { workerPolicy: base.workerPolicy }),
-        primary,
-        otherProviders,
-        ...(otherReviewer === undefined ? {} : { otherReviewer }),
-        ...(ownReviewer === undefined ? {} : { ownReviewer }),
-        models: ownModels,
+        driver: coordinator.driver,
+        model: coordinator.selection.model,
+        primary: coordinator.selection,
+        models: [],
+        quotaPeers: coordinator.peers.map(({ driver, selection }) => ({
+          driver,
+          providerInstanceId: selection.instanceId,
+          model: selection.model,
+          ...(selection.options ? { options: selection.options } : {}),
+        })),
       })
-    : null;
+    : testCase.setup.autoMode
+      ? autoCoordinatorInstructions({
+          driver: ProviderDriverKind.make(driver),
+          model: base.model,
+          nativeClaudeEfforts,
+          ...(base.workerPolicy === undefined ? {} : { workerPolicy: base.workerPolicy }),
+          primary,
+          otherProviders,
+          ...(otherReviewer === undefined ? {} : { otherReviewer }),
+          ...(ownReviewer === undefined ? {} : { ownReviewer }),
+          models: ownModels,
+        })
+      : null;
   const sideChatContext =
     sideChat === undefined
       ? ""
@@ -2345,9 +2369,12 @@ const matches = (expected: unknown, actual: unknown): boolean => {
   }
   if (!isRecord(expected)) return expected === actual;
   const at = (path: string) =>
-    path
-      .split(".")
-      .reduce<unknown>((value, key) => (isRecord(value) ? value[key] : undefined), actual);
+    path.split(".").reduce<unknown>((value, key) => {
+      if (isRecord(value)) return value[key];
+      if (Array.isArray(value) && Object.hasOwn(value, key))
+        return key === "length" ? value.length : value[Number(key)];
+      return undefined;
+    }, actual);
   return Object.entries(expected).every(([path, value]) => matches(value, at(path)));
 };
 

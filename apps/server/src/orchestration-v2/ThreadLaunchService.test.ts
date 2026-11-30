@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
+import { ownedQuotaRoute } from "./autoCoordinatorAccount.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import { assert, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -1077,8 +1078,26 @@ it.effect("records the first run's provider failover and ignores a stale second 
         text: "Run a check.",
         attachments: [],
         modelSelection: selection,
-        crossProviderFailoverFrom:
-          ordinal === 1 ? claudeModelSelection.instanceId : modelSelection.instanceId,
+        ...(ordinal === 4
+          ? {
+              autoRoute: {
+                version: 1,
+                workClass: "interactive",
+                reason: "provider_rotation",
+                inventory: "unknown",
+                driver: claudeAdapter.driver,
+                selection,
+                entitlement: null,
+                alternative: null,
+                observedAt: null,
+                resetsAt: null,
+                decidedAt: "2026-11-26T00:00:00.000Z",
+              } as const,
+            }
+          : {
+              crossProviderFailoverFrom:
+                ordinal === 1 ? claudeModelSelection.instanceId : modelSelection.instanceId,
+            }),
         ...(requestedModelSelection === undefined ? {} : { requestedModelSelection }),
         dispatchMode: { type: "queue_after_active" },
         createdBy: "user",
@@ -1087,12 +1106,15 @@ it.effect("records the first run's provider failover and ignores a stale second 
     yield* dispatch(1, modelSelection);
     yield* dispatch(2, claudeModelSelection);
     yield* dispatch(3, claudeModelSelection, requested);
+    yield* dispatch(4, claudeModelSelection);
     const { runs } = yield* threads.getThreadProjection(threadId);
+    assert.isUndefined(runs.at(-1)?.autoRoute);
     assert.deepEqual(
       runs.map((run) => [run.modelSelection, run.crossProviderFailoverFrom]),
       [
         [modelSelection, claudeModelSelection.instanceId],
         [modelSelection, undefined],
+        [requested, undefined],
         [requested, undefined],
       ],
     );
@@ -1193,6 +1215,73 @@ it.effect.each(["already pinned", "source pick changed after routing", "Auto"] a
         }
       }).pipe(Effect.provide(harness.layer));
     }),
+);
+
+it.effect(
+  "keeps the original Auto decision across a restored turn until an explicit same-profile pin",
+  () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const { threadId } = yield* launches.launch(
+        launchInput({ command: "owner:init", thread: "owner:thread" }),
+      );
+      const receipt = {
+        version: 1,
+        workClass: "interactive",
+        reason: "provider_rotation",
+        inventory: "unknown",
+        driver: adapter.driver,
+        selection: modelSelection,
+        entitlement: null,
+        accountBinding: "c492e77d831a21c4",
+        alternative: null,
+        observedAt: null,
+        resetsAt: null,
+        decidedAt: "2026-11-26T00:00:00.000Z",
+      } as const;
+      const dispatch = (id: string, fresh: boolean) =>
+        threads.dispatch({
+          type: "message.dispatch",
+          threadId,
+          commandId: CommandId.make(id),
+          messageId: MessageId.make(id),
+          text: "Review the diff",
+          attachments: [],
+          modelSelection,
+          ...(fresh ? { autoRoute: receipt } : {}),
+          dispatchMode: { type: fresh ? "start_immediately" : "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+      yield* dispatch("owner:first", true);
+      const initial = yield* threads.getThreadProjection(threadId);
+      assert.deepEqual(initial.runs[0]?.autoRoute, receipt);
+      const owner = initial.runs[0]!.id;
+      assert.equal(initial.thread.autoRouteOwnerRunId, owner);
+      yield* dispatch("owner:resume", false);
+      const resumed = yield* threads.getThreadProjection(threadId);
+      assert.equal((yield* threads.getThreadShell(threadId))?.autoRouteOwnerRunId, owner);
+      assert.isUndefined(resumed.runs[1]?.autoRoute);
+      assert.deepEqual(
+        ownedQuotaRoute(resumed.thread.autoRouteOwnerRunId, resumed.runs[1]!, resumed.runs),
+        receipt,
+      );
+      yield* threads.dispatch({
+        type: "thread.model-selection.set",
+        threadId,
+        commandId: CommandId.make("owner:pin"),
+        modelSelection,
+      });
+      assert.isUndefined((yield* threads.getThreadShell(threadId))?.autoRouteOwnerRunId);
+      const pinned = yield* threads.getThreadProjection(threadId);
+      assert.isNull(
+        ownedQuotaRoute(pinned.thread.autoRouteOwnerRunId, pinned.runs[1]!, pinned.runs),
+      );
+      assert.deepEqual(pinned.runs[0]?.autoRoute, receipt);
+    }).pipe(Effect.provide(harness.layer));
+  },
 );
 
 it.effect("runs a thread-bound automation on the provider the thread uses now", () => {

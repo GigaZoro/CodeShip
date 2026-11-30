@@ -853,3 +853,48 @@ Checklist:
 Every push to `main` on the fork publishes a signed desktop release (`.github/workflows/release-fork.yml`) so installed apps offer it through the update button. Add no path filters, approval steps or other conditions that let a push skip it; a manual `workflow_dispatch` run is only an extra way to set a version.
 
 A release run can stay `queued` for an hour while later commits release first, so do not watch a commit's own run. Fetch tags and test `git merge-base --is-ancestor <commit> <tag>` against `gh release list -R GigaZoro/CodeShip`. `t3_environment_read` shows the `serverVersion` a machine runs; the desktop app installs an update only from its update button unless `installUpdatesAutomatically` is on.
+
+## Quota-aware Auto trial
+
+Set `T3CODE_QUOTA_AWARE_AUTO=shadow` on a trial server and restart it. Shadow records the
+current primary-first or scheduled choice, a rotation choice, and the quota-aware proposal
+from the same request. Normal routing handles the work. No extra provider turn is needed.
+Use a second comparable environment or a later agreed window for `canary`; on that server
+fresh Auto work uses the new policy. Keep the chosen ordinary completion, quality, and
+start-latency tolerances with the trial record before enabling canary.
+
+Run the local read-only report against the destination database. An optional ISO timestamp
+limits it to decisions made since the start of the trial.
+
+```sh
+node apps/server/scripts/auto-quota-report.ts /path/to/userdata/statev2.sqlite 2026-11-26T00:00:00Z
+```
+
+Compare requested workflows, all required rounds, quota stops and completed ordinary work.
+The report links the first recorded choice for each request to the actual run. It counts each
+declared workflow once, including requests refused before a participant could start when the
+caller recorded that refusal. Only declared panels enter the panel metrics. An undeclared brainstorm
+can appear as ordinary work, so confirm the trial workflows declare their rounds before comparing
+completion rates. Open workflows remain pending. Latency measures elapsed time from dispatch
+entry to an attributable native start with a provider-assigned turn ID. Older samples may lack
+the request timestamp. The expiry count covers completed turns whose native start is timed and
+whose dispatched profile matches the proposed route. Idle expiry and external consumption cannot
+be attributed to that turn.
+
+The rotation comparison uses shadow work with native evidence for the rotation route. Compare terminal panel completion in common project and work-class groups.
+The report shows the denominators and 95% Wilson intervals. This is an observational comparison;
+review differences in workload, remaining quotas and the timing of resets before attributing a
+difference to routing. Unlinked requests and decisions outside the latest 16,384 records cannot
+establish outcomes. The report counts decisions with missing workspace funding evidence separately
+and excludes them from policy comparisons. Missing billing, quality, ownership and avoidability
+evidence stays unknown.
+
+Keep the trial limited until full-panel completion improves over observed rotation across
+representative workloads, ordinary completion and start latency meet the agreed tolerances, and
+independent billing, quality and result-delivery evidence confirms the remaining guardrails.
+Verify new and existing chats on web, desktop and mobile, scheduled work, coordinator delegation,
+a near reset that loses to protected workflow capacity, and any provider expected to participate.
+A selection mismatch, loss of an available route, credible panel regression, unauthorized spend,
+duplicate work or lost owned result calls for rollback. Record the affected request locally,
+unset `T3CODE_QUOTA_AWARE_AUTO` (or set it to `off`) and restart the trial server. Existing bound
+runs keep their route. Use the same report after rollback to reconcile outcomes still in flight.

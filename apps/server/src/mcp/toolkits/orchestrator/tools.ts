@@ -94,7 +94,7 @@ const threadMetadataDependencies = [
 
 const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   description:
-    "List providers, models, options, runtime modes, and usage-limited accounts for `delegate_task`. Short list. `search` finds others. Any catalog model works. `usage` adds each Claude and Codex account's usage meters, resets and banked resets.",
+    "List providers, models, options and modes for `delegate_task`, including limited accounts. Use `search` for more catalog models and `usage` for meters and resets.",
   parameters: OrchestratorMcpCapabilitiesInput,
   success: OrchestratorMcpCapabilitiesResult,
   failure: OrchestratorMcpFailure,

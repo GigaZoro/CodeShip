@@ -16,7 +16,6 @@
   "apps/server/src/orchestration-v2/AccountRouting.ts": 2,
   "apps/server/src/orchestration-v2/AutoComplexityRouting.ts": 11,
   "apps/server/src/orchestration-v2/autoCoordinatorAccount.ts": 3,
-  "apps/server/src/orchestration-v2/AutoQuotaAllowance.ts": 3,
   "apps/server/src/orchestration-v2/IdleCompaction.ts": 1,
   "apps/server/src/orchestration-v2/IdleCompactionService.ts": 2,
   "apps/server/src/orchestration-v2/NativeChildWorkQuery.ts": 2,
