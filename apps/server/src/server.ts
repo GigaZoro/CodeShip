@@ -1054,9 +1054,13 @@ const layerMakeRoutes = Layer.mergeAll(
     ),
   ),
   Layer.provide(PreviewAutomationBroker.layer),
-  Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(layerDesktopAppUpdate))),
-  // One instance: it times the drain the handoff ends, and the MCP tool reads its receipts.
-  Layer.provide(UpdateReceipts.layer),
+  // One receipts instance: it times the drain the handoff ends, and the MCP tool reads it.
+  Layer.provide(
+    ServerSelfUpdate.layer.pipe(
+      Layer.provide(layerDesktopAppUpdate),
+      Layer.provideMerge(UpdateReceipts.layer),
+    ),
+  ),
   Layer.provide(layerCommandReadiness),
   Layer.provide(ServerHttp.layerBrowserApiCors),
   Layer.provide(ServerHttp.layerHttpCompression),
