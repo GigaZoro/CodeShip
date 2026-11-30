@@ -10,6 +10,7 @@ import {
   usageLimitRecoveryPatch,
 } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
+import * as UpdateReceipts from "../../../cloud/updateReceipts.ts";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as Settings from "../../../serverSettings.ts";
@@ -69,6 +70,7 @@ const access = Effect.gen(function* () {
     });
   return { ...context, descriptor, settings: yield* Settings.ServerSettingsService };
 });
+const DEFAULT_UPDATE_RECEIPTS = 10;
 const UNFOLLOWED =
   "This environment does not follow shared settings, so the change would stay here. Turn it on in Settings → Machines & access, or leave out `allMachines`.";
 const REFUSED_BY_POLICY = new Set(["write-managed-setting", "use-disallowed-provider"]);
@@ -92,6 +94,15 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
         preferences: preferences(current),
         providerAccounts: yield* (yield* SharedSettings.SharedSettings).accountConfigs(current),
       };
+    }),
+  ),
+  t3_environment_update_receipts: McpToolAccess.reads(({ limit }) =>
+    Effect.gen(function* () {
+      yield* access;
+      const receipts = yield* (yield* UpdateReceipts.UpdateReceipts)
+        .list({ limit: limit ?? DEFAULT_UPDATE_RECEIPTS })
+        .pipe(Effect.mapError(unavailable));
+      return { receipts };
     }),
   ),
   t3_environment_preferences_update: McpToolAccess.writesEnvironment(

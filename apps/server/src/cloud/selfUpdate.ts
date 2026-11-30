@@ -47,6 +47,7 @@ import { decodeServicePreflightResult } from "./servicePreflight.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { isExactServiceVersion, SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 import * as UpdateDrain from "./updateDrain.ts";
+import * as UpdateReceipts from "./updateReceipts.ts";
 
 // A staged runtime's cold start can take over a minute on a loaded, swapping host.
 const PREFLIGHT_TIMEOUT = Duration.minutes(3);
@@ -181,6 +182,9 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   );
   const serviceScope = yield* Effect.scope;
   const updateDrain = yield* UpdateDrain.UpdateDrain;
+  const receipts = yield* UpdateReceipts.UpdateReceipts;
+  // The version each prepared desktop update installs, for its receipt when a client commits it.
+  const desktopTargets = new Map<string, string>();
   const inFlight = yield* Ref.make(false);
   const staged = yield* Ref.make<{
     readonly prepared: PreparedServerSelfUpdate;
@@ -233,10 +237,10 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
 
   const commitDesktopWithDrainHold = (
     requestId: string,
-    targetVersion?: string,
     onHandoffAccepted?: () => Effect.Effect<void>,
   ) =>
     Effect.suspend(() => {
+      const targetVersion = desktopTargets.get(requestId);
       let held = false;
       let releaseHold: Effect.Effect<void> | undefined;
       const holdOnce = () =>
@@ -246,6 +250,10 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
               Effect.gen(function* () {
                 held = true;
                 releaseHold = yield* holdDrainAfterHandoff(targetVersion);
+                yield* receipts.recordHandoff({
+                  method: "desktop-app",
+                  targetVersion: targetVersion ?? "unknown",
+                });
               }),
             );
       const releaseIfHeld = () => (releaseHold === undefined ? Effect.void : releaseHold);
@@ -259,7 +267,11 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
           Effect.tap(holdOnce),
           // Release immediately on explicit desktop install failure/timeout; keep the bounded
           // hold across fiber interruption (e.g. WS disconnect while Electron is restarting).
-          Effect.tapError(() => releaseIfHeld()),
+          Effect.tapError((error) =>
+            held
+              ? releaseIfHeld().pipe(Effect.andThen(receipts.recordInstallFailure(error.reason)))
+              : Effect.void,
+          ),
         );
     });
 
@@ -424,8 +436,15 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
                 error,
               ),
             ),
-            Effect.tap(() =>
+            Effect.tap((updateId) =>
               holdDrainAfterHandoff(prepared.targetVersion).pipe(
+                Effect.andThen(
+                  receipts.recordHandoff({
+                    method: "boot-service",
+                    targetVersion: prepared.targetVersion,
+                    updateId,
+                  }),
+                ),
                 Effect.andThen(onHandoffAccepted()),
               ),
             ),
@@ -549,14 +568,15 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
               ? { minimumVersion: input.targetVersion }
               : undefined,
         );
+        if (prepared.desktopUpdateToken !== undefined) {
+          desktopTargets.set(prepared.desktopUpdateToken, prepared.targetVersion);
+        }
         if (beforeHandoff === undefined || prepared.desktopUpdateToken === undefined) {
           return prepared;
         }
         const token = prepared.desktopUpdateToken;
         return yield* beforeHandoff().pipe(
-          Effect.andThen(
-            commitDesktopWithDrainHold(token, prepared.targetVersion, onHandoffAccepted),
-          ),
+          Effect.andThen(commitDesktopWithDrainHold(token, onHandoffAccepted)),
           Effect.onError(() => desktopAppUpdate.cancel(token)),
         );
       }
@@ -600,7 +620,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       : Effect.undefined,
     commitDesktopUpdate: Effect.fn("ServerSelfUpdate.commitDesktopUpdate")(
       function (requestId, onHandoffAccepted) {
-        return commitDesktopWithDrainHold(requestId, undefined, onHandoffAccepted);
+        return commitDesktopWithDrainHold(requestId, onHandoffAccepted);
       },
     ),
   });

@@ -210,6 +210,7 @@ import * as CloudCliTokenManager from "./cloud/CliTokenManager.ts";
 import * as CloudCliState from "./cloud/CliState.ts";
 import * as ServerAutoUpdate from "./cloud/autoUpdate.ts";
 import * as UpdateDrain from "./cloud/updateDrain.ts";
+import * as UpdateReceipts from "./cloud/updateReceipts.ts";
 import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
 import * as DesktopAppUpdate from "./desktopUpdate/DesktopAppUpdate.ts";
 import * as DesktopUpdateResume from "./desktopUpdate/DesktopUpdateResume.ts";
@@ -271,6 +272,8 @@ const HTTP_ROUTER_CONFIG = {
 
 // Skip Effect's default 20 s grace; WebSocket scope finalizers already close connections gracefully.
 const HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS = 0;
+// Command adoption retries itself; a receipt waits out a few failed tries, then counts what it has.
+const UPDATE_RECEIPT_ADOPTION_RETRIES = 5;
 // Node's 5 s default closes idle sockets just as agents send their next MCP call, which the
 // agent then sees as ECONNRESET. Most calls follow a pause of seconds, rarely of a minute.
 const HTTP_KEEP_ALIVE_TIMEOUT_MS = 65_000;
@@ -990,6 +993,22 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.effectDiscard(CommandRunner.CommandRunner.pipe(Effect.flatMap((runner) => runner.start()))),
   // Schedules releases for the launcher and desktop app.
   ServerAutoUpdate.layer,
+  // The receipt of the update an earlier server handed off, once recovery cut its runs and
+  // adoption recorded its lost commands.
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const runner = yield* CommandRunner.CommandRunner;
+      const receipts = yield* UpdateReceipts.UpdateReceipts;
+      yield* ServerActivation.forkParked(
+        runner.adopted.pipe(
+          Effect.retry({ times: UPDATE_RECEIPT_ADOPTION_RETRIES }),
+          Effect.ignore({ log: true }),
+          Effect.andThen(receipts.settleAfterRestart),
+          Effect.ignore({ log: true }),
+        ),
+      );
+    }),
+  ),
 ).pipe(
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
@@ -1036,6 +1055,8 @@ const layerMakeRoutes = Layer.mergeAll(
   ),
   Layer.provide(PreviewAutomationBroker.layer),
   Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(layerDesktopAppUpdate))),
+  // One instance: it times the drain the handoff ends, and the MCP tool reads its receipts.
+  Layer.provide(UpdateReceipts.layer),
   Layer.provide(layerCommandReadiness),
   Layer.provide(ServerHttp.layerBrowserApiCors),
   Layer.provide(ServerHttp.layerHttpCompression),
