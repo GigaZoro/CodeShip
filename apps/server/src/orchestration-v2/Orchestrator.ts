@@ -45,6 +45,7 @@ import {
   type ThreadPullRequestLink,
   type ThreadPullRequestWatch,
   type OrchestrationV2AppThread,
+  type OrchestrationV2OrganizeAfterRun,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ContextSourcePoint,
   type OrchestrationV2ContextTransfer,
@@ -72,6 +73,7 @@ import {
   orchestrationV2RunAwaitsMemory,
   orchestrationV2RunWorkStartedAt,
   orchestrationV2WorktreePending,
+  ProjectId,
   ProviderInstanceId,
   ProviderInteractionMode,
   ProviderRequestKind,
@@ -587,6 +589,14 @@ export interface OrchestratorV2Shape {
     ReadonlyArray<ThreadId>,
     OrchestratorV2Error
   >;
+  readonly listThreadsOrganizingAfterRun: () => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: ThreadId;
+      readonly projectId: ProjectId;
+      readonly organizeAfterRun: OrchestrationV2OrganizeAfterRun;
+    }>,
+    OrchestratorV2Error
+  >;
   readonly countThreads: () => Effect.Effect<number, OrchestratorV2Error>;
   readonly listActiveShellIndex: () => Effect.Effect<
     ReadonlyArray<ActiveShellIndexEntry>,
@@ -758,6 +768,8 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.mark-unread":
     case "thread.metadata.update":
     case "thread.limit-recovery.arm":
+    case "thread.organize-after-run.set":
+    case "thread.organize-after-run.clear":
     case "thread.pull-request.link":
     case "thread.pull-request.unlink":
     case "thread.pull-request-link.sync":
@@ -3693,6 +3705,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.mark-unread"
           | "thread.metadata.update"
           | "thread.limit-recovery.arm"
+          | "thread.organize-after-run.set"
+          | "thread.organize-after-run.clear"
           | "thread.pull-request.link"
           | "thread.pull-request.unlink"
           | "thread.pull-request-link.sync"
@@ -4293,6 +4307,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : {}),
           };
         }
+        case "thread.organize-after-run.set":
+          return { ...thread, organizeAfterRun: command.organizeAfterRun };
+        case "thread.organize-after-run.clear":
+          return thread.organizeAfterRun?.runId === command.organizeAfterRun.runId &&
+            thread.organizeAfterRun.action === command.organizeAfterRun.action
+            ? { ...thread, organizeAfterRun: null }
+            : thread;
         case "thread.limit-recovery.arm":
           return {
             ...withLimitRecovery(thread, command.limitRecovery, command.commandId, now, true),
@@ -4642,6 +4663,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.marked-unread" as const;
         case "thread.metadata.update":
         case "thread.limit-recovery.arm":
+        case "thread.organize-after-run.set":
+        case "thread.organize-after-run.clear":
         case "thread.title.regeneration.complete":
           return "thread.metadata-updated" as const;
         case "thread.pull-request.link":
@@ -15155,6 +15178,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.mark-unread":
       case "thread.metadata.update":
       case "thread.limit-recovery.arm":
+      case "thread.organize-after-run.set":
+      case "thread.organize-after-run.clear":
       case "thread.pull-request.link":
       case "thread.pull-request.unlink":
       case "thread.pull-request-link.sync":
@@ -16243,6 +16268,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       function () {
         return projectionStore
           .listActiveSubagentThreadIds()
+          .pipe(Effect.mapError(shellProjectionError));
+      },
+    ),
+    listThreadsOrganizingAfterRun: Effect.fn("OrchestratorV2.listThreadsOrganizingAfterRun")(
+      function () {
+        return projectionStore
+          .listThreadsOrganizingAfterRun()
           .pipe(Effect.mapError(shellProjectionError));
       },
     ),

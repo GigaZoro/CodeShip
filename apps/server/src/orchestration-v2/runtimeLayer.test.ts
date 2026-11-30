@@ -49,7 +49,10 @@ import {
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -5218,6 +5221,112 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         assert.equal(projection.runs[0]?.status, "completed");
         if (action === "settle") assert.equal(projection.thread.settledOverride, "settled");
         else assert.isNotNull(projection.thread.archivedAt);
+      }),
+  );
+
+  it.effect.each(["completed", "failed"] as const)(
+    "keeps an agent's turn-end settle across a server restart, applying it only if the run %s",
+    (status) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make(`runtime-layer-settle-across-restart-${status}`);
+        // Each instance owns its waiters in its own scope; closing it is the server stopping.
+        const startThreadManagement = Effect.gen(function* () {
+          const scope = yield* Scope.make();
+          const context = yield* Layer.buildWithScope(
+            ThreadManagementService.layer.pipe(Layer.provide(CommandReceiptStore.layer)),
+            scope,
+          );
+          return {
+            scope,
+            service: Context.get(context, ThreadManagementService.ThreadManagementService),
+          };
+        });
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`settle-across-restart-${status}-create`),
+          threadId,
+          projectId: ProjectId.make(`settle-across-restart-${status}-project`),
+          title: "Settle across restart",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: `/tmp/runtime-layer-settle-across-restart-${status}`,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`settle-across-restart-${status}-message`),
+          threadId,
+          messageId: MessageId.make(`settle-across-restart-${status}-message`),
+          text: "Fix it and then settle this thread.",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0];
+        if (run === undefined) return yield* Effect.die(new Error("Run missing."));
+
+        const before = yield* startThreadManagement;
+        assert.deepEqual(
+          yield* before.service.organizeThread({
+            threadId,
+            commandId: CommandId.make(`settle-across-restart-${status}-settle`),
+            action: "settle",
+            byOwnAgent: true,
+          }),
+          { settlesWhenTurnEnds: true },
+        );
+        yield* Scope.close(before.scope, Exit.void);
+        const after = yield* startThreadManagement;
+
+        const settled = orchestrator
+          .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "thread.settled" })
+          .pipe(Stream.runHead, Effect.forkChild);
+        const cleared = orchestrator
+          .streamStoredEventsFrom({
+            threadId,
+            afterSequence: 0,
+            eventType: "thread.metadata-updated",
+          })
+          .pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "thread.metadata-updated" &&
+                stored.event.payload.organizeAfterRun === null,
+            ),
+            Stream.runHead,
+            Effect.forkChild,
+          );
+        const settledFiber = yield* settled;
+        const clearedFiber = yield* cleared;
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          commandId: CommandId.make(`settle-across-restart-${status}-ended`),
+          events: [
+            {
+              id: EventId.make(`settle-across-restart-${status}-ended`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...run, status, startedAt: now, completedAt: now },
+            },
+          ],
+        });
+        if (status === "completed") yield* Fiber.join(settledFiber);
+        yield* Fiber.join(clearedFiber);
+
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(projection.thread.settledOverride, status === "completed" ? "settled" : null);
+        assert.isNull(projection.thread.organizeAfterRun);
+        yield* Scope.close(after.scope, Exit.void);
       }),
   );
 

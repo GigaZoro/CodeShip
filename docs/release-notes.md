@@ -1,3 +1,7 @@
+## 2026-11-30 — An agent's turn-end settle or archive survives a server restart
+
+- When an agent settles or archives its own chat during its turn, the request is now saved with the chat. If T3.CodeShip restarts or updates before the turn ends, the chat still settles or archives once the turn completes. Before, the request was lost and the chat stayed active. As before, a failed turn leaves the chat as it was.
+
 ## 2026-11-27 — One-shot usage and cross-thread work carry the demand they serve
 
 - One-shot text generation on Claude and Codex now reports measured token counts (input, cache read, cache write, and output) into the local `text_generation_usage` ledger, keeping unreported counts as `NULL` and recording an unknown row when a started call times out or is interrupted.

@@ -56,6 +56,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -75,6 +76,7 @@ import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimi
 import { turnItemDetailResult } from "./WireProjection.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { forkParked } from "../serverActivation.ts";
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
 
@@ -1417,9 +1419,9 @@ const make = Effect.gen(function* () {
     return settledResult(yield* evaluate((yield* getProjectThreadRecords(input, ["runs"])).runs));
   });
 
-  const organizeAfterRun: ThreadManagementServiceShape["organizeAfterRun"] = Effect.fn(
-    "orchestrationV2.threadManagement.organizeAfterRun",
-  )(function* (input) {
+  const awaitRunThenOrganize = Effect.fnUntraced(function* (
+    input: Parameters<ThreadManagementServiceShape["organizeAfterRun"]>[0],
+  ) {
     // A notification or delegated result can start the next run as this one ends, which refuses
     // the command. That run continues the same work, so the command waits for it instead.
     const automaticActiveRun = Effect.fnUntraced(function* () {
@@ -1478,12 +1480,52 @@ const make = Effect.gen(function* () {
     }
   });
 
+  // The request stays stored while the server stops mid-wait, so the next start resumes it.
+  const organizeAfterRun: ThreadManagementServiceShape["organizeAfterRun"] = Effect.fn(
+    "orchestrationV2.threadManagement.organizeAfterRun",
+  )(function* (input) {
+    yield* awaitRunThenOrganize(input).pipe(
+      Effect.onExit((exit) =>
+        Exit.hasInterrupts(exit)
+          ? Effect.void
+          : orchestrator
+              .dispatch({
+                type: "thread.organize-after-run.clear",
+                commandId: CommandId.make(
+                  `server:organize-after-run-clear:${input.runId}:${input.action}`,
+                ),
+                threadId: input.threadId,
+                organizeAfterRun: { runId: input.runId, action: input.action },
+              })
+              .pipe(Effect.ignoreCause({ log: true })),
+      ),
+    );
+  });
+
+  const resumeOrganizeAfterRun = Effect.fn(
+    "orchestrationV2.threadManagement.resumeOrganizeAfterRun",
+  )(function* () {
+    const pending = yield* orchestrator.listThreadsOrganizingAfterRun();
+    yield* Effect.forEach(pending, ({ threadId, projectId, organizeAfterRun: request }) =>
+      organizeAfterRun({ projectId, threadId, ...request }).pipe(
+        Effect.ignoreCause({ log: true }),
+        Effect.forkIn(layerScope),
+      ),
+    );
+  });
+
   const organizeThread: ThreadManagementServiceShape["organizeThread"] = Effect.fn(
     "orchestrationV2.threadManagement.organizeThread",
   )(function* (input) {
     // Applying it now would stop the session serving the agent's own turn.
     const shell = input.byOwnAgent ? yield* orchestrator.getThreadShell(input.threadId) : null;
     if (shell != null && shell.activeRunId !== null) {
+      yield* orchestrator.dispatch({
+        type: "thread.organize-after-run.set",
+        commandId: input.commandId,
+        threadId: shell.id,
+        organizeAfterRun: { runId: shell.activeRunId, action: input.action },
+      });
       yield* organizeAfterRun({
         projectId: shell.projectId,
         threadId: shell.id,
@@ -1875,6 +1917,8 @@ const make = Effect.gen(function* () {
     }
     if (failures[0] !== undefined) return yield* failures[0];
   });
+
+  yield* forkParked(resumeOrganizeAfterRun().pipe(Effect.ignoreCause({ log: true })));
 
   return ThreadManagementService.of({
     ensureLegacyTranscript,
