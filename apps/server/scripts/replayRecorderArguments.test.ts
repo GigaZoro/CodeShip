@@ -28,6 +28,10 @@ const syntheticEnvironment = Object.fromEntries(
   ),
 );
 
+const syntheticSystemRoot =
+  Object.entries(syntheticEnvironment).find(([key]) => key.toUpperCase() === "SYSTEMROOT")?.[1] ??
+  "C:\\Windows";
+
 function runPackageRecorder(
   platform: NodeJS.Platform,
   cwd: string,
@@ -105,7 +109,10 @@ describe("replay recorder arguments", () => {
                 ([key]) => !/^(?:PATH|PATHEXT)$/iu.test(key),
               ),
             ),
-            PATH: nodeBin,
+            // node --run starts scripts through cmd.exe, which test runs without ComSpec find on PATH.
+            PATH: windows
+              ? [nodeBin, NodePath.join(syntheticSystemRoot, "System32")].join(NodePath.delimiter)
+              : nodeBin,
             ...(windows ? { PATHEXT: ".COM;.EXE;.BAT;.CMD" } : {}),
           };
           const dryRun = (entry: string) =>
@@ -138,11 +145,18 @@ describe("replay recorder arguments", () => {
             expect(result.stdout.trim()).toBe("");
           }
 
-          NodeFS.symlinkSync(
-            NodeURL.fileURLToPath(new URL("../node_modules/", import.meta.url)),
-            NodePath.join(sandbox, "node_modules"),
-            "junction",
-          );
+          const serverModules = NodeURL.fileURLToPath(new URL("../node_modules/", import.meta.url));
+          if (windows) {
+            // pnpm .cmd shims locate their target relative to their own folder, which a junction moves.
+            const sandboxBin = NodePath.join(sandbox, "node_modules", ".bin");
+            NodeFS.mkdirSync(sandboxBin, { recursive: true });
+            NodeFS.writeFileSync(
+              NodePath.join(sandboxBin, "bun.cmd"),
+              `@echo off\r\n"${NodePath.join(serverModules, ".bin", "bun.cmd")}" %*\r\n`,
+            );
+          } else {
+            NodeFS.symlinkSync(serverModules, NodePath.join(sandbox, "node_modules"), "junction");
+          }
           for (const [entry, expected] of entries) {
             const result = dryRun(entry);
             expect(result.error).toBeUndefined();

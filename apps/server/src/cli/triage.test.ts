@@ -21,7 +21,17 @@ it.effect("checks and launches the requested triage agent from the session direc
       isWindowsHost ? "@echo off\r\ncd > observed-cwd\r\n" : "#!/bin/sh\npwd > observed-cwd\n",
     );
     if (!isWindowsHost) yield* fs.chmod(executable, 0o755);
-    vi.stubEnv("PATH", path.join("..", "..", "fixture-tools"));
+    // Test runs may lack ComSpec, so Node looks cmd.exe up on PATH: keep System32 on it.
+    const systemRoot = Object.entries(process.env).find(
+      ([name]) => name.toUpperCase() === "SYSTEMROOT",
+    )?.[1];
+    const fixturePath = path.join("..", "..", "fixture-tools");
+    vi.stubEnv(
+      "PATH",
+      isWindowsHost && systemRoot
+        ? `${fixturePath};${path.join(systemRoot, "System32")}`
+        : fixturePath,
+    );
     onTestFinished(() => {
       vi.unstubAllEnvs();
     });
