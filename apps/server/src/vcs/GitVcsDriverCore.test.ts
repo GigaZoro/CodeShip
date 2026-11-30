@@ -101,6 +101,23 @@ describe("Git output collection", () => {
     }).pipe(Effect.provide(layerServerConfig.pipe(Layer.provideMerge(NodeServices.layer)))),
   );
 
+  it.effect("drops Apple git's setpgid notice and keeps every other stderr line", () =>
+    Effect.gen(function* () {
+      const driver = yield* makeDriver({
+        stderr:
+          "/Library/Developer/CommandLineTools/usr/bin/git: child setpgid (737 to 737): Operation not permitted\n" +
+          "warning: kept\n" +
+          "git: child setpgid (738 to 738): Operation not permitted",
+      });
+      const result = yield* driver.execute({
+        operation: "test.setpgidNotice",
+        cwd: "/repo",
+        args: ["status"],
+      });
+      assert.equal(result.stderr, "warning: kept\n");
+    }).pipe(Effect.provide(layerServerConfig.pipe(Layer.provideMerge(NodeServices.layer)))),
+  );
+
   it.effect("caps output without line callbacks", () =>
     Effect.gen(function* () {
       const driver = yield* makeDriver({ stderr: "é雪\rdone" });
