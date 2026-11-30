@@ -24,6 +24,10 @@ import {
   turnItemNeedsDetailFetch,
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { claudeSkillInvocation } from "@t3tools/shared/toolActivity";
+import {
+  commandReceipt,
+  commandReceiptText,
+} from "@t3tools/client-runtime/work-log/command-receipt";
 import { memo, use, useState, type KeyboardEvent } from "react";
 import {
   workEntryDisplayIndicatesToolFailure,
@@ -32,7 +36,7 @@ import {
 } from "../../session-logic";
 import ChatMarkdown from "../ChatMarkdown";
 import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
-import { ChevronRightIcon, CircleAlertIcon, XIcon, RotateCcwIcon } from "lucide-react";
+import { CheckIcon, ChevronRightIcon, CircleAlertIcon, XIcon, RotateCcwIcon } from "lucide-react";
 import { Button, InlineButton } from "../ui/button";
 import { useAssetUrls } from "../../assets/assetUrls";
 import { useThreadShell } from "../../state/entities";
@@ -293,6 +297,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       ? { additions: editItem.additions ?? 0, deletions: editItem.deletions ?? 0 }
       : null;
   const editStat = fileStat && hasNonZeroStat(fileStat) ? fileStat : null;
+  const receipt = commandReceipt(workEntry.structuredPayload);
+  const receiptText = receipt ? commandReceiptText(receipt) : "";
   const questionHeading = workEntry.questionAnswer
     ? getQuestionTextPreview(workEntry.questionAnswer)
     : "";
@@ -385,6 +391,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   const accessiblePreview = [
     [threadLabel?.text ?? previewText, answerPreview].filter(Boolean).join(": "),
     editStat ? t("{additions} additions, {deletions} deletions", editStat) : null,
+    receiptText || null,
   ]
     .filter(Boolean)
     .join(", ");
@@ -511,6 +518,14 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               additions={editStat.additions}
               deletions={editStat.deletions}
             />
+          ) : null}
+          {receipt?.status === "succeeded" && !showFailedIndicator ? (
+            <CheckIcon aria-hidden className="size-3 shrink-0 text-icon-muted" />
+          ) : null}
+          {receiptText ? (
+            <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+              {receiptText}
+            </span>
           ) : null}
           <TimelineRowTimestamp createdAt={workEntry.createdAt} timestampFormat={timestampFormat} />
           <span

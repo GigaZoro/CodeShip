@@ -1322,6 +1322,7 @@ const catalog: MessageCatalog = {
   "{done} of {total} updated": "Оновлено {done} із {total}",
   "{done}/{total} checks": "{done}/{total} перевірок",
   "{duration} active": "{duration} активно",
+  "{duration} in commands": "{duration} у командах",
   "{duration} lost": "втрачено {duration}",
   "{enabled} of {total} on": "увімкнено {enabled} із {total}",
   "{environment} · {provider}": "{environment} · {provider}",

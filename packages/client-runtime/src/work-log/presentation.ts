@@ -29,6 +29,7 @@ import {
   type T3ToolSummaryCall,
 } from "@t3tools/client-runtime/t3ToolSummary";
 import { t, tn } from "@t3tools/shared/i18n";
+import { commandResultIndicatesFailure } from "./commandReceipt.ts";
 
 export type WorkLogToolLifecycleStatus = RuntimeItemStatus | "stopped" | "idle";
 
@@ -267,16 +268,7 @@ function t3ToolResultFailed(toolName: string | null | undefined, output: unknown
 export function turnItemResultIndicatesFailure(item: OrchestrationV2TurnItem): boolean | undefined {
   if (item.type === "dynamic_tool")
     return t3ToolResultFailed(item.toolName, item.output) || undefined;
-  if (item.type !== "command_execution") return undefined;
-  // An exit code settles the result; without one, the work log can still check its display text.
-  if (item.exitCode !== undefined) return item.exitCode !== 0;
-  if (
-    item.outputIndicatesFailure ||
-    (item.output && toolOutputIndicatesFailure(item.output.slice(0, 32_768)))
-  ) {
-    return true;
-  }
-  return undefined;
+  return item.type === "command_execution" ? commandResultIndicatesFailure(item) : undefined;
 }
 
 function workEntryIndicatesToolFailureFromOutput(

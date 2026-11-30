@@ -329,16 +329,16 @@ describe("orchestration V2 wire projection", () => {
     expect(toolOutputImages(output)).toHaveLength(MAX_TOOL_OUTPUT_IMAGES);
   });
 
-  it("keeps failure evidence without retaining command output", () => {
+  it("keeps failure evidence and the output size without retaining command output", () => {
     const item = {
       ...base,
       type: "command_execution" as const,
       input: "cat missing-file",
-      output: "cat: missing-file: No such file or directory",
+      output: "cat: missing-file: No such file or directory\nsee above\n",
     };
     const projected = projectTurnItemForWire(item);
     expect(projected).not.toHaveProperty("output");
-    expect(projected).toMatchObject({ outputIndicatesFailure: true });
+    expect(projected).toMatchObject({ outputIndicatesFailure: true, outputLineCount: 2 });
     expect(projectTurnItemForWire(projected)).toEqual(projected);
     expect(projectTurnItemForWire({ ...item, output: "", exitCode: 2 })).toMatchObject({
       outputIndicatesFailure: true,

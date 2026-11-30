@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   compactDynamicToolOutput,
+  countOutputLines,
   MAX_TOOL_OUTPUT_IMAGES,
   toolOutputImages,
   toolOutputIndicatesFailure,
@@ -169,6 +170,19 @@ describe("toolOutputIndicatesFailure", () => {
     ]) {
       expect(toolOutputIndicatesFailure(text)).toBe(false);
     }
+  });
+});
+
+describe("countOutputLines", () => {
+  it.each([
+    ["", 0],
+    ["  \n\n", 0],
+    ["one", 1],
+    ["one\n", 1],
+    ["one\r\ntwo\r\n", 2],
+    ["one\n\nthree\n\n", 3],
+  ])("counts %j as %i lines", (text, lines) => {
+    expect(countOutputLines(text)).toBe(lines);
   });
 });
 

@@ -17,6 +17,7 @@ import {
 } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import {
   compactDynamicToolOutput,
+  countOutputLines,
   omitToolOutputImageData,
   toolOutputImages,
   toolOutputIndicatesFailure,
@@ -172,7 +173,9 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
       return {
         ...projected,
         ...(failed ? { outputIndicatesFailure: true } : {}),
-        ...(output?.trim() ? { outputOmitted: true } : {}),
+        ...(output?.trim()
+          ? { outputOmitted: true, outputLineCount: countOutputLines(output) }
+          : {}),
       };
     }
     case "file_change": {

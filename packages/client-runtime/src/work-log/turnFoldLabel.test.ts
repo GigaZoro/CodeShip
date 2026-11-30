@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import { ThreadId, TurnItemId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+
 import type { WorkLogPresentationEntry } from "./presentation.ts";
 import { tallyTurnFoldWork, turnFoldLabel } from "./turnFoldLabel.ts";
 
@@ -24,7 +27,7 @@ describe("tallyTurnFoldWork", () => {
     ["an approval prompt", entry({ itemType: "approval_request" }), { tools: 0, failed: 0 }],
     ["an input prompt", entry({ itemType: "user_input_request" }), { tools: 0, failed: 0 }],
   ])("counts %s", (_name, work, expected) => {
-    expect(tallyTurnFoldWork([work])).toEqual({ ...expected, files: 0 });
+    expect(tallyTurnFoldWork([work])).toEqual({ ...expected, files: 0, commandMs: 0 });
   });
 
   it("counts each changed file once across the turn", () => {
@@ -33,7 +36,44 @@ describe("tallyTurnFoldWork", () => {
         entry({ id: "a", changedFiles: ["src/a.ts", "src/b.ts"] }),
         entry({ id: "b", changedFiles: ["src/b.ts", "src/c.ts"] }),
       ]),
-    ).toEqual({ tools: 2, files: 3, failed: 0 });
+    ).toEqual({ tools: 2, files: 3, failed: 0, commandMs: 0 });
+  });
+
+  it("sums the command time adapters reported, skipping unreported spans and monitors", () => {
+    const command = (id: string, startedAt: string, completedAt: string, monitor?: true) =>
+      entry({
+        id,
+        itemType: "command_execution",
+        structuredPayload: {
+          id: TurnItemId.make(id),
+          threadId: ThreadId.make("thread"),
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: null,
+          startedAt: DateTime.makeUnsafe(startedAt),
+          completedAt: DateTime.makeUnsafe(completedAt),
+          updatedAt: DateTime.makeUnsafe(completedAt),
+          type: "command_execution",
+          input: "vp test run",
+          ...(monitor ? { monitor } : {}),
+        },
+      });
+    expect(
+      tallyTurnFoldWork([
+        command("a", "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+        command("b", "2026-01-01T00:02:00Z", "2026-01-01T00:02:30Z"),
+        // Stamped when the result arrived, so it has no span to add.
+        command("c", "2026-01-01T00:03:00Z", "2026-01-01T00:03:00Z"),
+        // A monitor can outlive the turn, so its span is not command time.
+        command("d", "2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z", true),
+      ]).commandMs,
+    ).toBe(90_000);
   });
 });
 
@@ -45,19 +85,27 @@ describe("turnFoldLabel", () => {
     ["stopped", "40s", "You stopped after 40s · 14 tools · 6 files"],
     ["stopped", null, "You stopped this response · 14 tools · 6 files"],
   ] as const)("leads a %s turn with its duration (%s)", (outcome, duration, text) => {
-    expect(turnFoldLabel(outcome, duration, { tools: 14, files: 6, failed: 2 })).toEqual({
+    expect(
+      turnFoldLabel(outcome, duration, { tools: 14, files: 6, failed: 2, commandMs: 0 }),
+    ).toEqual({
       text,
       failed: "2 failed",
     });
   });
 
   it("drops zero counts and uses the singular form", () => {
-    expect(turnFoldLabel("worked", "5s", { tools: 1, files: 1, failed: 0 })).toEqual({
+    expect(turnFoldLabel("worked", "5s", { tools: 1, files: 1, failed: 0, commandMs: 0 })).toEqual({
       text: "Worked for 5s · 1 tool · 1 file",
       failed: null,
     });
-    expect(turnFoldLabel("worked", "5s", { tools: 0, files: 0, failed: 0 }).text).toBe(
-      "Worked for 5s",
-    );
+    expect(
+      turnFoldLabel("worked", "5s", { tools: 0, files: 0, failed: 0, commandMs: 0 }).text,
+    ).toBe("Worked for 5s");
+  });
+
+  it("adds the reported command time", () => {
+    expect(
+      turnFoldLabel("worked", "8m", { tools: 3, files: 0, failed: 1, commandMs: 150_000 }),
+    ).toEqual({ text: "Worked for 8m · 3 tools · 2m 30s in commands", failed: "1 failed" });
   });
 });
