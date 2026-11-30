@@ -4705,6 +4705,8 @@ const catalog: MessageCatalog = {
   "Could not read the Office viewer response.":
     "Не вдалося прочитати відповідь засобу перегляду Office.",
   "Could not read the snapshot.": "Не вдалося прочитати знімок.",
+  "Could not read the ThreadPage token from its secret provider. Check it in Settings.":
+    "Не вдалося прочитати токен ThreadPage з провайдера секретів. Перевірте його в налаштуваннях.",
   "Could not read this file.": "Не вдалося прочитати цей файл.",
   "Could not rebase the stack": "Не вдалося виконати rebase стека",
   "Could not receive ChatGPT sign-in on this computer. Try again or paste the redirect URL.":
@@ -13017,6 +13019,7 @@ const catalog: MessageCatalog = {
   "The ThreadPage token sees no Machine inbox folder.":
     "Токен ThreadPage не бачить папки Machine inbox.",
   "The title could not be saved": "Не вдалося зберегти назву",
+  "The token is read from {source}.": "Токен читається з {source}.",
   "The unsent message could not be restored.": "Не вдалося відновити ненадіслане повідомлення.",
   "The update download failed. Try Download update again.":
     "Не вдалося завантажити оновлення. Спробуйте «Завантажити оновлення» ще раз.",

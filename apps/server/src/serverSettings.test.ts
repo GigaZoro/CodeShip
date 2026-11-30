@@ -1753,6 +1753,20 @@ it.layer(NodeServices.layer)("server settings", (it) => {
           ]?.environment,
           [{ name: "API_TOKEN", value: secret, sensitive: true }],
         );
+        // A token typed before the setting took references gives way to one read from 1Password.
+        const threadPageToken = {
+          provider: SecretProviderId.make("personal"),
+          reference: "op://Agents/ThreadPage/credential",
+        };
+        const threadPageReferenced = yield* service.updateSettings({
+          threadPage: { apiToken: threadPageToken },
+        });
+        assert.deepEqual(threadPageReferenced.threadPage.apiToken, threadPageToken);
+        assert.isTrue(Option.isNone(yield* store.get("threadpage-YXBpVG9rZW4")));
+        assert.deepEqual(
+          ServerSettingsModule.redactServerSettingsForClient(threadPageReferenced).threadPage,
+          { apiToken: threadPageToken },
+        );
         yield* service.updateSettings({
           providerInstances: {},
           sourceControlHosts: {

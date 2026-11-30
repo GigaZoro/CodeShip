@@ -50,6 +50,8 @@ export type ManualStepsListResult = typeof ManualStepsListResult.Type;
 export const ManualStepsListFailure = Schema.Literals([
   /** ThreadPage refused the token: revoked, replaced or expired. */
   "token-rejected",
+  /** The token's secret provider, such as 1Password, did not return it. */
+  "token-unreadable",
   /** The token's access does not cover reading threads. */
   "access-denied",
   /** The owner paused the connection in ThreadPage. */

@@ -204,6 +204,9 @@ export interface ManualStepsState {
 
 const FAILURE_MESSAGES: Record<ManualStepsListFailure | "offline", Message> = {
   "token-rejected": msg("ThreadPage refused the token. Save a new one in Settings."),
+  "token-unreadable": msg(
+    "Could not read the ThreadPage token from its secret provider. Check it in Settings.",
+  ),
   "access-denied": msg(
     "The ThreadPage token cannot read threads. Give its connection Read access.",
   ),

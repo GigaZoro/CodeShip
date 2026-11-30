@@ -304,9 +304,9 @@ Other answers:
   64 KiB, or a thread change without a thread id, `expected_revision`, or a
   description or status.
 - 401 `unauthorized`: the token is missing, wrong, or its check has ended.
-- 503 `not_connected`: this machine has no ThreadPage token. Save one in
-  **Settings → Threads → ThreadPage**; adding notes needs **Can add notes**
-  access.
+- 503 `not_connected`: this machine has no ThreadPage token, or cannot read it
+  from its secret provider. Save one in **Settings → Threads → ThreadPage**;
+  adding notes needs **Can add notes** access.
 - 502 `threadpage_failed`: ThreadPage refused or did not answer, or the folder
   has more than 500 active threads, more than a check can list. `status` is
   ThreadPage's HTTP status, `code` its error code, such as `write_not_allowed`,

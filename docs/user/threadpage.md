@@ -71,7 +71,11 @@ start instead of opening a second chat; once a chat has started, choosing again 
 
 To fill the list, create a token in ThreadPage under **Settings → Connections → Connect an
 automation → Script or API**, with **Read only** access to the Machine inbox folder or all threads.
-Save it in **Settings → Threads → ThreadPage** on one machine. A
+Save it in **Settings → Threads → ThreadPage** on one machine, typed in or as a
+[1Password reference](background-service.md#use-1password-for-provider-variables). With a
+reference, a token you rotate in 1Password is used the next time ThreadPage refuses the old one;
+while ThreadPage keeps refusing it, the server reads 1Password again at most once a minute, then
+less often, up to once an hour. A
 [scheduled task's check](project-settings.md#read-and-write-threadpage-from-a-check) on a machine
 uses that machine's token, so save one wherever such checks run, with **Can add notes** access if a
 check adds notes, or **Can edit and organize** if it changes a thread's description or status. The token stays on its machine and is never sent to apps or checks, and every app

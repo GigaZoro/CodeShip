@@ -84,43 +84,51 @@ it("collects the references held in credential fields and skips literal values",
   );
 });
 
-it.effect("reads a collected reference again once it is invalidated", () =>
-  Effect.gen(function* () {
-    let current = "stale";
-    const cache = new Map<string, string>();
-    const resolver = SecretResolver.SecretResolver.of({
-      read: (references) =>
-        Effect.sync(() =>
-          references.map((reference) => {
-            const hit = cache.get(reference.reference);
-            if (hit !== undefined) return hit;
-            cache.set(reference.reference, current);
-            return current;
+it.effect(
+  "reads a collected reference, the ThreadPage token's too, again once it is invalidated",
+  () =>
+    Effect.gen(function* () {
+      let current = "stale";
+      const cache = new Map<string, string>();
+      const resolver = SecretResolver.SecretResolver.of({
+        read: (references) =>
+          Effect.sync(() =>
+            references.map((reference) => {
+              const hit = cache.get(reference.reference);
+              if (hit !== undefined) return hit;
+              cache.set(reference.reference, current);
+              return current;
+            }),
+          ),
+        invalidate: (references) =>
+          Effect.sync(() => {
+            if (references === undefined) cache.clear();
+            else for (const reference of references) cache.delete(reference.reference);
           }),
-        ),
-      invalidate: (references) =>
-        Effect.sync(() => {
-          if (references === undefined) cache.clear();
-          else for (const reference of references) cache.delete(reference.reference);
-        }),
-      refreshUnattended: () => Effect.succeedNone,
-    });
-    const read = () => resolveSourceControlHostSecrets(resolver, hosts, "bitbucket");
-    assert.deepEqual((yield* read()).bitbucket, {
-      email: "me@example.test",
-      accessToken: "stale",
-    });
-    current = "rotated";
-    yield* invalidateSettingsSecrets(resolver, Effect.succeed({ sourceControlHosts: hosts }));
-    assert.deepEqual((yield* read()).bitbucket, {
-      email: "me@example.test",
-      accessToken: "rotated",
-    });
-    current = "rotated again";
-    yield* invalidateSettingsSecrets(resolver, Effect.fail("settings unreadable"));
-    assert.deepEqual((yield* read()).bitbucket, {
-      email: "me@example.test",
-      accessToken: "rotated again",
-    });
-  }),
+        refreshUnattended: () => Effect.succeedNone,
+      });
+      const read = () => resolveSourceControlHostSecrets(resolver, hosts, "bitbucket");
+      assert.deepEqual((yield* read()).bitbucket, {
+        email: "me@example.test",
+        accessToken: "stale",
+      });
+      const threadPageToken = source("threadpage#token");
+      assert.deepEqual(yield* resolver.read([threadPageToken]), ["stale"]);
+      current = "rotated";
+      yield* invalidateSettingsSecrets(
+        resolver,
+        Effect.succeed({ sourceControlHosts: hosts, threadPage: { apiToken: threadPageToken } }),
+      );
+      assert.deepEqual((yield* read()).bitbucket, {
+        email: "me@example.test",
+        accessToken: "rotated",
+      });
+      assert.deepEqual(yield* resolver.read([threadPageToken]), ["rotated"]);
+      current = "rotated again";
+      yield* invalidateSettingsSecrets(resolver, Effect.fail("settings unreadable"));
+      assert.deepEqual((yield* read()).bitbucket, {
+        email: "me@example.test",
+        accessToken: "rotated again",
+      });
+    }),
 );

@@ -4,8 +4,11 @@ import * as Layer from "effect/Layer";
 import { TestClock } from "effect/testing";
 import { HttpClient, HttpClientResponse, UrlParams } from "effect/http";
 
-import * as Settings from "../serverSettings.ts";
+import type { SecretReference } from "@t3tools/contracts/secretReference";
+import type * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+
 import * as ThreadPageManualSteps from "./ThreadPageManualSteps.ts";
+import { fakeVault, TOKEN_REFERENCE, tokenLayer } from "./ThreadPageToken.testkit.ts";
 
 const INBOX = "inbox";
 const folders = [
@@ -67,15 +70,26 @@ noteSummaries.push({
 });
 
 function fakeThreadPage(
-  options: { status?: number; headers?: Record<string, string>; noInbox?: boolean } = {},
+  options: {
+    status?: number;
+    headers?: Record<string, string>;
+    noInbox?: boolean;
+    /** The one token ThreadPage accepts now; any other gets a 401. */
+    accepts?: { token: string };
+  } = {},
 ) {
   const requests: string[] = [];
   const http = HttpClient.make((request) =>
     Effect.sync(() => {
-      expect(request.headers.authorization).toBe("Bearer tp_test");
       const url = new URL(request.url);
       const params = new URLSearchParams(UrlParams.toString(request.urlParams));
       requests.push(`${url.pathname.replace("/api/integrations/v1", "")}?${params}`);
+      if (request.headers.authorization !== `Bearer ${options.accepts?.token ?? "tp_test"}`) {
+        return HttpClientResponse.fromWeb(
+          request,
+          Response.json({ code: "token_invalid" }, { status: 401 }),
+        );
+      }
       if (options.status !== undefined) {
         return HttpClientResponse.fromWeb(
           request,
@@ -145,14 +159,15 @@ function fakeThreadPage(
 const withService = <A, E>(
   http: HttpClient.HttpClient,
   use: (service: ThreadPageManualSteps.ThreadPageManualSteps["Service"]) => Effect.Effect<A, E>,
-  apiToken = "tp_test",
+  apiToken: string | SecretReference = "tp_test",
+  resolver?: SecretResolver.SecretResolver["Service"],
 ) =>
   Effect.gen(function* () {
     return yield* use(yield* ThreadPageManualSteps.ThreadPageManualSteps);
   }).pipe(
     Effect.provide(
       ThreadPageManualSteps.layer.pipe(
-        Layer.provide(Settings.ServerSettingsService.layerTest({ threadPage: { apiToken } })),
+        Layer.provide(tokenLayer(apiToken, resolver)),
         Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
         Layer.orDie,
       ),
@@ -160,18 +175,7 @@ const withService = <A, E>(
   );
 
 const listWith = (http: HttpClient.HttpClient, apiToken = "tp_test") =>
-  Effect.gen(function* () {
-    const service = yield* ThreadPageManualSteps.ThreadPageManualSteps;
-    return yield* service.list;
-  }).pipe(
-    Effect.provide(
-      ThreadPageManualSteps.layer.pipe(
-        Layer.provide(Settings.ServerSettingsService.layerTest({ threadPage: { apiToken } })),
-        Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
-        Layer.orDie,
-      ),
-    ),
-  );
+  withService(http, (service) => service.list, apiToken);
 
 describe("ThreadPageManualSteps", () => {
   it.effect("lists each machine folder's Waiting threads, prefixes and chat lines removed", () =>
@@ -235,6 +239,30 @@ describe("ThreadPageManualSteps", () => {
     }),
   );
 
+  it.effect("loads with a token rotated only in its secret provider, reading it once", () =>
+    Effect.gen(function* () {
+      const { vault, resolver } = fakeVault("tp_old");
+      const threadPage = { token: "tp_old" };
+      const { http } = fakeThreadPage({ accepts: threadPage });
+      const [before, after] = yield* withService(
+        http,
+        (service) =>
+          Effect.gen(function* () {
+            const before = yield* service.list;
+            // A new token in ThreadPage and 1Password, the old one revoked.
+            threadPage.token = "tp_new";
+            vault.token = "tp_new";
+            return [before, yield* service.list] as const;
+          }),
+        TOKEN_REFERENCE,
+        resolver,
+      );
+      expect(before._tag).toBe("Listed");
+      expect(after._tag).toBe("Listed");
+      expect(vault.reads).toBe(2);
+    }),
+  );
+
   it.effect("names why ThreadPage refused the read", () =>
     Effect.gen(function* () {
       const cases = [
@@ -251,6 +279,13 @@ describe("ThreadPageManualSteps", () => {
       }
       const missing = yield* listWith(fakeThreadPage({ noInbox: true }).http).pipe(Effect.flip);
       expect(missing.reason).toBe("no-inbox");
+      const unreadable = yield* withService(
+        fakeThreadPage().http,
+        (service) => service.list,
+        TOKEN_REFERENCE,
+        fakeVault(undefined).resolver,
+      ).pipe(Effect.flip);
+      expect(unreadable.reason).toBe("token-unreadable");
     }),
   );
 

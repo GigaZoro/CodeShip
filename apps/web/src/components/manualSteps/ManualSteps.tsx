@@ -189,7 +189,9 @@ function ManualStepsBody(props: { readonly view: ManualStepsView; readonly onRet
           <Button size="xs" variant="outline" onClick={props.onRetry}>
             {t("Retry")}
           </Button>
-          {view.reason === "token-rejected" || view.reason === "access-denied" ? (
+          {view.reason === "token-rejected" ||
+          view.reason === "token-unreadable" ||
+          view.reason === "access-denied" ? (
             <ConnectThreadPageLink size="xs" />
           ) : null}
         </div>

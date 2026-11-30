@@ -14,7 +14,6 @@ import {
 } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 
-import * as Settings from "../serverSettings.ts";
 import { localUrlHostForAddress } from "../startupAccess.ts";
 import {
   readThreadPagePages,
@@ -23,6 +22,7 @@ import {
   threadPageListPage,
   threadPageRequestHeaders,
 } from "./threadPageApi.ts";
+import { retryWithNewerToken, ThreadPageToken } from "./ThreadPageToken.ts";
 
 export const THREADPAGE_CHECK_ROUTE_PREFIX = "/api/threadpage";
 const THREADPAGE_URL_ENV = "T3CODE_THREADPAGE_URL";
@@ -108,6 +108,8 @@ export class ThreadPageCheckAccessError extends Schema.TaggedError<ThreadPageChe
     return this.detail;
   }
 }
+
+const isCheckAccessError = Schema.is(ThreadPageCheckAccessError);
 
 /** The thread changed since the check read it, so the check's update was not sent. */
 export class ThreadPageStaleRevisionError extends Schema.TaggedError<ThreadPageStaleRevisionError>()(
@@ -204,7 +206,7 @@ export class ThreadPageCheckAccess extends Context.Service<
 const make = Effect.gen(function* () {
   const client = yield* HttpClient.HttpClient;
   const crypto = yield* Crypto.Crypto;
-  const settingsService = yield* Settings.ServerSettingsService;
+  const tokens = yield* ThreadPageToken;
   const httpServer = yield* HttpServer.HttpServer;
   const grants = yield* Ref.make<ReadonlySet<string>>(new Set());
   const address = httpServer.address;
@@ -244,22 +246,41 @@ const make = Effect.gen(function* () {
     return (yield* Ref.get(grants)).has(tokenHash);
   });
 
-  const connectionToken = settingsService.getSettings.pipe(
-    Effect.map((settings) => settings.threadPage.apiToken),
-    Effect.orDie,
+  const notConnected = (detail: string) =>
+    new ThreadPageCheckAccessError({
+      reason: "not_connected",
+      detail,
+      status: null,
+      code: null,
+      retryAfterSeconds: null,
+    });
+
+  const connectionToken = tokens.current.pipe(
+    Effect.catchTags({
+      ThreadPageTokenUnreadableError: (error) => Effect.fail(notConnected(error.message)),
+      ServerSettingsError: Effect.die,
+    }),
     Effect.filterOrFail(
       (token) => token.length > 0,
       () =>
-        new ThreadPageCheckAccessError({
-          reason: "not_connected",
-          detail:
-            "This machine has no ThreadPage token. Save one in Settings → Threads → ThreadPage.",
-          status: null,
-          code: null,
-          retryAfterSeconds: null,
-        }),
+        notConnected(
+          "This machine has no ThreadPage token. Save one in Settings → Threads → ThreadPage.",
+        ),
     ),
   );
+
+  // A 401 changes nothing in ThreadPage, so the whole call can run again with a newer token.
+  const withConnection = <A, E>(
+    use: (token: string) => Effect.Effect<A, E | ThreadPageCheckAccessError>,
+  ) =>
+    Effect.flatMap(connectionToken, (token) =>
+      retryWithNewerToken(
+        tokens,
+        token,
+        use,
+        (error) => isCheckAccessError(error) && error.status === 401,
+      ),
+    );
 
   const send = <A, E, R>(
     token: string,
@@ -288,20 +309,21 @@ const make = Effect.gen(function* () {
   const listThreads: ThreadPageCheckAccess["Service"]["listThreads"] = Effect.fn(
     "ThreadPageCheckAccess.listThreads",
   )(function* (folderId) {
-    const token = yield* connectionToken;
-    const threads = yield* readThreadPagePages(MAX_THREAD_PAGES, (cursor) =>
-      send(
-        token,
-        HttpClientRequest.get(`${THREADPAGE_API_URL}/threads`).pipe(
-          HttpClientRequest.setUrlParams({
-            folder_id: folderId,
-            state: "active",
-            limit: THREADPAGE_PAGE_SIZE,
-            ...(cursor === null ? {} : { cursor }),
-          }),
-        ),
-        decodeThreadPage,
-      ).pipe(Effect.map((page) => page.value)),
+    const threads = yield* withConnection((token) =>
+      readThreadPagePages(MAX_THREAD_PAGES, (cursor) =>
+        send(
+          token,
+          HttpClientRequest.get(`${THREADPAGE_API_URL}/threads`).pipe(
+            HttpClientRequest.setUrlParams({
+              folder_id: folderId,
+              state: "active",
+              limit: THREADPAGE_PAGE_SIZE,
+              ...(cursor === null ? {} : { cursor }),
+            }),
+          ),
+          decodeThreadPage,
+        ).pipe(Effect.map((page) => page.value)),
+      ),
     );
     // A cut list could make a check skip a run for work it never saw.
     if (threads.length > MAX_THREADS) {
@@ -315,17 +337,18 @@ const make = Effect.gen(function* () {
   const addNote: ThreadPageCheckAccess["Service"]["addNote"] = Effect.fn(
     "ThreadPageCheckAccess.addNote",
   )(function* (input) {
-    const token = yield* connectionToken;
     const operationId = input.operationId ?? (yield* crypto.randomUUIDv4().pipe(Effect.orDie));
-    const { status, value: receipt } = yield* send(
-      token,
-      HttpClientRequest.post(
-        `${THREADPAGE_API_URL}/threads/${encodeURIComponent(input.threadId)}/notes`,
-      ).pipe(
-        HttpClientRequest.setHeader("Operation-Id", operationId),
-        HttpClientRequest.bodyJsonUnsafe({ content: { markdown: input.markdown } }),
+    const { status, value: receipt } = yield* withConnection((token) =>
+      send(
+        token,
+        HttpClientRequest.post(
+          `${THREADPAGE_API_URL}/threads/${encodeURIComponent(input.threadId)}/notes`,
+        ).pipe(
+          HttpClientRequest.setHeader("Operation-Id", operationId),
+          HttpClientRequest.bodyJsonUnsafe({ content: { markdown: input.markdown } }),
+        ),
+        decodeNoteReceipt,
       ),
-      decodeNoteReceipt,
     );
     // A 201 can still report that nothing was written.
     if (receipt.status !== "accepted" || receipt.note_id == null) {
@@ -340,62 +363,72 @@ const make = Effect.gen(function* () {
   const updateThread: ThreadPageCheckAccess["Service"]["updateThread"] = Effect.fn(
     "ThreadPageCheckAccess.updateThread",
   )(function* (input) {
-    const token = yield* connectionToken;
     const threadUrl = `${THREADPAGE_API_URL}/threads/${encodeURIComponent(input.threadId)}`;
     const operationId = input.operationId ?? (yield* crypto.randomUUIDv4().pipe(Effect.orDie));
-    // ThreadPage's thread update takes no revision, so it is compared here just before the update;
-    // only a change landing between these two calls goes unseen.
-    const { value: current } = yield* send(token, HttpClientRequest.get(threadUrl), decodeThread);
-    if (current.revision !== input.expectedRevision) {
-      // A retry after a lost answer finds the thread moved on by its own first attempt.
-      const earlier =
-        input.operationId === undefined
-          ? null
-          : yield* send(
-              token,
-              HttpClientRequest.get(
-                `${THREADPAGE_API_URL}/operations/${encodeURIComponent(operationId)}`,
-              ),
-              decodeChangeReceipt,
-            ).pipe(
-              Effect.map(({ value }) => value),
-              Effect.catchIf(
-                (error) => error.status === 404,
-                () => Effect.succeed(null),
-              ),
-            );
-      const landed =
-        earlier?.kind === "thread.update" &&
-        earlier.target?.id === current.id &&
-        earlier.status === "accepted";
-      if (!landed) {
-        return yield* new ThreadPageStaleRevisionError({ thread: toCheckThread(current) });
-      }
-      // Sent again under the same id, ThreadPage answers the first change, or refuses a different body.
-    }
+    return yield* withConnection((token) =>
+      Effect.gen(function* () {
+        // ThreadPage's thread update takes no revision, so it is compared here just before the update;
+        // only a change landing between these two calls goes unseen.
+        const { value: current } = yield* send(
+          token,
+          HttpClientRequest.get(threadUrl),
+          decodeThread,
+        );
+        if (current.revision !== input.expectedRevision) {
+          // A retry after a lost answer finds the thread moved on by its own first attempt.
+          const earlier =
+            input.operationId === undefined
+              ? null
+              : yield* send(
+                  token,
+                  HttpClientRequest.get(
+                    `${THREADPAGE_API_URL}/operations/${encodeURIComponent(operationId)}`,
+                  ),
+                  decodeChangeReceipt,
+                ).pipe(
+                  Effect.map(({ value }) => value),
+                  Effect.catchIf(
+                    (error) => error.status === 404,
+                    () => Effect.succeed(null),
+                  ),
+                );
+          const landed =
+            earlier?.kind === "thread.update" &&
+            earlier.target?.id === current.id &&
+            earlier.status === "accepted";
+          if (!landed) {
+            return yield* new ThreadPageStaleRevisionError({ thread: toCheckThread(current) });
+          }
+          // Sent again under the same id, ThreadPage answers the first change, or refuses a different body.
+        }
 
-    const { status, value: receipt } = yield* send(
-      token,
-      HttpClientRequest.patch(threadUrl).pipe(
-        HttpClientRequest.setHeader("Operation-Id", operationId),
-        HttpClientRequest.bodyJsonUnsafe({
-          ...(input.description === undefined ? {} : { description: input.description }),
-          ...(input.status === undefined ? {} : { status: input.status }),
-        }),
-      ),
-      decodeChangeReceipt,
+        const { status, value: receipt } = yield* send(
+          token,
+          HttpClientRequest.patch(threadUrl).pipe(
+            HttpClientRequest.setHeader("Operation-Id", operationId),
+            HttpClientRequest.bodyJsonUnsafe({
+              ...(input.description === undefined ? {} : { description: input.description }),
+              ...(input.status === undefined ? {} : { status: input.status }),
+            }),
+          ),
+          decodeChangeReceipt,
+        );
+        if (receipt.status !== "accepted") {
+          return yield* threadPageFailed(
+            `ThreadPage did not change the thread (${receipt.status}).`,
+            {
+              status,
+              code: receipt.code != null && ERROR_CODE.test(receipt.code) ? receipt.code : null,
+            },
+          );
+        }
+        return {
+          revision: receipt.revision ?? null,
+          status: receipt.thread_status ?? input.status ?? current.status,
+          operation_id: operationId,
+        };
+      }),
     );
-    if (receipt.status !== "accepted") {
-      return yield* threadPageFailed(`ThreadPage did not change the thread (${receipt.status}).`, {
-        status,
-        code: receipt.code != null && ERROR_CODE.test(receipt.code) ? receipt.code : null,
-      });
-    }
-    return {
-      revision: receipt.revision ?? null,
-      status: receipt.thread_status ?? input.status ?? current.status,
-      operation_id: operationId,
-    };
   });
 
   return ThreadPageCheckAccess.of({ grant, isGranted, listThreads, addNote, updateThread });

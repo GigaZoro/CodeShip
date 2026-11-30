@@ -143,6 +143,7 @@ import * as ManualStepReviewRepository from "./persistence/ManualStepReviews.ts"
 import * as ThreadPageCheckAccess from "./threadPage/ThreadPageCheckAccess.ts";
 import * as ThreadPageCheckAccessHttp from "./threadPage/checkAccessHttp.ts";
 import * as ThreadPageManualSteps from "./threadPage/ThreadPageManualSteps.ts";
+import * as ThreadPageToken from "./threadPage/ThreadPageToken.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
@@ -847,8 +848,10 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
         UsageLimitSources.layer,
         layerAccountRouting,
         ResetCreditRedemption.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
-        ThreadPageManualSteps.layer,
-        ThreadPageCheckAccess.layer,
+        // One token service, so both share the limit on reading a rotated token again.
+        Layer.mergeAll(ThreadPageManualSteps.layer, ThreadPageCheckAccess.layer).pipe(
+          Layer.provide(ThreadPageToken.layer.pipe(Layer.provide(SecretResolver.layer))),
+        ),
         DetectedManualSteps.layer.pipe(Layer.provide(layerAccountRouting)),
       ),
     ),
