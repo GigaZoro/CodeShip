@@ -798,115 +798,43 @@ it.effect("waitForThread returns the cut run once its continuation is declined",
 );
 
 it.effect.each([
-  { action: "settle" as const, status: "completed" as const, applies: true },
-  { action: "settle" as const, status: "failed" as const, applies: false },
-  { action: "settle" as const, status: "interrupted" as const, applies: false },
-  { action: "archive" as const, status: "completed" as const, applies: true },
-  { action: "archive" as const, status: "failed" as const, applies: false },
-])("organizeAfterRun applies $action only when the run $status", ({ action, status, applies }) =>
-  Effect.gen(function* () {
-    const projectId = ProjectId.make("project:thread-management:settle-after-run");
-    const threadId = ThreadId.make("thread:thread-management:settle-after-run");
-    const runId = RunId.make("run:thread-management:settle-after-run");
-    const completedAt = DateTime.makeUnsafe("2026-09-13T07:00:01.000Z");
-    const dispatched: Array<OrchestrationV2ServerCommand> = [];
-    const layerTest = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadEventSequence: () => Effect.succeed(0),
-          restartContinuationPending: () => Effect.succeed(false),
-          getThreadRecords: () =>
-            Effect.succeed({
-              thread: { id: threadId, projectId, deletedAt: null },
-              runs: [{ id: runId, status, completedAt }],
-            } as unknown as OrchestrationV2ThreadProjection),
-          dispatch: (command) =>
-            Effect.sync(() => {
-              dispatched.push(command);
-              return { sequence: 1, storedEvents: [] } as never;
-            }),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(layerReceiptsTest),
-    );
-    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
-      Effect.provide(layerTest),
-    );
-
-    yield* service.organizeAfterRun({ projectId, threadId, runId, action });
-
-    // A settle is stamped at the completion, so clients still notify it like an auto-settle.
-    // An archive keeps a message someone queued meanwhile, which settle refuses on its own.
-    expect(dispatched).toEqual(
-      !applies
-        ? []
-        : action === "settle"
-          ? [expect.objectContaining({ type: "thread.settle", settledAt: completedAt })]
-          : [expect.objectContaining({ type: "thread.archive", onlyIfNoQueuedMessage: true })],
-    );
-  }),
-);
-
-it.effect.each([
-  { name: "a delegated result", wake: { delegatedCompletion: {} }, settlesAfterWake: true },
-  { name: "a background notification", wake: { notification: {} }, settlesAfterWake: true },
-  { name: "a message someone sent", wake: {}, settlesAfterWake: false },
+  { action: "settle" as const, status: "completed" as const, stored: true, applies: true },
+  { action: "settle" as const, status: "failed" as const, stored: true, applies: false },
+  { action: "settle" as const, status: "interrupted" as const, stored: true, applies: false },
+  { action: "archive" as const, status: "completed" as const, stored: true, applies: true },
+  { action: "archive" as const, status: "failed" as const, stored: true, applies: false },
+  // An unsettle, settle or newer request while the run worked replaced the stored request.
+  { action: "settle" as const, status: "completed" as const, stored: false, applies: false },
 ])(
-  "organizeAfterRun waits for the run $name starts as the turn ends",
-  ({ wake, settlesAfterWake }) =>
+  "organizeAfterRun applies $action only when the run $status (stored: $stored)",
+  ({ action, status, stored, applies }) =>
     Effect.gen(function* () {
-      const projectId = ProjectId.make("project:thread-management:settle-after-wake");
-      const threadId = ThreadId.make("thread:thread-management:settle-after-wake");
-      const runId = RunId.make("run:thread-management:settle-after-wake");
-      const wakeRunId = RunId.make("run:thread-management:settle-after-wake:next");
-      const wakeMessageId = MessageId.make("message:thread-management:settle-after-wake");
+      const projectId = ProjectId.make("project:thread-management:settle-after-run");
+      const threadId = ThreadId.make("thread:thread-management:settle-after-run");
+      const runId = RunId.make("run:thread-management:settle-after-run");
       const completedAt = DateTime.makeUnsafe("2026-09-13T07:00:01.000Z");
-      const wakeCompletedAt = DateTime.makeUnsafe("2026-09-13T07:00:05.000Z");
       const dispatched: Array<OrchestrationV2ServerCommand> = [];
-      let wakeStatus: "queued" | "running" | "completed" = "queued";
       const layerTest = ThreadManagementService.layer.pipe(
         Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
         Layer.provide(
           Layer.mock(Orchestrator.OrchestratorV2)({
             getThreadEventSequence: () => Effect.succeed(0),
             restartContinuationPending: () => Effect.succeed(false),
-            getThreadShell: () => Effect.succeed({ pendingBackgroundTasks: [] } as never),
-            getThreadRecords: (_threadId, fields) =>
-              Effect.sync(() => {
-                const records = {
-                  thread: { id: threadId, projectId, deletedAt: null },
-                  runs: [
-                    { id: runId, ordinal: 1, status: "completed", completedAt },
-                    {
-                      id: wakeRunId,
-                      ordinal: 2,
-                      status: wakeStatus,
-                      userMessageId: wakeMessageId,
-                      completedAt: wakeStatus === "completed" ? wakeCompletedAt : null,
-                    },
-                  ],
-                  messages: [{ id: wakeMessageId, role: "user", ...wake }],
-                } as unknown as OrchestrationV2ThreadProjection;
-                // The wake finishes while the settle waits on it.
-                if ((fields as ReadonlyArray<string>).includes("messages"))
-                  wakeStatus = "completed";
-                return records;
-              }),
+            listThreadsOrganizingAfterRun: () => Effect.succeed([]),
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: {
+                  id: threadId,
+                  projectId,
+                  deletedAt: null,
+                  organizeAfterRun: stored ? { runId, action } : null,
+                },
+                runs: [{ id: runId, status, completedAt }],
+              } as unknown as OrchestrationV2ThreadProjection),
             dispatch: (command) =>
-              Effect.suspend(() => {
+              Effect.sync(() => {
                 dispatched.push(command);
-                if (wakeStatus !== "queued") return Effect.succeed({ sequence: 1 } as never);
-                // The queue started the wake before the settle reached the thread.
-                wakeStatus = "running";
-                return Effect.fail(
-                  new Orchestrator.OrchestratorDispatchError({
-                    commandId: command.commandId,
-                    commandType: command.type,
-                    cause: `Thread ${threadId} is still running. Stop it before settling.`,
-                  }),
-                );
+                return { sequence: 1, storedEvents: [] } as never;
               }),
           }),
         ),
@@ -917,16 +845,150 @@ it.effect.each([
         Effect.provide(layerTest),
       );
 
-      yield* service
-        .organizeAfterRun({ projectId, threadId, runId, action: "settle" })
-        .pipe(Effect.ignore);
+      yield* service.organizeAfterRun({ projectId, threadId, runId, action });
 
-      expect(dispatched).toMatchObject(
-        settlesAfterWake
-          ? [{ settledAt: completedAt }, { type: "thread.settle", settledAt: wakeCompletedAt }]
-          : [{ settledAt: completedAt }],
+      // A settle is stamped at the completion, so clients still notify it like an auto-settle.
+      // An archive keeps a message someone queued meanwhile, which settle refuses on its own.
+      expect(
+        dispatched.filter((command) => command.type !== "thread.organize-after-run.set"),
+      ).toEqual(
+        !applies
+          ? []
+          : action === "settle"
+            ? [expect.objectContaining({ type: "thread.settle", settledAt: completedAt })]
+            : [expect.objectContaining({ type: "thread.archive", onlyIfNoQueuedMessage: true })],
       );
     }),
+);
+
+it.effect.each([
+  {
+    name: "waits for the run a delegated result starts",
+    wake: { delegatedCompletion: {} },
+    initialWakeStatus: "queued" as const,
+    outcome: "settles after the wake" as const,
+  },
+  {
+    name: "waits for the run a background notification starts",
+    wake: { notification: {} },
+    initialWakeStatus: "queued" as const,
+    outcome: "settles after the wake" as const,
+  },
+  {
+    name: "gives up for the run a message someone sent starts",
+    wake: {},
+    initialWakeStatus: "queued" as const,
+    outcome: "gives up" as const,
+  },
+  {
+    name: "ignores a queued message someone withdrew",
+    wake: {},
+    initialWakeStatus: "cancelled" as const,
+    outcome: "settles now" as const,
+  },
+  {
+    name: "gives up when a wake that already ran failed",
+    wake: { notification: {} },
+    initialWakeStatus: "failed" as const,
+    outcome: "gives up after the wake" as const,
+  },
+])("organizeAfterRun $name as the turn ends", ({ wake, initialWakeStatus, outcome }) =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:thread-management:settle-after-wake");
+    const threadId = ThreadId.make("thread:thread-management:settle-after-wake");
+    const runId = RunId.make("run:thread-management:settle-after-wake");
+    const wakeRunId = RunId.make("run:thread-management:settle-after-wake:next");
+    const wakeMessageId = MessageId.make("message:thread-management:settle-after-wake");
+    const completedAt = DateTime.makeUnsafe("2026-09-13T07:00:01.000Z");
+    const wakeCompletedAt = DateTime.makeUnsafe("2026-09-13T07:00:05.000Z");
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    let wakeStatus: "queued" | "running" | "completed" | "cancelled" | "failed" = initialWakeStatus;
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          restartContinuationPending: () => Effect.succeed(false),
+          getThreadShell: () => Effect.succeed({ pendingBackgroundTasks: [] } as never),
+          listThreadsOrganizingAfterRun: () => Effect.succeed([]),
+          getThreadRecords: (_threadId, fields) =>
+            Effect.sync(() => {
+              const records = {
+                thread: {
+                  id: threadId,
+                  projectId,
+                  deletedAt: null,
+                  organizeAfterRun: { runId, action: "settle" },
+                },
+                runs: [
+                  { id: runId, ordinal: 1, status: "completed", completedAt },
+                  {
+                    id: wakeRunId,
+                    ordinal: 2,
+                    status: wakeStatus,
+                    userMessageId: wakeMessageId,
+                    startedAt: wakeStatus === "cancelled" ? null : completedAt,
+                    completedAt: wakeStatus === "completed" ? wakeCompletedAt : null,
+                  },
+                ],
+                messages: [{ id: wakeMessageId, role: "user", ...wake }],
+              } as unknown as OrchestrationV2ThreadProjection;
+              // The wake finishes while the settle waits on it.
+              if (
+                wakeStatus === "running" &&
+                (fields as ReadonlyArray<string>).includes("messages")
+              )
+                wakeStatus = "completed";
+              return records;
+            }),
+          dispatch: (command) =>
+            Effect.suspend(() => {
+              dispatched.push(command);
+              if (wakeStatus !== "queued") return Effect.succeed({ sequence: 1 } as never);
+              // The queue started the wake before the settle reached the thread.
+              wakeStatus = "running";
+              return Effect.fail(
+                new Orchestrator.OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause: `Thread ${threadId} is still running. Stop it before settling.`,
+                }),
+              );
+            }),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(layerTest),
+    );
+
+    yield* service
+      .organizeAfterRun({ projectId, threadId, runId, action: "settle" })
+      .pipe(Effect.ignore);
+
+    // Following the wake records it, so a restart meanwhile resumes the wait on it.
+    const followsWake = {
+      type: "thread.organize-after-run.set",
+      organizeAfterRun: { runId, action: "settle", waitingOnRunId: wakeRunId },
+      onlyIfCurrent: { runId, action: "settle" },
+    };
+    const clears = { type: "thread.organize-after-run.set", organizeAfterRun: null };
+    expect(dispatched).toMatchObject(
+      {
+        "settles after the wake": [
+          { settledAt: completedAt },
+          followsWake,
+          { type: "thread.settle", settledAt: wakeCompletedAt },
+          clears,
+        ],
+        "settles now": [{ type: "thread.settle", settledAt: completedAt }, clears],
+        "gives up": [clears],
+        "gives up after the wake": [followsWake, clears],
+      }[outcome],
+    );
+  }),
 );
 
 it.effect.each([
