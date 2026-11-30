@@ -3035,7 +3035,7 @@ function parseRefTransactionEntries(stdin) {
 }
 
 // An older git, such as 2.43, never passes a symbolic HEAD change to this hook, so `git checkout -b` gets through;
-// the landing still pushes the commit it fixed before its wait and notices the HEAD drift.
+// runLanding compares the branch as well as the commit, so it stops with head-moved instead of rebasing the new branch.
 function refTransactionTargetsLockedWorktree(entries, marker, context = {}) {
   const { gitDir = null, commonDir = null } = context;
   const filesBackend = isFilesRefBackend(gitDir, commonDir);
@@ -3415,6 +3415,16 @@ async function runLanding(
   };
   record.note({ branch: topic || null });
   noteHead();
+  // The commit alone misses a `git checkout -b` onto it, which git 2.43 lets past the hooks; a rebase then moves that branch.
+  const movedFrom = (expected) => {
+    const head = git(cwd, ["rev-parse", "HEAD"], { allowFailure: true });
+    const current = git(cwd, ["branch", "--show-current"], { allowFailure: true });
+    if (head.ok && head.stdout === expected && current.ok && current.stdout === topic) return null;
+    const moved = { status: "head-moved", expected, actual: head.ok ? head.stdout : null };
+    return current.stdout === topic
+      ? moved
+      : { ...moved, expectedBranch: topic, actualBranch: current.stdout };
+  };
   if (rebased && tip !== rebased.head) return { status: "head-moved" };
   const preflightIssue = checkLocalWorktree(cwd);
   if (preflightIssue) return preflightIssue;
@@ -3433,7 +3443,7 @@ async function runLanding(
       if (overlap) report(overlap);
     }
     // Another process can move the checkout at any moment; each check below covers what it is now.
-    if (git(cwd, ["rev-parse", "HEAD"]).stdout !== tip) return { status: "head-moved" };
+    if (movedFrom(tip)) return { status: "head-moved" };
     if (!holds(cwd, checked)) {
       if (rebased) return { status: "head-moved" };
       await record.time("rebase", () => rebaseOnto(cwd, checked, { remote, report }));
@@ -3474,7 +3484,7 @@ async function runLanding(
     const recordFailedSteps = (failedSteps) => record.note({ failedSteps });
     try {
       if (preSlot.waited) {
-        if (git(cwd, ["rev-parse", "HEAD"]).stdout !== tip) return { status: "head-moved" };
+        if (movedFrom(tip)) return { status: "head-moved" };
         if (stoppedRebase(cwd)) return { status: "rebase-in-progress" };
         const uncommittedAfterWait = git(cwd, ["status", "--porcelain"]).stdout;
         if (uncommittedAfterWait) {
@@ -3483,7 +3493,7 @@ async function runLanding(
         const markedAfterWait = markedFiles(cwd);
         if (markedAfterWait.length > 0) return { status: "marked-files", files: markedAfterWait };
         const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
-        if (git(cwd, ["rev-parse", "HEAD"]).stdout !== tip) return { status: "head-moved" };
+        if (movedFrom(tip)) return { status: "head-moved" };
         if (latestBase !== checked) {
           record.note({ base: latestBase });
           if (!holds(cwd, latestBase)) {
@@ -3575,13 +3585,7 @@ async function runLanding(
     } finally {
       preSlot.release();
     }
-    const checkHeadDrift = () => {
-      const res = git(cwd, ["rev-parse", "HEAD"], { allowFailure: true });
-      if (!res.ok || res.stdout !== tip) {
-        return { status: "head-moved", expected: tip, actual: res.ok ? res.stdout : null };
-      }
-      return null;
-    };
+    const checkHeadDrift = () => movedFrom(tip);
     const checkUnderTurn = (turn, base, budgetSeconds, signal) =>
       withPrivateCheckout(
         { cwd, commit: tip, role: "underTurn", warmLimit, now },
@@ -3928,10 +3932,8 @@ async function runLanding(
                 if (signal.aborted) return lostTurn();
               }
               const verifyUnchanged = async (expectedTip, expectedBase) => {
-                const currentHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
-                if (currentHead !== expectedTip) {
-                  return { status: "head-moved", expected: expectedTip, actual: currentHead };
-                }
+                const moved = movedFrom(expectedTip);
+                if (moved) return moved;
                 const currentBase = await remoteBranchSha(cwd, remote, branch, mainCall);
                 if (signal.aborted) return lostTurn();
                 if (currentBase !== expectedBase) {

@@ -662,6 +662,48 @@ test("AB#7681: waiter detects worktree HEAD drift early during wait, leaves queu
   }
 });
 
+test("a waiter stops with head-moved when the checkout switches to a new branch at the same commit", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const holder = clone("holder");
+    const waiter = clone("waiter");
+    commit(waiter, "waiter.txt");
+    const head = git(waiter, "rev-parse", "HEAD");
+    const topic = git(waiter, "branch", "--show-current");
+    const mainBefore = git(origin, "rev-parse", "main");
+    const held = tryAcquire({ cwd: holder, remote: origin, runId: "holder" });
+    assert.ok(held);
+
+    let sleeps = 0;
+    const result = await land({
+      cwd: waiter,
+      remote: origin,
+      pollMs: 10,
+      maxWaitMs: 60_000,
+      check: () => true,
+      sleep: () => {
+        sleeps += 1;
+        // Plain clones carry no lock hook, as on a git that never reports the HEAD switch to it.
+        if (sleeps === 1) git(waiter, "checkout", "-q", "-b", "stray");
+        assert.ok(sleeps <= 2, `expected early abort on next poll, saw ${sleeps} sleeps`);
+      },
+    });
+
+    assert.deepEqual(result, {
+      status: "head-moved",
+      expected: head,
+      actual: head,
+      expectedBranch: topic,
+      actualBranch: "stray",
+    });
+    assert.equal(git(waiter, "rev-parse", "stray"), head, "the new branch must not be rebased");
+    assert.equal(git(origin, "rev-parse", "main"), mainBefore);
+    release({ cwd: holder, remote: origin }, held);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("AB#7681: CLI `check-worktree-lock` enforces lock exit codes and ref-transaction filtering", async (t) => {
   const { root, git, clone, commit } = setup();
   try {
