@@ -12,13 +12,13 @@ import sharp from "sharp";
 
 import {
   BRAND_ASSET_PATHS,
+  BRAND_CHANNEL_COLORS,
   DEVELOPMENT_PUBLIC_ICON_OVERRIDES,
   resolveWebIconOverrides,
 } from "./lib/brand-assets.ts";
+import { brandMarkSvgOutputs, ICON_CANVAS_SIZE, logoSvg } from "./lib/brand-mark.ts";
 import { encodePngIco, WINDOWS_ICON_SIZES } from "./lib/icon-export.ts";
 
-const SOURCE_PATH = "assets/prod/logo.svg";
-const SOURCE_SIZE = 128;
 const APP_ICON_SIZE = 1024;
 const MAC_ICON_INSET = 100;
 const MAC_ICON_BODY_SIZE = APP_ICON_SIZE - MAC_ICON_INSET * 2;
@@ -43,11 +43,6 @@ class IconExportEncodingError extends Schema.TaggedError<IconExportEncodingError
   { variant: Schema.String, cause: Schema.Defect() },
 ) {}
 
-class IconExportSourceError extends Schema.TaggedError<IconExportSourceError>()(
-  "IconExportSourceError",
-  { message: Schema.String },
-) {}
-
 class IconExportAssetsStaleError extends Schema.TaggedError<IconExportAssetsStaleError>()(
   "IconExportAssetsStaleError",
   { paths: Schema.Array(Schema.String) },
@@ -60,9 +55,8 @@ class IconExportAssetsStaleError extends Schema.TaggedError<IconExportAssetsStal
 const ICON_VARIANTS = [
   {
     label: "development",
-    colors: { base: "#2563eb", highlight: "#60a5fa" },
+    colors: BRAND_CHANNEL_COLORS.development,
     outputs: {
-      nativeMark: `${BRAND_ASSET_PATHS.developmentIconComposerProject}/Assets/text.svg`,
       ios: BRAND_ASSET_PATHS.developmentIosIconPng,
       macos: BRAND_ASSET_PATHS.developmentDesktopIconPng,
       universal: BRAND_ASSET_PATHS.developmentUniversalIconPng,
@@ -75,9 +69,8 @@ const ICON_VARIANTS = [
   },
   {
     label: "nightly",
-    colors: { base: "#7c3aed", highlight: "#a78bfa" },
+    colors: BRAND_CHANNEL_COLORS.nightly,
     outputs: {
-      nativeMark: `${BRAND_ASSET_PATHS.nightlyIconComposerProject}/Assets/text.svg`,
       ios: BRAND_ASSET_PATHS.nightlyIosIconPng,
       macos: BRAND_ASSET_PATHS.nightlyMacIconPng,
       universal: BRAND_ASSET_PATHS.nightlyLinuxIconPng,
@@ -90,9 +83,8 @@ const ICON_VARIANTS = [
   },
   {
     label: "production",
-    colors: { base: "#0d9488", highlight: "#2dd4bf" },
+    colors: BRAND_CHANNEL_COLORS.production,
     outputs: {
-      nativeMark: `${BRAND_ASSET_PATHS.productionIconComposerProject}/Assets/text.svg`,
       ios: BRAND_ASSET_PATHS.productionIosIconPng,
       macos: BRAND_ASSET_PATHS.productionMacIconPng,
       universal: BRAND_ASSET_PATHS.productionLinuxIconPng,
@@ -111,7 +103,7 @@ const renderIcon = Effect.fn("iconExport.renderIcon")(function* (
   variant: string,
   source: string,
   size: number,
-  sourceSize = SOURCE_SIZE,
+  sourceSize = ICON_CANVAS_SIZE,
   opaque = false,
 ) {
   return yield* Effect.tryPromise({
@@ -129,20 +121,8 @@ const renderIcon = Effect.fn("iconExport.renderIcon")(function* (
 const macosCanvas = (source: string) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="${APP_ICON_SIZE}" height="${APP_ICON_SIZE}" viewBox="0 0 ${APP_ICON_SIZE} ${APP_ICON_SIZE}"><image x="${MAC_ICON_INSET}" y="${MAC_ICON_INSET}" width="${MAC_ICON_BODY_SIZE}" height="${MAC_ICON_BODY_SIZE}" href="data:image/svg+xml;base64,${Buffer.from(source).toString("base64")}"/></svg>`;
 
-const renderVariant = Effect.fn("iconExport.renderVariant")(function* (
-  source: string,
-  variant: IconVariant,
-) {
-  const svg = source
-    .replaceAll("#0d9488", variant.colors.base)
-    .replaceAll("#2dd4bf", variant.colors.highlight);
-  const paths = svg.match(/<path\b[^>]*\/>/g);
-  if (paths?.length !== 1 || paths[0] === undefined) {
-    return yield* new IconExportSourceError({
-      message: `${SOURCE_PATH} must contain exactly one self-closing path for the brand mark.`,
-    });
-  }
-  const nativeMark = `<svg width="${SOURCE_SIZE}" height="${SOURCE_SIZE}" viewBox="0 0 ${SOURCE_SIZE} ${SOURCE_SIZE}" fill="none" xmlns="http://www.w3.org/2000/svg">${paths[0].replace(/fill="[^"]*"/, `fill="${variant.colors.highlight}"`)}</svg>\n`;
+const renderVariant = Effect.fn("iconExport.renderVariant")(function* (variant: IconVariant) {
+  const svg = logoSvg(variant.colors);
   const renditionCache = new Map<number, Buffer>();
   const render = Effect.fn("iconExport.renderVariant.rendition")(function* (size: number) {
     const cached = renditionCache.get(size);
@@ -153,7 +133,7 @@ const renderVariant = Effect.fn("iconExport.renderVariant")(function* (
   });
 
   const universal = yield* render(APP_ICON_SIZE);
-  const ios = yield* renderIcon(variant.label, svg, APP_ICON_SIZE, SOURCE_SIZE, true);
+  const ios = yield* renderIcon(variant.label, svg, APP_ICON_SIZE, ICON_CANVAS_SIZE, true);
   const macos = yield* renderIcon(variant.label, macosCanvas(svg), APP_ICON_SIZE, APP_ICON_SIZE);
   const icoRenditions = yield* Effect.forEach(
     WINDOWS_ICON_SIZES,
@@ -166,7 +146,6 @@ const renderVariant = Effect.fn("iconExport.renderVariant")(function* (
   });
 
   const outputs = new Map<string, Buffer>([
-    [variant.outputs.nativeMark, Buffer.from(nativeMark)],
     [variant.outputs.ios, ios],
     [variant.outputs.macos, macos],
     [variant.outputs.universal, universal],
@@ -225,15 +204,15 @@ const isCurrent = Effect.fn("iconExport.isCurrent")(function* (
 });
 
 export const exportBrandIcons = Effect.fn("exportBrandIcons")(function* (checkOnly: boolean) {
-  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const repositoryRoot = yield* path.fromFileUrl(new URL("..", import.meta.url));
-  const source = yield* fs.readFileString(path.join(repositoryRoot, SOURCE_PATH));
-  const generated = new Map<string, Buffer>();
+  const generated = new Map<string, Buffer>(
+    [...brandMarkSvgOutputs()].map(([relativePath, svg]) => [relativePath, Buffer.from(svg)]),
+  );
 
   for (const variant of ICON_VARIANTS) {
-    yield* Console.log(`Rendering ${variant.label} from ${SOURCE_PATH}...`);
-    for (const [relativePath, contents] of yield* renderVariant(source, variant)) {
+    yield* Console.log(`Rendering ${variant.label}...`);
+    for (const [relativePath, contents] of yield* renderVariant(variant)) {
       generated.set(relativePath, contents);
     }
   }
@@ -281,7 +260,9 @@ export const exportBrandIconsCommand = Command.make(
     ),
   },
   ({ check }) => exportBrandIcons(check).pipe(Effect.scoped),
-).pipe(Command.withDescription("Render T3.CodeShip application icons from the canonical SVG."));
+).pipe(
+  Command.withDescription("Render T3.CodeShip application icons from the brand mark geometry."),
+);
 
 if (import.meta.main) {
   Command.run(exportBrandIconsCommand, { version: "0.0.0" }).pipe(

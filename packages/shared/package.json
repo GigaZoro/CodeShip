@@ -39,6 +39,10 @@
       "types": "./src/accentPalette.ts",
       "import": "./src/accentPalette.ts"
     },
+    "./brandMark": {
+      "types": "./src/brandMark.ts",
+      "import": "./src/brandMark.ts"
+    },
     "./themePalettes": {
       "types": "./src/themePalettes.ts",
       "import": "./src/themePalettes.ts"

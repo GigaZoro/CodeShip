@@ -1,3 +1,8 @@
+## 2026-11-30 — The brand mark comes from one source
+
+- The app mark in web, mobile, the iOS widget and every generated icon now comes from a single definition, so a logo change can no longer leave one surface on an older shape. Icons look exactly as before.
+- The production icon files are renamed from `black-*` and `t3-black-*` to `codeship-*`.
+
 ## 2026-11-30 — The theme editor checks contrast
 
 - The theme editor lists every text or control color that falls below WCAG AA on its background, with its ratio and the one it needs. **Fix** changes only that color's lightness until it passes, **Fix all** does that for every listed pair, **Undo contrast fix** restores the colors, and **Greyscale preview** shows the app without color.
