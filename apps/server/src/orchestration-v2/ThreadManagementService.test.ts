@@ -1771,3 +1771,140 @@ it.effect.each([
     }).pipe(Effect.provide(layerTest));
   },
 );
+
+it.effect("settling a parent still settles it and lists the child chats it leaves running", () => {
+  const projectId = ProjectId.make("project:thread-management:organize");
+  const parentId = ThreadId.make("thread:organize:parent");
+  const instanceId = ProviderInstanceId.make("codex_work");
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const shell = (
+    id: string,
+    fields: Partial<Record<keyof OrchestrationV2ThreadShell, unknown>> = {},
+  ) =>
+    ({
+      id: ThreadId.make(id),
+      projectId,
+      title: id,
+      status: "idle",
+      activityRunStatus: null,
+      activeRunId: null,
+      archivedAt: null,
+      deletedAt: null,
+      pendingRuntimeRequest: null,
+      pendingBackgroundTasks: [],
+      forkedFrom: null,
+      lineage: { rootThreadId: ThreadId.make(id), parentThreadId: null },
+      ...fields,
+    }) as unknown as OrchestrationV2ThreadShell;
+  const subagentOf = { rootThreadId: parentId, parentThreadId: parentId };
+  const request = (fields: Record<string, unknown>) => ({ kind: "approval", ...fields });
+  const shells = [
+    shell("thread:organize:parent", {
+      pendingBackgroundTasks: [
+        { taskId: "task:held", kind: "subagent", childThreadId: "thread:organize:held" },
+      ],
+    }),
+    shell("thread:organize:launched", {
+      status: "running",
+      launchedFrom: { threadId: parentId },
+    }),
+    shell("thread:organize:asks", {
+      lineage: subagentOf,
+      pendingRuntimeRequest: request({}),
+    }),
+    // Not running: a question that does not block, an auth refresh, and a failed run's request.
+    shell("thread:organize:async-question", {
+      lineage: subagentOf,
+      pendingRuntimeRequest: request({ blocking: false }),
+    }),
+    shell("thread:organize:auth", {
+      lineage: subagentOf,
+      pendingRuntimeRequest: request({ kind: "auth_refresh" }),
+    }),
+    shell("thread:organize:failed", {
+      lineage: subagentOf,
+      status: "failed",
+      pendingRuntimeRequest: request({}),
+    }),
+    // Running, but not shown: the parent's run waits on it, or its parent lives elsewhere.
+    shell("thread:organize:held", { status: "running", lineage: subagentOf }),
+    shell("thread:organize:delegated", {
+      status: "running",
+      lineage: subagentOf,
+      delegatedFrom: { environmentId: "environment:elsewhere", threadId: parentId, title: "x" },
+    }),
+    shell("thread:organize:unrelated", { status: "running" }),
+  ];
+  const layerTest = ThreadManagementService.layer.pipe(
+    Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+    Layer.provide(
+      Layer.mock(Orchestrator.OrchestratorV2)({
+        getThreadRecords: () =>
+          Effect.succeed({
+            thread: {
+              id: parentId,
+              projectId,
+              providerInstanceId: instanceId,
+              activeProviderThreadId: null,
+              latestRunId: null,
+              deletedAt: null,
+              modelSelection: { instanceId, model: "test" },
+            },
+            runs: [],
+            providerThreads: [],
+            providerTurns: [],
+            messages: [],
+            turnItems: [],
+          } as unknown as OrchestrationV2ThreadProjection),
+        getThreadShell: () => Effect.succeed(shells[0]!),
+        listActiveShellIndex: () =>
+          Effect.succeed(
+            shells.map((entry) => ({
+              ...entry,
+              mayBeLive: true,
+            })) as never,
+          ),
+        getShellSnapshot: (options) =>
+          Effect.succeed({
+            schemaVersion: 1,
+            snapshotSequence: 1,
+            threads: shells.filter((entry) => options?.threadIds?.includes(entry.id) ?? true),
+            archivedThreads: [],
+          } as never),
+        dispatch: (command) =>
+          Effect.sync(() => {
+            dispatched.push(command);
+            return { sequence: 7, storedEvents: [] } as never;
+          }),
+      }),
+    ),
+    Layer.provide(
+      ServerSettings.layerTest({
+        providerInstances: { [instanceId]: { driver: "codex", enabled: true } },
+      }),
+    ),
+    Layer.provideMerge(layerReceiptsTest),
+  );
+
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const result = yield* threads.organizeThread({
+      threadId: parentId,
+      commandId: CommandId.make("command:organize:settle"),
+      action: "settle",
+      byOwnAgent: false,
+    });
+
+    expect(dispatched.map((command) => command.type)).toEqual(["thread.settle"]);
+    expect(result).toMatchObject({
+      sequence: 7,
+      runningChildren: {
+        count: 2,
+        children: [
+          { threadId: "thread:organize:launched", title: "thread:organize:launched" },
+          { threadId: "thread:organize:asks", title: "thread:organize:asks" },
+        ],
+      },
+    });
+  }).pipe(Effect.provide(layerTest));
+});

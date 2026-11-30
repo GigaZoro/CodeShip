@@ -5,7 +5,11 @@ import {
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
 import { t } from "~/i18n";
-import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import {
+  isAtomCommandInterrupted,
+  settlePromise,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import {
   canSnooze,
   threadWokeAt,
@@ -13,6 +17,13 @@ import {
   unmergedWorkSettleConfirmation,
 } from "@t3tools/client-runtime/state/thread-settled";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
+import {
+  type ParentDismissalAction,
+  type RunningChildrenChoice,
+  type RunningChildrenWarning,
+  resolveRunningChildrenBeforeDismissal,
+  runningChildrenOfParents,
+} from "@t3tools/client-runtime/state/running-children-dismissal";
 import {
   planPinsAtTop,
   sortPinnedThreadsByOrderKey,
@@ -34,6 +45,7 @@ import { useRouter } from "@tanstack/react-router";
 
 import { getFallbackThreadIdAfterDelete } from "../components/Sidebar.logic";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { requestChoiceDialog } from "../confirmDialog";
 import { environmentSession, readEnvironmentScope } from "../state/session";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentServerConfigsAtom } from "../state/server";
@@ -52,6 +64,7 @@ import {
   readEnvironmentSupportsUnmergedWork,
   readEnvironmentThreadRefs,
   readProject,
+  readRunningChildThreads,
   readThreadShell,
   readThreadShells,
 } from "../state/entities";
@@ -121,6 +134,27 @@ export class ThreadSnoozeBlockedError extends Schema.TaggedError<ThreadSnoozeBlo
   override get message(): string {
     return t("This thread is waiting on you. Respond to the pending request before snoozing it.");
   }
+}
+
+/** Every child chat still running under these threads, each once. */
+function runningChildrenOf(targets: ReadonlyArray<ScopedThreadRef>) {
+  return runningChildrenOfParents(targets.map(readRunningChildThreads));
+}
+
+export function threadsHaveRunningChildren(targets: ReadonlyArray<ScopedThreadRef>): boolean {
+  return runningChildrenOf(targets).length > 0;
+}
+
+async function chooseForRunningChildren(
+  warning: RunningChildrenWarning,
+): Promise<RunningChildrenChoice> {
+  const choice = requestChoiceDialog(`${warning.title}\n${warning.message}`, [
+    { id: "stop", label: warning.stopLabel, variant: "destructive-outline" },
+    { id: "keep", label: warning.keepLabel, variant: "default" },
+  ] as const);
+  // With no dialog host nothing can ask, so the action goes ahead as it did before the warning.
+  if (choice === undefined) return "keep";
+  return (await choice) ?? "cancel";
 }
 
 function planPinsAtTopOfShelf(targets: ReadonlyArray<ScopedThreadRef>) {
@@ -342,6 +376,9 @@ export function useThreadActions() {
     reportFailure: false,
   });
   const stopThreadSession = useOrchestrationCommand(threadEnvironment.stopSession);
+  const interruptThreadTurn = useOrchestrationCommand(threadEnvironment.interruptTurn, {
+    reportFailure: false,
+  });
   const removeWorktree = useAtomCommand(vcsEnvironment.removeWorktree, {
     reportFailure: false,
   });
@@ -385,6 +422,36 @@ export function useThreadActions() {
     return resolveThreadRouteRef(currentRouteParams);
   };
 
+  /**
+   * False when the user cancels settling or archiving threads whose child chats still run.
+   * Threads with no running children skip it, so their action stays synchronous.
+   */
+  const confirmRunningChildren = (
+    targets: ReadonlyArray<ScopedThreadRef>,
+    action: ParentDismissalAction,
+  ) =>
+    resolveRunningChildrenBeforeDismissal({
+      action,
+      children: runningChildrenOf(targets),
+      choose: chooseForRunningChildren,
+      stopChild: async (child) => {
+        const result = await interruptThreadTurn({
+          environmentId: child.environmentId,
+          input: { threadId: child.threadId },
+        });
+        if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+        const error = squashAtomCommandFailure(result);
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: t('Could not stop "{title}"', { title: child.title }),
+            description: error instanceof Error ? error.message : t("An error occurred."),
+            data: { source: "user-action" },
+          }),
+        );
+      },
+    });
+
   const unarchiveThread = async (target: ScopedThreadRef, opts: { navigate?: boolean } = {}) => {
     ThreadUndo.invalidate("archive", scopedThreadKey(target));
     const result = await unarchiveThreadMutation({
@@ -406,7 +473,10 @@ export function useThreadActions() {
     return result;
   };
 
-  const archiveThread = async (target: ScopedThreadRef, opts: { onArchived?: () => void } = {}) => {
+  const archiveThread = async (
+    target: ScopedThreadRef,
+    opts: { onArchived?: () => void; readonly runningChildrenConfirmed?: boolean } = {},
+  ) => {
     const resolved = resolveThreadTarget(target);
     if (!resolved) return AsyncResult.success(undefined);
     const { thread, threadRef } = resolved;
@@ -419,6 +489,14 @@ export function useThreadActions() {
           }),
         ),
       );
+    }
+    if (
+      !opts.runningChildrenConfirmed &&
+      threadsHaveRunningChildren([threadRef]) &&
+      !(await confirmRunningChildren([threadRef], "archive"))
+    ) {
+      // Declining reads as an interrupt, which callers treat as a quiet no-op.
+      return AsyncResult.failure(Cause.interrupt());
     }
 
     const requestingRouteHref = router.state.location.href;
@@ -848,7 +926,11 @@ export function useThreadActions() {
 
   const settleThread = async (
     target: ScopedThreadRef,
-    options: { readonly unmergedWorkConfirmed?: boolean; readonly undoNoticeMs?: number } = {},
+    options: {
+      readonly unmergedWorkConfirmed?: boolean;
+      readonly runningChildrenConfirmed?: boolean;
+      readonly undoNoticeMs?: number;
+    } = {},
   ) => {
     if (!readEnvironmentServerConfigLoaded(target.environmentId)) {
       return AsyncResult.failure(
@@ -861,6 +943,13 @@ export function useThreadActions() {
       );
     }
     // Threads with nothing to check stay synchronous, so a quick Undo cannot overtake the settle.
+    if (
+      !options.runningChildrenConfirmed &&
+      threadsHaveRunningChildren([target]) &&
+      !(await confirmRunningChildren([target], "settle"))
+    ) {
+      return AsyncResult.failure(Cause.interrupt());
+    }
     const checks = options.unmergedWorkConfirmed ? [] : unmergedWorkChecks([target]);
     if (checks.length > 0 && !(await confirmUnmergedWork(checks, 1))) {
       // Declining reads as an interrupt, which callers treat as a quiet no-op.
@@ -1071,6 +1160,7 @@ export function useThreadActions() {
     confirmAndDeleteThread,
     settleThread,
     confirmSettlingUnmergedWork,
+    confirmRunningChildren,
     unsettleThread,
     snoozeThread,
     unsnoozeThread,

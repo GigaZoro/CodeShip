@@ -4,6 +4,7 @@ import { useSyncExternalStore } from "react";
 import {
   completeConfirmDialogClose,
   readConfirmDialogState,
+  respondToChoiceDialog,
   respondToConfirmDialog,
   subscribeConfirmDialogHost,
 } from "../confirmDialog";
@@ -60,6 +61,7 @@ export function ConfirmDialogHost() {
 
   const copy = resolveConfirmDialogCopy(state.status === "idle" ? "" : state.message);
   const confirmVariant = state.status === "idle" ? "default" : state.variant;
+  const choices = state.status === "idle" ? undefined : state.choices;
   const onCancel = () => respondToConfirmDialog(false);
   const onConfirm = () => respondToConfirmDialog(true);
 
@@ -84,9 +86,21 @@ export function ConfirmDialogHost() {
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogClose render={<Button variant="outline" />}>{t("Cancel")}</AlertDialogClose>
-          <Button variant={confirmVariant} onClick={onConfirm}>
-            {t("Confirm")}
-          </Button>
+          {choices === undefined ? (
+            <Button variant={confirmVariant} onClick={onConfirm}>
+              {t("Confirm")}
+            </Button>
+          ) : (
+            choices.map((choice) => (
+              <Button
+                key={choice.id}
+                variant={choice.variant}
+                onClick={() => respondToChoiceDialog(choice.id)}
+              >
+                {choice.label}
+              </Button>
+            ))
+          )}
         </AlertDialogFooter>
       </AlertDialogPopup>
     </AlertDialog>

@@ -2703,6 +2703,12 @@ const catalog: MessageCatalog = {
   "Archive project": "Архівувати проєкт",
   "Archive thread": "Архівувати чат",
   'Archive thread "{title}"?': "Архівувати чат «{title}»?",
+  "Archive while {count} child chats are still running?": {
+    one: "Архівувати, поки {count} дочірній чат ще працює?",
+    few: "Архівувати, поки {count} дочірні чати ще працюють?",
+    many: "Архівувати, поки {count} дочірніх чатів ще працює?",
+    other: "Архівувати, поки {count} дочірнього чату ще працює?",
+  },
   Archived: "Архів",
   "Archived {archived}": "Архівовано {archived}",
   "Archived {count} threads": {
@@ -4834,6 +4840,7 @@ const catalog: MessageCatalog = {
   "Could not start voice recording.": "Не вдалося почати голосовий запис.",
   "Could not start without a project": "Не вдалося почати без проєкту",
   "Could not stash this prompt": "Не вдалося зберегти цей запит",
+  'Could not stop "{title}"': "Не вдалося зупинити «{title}»",
   "Could not stop agent": "Не вдалося зупинити агента",
   "Could not stop server": "Не вдалося зупинити сервер",
   "Could not stop sharing": "Не вдалося припинити спільний доступ",
@@ -7136,6 +7143,8 @@ const catalog: MessageCatalog = {
   "Keep editing": "Продовжити редагування",
   "Keep mine": "Залишити мою",
   "Keep monorepo paths separate.": "Розділяти шляхи монорепозиторію.",
+  "Keep running and archive": "Не зупиняти й архівувати",
+  "Keep running and settle": "Не зупиняти й завершити",
   "Keep running in the tray": "Працювати у треї",
   "Keep running in the tray when the window closes": "Працювати у треї після закриття вікна",
   "Keep separate": "Не об’єднувати",
@@ -11255,6 +11264,12 @@ const catalog: MessageCatalog = {
   "Settle thread": "Завершити чат",
   "Settle threads a scheduled task or another chat started once they finish cleanly with nothing pending. Writing in one keeps it active.":
     "Завершувати чати, запущені за розкладом або іншим чатом, коли вони успішно виконані й нічого не очікують. Якщо ви напишете в такому чаті, він залишиться активним.",
+  "Settle while {count} child chats are still running?": {
+    one: "Завершити, поки {count} дочірній чат ще працює?",
+    few: "Завершити, поки {count} дочірні чати ще працюють?",
+    many: "Завершити, поки {count} дочірніх чатів ще працює?",
+    other: "Завершити, поки {count} дочірнього чату ще працює?",
+  },
   Settled: "Завершені",
   "Settled {count} threads": {
     one: "Завершено {count} чат",
@@ -11994,6 +12009,8 @@ const catalog: MessageCatalog = {
   "Stop the current turn and send it instead": "Зупинити поточний хід і надіслати замість нього",
   "Stop the provider from automatically merging this {term}.":
     "Вимкнути автоматичне злиття провайдером: {term}.",
+  "Stop them and archive": "Зупинити їх і архівувати",
+  "Stop them and settle": "Зупинити їх і завершити",
   "Stop waiting": "Не чекати",
   "stop watching": "припинити стеження",
   "Stop watching": "Припинити стеження",

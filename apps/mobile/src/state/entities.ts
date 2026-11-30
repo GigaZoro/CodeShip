@@ -228,6 +228,10 @@ export function useRunningChildThreads(ref: ScopedThreadRef) {
   return useAtomValue(environmentThreadShells.runningChildThreadsAtom(ref));
 }
 
+export function readRunningChildThreads(ref: ScopedThreadRef) {
+  return appAtomRegistry.get(environmentThreadShells.runningChildThreadsAtom(ref));
+}
+
 export function useSideChats(ref: ScopedThreadRef) {
   return useAtomValue(environmentThreadShells.sideChatsAtom(ref));
 }

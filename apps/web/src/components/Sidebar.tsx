@@ -167,6 +167,7 @@ import {
 } from "../threadSelectionStore";
 import {
   canTurnThreadIntoProject,
+  threadsHaveRunningChildren,
   useAcknowledgeThreadWoke,
   useThreadActions,
 } from "../hooks/useThreadActions";
@@ -1551,6 +1552,7 @@ const BOX_SETTLE_UNDO_MS = 8_000;
 type SettleOptions = {
   coSettlingKeys?: ReadonlySet<string>;
   unmergedWorkConfirmed?: boolean;
+  runningChildrenConfirmed?: boolean;
   undoNoticeMs?: number;
 };
 
@@ -1586,6 +1588,7 @@ export default function Sidebar({
   const {
     settleThread,
     confirmSettlingUnmergedWork,
+    confirmRunningChildren,
     unsettleThread,
     snoozeThread,
     unsnoozeThread,
@@ -2763,6 +2766,7 @@ export default function Sidebar({
       const navigateAfterSettle = planForwardNavigation(threadKey, opts.coSettlingKeys);
       const result = await settleThread(threadRef, {
         unmergedWorkConfirmed: opts.unmergedWorkConfirmed ?? false,
+        runningChildrenConfirmed: opts.runningChildrenConfirmed ?? false,
         ...(opts.undoNoticeMs === undefined ? {} : { undoNoticeMs: opts.undoNoticeMs }),
       });
       settlingThreadKeysRef.current.delete(threadKey);
@@ -2803,16 +2807,18 @@ export default function Sidebar({
         : [scopeThreadRef(thread.environmentId, thread.id)];
     });
     // One question for the whole range instead of one per thread.
-    void confirmSettlingUnmergedWork(threadRefs).then((confirmed) => {
-      if (!confirmed) return;
+    void (async () => {
+      if (!(await confirmRunningChildren(threadRefs, "settle"))) return;
+      if (!(await confirmSettlingUnmergedWork(threadRefs))) return;
       for (const threadRef of threadRefs) {
         attemptSettle(threadRef, {
           coSettlingKeys,
           unmergedWorkConfirmed: true,
+          runningChildrenConfirmed: true,
           ...(undoNoticeMs === undefined ? {} : { undoNoticeMs }),
         });
       }
-    });
+    })();
   };
   const attemptUnsettle = (threadRef: ScopedThreadRef) => {
     void (async () => {
@@ -3745,7 +3751,11 @@ export default function Sidebar({
         return;
       }
       if (clicked.value === "archive") {
-        if (confirmThreadArchive) {
+        const archiveRefs = archivableThreads.map((thread) =>
+          scopeThreadRef(thread.environmentId, thread.id),
+        );
+        // The running-children question asks before archiving, so it stands in for this one.
+        if (confirmThreadArchive && !threadsHaveRunningChildren(archiveRefs)) {
           const confirmed = await settlePromise(() =>
             api.dialogs.confirm(
               tn(archivableThreads.length, "Archive {count} thread?", "Archive {count} threads?"),
@@ -3753,9 +3763,10 @@ export default function Sidebar({
           );
           if (confirmed._tag === "Failure" || !confirmed.value) return;
         }
+        if (!(await confirmRunningChildren(archiveRefs, "archive"))) return;
         const results = await Promise.all(
-          archivableThreads.map((thread) =>
-            archiveThread(scopeThreadRef(thread.environmentId, thread.id)),
+          archiveRefs.map((threadRef) =>
+            archiveThread(threadRef, { runningChildrenConfirmed: true }),
           ),
         );
         const failure = results
