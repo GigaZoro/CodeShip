@@ -2028,6 +2028,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     oldStr: Schema.optional(Schema.String),
     newStr: Schema.optional(Schema.String),
     changes: Schema.optional(Schema.Array(OrchestrationV2FileChangeDetail)),
+    /** Rows of diffStr's first-hunk preview, sent even when diffStr is withheld so an expanding row reserves them. */
+    diffPreviewRows: Schema.optional(NonNegativeInt),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -2954,6 +2956,8 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     oldStr: Schema.optional(Schema.String),
     newStr: Schema.optional(Schema.String),
     changes: Schema.optional(Schema.Array(OrchestrationV2FileChangeDetail)),
+    /** Rows of diffStr's first-hunk preview, sent even when diffStr is withheld so an expanding row reserves them. */
+    diffPreviewRows: Schema.optional(NonNegativeInt),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,

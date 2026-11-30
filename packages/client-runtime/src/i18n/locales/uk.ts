@@ -2335,6 +2335,7 @@ const catalog: MessageCatalog = {
   Added: "Додано",
   "Added {name}": "Додано {name}",
   "Added {name} to this app": "{name} додано до застосунку",
+  "Added line:": "Додано рядок:",
   "Added to {target} for {environment}.": "Додано до {target} для {environment}.",
   "Added to {target} for {environment}. {cookies} skipped.":
     "Додано до {target} для {environment}. Пропущено: {cookies}.",
@@ -4948,6 +4949,7 @@ const catalog: MessageCatalog = {
   "Couldn’t import from {browser}": "Не вдалося імпортувати з {browser}",
   "Couldn't link this {term}": "Не вдалося зв’язати цей {term}",
   "Couldn't load artifacts from {labels}.": "Не вдалося завантажити артефакти з {labels}.",
+  "Couldn't load diff: {error}": "Не вдалося завантажити зміни: {error}",
   "Couldn't load labels": "Не вдалося завантажити мітки",
   "Couldn't load output: {error}": "Не вдалося завантажити вивід: {error}",
   "Couldn't load pull requests": "Не вдалося завантажити пул-реквести",
@@ -10235,6 +10237,7 @@ const catalog: MessageCatalog = {
   "Removed {server}": "{server} видалено",
   "removed code, showing {shown} of {total} diff lines":
     "видалений код, показано {shown} із {total} рядків змін",
+  "Removed line:": "Видалено рядок:",
   "Removed profile": "Профіль видалено",
   "Removed queued message": "Повідомлення прибрано з черги",
   "Removing deletes its URL or command and any keys stored with it.":

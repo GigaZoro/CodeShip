@@ -36,6 +36,8 @@ import { type HandoffTimelineRun } from "./V2LifecycleRow";
  */
 export interface TurnItemSource {
   readonly detail: TurnItemDetailSource;
+  /** Its detail never carries an edit's diff, so edit rows show no first-hunk preview. */
+  readonly withholdsFileDiffs: boolean;
   readonly commandOutput: (target: {
     readonly threadId: ThreadId;
     readonly itemId: TurnItemId;

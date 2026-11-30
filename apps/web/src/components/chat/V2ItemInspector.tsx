@@ -8,6 +8,8 @@ import {
   turnItemOutputText,
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
+import { type DiffPreviewRow, fileChangeDiffPreview } from "@t3tools/shared/diffPreview";
+import { getFiletypeFromFileName } from "@pierre/diffs";
 import { isJavaScriptReplTool } from "@t3tools/shared/toolActivity";
 import { CopyIcon, ExternalLinkIcon, MessageSquarePlusIcon, PlayIcon } from "lucide-react";
 import { memo, type ReactNode, Suspense, use, useState } from "react";
@@ -109,6 +111,158 @@ function StructuredValue({
   );
 }
 
+function fileChangeDiffWithheld(item: OrchestrationV2ProjectedTurnItem["item"]): boolean {
+  return (
+    item.type === "file_change" && item.diffPreviewRows !== undefined && item.diffStr === undefined
+  );
+}
+
+const diffPreviewRowClassName: Record<DiffPreviewRow["kind"], string> = {
+  hunk: "text-muted-foreground/80",
+  context: "text-foreground/85",
+  add: "bg-diff-addition/10",
+  delete: "bg-diff-deletion/10",
+  more: "text-muted-foreground/80",
+};
+
+const diffPreviewMarker: Record<DiffPreviewRow["kind"], string> = {
+  hunk: "",
+  context: " ",
+  add: "+",
+  delete: "-",
+  more: "",
+};
+
+function DiffPreviewLine(props: { readonly row: DiffPreviewRow; readonly code: ReactNode }) {
+  return (
+    <div
+      className={cn(
+        "overflow-hidden text-ellipsis whitespace-pre px-2",
+        diffPreviewRowClassName[props.row.kind],
+      )}
+    >
+      {props.row.kind === "more" ? (
+        "…"
+      ) : (
+        <>
+          <span
+            aria-hidden
+            className={cn(
+              props.row.kind === "add" && "text-diff-addition-foreground",
+              props.row.kind === "delete" && "text-diff-deletion-foreground",
+            )}
+          >
+            {diffPreviewMarker[props.row.kind]}
+          </span>
+          {props.row.kind === "add" || props.row.kind === "delete" ? (
+            <span className="sr-only">
+              {props.row.kind === "add" ? t("Added line:") : t("Removed line:")}{" "}
+            </span>
+          ) : null}
+          {props.code}
+        </>
+      )}
+    </div>
+  );
+}
+
+// Rows are a fixed slice of one diff, so their position is their identity; code rows also carry
+// their line in the highlighted code.
+function diffPreviewEntries(rows: ReadonlyArray<DiffPreviewRow>) {
+  const entries: Array<{ key: string; row: DiffPreviewRow; codeLine: number | null }> = [];
+  let codeLine = 0;
+  for (let position = 0; position < rows.length; position += 1) {
+    const row = rows[position];
+    if (!row) continue;
+    const isCode = row.kind !== "hunk" && row.kind !== "more";
+    entries.push({ key: `${position}`, row, codeLine: isCode ? codeLine++ : null });
+  }
+  return entries;
+}
+
+function diffPreviewLines(
+  rows: ReadonlyArray<DiffPreviewRow>,
+  tokens: ReadonlyArray<ReadonlyArray<{ offset: number; color?: string; content: string }>> | null,
+) {
+  return diffPreviewEntries(rows).map(({ key, row, codeLine }) => (
+    <DiffPreviewLine
+      key={key}
+      row={row}
+      code={
+        row.kind === "more"
+          ? null
+          : tokens && codeLine !== null
+            ? (tokens[codeLine] ?? []).map((token) => (
+                <span key={token.offset} style={{ color: token.color }}>
+                  {token.content}
+                </span>
+              ))
+            : row.text
+      }
+    />
+  ));
+}
+
+function HighlightedDiffPreviewLines(props: {
+  readonly rows: ReadonlyArray<DiffPreviewRow>;
+  readonly language: string;
+}) {
+  const resolvedTheme = useRenderedAppearance();
+  const highlighter = use(getSyntaxHighlighterPromise(props.language));
+  const codeRows = props.rows.filter((row) => row.kind !== "hunk" && row.kind !== "more");
+  const { tokens } = highlighter.codeToTokens(codeRows.map((row) => row.text).join("\n"), {
+    lang: props.language,
+    theme: resolveDiffThemeName(resolvedTheme),
+  });
+  return diffPreviewLines(props.rows, tokens);
+}
+
+/**
+ * Lines are clipped, never wrapped, so the preview is exactly as tall as the row count the wire
+ * reserved before the diff arrived.
+ */
+function FileChangeDiffPreview(props: {
+  readonly item: Extract<OrchestrationV2ProjectedTurnItem["item"], { type: "file_change" }>;
+  readonly pending: boolean;
+  readonly error: string | null;
+}) {
+  const rows = fileChangeDiffPreview(props.item);
+  const rowCount =
+    rows.length || (props.pending || props.error ? (props.item.diffPreviewRows ?? 0) : 0);
+  if (rowCount === 0) return null;
+  const language = getFiletypeFromFileName(props.item.fileName);
+  return (
+    <div className="overflow-hidden rounded-md border border-border/45 bg-muted/15">
+      <div
+        data-diff-preview
+        className={cn("overflow-hidden", monoClassName, "whitespace-normal")}
+        style={{ height: `${rowCount}lh` }}
+      >
+        {rows.length > 0 ? (
+          <RenderErrorBoundary fallback={diffPreviewLines(rows, null)}>
+            <Suspense fallback={diffPreviewLines(rows, null)}>
+              <HighlightedDiffPreviewLines rows={rows} language={language} />
+            </Suspense>
+          </RenderErrorBoundary>
+        ) : (
+          <div
+            className={cn(
+              "truncate px-2",
+              props.error ? "text-destructive-foreground" : "italic text-muted-foreground",
+            )}
+          >
+            {props.error
+              ? t("Couldn't load diff: {error}", { error: props.error })
+              : props.pending
+                ? t("Loading diff…")
+                : null}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function useFetchedTurnItem(
   projectedItem: OrchestrationV2ProjectedTurnItem,
   environmentId: EnvironmentId,
@@ -116,7 +270,10 @@ function useFetchedTurnItem(
   skip = false,
 ) {
   const wireItem = projectedItem.item;
-  const fetches = !skip && turnItemNeedsDetailFetch(wireItem);
+  const fetches =
+    !skip &&
+    (turnItemNeedsDetailFetch(wireItem) ||
+      (fileChangeDiffWithheld(wireItem) && source?.withholdsFileDiffs !== true));
   const detail = useTurnItemDetail(
     fetches
       ? {
@@ -400,9 +557,17 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
               </Button>
             ) : null}
           </div>
-          {item.status === "failed" && item.diffStr?.trim() ? (
-            <StructuredValue value={item.diffStr} />
-          ) : null}
+          {item.status === "failed" ? (
+            item.diffStr?.trim() ? (
+              <StructuredValue value={item.diffStr} />
+            ) : null
+          ) : props.source?.withholdsFileDiffs ? null : (
+            <FileChangeDiffPreview
+              item={item}
+              pending={outputState.pending}
+              error={outputState.error}
+            />
+          )}
           {item.changes !== undefined && item.changes.length > 0 ? (
             <ul className="space-y-1 font-mono text-muted-foreground">
               {item.changes.map((change) => (

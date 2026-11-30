@@ -99,5 +99,6 @@ const guestCommandOutputAtom = Atom.family((key: string) => {
 export const guestTurnItemSource = (shareId: string): TurnItemSource => ({
   detail: ({ itemId, revision }) =>
     guestItemDetailAtom(JSON.stringify([shareId, itemId, revision])),
+  withholdsFileDiffs: true,
   commandOutput: ({ itemId }) => guestCommandOutputAtom(JSON.stringify([shareId, itemId])),
 });
