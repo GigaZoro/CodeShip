@@ -1,3 +1,7 @@
+## 2026-11-30 — The mobile theme generator test runs on Windows
+
+- Maintainers: the generate-uniwind-themes test no longer fails on Windows with `Cannot find package 'tailwindcss'`. pnpm links packages with relative symlinks, which dangle when reached through a junction, so the test's temp copy now junctions each package to its real folder.
+
 ## 2026-11-30 — Day and night appearance and the Paper & Graphite theme
 
 - **Settings → Appearance** has a **Day and night** mode that switches between light and dark at the times you set (07:00 and 19:00 by default, on this device's clock), without reloading. The command palette and the appearance shortcut offer it too. System stays the default.
