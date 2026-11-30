@@ -2876,6 +2876,9 @@ effectIt.live.each([
         newRefName: branch,
         path: worktreePath,
       });
+      // The new checkout's background index refresh briefly holds index.lock to swap in its copy,
+      // which fails this commit as it would any Git process that meets it.
+      yield* driver.awaitWorktreeIndexRefresh(path.join(workspaceRoot, ".git"));
       yield* git(worktreePath, ["commit", "--allow-empty", "-m", "archived pull request"]);
       const tip = yield* git(worktreePath, ["rev-parse", "HEAD"]);
       yield* git(workspaceRoot, ["update-ref", archive, tip]);

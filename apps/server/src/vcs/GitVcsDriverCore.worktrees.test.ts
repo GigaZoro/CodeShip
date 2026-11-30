@@ -29,7 +29,7 @@ import {
   parseGitCheckoutProgressLine,
 } from "./GitVcsDriverCore.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
-import { windowsRemovalStage } from "./worktreeRemoval.ts";
+import { prepareLinkedWorktreeRemoval, windowsRemovalStage } from "./worktreeRemoval.ts";
 import {
   decodeReleaseRequest,
   queueWorktreeRelease,
@@ -1673,6 +1673,47 @@ it.layer(layerTest)("Git worktree submodules", (it) => {
 });
 
 it.layer(layerTest)("Git worktree locks and removal", (it) => {
+  it.effect("waits on the admin folder of a checkout whose folder is gone before removing it", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const pathService = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const worktreePath = pathService.join(yield* makeTmpDir("git-worktrees-"), "gone");
+      yield* driver.createWorktree({
+        cwd,
+        path: worktreePath,
+        refName: initialBranch,
+        newRefName: "feature/gone",
+      });
+      const admin = yield* existingWorkspacePath(
+        (yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"])).trim(),
+      );
+      yield* fileSystem.remove(worktreePath, { recursive: true });
+      const awaited: Array<string> = [];
+      const operation = "test.removeGoneCheckout";
+      const remove = yield* prepareLinkedWorktreeRemoval({
+        operation,
+        cwd,
+        worktreePath,
+        force: false,
+        execute: driver.execute,
+        awaitIndexRefresh: (gitDir) =>
+          Effect.sync(() => awaited.push(gitDir)).pipe(
+            Effect.andThen(driver.awaitWorktreeIndexRefresh(gitDir)),
+          ),
+        run: (args) => driver.execute({ operation, cwd, args }),
+      });
+
+      assert.equal(awaited.length, 1);
+      const covered = pathService.relative(yield* existingWorkspacePath(awaited[0]!), admin);
+      assert.isFalse(covered.startsWith("..") || pathService.isAbsolute(covered));
+      yield* remove;
+      assert.equal(yield* fileSystem.exists(admin), false);
+    }),
+  );
+
   it.effect("still creates the worktree when the base-ref config stays locked", () =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();

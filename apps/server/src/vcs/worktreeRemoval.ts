@@ -557,16 +557,44 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
   // its check honors `status.showUntrackedFiles=no` and would delete them.
   const statusConfig = ["-c", "status.showUntrackedFiles=normal"];
   // A checkout created moments ago may still be swapping in its refreshed index. Removing it or
-  // snapshotting its admin folder first would race that. Without a Git dir, Git's removal refuses.
-  const refreshedGitDir = yield* input
-    .execute({
-      operation: input.operation,
-      cwd: checkout,
-      args: ["rev-parse", "--absolute-git-dir"],
-    })
-    .pipe(Effect.option);
-  if (Option.isSome(refreshedGitDir))
-    yield* input.awaitIndexRefresh(gitOutputLine(refreshedGitDir.value.stdout));
+  // snapshotting its admin folder first would race that. Git still removes the admin folder of a
+  // checkout folder that is gone, so without a pointer the wait covers all of this repository's.
+  const refreshedGitDir = yield* fileSystem.stat(pointer).pipe(
+    Effect.flatMap((info) =>
+      info.type === "File"
+        ? Effect.map(fileSystem.readFileString(pointer), (contents) => {
+            const line = gitOutputLine(contents);
+            return line.startsWith("gitdir: ")
+              ? path.resolve(path.dirname(pointer), line.slice("gitdir: ".length))
+              : undefined;
+          })
+        : Effect.succeed(pointer),
+    ),
+    Effect.catch((error) =>
+      error.reason._tag === "NotFound"
+        ? Effect.succeed(null)
+        : Effect.fail(refuse(`cannot inspect '${pointer}'`, error)),
+    ),
+  );
+  if (refreshedGitDir === null) {
+    // Outside a repository no checkout of it can be refreshing, and Git's removal gives the verdict.
+    const common = yield* input
+      .execute({
+        operation: input.operation,
+        cwd: input.cwd,
+        args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+      })
+      .pipe(
+        Effect.map((result) => gitOutputLine(result.stdout)),
+        Effect.catchIf(
+          (error) => error.reason === "not_a_repository",
+          () => Effect.undefined,
+        ),
+      );
+    if (common !== undefined) yield* input.awaitIndexRefresh(path.join(common, "worktrees"));
+  } else if (refreshedGitDir !== undefined) {
+    yield* input.awaitIndexRefresh(refreshedGitDir);
+  }
   const linked =
     windows &&
     (yield* fileSystem.stat(pointer).pipe(

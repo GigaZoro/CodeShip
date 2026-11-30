@@ -101,6 +101,8 @@ const FETCH_REMOTE_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
 const WORKTREE_INDEX_REFRESH_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
 // A background refresh also sleeps out the checkout's second and copies and swaps the index.
 const WORKTREE_INDEX_REFRESH_WAIT = Duration.millis(WORKTREE_INDEX_REFRESH_TIMEOUT_MS + 60_000);
+// A Git dir on a stalled network share must not hold up creating, inspecting or removing a checkout.
+const WORKTREE_GIT_DIR_RESOLVE_TIMEOUT = Duration.seconds(5);
 const WORKTREE_REMOVE_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
 const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 const REF_SNAPSHOT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -1456,6 +1458,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             cause,
           }),
       ),
+      Effect.timeoutOrElse({
+        duration: WORKTREE_GIT_DIR_RESOLVE_TIMEOUT,
+        orElse: () =>
+          Effect.fail(
+            new GitCommandError({
+              operation: "GitVcsDriver.awaitWorktreeIndexRefresh",
+              command: "realpath",
+              cwd: gitDir,
+              detail: `Resolving the worktree's Git directory did not finish within ${Duration.format(WORKTREE_GIT_DIR_RESOLVE_TIMEOUT)}.`,
+            }),
+          ),
+      }),
     );
   const automaticFetchInterval = yield* VcsAutomaticFetchInterval;
   type StatusFetchState = {
@@ -7103,30 +7117,36 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
       );
     };
-    let waited = false;
-    // Each entry leaves the map before it completes, so every pass waits out a different refresh.
-    for (;;) {
+    const oldestWithin = () => {
       const oldest = [...pendingIndexRefreshes]
         .find(([key]) => within(key))?.[1]
         .values()
         .next();
-      if (!oldest || oldest.done) return waited;
-      waited = true;
-      yield* Deferred.await(oldest.value).pipe(
-        Effect.timeoutOrElse({
-          duration: WORKTREE_INDEX_REFRESH_WAIT,
-          orElse: () =>
-            Effect.fail(
-              new GitCommandError({
-                operation: "GitVcsDriver.awaitWorktreeIndexRefresh",
-                command: "git update-index",
-                cwd: gitDir,
-                detail: `The new checkout's index refresh did not finish within ${Duration.format(WORKTREE_INDEX_REFRESH_WAIT)}.`,
-              }),
-            ),
-        }),
-      );
-    }
+      return oldest && !oldest.done ? oldest.value : undefined;
+    };
+    if (!oldestWithin()) return false;
+    // One budget for the whole wait, which every refresh pending at its start ends within: they run
+    // side by side. Only a checkout recreated in the same folder mid-refresh chains a second one, and
+    // removal waits that out; if a chain or later registrations still outlast it, the caller refuses.
+    yield* Effect.gen(function* () {
+      // Each entry leaves the map before it completes, so every pass waits out a different refresh.
+      for (let oldest = oldestWithin(); oldest; oldest = oldestWithin())
+        yield* Deferred.await(oldest);
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: WORKTREE_INDEX_REFRESH_WAIT,
+        orElse: () =>
+          Effect.fail(
+            new GitCommandError({
+              operation: "GitVcsDriver.awaitWorktreeIndexRefresh",
+              command: "git update-index",
+              cwd: gitDir,
+              detail: `New checkouts' index refreshes did not finish within ${Duration.format(WORKTREE_INDEX_REFRESH_WAIT)}.`,
+            }),
+          ),
+      }),
+    );
+    return true;
   });
 
   // Git writes the lock reason during registration, before checkout or user hooks can run.

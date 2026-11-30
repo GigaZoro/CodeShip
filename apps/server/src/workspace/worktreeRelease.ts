@@ -1432,9 +1432,10 @@ const worktreeRegistration = Effect.fn("WorktreeRelease.registration")(function*
     (yield* existingWorkspacePath(path.resolve(admin, backPointer))) !== path.join(cwd, ".git")
   )
     return null;
-  // A checkout created moments ago may still be swapping in its refreshed index. Any lock or
-  // refresh file left after that belongs to another process or a crash, so callers still refuse it.
-  // Only a new registration starts a refresh, so none can begin in this admin folder after the wait.
+  // Waits out every index refresh already registered in this admin folder. createWorktree registers
+  // one only after its own Git steps, so a checkout still being created here can start one later.
+  // Its lock or copy then reads as another process's and callers refuse, as for leftovers of a crash;
+  // a checkout recreated since the release was planned fails the plan's identity check.
   yield* (yield* GitVcsDriver.GitVcsDriver).awaitWorktreeIndexRefresh(admin);
   return { admin, common };
 });
