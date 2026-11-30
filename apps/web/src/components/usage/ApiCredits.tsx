@@ -10,6 +10,7 @@ import {
   formatUnlinkedApiCreditPlans,
   summarizeApiCredits,
 } from "@t3tools/shared/apiCredits";
+import { usageLimitTone } from "@t3tools/shared/usageLimits";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useUsageDocumentVisible, useUsageNow } from "../../hooks/useUsageNow";
 import { serverEnvironment } from "../../state/server";
@@ -134,7 +135,7 @@ function ApiCreditAccountRow({
   readonly now: number;
 }) {
   const amount = formatApiCreditAmount(account);
-  const low = account.remainingPercent !== null && account.remainingPercent < 20;
+  const tone = account.remainingPercent === null ? null : usageLimitTone(account.remainingPercent);
   return (
     <li className="grid gap-x-4 gap-y-1.5 px-4 py-3 text-sm sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_minmax(0,13rem)] sm:items-center">
       <div className="min-w-0">
@@ -159,7 +160,13 @@ function ApiCreditAccountRow({
       >
         {account.remainingPercent ? (
           <div
-            className={low ? "h-full rounded-full bg-warning" : "h-full rounded-full bg-primary"}
+            className={
+              tone === "error"
+                ? "h-full rounded-full bg-error"
+                : tone === "warning"
+                  ? "h-full rounded-full bg-warning"
+                  : "h-full rounded-full bg-primary"
+            }
             style={{ width: `${account.remainingPercent}%` }}
           />
         ) : null}

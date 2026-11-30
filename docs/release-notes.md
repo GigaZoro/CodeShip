@@ -1,3 +1,7 @@
+## 2026-11-30 — API credit bars share the standard quota warning thresholds
+
+- Claude API credit bars on web and mobile now use the shared `usageLimitTone` warning and critical thresholds instead of a separate 20% cutoff, keeping credit and subscription meters consistent across surfaces.
+
 ## 2026-11-30 — Claude API credits read at a glance
 
 - Usage now opens Claude API credits with one line: how much credit is left across all linked accounts and which account is spent first and when it expires. Each account gets one row with a bar, the amount left of its grant and a countdown to expiry, in the order CodeShip spends them, with spent accounts last.

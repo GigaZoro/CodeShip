@@ -10,6 +10,7 @@ import {
   formatUnlinkedApiCreditPlans,
   summarizeApiCredits,
 } from "@t3tools/shared/apiCredits";
+import { usageLimitTone } from "@t3tools/shared/usageLimits";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
@@ -117,6 +118,7 @@ function ApiCreditAccountRow({
 }) {
   const amount = formatApiCreditAmount(account);
   const percent = account.remainingPercent ?? 0;
+  const tone = account.remainingPercent === null ? null : usageLimitTone(account.remainingPercent);
   return (
     <View className="gap-1">
       <View className="flex-row items-baseline justify-between gap-3">
@@ -151,7 +153,11 @@ function ApiCreditAccountRow({
       >
         <View
           className={
-            percent < 20 ? "h-full rounded-full bg-amber-500" : "h-full rounded-full bg-foreground"
+            tone === "error"
+              ? "h-full rounded-full bg-red-500"
+              : tone === "warning"
+                ? "h-full rounded-full bg-amber-500"
+                : "h-full rounded-full bg-foreground"
           }
           style={{ flex: percent }}
         />

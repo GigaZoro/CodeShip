@@ -3226,11 +3226,13 @@ describe("usageLimitTone", () => {
     }
     expect(ownThresholds).toEqual([]);
     expect(renderers.toSorted()).toEqual([
+      "apps/mobile/src/features/usage/ApiCredits.tsx",
       "apps/mobile/src/features/usage/UsageLimitsSection.tsx",
       "apps/mobile/src/widgets/SubscriptionUsage.android.tsx",
       "apps/mobile/src/widgets/SubscriptionUsage.tsx",
       "apps/mobile/src/widgets/subscriptionUsageSnapshot.ts",
       "apps/web/src/components/chat/ThreadDetailsUsage.tsx",
+      "apps/web/src/components/usage/ApiCredits.tsx",
       "apps/web/src/components/usage/UsageLimitsGlance.tsx",
     ]);
   });
