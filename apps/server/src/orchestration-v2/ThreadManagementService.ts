@@ -1456,6 +1456,25 @@ const make = Effect.gen(function* () {
       });
       if (run?.status !== "completed") return;
       if (!(yield* stillRequested)) return;
+      // Someone's newer message (a restart can resume after it) is work the agent did not see.
+      const later = (yield* getProjectThreadRecords(input, ["runs"])).runs.filter(
+        (candidate) => candidate.ordinal > run.ordinal,
+      );
+      if (later.length > 0) {
+        const { messages } = yield* getProjectThreadRecords(input, ["messages"], {
+          messageRoles: ["user"],
+          messageIds: later.map((candidate) => candidate.userMessageId),
+        });
+        const automatic = new Set(
+          messages
+            .filter(
+              (message) =>
+                message.notification !== undefined || message.delegatedCompletion !== undefined,
+            )
+            .map((message) => message.id),
+        );
+        if (later.some((candidate) => !automatic.has(candidate.userMessageId))) return;
+      }
       if (runId !== input.runId) {
         // The agent did not see this work when it asked to settle, so work that holds completion keeps the thread active.
         const shell = yield* orchestrator.getThreadShell(input.threadId);

@@ -5292,7 +5292,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect.each(["completed", "failed", "unsettled"] as const)(
+  it.effect.each(["completed", "failed", "unsettled", "pinned"] as const)(
     "keeps an agent's turn-end settle across a server restart, applying it only if the run %s",
     (status) =>
       Effect.gen(function* () {
@@ -5354,16 +5354,23 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* Scope.close(before.scope, Exit.void);
         const after = yield* startThreadManagement;
 
-        if (status === "unsettled") {
-          // Keeping the thread active outranks the settle its agent asked for.
-          yield* orchestrator.dispatch({
-            type: "thread.unsettle",
-            commandId: CommandId.make(`settle-across-restart-${status}-unsettle`),
-            threadId,
-            reason: "user",
-          });
+        if (status === "unsettled" || status === "pinned") {
+          // Keeping the thread in view outranks the settle its agent asked for.
+          yield* orchestrator.dispatch(
+            status === "unsettled"
+              ? {
+                  type: "thread.unsettle",
+                  commandId: CommandId.make(`settle-across-restart-${status}-keep`),
+                  threadId,
+                  reason: "user",
+                }
+              : {
+                  type: "thread.pin",
+                  commandId: CommandId.make(`settle-across-restart-${status}-keep`),
+                  threadId,
+                },
+          );
           const projection = yield* orchestrator.getThreadProjection(threadId);
-          assert.equal(projection.thread.settledOverride, "active");
           assert.isNull(projection.thread.organizeAfterRun);
           return yield* Scope.close(after.scope, Exit.void);
         }
@@ -5402,8 +5409,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             },
           ],
         });
-        if (status === "completed") yield* Fiber.join(settledFiber);
-        yield* Fiber.join(clearedFiber);
+        // The settle clears the request itself; otherwise the waiter clears it as it gives up.
+        yield* Fiber.join(status === "completed" ? settledFiber : clearedFiber);
 
         const projection = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(projection.thread.settledOverride, status === "completed" ? "settled" : null);

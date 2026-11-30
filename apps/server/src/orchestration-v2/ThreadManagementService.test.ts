@@ -908,7 +908,10 @@ it.effect.each([
                   messages: [{ id: wakeMessageId, role: "user", ...wake }],
                 } as unknown as OrchestrationV2ThreadProjection;
                 // The wake finishes while the settle waits on it.
-                if ((fields as ReadonlyArray<string>).includes("messages"))
+                if (
+                  wakeStatus === "running" &&
+                  (fields as ReadonlyArray<string>).includes("messages")
+                )
                   wakeStatus = "completed";
                 return records;
               }),
@@ -952,10 +955,7 @@ it.effect.each([
               { type: "thread.settle", settledAt: wakeCompletedAt },
               { type: "thread.organize-after-run.set", organizeAfterRun: null },
             ]
-          : [
-              { settledAt: completedAt },
-              { type: "thread.organize-after-run.set", organizeAfterRun: null },
-            ],
+          : [{ type: "thread.organize-after-run.set", organizeAfterRun: null }],
       );
     }),
 );
