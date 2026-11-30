@@ -62,6 +62,7 @@ import { isLandingOrCheckCommand, isNonImplementationThread } from "../peer/Thre
 import * as PortScanner from "../preview/PortScanner.ts";
 import { escapePowerShellStringLiteral } from "../process/externalLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { explicitBareRepositoryEnv } from "../vcs/VcsProcess.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as MachinePlacement from "../peer/MachinePlacement.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -134,7 +135,8 @@ const WAVE_WINDOW = Duration.minutes(1);
 export const LOSS_LOG_FILE = "command-losses.ndjson";
 const CHECKOUT_READ_TIMEOUT = Duration.seconds(10);
 const GIT_OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
-const sha256Hex = (text: string) => NodeCrypto.createHash("sha256").update(text, "utf8").digest("hex");
+const sha256Hex = (text: string) =>
+  NodeCrypto.createHash("sha256").update(text, "utf8").digest("hex");
 const COMMAND_DRIVER = ProviderDriverKind.make("command");
 // Win32_ProcessStartup's Create_Unicode_Environment (without it the block is ANSI).
 const CREATE_UNICODE_ENVIRONMENT = 0x400;
@@ -1323,17 +1325,26 @@ const make = Effect.gen(function* () {
         command: "git",
         args: ["rev-parse", "--show-toplevel", "--verify", "HEAD"],
         cwd,
+        // The checkout of `cwd`, not one the server inherited, and no config from a planted bare repo.
+        env: {
+          ...explicitBareRepositoryEnv(hostEnv, platform),
+          GIT_DIR: undefined,
+          GIT_WORK_TREE: undefined,
+          GIT_COMMON_DIR: undefined,
+        },
         timeout: CHECKOUT_READ_TIMEOUT,
         maxOutputBytes: 16_384,
       })
-      .pipe(Effect.result);
-    if (read._tag === "Failure") {
-      yield* Effect.logWarning("command-runner.checkout-read-failed", { cwd, cause: read.failure });
-      return none;
-    }
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("command-runner.checkout-read-failed", { cwd, cause }).pipe(
+            Effect.as(undefined),
+          ),
+        ),
+      );
     // Exit 128 outside a repository or before its first commit; that is a folder with no commit.
-    if (read.success.code !== 0) return none;
-    const [worktree, head] = read.success.stdout.trim().split(/\r?\n/);
+    if (read === undefined || read.code !== 0) return none;
+    const [worktree, head] = read.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
     return worktree === undefined || head === undefined || !GIT_OBJECT_ID.test(head)
       ? none
       : { worktree: path.normalize(worktree), head_commit: head };
@@ -1502,11 +1513,13 @@ const make = Effect.gen(function* () {
         ? "cancelled"
         : "failed";
     const report = yield* resultText(row, cleanup);
-    if (yield* completeTask(row, status, report.text)) {
+    // Recorded before the task wakes its agent, so a receipt read on that wake carries the hash.
+    const hashed = { ...row, output_tail_sha256: report.outputTailSha256 };
+    yield* settle(hashed);
+    if (yield* completeTask(hashed, status, report.text)) {
       const now = yield* nowIso;
       yield* settle({
-        ...row,
-        output_tail_sha256: report.outputTailSha256,
+        ...hashed,
         reported_at: now,
         delivered_at: cleanupPending ? null : now,
       });
@@ -2641,9 +2654,25 @@ const make = Effect.gen(function* () {
     commandEnv: Readonly<Record<string, string>>,
   ) {
     const taskId = row.task_id;
-    // Before the command can change it, as a build or a landing does.
-    const checkout = yield* checkoutOf(row.cwd);
     const started = yield* Effect.gen(function* () {
+      // Read before the command can change it, as a build or a landing does, and saved before it
+      // starts, so a restart or stop during the launch keeps it.
+      const checkout = yield* checkoutOf(row.cwd);
+      yield* lock
+        .withPermits(1)(
+          Effect.gen(function* () {
+            const current = watched.get(taskId);
+            if (current === undefined) return;
+            const next = { ...current, ...checkout };
+            watched.set(taskId, next);
+            yield* writeRow(next);
+          }),
+        )
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("command-runner.checkout-save-failed", { taskId, cause }),
+          ),
+        );
       const launched = yield* launch(row, commandEnv).pipe(
         Effect.catchCause((cause) => {
           const error = Cause.squash(cause);
@@ -2669,8 +2698,8 @@ const make = Effect.gen(function* () {
             if (current === undefined) return;
             const next: CommandRunRow =
               launched._tag === "Success"
-                ? { ...current, ...checkout, ...launched.success, last_alive_at: yield* nowIso }
-                : { ...current, ...checkout, launch_error: launched.failure.message };
+                ? { ...current, ...launched.success, last_alive_at: yield* nowIso }
+                : { ...current, launch_error: launched.failure.message };
             watched.set(taskId, next);
             if (launched._tag === "Success" && next.process_identity !== null)
               verified.set(taskId, {
@@ -3435,22 +3464,20 @@ const make = Effect.gen(function* () {
         Effect.tapError((cause) => Effect.logWarning("command-runner.receipts-failed", { cause })),
         Effect.mapError(() => failure("orchestration_error", "Unable to read command receipts.")),
       );
-      return rows.map(
-        (row): OrchestratorMcpCommandReceipt => ({
-          taskId: NodeId.make(row.task_id),
-          label: row.label,
-          command: row.command,
-          cwd: row.cwd,
-          worktree: row.worktree,
-          head: row.head_commit,
-          status: row.status,
-          exitCode: row.exit_code,
-          startedAt: row.started_at,
-          endedAt: row.ended_at,
-          outputTailSha256: row.output_tail_sha256,
-          logPath: logPathOf(row),
-        }),
-      );
+      return rows.map((row): OrchestratorMcpCommandReceipt => ({
+        taskId: NodeId.make(row.task_id),
+        label: row.label,
+        command: row.command,
+        cwd: row.cwd,
+        worktree: row.worktree,
+        head: row.head_commit,
+        status: row.status,
+        exitCode: row.exit_code,
+        startedAt: row.started_at,
+        endedAt: row.ended_at,
+        outputTailSha256: row.output_tail_sha256,
+        logPath: logPathOf(row),
+      }));
     },
   );
 
