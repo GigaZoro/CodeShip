@@ -434,6 +434,7 @@ export const layer: Layer.Layer<
               ...thread,
               settledOverride: null,
               settledAt: null,
+              settledReason: null,
               unsettledAt: restartedSinceKeptActive ? keptActiveAt : now,
               updatedAt: now,
             },

@@ -3188,6 +3188,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const staleAutoSettle = yield* orchestrator
         .dispatch({
           type: "thread.auto-settle",
+          settledReason: "inactivity",
           commandId: CommandId.make("runtime-layer-lifecycle-auto-settle-stale"),
           threadId,
           snapshotAt: DateTime.makeUnsafe(
@@ -3198,6 +3199,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.instanceOf(staleAutoSettle, Orchestrator.OrchestratorDispatchError);
       yield* orchestrator.dispatch({
         type: "thread.auto-settle",
+        settledReason: "inactivity",
         commandId: CommandId.make("runtime-layer-lifecycle-auto-settle"),
         threadId,
         snapshotAt: preAutoProjection.thread.updatedAt,
@@ -3215,6 +3217,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const overriddenAutoSettle = yield* orchestrator
         .dispatch({
           type: "thread.auto-settle",
+          settledReason: "inactivity",
           commandId: CommandId.make("runtime-layer-lifecycle-auto-settle-overridden"),
           threadId,
           snapshotAt: postUnsettleProjection.thread.updatedAt,
@@ -3654,7 +3657,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       yield* orchestrator.dispatch({
         ...(mode === "manual"
           ? { type: "thread.settle" as const }
-          : { type: "thread.auto-settle" as const, snapshotAt: before.updatedAt }),
+          : {
+              type: "thread.auto-settle" as const,
+              snapshotAt: before.updatedAt,
+              settledReason: "inactivity" as const,
+            }),
         commandId: CommandId.make(`pr-watch-settle-${mode}`),
         threadId,
       });

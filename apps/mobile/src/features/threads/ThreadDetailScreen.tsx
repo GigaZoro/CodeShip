@@ -22,6 +22,7 @@ import {
   effectiveSnoozed,
   threadWokeAt,
   isThreadWokeUnseen,
+  settledReasonLabel,
   snoozeWakeLabel,
 } from "@t3tools/client-runtime/state/thread-settled";
 import type { WorktreeSetupCardProps } from "./worktree-setup-card";
@@ -850,7 +851,7 @@ function ThreadDetailBody(
               time: snoozeWakeLabel(snoozedUntil, { now: lifecycleNow }),
             })
           : settled
-            ? t("Settled")
+            ? (settledReasonLabel(props.selectedThread.settledReason) ?? t("Settled"))
             : t("Woke from snooze");
       const actionLabel = snoozed ? t("Wake now") : settled ? t("Un-settle") : t("Dismiss");
       return {

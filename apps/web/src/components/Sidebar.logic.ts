@@ -627,6 +627,7 @@ export function applySidebarThreadDrop<
     | "snoozedAt"
     | "snoozedUntil"
     | "settledAt"
+    | "settledReason"
     | "settledOverride"
     | "unsettledAt"
   >,
@@ -641,11 +642,18 @@ export function applySidebarThreadDrop<
       activeOrderKey: null,
       settledOverride: "settled",
       settledAt: wasSettled ? (thread.settledAt ?? now) : now,
+      settledReason: wasSettled ? thread.settledReason : "user",
       unsettledAt: null,
     };
   }
   const resumed = wasSettled
-    ? { ...awake, settledOverride: "active" as const, settledAt: null, unsettledAt: now }
+    ? {
+        ...awake,
+        settledOverride: "active" as const,
+        settledAt: null,
+        settledReason: null,
+        unsettledAt: now,
+      }
     : awake;
   return {
     ...resumed,

@@ -34,6 +34,7 @@ import {
   type OrchestrationV2LimitRecoveryUpdate,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2AppThread,
+  type ThreadAutoSettledReason,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ContextSourcePoint,
   type OrchestrationV2ContextTransfer,
@@ -4282,6 +4283,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     >,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    autoSettledReason?: ThreadAutoSettledReason,
   ) {
     const thread = yield* projectionStore.getThread(command.threadId).pipe(
       Effect.mapError(
@@ -4753,6 +4755,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             settledOverride: "settled",
             settledAt: alreadySettled ? thread.settledAt : (command.settledAt ?? now),
+            settledReason: alreadySettled
+              ? thread.settledReason
+              : (autoSettledReason ?? command.settledReason ?? "user"),
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
             unsettledAt: null,
             pinnedAt: null,
@@ -4772,6 +4777,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             settledOverride: "active",
             settledAt: null,
+            settledReason: null,
             unsettledAt: alreadyPinnedActive ? (thread.unsettledAt ?? null) : now,
             updatedAt: alreadyPinnedActive ? thread.updatedAt : now,
           };
@@ -4819,6 +4825,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             settledOverride:
               thread.settledOverride === "settled" ? "active" : thread.settledOverride,
             settledAt: thread.settledOverride === "settled" ? null : thread.settledAt,
+            settledReason: thread.settledOverride === "settled" ? null : thread.settledReason,
             snoozedUntil: null,
             snoozedAt: null,
             lastSnoozeWakeAt: thread.snoozedUntil == null ? thread.lastSnoozeWakeAt : now,
@@ -6842,6 +6849,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...updated.thread,
           settledOverride: queued.length === 0 ? "settled" : null,
           settledAt: queued.length === 0 ? now : null,
+          // Only a scheduled chat's recovery is skipped, so it settles as a finished agent-started chat.
+          settledReason: queued.length === 0 ? "agent_started_complete" : null,
           unsettledAt: null,
           pinnedAt: null,
           pinOrderKey: null,
@@ -7070,6 +7079,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...projection.thread,
         settledOverride: null,
         settledAt: null,
+        settledReason: null,
         unsettledAt:
           projection.thread.settledOverride === "active"
             ? (projection.thread.unsettledAt ?? null)
@@ -15834,6 +15844,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           events,
           effects,
+          command.settledReason,
         );
         break;
       }
@@ -16522,9 +16533,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     ...(command.parentResultKey === undefined
                       ? {}
                       : { parentResultKey: command.parentResultKey }),
-                    ...(command.agentStarted === undefined
-                      ? {}
-                      : { agentStarted: command.agentStarted }),
+                    ...(command.settledReason === "agent_started_complete"
+                      ? { agentStarted: true as const }
+                      : {}),
                   },
                 }
               : {}),

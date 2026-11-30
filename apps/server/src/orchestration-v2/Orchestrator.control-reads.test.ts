@@ -1879,6 +1879,7 @@ it.effect("settling a native child rejects while its parent's task on it works a
     const settle = (name: string, settledAt: DateTime.Utc, parentResultKey?: string) =>
       orchestrator.dispatch({
         type: "thread.auto-settle",
+        settledReason: "delivered",
         commandId: CommandId.make(`settle-delivered-child-${name}`),
         threadId: childThreadId,
         snapshotAt: createdAt,
@@ -2044,6 +2045,7 @@ it.effect("thread.auto-settle rechecks the parent task inside the commit transac
       // A provider write starts a new task on the parent after Orchestrator's read, right before commit.
       const racedRunningCommand = {
         type: "thread.auto-settle" as const,
+        settledReason: "delivered" as const,
         commandId: CommandId.make("settle-race-running"),
         threadId: childThreadId,
         snapshotAt: createdAt,
@@ -2072,6 +2074,7 @@ it.effect("thread.auto-settle rechecks the parent task inside the commit transac
       const racedSameTime = yield* orchestrator
         .dispatch({
           type: "thread.auto-settle",
+          settledReason: "delivered",
           commandId: CommandId.make("settle-race-same-time"),
           threadId: childThreadId,
           snapshotAt: createdAt,
@@ -2086,6 +2089,7 @@ it.effect("thread.auto-settle rechecks the parent task inside the commit transac
       const currentKey = yield* resultKey;
       yield* orchestrator.dispatch({
         type: "thread.auto-settle",
+        settledReason: "delivered",
         commandId: CommandId.make("settle-race-final"),
         threadId: childThreadId,
         snapshotAt: createdAt,
@@ -2187,7 +2191,7 @@ it.effect("thread.auto-settle of an agent-started chat rechecks its clean finish
         threadId: launcherThreadId,
         snapshotAt,
         settledAt: createdAt,
-        agentStarted: true,
+        settledReason: "agent_started_complete",
       });
 
     // The chat it launched finishes but stays active, without touching the launcher's own record.
@@ -2196,13 +2200,43 @@ it.effect("thread.auto-settle of an agent-started chat rechecks its clean finish
     assert.instanceOf(held, Orchestrator.OrchestratorDispatchError);
     assert.isNull((yield* projections.getThread(launcherThreadId)).settledOverride);
 
+    // Threads written before reasons were recorded decode without one.
+    assert.isUndefined((yield* projections.getThread(launchedThreadId)).settledReason);
     yield* orchestrator.dispatch({
       type: "thread.settle",
       commandId: CommandId.make("agent-started-settle:launched"),
       threadId: launchedThreadId,
     });
+    assert.equal((yield* projections.getThread(launchedThreadId)).settledReason, "user");
     yield* settle("clean");
-    assert.equal((yield* projections.getThread(launcherThreadId)).settledOverride, "settled");
+    const settled = yield* projections.getThread(launcherThreadId);
+    assert.equal(settled.settledOverride, "settled");
+    assert.equal(settled.settledReason, "agent_started_complete");
+    // Settling an already settled thread keeps why it first settled.
+    yield* orchestrator.dispatch({
+      type: "thread.settle",
+      commandId: CommandId.make("agent-started-settle:again"),
+      threadId: launcherThreadId,
+    });
+    assert.equal(
+      (yield* projections.getThread(launcherThreadId)).settledReason,
+      "agent_started_complete",
+    );
+
+    yield* orchestrator.dispatch({
+      type: "thread.unsettle",
+      commandId: CommandId.make("agent-started-settle:reopen"),
+      threadId: launcherThreadId,
+      reason: "user",
+    });
+    assert.isNull((yield* projections.getThread(launcherThreadId)).settledReason);
+    yield* orchestrator.dispatch({
+      type: "thread.settle",
+      commandId: CommandId.make("agent-started-settle:by-agent"),
+      threadId: launcherThreadId,
+      settledReason: "agent",
+    });
+    assert.equal((yield* projections.getThread(launcherThreadId)).settledReason, "agent");
   }).pipe(Effect.provide(layerTest)),
 );
 

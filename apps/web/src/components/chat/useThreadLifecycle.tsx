@@ -27,6 +27,7 @@ import {
 import {
   canSnooze,
   effectiveSnoozed,
+  settledReasonLabel,
   snoozeWakeLabel,
   threadWokeAt,
 } from "@t3tools/client-runtime/state/thread-settled";
@@ -661,6 +662,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   // The relative times read the clock; nowMinute re-renders them on the minute.
   const snoozedUntil = activeThreadShell?.snoozedUntil ?? null;
   const settledAt = activeThreadShell?.settledAt ?? null;
+  const settledReason = settledReasonLabel(activeThreadShell?.settledReason);
   // Same rounding as the sidebar's snoozed shelf, so both read the same hour.
   const snoozeWake = snoozedUntil
     ? snoozeWakeLabel(snoozedUntil, { now: `${nowMinute}:00.000Z` })
@@ -682,7 +684,14 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     <ThreadStatusLine
       icon={<CheckCircle2Icon />}
       label={
-        settledAt ? t("Settled {time}", { time: formatRelativeTimeLabel(settledAt) }) : t("Settled")
+        settledAt === null
+          ? (settledReason ?? t("Settled"))
+          : settledReason === null
+            ? t("Settled {time}", { time: formatRelativeTimeLabel(settledAt) })
+            : t("{reason} · {time}", {
+                reason: settledReason,
+                time: formatRelativeTimeLabel(settledAt),
+              })
       }
       clockMinute={nowMinute}
       actionLabel={isUnsettling ? t("Un-settling...") : t("Un-settle")}

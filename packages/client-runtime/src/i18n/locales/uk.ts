@@ -1745,6 +1745,7 @@ const catalog: MessageCatalog = {
     "{reason}\n\nПерехід на бекенд Windows, щоб T3.CodeShip міг відкритися. Увімкніть бекенд WSL знову в розділі «Налаштування > Комп’ютери й доступ», коли дистрибутив WSL буде виправлено.",
   "{reason}\n\nT3.CodeShip will use the Windows backend for this launch and retry WSL the next time the app starts.":
     "{reason}\n\nT3.CodeShip використає бекенд Windows для цього запуску й повторить спробу WSL під час наступного запуску застосунку.",
+  "{reason} · {time}": "{reason} · {time}",
   "{reason} Remove the chip or attach the file again.":
     "{reason} Видаліть мітку або додайте файл ще раз.",
   "{reason} Save the ZIP to open it in another app.":
@@ -11249,8 +11250,15 @@ const catalog: MessageCatalog = {
     other: "Завершено {count} чату",
   },
   "Settled {time}": "Завершено {time}",
+  "Settled after handing back its result": "Завершено після передачі результату",
+  "Settled after no activity": "Завершено через відсутність активності",
+  "Settled by its agent": "Завершено його агентом",
+  "Settled by you": "Завершено вами",
   "Settled chats": "Завершені чати",
   "Settled thread": "Завершений чат",
+  "Settled when its agent-started work finished":
+    "Завершено, коли робота, запущена агентом, закінчилася",
+  "Settled when its pull request closed": "Завершено після закриття пул-реквесту",
   setup: "налаштування",
   Setup: "Налаштування",
   "Setup continues…": "Налаштування триває…",

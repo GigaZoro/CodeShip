@@ -150,6 +150,23 @@ export type OrchestrationV2DelegatedFrom = typeof OrchestrationV2DelegatedFrom.T
 
 /** The chat on this server whose agent launched this one as a separate top-level chat. */
 export const OrchestrationV2LaunchedFrom = Schema.Struct({ threadId: ThreadId });
+
+/** Why the server settled a thread on its own. */
+export const ThreadAutoSettledReason = Schema.Literals([
+  "inactivity",
+  "pull_request",
+  "delivered",
+  "agent_started_complete",
+]);
+export type ThreadAutoSettledReason = typeof ThreadAutoSettledReason.Type;
+
+/** Why a thread settled: the person, its agent, or one of the automatic rules. */
+export const ThreadSettledReason = Schema.Literals([
+  "user",
+  "agent",
+  ...ThreadAutoSettledReason.literals,
+]);
+export type ThreadSettledReason = typeof ThreadSettledReason.Type;
 export type OrchestrationV2LaunchedFrom = typeof OrchestrationV2LaunchedFrom.Type;
 
 export const ReviewAssignmentHandle = Schema.String.check(
@@ -529,6 +546,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   settledAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  /** Absent on threads settled before reasons were recorded. */
+  settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2509,6 +2528,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   archivedAt: Schema.NullOr(Schema.DateTimeUtc),
   settledOverride: Schema.NullOr(Schema.Literals(["settled", "active"])),
   settledAt: Schema.NullOr(Schema.DateTimeUtc),
+  settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -3438,6 +3458,8 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     settledAt: Schema.optional(Schema.DateTimeUtc),
+    /** Absent from clients, where the person settles; the server names its own settles. */
+    settledReason: Schema.optional(Schema.Literals(["user", "agent"])),
   }),
   /** Rejects changes since snapshotAt or any explicit settled override to preserve user actions. */
   Schema.Struct({
@@ -3448,8 +3470,8 @@ export const OrchestrationV2Command = Schema.Union([
     settledAt: Schema.optional(Schema.DateTimeUtc),
     /** A delegated child's settle also rejects once its parent's latest task holds another result. */
     parentResultKey: Schema.optional(Schema.String),
-    /** Settles a chat an agent started, so it also rejects once that chat no longer finished cleanly. */
-    agentStarted: Schema.optional(Schema.Literal(true)),
+    /** `agent_started_complete` also rejects once the chat an agent started no longer finished cleanly. */
+    settledReason: ThreadAutoSettledReason,
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unsettle"),

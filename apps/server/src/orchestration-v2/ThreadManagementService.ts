@@ -1670,6 +1670,7 @@ const make = Effect.gen(function* () {
               type: "thread.settle",
               commandId: CommandId.make(`server:settle-after-run:${run.id}`),
               threadId: input.threadId,
+              settledReason: "agent",
               // Like auto-settles, stamp the completion: clients only silence settles stamped after it.
               ...(run.completedAt === null ? {} : { settledAt: run.completedAt }),
             }
@@ -1711,11 +1712,16 @@ const make = Effect.gen(function* () {
         ? ({ settlesWhenTurnEnds: true } as const)
         : ({ archivesWhenTurnEnds: true } as const);
     }
-    const result = yield* dispatch({
-      type: `thread.${input.action}`,
-      commandId: input.commandId,
-      threadId: input.threadId,
-    });
+    const result = yield* dispatch(
+      input.action === "settle"
+        ? {
+            type: "thread.settle",
+            commandId: input.commandId,
+            threadId: input.threadId,
+            settledReason: "agent",
+          }
+        : { type: "thread.archive", commandId: input.commandId, threadId: input.threadId },
+    );
     return { sequence: result.sequence };
   });
 

@@ -32,6 +32,7 @@ import {
   canSnooze,
   hasQueuedTurnStart,
   QUEUED_TURN_START_GRACE_MS,
+  settledReasonLabel,
 } from "@t3tools/client-runtime/state/thread-settled";
 import { resolveSettledThreadTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import { type EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
@@ -429,6 +430,8 @@ function SidebarThreadTooltip({
     .filter((instanceId) => instanceId !== modelInstanceId)
     .map((instanceId) => providerEntryByInstanceId.get(instanceId)?.displayName ?? instanceId);
   const supportsMultiplePullRequests = useSupportsMultiplePullRequests(thread.environmentId);
+  const settledReason =
+    thread.settledOverride === "settled" ? settledReasonLabel(thread.settledReason) : null;
 
   const renderProjectRow = (hoverMarker?: RowMarkerKind) =>
     projectDisplayName ? (
@@ -690,6 +693,12 @@ function SidebarThreadTooltip({
           ) : null
         }
       >
+        {settledReason ? (
+          <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
+            <CircleCheckIcon aria-hidden className="size-3 shrink-0" />
+            <div className="min-w-0 truncate">{settledReason}</div>
+          </div>
+        ) : null}
         {overflowMarkers.map(renderOverflowMarker)}
         {!overflowMarkers.includes("project") ? renderProjectRow() : null}
         {!overflowMarkers.includes("machine") ? renderMachineRow() : null}
@@ -2004,7 +2013,12 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                         ) : null}
                       </span>
                     ) : (
-                      <span className="text-xs">
+                      <span className="inline-flex items-center gap-1.5 text-xs">
+                        {topStatus?.unseen ? (
+                          <span className={cn("inline-flex", topStatus.className)}>
+                            <ThreadRowStatusContent status={topStatus} iconClassName="size-3" />
+                          </span>
+                        ) : null}
                         <RelativeTimeLabel
                           timestamp={
                             variantAction === "unsettle"

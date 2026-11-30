@@ -573,6 +573,12 @@ its parent has its result, even with these rules turned off. One whose task fail
 interrupted, or that is waiting, queued, working again or still running background work, stays
 active. A settled subagent its parent picks up again returns to the active list.
 
+A settled thread says why it settled: by you, by its agent, after no activity, when its pull
+request closed, after handing back its result, or when its agent-started work finished. On web and
+desktop the reason shows in its hover card and in the thread's status line; on mobile, at the top
+of its long-press menu and in thread details. A settled thread that finished work you have not
+opened keeps its unread dot.
+
 To keep one thread out of the settled shelf no matter how long it sits idle, open its menu,
 choose **Auto-settle behavior**, and pick **Disabled**. The current option is checked. Pick
 **Enabled** to return to the usual rules. Manual settle, snooze, and archive still work while it

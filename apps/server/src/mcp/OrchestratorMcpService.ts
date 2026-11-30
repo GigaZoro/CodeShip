@@ -1379,12 +1379,13 @@ function threadTitle(input: {
 }
 
 function threadSettlement(
-  thread: Pick<OrchestrationV2ThreadShell, "settledOverride" | "settledAt">,
-): Pick<OrchestratorMcpThreadDetail, "settled" | "settledAt"> {
+  thread: Pick<OrchestrationV2ThreadShell, "settledOverride" | "settledAt" | "settledReason">,
+): Pick<OrchestratorMcpThreadDetail, "settled" | "settledAt" | "settledReason"> {
   const settled = thread.settledOverride === "settled";
   return {
     settled,
     settledAt: settled && thread.settledAt !== null ? DateTime.formatIso(thread.settledAt) : null,
+    settledReason: settled ? (thread.settledReason ?? null) : null,
   };
 }
 

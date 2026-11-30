@@ -56,7 +56,7 @@ import {
 import { minuteTick } from "@t3tools/client-runtime/clock";
 import { AuthOrchestrationOperateScope, threadFolderKeyOf } from "@t3tools/contracts";
 import type { SnoozePresetSetting, StatusColors } from "@t3tools/contracts/settings";
-import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
+import { canSnooze, settledReasonLabel } from "@t3tools/client-runtime/state/thread-settled";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useNavigation } from "@react-navigation/native";
@@ -1233,7 +1233,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           }
         : {
             title: thread.title,
-            status: null,
+            status: isUnread && !snoozedRow ? { label: statusText, duration: null } : null,
             lastKnownMachine: null,
             woke: false,
             time:
@@ -1763,6 +1763,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     </View>
   ) : null;
   const holdsWork = threadWaitingOnCount(thread) > 0;
+  const settledReason =
+    thread.settledOverride === "settled" ? settledReasonLabel(thread.settledReason) : null;
   const readOnlyMenuActions: MenuAction[] = [
     ...(holdsWork
       ? [{ id: "show-running-work", title: t("Show running work"), image: "list.bullet" }]
@@ -2327,6 +2329,18 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           {runningChildrenMarker}
           {renderedMarkerKind === "tags" ? tagChips : null}
           {renderedMarkerKind === "queued" ? <QueuedMessageIcon selected={selected} /> : null}
+          {isUnread && !snoozedRow ? (
+            <SymbolView
+              name="circle.fill"
+              size={8}
+              tintColorClassName={
+                selected
+                  ? selectedThreadRowColors.iconTintClassName
+                  : threadStatusToneClasses(DONE_STATUS_LABEL.tone, statusColors).iconTintClassName
+              }
+              type="monochrome"
+            />
+          ) : null}
           <Text
             className={cn(
               "text-sm tabular-nums",
@@ -2349,7 +2363,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   if (!canOperateThread)
     return (
       <View style={rowAppearance.swipeContainerStyle}>
-        <Menu actions={readOnlyMenuActions} onPressAction={handleMenuAction} shouldOpenOnLongPress>
+        <Menu
+          actions={readOnlyMenuActions}
+          onPressAction={handleMenuAction}
+          shouldOpenOnLongPress
+          {...(settledReason === null ? {} : { title: settledReason })}
+        >
           {rowContent(() => {})}
         </Menu>
       </View>
@@ -2416,6 +2435,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             ]}
             onPressAction={handleMenuAction}
             shouldOpenOnLongPress
+            {...(settledReason === null ? {} : { title: settledReason })}
           >
             {rowContent(close)}
           </Menu>

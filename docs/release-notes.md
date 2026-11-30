@@ -1,3 +1,8 @@
+## 2026-11-30 — Settled threads say why they settled
+
+- Each settled thread now records why it settled: by you, by its agent, after no activity, when its pull request closed, after handing back its result, or when its agent-started work finished. Web and desktop show the reason in the row's hover card and the thread's status line; mobile shows it at the top of the row's long-press menu and in thread details. `t3_thread_read` returns it as `settledReason`.
+- A settled thread whose finished work you have not opened keeps its unread dot on the Settled shelf, on web, desktop and mobile.
+
 ## 2026-11-30 — A parent chat shows its running child chats
 
 - A chat whose child chats still work (subagents, chats it launched, run forks and work delegated to a linked machine) now shows **↳ N running** in its sidebar row on web and desktop and in the mobile thread list, so a quiet parent no longer looks finished while its children work.
