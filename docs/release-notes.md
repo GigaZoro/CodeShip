@@ -1,6 +1,6 @@
 ## 2026-11-30 — Windows landings survive a briefly held lock file and git 2.43
 
-- For people who work on T3.CodeShip: on Windows, a landing crashed with `EPERM` when something such as a virus scan held its lock file open at the moment it replaced it. It now retries that replacement for up to 2 seconds. The hook tests no longer expect `git checkout -b` to be refused on a git, such as 2.43, that never tells the hook about a branch switch; the landing still notices the switch.
+- For people who work on T3.CodeShip: on Windows, a landing crashed with `EPERM` when something such as a virus scan held its lock file open at the moment it replaced it. It now retries that replacement for up to 2 seconds. The hook tests no longer expect `git checkout -b` to be refused on a git, such as 2.43, that never tells the hook about a branch switch. A landing now checks the branch as well as the commit, so switching to a new branch at the same commit during its wait stops it with `head-moved` instead of rebasing the wrong branch.
 
 ## 2026-11-30 — A parent chat shows its running child chats
 
