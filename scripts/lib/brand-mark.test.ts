@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - A synchronous repository scan keeps this guard a plain assertion.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
