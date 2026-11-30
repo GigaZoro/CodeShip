@@ -386,6 +386,13 @@ export function WorkingSectionSettings() {
           value={workingShelfEnabled}
           onValueChange={(value) => savePreferences({ workingShelfEnabled: value })}
         />
+      </SettingsSection>
+      <Text className="px-2 text-sm text-foreground-muted">
+        {t(
+          "Fold working and monitoring threads into a Working section. They return to the top of the list when they need you. While this is on, active threads are ordered by time and cannot be moved.",
+        )}
+      </Text>
+      <SettingsSection title={t("Child chats")}>
         <SettingsSwitchRow
           icon="arrow.turn.down.right"
           label={t("Nest child chats")}
@@ -393,11 +400,6 @@ export function WorkingSectionSettings() {
           onValueChange={(value) => savePreferences({ nestChildChats: value })}
         />
       </SettingsSection>
-      <Text className="px-2 text-sm text-foreground-muted">
-        {t(
-          "Fold working and monitoring threads into a Working section. They return to the top of the list when they need you. While this is on, active threads are ordered by time and cannot be moved.",
-        )}
-      </Text>
       <Text className="px-2 text-sm text-foreground-muted">
         {t("List forks and launched chats under the chat they came from. Children start folded.")}
       </Text>

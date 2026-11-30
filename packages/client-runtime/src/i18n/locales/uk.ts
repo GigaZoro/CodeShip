@@ -8050,6 +8050,7 @@ const catalog: MessageCatalog = {
   "Negate {name}": "Заперечити {name}",
   "Negate group": "Заперечити групу",
   "Nest child chats": "Вкладати дочірні чати",
+  "Child chats": "Дочірні чати",
   Network: "Мережа",
   "Network access": "Мережевий доступ",
   "Network error": "Помилка мережі",
