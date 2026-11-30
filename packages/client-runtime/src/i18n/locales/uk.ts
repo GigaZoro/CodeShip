@@ -1520,6 +1520,7 @@ const catalog: MessageCatalog = {
     "{machine} залишає запуски для {other}, де працює інша версія T3.CodeShip. Оновіть T3.CodeShip на обох комп’ютерах.",
   "{machine} left it to {other}, which runs another version of T3.CodeShip: on different versions both could run it. Update T3.CodeShip on both machines.":
     "{machine} залишив його для {other}, де працює інша версія T3.CodeShip: на різних версіях його могли б запустити обидва. Оновіть T3.CodeShip на обох комп’ютерах.",
+  "{machine} offline": "{machine} офлайн",
   "{machine} offline · {count} threads waiting": {
     one: "{machine} офлайн · {count} чат чекає",
     few: "{machine} офлайн · {count} чати чекають",
@@ -7963,6 +7964,11 @@ const catalog: MessageCatalog = {
   "Needs Keychain access to read its cookies.":
     "Потрібен доступ до Keychain, щоб прочитати його cookie.",
   "Needs sign-in": "Потрібен вхід",
+  "Machine offline": "Машина офлайн",
+  "Needs approval": "Потрібне схвалення",
+  "Needs input": "Потрібна відповідь",
+  "Waiting on a machine · offline": "Очікує машину · офлайн",
+  "Waiting on {machine} · offline": "Очікує {machine} · офлайн",
   "Needs you": "Потрібні ви",
   "Needs you ({count})": "Потрібні ви ({count})",
   "Needs you box": "Блок «Потрібні ви»",

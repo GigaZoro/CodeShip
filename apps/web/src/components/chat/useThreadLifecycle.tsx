@@ -641,6 +641,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   const backgroundWorkNow = activeThread
     ? backgroundWorkNowItem({
         threadId: activeThread.id,
+        environmentId,
         tasks: activeBackgroundTasks,
         turnItems,
         subagents,

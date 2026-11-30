@@ -1316,6 +1316,10 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
       /** The owning provider thread's instance, populated in derived pending work. */
       providerInstanceId: Schema.optional(ProviderInstanceId),
       childThreadId: Schema.optional(ThreadId),
+      /** A delegated task running in a linked environment: where, for offline cues. */
+      remoteChild: Schema.optional(
+        Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId, label: Schema.String }),
+      ),
     }),
     Schema.Struct({ ...PendingBackgroundTaskFields, kind: Schema.Literal("command") }),
     Schema.Struct({ ...PendingBackgroundTaskFields, kind: Schema.Literal("monitor") }),

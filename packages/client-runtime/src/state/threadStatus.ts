@@ -147,6 +147,68 @@ export function threadWaitingOnCount(thread: HeldWorkInput): number {
   return (thread.pendingBackgroundTasks ?? []).filter(backgroundTaskHoldsCompletion).length;
 }
 
+export type HeldWorkItemState = "offline" | "needs_approval" | "needs_input" | "failed" | "stalled";
+
+/**
+ * What a held child needs, most blocking first: its machine is unreachable, it asks for an
+ * approval or an answer, it failed, or it went quiet. Null when nothing is wrong with it.
+ */
+export function heldWorkItemState(input: {
+  readonly remoteOffline: boolean;
+  readonly child: ThreadStallInput | null;
+  readonly now: number;
+}): HeldWorkItemState | null {
+  if (input.remoteOffline) return "offline";
+  if (input.child === null) return null;
+  switch (resolveThreadStatus(input.child)) {
+    case "approval":
+      return "needs_approval";
+    case "input":
+      return "needs_input";
+    case "failed":
+      return "failed";
+    default:
+      return isThreadStalled(input.child, input.now) ? "stalled" : null;
+  }
+}
+
+export function heldWorkItemStateLabel(state: HeldWorkItemState, machineLabel?: string): string {
+  switch (state) {
+    case "offline":
+      return machineLabel === undefined || machineLabel.length === 0
+        ? t("Machine offline")
+        : t("{machine} offline", { machine: machineLabel });
+    case "needs_approval":
+      return t("Needs approval");
+    case "needs_input":
+      return t("Needs input");
+    case "failed":
+      return t(THREAD_STATUS_DISPLAY.failed.label);
+    case "stalled":
+      return t(THREAD_STATUS_DISPLAY.stalled.label);
+  }
+}
+
+/**
+ * "Waiting on <machine> · offline" when every listed item runs on one offline machine, else null
+ * so the caller keeps the count headline.
+ */
+export function offlineWorkHeadline(
+  items: ReadonlyArray<{
+    readonly remote: { readonly environmentId: string; readonly label: string } | undefined;
+  }>,
+  isOffline: (environmentId: string) => boolean,
+): string | null {
+  const [first] = items;
+  const remote = first?.remote;
+  if (remote === undefined || !isOffline(remote.environmentId)) return null;
+  const sameMachine = items.every((item) => item.remote?.environmentId === remote.environmentId);
+  if (!sameMachine) return null;
+  return remote.label.length === 0
+    ? t("Waiting on a machine · offline")
+    : t("Waiting on {machine} · offline", { machine: remote.label });
+}
+
 /** A failed run that still holds work. A usage limit is not a failure, as `resolveThreadStatus` says. */
 export function isFailedThreadHoldingWork(
   thread: HeldWorkInput & {

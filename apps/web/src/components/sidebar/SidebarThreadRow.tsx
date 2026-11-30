@@ -91,6 +91,7 @@ import { vcsEnvironment } from "../../state/vcs";
 import { useEnvironmentQuery } from "../../state/query";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { useEnvironmentConnectionSummary } from "../../state/environments";
+import { HeldWorkHeadline, HeldWorkStateText } from "../HeldWorkState";
 import {
   machineAvailability,
   machineAvailabilityLabel,
@@ -297,9 +298,15 @@ function SidebarThreadHeldWork({ thread }: { thread: SidebarThreadSummary }) {
       <CircleDashedIcon aria-hidden className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1 space-y-1">
         <div className="text-foreground/75">
-          {isFailedThreadHoldingWork(thread)
-            ? failedHoldingWorkLabel(count)
-            : threadWaitingLabel(count)}
+          {isFailedThreadHoldingWork(thread) ? (
+            failedHoldingWorkLabel(count)
+          ) : (
+            <HeldWorkHeadline
+              // The hidden overflow may run elsewhere, so only a complete list names one machine.
+              items={preview.overflow === 0 ? preview.items : []}
+              fallback={threadWaitingLabel(count)}
+            />
+          )}
         </div>
         <ul className="space-y-0.5">
           {preview.items.map((item) => (
@@ -308,6 +315,12 @@ function SidebarThreadHeldWork({ thread }: { thread: SidebarThreadSummary }) {
               <span className="shrink-0 text-muted-foreground">
                 {backgroundWorkKindLabel(item.kind)}
               </span>
+              <HeldWorkStateText
+                item={item}
+                environmentId={thread.environmentId}
+                childThreadId={item.childThreadId}
+                className="shrink-0 text-foreground/75"
+              />
             </li>
           ))}
         </ul>

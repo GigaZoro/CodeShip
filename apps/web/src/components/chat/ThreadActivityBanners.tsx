@@ -19,6 +19,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-execution";
 import { childThreadInputsTitle } from "@t3tools/client-runtime/state/threads";
 import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
+import { backgroundTaskHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import * as DateTime from "effect/DateTime";
 import {
@@ -34,6 +35,7 @@ import {
 } from "lucide-react";
 import { Fragment } from "react";
 import { tickTextContent } from "~/lib/tickTextContent";
+import { HeldWorkHeadline, HeldWorkStateText } from "../HeldWorkState";
 import { Button, InlineButton } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { ThreadNotice } from "./threadNoticeSlot.logic";
@@ -185,6 +187,7 @@ export function stalledNowItem(input: {
 /** Background commands and subagents, for the end of the timeline. */
 export function backgroundWorkNowItem(input: {
   readonly threadId: ThreadId;
+  readonly environmentId: EnvironmentId;
   readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
   readonly turnItems: ThreadStructure["turnItems"];
   readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
@@ -233,6 +236,18 @@ export function backgroundWorkNowItem(input: {
       stopTarget: record === undefined ? null : resolveSubagentStopTarget(record),
     };
   });
+  const heldTaskIds = new Set(
+    input.tasks.filter((task) => backgroundTaskHoldsCompletion(task)).map((task) => task.taskId),
+  );
+  const stateText = (row: (typeof rows)[number], className = "ms-1.5 text-muted-foreground") =>
+    heldTaskIds.has(row.task.taskId) ? (
+      <HeldWorkStateText
+        item={row.task}
+        environmentId={input.environmentId}
+        childThreadId={row.childThreadId}
+        className={className}
+      />
+    ) : null;
   const [only] = rows.length === 1 ? rows : [];
   const isCommand = (row: (typeof rows)[number]) => row.task.kind !== "subagent";
   const onlyThreadId = only?.childThreadId;
@@ -246,7 +261,18 @@ export function backgroundWorkNowItem(input: {
           {presentation.waiting
             ? tx("Waiting · {task}", { task: only.label })
             : tx("Running · {task}", { task: only.label })}
+          {stateText(only)}
         </>
+      ) : only ? (
+        <>
+          {presentation.title}
+          {stateText(only)}
+        </>
+      ) : presentation.waiting ? (
+        <HeldWorkHeadline
+          items={presentation.items.filter((item) => heldTaskIds.has(item.taskId))}
+          fallback={presentation.title}
+        />
       ) : (
         presentation.title
       ),
@@ -265,6 +291,7 @@ export function backgroundWorkNowItem(input: {
                     {row.activity}
                   </span>
                 ) : null}
+                {stateText(row)}
               </span>
               {childThreadId === undefined ? null : (
                 <InlineButton

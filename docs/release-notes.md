@@ -1,3 +1,8 @@
+## 2026-11-30 — A waiting chat says why its children are stuck
+
+- Each subagent a waiting chat lists, in the sidebar hover card, the waiting line at the end of the chat and the mobile background work sheet, now says what it needs: Needs approval, Needs input, Failed or Stalled.
+- Work running on a linked machine that is offline reads "<machine> offline", and when all the held work is stuck on one offline machine the chat reads "Waiting on <machine> · offline".
+
 ## 2026-11-30 — Landing docs put one sentence on each line
 
 - Maintainers: the "Landing on main" section of the development guide keeps one sentence per line, so parallel landings that each change a sentence there stop conflicting on the same giant paragraph. The rendered text is unchanged.

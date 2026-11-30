@@ -12,6 +12,7 @@ import {
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
   latestProviderTurnForAttempt,
+  type EnvironmentId,
   type ModelSelection,
   type OrchestrationV2NotificationSource,
   type OrchestrationV2PendingBackgroundTask,
@@ -416,6 +417,10 @@ export interface PendingBackgroundWorkItem {
   readonly kind: BackgroundWorkKind;
   readonly label: string;
   readonly childThreadId: ThreadId | undefined;
+  /** The linked environment a delegated task runs in, for offline cues. */
+  readonly remote:
+    | { readonly environmentId: EnvironmentId; readonly threadId: ThreadId; readonly label: string }
+    | undefined;
   readonly startedAtMs: number | null;
 }
 
@@ -473,6 +478,7 @@ export function presentPendingBackgroundWork(
             ? t(BACKGROUND_WORK_KINDS[task.kind].singular)
             : label,
         childThreadId: task.kind === "subagent" ? task.childThreadId : undefined,
+        remote: task.kind === "subagent" ? task.remoteChild : undefined,
         startedAtMs: task.startedAt === undefined ? null : DateTime.toEpochMillis(task.startedAt),
       };
     })

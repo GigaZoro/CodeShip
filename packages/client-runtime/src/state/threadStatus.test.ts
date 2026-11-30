@@ -4,6 +4,9 @@ import { describe, expect, it } from "vite-plus/test";
 import { isThreadWorking } from "./threadInbox.ts";
 import {
   failedHoldingWorkLabel,
+  heldWorkItemState,
+  heldWorkItemStateLabel,
+  offlineWorkHeadline,
   isFailedThreadHoldingWork,
   isThreadWaitingOnWork,
   matchesThreadListStatus,
@@ -279,5 +282,97 @@ describe("work a parent waits on", () => {
       "Failed · 1 still running",
       "Failed · 2 still running",
     ]);
+  });
+});
+
+describe("what a held child needs", () => {
+  const updatedAt = "2026-03-09T10:00:00.000Z";
+  const now = Date.parse(updatedAt) + 10 * 60_000;
+  const runtime = {
+    activeRunId: null,
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    providerName: "Codex",
+    lastError: null,
+    updatedAt,
+  };
+  const child = {
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    pendingSubagentRequest: null,
+    runtime: { ...runtime, status: "running" as const },
+    latestRun: null,
+    updatedAt,
+    stalledAfterMs: 5 * 60_000,
+  };
+
+  it("names the most blocking need, with an unreachable machine first", () => {
+    const cases = {
+      reachableAndHealthy: heldWorkItemState({
+        remoteOffline: false,
+        child: { ...child, stalledAfterMs: 20 * 60_000 },
+        now,
+      }),
+      noShellKnown: heldWorkItemState({ remoteOffline: false, child: null, now }),
+      offlineMachine: heldWorkItemState({ remoteOffline: true, child: null, now }),
+      offlineBeatsApproval: heldWorkItemState({
+        remoteOffline: true,
+        child: { ...child, hasPendingApprovals: true },
+        now,
+      }),
+      approval: heldWorkItemState({
+        remoteOffline: false,
+        child: { ...child, hasPendingApprovals: true, hasPendingUserInput: true },
+        now,
+      }),
+      subagentApprovalRequest: heldWorkItemState({
+        remoteOffline: false,
+        child: { ...child, pendingSubagentRequest: "approval" },
+        now,
+      }),
+      input: heldWorkItemState({
+        remoteOffline: false,
+        child: { ...child, hasPendingUserInput: true },
+        now,
+      }),
+      failed: heldWorkItemState({
+        remoteOffline: false,
+        child: { ...child, runtime: { ...runtime, status: "failed" as const } },
+        now,
+      }),
+      stalled: heldWorkItemState({ remoteOffline: false, child, now }),
+    };
+    expect(cases).toEqual({
+      reachableAndHealthy: null,
+      noShellKnown: null,
+      offlineMachine: "offline",
+      offlineBeatsApproval: "offline",
+      approval: "needs_approval",
+      subagentApprovalRequest: "needs_approval",
+      input: "needs_input",
+      failed: "failed",
+      stalled: "stalled",
+    });
+  });
+
+  it("says each state in words, naming the offline machine when known", () => {
+    expect(heldWorkItemStateLabel("offline", "Mac mini")).toBe("Mac mini offline");
+    expect(heldWorkItemStateLabel("offline")).toBe("Machine offline");
+    expect(
+      (["needs_approval", "needs_input", "failed", "stalled"] as const).map((state) =>
+        heldWorkItemStateLabel(state),
+      ),
+    ).toEqual(["Needs approval", "Needs input", "Failed", "Stalled"]);
+  });
+
+  it("headlines one offline machine only when every item runs there", () => {
+    const mac = { remote: { environmentId: "env-mac", label: "Mac mini" } };
+    const vps = { remote: { environmentId: "env-vps", label: "VPS" } };
+    const local = { remote: undefined };
+    const macOffline = (id: string) => id === "env-mac";
+    expect(offlineWorkHeadline([mac, mac], macOffline)).toBe("Waiting on Mac mini · offline");
+    expect(offlineWorkHeadline([mac, vps], macOffline)).toBeNull();
+    expect(offlineWorkHeadline([mac, local], macOffline)).toBeNull();
+    expect(offlineWorkHeadline([vps], macOffline)).toBeNull();
+    expect(offlineWorkHeadline([], macOffline)).toBeNull();
   });
 });
