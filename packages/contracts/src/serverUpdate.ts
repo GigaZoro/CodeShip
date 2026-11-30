@@ -99,8 +99,8 @@ export const ServerUpdateReceipt = Schema.Struct({
   runningVersion: TrimmedNonEmptyString,
   handedOffAt: IsoDateTime,
   settledAt: IsoDateTime,
-  /** How long new starts were held before the handoff; null when nothing drained. */
-  drainMs: Schema.NullOr(NonNegativeInt),
+  /** How long new starts were held before the handoff; 0 when nothing drained. */
+  drainMs: NonNegativeInt,
   /** Runs the restart cut, by provider instance. */
   turnsCut: Schema.Record(Schema.String, NonNegativeInt),
   /** `t3_command_run` commands running at the handoff whose end was lost. */
