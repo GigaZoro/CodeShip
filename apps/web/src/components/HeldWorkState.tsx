@@ -64,12 +64,13 @@ function LocalHeldWorkState(
   },
 ) {
   const parentMachine = useEnvironmentConnectionSummary(props.environmentId);
-  const child = useThreadShell(scopeThreadRef(props.environmentId, props.childThreadId));
-  // A child shell read from an unreachable machine is last-known, so its quiet is not a stall.
+  const shell = useThreadShell(scopeThreadRef(props.environmentId, props.childThreadId));
+  // A child shell read from an unreachable machine is last-known, so none of its state is current.
   const parentUnreachable =
     parentMachine !== null &&
     machineShowsLastKnownState(machineAvailability(parentMachine.connectionState));
-  const stalled = useThreadStall(parentUnreachable ? null : child) !== null;
+  const child = parentUnreachable ? null : shell;
+  const stalled = useThreadStall(child) !== null;
   const state = heldWorkItemState({ remoteOffline: false, child, stalled });
   return <StateLabel {...props} label={state === null ? null : heldWorkItemStateLabel(state)} />;
 }
