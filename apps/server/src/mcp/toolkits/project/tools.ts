@@ -18,6 +18,7 @@ import {
   OrchestrationV2DelegatedFrom,
   OrchestrationV2RunStatus,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
+  SpawnScopeKey,
 } from "@t3tools/contracts/orchestrationV2";
 import { RuntimeMode, ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
 import { ProviderOptionSelection } from "@t3tools/contracts/model";
@@ -220,6 +221,10 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
       }),
     ),
     clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+    scopeKey: Schema.optional(SpawnScopeKey).annotate({
+      description:
+        "Names the work, such as a work item id. While an open thread in the project carries this key, you get that thread back instead of a new one. A launch with a key runs in this environment.",
+    }),
     /** Set by a linked environment launching its agent's delegated task here; ignored otherwise. */
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
     /** Set by a linked environment that recorded its delegated task before launching it here; ignored otherwise. */
@@ -249,6 +254,10 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     status: Schema.NullOr(OrchestrationV2RunStatus),
     /** The linked machine a worktree launch that named none was placed on, least loaded. */
     environmentId: Schema.optional(EnvironmentId),
+    existingForScopeKey: Schema.optional(Schema.Literal(true)).annotate({
+      description:
+        "This thread was already open for your `scopeKey`; `message` and `attachments` were not sent. Use `t3_thread_send` to add to it.",
+    }),
   }),
   dependencies: [
     ...shared.dependencies,

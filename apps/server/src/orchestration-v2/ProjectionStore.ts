@@ -512,6 +512,7 @@ export interface ShellSnapshotOptions {
    */
   readonly familyOf?: ThreadId;
   readonly worktreePath?: string;
+  readonly scopeKey?: string;
   readonly threadIds?: ReadonlyArray<ThreadId>;
 }
 
@@ -7585,6 +7586,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         unsettledOnly = false,
         familyOf,
         worktreePath,
+        scopeKey,
         threadIds,
       }: ShellSnapshotOptions = {},
     ) =>
@@ -7817,6 +7819,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               worktreePath === undefined
                 ? sql``
                 : sql` AND json_extract(t.payload_json, '$.worktreePath') = ${worktreePath}`
+            }${
+              scopeKey === undefined
+                ? sql``
+                : sql` AND json_extract(t.payload_json, '$.scopeKey') = ${scopeKey}`
             }${threadIds === undefined ? sql`` : sql` AND t.thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))`}
             ORDER BY t.updated_at ASC, t.thread_id ASC
           `;

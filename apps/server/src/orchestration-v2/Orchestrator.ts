@@ -3903,6 +3903,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {}
         : { launchedFrom: command.launchedFrom }),
       ...(command.repoCapBypass === undefined ? {} : { repoCapBypass: command.repoCapBypass }),
+      ...(command.scopeKey === undefined ? {} : { scopeKey: command.scopeKey }),
       lineage: {
         parentThreadId: null,
         relationshipToParent: null,
@@ -9539,6 +9540,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         model: command.modelSelection.model,
         ...(command.degradedReason === undefined ? {} : { degradedReason: command.degradedReason }),
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
+        ...(command.scopeKey === undefined ? {} : { scopeKey: command.scopeKey }),
         ...(review === undefined ? {} : { review }),
         status: "running",
         result: null,
@@ -9977,6 +9979,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // The child's thread is on the other machine, so its effort and options are kept here.
         modelSelection: command.modelSelection,
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
+        ...(command.scopeKey === undefined ? {} : { scopeKey: command.scopeKey }),
         ...(review === undefined ? {} : { review }),
         status: "running",
         result: null,

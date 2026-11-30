@@ -45,6 +45,8 @@ import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.t
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import { defaultWorktreeStrategy } from "../../../vcs/defaultWorktreeStrategy.ts";
+import { projectWorktreeStatus } from "../../../vcs/projectWorktree.ts";
+import { makeKeyedGate } from "../../../keyedGate.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as DateTime from "effect/DateTime";
 import { withAutoAccount } from "@t3tools/shared/model";
@@ -107,14 +109,13 @@ const assertProjectWorktree = Effect.fn("mcp.assertProjectWorktree")(function* (
   workspaceRoot: string,
   worktreePath: string,
 ) {
-  const git = yield* GitVcsDriver.GitVcsDriver;
-  const fileSystem = yield* FileSystem.FileSystem;
-  const real = (path: string) => fileSystem.realPath(path).pipe(Effect.orElseSucceed(() => path));
-  const worktrees = yield* git.listWorktreePaths(workspaceRoot).pipe(
-    Effect.flatMap((paths) => Effect.forEach(paths, real)),
-    Effect.orElseSucceed((): ReadonlyArray<string> => []),
+  const status = yield* projectWorktreeStatus(
+    yield* GitVcsDriver.GitVcsDriver,
+    yield* FileSystem.FileSystem,
+    workspaceRoot,
+    worktreePath,
   );
-  if (!worktrees.includes(yield* real(worktreePath)))
+  if (status !== "listed")
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
       message:
@@ -367,6 +368,9 @@ const recordLaunchedThread = Effect.fn("mcp.recordLaunchedThread")(function* (
     .pipe(Effect.mapError(dispatchFailure));
 });
 
+/** One launch per scope key at a time, so two at once cannot both find no thread and both start one. */
+const scopedLaunchGate = makeKeyedGate();
+
 const access = Effect.gen(function* () {
   yield* readCaller();
   return yield* Project.ProjectService;
@@ -374,8 +378,8 @@ const access = Effect.gen(function* () {
 export const layer = McpToolAccess.toLayer(ProjectToolkit, {
   t3_thread_launch: McpToolAccess.startsThreads(
     (input) => input,
-    (input, { runtimeMode, interactionMode, linkOrigin }) =>
-      Effect.gen(function* () {
+    (input, { runtimeMode, interactionMode, linkOrigin }) => {
+      const launch = Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const context = yield* readCaller();
         const { caller } = context;
@@ -443,6 +447,37 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             : yield* context.threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
         const limits = { runtimeMode, interactionMode };
         if (launched !== null) yield* checkKeyedLaunchTarget(context, limits, projectId, launched);
+        if (launched === null && input.scopeKey !== undefined) {
+          const open = yield* context.threads
+            .getShellSnapshot({
+              projectId,
+              location: "active",
+              unsettledOnly: true,
+              scopeKey: input.scopeKey,
+            })
+            .pipe(Effect.mapError(unavailable));
+          // A caller gets back only a thread a replay of its own launch could return: started
+          // through the same link, or through none, and within its limits.
+          const visible = yield* Effect.filter(open.threads, (thread) =>
+            thread.linkOrigin?.sessionId !== linkOrigin?.sessionId
+              ? Effect.succeed(false)
+              : assertTargetWithinLimits(limits, thread).pipe(
+                  Effect.as(true),
+                  Effect.orElseSucceed(() => false),
+                ),
+          );
+          const existing = visible.at(-1);
+          if (existing !== undefined)
+            return {
+              threadId: existing.id,
+              link: McpInvocationContext.threadLinkFor(scope, existing.id),
+              projectId: existing.projectId,
+              modelSelection: existing.modelSelection,
+              runId: existing.activeRunId,
+              status: existing.activeRunId === null ? null : (existing.activityRunStatus ?? null),
+              existingForScopeKey: true as const,
+            };
+        }
         const launchedModel = launched?.modelSelection;
         const replaying = launchedModel !== undefined;
         if (!replaying && input.workspaceStrategy?.type === "existing_worktree") {
@@ -650,8 +685,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             message:
               "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
           });
+        // A scoped launch stays here, where the next launch with its key can find it.
         const placement =
-          replaying || delegatedFrom !== undefined
+          replaying || delegatedFrom !== undefined || input.scopeKey !== undefined
             ? undefined
             : yield* placeLaunch({
                 scope,
@@ -792,6 +828,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 : { launchedFrom: { threadId: caller.id } }),
               ...(tags.length === 0 ? {} : { tags }),
               ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
+              ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
             }).pipe(
               Effect.mapError((error) => {
                 if (error._tag === "AttachmentClaimError") {
@@ -858,7 +895,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           runId: run?.id ?? null,
           status: run?.status ?? null,
         };
-      }),
+      });
+      return input.scopeKey === undefined ? launch : scopedLaunchGate(input.scopeKey, launch);
+    },
     // The launched thread carries the caller's link, if it has one.
     "stamped",
   ),

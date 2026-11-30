@@ -648,6 +648,8 @@ const make = Effect.gen(function* () {
           remoteChild: requestedChild,
           completionWake: input.mode === "wait" ? "settled_only" : "always",
           ...(review === undefined ? {} : { review }),
+          // Recorded here only: the remote launch must not match that machine's unrelated threads.
+          ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
         })
         .pipe(
           Effect.catch((cause) =>

@@ -91,6 +91,8 @@ const clientLaunchHarness = (input: {
   /** Where Settings saves a project's model; the legacy project field stays null. */
   readonly overrideModel?: ModelSelection;
   readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
+  /** Launched threads that have since settled, so their scope key is free. */
+  readonly settled?: ReadonlySet<string>;
   readonly onLaunch?: (launch: ThreadLaunch.ThreadLaunchInput) => Effect.Effect<void>;
   readonly client?: Pick<
     McpInvocationContext.McpClientCaller,
@@ -227,6 +229,17 @@ const clientLaunchHarness = (input: {
         const launch = input.launched.find((candidate) => candidate.threadId === threadId);
         return Effect.succeed(launch === undefined ? null : launchShell(launch, "lookup"));
       },
+      getShellSnapshot: (options) =>
+        Effect.succeed({
+          threads: input.launched
+            .filter(
+              (launch) =>
+                options?.scopeKey !== undefined &&
+                launch.scopeKey === options.scopeKey &&
+                !input.settled?.has(launch.threadId ?? launch.commandId),
+            )
+            .map((launch) => launchShell(launch, "lookup")),
+        } as never),
       getThreadRecords: (threadId) =>
         Effect.succeed({
           messages: [
@@ -1033,6 +1046,58 @@ it.effect("a launch retried with the same clientRequestId replays the first one"
     expect(ids[2]).not.toEqual(ids[0]);
     // Without a key every launch is new.
     expect(ids[3]).not.toEqual(ids[4]);
+  }),
+);
+
+it.effect("a launch naming the work of an open thread returns that thread", () =>
+  Effect.gen(function* () {
+    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+    const settled = new Set<string>();
+    const { projectId, dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "auto",
+      launched,
+      settled,
+    });
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+      ),
+    );
+    const launch = (scopeKey: string) =>
+      toolkit
+        .handle("t3_thread_launch", { title: "Fix", projectId, message: "Fix it", scopeKey })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provide(dependencies),
+          Effect.map((replies) => replies.at(-1)?.result as Record<string, unknown>),
+        );
+
+    const first = yield* launch("AB#8019");
+    const again = yield* launch("AB#8019");
+    expect(again).toMatchObject({ threadId: first.threadId, existingForScopeKey: true });
+    expect(first.existingForScopeKey).toBeUndefined();
+    expect(launched).toHaveLength(1);
+    expect(launched[0]?.scopeKey).toBe("AB#8019");
+
+    yield* launch("AB#8020");
+    expect(launched).toHaveLength(2);
+
+    settled.add(String(first.threadId));
+    const fresh = yield* launch("AB#8019");
+    expect(fresh.threadId).not.toBe(first.threadId);
+    expect(launched).toHaveLength(3);
+
+    // A thread another link started is not this caller's to take over.
+    launched.push({
+      ...launched[0]!,
+      threadId: ThreadId.make("thread:linked"),
+      scopeKey: "AB#8021",
+      linkOrigin: { sessionId: "other-link", label: "Other" },
+    } as ThreadLaunch.ThreadLaunchInput);
+    const own = yield* launch("AB#8021");
+    expect(own.threadId).not.toBe("thread:linked");
+    expect(launched).toHaveLength(5);
   }),
 );
 
