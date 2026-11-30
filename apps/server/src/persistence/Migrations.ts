@@ -141,6 +141,7 @@ import Migration0131 from "./Migrations/131_AutoQuotaObservations.ts";
 import Migration0132 from "./Migrations/132_WorkflowParticipantIndex.ts";
 import Migration0133 from "./Migrations/133_AutoQuotaShadow.ts";
 import Migration0134 from "./Migrations/134_AutoQuotaRequestTime.ts";
+import Migration0135 from "./Migrations/135_CommandRunReceipts.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -278,6 +279,7 @@ const migrationEntries = [
   [132, "WorkflowParticipantIndex", Migration0132],
   [133, "AutoQuotaShadow", Migration0133],
   [134, "AutoQuotaRequestTime", Migration0134],
+  [135, "CommandRunReceipts", Migration0135],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

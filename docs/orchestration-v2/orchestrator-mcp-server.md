@@ -476,6 +476,16 @@ background shells stay for work left running, such as dev servers and watchers; 
 lists neither. [Server updates](../internals/server-updates.md) describes how the command
 survives a restart.
 
+### `t3_command_receipts`
+
+Lists a thread's `t3_command_run` commands, newest first (`limit` 1 to 100, default 20; `threadId`
+defaults to the caller's). Each receipt is what the server recorded, never what the agent said: the
+command, its folder, the git checkout and commit that folder had when the command started (read
+before the command runs, so a command that commits or lands still names the commit it ran at; null
+outside git), its status and exit code, and the SHA-256 of the UTF-8 "Last output" its end
+reported. A report that quotes that tail can be checked against the hash. The settle gate reads the
+same receipts through `CommandRunner.receipts`.
+
 ### `create_threads`
 
 Creates between one and twenty ordinary top-level T3 threads:

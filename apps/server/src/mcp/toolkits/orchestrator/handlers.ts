@@ -89,6 +89,20 @@ const handlers = {
         ),
     },
   ),
+  t3_command_receipts: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const threadId = input.threadId ?? scope.thread?.threadId;
+      if (threadId === undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Pass `threadId`: this call comes from no thread.",
+        });
+      }
+      const runner = yield* CommandRunner.CommandRunner;
+      return { receipts: yield* runner.receipts(threadId, input.limit ?? 20) };
+    }),
+  ),
   t3_review_assignment: McpToolAccess.either(
     (input) => input.action === "register",
     McpToolAccess.actsAsCaller(reviewAssignment, {

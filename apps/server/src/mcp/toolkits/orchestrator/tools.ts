@@ -26,6 +26,8 @@ import {
   OrchestratorMcpRequestSecretResult,
   OrchestratorMcpRunCommandInput,
   OrchestratorMcpRunCommandResult,
+  OrchestratorMcpCommandReceiptsInput,
+  OrchestratorMcpCommandReceiptsResult,
   OrchestratorMcpReviewAssignmentInput,
   OrchestratorMcpReviewAssignmentResult,
   OrchestratorMcpFailure,
@@ -172,6 +174,20 @@ const CommandRunTool = Tool.make("t3_command_run", {
   .annotate(Tool.Title, "Run a command")
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
+
+const CommandReceiptsTool = Tool.make("t3_command_receipts", {
+  description:
+    "List a thread's `t3_command_run` receipts, newest first: command, exit code, the commit it ran at and a hash of its last output, as CodeShip recorded them.",
+  parameters: OrchestratorMcpCommandReceiptsInput,
+  success: OrchestratorMcpCommandReceiptsResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, CommandRunner.CommandRunner],
+})
+  .annotate(Tool.Title, "List command receipts")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
 
 const ReviewAssignmentTool = Tool.make("t3_review_assignment", {
   description:
@@ -464,6 +480,7 @@ export const OrchestratorToolkit = Toolkit.make(
   TaskCancelTool,
   WorkflowStopTool,
   CommandRunTool,
+  CommandReceiptsTool,
   ReviewAssignmentTool,
   ScheduleTaskTool,
   ListScheduledTasksTool,
