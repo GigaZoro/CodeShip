@@ -111,6 +111,10 @@
       "types": "./src/chatOrigin.ts",
       "default": "./src/chatOrigin.ts"
     },
+    "./chat-nesting": {
+      "types": "./src/chatNesting.ts",
+      "default": "./src/chatNesting.ts"
+    },
     "./scheduled-task-pins": {
       "types": "./src/scheduledTaskPins.ts",
       "default": "./src/scheduledTaskPins.ts"
