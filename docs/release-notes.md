@@ -1,3 +1,7 @@
+## 2026-11-30 — An agent's turn-end settle or archive survives a server restart
+
+- When an agent settles or archives its own chat during its turn, the request is now saved with the chat. If T3.CodeShip restarts or updates before the turn ends, the chat still settles or archives once the turn completes. Before, the request was lost and the chat stayed active. As before, a failed turn leaves the chat as it was, and so does pinning, snoozing or unsettling the chat, or sending it a new message, before the turn ends.
+
 ## 2026-11-30 — Auto cross-provider coordination across all eligible providers
 
 - Auto mode now delivers its coordination brief to Antigravity and any orchestration-capable provider (not only Claude and Codex), trims long model catalogs fairly across providers under the 4000-byte budget, prefers another eligible provider for generic `role: "review"` delegations with same-provider fallback while preserving explicit, role-configured and skill-effort targets, and prevents review subagents from recursively delegating another review.
