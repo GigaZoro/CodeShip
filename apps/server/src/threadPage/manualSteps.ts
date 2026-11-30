@@ -1,5 +1,10 @@
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { ManualStep, ManualStepKind } from "@t3tools/contracts/manualSteps";
+import {
+  ManualStepReason,
+  type ManualStep,
+  type ManualStepKind,
+} from "@t3tools/contracts/manualSteps";
+import * as Schema from "effect/Schema";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
 
 /** Agents keep each machine's pending list in `Work/Agent Maintenance/Machine inbox/<machine>`. */
@@ -108,19 +113,60 @@ function splitChat(description: string): {
   return { chat: null, rest: description };
 }
 
+type ManualStepClass = Pick<ManualStep, "classKey" | "reason" | "probe" | "blockedBy">;
+
+const CLASS_LINE = /^\s*class:/i;
+const CLASS_FIELDS: Record<string, keyof ManualStepClass> = {
+  class: "classKey",
+  reason: "reason",
+  probe: "probe",
+  "blocked by": "blockedBy",
+};
+const isManualStepReason = Schema.is(ManualStepReason);
+
+/** The machine-inbox filer writes `Class: <key> · Reason: … · Probe: … · Blocked by: AB#…`. */
+function classOf(line: string): ManualStepClass {
+  const found: { -readonly [K in keyof ManualStepClass]: string } = {};
+  for (const part of line.split("·")) {
+    const colon = part.indexOf(":");
+    const field = CLASS_FIELDS[part.slice(0, colon).trim().toLowerCase()];
+    const value = part.slice(colon + 1).trim();
+    if (colon > 0 && field !== undefined && value !== "") found[field] = value;
+  }
+  const { classKey, reason, ...rest } = found;
+  return {
+    ...(classKey === undefined ? {} : { classKey: classKey.toLowerCase() }),
+    ...(isManualStepReason(reason) ? { reason } : {}),
+    ...rest,
+  };
+}
+
+function splitClass(description: string): {
+  readonly stepClass: ManualStepClass;
+  readonly rest: string;
+} {
+  const lines = description.split("\n");
+  const index = lines.findIndex((line) => CLASS_LINE.test(line));
+  return index === -1
+    ? { stepClass: {}, rest: description }
+    : { stepClass: classOf(lines[index]!), rest: lines.toSpliced(index, 1).join("\n") };
+}
+
 /** A step's kind comes from its description's prefix, else its title's; unmarked steps are hands-on. */
 function parseManualStep(input: {
   readonly title: string;
   readonly description: string;
-}): Pick<ManualStep, "kind" | "step" | "title" | "chat"> {
+}): Pick<ManualStep, "kind" | "step" | "title" | "chat"> & ManualStepClass {
   const title = splitPrefix(oneLine(input.title));
-  const { chat, rest } = splitChat(input.description);
+  const { chat, rest: withoutChat } = splitChat(input.description);
+  const { stepClass, rest } = splitClass(withoutChat);
   const description = splitPrefix(oneLine(rest));
   return {
     kind: description.kind ?? title.kind ?? "hands-on",
     step: description.rest || title.rest,
     title: title.rest,
     ...(chat === null ? {} : { chat }),
+    ...stepClass,
   };
 }
 

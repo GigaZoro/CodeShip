@@ -1,16 +1,19 @@
 import {
   manualStepChatHost,
+  manualStepClassDetails,
+  manualStepClassName,
   manualStepsFailureMessage,
   detectedManualStepKey,
   type DetectedManualStepEntry,
   type ManualStepChatHost,
+  type ManualStepClass,
   type ManualStepGroup,
   type ManualStepsView,
 } from "@t3tools/client-runtime/state/manualSteps";
 import { signInWalkEntries } from "@t3tools/client-runtime/state/manualStepsSignIn.logic";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { Link, useSearch } from "@tanstack/react-router";
-import { KeyRoundIcon } from "lucide-react";
+import { ChevronRightIcon, CircleDollarSignIcon, KeyRoundIcon, LayersIcon } from "lucide-react";
 import { lazy, Suspense, useId, useState, type KeyboardEvent, type MouseEvent } from "react";
 
 import { attachSidebarTree } from "../../lib/sidebarTree";
@@ -19,6 +22,7 @@ import { useManualSteps } from "../../state/manualSteps";
 import { searchableSetting } from "../settings/settingsSearch";
 import { detectedStepText, useOpenDetectedStep } from "./detectedManualStep";
 import { Button } from "../ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { RefreshIcon } from "../ui/refresh-icon";
 import { Skeleton } from "../ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -258,16 +262,98 @@ function ManualStepsMachineSection(props: {
   );
 }
 
-/** Every step with its review, grouped by machine. */
+/**
+ * Steps that share a root cause, folded into one item. It opens when the page was opened at one of
+ * its steps, so the step can take focus.
+ */
+function ManualStepClassSection(props: {
+  readonly entry: ManualStepClass;
+  readonly reviewEnvironmentId: EnvironmentId | null;
+  readonly chatHosts: ReadonlyArray<ManualStepChatHost>;
+  readonly selectedThreadId: string | undefined;
+}) {
+  const { entry } = props;
+  const holdsSelected = entry.steps.some((step) => step.threadId === props.selectedThreadId);
+  const [open, setOpen] = useState(holdsSelected);
+  const [seenSelected, setSeenSelected] = useState(props.selectedThreadId);
+  if (seenSelected !== props.selectedThreadId) {
+    setSeenSelected(props.selectedThreadId);
+    if (holdsSelected) setOpen(true);
+  }
+  const money = entry.kind === "needs-you";
+  const Icon = money ? CircleDollarSignIcon : LayersIcon;
+  return (
+    <li className="list-none rounded-2xl border border-border/70 bg-sidebar text-sidebar-foreground">
+      <Collapsible open={open} onOpenChange={setOpen}>
+        <CollapsibleTrigger className="group grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-2 gap-y-1 rounded-2xl p-4 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+          <Icon
+            aria-hidden
+            className={cn(
+              "mt-0.5 size-4 shrink-0",
+              money ? "text-warning-foreground" : "text-muted-foreground",
+            )}
+          />
+          <span className="min-w-0 text-sm font-medium">{manualStepClassName(entry.classKey)}</span>
+          <ChevronRightIcon
+            aria-hidden
+            className="mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform duration-150 group-data-panel-open:rotate-90 motion-reduce:transition-none"
+          />
+          <span className="col-start-2 flex min-w-0 flex-wrap gap-x-2 gap-y-1 text-xs text-muted-foreground">
+            {manualStepClassDetails(entry).map((detail) => (
+              <span key={detail} className="min-w-0 truncate">
+                {detail}
+              </span>
+            ))}
+          </span>
+        </CollapsibleTrigger>
+        <CollapsiblePanel>
+          <ul className="flex flex-col gap-3 px-3 pb-3">
+            {entry.steps.map((step) => (
+              <ManualStepCard
+                key={step.threadId}
+                step={step}
+                reviewEnvironmentId={props.reviewEnvironmentId}
+                chatHost={manualStepChatHost(props, step.machine)}
+                selected={step.threadId === props.selectedThreadId}
+              />
+            ))}
+          </ul>
+        </CollapsiblePanel>
+      </Collapsible>
+    </li>
+  );
+}
+
+/** Every step with its review: those that share a root cause together, the rest by machine. */
 function ManualStepsPageList(props: {
+  readonly classes: ReadonlyArray<ManualStepClass>;
   readonly groups: ReadonlyArray<ManualStepGroup>;
   readonly reviewEnvironmentId: EnvironmentId | null;
   readonly chatHosts: ReadonlyArray<ManualStepChatHost>;
   readonly selectedThreadId: string | undefined;
   readonly onStartSignInWalk: StartSignInWalk;
 }) {
+  const headingId = useId();
   return (
     <div className="flex flex-col gap-4">
+      {props.classes.length > 0 ? (
+        <section aria-labelledby={headingId}>
+          <h2 id={headingId} className="px-1 pb-2 text-xs font-medium text-muted-foreground">
+            {t("Same cause")}
+          </h2>
+          <ul className="flex flex-col gap-3">
+            {props.classes.map((entry) => (
+              <ManualStepClassSection
+                key={entry.classKey}
+                entry={entry}
+                reviewEnvironmentId={props.reviewEnvironmentId}
+                chatHosts={props.chatHosts}
+                selectedThreadId={props.selectedThreadId}
+              />
+            ))}
+          </ul>
+        </section>
+      ) : null}
       {props.groups.map((group) => (
         <ManualStepsMachineSection
           key={group.machine}
@@ -326,6 +412,7 @@ function ManualStepsPageBody(props: { readonly onStartSignInWalk: StartSignInWal
       {view.status === "listed" && view.count > 0 ? (
         <>
           <ManualStepsPageList
+            classes={view.classes}
             groups={view.groups}
             reviewEnvironmentId={view.reviewEnvironmentId}
             chatHosts={view.chatHosts}

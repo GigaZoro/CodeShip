@@ -77,9 +77,10 @@ export function manualStepsBadge(view: ManualStepsView | null): ManualStepsBadge
     return { kind: "failed", reason: view.threadPageIssue };
   }
   if (view?.status !== "listed" || view.count === 0) return { kind: "none" };
+  // A class counts once in `count`, so a money class is one money decision.
   const moneyDecisions = view.groups.reduce(
     (total, group) => total + group.steps.filter((step) => step.kind === "needs-you").length,
-    0,
+    view.classes.filter((entry) => entry.kind === "needs-you").length,
   );
   return { kind: "count", count: view.count, moneyDecisions };
 }

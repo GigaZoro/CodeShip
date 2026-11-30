@@ -136,13 +136,18 @@ describe("sidebar rail counts", () => {
     {
       view: {
         status: "listed",
-        count: 3,
+        count: 5,
         groups: [
           { machine: "Mac", steps: [{ kind: "needs-you" }, { kind: "hands-on" }] },
           { machine: "PC", steps: [{ kind: "hands-on" }] },
         ],
+        // A class is one item to do, so a money class is one decision however many steps it holds.
+        classes: [
+          { kind: "needs-you", steps: [{ kind: "needs-you" }, { kind: "needs-you" }] },
+          { kind: "hands-on", steps: [{ kind: "hands-on" }, { kind: "hands-on" }] },
+        ],
       },
-      expected: { kind: "count", count: 3, moneyDecisions: 1 },
+      expected: { kind: "count", count: 5, moneyDecisions: 2 },
     },
   ])("manualStepsBadge $expected.kind", ({ view, expected }) => {
     expect(manualStepsBadge(view as never)).toEqual(expected);

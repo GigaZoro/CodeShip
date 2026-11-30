@@ -1,11 +1,52 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { limitNotes, selectNotesToRead } from "./manualSteps.ts";
+import { limitNotes, selectManualSteps, selectNotesToRead } from "./manualSteps.ts";
 
 const summary = (id: string, created_at: string, trashed = false) => ({ id, created_at, trashed });
 const note = (createdAt: string, length: number) => ({
   createdAt,
   markdown: "x".repeat(length),
+});
+
+describe("selectManualSteps", () => {
+  const waiting = (id: string, description: string) => ({
+    machine: "Zoro-VPS",
+    threads: [
+      {
+        id,
+        title: `Thread ${id}`,
+        description,
+        status: "waiting",
+        archived: false,
+        trashed: false,
+        last_activity_at: "2026-11-30T10:00:00.000Z",
+      },
+    ],
+  });
+
+  it("reads a step's class line and leaves it out of the step", () => {
+    const [step] = selectManualSteps([
+      waiting(
+        "rotate",
+        "Hands-on: rotate the ADO token\nClass: credential-rotation · Reason: break-glass · Probe: blocked-by-closed · Blocked by: AB#7560\nChat: <t3-thread://v2/vps-env/chat-1>",
+      ),
+    ]);
+    expect(step).toMatchObject({
+      step: "rotate the ADO token",
+      classKey: "credential-rotation",
+      reason: "break-glass",
+      probe: "blocked-by-closed",
+      blockedBy: "AB#7560",
+      chat: { environmentId: "vps-env", threadId: "chat-1" },
+    });
+  });
+
+  it("keeps a class whose reason is not one a person is needed for, without that reason", () => {
+    const [step] = selectManualSteps([
+      waiting("odd", "Hands-on: reboot\nClass: Host-Admin · Reason: convenience"),
+    ]);
+    expect([step?.step, step?.classKey, step?.reason]).toEqual(["reboot", "host-admin", undefined]);
+  });
 });
 
 describe("selectNotesToRead", () => {
