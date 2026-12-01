@@ -13,24 +13,30 @@ export interface NotificationSoundRequest {
   readonly threadIsFocused: boolean;
 }
 
-/** Decides which per-event sounds actually play. Time and focus come from the caller. */
+/**
+ * Decides which per-event sounds actually play. Time and focus come from the caller.
+ * `allows` only checks; `record` spends budget and opens the burst once a sound has started.
+ */
 export function createNotificationSoundGate() {
   let burstStart = Number.NEGATIVE_INFINITY;
   let burstPriority = -1;
   let played: number[] = [];
 
+  const recent = (now: number) =>
+    played.filter((at) => now - at < NOTIFICATION_SOUND_RATE_WINDOW_MS);
+
   return {
-    shouldPlay({ event, now, threadIsFocused }: NotificationSoundRequest): boolean {
+    allows({ event, now, threadIsFocused }: NotificationSoundRequest): boolean {
       if (threadIsFocused) return false;
-      played = played.filter((at) => now - at < NOTIFICATION_SOUND_RATE_WINDOW_MS);
-      if (played.length >= NOTIFICATION_SOUND_MAX_PER_WINDOW) return false;
-      const priority = PRIORITY[event];
+      if (recent(now).length >= NOTIFICATION_SOUND_MAX_PER_WINDOW) return false;
       const inBurst = now - burstStart < NOTIFICATION_SOUND_BURST_MS;
-      if (inBurst && priority <= burstPriority) return false;
-      if (!inBurst) burstStart = now;
-      burstPriority = priority;
+      return !inBurst || PRIORITY[event] > burstPriority;
+    },
+    record(event: NotificationSoundEvent, now: number) {
+      played = recent(now);
+      if (now - burstStart >= NOTIFICATION_SOUND_BURST_MS) burstStart = now;
+      burstPriority = PRIORITY[event];
       played.push(now);
-      return true;
     },
   };
 }

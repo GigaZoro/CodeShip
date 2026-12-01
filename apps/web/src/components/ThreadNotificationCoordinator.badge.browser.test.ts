@@ -79,11 +79,12 @@ vi.mock(import("../hooks/useSettings"), async (original) => ({
   getClientSettings: (() => ({
     notificationMode: state.mode,
     inAppNotificationsEnabled: state.inApp,
+    notificationSounds: { perEvent: false },
   })) as never,
 }));
 vi.mock(import("../threadNotifications"), async (original) => ({
   ...(await original()),
-  playNotificationSound: state.sound,
+  playNotificationEvent: state.sound,
   unlockNotificationAudio: state.unlock,
   setNotificationBadge: state.badge,
 }));
@@ -326,7 +327,12 @@ it("presents completion notifications and sound as soon as the shell completes",
     }),
   );
   expect(TestNotification.sent.map((sent) => sent.title)).toEqual(["Thread completed"]);
-  expect(state.sound).toHaveBeenCalledWith("completion", expect.any(Function));
+  expect(state.sound).toHaveBeenCalledWith({
+    event: "done",
+    shouldPlay: expect.any(Function),
+    sounds: { perEvent: false },
+    threadIsFocused: false,
+  });
 });
 
 it("does not notify a completion while the thread is snoozed", async () => {

@@ -113,7 +113,7 @@ function watchGuideRun(
     };
     const { notificationMode: mode, notificationSounds } = getClientSettings();
     if (hasNotificationSound(mode)) {
-      playNotificationEvent({
+      void playNotificationEvent({
         event: failure === null ? "done" : "failed",
         sounds: notificationSounds,
         threadIsFocused: false,
