@@ -48,6 +48,7 @@ export const DEVICE_SETTINGS_PROFILE_KEYS = [
   "appearanceContrast",
   "motionLevel",
   "identityRail",
+  "machineAccentOverrides",
   "pauseContinuousIndicators",
   "timestampFormat",
   "language",

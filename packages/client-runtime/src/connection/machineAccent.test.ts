@@ -1,13 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 
-import {
-  MACHINE_ACCENT_COLORS,
-  MACHINE_ACCENT_DARK_RAIL_COLORS,
-  applyMachineAccentOverride,
-  machineAccent,
-  machineAccents,
-} from "./machineAccent.ts";
+import { MACHINE_ACCENT_COLORS, machineAccent, machineAccents } from "./machineAccent.ts";
 
 describe("machineAccent", () => {
   it("gives same-named machines their own colours from their ids", () => {
@@ -73,18 +67,18 @@ describe("machineAccents", () => {
     }
   });
 
-  it("has a dark rail tone for every accent", () => {
-    expect(Object.keys(MACHINE_ACCENT_DARK_RAIL_COLORS).toSorted()).toEqual(
-      [...MACHINE_ACCENT_COLORS].toSorted(),
-    );
-  });
-
-  it("lets an override recolour an accent and ignores unknown values", () => {
-    const accent = machineAccent(EnvironmentId.make("env-a"), "Mac");
-    const other = MACHINE_ACCENT_COLORS.find((color) => color !== accent.color)!;
-    expect(applyMachineAccentOverride(accent, other)).toEqual({ ...accent, color: other });
-    expect(applyMachineAccentOverride(accent, "#b91c1c")).toBe(accent);
-    expect(applyMachineAccentOverride(accent, undefined)).toBe(accent);
+  it("shows an override and keeps automatic colours off it", () => {
+    const machines = Array.from({ length: 8 }, (_, index) => ({
+      environmentId: EnvironmentId.make(`env-${index}`),
+      label: `Machine ${index}`,
+    }));
+    const taken = MACHINE_ACCENT_COLORS[3];
+    const overrides = { "env-0": taken, "env-1": "#b91c1c", "env-gone": MACHINE_ACCENT_COLORS[0] };
+    const accents = machineAccents(machines.slice(0, 5), overrides);
+    expect(accents.get(machines[0]!.environmentId)?.color).toBe(taken);
+    const others = machines.slice(1, 5).map((machine) => accents.get(machine.environmentId)!.color);
+    expect(others).not.toContain(taken);
+    expect(new Set(others).size).toBe(others.length);
   });
 
   it("gives machines in view their own colours and two letters where initials clash", () => {

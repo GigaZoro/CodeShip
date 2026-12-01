@@ -1,5 +1,5 @@
 import { threadPreferenceLabels } from "@t3tools/client-runtime/thread-preferences";
-import { IdentityRail } from "../IdentityRail";
+import { IdentityRailMark } from "../IdentityRailMark";
 import type { ThreadColor } from "@t3tools/contracts";
 import {
   failedHoldingWorkLabel,
@@ -1974,6 +1974,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                   multiline
                     ? "flex flex-col justify-center px-2.5 py-1.5"
                     : "flex h-(--sidebar-thread-row-height) items-center gap-2.5 px-2.5",
+                  // Clears the identity rail's forced-colors tag.
+                  !indented && "forced-colors:ps-6",
                   // Lines titles up with the folder name, past its chevron and icon.
                   indented && (props.inMachineFolder && props.inProjectFolder ? "ps-15.5" : "ps-9"),
                   nestingIndentClassName,
@@ -1985,7 +1987,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               />
             }
           >
-            <IdentityRail
+            <IdentityRailMark
               environmentId={thread.environmentId}
               project={props.project}
               placement="row"
@@ -2207,7 +2209,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             />
           }
         >
-          <IdentityRail
+          <IdentityRailMark
             environmentId={thread.environmentId}
             project={props.project}
             placement="row"
@@ -2215,7 +2217,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
           {accessibleTitle}
           <div
             className={cn(
-              "relative z-10 h-(--sidebar-thread-card-height) px-(--sidebar-row-content-inset) py-(--sidebar-content-inset)",
+              "relative z-10 h-(--sidebar-thread-card-height) px-(--sidebar-row-content-inset) py-(--sidebar-content-inset) forced-colors:ps-6",
               metaLineEmpty && "h-auto",
             )}
           >

@@ -1,4 +1,5 @@
 import {
+  decodeDeviceSettingsProfileValue,
   resolveEnvironmentMachineKind,
   type EnvironmentMachineKind,
   type EnvironmentId,
@@ -32,6 +33,14 @@ function mapsEqual<K, V>(left: ReadonlyMap<K, V>, right: ReadonlyMap<K, V>): boo
     }
   }
   return true;
+}
+
+type MachineAccentOverrides = Readonly<Record<string, string>>;
+const NO_MACHINE_ACCENT_OVERRIDES: MachineAccentOverrides = {};
+
+function recordsEqual(left: MachineAccentOverrides, right: MachineAccentOverrides): boolean {
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every((key) => left[key] === right[key]);
 }
 
 function sameConnection(
@@ -72,6 +81,8 @@ export function createEnvironmentPresentationAtoms<E>(input: {
     environmentId: EnvironmentId,
   ) => Atom.Atom<AsyncResult.AsyncResult<SupervisorConnectionState, E>>;
   readonly serverConfigValueAtom: (environmentId: EnvironmentId) => Atom.Atom<ServerConfig | null>;
+  /** Hand-picked machine colours; clients without local settings read them from the shared profile. */
+  readonly machineAccentOverridesAtom?: Atom.Atom<MachineAccentOverrides>;
 }) {
   const presentationAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
@@ -192,13 +203,40 @@ export function createEnvironmentPresentationAtoms<E>(input: {
     return previous !== null && mapsEqual(previous, next) ? previous : next;
   }).pipe(Atom.withLabel("environment-presentations-with-providers"));
 
-  // Accents depend only on ids and labels, so connection changes keep the same map.
+  // The device settings profile reaches every server that follows shared settings, so any one's copy
+  // is the user's; ids order the search so every client reads the same one.
+  const profileMachineAccentOverridesAtom = Atom.make((get): MachineAccentOverrides => {
+    const configs = [...get(serverConfigsAtom)].sort(([left], [right]) =>
+      left < right ? -1 : left > right ? 1 : 0,
+    );
+    let next: MachineAccentOverrides = NO_MACHINE_ACCENT_OVERRIDES;
+    for (const [, config] of configs) {
+      if (config.settings.followSharedSettings !== true) continue;
+      const decoded = decodeDeviceSettingsProfileValue(
+        "machineAccentOverrides",
+        config.settings.deviceSettingsProfile ?? {},
+      );
+      if (
+        Option.isSome(decoded) &&
+        Object.keys(decoded.value as MachineAccentOverrides).length > 0
+      ) {
+        next = decoded.value as MachineAccentOverrides;
+        break;
+      }
+    }
+    const previous = Option.getOrNull(get.self<MachineAccentOverrides>());
+    return previous !== null && recordsEqual(previous, next) ? previous : next;
+  }).pipe(Atom.withLabel("environment-profile-machine-accent-overrides"));
+  const machineAccentOverridesAtom =
+    input.machineAccentOverridesAtom ?? profileMachineAccentOverridesAtom;
+
+  // Accents depend only on ids, labels and overrides, so connection changes keep the same map.
   const machineAccentsAtom = Atom.make((get) => {
     const machines = [...get(presentationsAtom)].map(([environmentId, presentation]) => ({
       environmentId,
       label: presentation.entry.target.label,
     }));
-    const next = machineAccents(machines);
+    const next = machineAccents(machines, get(machineAccentOverridesAtom));
     const previous = Option.getOrNull(get.self<ReadonlyMap<EnvironmentId, MachineAccent>>());
     const same =
       previous !== null &&

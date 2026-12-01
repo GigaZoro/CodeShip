@@ -484,7 +484,7 @@ export function AppearanceSettingsPanel() {
             </Select>
           }
         />
-        {settings.identityRail === "machine" ? <MachineRailColorRows /> : null}
+        <MachineRailColorRows />
         <SettingsRow
           {...searchableSetting("motion")}
           description={t(

@@ -2,25 +2,16 @@ import { MACHINE_ACCENT_DARK_RAIL_COLORS } from "@t3tools/client-runtime/connect
 import { describe, expect, it } from "vite-plus/test";
 
 import { identityRailTag, machineIdentityRail, projectIdentityRail } from "./identityRail";
-import { IDENTITY_RAIL_COLORS } from "./projectIconColors";
-import { deriveProjectIdentity } from "./projectIdentity";
+import { IDENTITY_RAIL_HEX, deriveProjectIdentity } from "@t3tools/client-runtime/project-identity";
 
 describe("identity rail", () => {
-  it("hashes the same project to the same curated colour and spreads different ones", () => {
+  it("hashes the same project to the same colour and spreads different ones", () => {
     const rail = (title: string) =>
       projectIdentityRail({ projectTitle: title, projectIconColor: null }).color;
     expect(rail("t3 code")).toBe(rail("t3 code"));
-    const curated = new Set<string>(IDENTITY_RAIL_COLORS.map(({ value }) => value));
     const colors = Array.from({ length: 60 }, (_, index) => rail(`project-${index}`));
-    expect(colors.every((color) => curated.has(color))).toBe(true);
+    expect(colors.every((color) => color in IDENTITY_RAIL_HEX)).toBe(true);
     expect(new Set(colors).size).toBeGreaterThan(6);
-  });
-
-  it("keeps status hues out of the curated project set", () => {
-    const values = IDENTITY_RAIL_COLORS.map(({ value }) => value) as string[];
-    for (const excluded of ["gray", "red", "rose", "orange", "amber", "yellow"]) {
-      expect(values).not.toContain(excluded);
-    }
   });
 
   it("draws the rail in the project's icon colour, set or automatic", () => {

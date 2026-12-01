@@ -7,7 +7,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
  */
 export const MACHINE_ACCENT_COLORS = [
   "#be185d",
-  "#13861d",
+  "#13831c",
   "#4d7c0f",
   "#047857",
   "#0369a1",
@@ -18,14 +18,14 @@ export const MACHINE_ACCENT_COLORS = [
 
 /** The light-appearance rail is the badge colour itself; dark backgrounds need these lighter tones. */
 export const MACHINE_ACCENT_DARK_RAIL_COLORS = {
-  "#be185d": "#f472b6",
-  "#13861d": "#52e05e",
+  "#be185d": "#f579ba",
+  "#13831c": "#52e05e",
   "#4d7c0f": "#a3e635",
   "#047857": "#34d399",
   "#0369a1": "#38bdf8",
-  "#4338ca": "#818cf8",
+  "#4338ca": "#939cf9",
   "#86198f": "#e879f9",
-  "#475569": "#94a3b8",
+  "#475569": "#95a4b9",
 } as const satisfies Record<(typeof MACHINE_ACCENT_COLORS)[number], string>;
 
 export interface MachineAccent {
@@ -59,13 +59,11 @@ function twoLetterInitial(label: string): string {
   return `${[...first][0]}${second}`.toLocaleUpperCase();
 }
 
-/** A stored override wins when it names one of the accent colours; anything else is ignored. */
-export function applyMachineAccentOverride(
-  accent: MachineAccent,
+/** The accent colour a stored override names, or undefined for anything else. */
+export function machineAccentOverrideColor(
   override: string | undefined,
-): MachineAccent {
-  const color = MACHINE_ACCENT_COLORS.find((candidate) => candidate === override);
-  return color === undefined ? accent : { ...accent, color };
+): MachineAccent["color"] | undefined {
+  return MACHINE_ACCENT_COLORS.find((candidate) => candidate === override);
 }
 
 /**
@@ -80,12 +78,14 @@ export function machineAccent(environmentId: EnvironmentId, label: string): Mach
 }
 
 /**
- * Accents for the machines a client knows, apart from each other: each keeps its own colour
- * unless an earlier machine (by id) has it, then takes the next free one, and machines whose
- * initials clash show two letters. With more machines than colours, colours repeat.
+ * Accents for the machines a client knows, apart from each other: a machine with a valid override
+ * shows it, and the rest each keep their own colour unless an override or an earlier machine (by
+ * id) has it, then take the next free one. Machines whose initials clash show two letters. With
+ * more machines than colours, colours repeat.
  */
 export function machineAccents(
   machines: ReadonlyArray<{ readonly environmentId: EnvironmentId; readonly label: string }>,
+  overrides: Readonly<Record<string, string>> = {},
 ): ReadonlyMap<EnvironmentId, MachineAccent> {
   const sorted = [...machines].sort((left, right) =>
     left.environmentId < right.environmentId
@@ -100,16 +100,27 @@ export function machineAccents(
     initialCounts.set(initial, (initialCounts.get(initial) ?? 0) + 1);
   }
   const taken = new Set<number>();
+  const overridden = new Map<EnvironmentId, MachineAccent["color"]>();
+  for (const { environmentId } of sorted) {
+    const color = machineAccentOverrideColor(overrides[environmentId]);
+    if (color === undefined) continue;
+    overridden.set(environmentId, color);
+    taken.add(MACHINE_ACCENT_COLORS.indexOf(color));
+  }
   const accents = new Map<EnvironmentId, MachineAccent>();
   for (const { environmentId, label } of sorted) {
-    let slot = hashEnvironmentId(environmentId) % MACHINE_ACCENT_COLORS.length;
-    if (taken.size < MACHINE_ACCENT_COLORS.length) {
-      while (taken.has(slot)) slot = (slot + 1) % MACHINE_ACCENT_COLORS.length;
-      taken.add(slot);
+    let color = overridden.get(environmentId);
+    if (color === undefined) {
+      let slot = hashEnvironmentId(environmentId) % MACHINE_ACCENT_COLORS.length;
+      if (taken.size < MACHINE_ACCENT_COLORS.length) {
+        while (taken.has(slot)) slot = (slot + 1) % MACHINE_ACCENT_COLORS.length;
+        taken.add(slot);
+      }
+      color = MACHINE_ACCENT_COLORS[slot]!;
     }
     const initial = initialOf(label);
     accents.set(environmentId, {
-      color: MACHINE_ACCENT_COLORS[slot]!,
+      color,
       initial: (initialCounts.get(initial) ?? 0) > 1 ? twoLetterInitial(label) : initial,
     });
   }

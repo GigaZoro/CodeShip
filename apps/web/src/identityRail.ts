@@ -4,10 +4,13 @@ import {
   type MachineAccent,
 } from "@t3tools/client-runtime/connection";
 
-import { identityRailColorOf, identityRailHex } from "./projectIconColors";
-import { deriveProjectIdentity } from "./projectIdentity";
+import {
+  deriveProjectIdentity,
+  identityRailColorOf,
+  identityRailHex,
+} from "@t3tools/client-runtime/project-identity";
 
-export interface IdentityRailMark {
+export interface IdentityRailColors {
   readonly color: string;
   readonly light: string;
   readonly dark: string;
@@ -26,7 +29,7 @@ export function identityRailTag(name: string): string {
 }
 
 /** The machine's rail is its badge colour, so one machine never shows two colours. */
-export function machineIdentityRail(accent: MachineAccent): IdentityRailMark {
+export function machineIdentityRail(accent: MachineAccent): IdentityRailColors {
   return {
     color: accent.color,
     light: accent.color,
@@ -38,7 +41,7 @@ export function machineIdentityRail(accent: MachineAccent): IdentityRailMark {
 export function projectIdentityRail(input: {
   readonly projectTitle: string;
   readonly projectIconColor: ProjectIconColor | null;
-}): IdentityRailMark {
+}): IdentityRailColors {
   const color = identityRailColorOf(
     input.projectIconColor ?? deriveProjectIdentity(input.projectTitle).color,
   );

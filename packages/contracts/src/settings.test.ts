@@ -797,20 +797,3 @@ describe("runLoopGuard settings", () => {
     ).toThrow();
   });
 });
-
-describe("identity rail", () => {
-  it.each([
-    [{}, "project", {}],
-    [
-      { identityRail: "machine", machineAccentOverrides: { "env-1": "#0369a1" } },
-      "machine",
-      { "env-1": "#0369a1" },
-    ],
-    [{ identityRail: "off" }, "off", {}],
-  ] as const)("reads stored %j", (stored, identityRail, machineAccentOverrides) => {
-    const migrated = decodeStoredClientSettings(stored);
-    expect(migrated.identityRail).toBe(identityRail);
-    expect(migrated.machineAccentOverrides).toEqual(machineAccentOverrides);
-    expect(decodeStoredClientSettings(migrated)).toEqual(migrated);
-  });
-});

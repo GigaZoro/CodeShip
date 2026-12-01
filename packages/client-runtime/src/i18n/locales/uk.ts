@@ -3498,7 +3498,6 @@ const catalog: MessageCatalog = {
     "Перевірки: {checks}; автоматичне встановлення: {install}.",
   "Checks: {status}": "Перевірки: {status}",
   "child chat nesting": "вкладення дочірніх чатів",
-  "Child chats": "Дочірні чати",
   "Child process {name}": "Дочірній процес {name}",
   "Child Processes": "Дочірні процеси",
   "Choice label": "Мітка варіанта",
@@ -7664,6 +7663,8 @@ const catalog: MessageCatalog = {
   Machine: "Комп’ютер",
   "Machine folders still list a project under each machine it is on. This decides how it shows in filters and the project picker.":
     "Папки комп’ютерів, як і раніше, показують проєкт під кожним комп’ютером, де він є. Це визначає, як він відображається у фільтрах і виборі проєкту.",
+  "machine colors": "кольори комп’ютерів",
+  "Machine colors": "Кольори комп’ютерів",
   "Machine load": "Навантаження машини",
   "Machine not in this app": "Комп’ютера немає в цьому застосунку",
   "Machine offline": "Машина офлайн",
@@ -8066,6 +8067,7 @@ const catalog: MessageCatalog = {
   "Negate {name}": "Заперечити {name}",
   "Negate group": "Заперечити групу",
   "Nest child chats": "Вкладати дочірні чати",
+  "Child chats": "Дочірні чати",
   Network: "Мережа",
   "Network access": "Мережевий доступ",
   "Network error": "Помилка мережі",
@@ -12671,6 +12673,8 @@ const catalog: MessageCatalog = {
   "The clone started, but its project did not appear.":
     "Клонування почалося, але проєкт не з’явився.",
   "the Codex CLI": "Codex CLI",
+  "The color of each machine's badge and identity rail. Automatic picks one that no other machine uses.":
+    "Колір значка й смуги ідентичності кожного комп’ютера. «Автоматично» вибирає колір, який не використовує жоден інший комп’ютер.",
   "The color scheme pages are told to prefer. System follows your OS setting.":
     "Кольорова схема, якій сторінкам радять віддавати перевагу. «Як у системі» відповідає налаштуванню вашої ОС.",
   "The command and its arguments. It runs on the machine {provider} runs on.":
