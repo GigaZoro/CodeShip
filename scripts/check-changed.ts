@@ -100,6 +100,12 @@ import {
   parseModifiedRegularFiles,
 } from "./lib/erased-type-edit.ts";
 import {
+  PACKAGE_IMPORT,
+  RELATIVE_REFERENCE,
+  importResolver,
+  type ImportedPackage,
+} from "./lib/import-targets.ts";
+import {
   ensureSqliteHeader,
   isSqliteBusy,
   isSqliteNotADb,
@@ -1186,36 +1192,15 @@ const isTestSupport = (file: string) => {
       parts.slice(0, -1).some((part) => SUPPORT_DIR.test(part)))
   );
 };
-// Relative paths in any string count, so `new URL("./x.ndjson", import.meta.url)` reaches data files.
 // Tests that enumerate inputs at runtime can declare relative path patterns.
 const TEST_INPUT = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;
-const RELATIVE_REFERENCE = /["'`](\.\.?\/[^"'`\s$]+)["'`]/g;
 // Preceding token for module specifiers (`from`, `import`, `import(`, `require(`, `vi.mock(`);
 // omits `require.resolve(` so path-reading helpers stay classified as source readers.
 const MODULE_SPECIFIER_PREFIX =
   /(?:\b(?:from|import)|(?:^|[^\w$])(?:import|require|vi\.(?:mock|unmock|doMock|importActual|importMock))\s*\()\s*$/;
-const PACKAGE_IMPORT = /\b(?:from|import|import\s*\(|vi\.mock\()\s*["']([^"'./][^"']*)["']/g;
 const RE_EXPORT =
   /export\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s+["'][^"']+["'];?/g;
 const COMMENT = /\/\*[\s\S]*?\*\/|\/\/[^\n]*/g;
-const SOURCE_SUFFIXES = ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", "/index.ts"];
-
-const exportTarget = (exports: unknown, subpath: string) => {
-  const entry =
-    typeof exports === "object" && exports !== null
-      ? Reflect.get(exports, subpath)
-      : subpath === "."
-        ? exports
-        : undefined;
-  const target =
-    typeof entry === "object" && entry !== null
-      ? (Reflect.get(entry, "import") ??
-        Reflect.get(entry, "default") ??
-        Reflect.get(entry, "types"))
-      : entry;
-  return typeof target === "string" ? target : undefined;
-};
-
 /**
  * Tests reaching changed files directly, via test-support, or beside importing production files.
  * Barrel-only re-exports select nothing; provably erased type-only edits skip runtime fan-out
@@ -1224,41 +1209,13 @@ const exportTarget = (exports: unknown, subpath: string) => {
 export const testsReaching = (input: {
   readonly changed: ReadonlyArray<string>;
   readonly files: ReadonlySet<string>;
-  readonly packages: ReadonlyArray<{
-    readonly name: string;
-    readonly dir: string;
-    readonly exports: unknown;
-  }>;
+  readonly packages: ReadonlyArray<ImportedPackage>;
   readonly read: (file: string) => string;
   readonly erased?: ReadonlySet<string>;
 }) => {
   const erased = input.erased ?? new Set<string>();
   const erasedChanged = input.changed.filter((file) => erased.has(file));
-  const byKey = Map.groupBy(input.files, nameKey);
-  // A disk that ignores case and Unicode form opens a file an import spells otherwise than Git, so
-  // an import reaches every file it can open up to the first that Git spells as the import does.
-  const resolvePath = (base: string) => {
-    const normalized = NodePath.posix.normalize(base);
-    const targets: Array<string> = [];
-    for (const candidate of [
-      ...SOURCE_SUFFIXES.map((suffix) => normalized + suffix),
-      normalized.replace(/\.([cm]?)js$/, ".$1ts"),
-    ]) {
-      targets.push(...(byKey.get(nameKey(candidate)) ?? []));
-      if (input.files.has(candidate)) break;
-    }
-    return targets;
-  };
-  const byLongestName = input.packages.toSorted((a, b) => b.name.length - a.name.length);
-  const resolvePackage = (specifier: string) => {
-    const pkg = byLongestName.find(
-      ({ name }) => specifier === name || specifier.startsWith(`${name}/`),
-    );
-    if (pkg === undefined) return [];
-    const subpath = `.${specifier.slice(pkg.name.length)}`;
-    const target = exportTarget(pkg.exports, subpath) ?? subpath;
-    return resolvePath(NodePath.posix.join(pkg.dir, target));
-  };
+  const { resolvePath, resolvePackage } = importResolver(input);
 
   const tests = new Set<string>();
   const argumentGuard = "scripts/command-arguments.test.ts";

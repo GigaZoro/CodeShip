@@ -384,6 +384,13 @@ Until every machine lands with this version, a waiter on an older one, which goe
 A lander also records the turn it takes in its clone's Git folder, so on Linux a waiter in a worktree of that clone takes over a lease whose lander has exited in the same kernel boot and PID namespace with no push to main in flight, without waiting for it to lapse.
 `node .github/scripts/landing-turn.cjs holder` prints the current lease and, when a worktree of this clone took it, the checkout and process that hold it.
 
+The weekly [upstream sync](../../automations/upstream-sync.md) goes before other landers on the files it resolves, since every change to them on main is another merge for it.
+While it has files to resolve, it holds a sync lease at `refs/heads/landing-lease/sync` on origin: its tranche's upstream commit, those files and the ones that import them directly, and an expiry 90 minutes after its last renewal.
+While that lease is live, `land` and `.vite-hooks/pre-push` refuse a push to `main` that changes a leased path, or every push when the lease sets `block_all`, naming the expiry; other pushes land.
+A push that holds the lease's upstream commit, the sync's own or any made on top of it once landed, passes.
+The sync releases the lease when it lands or holds, and one it stops renewing blocks nothing once it expires, so nobody removes it by hand.
+`git fetch origin refs/heads/landing-lease/sync && git show -s --format=%B FETCH_HEAD` prints it.
+
 A call to origin that runs past its limit, and the checks of a lost turn, end with every process they started: on macOS and Linux each runs in a process group of its own, which also ends when the lander dies, and on Windows the shared tree walk ends it.
 The queue drops entries that stop refreshing, and a waiting lander gives up only once neither the queue nor the lease has moved for longer than a whole turn.
 Origin is public, so a lease and a queue entry name their machine by the first 12 hex digits of the SHA-256 of its host name; `node -e 'console.log(require("node:crypto").createHash("sha256").update(require("node:os").hostname()).digest("hex").slice(0,12))'` prints this machine's.

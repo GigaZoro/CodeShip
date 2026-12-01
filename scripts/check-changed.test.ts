@@ -3687,6 +3687,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/lib/run-cached-test-group.ts",
     "scripts/lib/staged-test-cache.ts",
     "scripts/lib/erased-type-edit.ts",
+    "scripts/lib/import-targets.ts",
     ".github/scripts/ci-changes.cjs",
     ".github/scripts/check-node-runtime.cjs",
     ".github/scripts/check-changed-receipt.cjs",
