@@ -408,7 +408,9 @@ Pass `--local` to force local landing when `T3_LANDING_REMOTE_HOST` or `t3.landi
 After running the same local worktree cleanliness checks first, the lander probes every remaining candidate host concurrently over batch-mode SSH, checks that its checkout matches this repository's `origin`, and picks the reachable host with the lowest normalized 1-minute load (`load1 / cpus`, preferring known load and preserving list order on ties).
 If no candidate host is reachable or ready, it logs why and falls back cleanly to local landing.
 Once a host is selected, it pushes `HEAD` to a unique staging ref under `refs/heads/landing-staging/`, runs `landing-turn.cjs land --local` (with `--finalize` forwarded and `T3_LANDING_REMOTE_HOST` / `T3_LANDING_REMOTE_DIR` cleared so remote git config can never recurse) in a temporary remote git worktree without touching the remote host's main checkout, always removes both the temporary worktree and the staging ref on `origin`, and syncs the local branch to the landed commit if the local worktree stayed clean and at the original commit.
-Once remote execution has started, a remote check failure, conflict, or mid-run SSH disconnect never falls back to local landing so two landers cannot race on the same change.
+The remote landing runs detached on the host, in its own session with its log and result in `${TMPDIR:-/tmp}/t3-remote-land-<run id>/`, so a dropped SSH session, as when a Mac sleeps with its lid closed, does not stop it: the lander reattaches from where its log left off until the host has been unreachable for 30 minutes of time awake, and records how often in `remoteReattaches`.
+Stopping the lander stops the remote run; a run folder is removed by the next remote landing a day after it ended.
+Once remote execution has started, a remote check failure, conflict, or SSH session it could not reattach to (`remote-disconnected`, which may still land on the host) never falls back to local landing so two landers cannot race on the same change.
 
 ## Desktop artifacts
 

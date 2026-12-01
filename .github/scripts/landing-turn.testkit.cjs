@@ -1,5 +1,5 @@
 // What the landing-turn.*.test.cjs files share. Requiring it also clears git's environment.
-const { execFileSync, spawnSync } = require("node:child_process");
+const { execFileSync, spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
@@ -482,8 +482,33 @@ function checkoutFixture() {
   return { root, origin, git, clone, commit, dir, first, second, listed, poolFolder };
 }
 
+/** Runs `command` with `sh -c` as an SSH session to a simulated host would, resolving to the shape `runSshCommand` returns. */
+function runShell(command, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("sh", ["-c", command], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdout = [];
+    const stderr = [];
+    child.stdout.on("data", (chunk) => stdout.push(chunk));
+    child.stderr.on("data", (chunk) => stderr.push(chunk));
+    child.on("error", reject);
+    child.on("close", (code, signal) =>
+      resolve({
+        code,
+        signal,
+        stopped: false,
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: Buffer.concat(stderr).toString("utf8"),
+      }),
+    );
+  });
+}
+
 module.exports = {
   checkoutFixture,
+  runShell,
   foreignGit,
   gitReportsSymrefUpdates,
   QUEUE_PREFIX,

@@ -29,7 +29,7 @@ const {
     validateRemoteHost,
   },
 } = require("./landing-turn.cjs");
-const { copyLanderScripts, running, setup } = require("./landing-turn.testkit.cjs");
+const { copyLanderScripts, runShell, setup } = require("./landing-turn.testkit.cjs");
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- plain CommonJS node:test script
 const POSIX_ONLY = { skip: process.platform === "win32" };
@@ -44,26 +44,31 @@ function recordsOf(lander) {
     .map((line) => JSON.parse(line));
 }
 
-function runShell(command, env) {
+/** Runs `command` like an SSH session that drops once the remote side writes output: its process group is hung up. */
+function runShellUntilDisconnect(command, env) {
   return new Promise((resolve, reject) => {
     const child = spawn("sh", ["-c", command], {
       env,
+      detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const stdout = [];
-    const stderr = [];
-    child.stdout.on("data", (chunk) => stdout.push(chunk));
-    child.stderr.on("data", (chunk) => stderr.push(chunk));
+    let dropped = false;
     child.on("error", reject);
-    child.on("close", (code, signal) =>
-      resolve({
-        code,
-        signal,
-        stopped: false,
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: Buffer.concat(stderr).toString("utf8"),
-      }),
-    );
+    const drop = () => {
+      if (dropped) return;
+      dropped = true;
+      // oxlint-disable-next-line t3code/no-raw-process-group-signal -- standalone CommonJS test; the detached leader has not exited
+      process.kill(-child.pid, "SIGHUP");
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolve({ code: 255, signal: null, stopped: false, stdout: "", stderr: "" });
+    };
+    child.stdout.on("data", drop);
+    child.stderr.on("data", drop);
+    child.on("close", (code, signal) => {
+      if (dropped) return;
+      reject(new Error(`session ended before it dropped (code ${code}, signal ${signal})`));
+    });
   });
 }
 
@@ -876,17 +881,28 @@ test(
       const logs = [];
       t.mock.method(console, "log", (line) => logs.push(String(line)));
 
+      // The first session drops as soon as the remote landing writes its first log line, as when a Mac sleeps with
+      // its lid closed: the landing must keep running on the host, and the next session must reattach to it.
+      let landSessions = 0;
       const exitCode = await main(
         ["land", "--remote", "sim-linux", "--finalize", finalizeCommand],
         {
           cwd: local,
+          remoteReattachWait: async () => {},
           execSsh: async ({ host, remoteCommand }) => {
             assert.equal(host, "sim-linux");
-            return runShell(remoteCommand, remoteEnv);
+            if (!remoteCommand.includes(STAGING_REF_PREFIX) && landSessions === 0) {
+              return runShell(remoteCommand, remoteEnv);
+            }
+            landSessions += 1;
+            return landSessions === 1
+              ? runShellUntilDisconnect(remoteCommand, remoteEnv)
+              : runShell(remoteCommand, remoteEnv);
           },
         },
       );
 
+      assert.ok(landSessions >= 2);
       assert.equal(exitCode, 0);
       const output = JSON.parse(logs.at(-1));
       assert.equal(output.status, "landed");
@@ -1290,149 +1306,3 @@ test("AB#7668: fail-closed remote stdout parsing rejects missing commit, SSH exi
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
-test(
-  "AB#7668: POSIX SIGTERM during landRemote stops SSH child and deletes staging ref; remote shell forwards SIGTERM to background child",
-  POSIX_ONLY,
-  async () => {
-    const { root, origin, git, clone, commit } = setup();
-    try {
-      // Part 1: Local SIGTERM during landRemote stops SSH child and deletes refs/heads/landing-staging/<id>.
-      const local = clone("sigterm-local");
-      commit(local, "work.txt");
-      const fakeBin = path.join(root, "fake-bin");
-      const sshPidFile = path.join(root, "ssh-pids.txt");
-      fs.mkdirSync(fakeBin, { recursive: true });
-      const fakeSsh = path.join(fakeBin, "ssh");
-      fs.writeFileSync(
-        fakeSsh,
-        [
-          "#!/bin/sh",
-          'case "$*" in',
-          '  *"exec node -e"*)',
-          '    printf \'%s\\n\' \'{"ok":true,"dir":"/tmp/fake","load1":0.1,"cpus":4}\'',
-          "    exit 0",
-          "    ;;",
-          "esac",
-          '"$NODE_BIN" -e \'require("node:net").createServer().listen(0, "127.0.0.1")\' &',
-          "WAIT_PID=$!",
-          'printf "%s %s\\n" "$$" "$WAIT_PID" > "$SSH_PID_FILE"',
-          'printf "SSH_LAND_READY\\n"',
-          'wait "$WAIT_PID"',
-          "",
-        ].join("\n"),
-        { mode: 0o755 },
-      );
-
-      let sawStagingRefBeforeSigterm = false;
-      const localChild = spawn(
-        process.execPath,
-        [path.join(__dirname, "landing-turn.cjs"), "land", "--remote", "fake-box"],
-        {
-          cwd: local,
-          env: {
-            ...process.env,
-            PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
-            SSH_PID_FILE: sshPidFile,
-            NODE_BIN: process.execPath,
-          },
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
-      let stderrBuf = "";
-      let sentSigterm = false;
-      const localExit = await new Promise((resolve, reject) => {
-        localChild.on("error", reject);
-        localChild.stderr.on("data", (chunk) => {
-          stderrBuf += chunk.toString("utf8");
-          if (!sentSigterm && stderrBuf.includes("SSH_LAND_READY")) {
-            sentSigterm = true;
-            sawStagingRefBeforeSigterm = git(origin, "for-each-ref", STAGING_REF_PREFIX).length > 0;
-            localChild.kill("SIGTERM");
-          }
-        });
-        localChild.on("close", (code, signal) => resolve({ code, signal }));
-      });
-
-      assert.equal(sentSigterm, true);
-      assert.equal(sawStagingRefBeforeSigterm, true);
-      assert.equal(localExit.signal, "SIGTERM");
-      const [sshPid, waitPid] = fs.readFileSync(sshPidFile, "utf8").trim().split(/\s+/).map(Number);
-      assert.ok(Number.isInteger(sshPid) && sshPid > 0);
-      assert.ok(Number.isInteger(waitPid) && waitPid > 0);
-      assert.equal(running(sshPid), false);
-      assert.equal(running(waitPid), false);
-      assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
-
-      // Part 2: Remote buildRemoteLandCommand forwards SIGTERM to background node child and cleans up temp worktree.
-      const remoteSeed = clone("remote-sigterm-seed");
-      const stubDir = path.join(remoteSeed, ".github", "scripts");
-      fs.mkdirSync(stubDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(stubDir, "landing-turn.cjs"),
-        [
-          'const fs = require("node:fs");',
-          'const net = require("node:net");',
-          'process.on("SIGTERM", () => {',
-          '  fs.writeFileSync(process.env.REMOTE_CHILD_STOPPED, "term");',
-          "  process.exit(143);",
-          "});",
-          'const server = net.createServer().listen(0, "127.0.0.1", () => {',
-          '  process.stdout.write("REMOTE_CHILD_READY\\n");',
-          "});",
-          "void server;",
-          "",
-        ].join("\n"),
-      );
-      git(remoteSeed, "add", ".");
-      git(remoteSeed, "commit", "-qm", "add remote sigterm stub");
-      const stubTip = git(remoteSeed, "rev-parse", "HEAD");
-      const stagingRef = `${STAGING_REF_PREFIX}sigterm-remote`;
-      git(remoteSeed, "push", "-q", "origin", `${stubTip}:${stagingRef}`);
-
-      const remoteCheckout = clone("remote-sigterm-checkout");
-      const remoteTmp = path.join(root, "remote-sigterm-tmp");
-      fs.mkdirSync(remoteTmp, { recursive: true });
-      const remoteChildStopped = path.join(root, "remote-child-stopped");
-
-      const remoteCmd = buildRemoteLandCommand({
-        remoteDir: remoteCheckout,
-        stagingRef,
-        tip: stubTip,
-        runId: "sigterm-remote",
-      });
-      const remoteChild = spawn("sh", ["-c", remoteCmd], {
-        env: {
-          ...process.env,
-          HOME: root,
-          TMPDIR: remoteTmp,
-          PATH: `${path.dirname(process.execPath)}:${process.env.PATH ?? ""}`,
-          REMOTE_CHILD_STOPPED: remoteChildStopped,
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let remoteStdout = "";
-      let sentRemoteTerm = false;
-      const remoteExit = await new Promise((resolve, reject) => {
-        remoteChild.on("error", reject);
-        remoteChild.stdout.on("data", (chunk) => {
-          remoteStdout += chunk.toString("utf8");
-          if (!sentRemoteTerm && remoteStdout.includes("REMOTE_CHILD_READY")) {
-            sentRemoteTerm = true;
-            remoteChild.kill("SIGTERM");
-          }
-        });
-        remoteChild.on("close", (code, signal) => resolve({ code, signal }));
-      });
-
-      assert.equal(sentRemoteTerm, true);
-      assert.equal(remoteExit.code, 143);
-      assert.equal(fs.readFileSync(remoteChildStopped, "utf8"), "term");
-      assert.equal(git(remoteCheckout, "branch", "--list", "remote-land-*"), "");
-      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-"), "");
-      assert.deepEqual(fs.readdirSync(remoteTmp), []);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  },
-);
