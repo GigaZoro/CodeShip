@@ -277,7 +277,12 @@ it.effect(
   "keeps the first pre-dispatch comparison and correlates actual run and workflow outcomes without storing identifying labels",
   () =>
     Effect.gen(function* () {
-      yield* runMigrations();
+      // Fork 57 is the last migration before the shadow table, as main's upstream 132 was.
+      yield* runMigrations({ toCodeShipMigrationInclusive: 57 });
+      const sqlBeforeShadow = yield* SqlClient.SqlClient;
+      expect(
+        yield* sqlBeforeShadow`SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_quota_shadow'`,
+      ).toEqual([]);
       expect((yield* readQuotaShadowReport(0)).decision).toBe("collect-shadow");
       yield* runMigrations();
       const sql = yield* SqlClient.SqlClient;
