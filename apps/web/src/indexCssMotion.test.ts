@@ -30,7 +30,8 @@ function keyframeBodies(source: string): Map<string, string> {
 function loopingKeyframes(source: string): Set<string> {
   const names = new Set<string>();
   for (const [, value] of source.matchAll(/(?:animation|--animate-[\w-]+)\s*:\s*([^;]+);/g)) {
-    if (!/\binfinite\b/.test(value!)) continue;
+    // Loops repeat var(--continuous-iterations), which is infinite unless motion is lowered.
+    if (!/\binfinite\b|var\(--continuous-iterations\)/.test(value!)) continue;
     for (const name of value!.match(/[a-z][\w-]*/g) ?? []) names.add(name);
   }
   return names;

@@ -874,6 +874,11 @@ function fitsShape(message: string, parts: ReadonlyArray<string>): boolean {
   return message.length - last.length > end && message.endsWith(last);
 }
 
+// Apple's Command Line Tools git prints this, with or without its path, when a sandbox refuses its
+// process group; the command still succeeds, so callers that refuse any stderr must never see it.
+const APPLE_GIT_SETPGID_NOTICE =
+  /^(?:\/[^\n:]*\/)?git: child setpgid \(\d+ to \d+\): Operation not permitted(?:\r?\n|$)/gm;
+
 /**
  * One line Git printed, for a person or a log: its shape with every value removed, or only its
  * severity when it fits no shape, since Git, a hook, a credential helper or the remote can print
@@ -1904,8 +1909,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const [stdout, stderr, exitCode] = yield* withDeadline(waitForExit());
         yield* trace2Monitor.flush;
 
+        const stderrText = stderr.text.replace(APPLE_GIT_SETPGID_NOTICE, "");
         if (!input.allowNonZeroExit && exitCode !== 0) {
-          const facts = gitFailureFacts({ exitCode, stdout: stdout.text, stderr: stderr.text });
+          const facts = gitFailureFacts({ exitCode, stdout: stdout.text, stderr: stderrText });
           return yield* new GitCommandError({
             ...gitCommandContext(commandInput),
             ...facts,
@@ -1916,7 +1922,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         return {
           exitCode,
           stdout: stdout.text,
-          stderr: stderr.text,
+          stderr: stderrText,
           stdoutTruncated: stdout.truncated,
           stderrTruncated: stderr.truncated,
         } satisfies GitVcsDriver.ExecuteGitResult;

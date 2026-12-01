@@ -1,4 +1,5 @@
 import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
+import { layerNoSpend } from "../provider/ApiCreditBalance.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { TokenPricing } from "../usage/TokenPricing.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -241,7 +242,7 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
 
   it.effect("meters auxiliary tokens using configured rates rather than CLI reported dollars", () =>
     Effect.gen(function* () {
-      const balance = yield* ApiCreditBalance.make;
+      const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
       const instanceId = ProviderInstanceId.make("claudeAgent");
       yield* balance.configure(instanceId, {
         linkedPlanInstanceId: ProviderInstanceId.make("plan"),
@@ -251,6 +252,8 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
       yield* withFakeClaudeEnv(
         {
           claudeConfig: { billingKind: "payPerUse", apiKey: "test-only-key" },
+          // The first run is refused before any model call and must not count as unpriced spend.
+          unsupportedOptions: ["--safe-mode"],
           output: JSON.stringify({
             is_error: false,
             total_cost_usd: 999,
@@ -291,7 +294,9 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
           },
         }),
       );
-      expect((yield* balance.snapshot(instanceId))?.spendUsd).toBe(0.25);
+      const metered = yield* balance.snapshot(instanceId);
+      expect(metered?.spendUsd).toBe(0.25);
+      expect(metered?.unpricedUsage).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
   );
 

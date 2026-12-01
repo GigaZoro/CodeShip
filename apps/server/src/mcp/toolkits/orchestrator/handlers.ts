@@ -11,7 +11,7 @@ import * as PeerLinkBack from "../../../peer/PeerLinkBack.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as SharedSettings from "../../../sharedSettings/SharedSettings.ts";
-import { assertFullAccess, readCaller } from "../../threadAccess.ts";
+import { assertFullAccess, readableThread, readCaller } from "../../threadAccess.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -89,6 +89,13 @@ const handlers = {
           "t3_command_run runs a command without approval, so it needs this thread in Full access and default mode. Run the command in your own shell instead.",
         ),
     },
+  ),
+  t3_command_receipts: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const { targetId } = yield* readableThread(input.threadId);
+      const runner = yield* CommandRunner.CommandRunner;
+      return { receipts: yield* runner.receipts(targetId, input.limit ?? 20) };
+    }),
   ),
   t3_review_assignment: McpToolAccess.either(
     (input) => input.action === "register",

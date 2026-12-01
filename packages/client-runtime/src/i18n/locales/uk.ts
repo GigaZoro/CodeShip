@@ -3141,8 +3141,8 @@ const catalog: MessageCatalog = {
   Applied: "Застосовано",
   "Applies compact spacing and calm status colors. Notifications stay unchanged.":
     "Застосовує компактні відступи й спокійні кольори статусів. Сповіщення залишаються без змін.",
-  "Applies compact spacing, Essentials thread details, folding older finished turns, and calm status colors. Notifications stay unchanged.":
-    "Застосовує компактні відступи, подробиці чату «Основне», згортання старіших завершених ходів і спокійні кольори статусів. Сповіщення залишаються без змін.",
+  "Applies compact spacing, Essentials thread details, folding older finished turns, calm status colors, and calm motion. Notifications stay unchanged.":
+    "Застосовує компактні відступи, подробиці чату «Основне», згортання старіших завершених ходів, спокійні кольори статусів і спокійний рух. Сповіщення залишаються без змін.",
   "Applies to the composer when a hardware keyboard is connected.":
     "Діє в полі повідомлення, коли підключено апаратну клавіатуру.",
   "Applies to the route marked In use. Other routes may have different permissions and have not been checked.":
@@ -4920,8 +4920,8 @@ const catalog: MessageCatalog = {
   "Compact idle threads": "Стискати неактивні чати",
   "Compact spacing": "Компактні відступи",
   "Compact spacing · Calm status colors": "Компактні відступи · Спокійні кольори статусів",
-  "Compact spacing, Essentials details, fold older turns, calm status colors":
-    "Компактні відступи, подробиці «Основне», згортання старіших ходів, спокійні кольори статусів",
+  "Compact spacing, Essentials details, fold older turns, calm status colors and motion":
+    "Компактні відступи, подробиці «Основне», згортання старіших ходів, спокійні кольори статусів і рух",
   "Compacting before the cache expires…": "Ущільнення перед завершенням терміну дії кешу…",
   "Compacting context": "Стиснення контексту",
   "Compacting for {timer}": "Стиснення: {timer}",
@@ -7641,6 +7641,7 @@ const catalog: MessageCatalog = {
   "Exposed on all interfaces.": "Відкрито на всіх інтерфейсах.",
   "Exposed on all interfaces. Pairing links use {host}.":
     "Відкрито на всіх інтерфейсах. Посилання сполучення використовують {host}.",
+  Expressive: "Виразні",
   "Extension installed": "Розширення встановлено",
   "Extension manifest": "Маніфест розширення",
   "Extension setup requires a GNOME Wayland session outside a sandbox.":
@@ -10451,6 +10452,7 @@ const catalog: MessageCatalog = {
   "Most expensive": "Найдорожчі",
   "Most failures": "Найбільше збоїв",
   "Most relevant": "Найрелевантніші",
+  motion: "рух",
   Motion: "Рух",
   move: "перейти",
   Move: "Перемістити",
@@ -11252,6 +11254,8 @@ const catalog: MessageCatalog = {
     "Пропонувати {provider} під час додавання або публікації проєкту",
   "Offer when adding or publishing a project":
     "Пропонувати під час додавання або публікації проєкту",
+  "Off keeps panels and indicators still. Calm animates panels briefly and loops indicators only in the chat in front of you. Expressive animates everything.":
+    "«Вимкнено» залишає панелі й індикатори нерухомими. «Спокійні» коротко анімують панелі й повторюють індикатори лише в чаті, який перед вами. «Виразні» анімують усе.",
   offline: "офлайн",
   Offline: "Не в мережі",
   "Offline · last seen {when}": "Офлайн · востаннє в мережі {when}",
@@ -11947,9 +11951,7 @@ const catalog: MessageCatalog = {
   "Pairing URL is missing its token.": "В URL сполучення бракує токена.",
   "Pairing with this environment": "Сполучення із цим середовищем",
   "Pairing...": "Сполучення...",
-  "Panel animation duration": "Тривалість анімації панелей",
-  "panel animations": "анімації панелей",
-  "Panel animations": "Анімації панелей",
+
   "Parent folder": "Батьківська папка",
   "Parent thread": "Батьківський чат",
   "Parse Errors": "Помилки розбору",
@@ -12013,6 +12015,8 @@ const catalog: MessageCatalog = {
   "Pause {name}": "Призупинити {name}",
   "Pause {title}": "Призупинити {title}",
   "Pause audio": "Призупинити аудіо",
+  "pause continuous indicators": "призупинення безперервних індикаторів",
+  "Pause continuous indicators": "Призупинити безперервні індикатори",
   "Pause group": "Призупинити групу",
   "Pause group “{group}”?": "Призупинити групу «{group}»?",
   "Pause group {group}": "Призупинити групу {group}",
@@ -13744,6 +13748,7 @@ const catalog: MessageCatalog = {
     "Відновіть розмови агента як чати T3.CodeShip.",
   "Resume at reset": "Відновити після скидання",
   "Resume goal": "Продовжити роботу над ціллю",
+  "Resume continuous indicators": "Відновити безперервні індикатори",
   "Resume group": "Відновити групу",
   "Resume group “{group}”?": "Відновити групу «{group}»?",
   "Resume group {group}": "Відновити групу {group}",
@@ -14691,7 +14696,6 @@ const catalog: MessageCatalog = {
   "Set as default": "Зробити типовим",
   "Set by desktop": "Задано настільним застосунком",
   "Set by environment": "Задано середовищем",
-  "Set how fast panels open and close.": "Задайте швидкість відкриття й закриття панелей.",
   "Set how wide messages and the composer can grow on large screens.":
     "Задайте, наскільки широкими можуть бути повідомлення та поле повідомлення на великих екранах.",
   "Set on the environment": "Задано в середовищі",
@@ -15437,10 +15441,11 @@ const catalog: MessageCatalog = {
   "Speed: not benchmarked": "Швидкість: не оцінено",
   "Speed: update server for this benchmark":
     "Швидкість: оновіть сервер для цього тесту продуктивності",
-  "Spend is estimated from this environment’s recorded usage. Check Anthropic Console for the authoritative balance. CodeShip does not impose a spending cap; keep automatic reload off.":
-    "Витрати оцінено за використанням, записаним у цьому середовищі. Точний залишок перевіряйте в Anthropic Console. CodeShip не обмежує витрати; залишайте автоматичне поповнення вимкненим.",
+  "Spend is estimated from this environment’s recorded usage. Check Anthropic Console for the authoritative balance. CodeShip stops each account at its grant less a 10% safety margin; keep automatic reload off.":
+    "Витрати оцінено за використанням, записаним у цьому середовищі. Точний залишок перевіряйте в Anthropic Console. CodeShip зупиняє кожен обліковий запис на гранті за вирахуванням 10% запасу; залишайте автоматичне поповнення вимкненим.",
   "Spend prepaid credits": "Витрачати передплачені кредити",
   "Spent · {grant} grant": "Витрачено · грант {grant}",
+  "Spinners, pulses, and shimmer": "Спінери, пульсації та мерехтіння",
   Split: "Розділений",
   "Split diff view": "Розділений вигляд змін",
   "Split long work into new chats or hand it off.":
@@ -15726,6 +15731,8 @@ const catalog: MessageCatalog = {
   "Stop sharing": "Припинити спільний доступ",
   "Stop sharing?": "Припинити спільний доступ?",
   "Stop Speaking": "Зупинити озвучування",
+  "Stop spinners, pulses, and shimmer from repeating. Always on while your system reduces motion.":
+    "Зупиняє повторення спінерів, пульсацій і мерехтіння. Завжди увімкнено, поки система зменшує рух.",
   "Stop subagent": "Зупинити субагента",
   "Stop subagent {threadTitle}": "Зупинити субагента {threadTitle}",
   "Stop t3 on {server}, then relaunch with `{command}` using the same subcommand and options. This does not update an installed t3 command.":

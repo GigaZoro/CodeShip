@@ -60,6 +60,11 @@ const decodeVerificationErrorInfo = Schema.decodeUnknownOption(
     ),
   }),
 );
+// The agent's local proxy loses Google mid-reply (it waits 300s for the next bytes) and writes
+// its own status line into the open stream.
+const BROKEN_STREAM = /invalid stream chunk: HTTP\/1\.[01] (\d{3})\b/;
+// The harness's own error line, ahead of the next protobuf field or the stack trace.
+const HARNESS_ERROR_LINE = /agent executor error: ([^\u0000-\u001f\ufffd]+)/;
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
 // Claude rejects a saved thinking block without a valid signature. It sits in the native
 // history, so every later prompt to that session fails the same way.
@@ -208,6 +213,14 @@ function verificationErrorInfo(text: string) {
   return undefined;
 }
 
+/** The harness's first error line, once: it renders a wrapped error as `text: text`. */
+function harnessErrorLine(text: string): string | undefined {
+  const line = HARNESS_ERROR_LINE.exec(text)?.[1]?.trim();
+  if (!line) return undefined;
+  const half = line.slice(0, (line.length - 2) / 2);
+  return line === `${half}: ${half}` ? half : line;
+}
+
 function turnFailure(
   stopReason: EffectAcpSchema.StopReason,
   step: LastStep | undefined,
@@ -273,22 +286,26 @@ function turnFailure(
       }),
     );
   }
-  if (apiError === null) {
+  const line = harnessErrorLine(text);
+  const brokenStream = apiError === null ? BROKEN_STREAM.exec(line ?? "") : null;
+  const httpStatus = apiError?.[1] ?? brokenStream?.[1];
+  if (httpStatus === undefined) {
     return reusable(
       makeProviderFailure({
         class: "provider_error",
-        message: "Antigravity stopped this turn because of an error.",
+        message: line ?? "Antigravity stopped this turn because of an error.",
       }),
     );
   }
-  const [, httpStatus, message, status] = apiError;
+  const status = apiError?.[3];
   const rateLimited = httpStatus === "429" || status === "RESOURCE_EXHAUSTED";
   // A 404 before the model answered is an unknown or unentitled model; after, a transient edge error.
   const transientNotFound = httpStatus === "404" && step?.reachedModel === true;
   const failure = makeProviderFailure({
     class: rateLimited ? "usage_limit" : "provider_error",
-    message: message!.trim(),
-    code: status ?? null,
+    message: apiError?.[2]!.trim() ?? line!,
+    // A status line in place of Google's status name leaves the HTTP status as the code.
+    code: status === undefined || /^\d/.test(status) ? httpStatus : status,
     retryable: rateLimited || transientNotFound || Number(httpStatus) >= 500,
     resetAt: resetAtFrom(text, now) ?? null,
     modelScope: rateLimited ? modelScope : undefined,

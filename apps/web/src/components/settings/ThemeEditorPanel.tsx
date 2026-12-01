@@ -896,6 +896,7 @@ export function ThemeEditorPanel({
               ...mergeTarget.variants,
               ...Object.fromEntries(editedModes.map((mode) => [mode, colorsForSave[mode]])),
             },
+            statusRoles: mergeTarget.statusRoles,
             ...(mergeTarget.managed === true && !isAdvanced ? { managed: true } : {}),
             ...(cssForSave ? { css: cssForSave } : {}),
           }),
@@ -916,6 +917,7 @@ export function ThemeEditorPanel({
             ...(getThemeModes(editingTheme).length > 1
               ? { variants: { [variantAppearance]: colorsForSave[variantAppearance] } }
               : {}),
+            statusRoles: editingTheme.statusRoles,
             ...(isAdvanced ? {} : { managed: true }),
             ...(cssForSave ? { css: cssForSave } : {}),
           }),
@@ -942,6 +944,7 @@ export function ThemeEditorPanel({
               ...mergeTarget.variants,
               [activeAppearance]: colorsForSave[activeAppearance],
             },
+            statusRoles: mergeTarget.statusRoles,
             ...(mergeTarget.managed === true && !isAdvanced ? { managed: true } : {}),
             ...(cssForSave ? { css: cssForSave } : {}),
           }),

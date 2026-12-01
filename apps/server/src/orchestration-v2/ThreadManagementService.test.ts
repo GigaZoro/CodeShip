@@ -1485,6 +1485,8 @@ it.effect.each([
   // A delegated-completion wake cancelled unstarted because the turn already took the result.
   { status: "completed" as const, followUp: "cancelled-delegated", settles: true },
   { status: "completed" as const, followUp: "stopped-delegated", settles: false },
+  // A queued message someone withdrew before it started did nothing.
+  { status: "completed" as const, followUp: "withdrawn", settles: true },
 ])("settleAfterRun handles $status with $followUp follow-up", ({ status, followUp, settles }) =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:settle-after-run");
@@ -1532,7 +1534,12 @@ it.effect.each([
             Effect.sync(
               () =>
                 ({
-                  thread: { id: threadId, projectId, deletedAt: null },
+                  thread: {
+                    id: threadId,
+                    projectId,
+                    deletedAt: null,
+                    organizeAfterRun: { runId, action: "settle" },
+                  },
                   runs: raced ? [...runs, nextRun] : runs,
                   turnItems: [],
                   messages: [
@@ -1610,7 +1617,9 @@ it.effect.each([
           ? "failed"
           : followUp === "held-notification"
             ? "queued"
-            : followUp === "promoted-to-steer" || followUp.endsWith("ed-delegated")
+            : followUp === "promoted-to-steer" ||
+                followUp === "withdrawn" ||
+                followUp.endsWith("ed-delegated")
               ? "cancelled"
               : "completed";
       nextRun.completedAt = nextRun.status === "queued" ? null : followUpCompletedAt;
@@ -1630,7 +1639,9 @@ it.effect.each([
     }
     yield* Fiber.join(fiber);
     // The settle stamps the last run's own completion, so clients still announce it.
-    expect(dispatched).toEqual(
+    expect(
+      dispatched.filter((command) => command.type !== "thread.organize-after-run.set"),
+    ).toEqual(
       settles
         ? [
             {
@@ -1693,7 +1704,73 @@ it.effect.each(["steer", "promoted_queued_to_steer"] as const)(
         Effect.provide(layerTest),
       );
       yield* service.organizeAfterRun({ projectId, threadId, runId, action: "settle" });
-      expect(dispatched).toEqual([]);
+      // The waiter gives up and clears the stored request.
+      expect(dispatched).toEqual(["thread.organize-after-run.set"]);
+    }),
+);
+
+it.effect.each([
+  { action: "settle" as const, status: "completed" as const, stored: true, applies: true },
+  { action: "settle" as const, status: "failed" as const, stored: true, applies: false },
+  { action: "settle" as const, status: "interrupted" as const, stored: true, applies: false },
+  { action: "archive" as const, status: "completed" as const, stored: true, applies: true },
+  { action: "archive" as const, status: "failed" as const, stored: true, applies: false },
+  // An unsettle, settle or newer request while the run worked replaced the stored request.
+  { action: "settle" as const, status: "completed" as const, stored: false, applies: false },
+])(
+  "organizeAfterRun applies $action only when the run $status (stored: $stored)",
+  ({ action, status, stored, applies }) =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:thread-management:settle-after-run");
+      const threadId = ThreadId.make("thread:thread-management:settle-after-run");
+      const runId = RunId.make("run:thread-management:settle-after-run");
+      const completedAt = DateTime.makeUnsafe("2026-09-13T07:00:01.000Z");
+      const dispatched: Array<OrchestrationV2ServerCommand> = [];
+      const layerTest = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            restartContinuationPending: () => Effect.succeed(false),
+            listThreadsOrganizingAfterRun: () => Effect.succeed([]),
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: {
+                  id: threadId,
+                  projectId,
+                  deletedAt: null,
+                  organizeAfterRun: stored ? { runId, action } : null,
+                },
+                runs: [{ id: runId, ordinal: 1, status, completedAt }],
+                turnItems: [],
+              } as unknown as OrchestrationV2ThreadProjection),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command);
+                return { sequence: 1, storedEvents: [] } as never;
+              }),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+      const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+        Effect.provide(layerTest),
+      );
+
+      yield* service.organizeAfterRun({ projectId, threadId, runId, action });
+
+      // A settle is stamped at the completion, so clients still notify it like an auto-settle.
+      // An archive keeps a message someone queued meanwhile, which settle refuses on its own.
+      expect(
+        dispatched.filter((command) => command.type !== "thread.organize-after-run.set"),
+      ).toEqual(
+        !applies
+          ? []
+          : action === "settle"
+            ? [expect.objectContaining({ type: "thread.settle", settledAt: completedAt })]
+            : [expect.objectContaining({ type: "thread.archive", onlyIfNoQueuedMessage: true })],
+      );
     }),
 );
 
@@ -1940,59 +2017,6 @@ it.effect(
         expect(yield* Queue.size(started)).toBe(0);
       }).pipe(Effect.provide(layerTest));
     }),
-);
-
-it.effect.each([
-  { action: "settle" as const, status: "completed" as const, applies: true },
-  { action: "settle" as const, status: "failed" as const, applies: false },
-  { action: "settle" as const, status: "interrupted" as const, applies: false },
-  { action: "archive" as const, status: "completed" as const, applies: true },
-  { action: "archive" as const, status: "failed" as const, applies: false },
-])("organizeAfterRun applies $action only when the run $status", ({ action, status, applies }) =>
-  Effect.gen(function* () {
-    const projectId = ProjectId.make("project:thread-management:settle-after-run");
-    const threadId = ThreadId.make("thread:thread-management:settle-after-run");
-    const runId = RunId.make("run:thread-management:settle-after-run");
-    const completedAt = DateTime.makeUnsafe("2026-09-13T07:00:01.000Z");
-    const dispatched: Array<OrchestrationV2ServerCommand> = [];
-    const layerTest = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadEventSequence: () => Effect.succeed(0),
-          restartContinuationPending: () => Effect.succeed(false),
-          getThreadRecords: () =>
-            Effect.succeed({
-              thread: { id: threadId, projectId, deletedAt: null },
-              runs: [{ id: runId, status, completedAt }],
-              turnItems: [],
-            } as unknown as OrchestrationV2ThreadProjection),
-          dispatch: (command) =>
-            Effect.sync(() => {
-              dispatched.push(command);
-              return { sequence: 1, storedEvents: [] } as never;
-            }),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(layerReceiptsTest),
-    );
-    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
-      Effect.provide(layerTest),
-    );
-
-    yield* service.organizeAfterRun({ projectId, threadId, runId, action });
-
-    // A settle is stamped at the completion, so clients still notify it like an auto-settle.
-    // An archive keeps a message someone queued meanwhile, which settle refuses on its own.
-    expect(dispatched).toEqual(
-      !applies
-        ? []
-        : action === "settle"
-          ? [expect.objectContaining({ type: "thread.settle", settledAt: completedAt })]
-          : [expect.objectContaining({ type: "thread.archive", onlyIfNoQueuedMessage: true })],
-    );
-  }),
 );
 
 it.effect.each([
@@ -2421,6 +2445,7 @@ describe("organizing a parent with running child chats", () => {
       Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
       Layer.provide(
         Layer.mock(Orchestrator.OrchestratorV2)({
+          listThreadsOrganizingAfterRun: () => Effect.succeed([]),
           listActiveShellIndex: () =>
             Effect.succeed(
               shells.map((entry) => ({
@@ -2474,14 +2499,14 @@ describe("organizing a parent with running child chats", () => {
       action: "settle",
       byOwnAgent: true,
       result: { settlesWhenTurnEnds: true },
-      dispatchedTypes: [],
+      dispatchedTypes: ["thread.organize-after-run.set"],
       message: "Will settle when this turn ends, but 2 child chats are",
     },
     {
       action: "archive",
       byOwnAgent: true,
       result: { archivesWhenTurnEnds: true },
-      dispatchedTypes: [],
+      dispatchedTypes: ["thread.organize-after-run.set"],
       message: "Will archive when this turn ends, but 2 child chats are",
     },
   ] as const)(

@@ -307,9 +307,8 @@ export const resolveThreadId = (context: Caller, threadId: ThreadId | undefined)
           }),
         );
 
-export const readThread = Effect.fn("mcp.readThread")(function* <
-  K extends ProjectionRecordField = never,
->(threadId?: ThreadId, fields: ReadonlyArray<K> = [], filter?: ProjectionRecordFilter) {
+/** A live thread the caller may read: `threadId`, or the calling thread when omitted. */
+export const readableThread = Effect.fn("mcp.readableThread")(function* (threadId?: ThreadId) {
   const context = yield* readCaller();
   const targetId = yield* resolveThreadId(context, threadId);
   const shell = yield* context.threads.getThreadShell(targetId).pipe(Effect.mapError(unavailable));
@@ -321,6 +320,13 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
       "The thread was not found.",
     );
   }
+  return { context, targetId, shell };
+});
+
+export const readThread = Effect.fn("mcp.readThread")(function* <
+  K extends ProjectionRecordField = never,
+>(threadId?: ThreadId, fields: ReadonlyArray<K> = [], filter?: ProjectionRecordFilter) {
+  const { context, targetId, shell } = yield* readableThread(threadId);
   const projection = yield* context.threads
     .getProjectThreadRecords({ projectId: shell.projectId, threadId: targetId }, fields, {
       turnItemTypes: ["user_input_request"],

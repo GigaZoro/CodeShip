@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveThreadRowStatus } from "./threadRowStatus";
+import { resolveThreadRowStatus, THREAD_ROW_STATUS_ICONS } from "./threadRowStatus";
 
 const base = { goalActive: false, isWoke: false, isUnread: false, waitingOn: 0 } as const;
 
@@ -56,5 +56,18 @@ describe("resolveThreadRowStatus while waiting", () => {
         (waitingOn) => resolveThreadRowStatus({ ...base, status: "waiting", waitingOn })?.label,
       ),
     ).toEqual(["Waiting", "Waiting on 2"]);
+  });
+});
+
+describe("thread row status glyphs", () => {
+  it("gives every status its own glyph so greyscale and forced colours tell them apart", () => {
+    const glyphs = Object.values(THREAD_ROW_STATUS_ICONS);
+    expect(new Set(glyphs).size).toBe(glyphs.length);
+    const iconFor = (
+      status: Parameters<typeof resolveThreadRowStatus>[0]["status"],
+      goalActive = false,
+    ) => resolveThreadRowStatus({ ...base, status, goalActive })?.icon;
+    expect(iconFor("limited")).toBe("limited");
+    expect(iconFor("working", true)).toBe("goal");
   });
 });

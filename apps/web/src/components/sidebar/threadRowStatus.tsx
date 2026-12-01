@@ -3,8 +3,10 @@ import {
   CircleAlertIcon,
   CircleDashedIcon,
   CircleDotDashedIcon,
+  GaugeIcon,
   MessageCircleQuestionIcon,
   ShieldQuestionIcon,
+  TargetIcon,
   TimerOffIcon,
   UserRoundIcon,
   WifiOffIcon,
@@ -29,6 +31,8 @@ import {
 import { t } from "~/i18n";
 export const THREAD_ROW_STATUS_ICONS = {
   working: CircleDashedIcon,
+  goal: TargetIcon,
+  limited: GaugeIcon,
   stalled: TimerOffIcon,
   waiting: CircleDotDashedIcon,
   input: MessageCircleQuestionIcon,
@@ -131,6 +135,7 @@ export function resolveThreadRowStatus(input: {
 // Statuses that change while the machine runs; an unreachable machine can only report the last one.
 const LIVE_ICONS: ReadonlySet<ThreadRowStatusIconName> = new Set([
   "working",
+  "goal",
   "stalled",
   "waiting",
   "input",
@@ -150,10 +155,11 @@ function resolveLiveThreadRowStatus(input: {
   switch (input.status) {
     case "working":
       if (input.stalled === true) return rowStatus("stalled", "stalled");
-      return rowStatus(
-        input.settingUp === true ? "settingUp" : input.goalActive ? "goal" : "working",
-        "working",
-      );
+      return input.settingUp === true
+        ? rowStatus("settingUp", "working")
+        : input.goalActive
+          ? rowStatus("goal", "goal")
+          : rowStatus("working", "working");
     case "waiting":
       return { ...rowStatus("waiting", "waiting"), label: threadWaitingLabel(input.waitingOn) };
     case "approval":
@@ -163,7 +169,7 @@ function resolveLiveThreadRowStatus(input: {
     case "request":
       return rowStatus("request", "request");
     case "limited":
-      return rowStatus("limited", "failed");
+      return rowStatus("limited", "limited");
     case "failed":
       return rowStatus("failed", "failed");
   }
@@ -171,7 +177,7 @@ function resolveLiveThreadRowStatus(input: {
   if (input.isUnread) {
     return {
       label: t("Finished, not yet opened"),
-      className: threadRowToneClass(THREAD_STATUS_DISPLAY.done.tone),
+      className: "text-success-foreground calm:text-calm-done-unread",
       unseen: true,
     };
   }
@@ -187,7 +193,12 @@ function ThreadRowStatusIcon(props: { icon: ThreadRowStatusIconName; className: 
 export function ThreadRowStatusContent(props: { status: ThreadRowStatus; iconClassName: string }) {
   const { status } = props;
   if (status.unseen) {
-    return <span role="img" aria-label={status.label} className="size-2 rounded-full bg-current" />;
+    // An SVG fill survives forced-colors mode, which drops the background a plain dot would use.
+    return (
+      <svg role="img" aria-label={status.label} viewBox="0 0 8 8" className="size-2 shrink-0">
+        <circle cx="4" cy="4" r="4" fill="currentColor" />
+      </svg>
+    );
   }
   return (
     <>

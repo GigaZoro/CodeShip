@@ -19,6 +19,8 @@ import {
   previewHeldBackgroundWork,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { ThreadHoverCard } from "../ThreadHoverCard";
+import { useStatusMoment } from "./statusMomentStore";
+import { statusMomentAttribute } from "./statusMoments";
 import { resolveThreadRowStatus, ThreadRowStatusContent } from "./threadRowStatus";
 import { useThreadMachineNamedByIncident } from "../../state/threadIncidents";
 import { ThreadTerminalStatusButton } from "../ThreadStatusIndicators";
@@ -1160,6 +1162,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     };
   };
   const isRegeneratingTitle = thread.titleRegeneration != null;
+  const statusMoment = useStatusMoment(threadKey);
   const localLastVisitedAt = useUiStateStore((state) => state.threadLastVisitedAtById[threadKey]);
   const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
   const isSelected = useThreadSelectionStore((state) => state.selectedThreadKeys.has(threadKey));
@@ -1304,6 +1307,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   const pickedMarkers = resolveSidebarRowMarkers(
     {
       status,
+      isUnread: topStatus?.unseen === true,
       hasRunningChildren: runningChildThreads.length > 0,
       hasPr,
       machineUnreachable,
@@ -1840,6 +1844,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
         return (
           <span
             data-row-marker="needsYou"
+            data-status-moment={statusMomentAttribute(statusMoment, "needsYou")}
             className={cn(
               "inline-flex shrink-0 items-center gap-1 text-xs font-medium",
               topStatus?.className ?? "text-warning-foreground",
@@ -1859,6 +1864,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
         return (
           <span
             data-row-marker="failed"
+            data-status-moment={statusMomentAttribute(statusMoment, "failed")}
             className={cn(
               "inline-flex shrink-0 items-center gap-1 text-xs font-medium",
               topStatus?.className ?? "text-error-foreground",
@@ -1874,6 +1880,16 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             )}
           </span>
         );
+      case "doneUnread":
+        return topStatus?.unseen ? (
+          <span
+            data-row-marker="doneUnread"
+            data-status-moment={statusMomentAttribute(statusMoment, "doneUnread")}
+            className={cn("inline-flex shrink-0 items-center", topStatus.className)}
+          >
+            <ThreadRowStatusContent status={topStatus} iconClassName="size-3" />
+          </span>
+        ) : null;
       case "runningChildren":
         return (
           <RunningChildrenChip
@@ -2187,11 +2203,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1.5 text-xs">
-                      {topStatus?.unseen ? (
-                        <span className={cn("inline-flex", topStatus.className)}>
-                          <ThreadRowStatusContent status={topStatus} iconClassName="size-3" />
-                        </span>
-                      ) : null}
                       <RelativeTimeLabel
                         timestamp={
                           variantAction === "unsettle"
@@ -2375,6 +2386,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                       <span
                         data-row-marker={
                           statusCoversPrimary ? (pickedMarkers.primary ?? undefined) : undefined
+                        }
+                        data-status-moment={
+                          statusCoversPrimary
+                            ? statusMomentAttribute(statusMoment, pickedMarkers.primary)
+                            : undefined
                         }
                         className={cn(
                           "inline-flex items-center gap-1 font-medium",
@@ -2595,6 +2611,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
   const pickedMarkers = resolveSidebarRowMarkers(
     {
       status,
+      isUnread: false,
       hasRunningChildren: false,
       hasPr: false,
       machineUnreachable: false,

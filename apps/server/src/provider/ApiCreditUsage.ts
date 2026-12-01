@@ -6,7 +6,6 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { ApiCreditBalance } from "./ApiCreditBalance.ts";
-import { UsageService } from "../usage/UsageService.ts";
 
 export function apiCreditUsageRows(
   providers: ReadonlyArray<ServerProvider>,
@@ -60,62 +59,20 @@ export class ApiCreditUsage extends Context.Service<
 
 const make = Effect.gen(function* () {
   const balances = yield* ApiCreditBalance;
-  const usage = yield* UsageService;
   const read = Effect.fn("ApiCreditUsage.read")(function* (
     providers: ReadonlyArray<ServerProvider>,
   ) {
+    const metered = yield* balances.meter;
     const result = new Map<ProviderInstanceId, ServerProviderApiCredit>();
     for (const provider of providers) {
+      const credit = metered.get(provider.instanceId);
       if (
-        provider.driver !== "claudeAgent" ||
-        provider.billingKind !== "payPerUse" ||
-        !provider.payPerUse
+        provider.driver === "claudeAgent" &&
+        provider.billingKind === "payPerUse" &&
+        provider.payPerUse &&
+        credit !== undefined
       )
-        continue;
-      const balance = yield* balances.snapshot(provider.instanceId);
-      if (balance !== undefined) result.set(provider.instanceId, balance);
-    }
-    const spend = yield* usage
-      .readAccountSpend(
-        [...result].map(([instanceId, balance]) => ({
-          instanceId,
-          since:
-            balance.meteringStartedAt > balance.cycleStart
-              ? balance.meteringStartedAt
-              : balance.cycleStart,
-        })),
-      )
-      .pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("Could not meter Claude API credit usage", { cause }).pipe(
-            Effect.as(
-              new Map<
-                ProviderInstanceId,
-                { spendUsd: number | null; unpricedUsage: boolean; sharedWith?: ProviderInstanceId }
-              >(),
-            ),
-          ),
-        ),
-      );
-    for (const [instanceId, balance] of result) {
-      const history = spend.get(instanceId);
-      const unpricedUsage =
-        balance.unpricedUsage ||
-        history === undefined ||
-        history.unpricedUsage ||
-        history.spendUsd === null;
-      const spendUsd =
-        balance.spendUsd === null && history?.spendUsd == null
-          ? null
-          : (balance.spendUsd ?? 0) + (history?.spendUsd ?? 0);
-      result.set(instanceId, {
-        ...balance,
-        spendUsd,
-        unpricedUsage,
-        estimatedRemainingUsd:
-          unpricedUsage || spendUsd === null ? null : Math.max(0, balance.grantUsd - spendUsd),
-        ...(history?.sharedWith ? { sharedWith: history.sharedWith } : {}),
-      });
+        result.set(provider.instanceId, credit);
     }
     return result;
   });

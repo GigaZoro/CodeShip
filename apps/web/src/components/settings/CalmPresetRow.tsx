@@ -38,7 +38,7 @@ export function CalmPresetRow() {
     <SettingsRow
       {...searchableSetting("calm-preset")}
       description={t(
-        "Applies compact spacing, Essentials thread details, folding older finished turns, and calm status colors. Notifications stay unchanged.",
+        "Applies compact spacing, Essentials thread details, folding older finished turns, calm status colors, and calm motion. Notifications stay unchanged.",
       )}
       control={
         <div className="flex flex-wrap items-center gap-2">

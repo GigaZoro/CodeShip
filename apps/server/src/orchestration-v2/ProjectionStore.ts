@@ -31,6 +31,7 @@ import {
   idleCompactionOf,
   isQueuedProviderThreadPlaceholder,
   type OrchestrationV2AppThread,
+  type OrchestrationV2OrganizeAfterRun,
   OrchestrationV2AppThreadJson as OrchestrationV2AppThreadJsonSchema,
   type OrchestrationV2Checkpoint,
   OrchestrationV2CheckpointJson as OrchestrationV2CheckpointJsonSchema,
@@ -819,6 +820,15 @@ export interface ProjectionStoreV2Shape {
   ) => Effect.Effect<OrchestrationV2ThreadShellSnapshot, ProjectionStoreV2Error>;
   readonly listActiveSubagentThreadIds: () => Effect.Effect<
     ReadonlyArray<ThreadId>,
+    ProjectionStoreV2Error
+  >;
+  /** Threads, archived ones included, whose agent asked to settle or archive them when a run ends. */
+  readonly listThreadsOrganizingAfterRun: () => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: ThreadId;
+      readonly projectId: ProjectId;
+      readonly organizeAfterRun: OrchestrationV2OrganizeAfterRun;
+    }>,
     ProjectionStoreV2Error
   >;
   /** Claude and Codex sessions owned by this project's threads, deleted ones included. */
@@ -11542,6 +11552,34 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError(shellSnapshotReadError),
     );
 
+    const listThreadsOrganizingAfterRun = Effect.fn(
+      "ProjectionStore.listThreadsOrganizingAfterRun",
+    )(function* () {
+      const rows = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json
+        FROM orchestration_v2_projection_threads
+        WHERE deleted_at IS NULL
+          AND CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.organizeAfterRun')
+          END IS NOT NULL
+      `;
+      return yield* Effect.forEach(rows, (row) =>
+        decodeThreadPayload(row.payload_json).pipe(
+          Effect.map((thread) =>
+            thread.organizeAfterRun == null
+              ? []
+              : [
+                  {
+                    threadId: thread.id,
+                    projectId: thread.projectId,
+                    organizeAfterRun: thread.organizeAfterRun,
+                  },
+                ],
+          ),
+        ),
+      ).pipe(Effect.map((entries) => entries.flat()));
+    }, Effect.mapError(shellSnapshotReadError));
+
     const listProjectNativeSessions = Effect.fn("ProjectionStore.listProjectNativeSessions")(
       function* (projectId: ProjectId) {
         const rows = yield* sql<{
@@ -11998,6 +12036,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getShellSnapshot: readOnReader(getShellSnapshot),
       getPullRequestSnapshot: readOnReader(getPullRequestSnapshot),
       listActiveSubagentThreadIds: readOnReader(listActiveSubagentThreadIds),
+      listThreadsOrganizingAfterRun: readOnReader(listThreadsOrganizingAfterRun),
       listProjectNativeSessions: readOnReader(listProjectNativeSessions),
       countThreads: readOnReader(countThreads),
       listActiveShellIndex: readOnReader(listActiveShellIndex),

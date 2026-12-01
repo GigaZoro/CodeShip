@@ -562,7 +562,9 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           costs.length > 0 && costs.every((value) => value !== null)
             ? costs.reduce<number>((sum, value) => sum + (value ?? 0), 0)
             : null;
-        yield* balances.value.recordCheckSpend(modelSelection.instanceId, cost);
+        // Claude rejects an unknown flag before it calls the model, so that run costs nothing.
+        const rejectedFlag = result === undefined && /^error: unknown option '/m.test(stderr);
+        if (!rejectedFlag) yield* balances.value.recordCheckSpend(modelSelection.instanceId, cost);
         if (
           exitCode === 0 &&
           result !== null &&
@@ -572,10 +574,17 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         )
           yield* balances.value.recordSuccess(modelSelection.instanceId);
         else
-          yield* balances.value.recordFailure(modelSelection.instanceId, "claudeAgent", {
-            stdout: normalizedStdout,
+          yield* balances.value.recordFailure(modelSelection.instanceId, "claudeAgent", [
+            // Only the CLI's error text: the result's other fields carry the model's own output.
+            ...(result !== null && typeof result === "object" && "result" in result
+              ? [result.result]
+              : []),
+            ...(result !== null && typeof result === "object" && "errors" in result
+              ? [result.errors]
+              : []),
+            ...(result === undefined ? [normalizedStdout] : []),
             stderr,
-          });
+          ]);
       }
       return {
         stdout: normalizedStdout,

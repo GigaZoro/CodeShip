@@ -21,6 +21,7 @@ import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { useResizeDrag } from "~/hooks/useResizeDrag";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { useClientSettings } from "~/hooks/useSettings";
+import { MOTION_LEVEL_PANEL_DURATION_MS } from "@t3tools/contracts/settings";
 import {
   getLocalStorageItem,
   setLocalStorageItem,
@@ -303,7 +304,7 @@ function Sidebar({
 
   // Not usePanelAnimationSettings: its navigation suppression would snap the sheet shut mid-exit when an item navigates.
   const panelAnimationDurationMs = useClientSettings(
-    (settings) => settings.panelAnimationDurationMs,
+    (settings) => MOTION_LEVEL_PANEL_DURATION_MS[settings.motionLevel],
   );
   const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   const panelAnimationsActive = panelAnimationDurationMs > 0 && !prefersReducedMotion;

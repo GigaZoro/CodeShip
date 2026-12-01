@@ -471,7 +471,8 @@ export const make = Effect.gen(function* () {
       Effect.flatMap((raw) => decodeRatesCache(raw)),
       Effect.map((saved) => {
         const parsed = parseRateTable(saved.document);
-        if (parsed.size === 0) return;
+        // A fetch may have finished during the read; its rates are newer.
+        if (parsed.size === 0 || ratesFetchedAtMs !== null) return;
         rates = parsed;
         ratesFetchedAtMs = saved.fetchedAtMs;
         ratesStatus = "cached";
@@ -1784,9 +1785,15 @@ export const make = Effect.gen(function* () {
       if (exists === false) {
         loggedUnreadable.delete(key);
         recordMissing(provider, dir, new Set(), yield* Clock.currentTimeMillis);
+        cover(source, windowStartMs);
+        return { ...identity, files: null } satisfies ScannedDir;
       }
-      if (exists === false) cover(source, windowStartMs);
-      return { ...identity, files: null } satisfies ScannedDir;
+      return {
+        ...identity,
+        files: null,
+        status: "failed",
+        message: "Could not check the transcript directory.",
+      } satisfies ScannedDir;
     }
     const listing =
       scanListings.get(key) ?? (yield* transcriptListing(key, dir, fileName, onProgress));
@@ -2304,7 +2311,9 @@ export const make = Effect.gen(function* () {
             savedUsageGap && (status === undefined || status === "ok" || status === "missing")
               ? "partial"
               : files === null && scannedFiles === 0
-                ? "missing"
+                ? status === "failed"
+                  ? "failed"
+                  : "missing"
                 : malformedRecords > 0
                   ? status === undefined || status === "ok"
                     ? "partial"
@@ -2641,7 +2650,11 @@ export const make = Effect.gen(function* () {
       paths.set(instanceId, owned);
     }
     if (sinceBySource.size === 0) return result;
-    yield* ensureRates(false);
+    // Metering gates paid turns, so it never waits on the network: it prices with the rates on
+    // hand and refreshes stale ones in the background. What they cannot price counts as spent.
+    // Not under ratesLock: a refresh holds it for the whole fetch.
+    yield* loadSavedRates;
+    yield* ensureRates(false).pipe(Effect.forkIn(scope));
     const startedAtMs = DateTime.toEpochMillis(now);
     const windowStartMs = Math.min(...sinceBySource.values()) - MTIME_SLACK_MS;
     const listings = new Map<string, Listing>();
@@ -2677,12 +2690,17 @@ export const make = Effect.gen(function* () {
       const sources = summary.sources.filter((source) =>
         owned.has(source.fingerprint.resolvedHomePath),
       );
-      const incomplete = sources.some((source) => source.status !== "ok");
+      // A history folder Claude has not created yet holds no spend; with no folder at all the
+      // account's spend cannot be known.
+      const incomplete = sources.some(
+        (source) => source.status !== "ok" && source.status !== "missing",
+      );
       result.set(instanceId, {
         ...result.get(instanceId),
-        spendUsd: sources.every((source) => source.status === "missing")
-          ? null
-          : buckets.reduce((total, bucket) => total + bucket.costUsd, 0),
+        spendUsd:
+          sources.length === 0
+            ? null
+            : buckets.reduce((total, bucket) => total + bucket.costUsd, 0),
         unpricedUsage: incomplete || buckets.some((bucket) => bucket.unpricedRecords > 0),
       });
     }

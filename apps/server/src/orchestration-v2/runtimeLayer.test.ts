@@ -62,7 +62,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -9370,6 +9373,210 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const projection = yield* orchestrator.getThreadProjection(threadId);
       assert.isNull(projection.thread.settledOverride);
     }),
+  );
+
+  it.effect("keeps an agent's pending archive when the thread settles first", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("runtime-layer-archive-survives-settle");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("archive-survives-settle-create"),
+        threadId,
+        projectId: ProjectId.make("archive-survives-settle-project"),
+        title: "Archive survives settle",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: "/tmp/runtime-layer-archive-survives-settle",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("archive-survives-settle-message"),
+        threadId,
+        messageId: MessageId.make("archive-survives-settle-message"),
+        text: "Fix it and then archive this thread.",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      });
+      const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0];
+      if (run === undefined) return yield* Effect.die(new Error("Run missing."));
+      const request = { runId: run.id, action: "archive" as const };
+      yield* orchestrator.dispatch({
+        type: "thread.organize-after-run.set",
+        commandId: CommandId.make("archive-survives-settle-request"),
+        threadId,
+        organizeAfterRun: request,
+      });
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        commandId: CommandId.make("archive-survives-settle-ended"),
+        events: [
+          {
+            id: EventId.make("archive-survives-settle-ended"),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+
+      // The auto-settle sweep can reach a finished thread before the archive waiter does.
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("archive-survives-settle-settle"),
+        threadId,
+      });
+
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(projection.thread.settledOverride, "settled");
+      assert.deepEqual(projection.thread.organizeAfterRun, request);
+    }),
+  );
+
+  it.effect.each(["completed", "failed", "unsettled", "pinned", "snoozed"] as const)(
+    "keeps an agent's turn-end settle across a server restart, applying it only if the run %s",
+    (status) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make(`runtime-layer-settle-across-restart-${status}`);
+        // Each instance owns its waiters in its own scope; closing it is the server stopping.
+        const startThreadManagement = Effect.gen(function* () {
+          const scope = yield* Scope.make();
+          const context = yield* Layer.buildWithScope(
+            ThreadManagementService.layer.pipe(Layer.provide(CommandReceiptStore.layer)),
+            scope,
+          );
+          return {
+            scope,
+            service: Context.get(context, ThreadManagementService.ThreadManagementService),
+          };
+        });
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`settle-across-restart-${status}-create`),
+          threadId,
+          projectId: ProjectId.make(`settle-across-restart-${status}-project`),
+          title: "Settle across restart",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: `/tmp/runtime-layer-settle-across-restart-${status}`,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`settle-across-restart-${status}-message`),
+          threadId,
+          messageId: MessageId.make(`settle-across-restart-${status}-message`),
+          text: "Fix it and then settle this thread.",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0];
+        if (run === undefined) return yield* Effect.die(new Error("Run missing."));
+
+        const before = yield* startThreadManagement;
+        assert.deepEqual(
+          yield* before.service.organizeThread({
+            threadId,
+            commandId: CommandId.make(`settle-across-restart-${status}-settle`),
+            action: "settle",
+            byOwnAgent: true,
+          }),
+          { settlesWhenTurnEnds: true },
+        );
+        yield* Scope.close(before.scope, Exit.void);
+        const after = yield* startThreadManagement;
+
+        if (status === "unsettled" || status === "pinned" || status === "snoozed") {
+          // Keeping the thread in view outranks the settle its agent asked for.
+          yield* orchestrator.dispatch(
+            status === "unsettled"
+              ? {
+                  type: "thread.unsettle",
+                  commandId: CommandId.make(`settle-across-restart-${status}-keep`),
+                  threadId,
+                  reason: "user",
+                }
+              : status === "pinned"
+                ? {
+                    type: "thread.pin",
+                    commandId: CommandId.make(`settle-across-restart-${status}-keep`),
+                    threadId,
+                  }
+                : {
+                    type: "thread.snooze",
+                    commandId: CommandId.make(`settle-across-restart-${status}-keep`),
+                    threadId,
+                    snoozedUntil: DateTime.formatIso(
+                      DateTime.add(yield* DateTime.now, { hours: 1 }),
+                    ),
+                  },
+          );
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          assert.isNull(projection.thread.organizeAfterRun);
+          return yield* Scope.close(after.scope, Exit.void);
+        }
+
+        const settled = orchestrator
+          .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "thread.settled" })
+          .pipe(Stream.runHead, Effect.forkChild);
+        const cleared = orchestrator
+          .streamStoredEventsFrom({
+            threadId,
+            afterSequence: 0,
+            eventType: "thread.metadata-updated",
+          })
+          .pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "thread.metadata-updated" &&
+                stored.event.payload.organizeAfterRun === null,
+            ),
+            Stream.runHead,
+            Effect.forkChild,
+          );
+        const settledFiber = yield* settled;
+        const clearedFiber = yield* cleared;
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          commandId: CommandId.make(`settle-across-restart-${status}-ended`),
+          events: [
+            {
+              id: EventId.make(`settle-across-restart-${status}-ended`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...run, status, startedAt: now, completedAt: now },
+            },
+          ],
+        });
+        // The settle clears the request itself; otherwise the waiter clears it as it gives up.
+        yield* Fiber.join(status === "completed" ? settledFiber : clearedFiber);
+
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(projection.thread.settledOverride, status === "completed" ? "settled" : null);
+        assert.isNull(projection.thread.organizeAfterRun);
+        yield* Scope.close(after.scope, Exit.void);
+      }),
   );
 
   it.effect("settles past held automatic messages but preserves a held user queue", () =>

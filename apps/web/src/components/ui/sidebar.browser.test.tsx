@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import "~/index.css";
 
 import { render } from "../../../test/render";
+import { getClientSettings, persistClientSettingsPatch } from "~/hooks/useSettings";
 import { Sidebar, SidebarProvider, SidebarRail, SidebarTrigger, useSidebar } from "./sidebar";
 
 function CollapseFromInside() {
@@ -305,6 +306,11 @@ it("keeps closed mobile sheet contents mounted and reports the sheet only while 
 
 it("opens the mobile sheet without a transition while panel animations are off", async () => {
   await page.viewport(390, 844);
+  const { motionLevel } = getClientSettings();
+  await persistClientSettingsPatch({ motionLevel: "off" }, async () => {});
+  await using _motion = {
+    [Symbol.asyncDispose]: () => persistClientSettingsPatch({ motionLevel }, async () => {}),
+  };
   await using screen = await render(
     <div data-panel-animations="false">
       <SidebarProvider>

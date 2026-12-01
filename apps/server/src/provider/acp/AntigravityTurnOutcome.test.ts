@@ -107,6 +107,17 @@ const STATUS_QUOTA_ERROR = Buffer.concat([
     "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m42s.",
   ),
 ]);
+// The agent's local proxy could not reach Google; Go renders a non-JSON body's status line as Status.
+const BACKEND_UNREACHABLE_ERROR = errorPayload(
+  "model unreachable: Error 502, Message: Bad Gateway: Failed to connect to backend API, Status: 502 Bad Gateway, Details: []",
+);
+// Mid-reply, the same proxy writes a second status line into the open stream.
+const BROKEN_STREAM_ERROR = errorPayload(
+  "iterateResponseStream: invalid stream chunk: HTTP/1.0 502 Bad Gateway\r\nServer: BaseHTTP/0.6 Python/3.14.8\r\nContent-Length: 20",
+);
+const UNKNOWN_ERROR = errorPayload(
+  "trajectory converter lost the cascade token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+);
 // The model's reply quoting the agent's quota notice is an ordinary planner response.
 const QUOTED_NOTICE = Buffer.from(
   "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 1 hour.",
@@ -351,6 +362,40 @@ describe("watchAntigravityPromptOutcome", () => {
         assert.equal(outcome?.failure.code, "INVALID_THINKING_SIGNATURE");
         assert.equal(outcome?.threadDisposition, "broken");
       }
+      // A proxy's 5xx is transient in both shapes, and any other error keeps its first line.
+      const failed = (error: Uint8Array) =>
+        turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, error],
+        ]);
+      assert.deepEqual(
+        yield* failed(BACKEND_UNREACHABLE_ERROR),
+        reusable({
+          class: "provider_error",
+          message: "Bad Gateway: Failed to connect to backend API",
+          code: "502",
+          retryable: true,
+        }),
+      );
+      assert.deepEqual(
+        yield* failed(BROKEN_STREAM_ERROR),
+        reusable({
+          class: "provider_error",
+          message: "iterateResponseStream: invalid stream chunk: HTTP/1.0 502 Bad Gateway",
+          code: "502",
+          retryable: true,
+        }),
+      );
+      const unknown = (yield* failed(UNKNOWN_ERROR))?.failure;
+      assert.match(unknown!.message, /^trajectory converter lost the cascade/);
+      assert.notInclude(unknown!.message, "ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+      assert.notInclude(unknown!.message, "stack trace");
+      assert.isNull(unknown!.retryable);
+      // A payload without the harness's error line gives no text to keep.
+      assert.equal(
+        (yield* failed(Buffer.from("opaque")))?.failure.message,
+        "Antigravity stopped this turn because of an error.",
+      );
       // A completed tool keeps its usage, and the turn still fails.
       assert.equal(
         (yield* turn(

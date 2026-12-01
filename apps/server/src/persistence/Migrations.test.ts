@@ -35,6 +35,8 @@ import AutoQuotaObservations from "./CodeShipMigrations/056_AutoQuotaObservation
 import WorkflowParticipantIndex from "./CodeShipMigrations/057_WorkflowParticipantIndex.ts";
 import AutoQuotaShadow from "./CodeShipMigrations/058_AutoQuotaShadow.ts";
 import AutoQuotaRequestTime from "./CodeShipMigrations/059_AutoQuotaRequestTime.ts";
+import CommandRunReceipts from "./CodeShipMigrations/061_CommandRunReceipts.ts";
+import ApiCreditGrantStop from "./CodeShipMigrations/062_ApiCreditGrantStop.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
@@ -234,7 +236,11 @@ describe("runMigrations", () => {
         assert.deepEqual(yield* sql`SELECT request_key, requested_ms FROM auto_quota_shadow`, [
           { request_key: "existing", requested_ms: null },
         ]);
-        assert.deepEqual(yield* runMigrations(), [[60, "WorkflowParticipantIndexJsonValid"]]);
+        assert.deepEqual(yield* runMigrations(), [
+          [60, "WorkflowParticipantIndexJsonValid"],
+          [61, "CommandRunReceipts"],
+          [62, "ApiCreditGrantStop"],
+        ]);
         assert.deepEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
@@ -644,6 +650,8 @@ it.effect("moves main's released Auto quota migrations past the sync's own fork 
         { migration_id: 57, name: "WorkflowParticipantIndex" },
         { migration_id: 58, name: "AutoQuotaShadow" },
         { migration_id: 59, name: "AutoQuotaRequestTime" },
+        { migration_id: 61, name: "CommandRunReceipts" },
+        { migration_id: 62, name: "ApiCreditGrantStop" },
       ],
     );
     assert.deepEqual(
@@ -656,7 +664,7 @@ it.effect("moves main's released Auto quota migrations past the sync's own fork 
 it.effect("runs the sync's own fork migrations that main's released history never recorded", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    // Main's release ran upstream through 77, then every fork migration recorded upstream at 78-134.
+    // Main's release ran upstream through 77, then every fork migration recorded upstream at 78-136.
     yield* runMigrations({ toMigrationInclusive: 77, toCodeShipMigrationInclusive: 53 });
     yield* Migrator.make({})({
       loader: Migrator.fromRecord({
@@ -664,11 +672,13 @@ it.effect("runs the sync's own fork migrations that main's released history neve
         "57_WorkflowParticipantIndex": WorkflowParticipantIndex,
         "58_AutoQuotaShadow": AutoQuotaShadow,
         "59_AutoQuotaRequestTime": AutoQuotaRequestTime,
+        "61_CommandRunReceipts": CommandRunReceipts,
+        "62_ApiCreditGrantStop": ApiCreditGrantStop,
       }),
       table: "codeship_migrations",
     });
     yield* sql`INSERT INTO effect_sql_migrations (migration_id, name, created_at)
-      SELECT migration_id + CASE WHEN migration_id < 54 THEN 77 ELSE 75 END, name, created_at
+      SELECT migration_id + CASE WHEN migration_id < 54 THEN 77 WHEN migration_id < 60 THEN 75 ELSE 74 END, name, created_at
       FROM codeship_migrations`;
     yield* sql`DROP TABLE codeship_migrations`;
     assert.deepEqual(
@@ -682,6 +692,7 @@ it.effect("runs the sync's own fork migrations that main's released history neve
     assert.includeDeepMembers(executed, [
       [54, "PayloadIndexesJsonValid"],
       [55, "RunDemandIndex"],
+      [60, "WorkflowParticipantIndexJsonValid"],
     ]);
     assert.deepEqual(yield* codeShipHistory, codeShipMigrationManifest);
     const indexes = new Map(

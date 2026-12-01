@@ -9,6 +9,7 @@ import type { SidebarGrouping } from "@t3tools/contracts/settings";
 export const ROW_MARKER_PRIORITY = [
   "needsYou",
   "failed",
+  "doneUnread",
   "pr",
   "machineOffline",
   "runningChildren",

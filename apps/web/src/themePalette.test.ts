@@ -10,6 +10,7 @@ import { appAtomRegistry } from "./rpc/atomRegistry";
 import {
   applyThemePalette,
   CALM_STATUS_VARIABLES,
+  CALM_DONE_UNREAD_VARIABLE,
   calmStatusVariables,
   canonicalThemePreference,
   contextChipVariables,
@@ -143,6 +144,35 @@ describe("theme files", () => {
     const restored = parseThemeFile(JSON.parse(serializeThemeFile(theme)));
     expect(restored.colors).toEqual(theme.colors);
     expect(restored.variants).toEqual(theme.variants);
+  });
+
+  it("round-trips status roles through a theme file and drops invalid entries", () => {
+    const theme = parseThemeFile({
+      version: THEME_FILE_VERSION,
+      name: "Roles",
+      appearance: "dark",
+      colors: { canvas: "#101010" },
+      statusRoles: {
+        dark: { attentionForeground: "#ffaa00", alarmSurface: "not a color", bogus: "#ffffff" },
+        light: { calmForeground: "nope" },
+        sepia: { calmForeground: "#ffffff" },
+      },
+    });
+    expect(Object.keys(theme.statusRoles ?? {})).toEqual(["dark"]);
+    expect(Object.keys(theme.statusRoles?.dark ?? {})).toEqual(["attentionForeground"]);
+    expect(parseThemeFile(JSON.parse(serializeThemeFile(theme))).statusRoles).toEqual(
+      theme.statusRoles,
+    );
+  });
+
+  it("keeps a theme without status roles free of the field", () => {
+    const theme = parseThemeFile({
+      version: THEME_FILE_VERSION,
+      name: "Plain",
+      appearance: "dark",
+      colors: { canvas: "#101010" },
+    });
+    expect("statusRoles" in theme).toBe(false);
   });
 
   it.each(["searchMatchBackground", "searchMatchActiveBackground"] as const)(
@@ -498,6 +528,33 @@ describe("theme files", () => {
     invalidateCustomThemes();
   });
 
+  it("keeps status roles when a stored theme is read back", () => {
+    const stored = new Map<string, string>();
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => stored.get(key) ?? null,
+        setItem: (key: string, value: string) => stored.set(key, value),
+      },
+    });
+    invalidateCustomThemes();
+    installCustomTheme(
+      parseThemeFile({
+        version: THEME_FILE_VERSION,
+        id: "roles",
+        name: "Roles",
+        appearance: "dark",
+        colors: { canvas: "#101010" },
+        statusRoles: { dark: { doneUnreadForeground: "#33aaff", attentionSurface: "oops" } },
+      }),
+    );
+    invalidateCustomThemes();
+    const restored = getCustomThemes().find((theme) => theme.id === "roles");
+    expect(Object.keys(restored?.statusRoles?.dark ?? {})).toEqual(["doneUnreadForeground"]);
+
+    vi.unstubAllGlobals();
+    invalidateCustomThemes();
+  });
+
   it("writes from the cached raw snapshot without risking a destructive reread", () => {
     const legacyTheme = {
       id: "legacy",
@@ -624,6 +681,65 @@ describe("calm status colors", () => {
           if (ratio < 4.5)
             failures.push(`${name}: ${salience} on ${surfaceName} ${ratio.toFixed(2)}`);
         }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  it("solves done-unread like the quiet color when a theme sets no status roles", () => {
+    for (const { name, colors } of palettes) {
+      const variables = calmStatusVariables(colors);
+      expect(variables[CALM_DONE_UNREAD_VARIABLE], name).toBe(
+        variables[CALM_STATUS_VARIABLES.calm],
+      );
+      expect(calmStatusVariables(colors, {}), name).toEqual(variables);
+    }
+  });
+
+  it("keeps theme status role foregrounds at AA on the surfaces they sit on", () => {
+    const failures: string[] = [];
+    for (const { name, colors } of palettes) {
+      const canvas = opaque(colors.canvas, "#ffffff");
+      const sidebar = opaque(colors.sidebar, canvas);
+      const dark = contrastRatio("#000000", canvas) < contrastRatio("#ffffff", canvas);
+      const roles = {
+        attentionForeground: "#ffaa00",
+        alarmForeground: "#ff3355",
+        doneUnreadForeground: "#33aaff",
+        attentionSurface: opaque("#ffaa00", canvas, dark ? 0.16 : 0.08),
+        alarmSurface: opaque("#ff3355", canvas, dark ? 0.16 : 0.08),
+        doneUnreadSurface: opaque("#33aaff", canvas, dark ? 0.16 : 0.08),
+      };
+      const variables = calmStatusVariables(colors, roles);
+      const pairs = [
+        [CALM_STATUS_VARIABLES.attention, roles.attentionSurface],
+        [CALM_STATUS_VARIABLES.alarm, roles.alarmSurface],
+        [CALM_DONE_UNREAD_VARIABLE, roles.doneUnreadSurface],
+      ] as const;
+      for (const [variable, surface] of pairs) {
+        for (const under of [canvas, sidebar]) {
+          const ratio = contrastRatio(variables[variable], opaque(surface, under));
+          if (ratio < 4.5) failures.push(`${name}: ${variable} on ${surface} ${ratio.toFixed(2)}`);
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  it("keeps the fallback surfaces of the status roles readable in every built-in theme", () => {
+    const failures: string[] = [];
+    for (const { name, colors } of palettes) {
+      const variables = calmStatusVariables(colors);
+      const canvas = opaque(colors.canvas, "#ffffff");
+      const fallbacks = [
+        [CALM_STATUS_VARIABLES.attention, colors.warningSurface],
+        [CALM_STATUS_VARIABLES.alarm, colors.errorSurface],
+        [CALM_DONE_UNREAD_VARIABLE, colors.accentSurface],
+      ] as const;
+      for (const [variable, surface] of fallbacks) {
+        const ratio = contrastRatio(variables[variable], opaque(surface, canvas));
+        if (ratio < 4.5)
+          failures.push(`${name}: ${variable} on its fallback surface ${ratio.toFixed(2)}`);
       }
     }
     expect(failures).toEqual([]);

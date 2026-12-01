@@ -4,6 +4,8 @@ import {
   MonitorIcon,
   MoonIcon,
   PaletteIcon,
+  PauseIcon,
+  PlayIcon,
   SlidersHorizontalIcon,
   SunIcon,
   SunMoonIcon,
@@ -11,7 +13,8 @@ import {
 
 import { useCustomThemes } from "../hooks/useCustomThemes";
 import { useEnvironmentThemeDefinitions } from "../hooks/useEnvironmentTheme";
-import { useClientSettings } from "../hooks/useSettings";
+import { useMediaQuery } from "../hooks/useMediaQuery";
+import { updateClientSettings, useClientSettings } from "../hooks/useSettings";
 import { useTheme } from "../hooks/useTheme";
 import { getThemeDefinition, standardThemeForMode } from "../themePalette";
 import {
@@ -205,11 +208,12 @@ export function useCommandPaletteThemeItems() {
       "thread details",
       "fold",
       "status colors",
+      "motion",
     ],
     title: t("Apply Calm preset"),
     description: calmPlan.isActive
       ? t("Already active")
-      : t("Compact spacing, Essentials details, fold older turns, calm status colors"),
+      : t("Compact spacing, Essentials details, fold older turns, calm status colors and motion"),
     icon: <SlidersHorizontalIcon className={ITEM_ICON_CLASS} />,
     titleTrailingContent: calmPlan.isActive ? (
       <span className="text-xs text-muted-foreground/70">{t("Current")}</span>
@@ -219,5 +223,43 @@ export function useCommandPaletteThemeItems() {
     },
   };
 
-  return { changeThemeItem, changeAppearanceItem, calmPresetItem, themeEditorItem };
+  // Reduced motion in the OS keeps them paused, so the toggle would do nothing.
+  const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
+  const indicatorsPaused = useClientSettings((settings) => settings.pauseContinuousIndicators);
+  const continuousIndicatorsItem: CommandPaletteActionItem | null = prefersReducedMotion
+    ? null
+    : {
+        kind: "action",
+        value: "action:toggle-continuous-indicators",
+        searchTerms: [
+          "pause",
+          "resume",
+          "spinner",
+          "pulse",
+          "shimmer",
+          "animation",
+          "motion",
+          "loop",
+        ],
+        title: indicatorsPaused
+          ? t("Resume continuous indicators")
+          : t("Pause continuous indicators"),
+        description: t("Spinners, pulses, and shimmer"),
+        icon: indicatorsPaused ? (
+          <PlayIcon className={ITEM_ICON_CLASS} />
+        ) : (
+          <PauseIcon className={ITEM_ICON_CLASS} />
+        ),
+        run: async () => {
+          await updateClientSettings({ pauseContinuousIndicators: !indicatorsPaused });
+        },
+      };
+
+  return {
+    changeThemeItem,
+    changeAppearanceItem,
+    calmPresetItem,
+    continuousIndicatorsItem,
+    themeEditorItem,
+  };
 }

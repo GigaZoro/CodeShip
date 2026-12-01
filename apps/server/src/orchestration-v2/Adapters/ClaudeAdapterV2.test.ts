@@ -3054,7 +3054,9 @@ describe("ClaudeAdapterV2 saved thinking", () => {
     assertAvailable: () => Effect.void,
     recordFailure: () => Effect.die("unused"),
     recordSuccess: () => Effect.die("unused"),
+    liftChargeStop: () => Effect.die("unused"),
     recordCheckSpend: () => Effect.die("unused"),
+    meter: Effect.die("unused"),
     changes: Stream.empty,
   });
 
@@ -5846,6 +5848,28 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect("passes only Anthropic's error text from a failed turn to credit checks", () =>
+    Effect.sync(() => {
+      const failed = {
+        type: "result",
+        subtype: "error_max_turns",
+        is_error: true,
+        errors: ["Reached the turn limit."],
+        permission_denials: [
+          {
+            tool_name: "Write",
+            tool_use_id: "toolu_1",
+            tool_input: { content: "API Error: 402 your payment method was declined" },
+          },
+        ],
+      } as unknown as ClaudeSdk.SDKResultMessage;
+      const text = ClaudeAdapterV2.claudeApiFailureText(failed);
+      expect(text).toEqual(["Reached the turn limit."]);
+      expect(ApiCreditBalance.apiCreditChargeReported(failed)).toBe(true);
+      expect(ApiCreditBalance.apiCreditChargeReported(text)).toBe(false);
+    }),
+  );
+
   it.effect(
     "records live API credit failure before terminalizing and blocks the next prompt",
     () => {
@@ -5883,7 +5907,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             successes++;
             reason = null;
           }),
+        liftChargeStop: () => Effect.void,
         recordCheckSpend: () => Effect.void,
+        meter: Effect.succeed(new Map()),
         changes: Stream.empty,
       });
       return Effect.gen(function* () {

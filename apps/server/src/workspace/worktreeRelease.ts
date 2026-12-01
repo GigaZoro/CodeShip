@@ -39,6 +39,7 @@ export {
   type ReleaseRequest,
 } from "./worktreeReleaseReceipt.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
 import { inspectPosixMetadata } from "../../../../scripts/lib/posix-worktree-metadata.ts";
 import {
   hasSetupOnlyStatus,
@@ -376,13 +377,18 @@ const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
     maxOutputBytes: options.maxOutputBytes ?? 4 * 1024 * 1024,
     ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
   });
-  if (result.stdoutTruncated || result.stderrTruncated || result.stderr.trim() !== "")
+  const stderr = result.stderr.trim();
+  if (result.stdoutTruncated || result.stderrTruncated || stderr !== "") {
+    const gitLines = gitErrorLines(stderr);
     return yield* new GitCommandError({
       operation: "WorktreeRelease.inspect",
       command: args[0]!,
       cwd,
       detail: "Incomplete Git inspection",
+      stderrLength: result.stderr.length,
+      ...(gitLines === "" ? {} : { diagnostics: `Git said: ${gitLines}` }),
     });
+  }
   return result.stdout;
 });
 

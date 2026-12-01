@@ -11,6 +11,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as UsageService from "../usage/UsageService.ts";
 import * as ApiCreditBalance from "./ApiCreditBalance.ts";
+import { layerWithSpend } from "./ApiCreditBalance.testkit.ts";
 import * as ApiCreditRecovery from "./ApiCreditRecovery.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 
@@ -41,7 +42,10 @@ it.effect("checks Claude credit in expiry order and recovers only on metered suc
     const providers = yield* Ref.make<ReadonlyArray<ServerProvider>>([plan, api]);
     const requests = yield* Ref.make(0);
     const response = yield* Ref.make({ status: 429, code: "rate_limit_exceeded" });
-    const balances = yield* ApiCreditBalance.make;
+    const spend = yield* Ref.make(0);
+    const balances = yield* ApiCreditBalance.make.pipe(
+      Effect.provide(layerWithSpend(Ref.get(spend))),
+    );
 
     yield* Effect.gen(function* () {
       const recovery = yield* ApiCreditRecovery.ApiCreditRecovery;
@@ -84,6 +88,11 @@ it.effect("checks Claude credit in expiry order and recovers only on metered suc
       assert.equal(recovered?.spendUsd, 0.00001);
       assert.equal(yield* Ref.get(requests), 3);
       yield* recovery.check(instanceId);
+      assert.equal(yield* Ref.get(requests), 3);
+      yield* Ref.set(spend, 190);
+      yield* balances.meter;
+      const stopped = yield* recovery.check(instanceId).pipe(Effect.flip);
+      assert.equal(stopped.detail, ApiCreditBalance.API_CREDIT_GRANT_USED_REASON);
       assert.equal(yield* Ref.get(requests), 3);
     }).pipe(
       Effect.provide(

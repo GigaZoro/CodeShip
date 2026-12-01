@@ -535,6 +535,30 @@ it.live.each(["refs/heads/main", "refs/remotes/origin/main"] as const)(
     }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
+const withGitStderr = (stderr: string) =>
+  Effect.updateService(GitVcsDriver.GitVcsDriver, (driver) => ({
+    ...driver,
+    execute: (input) =>
+      driver
+        .execute(input)
+        .pipe(Effect.map((result) => ({ ...result, stderr: result.stderr + stderr }))),
+  }));
+
+it.live("refuses a checkout whose Git inspection printed stderr, without quoting its values", () =>
+  Effect.gen(function* () {
+    const error = yield* Effect.flip(
+      queueRelease(yield* sealedCheckout()).pipe(
+        withGitStderr("warning: https://token@example.com/repo\n"),
+      ),
+    );
+    expect(error).toMatchObject({
+      _tag: "GitCommandError",
+      detail: "Incomplete Git inspection",
+      diagnostics: "Git said: warning: (message withheld)",
+    });
+  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
 it.live.each([
   { name: "invalid base name", property: "t3-merge-base", value: "bad..name" },
   { name: "invalid legacy name", property: "gh-merge-base", value: "bad..legacy" },

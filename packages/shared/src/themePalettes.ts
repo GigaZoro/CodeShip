@@ -101,6 +101,16 @@ export const THEME_COLOR_ROLES = [
 export type ThemeColorRole = (typeof THEME_COLOR_ROLES)[number];
 export type ThemeColors = Readonly<Record<ThemeColorRole, string>>;
 export type ThemeVariants = Readonly<Partial<Record<ThemeAppearance, ThemeColors>>>;
+export type ThemeStatusRole =
+  | "calmForeground"
+  | "attentionForeground"
+  | "alarmForeground"
+  | "doneUnreadForeground"
+  | "attentionSurface"
+  | "alarmSurface"
+  | "doneUnreadSurface";
+/** Optional per-appearance colours for the status salience levels; absent roles keep today's colours. */
+export type ThemeStatusRoles = Readonly<Partial<Record<ThemeStatusRole, string>>>;
 export type ThemeDefinition = Readonly<{
   id: string;
   label: string;
@@ -114,6 +124,7 @@ export type ThemeDefinition = Readonly<{
   css?: string;
   /** The 16 ANSI colours per appearance; terminals use their standard palette when a theme omits it. */
   terminalPalette?: Readonly<Partial<Record<ThemeAppearance, ReadonlyArray<string>>>>;
+  statusRoles?: Readonly<Partial<Record<ThemeAppearance, ThemeStatusRoles>>>;
 }>;
 
 export const TERMINAL_ANSI_COLOR_COUNT = 16;

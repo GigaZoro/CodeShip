@@ -4551,6 +4551,29 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }),
   );
 
+  it.effect("skips a malformed thread payload when resuming organize-after-run requests", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = yield* addRolledBackRecoveryCandidate("broken-organize-after-run");
+      const [row] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`;
+      const original = row!.payload_json;
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = '{broken'
+        WHERE thread_id = ${threadId}`;
+
+      const pending = yield* store.listThreadsOrganizingAfterRun().pipe(
+        Effect.ensuring(
+          Effect.orDie(
+            sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${original}
+                WHERE thread_id = ${threadId}`,
+          ),
+        ),
+      );
+      assert.isFalse(pending.some((entry) => entry.threadId === threadId));
+    }),
+  );
+
   // regression: #25157 streamed payloads are not re-parsed to read their indexed timestamps
   it.effect("indexes streamed payload timestamps without parsing the payload JSON", () =>
     Effect.gen(function* () {

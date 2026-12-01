@@ -25,7 +25,7 @@ of the selected theme.
 
 ## Density, status colors and accent color
 
-- **Calm preset** (web, desktop and mobile): apply a single quiet setup from **Settings → Appearance** or the **Apply Calm preset** command palette action. On web and desktop it sets **Compact spacing**, **Essentials** thread details, **Older turns** for folding finished work, and **Calm** status colors; on mobile it sets **Compact spacing** and **Calm** status colors. Notifications stay unchanged, and the diff list lets you **Undo** back to your prior values.
+- **Calm preset** (web, desktop and mobile): apply a single quiet setup from **Settings → Appearance** or the **Apply Calm preset** command palette action. On web and desktop it sets **Compact spacing**, **Essentials** thread details, **Older turns** for folding finished work, **Calm** status colors and **Calm** motion; on mobile it sets **Compact spacing** and **Calm** status colors. Notifications stay unchanged, and the diff list lets you **Undo** back to your prior values.
 - **Interface density**: **Compact spacing** tightens thread rows, folder headers, chat message gaps and settings rows on web and desktop, and the home thread list on mobile. Every button and row stays easy to hit. **Comfortable** is the default.
 - **Status colors** (web, desktop and mobile): **Calm**, the default, shows healthy statuses such as Working, Waiting and Done in gray, each with its own icon, and keeps color for what needs you: amber when you need to answer and red when something failed. On web and desktop it also stops the pulsing status dots and the shimmer on running tools, and quiets borders and long lines of text in chat. **Vivid** gives every status its own color, as before.
 - **Accent color** (web, desktop and mobile): pick a color for buttons, selection and focus rings. It applies over any theme, and **Theme** goes back to the theme's own color.
@@ -46,7 +46,7 @@ a message offers to reload, since the app shows a new language only after a relo
 
 The profile holds fonts and sizes, word wrap, sidebar grouping and sorting, the Working and manual
 steps shelves, confirmations, diff preferences, chat width, interface density, status colors, accent color, effort display, glass opacity, contrast,
-panel animations, time format, language, composer and send behavior, math rendering and
+motion, paused indicators, time format, language, composer and send behavior, math rendering and
 notifications. Themes, window sizes, browser settings, model favorites and per-project choices stay
 on each device.
 
@@ -86,10 +86,18 @@ preference is saved separately on each device.
 
 ## Motion
 
-The main sidebar, right panel, and terminal drawer open and close immediately by default. Move the
-**Panel animations** slider above 0 ms to add motion, up to 400 ms, unless reduced motion is enabled
-in your operating system. Moving between threads always snaps to the selected thread's panel state
-without replaying its transitions.
+On web and desktop, **Settings → Appearance → Motion** sets how much moves:
+
+- **Off**: panels open and close at once, and spinners, pulses and shimmer stand still.
+- **Calm** (default): panels slide briefly, and looping indicators move only in the chat in front of
+  you. Side chats, the sidebar, settings, menus and dialogs show them still.
+- **Expressive**: panels slide longer, and every looping indicator moves.
+
+**Pause continuous indicators** stops every loop at any motion level. While your operating system
+asks for reduced motion, loops always stay still and the switch stays on. The **Pause continuous
+indicators** command palette action switches it from anywhere. With reduced
+motion, panels also open without sliding. Moving between threads always snaps to the selected
+thread's panel state without replaying its transitions.
 
 ## Custom themes
 

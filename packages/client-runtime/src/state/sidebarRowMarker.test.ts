@@ -19,6 +19,7 @@ const UNGROUPED: SidebarGrouping = { machine: false, project: false };
 const EXPECTED_MARKERS = {
   needsYou: { suppressedBy: null },
   failed: { suppressedBy: null },
+  doneUnread: { suppressedBy: null },
   pr: { suppressedBy: null },
   machineOffline: { suppressedBy: null },
   runningChildren: { suppressedBy: null },

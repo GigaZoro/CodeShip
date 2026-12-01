@@ -3635,6 +3635,7 @@ export const CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "mcp__t3-code__t3_environment_read",
   "mcp__t3-code__t3_environment_links",
   "mcp__t3-code__t3_theme_read",
+  "mcp__t3-code__t3_command_receipts",
   "mcp__t3-code__html_preview",
   "mcp__t3-code__html_render",
   "mcp__t3-code__send_to_user",
@@ -7402,6 +7403,18 @@ export interface ClaudeAdapterV2Options {
     ) => Effect.Effect<void>;
   };
   readonly installationGate?: ProviderInstallationGate.ProviderInstallationGate["Service"];
+}
+
+/** Anthropic's error text in a failed frame; tool inputs and agent output are left out. */
+export function claudeApiFailureText(
+  message: SDKAssistantMessage | SDKResultMessage,
+): ReadonlyArray<string> {
+  if (message.type === "assistant")
+    return [
+      ...(message.error ? [message.error] : []),
+      ...message.message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])),
+    ];
+  return message.subtype === "success" ? [message.result] : message.errors;
 }
 
 export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
@@ -13552,7 +13565,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               (message.type === "assistant" && message.error) ||
               (message.type === "result" && message.is_error)
             )
-              yield* recordApiFailure(message);
+              yield* recordApiFailure(claudeApiFailureText(message));
             if (
               message.type === "result" &&
               message.subtype === "success" &&

@@ -35,6 +35,11 @@ export interface ProcessRunInput {
   readonly truncatedMarker?: string | undefined;
   /** Timed-out results discard partial stdout/stderr. */
   readonly timeoutBehavior?: "error" | "timedOutResult" | undefined;
+  /**
+   * `false` keeps a short helper in the server's process group. A detached one leads a group of
+   * its own, which the spawner signals after a failed exit, when that number may already be freed.
+   */
+  readonly detached?: boolean | undefined;
 }
 
 export interface ProcessRunOutput {
@@ -292,6 +297,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
             : {}),
           shell: spawnCommand.shell,
           forceKillAfter: FORCE_KILL_AFTER,
+          ...(input.detached === undefined ? {} : { detached: input.detached }),
         }),
       )
       .pipe(

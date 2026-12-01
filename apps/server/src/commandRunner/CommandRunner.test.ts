@@ -1,11 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off - The commands under test are real processes, watched through the files they leave.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
@@ -237,7 +238,7 @@ const layerTestIn = (prefix: string) =>
     providerShell(),
     ProcessRunner.layer,
     ServerConfig.layerTest(process.cwd(), { prefix }),
-    NodeCrypto.layer,
+    NodePlatformCrypto.layer,
     MemoryAdmission.layerTest(),
     CpuAdmission.layerTest(),
   ).pipe(
@@ -958,6 +959,52 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         const row = yield* commandRow(started.taskId);
         assert.equal(row?.status, "exited");
         assert.isNotNull(row?.delivered_at);
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "leaves a receipt with its exit code, the commit it started at and its reported tail's hash",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-receipt");
+        const git = (...args: ReadonlyArray<string>) =>
+          NodeChildProcess.execFileSync(
+            "git",
+            ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+            { cwd: chat.workspace, encoding: "utf8" },
+          ).trim();
+        git("init", "-q");
+        git("commit", "-q", "--allow-empty", "-m", "first");
+        const head = git("rev-parse", "HEAD");
+        // The command moves HEAD itself, as a landing does; its receipt keeps the commit it ran at.
+        const command = `git -c user.name=Test -c user.email=test@example.test commit -q --allow-empty -m later; echo checked; exit 3`;
+        const started = yield* withServer((runner) =>
+          runner
+            .run(callerOf(chat.threadId), keyed({ command, label: "Checks" }))
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        );
+        assert.notEqual(git("rev-parse", "HEAD"), head);
+        const result = (yield* taskOf(chat.threadId, started.taskId))?.result ?? "";
+        const tail = /\nLast output:\n([\s\S]*)\nFull output: /.exec(result)?.[1];
+        assert.equal(tail, "checked");
+        const receipts = yield* withServer((runner) => runner.receipts(chat.threadId, 20));
+        assert.deepStrictEqual(receipts, [
+          {
+            taskId: started.taskId,
+            label: "Checks",
+            command,
+            cwd: chat.workspace,
+            worktree: chat.workspace,
+            head,
+            status: "exited",
+            exitCode: 3,
+            startedAt: receipts[0]!.startedAt,
+            endedAt: receipts[0]!.endedAt,
+            outputTailSha256: NodeCrypto.createHash("sha256").update(tail!).digest("hex"),
+            logPath: started.logPath,
+          },
+        ]);
+        assert.isNotNull(receipts[0]!.endedAt);
       }),
   );
 
@@ -2977,6 +3024,9 @@ const windowsFixture = Effect.gen(function* () {
       run: (input) =>
         Effect.gen(function* () {
           const script = input.args.join(" ");
+          // These workspaces are not git checkouts.
+          if (input.command === "git")
+            return { ...processOutput(), code: ChildProcessSpawner.ExitCode(128) };
           if (input.command === "job-host.exe" && input.args[0] === "stop") {
             fixture.stopRequests.push(input.args);
             const member = jobs.get(input.args[1]!.split(".").at(-1)!);
@@ -5584,6 +5634,8 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
               Effect.gen(function* () {
                 if (input.command === "job-host.exe" && input.args[0] === "stop")
                   return processOutput();
+                if (input.command === "git")
+                  return { ...processOutput(), code: ChildProcessSpawner.ExitCode(128) };
                 assert.isTrue(
                   input.args.some((arg) => arg.includes("Win32_Process -MethodName Create")),
                 );

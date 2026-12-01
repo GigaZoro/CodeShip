@@ -61,6 +61,7 @@ describe("planCalmPreset", () => {
       threadDetailsItems: debugItems,
       foldFinishedWork: "never",
       statusColors: "vivid",
+      motionLevel: "expressive",
       notificationMode: "notifications-and-sound",
       inAppNotificationsEnabled: true,
     };
@@ -93,21 +94,29 @@ describe("planCalmPreset", () => {
         from: "Vivid",
         to: "Calm",
       },
+      {
+        key: "motionLevel",
+        label: "Motion",
+        from: "Expressive",
+        to: "Calm",
+      },
     ]);
     expect(plan.patch).toEqual({
       interfaceDensity: "compact",
       threadDetailsItems: {},
       foldFinishedWork: "older",
       statusColors: "calm",
+      motionLevel: "calm",
     });
     expect(plan.undoPatch).toEqual({
       interfaceDensity: "comfortable",
       threadDetailsItems: debugItems,
       foldFinishedWork: "never",
       statusColors: "vivid",
+      motionLevel: "expressive",
     });
     expect(formatCalmPresetChanges(plan.changes)).toBe(
-      "Interface density: Comfortable → Compact spacing · Thread details: Debug → Essentials · Fold finished work: Never → Older turns · Status colors: Vivid → Calm",
+      "Interface density: Comfortable → Compact spacing · Thread details: Debug → Essentials · Fold finished work: Never → Older turns · Status colors: Vivid → Calm · Motion: Expressive → Calm",
     );
   });
 
@@ -182,12 +191,13 @@ describe("applyCalmPreset and undoCalmPreset", () => {
     expect(undoCalmPreset(applied!)).toBe(false);
   });
 
-  it("returns null when Calm is already active", () => {
+  it("returns null when Calm is already active, and Off motion counts as calm", () => {
     using _cleanup = setup({
       interfaceDensity: "compact",
       threadDetailsItems: {},
       foldFinishedWork: "older",
       statusColors: "calm",
+      motionLevel: "off",
     });
 
     expect(applyCalmPreset()).toBeNull();
