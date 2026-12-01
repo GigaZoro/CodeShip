@@ -4,12 +4,14 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2RemoteTaskChild,
   type OrchestrationV2Run,
+  type OrchestrationV2Subagent,
   type OrchestrationV2TaskCommand,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
   isOrchestrationV2WorkActive,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
+import * as DateTime from "effect/DateTime";
 import * as Predicate from "effect/Predicate";
 
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
@@ -133,6 +135,45 @@ const CHILD_RUN_ACTIVE_STATUSES: ReadonlySet<OrchestrationV2ThreadShell["status"
   "running",
   "waiting",
 ]);
+
+// A result is offered to its agent within moments; a bound keeps one that never arrives from
+// holding its chat active for good.
+const TASK_RESULT_DELIVERY_GRACE_MS = 10 * 60 * 1_000;
+
+/**
+ * A finished task's result lands before the run that hands it to the agent is requested, so in
+ * between the chat looks idle, and settling it then reopens it a moment later.
+ */
+export function taskResultAwaitsDelivery(
+  landedAt: DateTime.Utc | null | undefined,
+  nowMs: number,
+): boolean {
+  return (
+    landedAt != null && nowMs - DateTime.toEpochMillis(landedAt) < TASK_RESULT_DELIVERY_GRACE_MS
+  );
+}
+
+export function isTerminalDelegatedTaskStatus(status: OrchestrationV2Subagent["status"]): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "interrupted"
+  );
+}
+
+/** A finished delegated task or command whose result its agent has not been handed yet. */
+export function taskResultUndelivered(
+  task: Pick<OrchestrationV2Subagent, "status" | "completionDelivery" | "updatedAt">,
+  nowMs: number,
+): boolean {
+  const state = task.completionDelivery?.state;
+  return (
+    isTerminalDelegatedTaskStatus(task.status) &&
+    (state === "pending" || state === "claimed") &&
+    taskResultAwaitsDelivery(task.updatedAt, nowMs)
+  );
+}
 
 /** What deciding whether a child chat still works reads from its shell, on the server or a client. */
 export interface RunningChildThreadInput {

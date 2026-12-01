@@ -1352,6 +1352,7 @@ it.effect.each([
                   organizeAfterRun: stored ? { runId, action } : null,
                 },
                 runs: [{ id: runId, status, completedAt }],
+                subagents: [],
               } as unknown as OrchestrationV2ThreadProjection),
             dispatch: (command) =>
               Effect.sync(() => {
@@ -1414,7 +1415,23 @@ it.effect.each([
     initialWakeStatus: "failed" as const,
     outcome: "gives up after the wake" as const,
   },
-])("organizeAfterRun $name as the turn ends", ({ wake, initialWakeStatus, outcome }) =>
+  // The result lands a moment before the run that hands it to the agent is requested.
+  {
+    name: "waits for a finished task's result to start its run",
+    wake: { delegatedCompletion: {} },
+    initialWakeStatus: "running" as const,
+    resultFirst: 0,
+    outcome: "settles after the wake, without settling first" as const,
+  },
+  // A delivery that never arrives stops holding the settle once its grace runs out.
+  {
+    name: "settles past a result whose delivery never arrived",
+    wake: { delegatedCompletion: {} },
+    initialWakeStatus: "running" as const,
+    resultFirst: -11 * 60_000,
+    outcome: "settles now" as const,
+  },
+])("organizeAfterRun $name as the turn ends", ({ wake, initialWakeStatus, outcome, resultFirst }) =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:settle-after-wake");
     const threadId = ThreadId.make("thread:thread-management:settle-after-wake");
@@ -1425,6 +1442,7 @@ it.effect.each([
     const wakeCompletedAt = DateTime.makeUnsafe("2026-09-13T07:00:05.000Z");
     const dispatched: Array<OrchestrationV2ServerCommand> = [];
     let wakeStatus: "queued" | "running" | "completed" | "cancelled" | "failed" = initialWakeStatus;
+    let wakeRequested = resultFirst === undefined;
     const layerTest = ThreadManagementService.layer.pipe(
       Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
       Layer.provide(
@@ -1435,6 +1453,7 @@ it.effect.each([
           listThreadsOrganizingAfterRun: () => Effect.succeed([]),
           getThreadRecords: (_threadId, fields) =>
             Effect.sync(() => {
+              const undelivered = !wakeRequested;
               const records = {
                 thread: {
                   id: threadId,
@@ -1444,17 +1463,33 @@ it.effect.each([
                 },
                 runs: [
                   { id: runId, ordinal: 1, status: "completed", completedAt },
-                  {
-                    id: wakeRunId,
-                    ordinal: 2,
-                    status: wakeStatus,
-                    userMessageId: wakeMessageId,
-                    startedAt: wakeStatus === "cancelled" ? null : completedAt,
-                    completedAt: wakeStatus === "completed" ? wakeCompletedAt : null,
-                  },
+                  ...(wakeRequested
+                    ? [
+                        {
+                          id: wakeRunId,
+                          ordinal: 2,
+                          status: wakeStatus,
+                          userMessageId: wakeMessageId,
+                          startedAt: wakeStatus === "cancelled" ? null : completedAt,
+                          completedAt: wakeStatus === "completed" ? wakeCompletedAt : null,
+                        },
+                      ]
+                    : []),
                 ],
                 messages: [{ id: wakeMessageId, role: "user", ...wake }],
+                subagents: undelivered
+                  ? [
+                      {
+                        status: "completed",
+                        completionDelivery: { state: "claimed", observedByRunId: null },
+                        updatedAt: DateTime.makeUnsafe(resultFirst ?? 0),
+                      },
+                    ]
+                  : [],
               } as unknown as OrchestrationV2ThreadProjection;
+              // Its wake run is requested once the settle has seen the result waiting.
+              if (undelivered && (fields as ReadonlyArray<string>).includes("subagents"))
+                wakeRequested = true;
               // The wake finishes while the settle waits on it.
               if (
                 wakeStatus === "running" &&
@@ -1486,9 +1521,11 @@ it.effect.each([
       Effect.provide(layerTest),
     );
 
-    yield* service
+    const organizing = yield* service
       .organizeAfterRun({ projectId, threadId, runId, action: "settle" })
-      .pipe(Effect.ignore);
+      .pipe(Effect.ignore, Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    yield* Fiber.join(organizing);
 
     // Following the wake records it, so a restart meanwhile resumes the wait on it.
     const followsWake = {
@@ -1508,6 +1545,11 @@ it.effect.each([
         "settles now": [{ type: "thread.settle", settledAt: completedAt }, clears],
         "gives up": [clears],
         "gives up after the wake": [followsWake, clears],
+        "settles after the wake, without settling first": [
+          followsWake,
+          { type: "thread.settle", settledAt: wakeCompletedAt },
+          clears,
+        ],
       }[outcome],
     );
   }),

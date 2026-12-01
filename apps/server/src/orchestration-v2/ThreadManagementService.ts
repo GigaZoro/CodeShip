@@ -58,6 +58,7 @@ import {
   backgroundTaskHoldsCompletion,
   backgroundWorkHoldsCompletion,
   isRunningChildThread,
+  taskResultUndelivered,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { quietPastLimit } from "@t3tools/shared/orchestrationTiming";
@@ -730,6 +731,7 @@ function latestSteerableRun(
 }
 
 const SETTLE_AFTER_RUN_WAIT_MS = 24 * 60 * 60 * 1_000;
+const TASK_RESULT_DELIVERY_POLL = Duration.seconds(1);
 const FORCE_STOP_REASON = "Force stopped by user";
 const FORCE_STOP_RELEASE_WAIT = "10 seconds";
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
@@ -1865,6 +1867,16 @@ const make = Effect.gen(function* () {
         // The agent did not see this work when it asked to settle, so work that holds completion keeps the thread active.
         const shell = yield* orchestrator.getThreadShell(input.threadId);
         if (backgroundWorkHoldsCompletion(shell?.pendingBackgroundTasks ?? [])) return;
+      }
+      // A finished task's result starts a run that continues this work, but only moments after
+      // it lands; settling in between would reopen the thread, so wait for that run instead.
+      const { subagents } = yield* getProjectThreadRecords(input, ["subagents"], {
+        omitSettledSubagents: true,
+      });
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (subagents.some((task) => taskResultUndelivered(task, nowMs))) {
+        yield* Effect.sleep(TASK_RESULT_DELIVERY_POLL);
+        continue;
       }
       const next = yield* dispatch(
         input.action === "settle"
