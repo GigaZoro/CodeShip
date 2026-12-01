@@ -39,6 +39,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   acceptedOptionSelections,
   modelPicksEqual,
+  pinnedModelSelection,
   resolveSelectableModel,
   withModelSelectionOptions,
 } from "@t3tools/shared/model";
@@ -1050,11 +1051,12 @@ function crossProviderRoutes(
       const targetDescriptors = targetProvider?.models.find(
         (candidate) => candidate.slug === account.model,
       )?.capabilities?.optionDescriptors;
-      const routedBase: ModelSelection = {
+      // A cross-provider route names its account, so it never carries an Auto flag on.
+      const routedBase = pinnedModelSelection({
         ...selection,
         instanceId: account.instanceId,
         model: account.model,
-      };
+      });
       const routedSelection = preferNamed
         ? routedBase
         : withModelSelectionOptions(

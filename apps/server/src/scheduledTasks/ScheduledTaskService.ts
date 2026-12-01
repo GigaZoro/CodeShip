@@ -13,7 +13,7 @@ import {
   managedPolicyDeniedMessage,
   managedRuntimeModeDenial,
 } from "@t3tools/contracts/managedPolicy";
-import { AutoRoutingConstraints, type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isOrchestrationV2TerminalRunStatus } from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpSharedScheduledTasksResult } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
@@ -390,9 +390,7 @@ const decodeWorkspaceStrategyJson = Schema.decodeUnknownEffect(
 const decodeModelSelectionJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTask.fields.modelSelection),
 );
-const FallbackModelSelectionsJson = Schema.fromJsonString(
-  Schema.Array(ScheduledTask.fields.modelSelection),
-);
+const FallbackModelSelectionsJson = Schema.fromJsonString(Schema.Array(ModelSelection));
 const encodeFallbackModelSelectionsJson = Schema.encodeSync(FallbackModelSelectionsJson);
 const decodeFallbackModelSelectionsJson = Schema.decodeUnknownEffect(FallbackModelSelectionsJson);
 const decodeSharedProjectJson = Schema.decodeUnknownEffect(
