@@ -52,6 +52,7 @@ import {
   keepModuleCache,
   makeScopedTempDir,
   movesRenderBudget,
+  needsChromium,
   runSpawner,
   runSteps,
   noticingSleep,
@@ -114,6 +115,14 @@ describe("check:changed", () => {
     ["apps/server/src/ws.ts", false],
   ])("runs the render budget when %s changes: %s", (file, runs) => {
     expect(movesRenderBudget(file)).toBe(runs);
+  });
+
+  it.each([
+    [["packages/contracts/src/orchestrationV2.ts"], [], true],
+    [["apps/web/src/a.tsx"], ["apps/web/src/a.browser.test.tsx"], true],
+    [["apps/server/src/ws.ts"], ["apps/server/src/ws.test.ts"], false],
+  ])("installs Chromium for %j with tests %j: %s", (files, tests, installs) => {
+    expect(needsChromium(files, tests)).toBe(installs);
   });
 
   it("bounds the default concurrency by the scarcer of cores and available memory", () => {

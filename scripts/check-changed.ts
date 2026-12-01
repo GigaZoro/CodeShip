@@ -1164,6 +1164,9 @@ export const adjacentTests = (files: Iterable<string>, code: ReadonlyArray<strin
 // CI runs the .github/scripts tests with `node --test`; vitest passes a failing node:test file.
 const NODE_TEST = /^\.github[/\\]scripts[/\\]/;
 const WEB_BROWSER_TEST = /^apps[/\\]web[/\\].*\.browser\.test\.tsx?$/;
+// The render budget launches the same Chromium as the web browser tests.
+export const needsChromium = (files: ReadonlyArray<string>, tests: ReadonlyArray<string>) =>
+  files.some(movesRenderBudget) || tests.some((file) => WEB_BROWSER_TEST.test(file));
 export const splitTests = (tests: Iterable<string>) => {
   const all = [...tests];
   return {
@@ -2602,9 +2605,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
   }
 
-  // Web browser tests run in the Chromium build CI installs for this Playwright, which no
-  // package install fetches. Already installed, this takes about two seconds.
-  if (vitestTests.some((file) => WEB_BROWSER_TEST.test(file))) {
+  // Chromium for this Playwright comes from no package install. Already installed, this takes
+  // about two seconds.
+  if (needsChromium(files, vitestTests)) {
     const chromium = yield* vp([
       "exec",
       "node",
