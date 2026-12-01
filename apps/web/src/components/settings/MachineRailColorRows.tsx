@@ -101,7 +101,9 @@ export function MachineRailColorRows() {
   const updateSettings = useUpdateScopedSettings();
   const overrides = settings.machineAccentOverrides;
   const setOverride = (environmentId: string, color: string | null) => {
-    const { [environmentId]: _removed, ...rest } = overrides;
+    const rest = Object.fromEntries(
+      Object.entries(overrides).filter(([key]) => key !== environmentId),
+    );
     updateSettings({
       machineAccentOverrides: color === null ? rest : { ...rest, [environmentId]: color },
     });
