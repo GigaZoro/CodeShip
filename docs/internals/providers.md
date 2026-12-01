@@ -46,7 +46,9 @@ gets a 401, renews without it. So an added Claude account's folder never links C
 [the Claude driver](../../apps/server/src/provider/Drivers/ClaudeMcpSignInRenewal.ts) has Claude
 renew each MCP sign-in four minutes before it expires, while the old token still works. A sign-in
 that expired anyway (after sleep or a long restart) is renewed once before any new Claude process of
-the account starts, and every process starting meanwhile waits for that renewal.
+the account starts, and every process starting meanwhile waits for that renewal. When it fails, a
+start waits for the next try itself, up to three a minute apart, since not every failed start runs
+again (a delegated child's does not); then it goes ahead.
 
 The `opencode` driver probes the installed version and runs the 1.x or 2.x runtime. OpenCode's MCP
 registrations are directory-scoped, while T3's MCP connection is thread-scoped, so threads in one

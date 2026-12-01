@@ -140,7 +140,9 @@ describe("makeClaudeMcpSignInRenewal", () => {
           { storeKey: "burst-expiring", expiresAt: 2 * MINUTE, startsAfterWait: true },
         ]) {
           let renewals = 0;
-          let current = expiresAt;
+          // The cases share one test clock.
+          const now = yield* Clock.currentTimeMillis;
+          let current = now + expiresAt;
           const started = yield* Deferred.make<void>();
           const release = yield* Deferred.make<void>();
           const renewal = yield* makeClaudeMcpSignInRenewal({
@@ -151,7 +153,7 @@ describe("makeClaudeMcpSignInRenewal", () => {
               Effect.sync(() => renewals++).pipe(
                 Effect.andThen(Deferred.succeed(started, undefined)),
                 Effect.andThen(Deferred.await(release)),
-                Effect.andThen(Effect.sync(() => (current = 60 * MINUTE))),
+                Effect.andThen(Effect.sync(() => (current = now + 60 * MINUTE))),
                 Effect.asVoid,
               ),
           });
@@ -162,6 +164,11 @@ describe("makeClaudeMcpSignInRenewal", () => {
           yield* Deferred.await(started);
           for (const chat of chats) assert.isUndefined(chat.pollUnsafe());
           yield* TestClock.adjust("30 seconds");
+          if (!startsAfterWait) {
+            // An expired token holds the start longer, then fails it as never sent.
+            for (const chat of chats) assert.isUndefined(chat.pollUnsafe());
+            yield* TestClock.adjust("210 seconds");
+          }
           for (const result of yield* Effect.forEach(chats, Fiber.join)) {
             assert.strictEqual(result._tag, startsAfterWait ? "Success" : "Failure", storeKey);
           }
@@ -177,18 +184,11 @@ describe("makeClaudeMcpSignInRenewal", () => {
     "keeps chats off an expired sign-in through three failed renewals, a minute apart",
     () =>
       Effect.gen(function* () {
-        for (const { storeKey, onlineFromRenewal, results } of [
-          {
-            storeKey: "expired-back-online",
-            onlineFromRenewal: 2,
-            results: ["Failure", "Success"],
-          },
+        // A start waits for the next try itself: nothing starts a delegated child's turn again.
+        for (const { storeKey, onlineFromRenewal, startsAfterRenewals } of [
+          { storeKey: "expired-back-online", onlineFromRenewal: 2, startsAfterRenewals: 2 },
           // A server that stays down stops holding chats after the third renewal.
-          {
-            storeKey: "expired-server-down",
-            onlineFromRenewal: Infinity,
-            results: ["Failure", "Failure", "Success", "Success"],
-          },
+          { storeKey: "expired-server-down", onlineFromRenewal: Infinity, startsAfterRenewals: 3 },
         ]) {
           let renewals = 0;
           let current = -MINUTE;
@@ -205,21 +205,17 @@ describe("makeClaudeMcpSignInRenewal", () => {
               ),
           });
 
-          const chat = Effect.result(renewal.ensureFresh).pipe(
-            Effect.map((result) => [result._tag, renewals] as const),
-          );
-          const seen = [yield* chat];
-          // A retry at once does not renew again.
-          assert.deepStrictEqual(yield* chat, seen[0], storeKey);
-          for (const _ of results.slice(1)) {
+          const chat = yield* Effect.forkScoped(Effect.result(renewal.ensureFresh));
+          yield* TestClock.adjust("55 seconds");
+          for (let tries = 1; tries < startsAfterRenewals; tries++) {
+            assert.deepStrictEqual([chat.pollUnsafe(), renewals], [undefined, tries], storeKey);
             yield* TestClock.adjust("1 minute");
-            seen.push(yield* chat);
           }
-          assert.deepStrictEqual(
-            seen,
-            results.map((result, step) => [result, Math.min(step + 1, 3)] as const),
-            storeKey,
-          );
+          assert.isDefined(chat.pollUnsafe(), storeKey);
+          assert.strictEqual((yield* Fiber.join(chat))._tag, "Success", storeKey);
+          // A later chat does not wait or renew again.
+          yield* renewal.ensureFresh;
+          assert.strictEqual(renewals, startsAfterRenewals, storeKey);
         }
       }),
   );

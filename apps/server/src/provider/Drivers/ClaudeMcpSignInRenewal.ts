@@ -14,6 +14,10 @@ const CHECK_INTERVAL_MS = 60_000;
 const MIN_RENEW_INTERVAL_MS = 60_000;
 const RETRY_AFTER_EXPIRY_MS = 15 * 60_000;
 const PROCESS_START_WAIT = Duration.seconds(30);
+// An expired sign-in holds a start longer, through its tries: not every failed start runs again
+// (a delegated child's does not). Stays under the 5 minutes a start step may take.
+const EXPIRED_START_WAIT = Duration.minutes(4);
+const EXPIRED_START_CHECK = Duration.seconds(1);
 // Chats wait for at most this many renewals of an expired sign-in, a minute apart, then start
 // anyway, so a server that stays down does not hold every chat on the account.
 const START_RENEW_TRIES = 3;
@@ -128,7 +132,7 @@ export const planClaudeMcpRenewals = (input: {
   return { due, dueForStart, blockingStart, nextCheckAt };
 };
 
-/** A sign-in was still expired after its renewal, or when the wait ran out; the start can be retried. */
+/** A sign-in was still expired and being renewed when the wait ran out; the start can be retried. */
 export class ClaudeMcpSignInRenewalPendingError extends Schema.TaggedError<ClaudeMcpSignInRenewalPendingError>()(
   "ClaudeMcpSignInRenewalPendingError",
   {},
@@ -140,9 +144,10 @@ export class ClaudeMcpSignInRenewalPendingError extends Schema.TaggedError<Claud
 
 export interface ClaudeMcpSignInRenewal {
   /**
-   * Renews sign-ins that expired or are about to and waits for them (30 s at most). Fails while a
-   * configured one is expired and being renewed or under START_RENEW_TRIES renewals since: Claude
-   * would renew it on a 401 without its lock, retiring the refresh token another chat uses.
+   * Renews sign-ins that expired or are about to and waits for them (30 s at most). While a
+   * configured one is expired and being renewed or under START_RENEW_TRIES renewals since, it
+   * keeps waiting and renewing, and fails after EXPIRED_START_WAIT: Claude would renew it on a
+   * 401 without its lock, retiring the refresh token another chat uses.
    */
   readonly ensureFresh: Effect.Effect<void, ClaudeMcpSignInRenewalPendingError>;
 }
@@ -254,16 +259,29 @@ export const makeClaudeMcpSignInRenewal = Effect.fn("makeClaudeMcpSignInRenewal"
     }
   });
 
-  const ensureFresh = Effect.gen(function* () {
+  const startForChat = Effect.gen(function* () {
     const { nowMs, plan } = yield* planNow;
     yield* Effect.forEach(plan.dueForStart, (signIn) => start(signIn, nowMs), { discard: true });
+  });
+
+  const renewOnce = Effect.gen(function* () {
+    yield* startForChat;
     yield* Effect.forEach([...renewing.values()], (done) => Deferred.await(done), {
       concurrency: "unbounded",
       discard: true,
     });
-  }).pipe(
-    Effect.timeoutOrElse({ duration: PROCESS_START_WAIT, orElse: () => Effect.void }),
-    Effect.andThen(failIfExpired),
+  }).pipe(Effect.timeoutOrElse({ duration: PROCESS_START_WAIT, orElse: () => Effect.void }));
+
+  const waitOutExpired = Effect.gen(function* () {
+    while ((yield* planNow).plan.blockingStart.length > 0) {
+      yield* Effect.sleep(EXPIRED_START_CHECK);
+      yield* startForChat;
+    }
+  });
+
+  const ensureFresh = renewOnce.pipe(
+    Effect.andThen(waitOutExpired),
+    Effect.timeoutOrElse({ duration: EXPIRED_START_WAIT, orElse: () => failIfExpired }),
     Effect.catchDefect(logDefect),
   );
 
