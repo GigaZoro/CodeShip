@@ -24,5 +24,11 @@ it.effect("keeps a malformed subagent payload writable and workflow demand reada
       [{ payload_json: BROKEN }],
     );
     assert.deepStrictEqual(yield* readAcceptedQuotaWorkflows(), []);
+
+    // A valid participant whose declaring task holds the malformed payload.
+    yield* sql`INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,parent_node_id,provider,driver,origin,status,updated_at,completion_delivery_state,payload_json)
+      VALUES ('member','thread','parent','node','custom','custom','app_owned','running','today','pending',
+        ${JSON.stringify({ workflowParticipation: { participant: "critic", declaredBy: "broken" } })})`;
+    assert.deepStrictEqual(yield* readAcceptedQuotaWorkflows(), []);
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

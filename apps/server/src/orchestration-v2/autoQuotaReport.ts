@@ -302,19 +302,19 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
       ? []
       : yield* sql<Participant>`
     WITH touched AS (
-      SELECT s.thread_id, COALESCE(json_extract(s.payload_json,'$.workflowParticipation.declaredBy'),s.subagent_id) AS owner
+      SELECT s.thread_id, COALESCE(CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json, '$.workflowParticipation.declaredBy') END, s.subagent_id) AS owner
       FROM orchestration_v2_projection_subagents s
       WHERE s.thread_id IN (SELECT value FROM json_each(${encodeIds(results.map((r) => r.thread_id))}))
         AND s.run_id IN (SELECT value FROM json_each(${runIds}))
-        AND json_type(s.payload_json,'$.workflowParticipation')='object'
+        AND CASE WHEN json_valid(s.payload_json) THEN json_type(s.payload_json, '$.workflowParticipation') END = 'object'
       UNION
-      SELECT s.thread_id, COALESCE(json_extract(s.payload_json,'$.workflowParticipation.declaredBy'),s.subagent_id)
+      SELECT s.thread_id, COALESCE(CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json, '$.workflowParticipation.declaredBy') END, s.subagent_id)
       FROM orchestration_v2_projection_subagents s WHERE s.subagent_id IN (SELECT value FROM json_each(${encodeIds([...tasks.keys()])}))
-        AND json_type(s.payload_json,'$.workflowParticipation')='object'
+        AND CASE WHEN json_valid(s.payload_json) THEN json_type(s.payload_json, '$.workflowParticipation') END = 'object'
     )
     SELECT touched.owner, s.subagent_id AS task, s.run_id AS run, s.driver, s.status,
       json_extract(s.payload_json,'$.workflowParticipation.participant') AS participant,
-      json_extract(root.payload_json,'$.workflowParticipation.rounds') AS rounds,
+      CASE WHEN json_valid(root.payload_json) THEN json_extract(root.payload_json,'$.workflowParticipation.rounds') END AS rounds,
       json_extract(s.payload_json,'$.modelSelection') AS selection, json_extract(s.payload_json,'$.workflowRole') AS role,
       json_extract(s.payload_json,'$.remoteChild.environmentId') AS remote,
       (s.status IN ('pending','running','waiting','idle') OR s.completion_delivery_state IN ('pending','claimed')
@@ -322,11 +322,11 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
         OR observer.status IN ('queued','preparing','starting','running','waiting')) AS in_flight
     FROM touched JOIN orchestration_v2_projection_subagents root ON root.thread_id=touched.thread_id AND root.subagent_id=touched.owner
     JOIN orchestration_v2_projection_subagents s ON s.thread_id=touched.thread_id AND
-      COALESCE(json_extract(s.payload_json,'$.workflowParticipation.declaredBy'),s.subagent_id)=touched.owner
+      COALESCE(CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json, '$.workflowParticipation.declaredBy') END, s.subagent_id)=touched.owner
     LEFT JOIN orchestration_v2_projection_runs parent ON parent.run_id=s.run_id
     LEFT JOIN orchestration_v2_projection_runs observer ON observer.run_id=COALESCE(
       json_extract(s.payload_json,'$.completionDelivery.observedByRunId'),json_extract(s.payload_json,'$.terminalResultObservation.runId'))
-    WHERE json_type(s.payload_json,'$.workflowParticipation')='object' ORDER BY touched.owner,s.updated_at,s.subagent_id`;
+    WHERE CASE WHEN json_valid(s.payload_json) THEN json_type(s.payload_json, '$.workflowParticipation') END = 'object' ORDER BY touched.owner,s.updated_at,s.subagent_id`;
   const panels: Array<{
     requests: Set<Sample>;
     required: number;

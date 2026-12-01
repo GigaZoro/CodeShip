@@ -320,6 +320,9 @@ it.effect(
       yield* member("owner", "author", "custom", "completed");
       yield* member("same-provider", "critic", "custom", "completed");
       yield* member("later", "review", "custom", "completed");
+      yield* sql`INSERT INTO orchestration_v2_projection_subagents(
+      subagent_id,thread_id,run_id,parent_node_id,provider,driver,origin,status,updated_at,completion_delivery_state,payload_json)
+      VALUES ('broken','thread','run','root','custom','custom','app_owned','completed','today','delivered','{broken')`;
       let report = yield* readQuotaShadowReport(0);
       expect(report.shadow).toMatchObject({
         requested: 1,

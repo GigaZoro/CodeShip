@@ -75,7 +75,7 @@ export const readAcceptedQuotaWorkflows = Effect.fn("AutoWorkflowDemand.readAcce
       AND COALESCE(CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json, '$.workflowParticipation.declaredBy') END, s.subagent_id) = active.owner
     LEFT JOIN orchestration_v2_projection_threads child ON child.thread_id = s.child_thread_id
     WHERE CASE WHEN json_valid(s.payload_json) THEN json_type(s.payload_json, '$.workflowParticipation') END = 'object'
-      AND json_type(root.payload_json, '$.workflowParticipation.rounds') = 'array'
+      AND CASE WHEN json_valid(root.payload_json) THEN json_type(root.payload_json, '$.workflowParticipation.rounds') END = 'array'
       AND owner_run.status NOT IN ('cancelled','rolled_back')
       AND COALESCE(json_extract(owner_run.payload_json, '$.delegatedCompletion.disposition'), 'open') != 'stopped'
     ORDER BY active.owner, s.started_at, s.subagent_id

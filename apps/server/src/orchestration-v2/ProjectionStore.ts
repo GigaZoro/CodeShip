@@ -5022,7 +5022,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             WHERE ${threadColumn(filter?.subagentIds ?? filter?.subagentChildThreadIds)} = ${threadId}
               ${filter?.subagentIds === undefined ? sql`` : sql`AND subagent_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentIds)}))`}
               ${filter?.subagentChildThreadIds === undefined ? sql`` : sql`AND child_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentChildThreadIds)}))`}
-              ${filter?.workflowDeclarationId === undefined ? sql`` : sql`AND (subagent_id = ${filter.workflowDeclarationId} OR json_extract(payload_json, '$.workflowParticipation.declaredBy') = ${filter.workflowDeclarationId})`}
+              ${filter?.workflowDeclarationId === undefined ? sql`` : sql`AND (subagent_id = ${filter.workflowDeclarationId} OR CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.workflowParticipation.declaredBy') END = ${filter.workflowDeclarationId})`}
               ${filter?.subagentRunIds === undefined ? sql`` : sql`AND run_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentRunIds)}))`}
               ${
                 filter?.omitSettledSubagents === true

@@ -4522,6 +4522,35 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect(
+    "skips a malformed subagent payload when reading a workflow declaration's members",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = yield* addRolledBackRecoveryCandidate("broken-workflow-member");
+        const runId = RunId.make("run:broken-workflow-member:rolled-back");
+        yield* sql`INSERT INTO orchestration_v2_projection_subagents
+        (subagent_id, thread_id, run_id, parent_node_id, provider, driver, origin, status, updated_at,
+          completion_delivery_state, payload_json)
+        VALUES ('subagent:broken-member', ${threadId}, ${runId}, 'node:broken-member', 'custom', 'custom',
+          'app_owned', 'running', 'today', 'pending', '{broken')`;
+
+        const records = yield* store
+          .getThreadRecords(threadId, ["subagents"], {
+            workflowDeclarationId: NodeId.make("subagent:declaring-owner"),
+          })
+          .pipe(
+            Effect.ensuring(
+              Effect.orDie(
+                sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = 'subagent:broken-member'`,
+              ),
+            ),
+          );
+        assert.deepStrictEqual(records.subagents, []);
+      }),
+  );
+
   // regression: #25157 streamed payloads are not re-parsed to read their indexed timestamps
   it.effect("indexes streamed payload timestamps without parsing the payload JSON", () =>
     Effect.gen(function* () {
