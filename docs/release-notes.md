@@ -1,9 +1,3 @@
-## 2026-11-30 — Finished commands show a one-line receipt
-
-- Finished command rows in the chat, on web and mobile, now show how the command ended: a check on success, then its duration, exit code and output line count. A failed command keeps its failure mark. Any part the provider did not report is left out, so Claude commands show no exit code, and a command whose start and end arrived together shows no duration.
-- A folded turn now adds the total time spent in commands (background monitors excluded), for example "Worked for 8m · 14 tools · 6 files · 3m in commands".
-- Claude turn usage no longer shows a made-up reasoning token count of 0.
-
 ## 2026-11-30 — Running tools shimmer without repainting, and streamed text fades in faster
 
 - A running tool's label in the chat now uses the same light sweep as Thinking, which the GPU moves without repainting the text. The old label shine repainted the row on every step for as long as a tool stayed silent. Reduced motion keeps the row still, and calm status colours show its label at full contrast without the sweep.
