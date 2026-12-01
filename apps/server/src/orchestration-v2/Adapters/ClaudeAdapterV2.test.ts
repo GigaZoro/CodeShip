@@ -1471,7 +1471,6 @@ describe("ClaudeAdapterV2 context usage", () => {
       inputTokens: 1_200,
       cachedInputTokens: 0,
       outputTokens: 0,
-      reasoningOutputTokens: 0,
       updatedAt: "2026-08-29T00:03:00.000Z",
     });
   });

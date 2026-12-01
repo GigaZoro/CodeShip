@@ -13,6 +13,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -54,7 +55,12 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 
 const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
-  Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+  // The parent's checkout is the project root, which git lists as its main worktree.
+  Layer.provide(
+    Layer.mock(GitVcsDriver.GitVcsDriver)({
+      listWorktreePaths: (workspaceRoot) => Effect.succeed([workspaceRoot]),
+    }),
+  ),
   Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
   Layer.provide(MemoryAdmission.layerTest()),
 );
@@ -239,7 +245,20 @@ const cancelBackgroundOnlyTask = (
             Layer.mock(ProviderRegistry.ProviderRegistry)({
               getProviders: Effect.succeed([provider]),
             }),
-            Layer.mock(ProjectService.ProjectService)({}),
+            // delegate_task checks that the delegating thread's checkout still exists.
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (id) =>
+                Effect.succeedSome({
+                  id,
+                  title: "Task cancel",
+                  workspaceRoot: cwd,
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: "2026-10-05T00:00:00.000Z",
+                  updatedAt: "2026-10-05T00:00:00.000Z",
+                  deletedAt: null,
+                } as Project),
+            }),
             Layer.mock(SecretRequests.SecretRequests)({}),
             Layer.mock(RemoteDelegation.RemoteDelegation)({}),
             Layer.mock(CommandRunner.CommandRunner)({}),

@@ -67,6 +67,11 @@ const PROVIDER_RECEIPT_CAPABILITIES: Readonly<Record<string, ProviderReceiptCapa
     reasoningOutputTokens: "never",
     promptCacheExpiresAt: "never",
   },
+  kiro: {
+    exitCode: "sometimes",
+    reasoningOutputTokens: "never",
+    promptCacheExpiresAt: "never",
+  },
 };
 
 function assertReports(reports: Reports, present: boolean, what: string) {

@@ -44,6 +44,8 @@ vi.mock("react-native", () => ({
 vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: { children?: ReactNode }) => children,
 }));
+// Only the module's settlement section renders a Button, whose icons load untransformed React Native sources.
+vi.mock("../../components/ui/Button", () => ({ Button: () => null }));
 vi.mock("../settings/components/SettingsSection", () => ({
   SettingsSection: ({ children }: { children?: ReactNode }) => children,
 }));
