@@ -29,6 +29,7 @@ import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderMcpServer } from "@t3tools/contracts/providerMcp";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { METER_REFUSAL_MIN_HOLD_MS, meterReadingShowsRoom } from "@t3tools/shared/usageLimits";
 import {
   DEFAULT_SERVER_SETTINGS,
   type CodexCreditSpending,
@@ -2394,9 +2395,52 @@ describe("a thread whose provider has no account with room", () => {
       });
     });
 
+    // A refusal 90 minutes before `nowMs`, so readings past the minimum hold are still in the past.
+    const meterRefusedAt = "2026-11-03T10:30:00.000Z";
+    const meterReadAt = (
+      usage: Parameters<typeof agAccount>[1],
+      readAt: string,
+      extra: ReadonlyArray<NonNullable<ServerProvider["usageLimits"]>["windows"][number]> = [],
+      drop: ReadonlyArray<string> = [],
+    ): ServerProvider => {
+      const read = agAccount(agMain, usage);
+      return {
+        ...read,
+        usageLimits: {
+          ...read.usageLimits!,
+          windows: [...read.usageLimits!.windows, ...extra]
+            .filter((window) => !drop.includes(window.id))
+            .map((window) => ({ ...window, observedAt: window.observedAt ?? readAt })),
+        },
+      };
+    };
+    const meterContext = (account: ServerProvider) => ({
+      settings: agSettings(),
+      providers: [account],
+      mcpSignInsNeeded: new Map(),
+      nowMs,
+      projectId,
+      recordedLimits: new Map([
+        [
+          agMain,
+          [
+            { resetAt: meterReset, refusedAt: meterRefusedAt, modelScope: "gemini-default" },
+            { resetAt: meterReset, refusedAt: meterRefusedAt, modelScope: "gemini-argon" },
+            { resetAt: meterReset, refusedAt: meterRefusedAt, modelScope: "third-party" },
+          ],
+        ],
+      ]),
+    });
+    const roomsFor = (account: ServerProvider) => {
+      const context = meterContext(account);
+      return ["gemini-4-neon", "gemini-4-argon", "claude-opus-5-5"].map((model) =>
+        AccountRouting.modelWithRoom(account, { ...context, model }),
+      );
+    };
+
     it.each([
       {
-        case: "a later reading shows room",
+        case: "a reading past the minimum hold shows room",
         usedPercent: 1,
         readAt: "2026-11-03T11:59:00.000Z",
         room: true,
@@ -2408,52 +2452,109 @@ describe("a thread whose provider has no account with room", () => {
         room: false,
       },
       {
+        // The server re-reads usage right after a refusal; Antigravity can refuse under 100%.
+        case: "the reading falls inside the minimum hold",
+        usedPercent: 1,
+        readAt: "2026-11-03T11:20:00.000Z",
+        room: false,
+      },
+      {
         case: "the reading predates the refusal",
         usedPercent: 1,
-        readAt: "2026-11-03T11:40:00.000Z",
+        readAt: "2026-11-03T10:20:00.000Z",
         room: false,
       },
     ])("frees a Gemini meter refusal only when $case", ({ usedPercent, readAt, room }) => {
-      const read = agAccount(agMain, { gemini: usedPercent, argon: usedPercent, thirdParty: 100 });
-      const account: ServerProvider = {
-        ...read,
-        usageLimits: {
-          ...read.usageLimits!,
-          windows: read.usageLimits!.windows.map((window) => ({ ...window, observedAt: readAt })),
-        },
-      };
-      const context = {
-        settings: agSettings(),
-        providers: [account],
-        mcpSignInsNeeded: new Map(),
-        nowMs,
-        projectId,
-        recordedLimits: new Map([
-          [
-            agMain,
-            [
-              { resetAt: meterReset, refusedAt, modelScope: "gemini-default" },
-              { resetAt: meterReset, refusedAt, modelScope: "gemini-argon" },
-              { resetAt: meterReset, refusedAt, modelScope: "third-party" },
-            ],
-          ],
-        ]),
-      };
-      const roomFor = (model: string) =>
-        AccountRouting.modelWithRoom(account, { ...context, model });
-
+      const account = meterReadAt(
+        { gemini: usedPercent, argon: usedPercent, thirdParty: 100 },
+        readAt,
+      );
       assert.deepEqual(
-        [roomFor("gemini-4-neon"), roomFor("gemini-4-argon"), roomFor("claude-opus-5-5")],
+        roomsFor(account),
         room ? ["gemini-4-neon", "gemini-4-argon", null] : [null, null, null],
       );
       assert.equal(
         AccountRouting.recoveryRoomAt({
-          ...context,
+          ...meterContext(account),
           selection: { instanceId: agMain, model: "gemini-4-neon" },
           stopped: { instanceId: agMain, model: "gemini-4-neon" },
         }),
         room ? nowMs : Infinity,
       );
+    });
+
+    it("keeps a meter held while any of its windows is used up or was not read again", () => {
+      const weekly = {
+        id: "gemini-weekly",
+        kind: "weekly" as const,
+        label: "Gemini weekly",
+        // The parser tags each Antigravity window with its meter; an untagged weekly bar is unknown.
+        scope: "gemini-default" as const,
+        resetsAt: meterReset,
+      };
+      const readAt = "2026-11-03T11:59:00.000Z";
+      const usage = { gemini: 1, argon: 1, thirdParty: 100 };
+      assert.deepEqual(roomsFor(meterReadAt(usage, readAt, [{ ...weekly, usedPercent: 100 }])), [
+        null,
+        "gemini-4-argon",
+        null,
+      ]);
+      assert.deepEqual(
+        roomsFor(
+          meterReadAt(usage, readAt, [
+            { ...weekly, usedPercent: 1, observedAt: "2026-11-03T11:00:00.000Z" },
+          ]),
+        ),
+        [null, "gemini-4-argon", null],
+      );
+      // No Argon bar in the reading: nothing shows its meter has room, so its refusal holds.
+      assert.deepEqual(roomsFor(meterReadAt(usage, readAt, [], ["gemini-argon-5h"])), [
+        "gemini-4-neon",
+        null,
+        null,
+      ]);
+    });
+
+    it("frees no refusal from an unavailable reading or a scope without its own meter", () => {
+      const account = meterReadAt(
+        { gemini: 1, argon: 1, thirdParty: 1 },
+        "2026-11-03T11:59:00.000Z",
+      );
+      assert.isFalse(
+        meterReadingShowsRoom(
+          {
+            ...account,
+            usageLimits: { ...account.usageLimits!, unavailable: { reason: "probeFailed" } },
+          },
+          "gemini-default",
+          meterRefusedAt,
+        ),
+      );
+      assert.isFalse(meterReadingShowsRoom(account, "opus", meterRefusedAt));
+      assert.isTrue(meterReadingShowsRoom(account, "third-party", meterRefusedAt));
+    });
+
+    it("frees a meter refusal from the first reading a full hold after it, not before", () => {
+      const holdEndsAt = Date.parse(meterRefusedAt) + METER_REFUSAL_MIN_HOLD_MS;
+      const usage = { gemini: 1, argon: 1, thirdParty: 1 };
+      const readAt = (ms: number) =>
+        meterReadAt(usage, DateTime.formatIso(DateTime.makeUnsafe(ms)));
+      assert.isTrue(meterReadingShowsRoom(readAt(holdEndsAt), "gemini-default", meterRefusedAt));
+      assert.isFalse(
+        meterReadingShowsRoom(readAt(holdEndsAt - 1), "gemini-default", meterRefusedAt),
+      );
+      const unread = readAt(holdEndsAt);
+      const withoutReadTimes: ServerProvider = {
+        ...unread,
+        usageLimits: {
+          ...unread.usageLimits!,
+          windows: unread.usageLimits!.windows.map(
+            ({ observedAt: _observedAt, ...window }) => window,
+          ),
+        },
+      };
+      assert.isFalse(meterReadingShowsRoom(withoutReadTimes, "gemini-default", meterRefusedAt));
+      assert.isFalse(meterReadingShowsRoom(readAt(holdEndsAt), "gemini-default", "not a time"));
     });
 
     it("gates account switching on known per-model room rather than only a driver allow-list", () => {

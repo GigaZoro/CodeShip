@@ -170,24 +170,32 @@ export function refusalScopeCoversModel(
 }
 
 /**
+ * How long a meter refusal holds even when a reading shows room: Antigravity can refuse under 100%,
+ * so a wrong release costs at most one refused turn an hour per meter, as a usage-probe lift does.
+ */
+export const METER_REFUSAL_MIN_HOLD_MS = 60 * 60_000;
+
+/**
  * Whether a reading after a refusal scoped to `scope` shows that meter has room again: every window
- * of the meter was read after `refusedAt` and is under 100%. Only Antigravity's quota meters are
- * scopes of windows of their own; a model family such as Claude's `opus` is not.
+ * of the meter was read at least `METER_REFUSAL_MIN_HOLD_MS` after `refusedAt` and is under 100%.
+ * Only Antigravity's quota meters are scopes of windows of their own; a model family such as
+ * Claude's `opus` is not.
  */
 export function meterReadingShowsRoom(
   provider: Pick<ServerProvider, "driver" | "usageLimits">,
   scope: string,
   refusedAt: string,
 ): boolean {
-  if (!isAntigravityQuotaMeter(scope)) return false;
-  const refusedMs = Date.parse(refusedAt);
+  if (!isAntigravityQuotaMeter(scope) || provider.usageLimits?.unavailable !== undefined)
+    return false;
+  const readAfterMs = Date.parse(refusedAt) + METER_REFUSAL_MIN_HOLD_MS;
   const meter = (provider.usageLimits?.windows ?? []).filter(
     (window) => usageWindowScope(provider.driver, window) === scope,
   );
   return (
     meter.length > 0 &&
     meter.every(
-      (window) => window.usedPercent < 100 && Date.parse(window.observedAt ?? "") > refusedMs,
+      (window) => window.usedPercent < 100 && Date.parse(window.observedAt ?? "") >= readAfterMs,
     )
   );
 }
