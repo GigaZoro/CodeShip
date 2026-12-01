@@ -69,6 +69,7 @@ import {
   hasLiveUsageWindows,
   isCodexCloudAccount,
   isSubscriptionAccount,
+  meterReadingShowsRoom,
   nextWeeklyResetMs,
   softDrainingUsageWindow,
   refusalScopeCoversModel,
@@ -157,8 +158,8 @@ const canonicalModel = (provider: ServerProvider, slug: string) =>
 
 /**
  * Whether later work, completed or answered, lifts a model-scoped refusal: its model, aliases
- * resolved, is in the scope. No snapshot lifts one: partial updates refresh `checkedAt` without the
- * window they omit, so a stale bar under 100% could end the hold early.
+ * resolved, is in the scope. A snapshot's `checkedAt` lifts none, since partial updates refresh it
+ * without the window they omit; only a meter's own windows read after the refusal do (`refusalHolds`).
  */
 export function runLiftsScope(
   providers: ReadonlyArray<ServerProvider>,
@@ -203,6 +204,11 @@ function recordedUsageLimitEnd(
     : { end: Date.parse(refusal.resetAt), estimated: false };
 }
 
+/** Whether a refusal still holds: one scoped to a quota meter ends once a later reading shows room. */
+const refusalHolds = (provider: ServerProvider, refusal: ProjectionStore.RecordedUsageLimit) =>
+  refusal.modelScope === undefined ||
+  !meterReadingShowsRoom(provider, refusal.modelScope, refusal.refusedAt);
+
 /** Future ends of the refusals that hold `model`; a null model counts only account-wide ones. */
 function refusalEnds(
   provider: ServerProvider,
@@ -212,8 +218,9 @@ function refusalEnds(
 ): Array<LimitEnd> {
   return refusals.flatMap((refusal) => {
     if (
-      refusal.modelScope !== undefined &&
-      !refusalScopeCoversModel(provider, refusal.modelScope, model)
+      !refusalHolds(provider, refusal) ||
+      (refusal.modelScope !== undefined &&
+        !refusalScopeCoversModel(provider, refusal.modelScope, model))
     )
       return [];
     const end = recordedUsageLimitEnd(provider, refusal);
@@ -529,8 +536,9 @@ export function recoveryRoomAt(
     model === canonicalModel(provider, input.stopped.model) &&
     (input.recordedLimits.get(provider.instanceId) ?? []).some(
       (refusal) =>
-        refusal.modelScope === undefined ||
-        refusalScopeCoversModel(provider, refusal.modelScope, model),
+        refusalHolds(provider, refusal) &&
+        (refusal.modelScope === undefined ||
+          refusalScopeCoversModel(provider, refusal.modelScope, model)),
     )
   )
     return Infinity;

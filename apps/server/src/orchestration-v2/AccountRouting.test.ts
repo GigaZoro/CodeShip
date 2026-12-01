@@ -2235,6 +2235,68 @@ describe("a thread whose provider has no account with room", () => {
       });
     });
 
+    it.each([
+      {
+        case: "a later reading shows room",
+        usedPercent: 1,
+        readAt: "2026-11-03T11:59:00.000Z",
+        room: true,
+      },
+      {
+        case: "a later reading is still used up",
+        usedPercent: 100,
+        readAt: "2026-11-03T11:59:00.000Z",
+        room: false,
+      },
+      {
+        case: "the reading predates the refusal",
+        usedPercent: 1,
+        readAt: "2026-11-03T11:40:00.000Z",
+        room: false,
+      },
+    ])("frees a Gemini meter refusal only when $case", ({ usedPercent, readAt, room }) => {
+      const read = agAccount(agMain, { gemini: usedPercent, argon: usedPercent, thirdParty: 100 });
+      const account: ServerProvider = {
+        ...read,
+        usageLimits: {
+          ...read.usageLimits!,
+          windows: read.usageLimits!.windows.map((window) => ({ ...window, observedAt: readAt })),
+        },
+      };
+      const context = {
+        settings: agSettings(),
+        providers: [account],
+        mcpSignInsNeeded: new Map(),
+        nowMs,
+        projectId,
+        recordedLimits: new Map([
+          [
+            agMain,
+            [
+              { resetAt: meterReset, refusedAt, modelScope: "gemini-default" },
+              { resetAt: meterReset, refusedAt, modelScope: "gemini-argon" },
+              { resetAt: meterReset, refusedAt, modelScope: "third-party" },
+            ],
+          ],
+        ]),
+      };
+      const roomFor = (model: string) =>
+        AccountRouting.modelWithRoom(account, { ...context, model });
+
+      assert.deepEqual(
+        [roomFor("gemini-4-neon"), roomFor("gemini-4-argon"), roomFor("claude-opus-5-5")],
+        room ? ["gemini-4-neon", "gemini-4-argon", null] : [null, null, null],
+      );
+      assert.equal(
+        AccountRouting.recoveryRoomAt({
+          ...context,
+          selection: { instanceId: agMain, model: "gemini-4-neon" },
+          stopped: { instanceId: agMain, model: "gemini-4-neon" },
+        }),
+        room ? nowMs : Infinity,
+      );
+    });
+
     it("gates account switching on known per-model room rather than only a driver allow-list", () => {
       const customDriver = ProviderDriverKind.make("custom-quota-driver");
       const customA = ProviderInstanceId.make("custom_a");
