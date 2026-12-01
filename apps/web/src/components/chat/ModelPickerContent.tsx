@@ -277,58 +277,6 @@ function ModelPickerProviderNotices({
   );
 }
 
-/** With `auto` null, Auto mode is off and the note says how to turn it on. */
-function AutoModeNote(props: {
-  auto: {
-    readonly quotaAware?: boolean;
-    readonly providerName: string;
-    readonly coordinates: boolean;
-    readonly switchesAccounts: boolean;
-  } | null;
-  onRequestClose: (() => void) | undefined;
-}) {
-  const navigate = useNavigate();
-  if (props.auto?.quotaAware)
-    return (
-      <p className="shrink-0 border-t border-border/70 px-3 py-2 text-xs leading-snug text-muted-foreground">
-        {t("Auto chooses a provider when work starts, using available allowance and reset times.")}
-      </p>
-    );
-  return (
-    <p className="shrink-0 border-t border-border/70 px-3 py-2 text-xs leading-snug text-muted-foreground">
-      {props.auto === null
-        ? t(
-            "Auto runs a coordinator model you choose. It hands routine work to cheaper models and checks the result.",
-          )
-        : [
-            props.auto.coordinates
-              ? t("Hands routine work to cheaper {provider} models and checks the result.", {
-                  provider: props.auto.providerName,
-                })
-              : null,
-            props.auto.switchesAccounts
-              ? t(
-                  "Starts on the first {provider} account with usage left and switches accounts at usage limits.",
-                  { provider: props.auto.providerName },
-                )
-              : t("Starts on the first {provider} account.", {
-                  provider: props.auto.providerName,
-                }),
-          ]
-            .filter((sentence) => sentence !== null)
-            .join(" ")}{" "}
-      <InlineButton
-        onClick={() => {
-          props.onRequestClose?.();
-          void navigate({ to: "/settings/providers", hash: "auto-mode" });
-        }}
-      >
-        {props.auto === null ? t("Turn on in Settings") : t("Change in Settings")}
-      </InlineButton>
-    </p>
-  );
-}
-
 function ModelPickerList({
   listRef,
   itemKeys,
@@ -425,21 +373,13 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   onFocusEffort?: () => void;
   /** Closes the list column, inside the popup's fixed height. */
   listFooter?: ReactNode;
-  /** Auto, offered as its own rail tab: runs Auto's model from Settings on an account it picks. */
+  /** Auto, offered as its own rail tab: the system picks provider, account and model per turn. */
   auto?: {
-    /** What Auto runs here, such as "Claude Opus 5.5 · Max". */
+    /** What the Auto row says under its name, such as the model it chose. */
     readonly detail: string;
-    readonly quotaAware?: boolean;
-    readonly providerName: string;
-    /** Its coordinator hands routine work to cheaper models of the provider. */
-    readonly coordinates: boolean;
-    /** Switch accounts at usage limits is on, so Auto moves limited threads to another account. */
-    readonly switchesAccounts: boolean;
     readonly checked: boolean;
     readonly onSelect: () => void;
   };
-  /** Auto mode is off here: the Auto tab says how to turn it on instead of offering Auto. */
-  autoSetup?: boolean;
 }) {
   const locale = getFormattingLocale() ?? "en";
   const {
@@ -894,7 +834,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     selectedInstanceId === "favorites" || selectedInstanceId === "auto"
       ? undefined
       : entryByInstanceId.get(selectedInstanceId);
-  const offersAuto = props.auto !== undefined || props.autoSetup === true;
+  const offersAuto = props.auto !== undefined;
   const showAutoTab = offersAuto && selectedInstanceId === "auto" && !isSearching;
   const providerSetupEntries =
     !isSearching && !showAutoTab && canOpenProviderSetup
@@ -948,7 +888,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     ),
   ])();
   const filteredItemKeys = ((): string[] => {
-    if (showAutoTab) return props.auto ? [AUTO_KEY] : [];
+    if (showAutoTab) return [AUTO_KEY];
     const keyOf = (model: ModelPickerItem) => modelPickerModelKey(model.instanceId, model.slug);
     if (subProviderSections) {
       return [
@@ -1374,19 +1314,21 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               setupEntries={providerSetupEntries}
               updateRequiredNotices={updateRequiredNotices}
               emptyLabel={
-                showAutoTab
-                  ? t("Auto mode is off")
-                  : selectedInstanceId === "favorites" && !isSearching
-                    ? t("No favorites yet")
-                    : workspaceModelsScanning
-                      ? t("Searching project models...")
-                      : t("No models found")
+                selectedInstanceId === "favorites" && !isSearching
+                  ? t("No favorites yet")
+                  : workspaceModelsScanning
+                    ? t("Searching project models...")
+                    : t("No models found")
               }
               onRequestClose={onRequestClose}
               onOpenProviderSetup={onOpenProviderSetup}
             />
             {showAutoTab ? (
-              <AutoModeNote auto={props.auto ?? null} onRequestClose={onRequestClose} />
+              <p className="shrink-0 border-t border-border/70 px-3 py-2 text-xs leading-snug text-muted-foreground">
+                {t(
+                  "Auto chooses a provider when work starts, using available allowance and reset times.",
+                )}
+              </p>
             ) : null}
             {props.listFooter}
           </div>

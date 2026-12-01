@@ -222,7 +222,7 @@ describe("scoped default model selections", () => {
         ...DEFAULT_UNIFIED_SETTINGS,
         defaultModelSelection: {
           ...createModelSelection(ProviderInstanceId.make(instanceId), model),
-          autoAccount: true,
+          quotaAwareAuto: true,
         },
       },
     });

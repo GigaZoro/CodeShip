@@ -105,16 +105,9 @@ export const apiCreditCheckDescription = () =>
     "Runs a tiny billable check when API credits are next in expiry order. The account stays blocked until the next cycle or the API confirms available credit.",
   );
 
-/** The selection a one-click switch applies: the alternative's account and model, on Auto only when the chat was. */
-export function limitAlternativeSelection(
-  alternative: ProviderLimitAlternative,
-  current: ModelSelection,
-): ModelSelection {
-  return {
-    instanceId: alternative.instanceId,
-    model: alternative.model,
-    ...(current.autoAccount === true ? { autoAccount: true } : {}),
-  };
+/** The selection a one-click switch applies: the alternative's account and model. */
+export function limitAlternativeSelection(alternative: ProviderLimitAlternative): ModelSelection {
+  return { instanceId: alternative.instanceId, model: alternative.model };
 }
 
 /** What the composer says when every account of the chat's provider is out of usage. */

@@ -33,6 +33,7 @@ import {
   type ServerSettingsPatch,
   textGeneratorForSelection,
   withIdleCompaction,
+  type ModelPreferences,
 } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -40,7 +41,6 @@ import * as Schema from "effect/Schema";
 import { deepMerge } from "./Struct.ts";
 import { fromLenientJson } from "./schemaJson.ts";
 import {
-  acceptedOptionSelections,
   antigravityModelFamily,
   createModelSelection,
   optionSelectionProblem,
@@ -167,14 +167,7 @@ export function orderProviderInstancesForFailover<
     .map(({ instance }) => instance);
 }
 
-type AutoModeSettings = Pick<
-  ServerSettings,
-  | "autoModeProvider"
-  | "autoModeModels"
-  | "providerInstanceFailoverOrder"
-  | "providerInstances"
-  | "projectSettingsOverrides"
->;
+type AutoModeSettings = Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">;
 
 type RunnableAccount = Pick<
   ServerProvider,
@@ -230,21 +223,6 @@ export function canAccountRun(
   options?: { readonly background?: boolean | undefined },
 ): boolean {
   return isAccountReady(account) && isAccountEnabledIn(account, settings, projectId, options);
-}
-
-/** Auto's primary provider, or null while Auto mode is off. */
-export function activeAutoModeProvider(settings: AutoModeSettings): ProviderDriverKind | null {
-  const driver = settings.autoModeProvider;
-  return driver !== null && supportsAccountFailover(driver) ? driver : null;
-}
-
-/** What Auto runs on `driver`: its Auto model, else the provider's default model. */
-export function autoModeModelFor(
-  settings: Pick<ServerSettings, "autoModeModels">,
-  driver: ProviderDriverKind,
-): AutoModeModel | null {
-  const model = settings.autoModeModels[driver] ?? DEFAULT_MODEL_BY_PROVIDER[driver];
-  return model === undefined ? null : typeof model === "string" ? { model } : model;
 }
 
 // Both `claude-opus-5-5` and the older `claude-4.6-opus` naming.
@@ -418,60 +396,6 @@ export function firstByRank<T>(ranked: ReadonlyArray<ReadonlyArray<() => T | nul
   return null;
 }
 
-/**
- * Whether Auto mode should resolve `account` through its ranked native Auto profiles instead of
- * `auto.model`: no Auto model is saved for the driver, the driver has native profiles, and the
- * account does not list the provider's default slug directly (for example Antigravity's
- * `antigravity-default` placeholder alias).
- */
-function usesNativeAutoProfiles(
-  settings: Pick<ServerSettings, "autoModeModels">,
-  account: Pick<AutoProfileAccount, "driver" | "models">,
-  auto: AutoModeModel,
-): boolean {
-  return (
-    settings.autoModeModels[account.driver] === undefined &&
-    NATIVE_AUTO_PROFILES.has(account.driver) &&
-    !account.models.some((candidate) => candidate.slug === auto.model)
-  );
-}
-
-/**
- * Ranked native Auto profile choices for `account` when no Auto model is saved for its driver and
- * its catalog does not list the default slug directly; null when `autoModeModelFor` applies.
- */
-export function autoModeProfileSelections(
-  settings: Pick<ServerSettings, "autoModeModels">,
-  account: AutoProfileAccount,
-  acceptsModel: (slug: string) => boolean = () => true,
-): ReadonlyArray<() => ModelSelection | null> | null {
-  const auto = autoModeModelFor(settings, account.driver);
-  if (auto === null || !usesNativeAutoProfiles(settings, account, auto)) return null;
-  return quotaAwareAutoProfiles(account, acceptsModel);
-}
-
-/**
- * What Auto runs on `driver` across `accounts` (for UI display and defaults): the saved Auto
- * model, else the top native Auto profile when accounts do not list the default slug directly,
- * else `autoModeModelFor`.
- */
-export function effectiveAutoModeModelFor(
-  settings: Pick<ServerSettings, "autoModeModels">,
-  driver: ProviderDriverKind,
-  accounts: ReadonlyArray<AutoProfileAccount>,
-): AutoModeModel | null {
-  const auto = autoModeModelFor(settings, driver);
-  if (auto === null || settings.autoModeModels[driver] !== undefined) return auto;
-  const pick = firstByRank(
-    accounts
-      .filter((account) => account.driver === driver)
-      .map((account) => autoModeProfileSelections(settings, account) ?? []),
-  );
-  return pick === null
-    ? auto
-    : { model: pick.model, ...(pick.options?.length ? { options: pick.options } : {}) };
-}
-
 export function resolveQuotaAwareAutoProfiles(
   account: AutoProfileAccount,
   acceptsModel: (slug: string) => boolean = () => true,
@@ -493,162 +417,46 @@ export function resolveQuotaAwareAutoProfile(
   return firstByRank([quotaAwareAutoProfiles(account, acceptsModel, required)]);
 }
 
-export function isAutoModePickSelected(
-  selection: ModelSelection | null | undefined,
-  pick: ModelSelection | null,
-): boolean {
-  return (
-    pick !== null &&
-    (pick.quotaAwareAuto === true
-      ? selection?.quotaAwareAuto === true
-      : selection?.autoAccount === true && selection?.quotaAwareAuto !== true)
-  );
+/** Whether `selection` is Auto, which picks its provider, account and model when work starts. */
+export function isAutoModePickSelected(selection: ModelSelection | null | undefined): boolean {
+  return selection?.quotaAwareAuto === true;
 }
 
 interface AutoModeInput {
-  readonly quotaAwareAuto?: boolean;
   readonly settings: AutoModeSettings;
   readonly accounts: ReadonlyArray<AutoModeAccount>;
   /** Where the thread runs; null for this machine's settings. */
   readonly projectId: ProjectId | null;
-  /** True for background, scheduled, failover, and delegated/agent runs. */
-  readonly background?: boolean | undefined;
 }
 
 /**
- * Auto's model on its primary provider (`lockedDriver` for a thread that already ran), with the
- * accounts enabled in the project in the order tried, those that can run first; null while Auto
- * cannot run.
+ * What picking Auto stores. The destination chooses provider, account and model per run, so the
+ * instance and model only name a first enabled account for display before it does.
  */
-function autoModeRun(input: AutoModeInput, lockedDriver: ProviderDriverKind | null) {
-  const primary = activeAutoModeProvider(input.settings);
-  const driver = primary === null ? null : (lockedDriver ?? primary);
-  if (driver === null || !supportsAccountFailover(driver)) return null;
-  const auto = autoModeModelFor(input.settings, driver);
-  if (auto === null) return null;
-  const enabled = orderProviderInstancesForFailover(
-    input.settings.providerInstanceFailoverOrder,
-    input.accounts.filter(
-      (candidate) =>
-        candidate.driver === driver &&
-        isAccountEnabledIn(candidate, input.settings, input.projectId, {
-          background: input.background,
-        }),
-    ),
+export function autoModePick(input: AutoModeInput): ModelSelection {
+  const first = input.accounts.find(
+    (account) =>
+      isAccountEnabledIn(account, input.settings, input.projectId) && account.models.length > 0,
   );
-  if (enabled.length === 0) return null;
-  // While none can run (as the server starts, before any check finishes), every enabled one is
-  // tried, so the turn goes to one that lists the model and its provider reports what it lacks.
-  const runnable = enabled.filter((candidate) =>
-    canAccountRun(candidate, input.settings, input.projectId, {
-      background: input.background,
-    }),
-  );
-  return { auto, accounts: runnable.length > 0 ? runnable : enabled };
-}
-
-/**
- * `auto` on `account`, by the id its catalog gives the model when it lists it, with the saved
- * options that model still offers.
- */
-function autoModeSelection(account: AutoModeAccount, auto: AutoModeModel): ModelSelection {
-  const model = resolveSelectableModel(account.driver, auto.model, account.models) ?? auto.model;
-  const descriptors = account.models.find((candidate) => candidate.slug === model)?.capabilities
-    ?.optionDescriptors;
   return {
-    ...createModelSelection(
-      account.instanceId,
-      model,
-      acceptedOptionSelections(descriptors, auto.options),
-    ),
-    autoAccount: true,
+    instanceId: first?.instanceId ?? ProviderInstanceId.make("auto"),
+    model: first?.models[0]?.slug ?? "auto",
+    quotaAwareAuto: true,
   };
 }
 
-function pickAutoModeAccount(
-  settings: AutoModeInput["settings"],
-  run: NonNullable<ReturnType<typeof autoModeRun>>,
-): ModelSelection | null {
-  const choice = firstByRank(
-    run.accounts.map((candidate) =>
-      usesNativeAutoProfiles(settings, candidate, run.auto)
-        ? quotaAwareAutoProfiles(candidate)
-        : [
-            () =>
-              resolveSelectableModel(candidate.driver, run.auto.model, candidate.models) !== null
-                ? autoModeSelection(candidate, run.auto)
-                : null,
-          ],
-    ),
-  );
-  if (choice !== null) return { ...choice, autoAccount: true };
-  // With no catalog listing the model (one still loading), the first account runs it and its
-  // provider reports what it lacks.
-  return run.accounts[0] === undefined ? null : autoModeSelection(run.accounts[0], run.auto);
-}
-
-/**
- * What a new Auto thread starts on, or null while Auto cannot run: the primary provider's Auto
- * model on its first account that can run in the project and offers that model.
- */
-export function autoModePick(input: AutoModeInput): ModelSelection | null {
-  if (input.quotaAwareAuto) {
-    const first = input.accounts.find(
-      (account) =>
-        isAccountEnabledIn(account, input.settings, input.projectId) && account.models.length > 0,
-    );
-    return {
-      instanceId: first?.instanceId ?? ProviderInstanceId.make("auto"),
-      model: first?.models[0]?.slug ?? "auto",
-      quotaAwareAuto: true,
-    };
-  }
-  const run = autoModeRun(input, null);
-  return run === null ? null : pickAutoModeAccount(input.settings, run);
-}
-
-/**
- * What turning Auto on for `selection` runs, or null where Auto cannot run. A new thread starts
- * as `autoModePick` says; a thread that already ran keeps its provider and account (or another
- * background-allowed account on the same provider when running in background off a firewalled
- * account) and runs that provider's Auto model and options.
- */
-export function autoModeTarget(
-  input: AutoModeInput & { readonly selection: ModelSelection; readonly started: boolean },
-): ModelSelection | null {
-  if (input.quotaAwareAuto)
-    return input.started
-      ? null
-      : {
-          instanceId: input.selection.instanceId,
-          model: input.selection.model,
-          quotaAwareAuto: true,
-        };
-  if (!input.started) return autoModePick(input);
-  const own = input.accounts.find((account) => account.instanceId === input.selection.instanceId);
-  const run = own === undefined ? null : autoModeRun(input, own.driver);
-  if (own === undefined || run === null) return null;
-  if (
-    input.background === true &&
-    !isProviderInstanceBackgroundAllowed(input.settings, own.instanceId)
-  ) {
-    return pickAutoModeAccount(input.settings, run);
-  }
-  if (usesNativeAutoProfiles(input.settings, own, run.auto)) {
-    const choice = firstByRank([quotaAwareAutoProfiles(own)]);
-    if (choice !== null) return { ...choice, autoAccount: true };
-  }
-  return autoModeSelection(own, run.auto);
-}
-
-/** What an Auto pick runs (see `autoModeTarget`); with Auto mode off, it runs as it names. */
-export function resolveAutoModelSelection(
-  input: AutoModeInput & { readonly selection: ModelSelection; readonly started: boolean },
-): ModelSelection {
-  if (input.selection.quotaAwareAuto === true || input.selection.autoAccount !== true) {
-    return input.selection;
-  }
-  return autoModeTarget(input) ?? input.selection;
+/** What turning Auto on for `selection` stores, or null once the thread has run. */
+export function autoModeTarget(input: {
+  readonly selection: ModelSelection;
+  readonly started: boolean;
+}): ModelSelection | null {
+  return input.started
+    ? null
+    : {
+        instanceId: input.selection.instanceId,
+        model: input.selection.model,
+        quotaAwareAuto: true,
+      };
 }
 
 /**
@@ -995,7 +803,6 @@ export function applyServerSettingsPatch(
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
     delegatedTaskModelSelections: delegatedTaskModelSelectionsPatch,
-    autoModeModels: autoModeModelsPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
@@ -1247,12 +1054,6 @@ export function applyServerSettingsPatch(
           ),
         }
       : {}),
-    ...(autoModeModelsPatch !== undefined
-      ? {
-          // A provider's model is replaced whole, so a cleared effort never lingers.
-          autoModeModels: mergeSettingsEntries(current.autoModeModels, autoModeModelsPatch),
-        }
-      : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined
       ? { sourceControlWriterModelSelection: patch.sourceControlWriterModelSelection }
       : {}),
@@ -1294,10 +1095,6 @@ export function applyServerSettingsPatch(
     ...nextWithReplacements,
     textGenerationModelSelection: {
       ...createModelSelection(instanceId, model, options),
-      ...((selectionPatch.autoAccount ??
-      (!replace && current.textGenerationModelSelection.autoAccount))
-        ? { autoAccount: true }
-        : {}),
       ...((selectionPatch.quotaAwareAuto ??
       (!replace && current.textGenerationModelSelection.quotaAwareAuto))
         ? { quotaAwareAuto: true }

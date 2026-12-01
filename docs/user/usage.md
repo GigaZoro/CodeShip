@@ -163,8 +163,9 @@ it resets first; API credit comes first when its billing cycle ends sooner. Ties
 plan reset times favor the plan. Banked resets and extra usage come after both. The account must
 support the requested model and be enabled for the project. This also applies to scheduled work.
 
-This order chooses the account for Auto and for switching accounts at usage limits. When a new
-turn or delegated task names a plan account without Auto, expiry order never moves it to another
+This order chooses the account when switching accounts at usage limits. Auto spends only plan
+capacity and picks by the quota windows below. When a new turn or delegated task names a plan
+account, expiry order never moves it to another
 account or changes its model or options. One that names a pay-per-use account still moves to
 plan capacity when a plan comes first in this order, and keeps its model and options. With
 **Switch accounts at usage limits** off, a thread on a plan account you picked waits for that

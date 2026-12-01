@@ -129,33 +129,28 @@ describe("new thread model fallback", () => {
           spendSource: "metered",
         },
       });
-      for (const autoAccount of [false, true]) {
-        for (const failoverLimitedThreads of [false, true]) {
-          const defaultSelection = { ...fallback, autoAccount };
-          expect(
-            resolveNewThreadModelSelection({
-              ...defaults,
-              defaultSelection,
-              fallbackSelection: selection,
-              settings: {
-                ...DEFAULT_SERVER_SETTINGS,
-                failoverLimitedThreads,
-                providerInstances: Object.fromEntries(
-                  [claudePlan, api, codexFallback].map((entry) => [
-                    entry.instanceId,
-                    { driver: entry.driver, enabled: true, config: {} },
-                  ]),
-                ),
-              },
-              providers: [claudePlan, api, codexFallback],
-            }).selection,
-          ).toEqual(
-            // A named plan account moves only through Auto or account switching.
-            balanceState === "available" && (autoAccount || failoverLimitedThreads)
-              ? defaultSelection
-              : selection,
-          );
-        }
+      for (const failoverLimitedThreads of [false, true]) {
+        expect(
+          resolveNewThreadModelSelection({
+            ...defaults,
+            defaultSelection: fallback,
+            fallbackSelection: selection,
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              failoverLimitedThreads,
+              providerInstances: Object.fromEntries(
+                [claudePlan, api, codexFallback].map((entry) => [
+                  entry.instanceId,
+                  { driver: entry.driver, enabled: true, config: {} },
+                ]),
+              ),
+            },
+            providers: [claudePlan, api, codexFallback],
+          }).selection,
+        ).toEqual(
+          // A named plan account moves only through account switching.
+          balanceState === "available" && failoverLimitedThreads ? fallback : selection,
+        );
       }
     },
   );
@@ -175,119 +170,6 @@ describe("new thread model fallback", () => {
     ["missing default", { defaultSelection: null }, null],
     ["no fallback", { fallbackSelection: null }, selection],
     ["expired window", { now: Date.parse("2026-09-04T00:00:00Z") }, selection],
-    [
-      "auto-account default with another account left",
-      {
-        defaultSelection: { ...selection, autoAccount: true },
-        providers: [
-          limited,
-          available,
-          provider({
-            instanceId: ProviderInstanceId.make("codex_2"),
-            models: listing(selection.model),
-          }),
-        ],
-      },
-      { ...selection, autoAccount: true },
-    ],
-    [
-      "auto-account default whose other account lacks its model",
-      {
-        defaultSelection: { ...selection, autoAccount: true },
-        providers: [
-          limited,
-          available,
-          provider({
-            instanceId: ProviderInstanceId.make("codex_2"),
-            models: listing("gpt-6-luna"),
-          }),
-        ],
-      },
-      fallback,
-    ],
-    [
-      "auto-account default whose other account failed its check",
-      {
-        defaultSelection: { ...selection, autoAccount: true },
-        providers: [
-          limited,
-          available,
-          provider({
-            instanceId: ProviderInstanceId.make("codex_2"),
-            status: "error",
-            models: listing(selection.model),
-          }),
-        ],
-      },
-      fallback,
-    ],
-    [
-      "auto-account default with every account out",
-      {
-        defaultSelection: { ...selection, autoAccount: true },
-        providers: [
-          limited,
-          available,
-          { ...limited, instanceId: ProviderInstanceId.make("codex_2") },
-        ],
-      },
-      fallback,
-    ],
-    [
-      "auto fallback with another account left",
-      {
-        fallbackSelection: { ...fallback, autoAccount: true },
-        providers: [
-          limited,
-          { ...available, usageLimits: limited.usageLimits },
-          provider({
-            instanceId: ProviderInstanceId.make("claude_2"),
-            driver: available.driver,
-            models: listing(fallback.model),
-          }),
-        ],
-      },
-      { ...fallback, autoAccount: true },
-    ],
-    [
-      "auto fallback on Auto mode's model, without the default's effort",
-      {
-        defaultSelection: { ...selection, options: [{ id: "reasoningEffort", value: "xhigh" }] },
-        fallbackSelection: { ...fallback, autoAccount: true },
-        providers: [
-          limited,
-          {
-            ...available,
-            models: [
-              {
-                slug: "claude-opus-5-5",
-                name: "Opus",
-                isCustom: false,
-                capabilities: {
-                  optionDescriptors: [
-                    {
-                      id: "effort",
-                      label: "Effort",
-                      type: "select",
-                      options: [{ id: "xhigh", label: "Extra high" }],
-                    },
-                  ],
-                },
-              },
-            ],
-          },
-        ],
-        settings: {
-          ...DEFAULT_SERVER_SETTINGS,
-          providerInstances: {
-            [fallback.instanceId]: { driver: available.driver, enabled: true, config: {} },
-          },
-          autoModeProvider: available.driver,
-          autoModeModels: { [available.driver]: { model: "claude-opus-5-5" } },
-        },
-      },
-      { instanceId: fallback.instanceId, model: "claude-opus-5-5", autoAccount: true },
-    ],
     [
       "environment disabled",
       {
@@ -3167,7 +3049,7 @@ describe("accountFailoverStatus", () => {
     [false, "Switching accounts at usage limits is off, so a limited thread waits for its reset."],
     [
       true,
-      "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on Auto or on a pay-per-use account still use the plan limit or API credit that expires first.",
+      "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on a pay-per-use account still use the plan limit or API credit that expires first.",
     ],
   ])("says which threads still move with switching off (expiry order: %s)", (expiryOrder, text) => {
     expect(

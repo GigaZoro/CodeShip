@@ -29,15 +29,13 @@ import {
   type AccountRoutingContext,
   type AccountEligibility,
   accountsWithRoom,
-  autoRoute,
-  type CrossProviderMove,
   type McpSignIns,
   readMcpSignIns,
   runLiftsScope,
   modelWithRoom,
   nextAccountRoomAt,
   recoveryRoomAt,
-  resolveAutoRoute,
+  routeAccount,
 } from "./AccountRouting.ts";
 import {
   boundedCandidates,
@@ -157,25 +155,20 @@ type FailoverInput = AccountRoutingContext &
   };
 
 /**
- * Where a limited thread's next turn runs, and when it has room there: an Auto thread's current
- * Auto model, or the model it names. Null when that account cannot run it.
+ * Where a limited thread's next turn runs, and when it has room there. Null when that account
+ * cannot run it.
  */
 export function limitRecoveryTarget({
   thread,
   ...input
 }: FailoverInput): LimitRecoveryTarget | null {
   if (thread.latestRunProviderInstanceId == null || thread.latestRunModel == null) return null;
-  // Another provider's move is `limitFailoverCommand`'s, which records why the thread moved.
-  const { selection } = autoRoute(
-    {
-      ...input,
-      selection: thread.modelSelection,
-      projectId: thread.projectId,
-      currentInstanceId: thread.providerInstanceId,
-      started: true,
-    },
-    false,
-  );
+  const selection = routeAccount({
+    ...input,
+    selection: thread.modelSelection,
+    projectId: thread.projectId,
+    currentInstanceId: thread.providerInstanceId,
+  });
   // Another account is account switching's move, so a reset minutes away is waited out here too.
   if (
     selection.instanceId !== thread.latestRunProviderInstanceId &&
@@ -222,14 +215,13 @@ const LIMIT_RESET_RESUME = "limit-reset-resume";
 
 /**
  * Continues a limited thread's run, restarting it when its provider holds it, optionally on another
- * account, or on another provider (`move`, which the thread then shows).
+ * account.
  */
 function continueLimitedRun(
   kind: "limit-failover" | typeof LIMIT_RESET_RESUME,
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
   runId: RunId,
   target?: ModelSelection,
-  move?: CrossProviderMove,
 ): DispatchCommand {
   const heldAttemptId = thread.status === "running" ? thread.heldAttemptId : undefined;
   // A held run keeps its id across restarts, so its attempt tells each hold apart. The target is
@@ -255,15 +247,6 @@ function continueLimitedRun(
       ? { manualContinuationOfRunId: runId }
       : { expectedHeldAttemptId: heldAttemptId }),
     ...(target === undefined ? {} : { modelSelection: target }),
-    ...(move === undefined
-      ? {}
-      : {
-          usageLimitMove: {
-            from: move.from,
-            expectedSourceSelection: thread.modelSelection,
-            notice: move.notice,
-          },
-        }),
     text: "Continue where you left off.",
     attachments: [],
     dispatchMode:
@@ -273,22 +256,6 @@ function continueLimitedRun(
     createdBy: "user",
     creationSource: "server",
   };
-}
-
-/**
- * The model a started thread's next turn runs: an Auto thread's current Auto model, which dispatch
- * routing puts it on and may not be the one it last ran, else the one it names.
- */
-function nextTurnModel(
-  input: Pick<AccountRoutingContext, "settings" | "providers">,
-  thread: Pick<ProjectionStore.ProjectionSignedOutCandidate, "projectId" | "modelSelection">,
-): string {
-  return resolveAutoRoute({
-    ...input,
-    selection: thread.modelSelection,
-    projectId: thread.projectId,
-    started: true,
-  }).searchModel;
 }
 
 /** The search for another account of `current`'s driver that could run the thread's next turn. */
@@ -302,7 +269,7 @@ function otherAccountSearch<Input extends AccountRoutingContext & McpSignIns>(
     background: true,
     driver: current.driver,
     projectId: thread.projectId,
-    model: nextTurnModel(input, thread),
+    model: thread.modelSelection.model,
     exceptInstanceId: current.instanceId,
   };
 }
@@ -317,16 +284,12 @@ function failoverSearch({ thread, ...input }: FailoverInput) {
   const current = input.providers.find(
     (provider) => provider.instanceId === thread.providerInstanceId,
   );
-  return current === undefined
-    ? null
-    : { ...otherAccountSearch(input, thread, current), runId, selection: thread.modelSelection };
+  return current === undefined ? null : { ...otherAccountSearch(input, thread, current), runId };
 }
 
 /**
  * Moves a thread stopped by a usage limit, or held by its provider until the reset, to the first
- * account of its driver with plan usage left. Without one, an Auto thread moves to another
- * provider's account as its next dispatch would (`autoRoute`), which puts plan usage on any
- * provider before prepaid credits; else it moves to an account of its driver on credits.
+ * account of its driver with plan usage left, else to one on credits.
  */
 export function limitFailoverCommand(input: FailoverInput): DispatchCommand | null {
   return limitFailoverDecision(input).command;
@@ -347,60 +310,18 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
       : accountsWithRoom(search, observe).find(
           (account) => account.instanceId !== search.exceptInstanceId,
         );
-  const routed =
-    search === null || sameProvider?.onCredits === false
-      ? null
-      : autoRoute({
-          ...input,
-          selection: input.thread.modelSelection,
-          projectId: input.thread.projectId,
-          currentInstanceId: input.thread.providerInstanceId,
-          started: true,
-        });
-  const sameProviderAutoTarget = (() => {
-    if (
-      routed === null ||
-      routed.move !== null ||
-      sameProvider !== undefined ||
-      input.thread.modelSelection.autoAccount !== true
-    ) {
-      return undefined;
-    }
-    const stoppedModel = input.thread.latestRunModel ?? input.thread.modelSelection.model;
-    const changed =
-      routed.selection.instanceId !== input.thread.providerInstanceId ||
-      routed.selection.model !== stoppedModel;
-    if (!changed) return undefined;
-    const targetProvider = input.providers.find(
-      (provider) => provider.instanceId === routed.selection.instanceId,
-    );
-    if (targetProvider === undefined) return undefined;
-    const eligible = accountsWithRoom({
-      ...input,
-      background: true,
-      driver: targetProvider.driver,
-      projectId: input.thread.projectId,
-      model: routed.selection.model,
-    });
-    return eligible.some((account) => account.instanceId === routed.selection.instanceId)
-      ? routed.selection
-      : undefined;
-  })();
-  const move = routed?.move ?? undefined;
   const target: ModelSelection | undefined =
-    routed?.move != null
-      ? routed.selection
-      : sameProvider !== undefined
-        ? {
-            ...input.thread.modelSelection,
-            instanceId: sameProvider.instanceId,
-            model: sameProvider.model,
-          }
-        : sameProviderAutoTarget;
+    sameProvider === undefined
+      ? undefined
+      : {
+          ...input.thread.modelSelection,
+          instanceId: sameProvider.instanceId,
+          model: sameProvider.model,
+        };
   const command =
     search === null || target === undefined
       ? null
-      : continueLimitedRun("limit-failover", input.thread, search.runId, target, move);
+      : continueLimitedRun("limit-failover", input.thread, search.runId, target);
   const reason = !switching
     ? "switching_disabled"
     : search === null
@@ -441,7 +362,7 @@ export function resetCreditResumeCommand(input: FailoverInput): DispatchCommand 
   const model = modelWithRoom(account.provider, {
     ...input,
     projectId: thread.projectId,
-    model: nextTurnModel(input, thread),
+    model: thread.modelSelection.model,
   });
   if (model === null) return null;
   if (

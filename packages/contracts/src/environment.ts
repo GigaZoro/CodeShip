@@ -138,8 +138,6 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   usageLimitAccountFailover: Schema.optionalKey(Schema.Boolean),
   /** Honors `redeemUsageResets` and `maxPlanResetWaitHours`; hide their controls where absent. */
   usageResetRedeemer: Schema.optionalKey(Schema.Boolean),
-  /** Honors `autoModeProvider`, `autoModeModels` and `ModelSelection.autoAccount`; hide Auto where absent. */
-  autoMode: Schema.optionalKey(Schema.Boolean),
   /** Resolves fresh `ModelSelection.quotaAwareAuto` picks on the destination. */
   quotaAwareAuto: Schema.optionalKey(Schema.Boolean),
   /** Stores `newThreadsUseLastModel`; hide its switch where absent. */

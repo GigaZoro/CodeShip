@@ -127,7 +127,6 @@ const clientLaunchHarness = (input: {
   readonly hostedAppUrl?: string;
   /** The orchestrator refuses the new thread's mode, as under a managed ceiling. */
   readonly refusedByCeiling?: true;
-  readonly autoModeProvider?: ProviderDriverKind;
   /** Accounts a usage limit stopped, with their resets. */
   readonly limited?: ReadonlyMap<
     ProviderInstanceId,
@@ -184,12 +183,6 @@ const clientLaunchHarness = (input: {
     ProviderAdapterRegistry.layerFromAdapters([]),
     ServerSettings.layerTest({
       fallbackModelSelection: input.fallbackModel ?? null,
-      ...(input.autoModeProvider === undefined
-        ? {}
-        : {
-            autoModeProvider: input.autoModeProvider,
-            autoModeModels: { [input.autoModeProvider]: { model: "claude-sonnet" } },
-          }),
       ...(input.defaultRuntimeMode === undefined
         ? {}
         : { defaultRuntimeMode: input.defaultRuntimeMode }),
@@ -769,12 +762,7 @@ it.effect("a linked route preview runs in the mode the confirmed thread starts i
         delegatedFrom: laptopParent,
         auto: JSON.stringify({ quotaAware: "preview" }),
       })
-      .pipe(
-        Stream.unwrap,
-        Stream.runCollect,
-        Effect.provide(dependencies),
-        Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
-      );
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
     expect(preview.at(-1)?.result).toMatchObject({ code: "provider_unavailable" });
     expect(previewed).toEqual(["approval-required"]);
   }),
@@ -878,133 +866,118 @@ it.effect(
     }),
 );
 
-it.effect(
-  "a launch with auto:true starts on Auto's model, and creates nothing while Auto is off",
-  () =>
-    Effect.gen(function* () {
-      const launchWith = Effect.fn("test.launchWith")(function* (
-        autoModeProvider: ProviderDriverKind | undefined,
-        params: {
-          readonly auto?:
-            | boolean
-            | {
-                readonly quotaAware: true;
-                readonly options?: NonNullable<ModelSelection["options"]>;
-              };
-          // The tool parameters must be JSON; a quota binding's optional role may hold undefined.
-          readonly modelSelection?: Omit<ModelSelection, "quotaBinding">;
-          readonly overrideModel?: ModelSelection;
-          readonly previewQuotaRoute?: ThreadManagement.ThreadManagementServiceShape["previewQuotaRoute"];
-          readonly defaultRuntimeMode?: RuntimeMode;
-        },
-      ) {
-        const { overrideModel, previewQuotaRoute, defaultRuntimeMode, ...input } = params;
-        const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
-        const { projectId, dependencies } = clientLaunchHarness({
-          runtimeModeCeiling: "full-access",
-          launched,
-          ...(autoModeProvider === undefined ? {} : { autoModeProvider }),
-          ...(overrideModel === undefined ? {} : { overrideModel }),
-          ...(previewQuotaRoute === undefined ? {} : { previewQuotaRoute }),
-          ...(defaultRuntimeMode === undefined ? {} : { defaultRuntimeMode }),
-        });
-        const toolkit = yield* ProjectToolkit.pipe(
-          Effect.provide(
-            McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
-              Layer.provide(dependencies),
-            ),
+it.effect("a launch with auto:true starts on Auto, and creates nothing without a route", () =>
+  Effect.gen(function* () {
+    const launchWith = Effect.fn("test.launchWith")(function* (params: {
+      readonly auto?:
+        | boolean
+        | {
+            readonly quotaAware: true;
+            readonly options?: NonNullable<ModelSelection["options"]>;
+          };
+      // The tool parameters must be JSON; a quota binding's optional role may hold undefined.
+      readonly modelSelection?: Omit<ModelSelection, "quotaBinding">;
+      readonly overrideModel?: ModelSelection;
+      readonly previewQuotaRoute?: ThreadManagement.ThreadManagementServiceShape["previewQuotaRoute"];
+      readonly defaultRuntimeMode?: RuntimeMode;
+    }) {
+      const { overrideModel, previewQuotaRoute, defaultRuntimeMode, ...input } = params;
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const { projectId, dependencies } = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched,
+        ...(overrideModel === undefined ? {} : { overrideModel }),
+        ...(previewQuotaRoute === undefined ? {} : { previewQuotaRoute }),
+        ...(defaultRuntimeMode === undefined ? {} : { defaultRuntimeMode }),
+      });
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
           ),
-        );
-        const result = yield* toolkit
-          .handle("t3_thread_launch", { ...input, projectId, title: "Fix", message: "Fix the bug" })
-          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
-        return {
-          result: result.at(-1)?.result,
-          selections: launched.map((launch) => launch.modelSelection),
-        };
-      });
-      const claude = ProviderDriverKind.make("claudeAgent");
-
-      expect((yield* launchWith(claude, { auto: true })).selections).toEqual([
-        { instanceId: "claudeAgent", model: "claude-sonnet", autoAccount: true },
-      ]);
-      const canary = yield* launchWith(undefined, { auto: true }).pipe(
-        Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+        ),
       );
-      expect(canary.selections).toMatchObject([{ quotaAwareAuto: true }]);
-      const options = [{ id: "effort", value: "xhigh" }];
-      const remote = yield* launchWith(undefined, { auto: { quotaAware: true, options } }).pipe(
-        Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
-      );
-      expect(remote.selections).toMatchObject([{ quotaAwareAuto: true, options }]);
-      // The thread commits before its first message routes, so a launch with no route stops first.
-      const previewed: Array<RuntimeMode | undefined> = [];
-      const launchWithoutRoute = (defaultRuntimeMode?: RuntimeMode) =>
-        launchWith(undefined, {
-          auto: true,
-          ...(defaultRuntimeMode === undefined ? {} : { defaultRuntimeMode }),
-          previewQuotaRoute: (request) =>
-            Effect.sync(() => {
-              previewed.push(request.runtimeMode);
-              return { kind: "unknown" as const };
-            }),
-        }).pipe(
-          Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
-        );
-      const noRoute = yield* launchWithoutRoute();
-      expect(noRoute.result).toMatchObject({
-        code: "auto_mode_unavailable",
-        message: expect.stringContaining("The thread was not created."),
-      });
-      expect(noRoute.selections).toEqual([]);
-      // A caller-less launch previews the project default mode it would start in.
-      yield* launchWithoutRoute("approval-required");
-      expect(previewed).toEqual(["full-access", "approval-required"]);
+      const result = yield* toolkit
+        .handle("t3_thread_launch", { ...input, projectId, title: "Fix", message: "Fix the bug" })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      return {
+        result: result.at(-1)?.result,
+        selections: launched.map((launch) => launch.modelSelection),
+      };
+    });
 
-      for (const [refused, code] of [
-        [yield* launchWith(undefined, { auto: true }), "auto_mode_unavailable"],
-        [yield* launchWith(claude, { auto: { quotaAware: true } }), "auto_mode_unavailable"],
-        [
-          yield* launchWith(claude, {
-            auto: true,
-            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-settings" },
+    expect((yield* launchWith({ auto: true })).selections).toMatchObject([
+      { quotaAwareAuto: true },
+    ]);
+    const options = [{ id: "effort", value: "xhigh" }];
+    const remote = yield* launchWith({ auto: { quotaAware: true, options } });
+    expect(remote.selections).toMatchObject([{ quotaAwareAuto: true, options }]);
+    // The thread commits before its first message routes, so a launch with no route stops first.
+    const previewed: Array<RuntimeMode | undefined> = [];
+    const launchWithoutRoute = (defaultRuntimeMode?: RuntimeMode) =>
+      launchWith({
+        auto: true,
+        ...(defaultRuntimeMode === undefined ? {} : { defaultRuntimeMode }),
+        previewQuotaRoute: (request) =>
+          Effect.sync(() => {
+            previewed.push(request.runtimeMode);
+            return { kind: "unknown" as const };
           }),
-          "invalid_request",
-        ],
-      ] as const) {
-        expect(refused.result).toMatchObject({ code });
-        expect(refused.selections).toEqual([]);
-      }
+      });
+    const noRoute = yield* launchWithoutRoute();
+    expect(noRoute.result).toMatchObject({
+      code: "auto_mode_unavailable",
+      message: expect.stringContaining("The thread was not created."),
+    });
+    expect(noRoute.selections).toEqual([]);
+    // A caller-less launch previews the project default mode it would start in.
+    yield* launchWithoutRoute("approval-required");
+    expect(previewed).toEqual(["full-access", "approval-required"]);
 
-      for (const explicit of [
-        {
+    for (const params of [
+      {
+        auto: true,
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-settings" },
+      },
+      // Auto here is asked for with auto, not with a selection that would run as named.
+      {
+        modelSelection: {
           instanceId: ProviderInstanceId.make("codex"),
           model: "gpt-settings",
-          options: [{ id: "reasoningEffort", value: "high" }],
-          autoAccount: true,
+          quotaAwareAuto: true,
         },
-        {
-          instanceId: ProviderInstanceId.make("claudeAgent"),
-          model: "claude-opus",
-          options: [{ id: "effort", value: "high" }],
-          autoAccount: true,
-        },
-      ]) {
-        expect((yield* launchWith(claude, { modelSelection: explicit })).selections).toEqual([
-          { instanceId: explicit.instanceId, model: explicit.model, options: explicit.options },
-        ]);
-      }
+      },
+    ]) {
+      const refused = yield* launchWith(params);
+      expect(refused.result).toMatchObject({ code: "invalid_request" });
+      expect(refused.selections).toEqual([]);
+    }
 
-      // auto:false runs the Auto default it would inherit as the model it names.
-      const autoDefault = {
+    for (const explicit of [
+      {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-settings",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+      {
         instanceId: ProviderInstanceId.make("claudeAgent"),
         model: "claude-opus",
-        autoAccount: true,
-      };
-      expect(
-        (yield* launchWith(claude, { auto: false, overrideModel: autoDefault })).selections,
-      ).toEqual([{ instanceId: "claudeAgent", model: "claude-opus" }]);
-    }),
+        options: [{ id: "effort", value: "high" }],
+      },
+    ]) {
+      expect((yield* launchWith({ modelSelection: explicit })).selections).toEqual([explicit]);
+    }
+
+    // auto:false runs the Auto default it would inherit as the model it names.
+    const autoDefault = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claude-opus",
+      quotaAwareAuto: true,
+    };
+    expect((yield* launchWith({ auto: false, overrideModel: autoDefault })).selections).toEqual([
+      { instanceId: "claudeAgent", model: "claude-opus" },
+    ]);
+  }),
 );
 
 it.effect("a launch steps an inherited mode down to the provider's, and refuses one it lacks", () =>
@@ -1378,24 +1351,19 @@ it.effect("a launch onto a usage-limited account fails before any thread exists"
       },
     ];
     const resetAt = "2026-11-04T06:33:00.000Z";
-    const launch = Effect.fn("test.launch")(function* (params: {
-      readonly auto?: true;
-      readonly failover?: boolean;
-    }) {
+    const launch = Effect.fn("test.launch")(function* (params: { readonly auto?: true }) {
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
       const { projectId, dependencies } = clientLaunchHarness({
         runtimeModeCeiling: "full-access",
         launched,
         providers,
         limited: new Map([[claude, [{ resetAt, refusedAt: "2026-11-03T00:00:00Z" }]]]),
-        autoModeProvider: ProviderDriverKind.make("claudeAgent"),
         settings: {
           providerInstances: {
             [ProviderInstanceId.make("claude_second")]: {
               driver: ProviderDriverKind.make("claudeAgent"),
             },
           },
-          failoverLimitedThreads: params.failover ?? false,
         },
       });
       return yield* Effect.gen(function* () {
@@ -1421,13 +1389,8 @@ it.effect("a launch onto a usage-limited account fails before any thread exists"
     expect((named.result as { message: string }).message).toContain(resetAt);
     expect(named.launched).toEqual([]);
 
-    // Auto with account switching on starts on the account with room.
-    expect((yield* launch({ auto: true, failover: true })).launched).toHaveLength(1);
-
-    // Without switching, Auto would stay on the limited account, so it is refused too.
-    const pinned = yield* launch({ auto: true, failover: false });
-    expect(pinned.result).toMatchObject({ code: "provider_unavailable" });
-    expect(pinned.launched).toEqual([]);
+    // Auto leaves the account to the quota router, which picks one with room.
+    expect((yield* launch({ auto: true })).launched).toHaveLength(1);
   }),
 );
 

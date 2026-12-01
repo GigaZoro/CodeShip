@@ -6,8 +6,6 @@ import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-export type QuotaTrialMode = "shadow" | "canary";
-
 export const quotaEvidenceKey = (domain: "request" | "project" | "route", value: string) =>
   NodeCrypto.createHash("sha256").update(domain).update("\0").update(value).digest("hex");
 
@@ -27,13 +25,10 @@ export const recordQuotaShadow = Effect.fn("AutoQuotaShadow.record")(function* (
   readonly retryOfRunId?: RunId;
   readonly projectId: string;
   readonly workClass: AutoRouteDecision["workClass"];
-  readonly actual: ModelSelection | null;
-  readonly legacy: ModelSelection | null;
   readonly proposed: AutoRouteDecision | null;
   readonly rotation: ModelSelection | null;
   readonly atMs: number;
   readonly requestedAtMs: number;
-  readonly mode: QuotaTrialMode;
   readonly fundingEvidence: "known" | "unknown";
   readonly requestedRounds?: number;
 }) {
@@ -43,12 +38,12 @@ export const recordQuotaShadow = Effect.fn("AutoQuotaShadow.record")(function* (
   const decision = input.proposed;
   yield* sql`INSERT INTO auto_quota_shadow
     (request_key,project_key,work_class,mode,observed_ms,requested_ms,event_cursor,actual_route,proposed_route,
-     legacy_route,rotation_route,reason,inventory,reset_ms,requested_rounds,funding_evidence)
+     rotation_route,reason,inventory,reset_ms,requested_rounds,funding_evidence)
     VALUES (${quotaEvidenceKey("request", input.requestId)}, ${quotaEvidenceKey("project", input.projectId)},
-      ${input.workClass}, ${input.mode}, ${input.atMs}, ${input.requestedAtMs},
+      ${input.workClass}, 'canary', ${input.atMs}, ${input.requestedAtMs},
       (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events),
-      ${quotaRouteKey(input.actual)}, ${quotaRouteKey(decision?.selection ?? null)},
-      ${quotaRouteKey(input.legacy)}, ${quotaRouteKey(input.rotation)}, ${decision?.reason ?? null},
+      ${quotaRouteKey(decision?.selection ?? null)}, ${quotaRouteKey(decision?.selection ?? null)},
+      ${quotaRouteKey(input.rotation)}, ${decision?.reason ?? null},
       ${decision?.inventory ?? null}, ${decision?.resetsAt ? Date.parse(decision.resetsAt) : null},
       ${input.requestedRounds ?? null}, ${input.fundingEvidence})
     ON CONFLICT(request_key) DO NOTHING`;

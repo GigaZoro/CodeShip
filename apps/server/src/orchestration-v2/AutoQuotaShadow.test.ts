@@ -19,7 +19,6 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -38,7 +37,7 @@ import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { readQuotaRotationStarts } from "./AutoQuotaHistory.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
-import { quotaEvidenceKey, recordQuotaShadow } from "./AutoQuotaShadow.ts";
+import { recordQuotaShadow } from "./AutoQuotaShadow.ts";
 import { readQuotaShadowReport } from "./autoQuotaReport.ts";
 
 const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -68,14 +67,11 @@ const sample = {
   requestId: "private-command",
   projectId: "private-project",
   workClass: "interactive" as const,
-  actual: selection,
-  legacy: selection,
   proposed,
   rotation: { ...selection, options: [...selection.options].reverse() },
   atMs,
   requestedAtMs: atMs,
   fundingEvidence: "known" as const,
-  mode: "shadow" as const,
 };
 
 const threadId = ThreadId.make("thread");
@@ -283,14 +279,14 @@ it.effect(
       expect(
         yield* sqlBeforeShadow`SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_quota_shadow'`,
       ).toEqual([]);
-      expect((yield* readQuotaShadowReport(0)).decision).toBe("collect-shadow");
+      expect((yield* readQuotaShadowReport(0)).migrationPresent).toBe(false);
       yield* runMigrations();
       const sql = yield* SqlClient.SqlClient;
       const { create, start, refuse } = yield* makeFixture();
       yield* create(sample.requestId, "old");
       yield* recordQuotaShadow(sample);
       const run = yield* create(sample.requestId, "run");
-      yield* recordQuotaShadow({ ...sample, mode: "canary", proposed: null });
+      yield* recordQuotaShadow({ ...sample, proposed: null });
       const rows = yield* sql`SELECT * FROM auto_quota_shadow`;
       expect(rows).toHaveLength(1);
       expect(encode(rows)).not.toContain("private-");
@@ -298,12 +294,11 @@ it.effect(
       yield* start(run, atMs + 2000, { strength: "weak" });
       yield* start(run, atMs + 2000, { strength: "strong", displaced: true });
       const setup = yield* readQuotaShadowReport(0);
-      expect(setup.shadow).toMatchObject({
+      expect(setup.auto).toMatchObject({
         plannedVersusDispatched: { known: 0 },
         startLatency: { known: 0, p95Ms: null },
         dispatchEvidence: { nativeStarts: 0, refusedBeforeSend: 0, unknown: 1 },
       });
-      expect(setup.observedRotation.requested).toBe(0);
       yield* start(run, atMs + 2000, { strength: "strong" });
       const rounds = [
         {
@@ -329,7 +324,7 @@ it.effect(
       subagent_id,thread_id,run_id,parent_node_id,provider,driver,origin,status,updated_at,completion_delivery_state,payload_json)
       VALUES ('broken','thread','run','root','custom','custom','app_owned','completed','today','delivered','{broken')`;
       let report = yield* readQuotaShadowReport(0);
-      expect(report.shadow).toMatchObject({
+      expect(report.auto).toMatchObject({
         requested: 1,
         completed: 1,
         vsRotation: { comparable: 1, different: 0 },
@@ -340,50 +335,45 @@ it.effect(
         qualityAccepted: null,
       });
       yield* member("zz-later-retry", "critic", "other", "completed");
+      report = yield* readQuotaShadowReport(0);
+      expect(report.auto.panels).toMatchObject({ full: 1, completedRounds: 2 });
+      const later = atMs + 1;
+      expect((yield* readQuotaShadowReport(later)).auto.requested).toBe(0);
       yield* recordQuotaShadow({
         ...sample,
+        atMs: later,
         requestId: "missing-workspace-proof",
-        actual: null,
         proposed: null,
-        mode: "canary",
         requestedRounds: 2,
         fundingEvidence: "unknown",
       });
-      const missingProof = yield* readQuotaShadowReport(0);
-      expect(missingProof.canary).toMatchObject({
+      const missingProof = yield* readQuotaShadowReport(later);
+      expect(missingProof.auto).toMatchObject({
         incompleteFundingDecisions: 1,
-        noProposalWithLegacy: 0,
         panels: { noStart: 0, unknown: 1 },
       });
-      expect(missingProof.decision).toBe("need-comparable-panels");
 
       yield* recordQuotaShadow({
         ...sample,
+        atMs: later,
         requestId: "no-capacity",
-        actual: null,
         proposed: null,
-        mode: "canary",
         requestedRounds: 2,
       });
       yield* recordQuotaShadow({
         ...sample,
+        atMs: later,
         requestId: "unlinked",
-        mode: "canary",
         requestedRounds: 1,
       });
-      report = yield* readQuotaShadowReport(0);
-      expect(report.shadow.panels).toMatchObject({ full: 1, completedRounds: 2 });
-      expect(report.observedRotation.panels.full).toBe(1);
-      expect(report.canary).toMatchObject({
+      report = yield* readQuotaShadowReport(later);
+      expect(report.auto).toMatchObject({
         requested: 3,
         linkedRuns: 0,
         startLatency: { known: 0, p95Ms: null },
         panels: { noStart: 1, unknown: 2 },
-        noProposalWithLegacy: 1,
       });
-      expect(report.comparablePanels.evidence).toBe("inconclusive");
-      expect(report.decision).toBe("continue-observing");
-      yield* recordQuotaShadow({ ...sample, requestId: "mismatch", mode: "canary" });
+      yield* recordQuotaShadow({ ...sample, atMs: later, requestId: "mismatch" });
       const failedRun = yield* create("mismatch", "failed", {
         modelSelection: { ...selection, model: "unexpected" },
       });
@@ -398,26 +388,12 @@ it.effect(
         VALUES (${id},'thread','failed',${node},${ordinal},'error','failed','today',${encode({ failure: { class: kind } })})`;
       yield* failure("root", "root-failed", 1, "usage_limit");
       yield* failure("other", "child-failed", 2, "permission_error");
-      const failed = yield* readQuotaShadowReport(0);
-      expect(failed.canary).toMatchObject({
+      const failed = yield* readQuotaShadowReport(later);
+      expect(failed.auto).toMatchObject({
         quotaStops: { known: 1, count: 1 },
         plannedVersusDispatched: { known: 1, mismatches: 1 },
         ordinary: { requested: 1, terminal: 1, completed: 0 },
       });
-      expect(failed.decision).toBe("rollback");
-      expect((yield* readQuotaShadowReport(atMs + 1)).shadow.requested).toBe(0);
-      yield* recordQuotaShadow({
-        ...sample,
-        atMs: atMs + 1,
-        requestId: "unverified-shadow",
-        fundingEvidence: "unknown",
-      });
-      const unverified = yield* readQuotaShadowReport(atMs + 1);
-      expect(unverified.shadow).toMatchObject({
-        incompleteFundingDecisions: 1,
-        vsLegacy: { comparable: 0 },
-      });
-      expect(unverified.decision).toBe("collect-shadow");
       const retryTime = atMs + 2;
       const runId = RunId.make("rebound");
       const replacement = {
@@ -428,7 +404,6 @@ it.effect(
         ...sample,
         requestId: "initial-auto",
         atMs: retryTime,
-        mode: "canary" as const,
       };
       yield* recordQuotaShadow(original);
       const initial = yield* create(original.requestId, runId, { autoRoute: proposed });
@@ -437,7 +412,6 @@ it.effect(
         requestId: "auto-refusal:attempt",
         retryOfRunId: runId,
         proposed: replacement,
-        actual: replacement.selection,
       });
       const reboundRun = yield* refuse(initial, replacement);
       yield* recordQuotaShadow({
@@ -445,23 +419,20 @@ it.effect(
         requestId: "auto-refusal:stale",
         retryOfRunId: runId,
         proposed: null,
-        actual: null,
         requestedRounds: 2,
       });
       yield* start(reboundRun, atMs + 3000, { strength: "strong", attemptOrdinal: 2 });
       const rebound = yield* readQuotaShadowReport(retryTime);
-      expect(rebound.canary).toMatchObject({
+      expect(rebound.auto).toMatchObject({
         requested: 1,
         completed: 1,
-        noProposalWithLegacy: 0,
         plannedVersusDispatched: { known: 1, mismatches: 0, acceptedRebinds: 1 },
         panels: { noStart: 0 },
       });
-      expect(rebound.decision).not.toBe("rollback");
       yield* sql`UPDATE orchestration_v2_projection_runs
         SET payload_json=json_set(payload_json, '$.modelSelection.model', 'later-selection')
         WHERE run_id=${runId}`;
-      expect((yield* readQuotaShadowReport(retryTime)).canary.plannedVersusDispatched).toEqual({
+      expect((yield* readQuotaShadowReport(retryTime)).auto.plannedVersusDispatched).toEqual({
         known: 1,
         mismatches: 0,
         acceptedRebinds: 1,
@@ -473,18 +444,18 @@ it.effect(
       const ambiguous = yield* create("ambiguous-send", "ambiguous", { autoRoute: proposed });
       yield* start(ambiguous, atMs + 4000, { strength: "weak", status: "failed" });
       const attempts = yield* readQuotaShadowReport(retryTime);
-      expect(attempts.canary).toMatchObject({
+      expect(attempts.auto).toMatchObject({
         plannedVersusDispatched: { known: 1, acceptedRebinds: 1, mismatches: 0 },
         dispatchEvidence: { nativeStarts: 1, refusedBeforeSend: 1, unknown: 1 },
       });
     }).pipe(Effect.provide(fixtureLayer)),
 );
 
-it.effect("measures request-to-native-start latency across a delayed workspace lookup", () =>
+it.effect("dates a request from before its delayed workspace lookup", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(atMs);
     yield* runMigrations();
-    const { create, start } = yield* makeFixture();
+    const sql = yield* SqlClient.SqlClient;
     const readingWorkspace = yield* Deferred.make<void>();
     const workspace = yield* Deferred.make<void>();
     const projectId = ProjectId.make(sample.projectId);
@@ -525,27 +496,22 @@ it.effect("measures request-to-native-start latency across a delayed workspace l
             })),
         }),
       ),
-      Layer.provide(Layer.succeed(HostProcess.Environment)({ T3CODE_QUOTA_AWARE_AUTO: "shadow" })),
     );
     const requestId = CommandId.make("slow-workspace");
     const waiting = yield* Effect.gen(function* () {
       const routes = yield* AutoQuotaRouting.AutoQuotaRouting;
-      yield* routes.shadow(
-        { requestId, projectId, workClass: "interactive", accepts: () => true },
-        selection,
-      );
+      yield* routes
+        .select({ requestId, projectId, workClass: "interactive", accepts: () => true })
+        .pipe(Effect.ignore);
     }).pipe(Effect.provide(routing), Effect.forkChild);
     yield* Deferred.await(readingWorkspace);
     yield* TestClock.adjust("3 seconds");
     yield* Deferred.succeed(workspace, undefined);
     yield* Fiber.join(waiting);
-    const run = yield* create(requestId, "slow-workspace");
-    yield* TestClock.adjust("2 seconds");
-    const time = DateTime.toEpochMillis(yield* DateTime.now);
-    yield* start(run, time, { strength: "strong" });
 
-    const report = yield* readQuotaShadowReport(0);
-    expect(report.shadow.startLatency).toEqual({ known: 1, p95Ms: 5000 });
+    const rows = yield* sql<{ readonly requested_ms: number; readonly observed_ms: number }>`
+      SELECT requested_ms, observed_ms FROM auto_quota_shadow`;
+    expect(rows).toEqual([{ requested_ms: atMs, observed_ms: atMs + 3000 }]);
   }).pipe(Effect.provide(fixtureLayer)),
 );
 
@@ -554,7 +520,7 @@ it.effect("rotates once per logical demand and excludes setup and displaced star
     yield* runMigrations();
     const { create, start } = yield* makeFixture();
     const demandId = "demand:" + "1".repeat(64);
-    const selectionA = { ...selection, autoAccount: true };
+    const selectionA = selection;
     const alternate = { ...selectionA, instanceId: ProviderInstanceId.make("alternate") };
     const first = yield* create("first", "first", { demandId, modelSelection: selectionA });
     yield* start(first, atMs + 1000, { strength: "strong" });
@@ -583,103 +549,5 @@ it.effect("rotates once per logical demand and excludes setup and displaced star
       { demand: demandId, account: selectionA.instanceId, started: "2026-11-26T08:00:01.000Z" },
       { account: alternate.instanceId, started: "2026-11-26T08:00:05.000Z" },
     ]);
-  }).pipe(Effect.provide(fixtureLayer)),
-);
-
-it.effect("records the legacy Auto baseline under the request's routing constraints", () =>
-  Effect.gen(function* () {
-    yield* TestClock.setTime(atMs);
-    yield* runMigrations();
-    const sql = yield* SqlClient.SqlClient;
-    const projectId = ProjectId.make(sample.projectId);
-    const claude = ProviderDriverKind.make("claudeAgent");
-    const codex = ProviderDriverKind.make("codex");
-    const account = (driver: typeof claude, model: string) => ({
-      instanceId: ProviderInstanceId.make(driver),
-      driver,
-      enabled: true,
-      installed: true,
-      status: "ready" as const,
-      version: null,
-      checkedAt: "2026-11-26T08:00:00Z",
-      auth: { status: "authenticated" as const },
-      models: [
-        { slug: model, name: model, aliases: ["primary"], isCustom: false, capabilities: null },
-      ],
-      slashCommands: [],
-      skills: [],
-    });
-    const providers = [account(claude, "claude-opus-5-5"), account(codex, "gpt-6.2-astra")];
-    const settings = {
-      ...DEFAULT_SERVER_SETTINGS,
-      providerInstances: Object.fromEntries(
-        providers.map((p) => [p.instanceId, { driver: p.driver }]),
-      ),
-      providerInstanceFailoverOrder: providers.map((p) => p.instanceId),
-      autoModeProvider: claude,
-      autoModeModels: {
-        [claude]: { model: "claude-opus-5-5" },
-        [codex]: { model: "gpt-6.2-astra" },
-      },
-    };
-    const routing = AutoQuotaRouting.layer.pipe(
-      Layer.provide(
-        Layer.mock(ProjectService.ProjectService)({
-          getById: () =>
-            Effect.succeedSome({
-              id: projectId,
-              title: "Test project",
-              workspaceRoot: "/workspace",
-              defaultModelSelection: null,
-              scripts: [],
-              createdAt: DateTime.formatIso(DateTime.makeUnsafe(atMs)),
-              updatedAt: DateTime.formatIso(DateTime.makeUnsafe(atMs)),
-              deletedAt: null,
-            }),
-        }),
-      ),
-      Layer.provide(Layer.mock(ProviderInstanceRegistry)({ listInstances: Effect.succeed([]) })),
-      Layer.provide(
-        Layer.mock(AccountRouting.AccountRouting)({
-          quotaCandidateContext: () =>
-            Effect.succeed({
-              projectId,
-              nowMs: atMs,
-              providers,
-              selections: [],
-              executableInstanceIds: new Set(providers.map((p) => p.instanceId)),
-              mcpSignInsNeeded: new Map(),
-              recordedLimits: new Map(),
-              settings,
-            }),
-        }),
-      ),
-      Layer.provide(Layer.succeed(HostProcess.Environment)({ T3CODE_QUOTA_AWARE_AUTO: "canary" })),
-    );
-    const legacyRoute = (request: string, excludeVendorFamily?: string) =>
-      Effect.gen(function* () {
-        const routes = yield* AutoQuotaRouting.AutoQuotaRouting;
-        yield* routes
-          .select({
-            requestId: CommandId.make(request),
-            projectId,
-            workClass: "interactive",
-            accepts: () => true,
-            ...(excludeVendorFamily === undefined
-              ? {}
-              : { routingConstraints: { excludeVendorFamily } }),
-          })
-          .pipe(Effect.ignore);
-        const rows = yield* sql<{ readonly legacy_route: string | null }>`
-          SELECT legacy_route FROM auto_quota_shadow WHERE request_key = ${quotaEvidenceKey("request", request)}`;
-        return rows[0]?.legacy_route ?? null;
-      }).pipe(Effect.provide(routing));
-
-    const unconstrained = yield* legacyRoute("legacy-unconstrained");
-    const constrained = yield* legacyRoute("legacy-constrained", "anthropic");
-
-    expect(unconstrained).not.toBeNull();
-    expect(constrained).not.toBeNull();
-    expect(constrained).not.toBe(unconstrained);
   }).pipe(Effect.provide(fixtureLayer)),
 );

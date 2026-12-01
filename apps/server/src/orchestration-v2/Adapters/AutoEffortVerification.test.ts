@@ -15,8 +15,6 @@ import {
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ServerProvider } from "@t3tools/contracts/server";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { AcpProviderCapabilitiesV2, makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
 import {
@@ -38,7 +36,6 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import { verifyClaudeModelSelection } from "../../claudeModelOptions.ts";
-import * as AccountRouting from "../AccountRouting.ts";
 import { buildCodexTurnStartParams, verifyCodexModelSelection } from "./CodexAdapterV2.ts";
 
 const NEON_DRIVER = ProviderDriverKind.make("antigravity");
@@ -639,69 +636,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
       }),
   );
 
-  it("fresh Auto pre-send exclusion selects next eligible provider and never matches ambiguous timeouts", () => {
-    const projectId = ProjectId.make("proj-auto-presend");
-    const neonId = ProviderInstanceId.make("antigravity_1");
-    const codexId = ProviderInstanceId.make("codex_1");
-    const nowMs = Date.parse("2026-11-03T12:00:00.000Z");
-
-    const providers: ReadonlyArray<ServerProvider> = [
-      {
-        instanceId: neonId,
-        driver: NEON_DRIVER,
-        displayName: "Neon",
-        status: "ready",
-        enabled: true,
-        installed: true,
-        version: null,
-        auth: { status: "authenticated", funding: "included" },
-        checkedAt: "2026-11-03T11:59:00.000Z",
-        models: [{ slug: "gemini-4-neon", name: "Neon", isCustom: false, capabilities: null }],
-        slashCommands: [],
-        skills: [],
-      },
-      {
-        instanceId: codexId,
-        driver: ProviderDriverKind.make("codex"),
-        displayName: "Codex",
-        status: "ready",
-        enabled: true,
-        installed: true,
-        version: null,
-        auth: { status: "authenticated", funding: "included" },
-        checkedAt: "2026-11-03T11:59:00.000Z",
-        models: [{ slug: "gpt-6.2-astra", name: "Astra", isCustom: false, capabilities: null }],
-        slashCommands: [],
-        skills: [],
-      },
-    ];
-    const settings = {
-      ...DEFAULT_SERVER_SETTINGS,
-      autoModeProvider: NEON_DRIVER,
-      providerInstances: {
-        [neonId]: { driver: NEON_DRIVER, displayName: "Neon", enabled: true },
-        [codexId]: {
-          driver: ProviderDriverKind.make("codex"),
-          displayName: "Codex",
-          enabled: true,
-        },
-      },
-    };
-
-    const route = AccountRouting.failoverLimitedLaunch({
-      settings,
-      providers,
-      recordedLimits: new Map(),
-      nowMs,
-      mcpSignInsNeeded: new Map(),
-      selection: { instanceId: neonId, model: "gemini-4-neon", autoAccount: true },
-      projectId,
-      excludedInstanceIds: [neonId],
-    });
-    assert.equal(route.selection.instanceId, codexId);
-    assert.equal(route.selection.autoAccount, true);
-
-    // Confirmed pre-send rejection vs ambiguous timeout/transport errors
+  it("confirms an option rejection pre-send and never an ambiguous timeout", () => {
     assert.isTrue(
       isConfirmedPreSendOptionOrModelRejection(
         new ProviderOptionSelectionError({

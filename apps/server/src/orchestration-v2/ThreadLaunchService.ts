@@ -12,11 +12,7 @@ import {
   type GitManagerServiceError,
   TextGenerationError,
 } from "@t3tools/contracts/git";
-import type {
-  AutoRoutingConstraints,
-  AutoRoutingDegradationReason,
-  ModelSelection,
-} from "@t3tools/contracts/modelSelection";
+import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   type OrchestrationV2Actor,
   type OrchestrationV2CreationSource,
@@ -100,8 +96,6 @@ export interface ThreadLaunchInitialMessage {
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly crossProviderFailoverFrom?: ProviderInstanceId;
   readonly routingConstraints?: AutoRoutingConstraints;
-  readonly degradedReason?: AutoRoutingDegradationReason;
-  readonly requestedModelSelection?: ModelSelection;
   readonly senderThreadId?: ThreadId;
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -1724,18 +1718,12 @@ const make = Effect.gen(function* () {
                 ...(input.initialMessage.crossProviderFailoverFrom === undefined
                   ? {}
                   : { crossProviderFailoverFrom: input.initialMessage.crossProviderFailoverFrom }),
-                ...(input.initialMessage.requestedModelSelection === undefined
-                  ? {}
-                  : { requestedModelSelection: input.initialMessage.requestedModelSelection }),
                 ...(input.initialMessage.senderThreadId === undefined
                   ? {}
                   : { senderThreadId: input.initialMessage.senderThreadId }),
                 ...(input.initialMessage.routingConstraints === undefined
                   ? {}
                   : { routingConstraints: input.initialMessage.routingConstraints }),
-                ...(input.initialMessage.degradedReason === undefined
-                  ? {}
-                  : { degradedReason: input.initialMessage.degradedReason }),
                 attachments: input.initialMessage.attachments,
                 ...(input.initialMessage.context ? { context: input.initialMessage.context } : {}),
                 ...(input.initialMessage.outputSchema === undefined

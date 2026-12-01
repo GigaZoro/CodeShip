@@ -21,7 +21,6 @@ import {
   applyServerSettingsPatch,
   autoModePick,
   autoModeTarget,
-  canAccountRun,
   isAutoModePickSelected,
   fallbackTextGenerationModelSelection,
   firstByRank,
@@ -30,7 +29,6 @@ import {
   isModelSelectionProviderEnabled,
   parsePersistedServerObservabilitySettings,
   quotaAwareAutoProfiles,
-  resolveAutoModelSelection,
   resolveInheritedDefaultModelSelection,
   resolveReviewGuideModelSelection,
   resolveSourceControlWriterModelSelection,
@@ -100,16 +98,16 @@ describe("fallbackTextGenerationModelSelection", () => {
           review: claude,
         },
       },
-      { delegatedTaskModelSelections: { implementation: { ...codex, autoAccount: true } } },
+      { delegatedTaskModelSelections: { implementation: { ...codex, quotaAwareAuto: true } } },
     );
     expect(settings.delegatedTaskModelSelections).toEqual({
-      implementation: { ...codex, autoAccount: true },
+      implementation: { ...codex, quotaAwareAuto: true },
       review: claude,
     });
     expect(
       applyServerSettingsPatch(settings, { delegatedTaskModelSelections: { review: null } })
         .delegatedTaskModelSelections,
-    ).toEqual({ implementation: { ...codex, autoAccount: true } });
+    ).toEqual({ implementation: { ...codex, quotaAwareAuto: true } });
   });
   it("falls back to a configured non-default instance", () => {
     const configured = ProviderInstanceId.make("codex_work");
@@ -1118,369 +1116,66 @@ describe("supportsAccountFailover", () => {
 
 describe("Auto mode", () => {
   const claude = ProviderDriverKind.make("claudeAgent");
-  const codex = ProviderDriverKind.make("codex");
-  const account = (
-    instanceId: string,
-    driver: ProviderDriverKind,
-    models: ReadonlyArray<string | { slug: string; name: string }> = [],
-    auth: ServerProvider["auth"]["status"] = "authenticated",
-  ) => ({
+  const account = (instanceId: string, models: ReadonlyArray<string>) => ({
     instanceId: ProviderInstanceId.make(instanceId),
-    driver,
+    driver: claude,
     enabled: true,
     installed: true,
     status: "ready" as const,
-    auth: { status: auth },
-    models: models.map((model) =>
-      typeof model === "string" ? { slug: model, name: model } : model,
-    ),
+    auth: { status: "authenticated" as const },
+    models: models.map((slug) => ({ slug, name: slug })),
   });
-  const accounts = [
-    account("claude_second", claude),
-    account("claude_first", claude),
-    account("codex_main", codex),
-  ];
-  const max = [{ id: "effort", value: "max" }];
-  const ultra = [{ id: "reasoningEffort", value: "ultra" }];
-  const settings: ServerSettings = {
+  const settings = {
     ...DEFAULT_SERVER_SETTINGS,
-    // Auto runs without account switching.
-    failoverLimitedThreads: false,
-    autoModeProvider: claude,
-    autoModeModels: {
-      [claude]: { model: "claude-opus-5-5", options: max },
-      [codex]: { model: "gpt-6-astra", options: ultra },
-    },
-    providerInstanceFailoverOrder: [ProviderInstanceId.make("claude_first")],
     providerInstances: {
-      [ProviderInstanceId.make("claude_first")]: { driver: claude, enabled: true },
-      [ProviderInstanceId.make("claude_second")]: { driver: claude, enabled: true },
-      [ProviderInstanceId.make("claude_signed_out")]: { driver: claude, enabled: true },
-      [ProviderInstanceId.make("codex_main")]: { driver: codex, enabled: true },
+      [ProviderInstanceId.make("claude_off")]: { driver: claude, enabled: false },
+      [ProviderInstanceId.make("claude_empty")]: { driver: claude, enabled: true },
+      [ProviderInstanceId.make("claude_main")]: { driver: claude, enabled: true },
     },
   };
-  const resolve = (
-    selection: ModelSelection,
-    started: boolean,
-    overrides: Partial<ServerSettings> = {},
-  ) =>
-    resolveAutoModelSelection({
-      selection,
-      settings: { ...settings, ...overrides },
-      accounts,
-      projectId: null,
-      started,
-    });
-  const auto = (instanceId: string, model = "claude-sonnet-5-5"): ModelSelection => ({
-    instanceId: ProviderInstanceId.make(instanceId),
-    model,
-    options: [{ id: "effort", value: "low" }],
-    autoAccount: true,
-  });
 
-  it.each([
-    [
-      "a new thread starts on the primary provider's first account",
-      auto("codex_main", "gpt-5.5"),
-      false,
-      { instanceId: "claude_first", model: "claude-opus-5-5", options: max },
-    ],
-    [
-      "a new thread on the primary provider moves to its first account and Auto model",
-      auto("claude_second"),
-      false,
-      { instanceId: "claude_first", model: "claude-opus-5-5", options: max },
-    ],
-    [
-      "a thread that already ran keeps its account",
-      auto("claude_second"),
-      true,
-      { instanceId: "claude_second", model: "claude-opus-5-5", options: max },
-    ],
-    [
-      "a thread that already ran keeps its provider and runs that provider's Auto model",
-      auto("codex_main", "gpt-5.5"),
-      true,
-      { instanceId: "codex_main", model: "gpt-6-astra", options: ultra },
-    ],
-  ] as const)("%s", (_, selection, started, expected) => {
-    expect(resolve(selection, started)).toEqual({ ...expected, autoAccount: true });
-    const quotaAware = { ...selection, quotaAwareAuto: true };
-    expect(resolve(quotaAware, started)).toBe(quotaAware);
-  });
-
-  const project = ProjectId.make("project");
-  const opus = { slug: "claude-opus-5-5", name: "Claude Opus 5.5" };
-  it.each([
-    [
-      "a new thread starts on the first account that offers the Auto model",
-      false,
-      [account("claude_second", claude, [opus]), account("claude_first", claude, ["sonnet"])],
-      false,
-      "claude_second",
-    ],
-    [
-      "a new thread starts on the first account that can run in its project",
-      false,
-      [
-        account("claude_first", claude, [opus]),
-        account("claude_signed_out", claude, [opus], "unauthenticated"),
-        account("claude_second", claude, [opus]),
-      ],
-      true,
-      "claude_second",
-    ],
-    [
-      "a thread that already ran gets the model id its own account lists",
-      true,
-      [
-        account("claude_first", claude, ["claude-opus-5"]),
-        account("claude_second", claude, [opus]),
-      ],
-      false,
-      "claude_second",
-    ],
-  ] as const)("%s", (_, started, accounts, firstOffInProject, instanceId) => {
-    const firstOff = {
-      [project]: {
-        providerInstances: { [ProviderInstanceId.make("claude_first")]: { enabled: false } },
-      },
-    };
-    expect(
-      resolveAutoModelSelection({
-        selection: auto("claude_second"),
-        settings: {
-          ...settings,
-          autoModeModels: { [claude]: { model: "Claude Opus 5.5" } },
-          projectSettingsOverrides: firstOffInProject ? firstOff : {},
-        },
-        accounts,
-        projectId: project,
-        started,
-      }),
-    ).toEqual({ instanceId, model: "claude-opus-5-5", autoAccount: true });
-  });
-
-  it.each([
-    ["drops a saved option value its model no longer offers", ["low", "high"], []],
-    ["keeps a saved option value its model offers", ["low", "max"], max],
-    ["keeps saved options while the model's options are unknown", undefined, max],
-  ] as const)("Auto's pick %s", (_, efforts, options) => {
-    const model = {
-      ...opus,
-      ...(efforts === undefined
-        ? {}
-        : {
-            capabilities: {
-              optionDescriptors: [
-                {
-                  id: "effort",
-                  label: "Effort",
-                  type: "select" as const,
-                  options: efforts.map((id) => ({ id, label: id })),
-                },
-              ],
-            },
-          }),
-    };
-    expect(
-      autoModePick({
-        settings,
-        accounts: [account("claude_first", claude, [model])],
-        projectId: null,
-      }),
-    ).toEqual({
-      instanceId: "claude_first",
+  it("names the first enabled account with models, and runs without one", () => {
+    const accounts = [
+      account("claude_off", ["claude-opus-5-5"]),
+      account("claude_empty", []),
+      account("claude_main", ["claude-opus-5-5"]),
+    ];
+    expect(autoModePick({ settings, accounts, projectId: null })).toEqual({
+      instanceId: "claude_main",
       model: "claude-opus-5-5",
-      ...(options.length === 0 ? {} : { options }),
-      autoAccount: true,
-    });
-  });
-
-  it("runs a provider with no Auto model on its default model", () => {
-    expect(resolve(auto("claude_second"), false, { autoModeModels: {} })).toEqual({
-      instanceId: "claude_first",
-      model: "claude-opus-5-5",
-      autoAccount: true,
-    });
-  });
-
-  it("picks Antigravity's ranked native Auto profile when no Antigravity Auto model is saved", () => {
-    const antigravity = ProviderDriverKind.make("antigravity");
-    const agId = ProviderInstanceId.make("antigravity_main");
-    const agAccount = {
-      ...account("antigravity_main", antigravity, []),
-      models: [
-        {
-          slug: "claude-opus-5-5",
-          name: "Claude Opus 5.5",
-          aliases: ["antigravity-default"],
-          isDefault: true,
-        },
-        {
-          slug: "gemini-4-neon",
-          name: "Gemini 4 Neon",
-          capabilities: {
-            optionDescriptors: [
-              {
-                id: "thinking_level",
-                label: "Thinking",
-                type: "select" as const,
-                options: [
-                  { id: "high", label: "High" },
-                  { id: "xhigh", label: "Extra high" },
-                ],
-              },
-            ],
-          },
-        },
-      ],
-    };
-    expect(
-      autoModePick({
-        settings: {
-          ...settings,
-          autoModeProvider: antigravity,
-          autoModeModels: {},
-          providerInstances: { [agId]: { driver: antigravity, enabled: true } },
-        },
-        accounts: [agAccount],
-        projectId: null,
-      }),
-    ).toEqual({
-      instanceId: agId,
-      model: "gemini-4-neon",
-      options: [{ id: "thinking_level", value: "xhigh" }],
-      autoAccount: true,
-    });
-  });
-
-  it("leaves Auto picks as they are while no primary provider is picked", () => {
-    const overrides = { autoModeProvider: null };
-    const selection = auto("claude_second");
-    expect(resolve(selection, false, overrides)).toBe(selection);
-    expect(
-      autoModePick({ settings: { ...settings, ...overrides }, accounts, projectId: null }),
-    ).toBeNull();
-  });
-
-  it("offers destination Auto without an account, catalog or configured primary and keeps old picks distinct", () => {
-    const context = {
-      settings: { ...settings, autoModeProvider: null },
-      accounts: [],
-      projectId: null,
       quotaAwareAuto: true,
+    });
+    const pick = autoModePick({ settings, accounts: [], projectId: null });
+    expect(pick).toEqual({ instanceId: "auto", model: "auto", quotaAwareAuto: true });
+    expect(isAutoModePickSelected(pick)).toBe(true);
+    expect(isAutoModePickSelected({ instanceId: pick.instanceId, model: pick.model })).toBe(false);
+  });
+
+  it("turns Auto on only before the thread has run", () => {
+    const selection = {
+      instanceId: ProviderInstanceId.make("claude_main"),
+      model: "claude-sonnet-5-5",
+      options: [{ id: "effort", value: "max" }],
     };
-    const pick = autoModePick(context);
-    expect(pick).toMatchObject({ quotaAwareAuto: true });
-    expect(isAutoModePickSelected(pick, pick)).toBe(true);
-    expect(isAutoModePickSelected(auto("claude_second"), pick)).toBe(false);
-    expect(isAutoModePickSelected(pick, auto("claude_second"))).toBe(false);
-    const selection = auto("missing");
-    expect(autoModeTarget({ ...context, selection, started: false })).toEqual({
+    expect(autoModeTarget({ selection, started: false })).toEqual({
       instanceId: selection.instanceId,
       model: selection.model,
       quotaAwareAuto: true,
     });
-    expect(autoModeTarget({ ...context, selection, started: true })).toBeNull();
+    expect(autoModeTarget({ selection, started: true })).toBeNull();
   });
 
-  it("leaves explicit and quota-aware picks to their own routing paths", () => {
-    const explicit = {
-      instanceId: ProviderInstanceId.make("claude_second"),
-      model: "claude-sonnet-5-5",
-      options: [{ id: "effort", value: "max" }],
-    };
-    expect(resolve(explicit, false)).toBe(explicit);
-    const quotaAware = { ...explicit, quotaAwareAuto: true };
-    expect(resolve(quotaAware, false)).toBe(quotaAware);
-  });
-
-  it("round-trips a quota-aware default alongside a legacy provider pin", () => {
+  it("round-trips an Auto default through a settings patch", () => {
     const selection = {
-      instanceId: ProviderInstanceId.make("claude_second"),
+      instanceId: ProviderInstanceId.make("claude_main"),
       model: "claude-sonnet-5-5",
       quotaAwareAuto: true,
     };
     const patch = decodeServerSettingsPatch({ defaultModelSelection: selection });
     const next = applyServerSettingsPatch(settings, patch);
-    const decoded = decodeServerSettings(encodeServerSettings(next));
-
-    expect(decoded.defaultModelSelection).toEqual(selection);
-    expect(decoded.autoModeProvider).toBe(claude);
-    expect(decoded.autoModeModels).toEqual(settings.autoModeModels);
-  });
-
-  it("replaces and clears one provider's Auto model without touching the others", () => {
-    const next = applyServerSettingsPatch(settings, {
-      autoModeModels: { [claude]: { model: "claude-sonnet-5-5" } },
-    });
-    expect(next.autoModeModels).toEqual({
-      [claude]: { model: "claude-sonnet-5-5" },
-      [codex]: { model: "gpt-6-astra", options: ultra },
-    });
-    expect(
-      applyServerSettingsPatch(next, { autoModeModels: { [codex]: null } }).autoModeModels,
-    ).toEqual({ [claude]: { model: "claude-sonnet-5-5" } });
-  });
-
-  it("excludes allowBackground: false instances from Auto background picks while keeping them for interactive chats", () => {
-    const reservedSettings: ServerSettings = {
-      ...settings,
-      providerInstances: {
-        ...settings.providerInstances,
-        [ProviderInstanceId.make("claude_first")]: {
-          driver: claude,
-          enabled: true,
-          allowBackground: false,
-        },
-      },
-    };
-    const [second, first, codexAccount] = accounts;
-    const interactive = autoModePick({
-      settings: reservedSettings,
-      accounts,
-      projectId: null,
-    });
-    expect(interactive?.instanceId).toBe(first?.instanceId);
-
-    const background = autoModePick({
-      settings: reservedSettings,
-      accounts,
-      projectId: null,
-      background: true,
-    });
-    expect(background?.instanceId).toBe(second?.instanceId);
-    expect(canAccountRun(first!, reservedSettings, null, { background: true })).toBe(false);
-    expect(canAccountRun(first!, reservedSettings, null)).toBe(true);
-    expect(
-      autoModeTarget({
-        selection: {
-          instanceId: first!.instanceId,
-          model: "claude-opus-5-5",
-          autoAccount: true,
-        },
-        started: true,
-        settings: reservedSettings,
-        accounts: [second!, first!, codexAccount!],
-        projectId: null,
-        background: true,
-      })?.instanceId,
-    ).toBe(second?.instanceId);
-    expect(
-      autoModeTarget({
-        selection: {
-          instanceId: first!.instanceId,
-          model: "claude-opus-5-5",
-          autoAccount: true,
-        },
-        started: true,
-        settings: reservedSettings,
-        accounts: [first!],
-        projectId: null,
-        background: true,
-      }),
-    ).toBeNull();
+    expect(decodeServerSettings(encodeServerSettings(next)).defaultModelSelection).toEqual(
+      selection,
+    );
   });
 });
 

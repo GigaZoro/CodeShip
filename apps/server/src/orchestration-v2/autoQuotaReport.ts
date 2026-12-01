@@ -13,19 +13,17 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { attributableNativeTurn } from "./AutoQuotaHistory.ts";
-import { quotaEvidenceKey, quotaRouteKey, type QuotaTrialMode } from "./AutoQuotaShadow.ts";
+import { quotaEvidenceKey, quotaRouteKey } from "./AutoQuotaShadow.ts";
 
 interface Sample {
   readonly request_key: string;
   readonly project_key: string;
   readonly work_class: AutoRouteDecision["workClass"];
-  readonly mode: QuotaTrialMode;
   readonly event_cursor: number;
   readonly observed_ms: number;
   readonly requested_ms?: number | null;
   readonly actual_route: string | null;
   readonly proposed_route: string | null;
-  readonly legacy_route: string | null;
   readonly rotation_route: string | null;
   readonly inventory: AutoRouteDecision["inventory"] | null;
   readonly reason: AutoRouteDecision["reason"] | null;
@@ -75,7 +73,7 @@ function dispatchEvidence(sample: Sample, attempts: readonly Attempt[]) {
         timedStart: attempt.timed_start,
       };
     }
-    if (sample.mode !== "canary" || routeKey(attempt.refused) !== expected) break;
+    if (routeKey(attempt.refused) !== expected) break;
     if (attempt.replacement === null) return { kind: "refused" as const };
     expected = routeKey(attempt.replacement);
     rebound = true;
@@ -170,16 +168,13 @@ function completedRounds(rounds: ProviderWorkflowRounds, tasks: readonly Partici
   return { count: Math.max(...states.map((state) => state.count)), uncertain };
 }
 
-function compareRoutes(
-  samples: readonly Sample[],
-  route: "actual_route" | "legacy_route" | "rotation_route",
-) {
+function compareWithRotation(samples: readonly Sample[]) {
   const comparable = samples.filter(
-    (s) => s.funding_evidence === "known" && s[route] !== null && s.proposed_route !== null,
+    (s) => s.funding_evidence === "known" && s.rotation_route !== null && s.proposed_route !== null,
   );
   return {
     comparable: comparable.length,
-    different: comparable.filter((s) => s[route] !== s.proposed_route).length,
+    different: comparable.filter((s) => s.rotation_route !== s.proposed_route).length,
   };
 }
 
@@ -187,8 +182,9 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
   const sql = yield* SqlClient.SqlClient;
   const [table] =
     yield* sql`SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_quota_shadow'`;
+  // Older 'shadow' rows record launches classic Auto routed, so only quota-aware launches count.
   const samples = table
-    ? yield* sql<Sample>`SELECT * FROM auto_quota_shadow WHERE observed_ms >= ${sinceMs} ORDER BY observed_ms, rowid`
+    ? yield* sql<Sample>`SELECT * FROM auto_quota_shadow WHERE observed_ms >= ${sinceMs} AND mode = 'canary' ORDER BY observed_ms, rowid`
     : [];
   const requests = new Map(samples.map((sample) => [sample.request_key, sample]));
   const runs = new Map<string, Set<Sample>>();
@@ -436,15 +432,11 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
       },
       ambiguousRunLinks: selected.filter((s) => (outcomes.get(s)?.length ?? 0) > 1).length,
       incompleteFundingDecisions: selected.filter((s) => s.funding_evidence === "unknown").length,
-      noProposalWithLegacy: selected.filter(
-        (s) => s.funding_evidence === "known" && !s.proposed_route && s.legacy_route,
-      ).length,
       proposalsUsingMeasuredInventory: selected.filter((s) => s.inventory === "measured").length,
       forecastDecisions: selected.filter(
         (s) => s.reason === "depletion_balance" || s.reason === "upcoming_reset",
       ).length,
-      vsLegacy: compareRoutes(selected, "legacy_route"),
-      vsRotation: compareRoutes(selected, "rotation_route"),
+      vsRotation: compareWithRotation(selected),
       startLatency: {
         p95Ms: times.length ? times[Math.ceil(times.length * 0.95) - 1] : null,
         known: times.length,
@@ -470,115 +462,11 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
       lostOwnedResults: null,
     };
   }
-  const shadowRows = samples.filter((s) => s.mode === "shadow");
-  const canaryRows = samples.filter((s) => s.mode === "canary");
-  const shadow = cohort(shadowRows);
-  const canary = cohort(canaryRows);
-  const rotationRows = shadowRows.filter((sample) => {
-    const proof = dispatches.get(sample);
-    return (
-      sample.funding_evidence === "known" &&
-      proof?.kind === "started" &&
-      proof.route === sample.rotation_route
-    );
-  });
-  const rotation = cohort(rotationRows);
-  const stratum = (s: Sample) => [s.project_key, s.work_class].join("/");
-  const rotationSamples = new Set(rotationRows);
-  const strata = new Map<
-    string,
-    {
-      workClass: Sample["work_class"];
-      canary: { full: number; total: number };
-      rotation: { full: number; total: number };
-    }
-  >();
-  for (const panel of panels) {
-    if (!["full", "partial", "noStart"].includes(panel.status)) continue;
-    const requests = [...panel.requests].sort((a, b) => a.observed_ms - b.observed_ms);
-    const origin = requests[0];
-    if (!origin || requests.some((s) => s.funding_evidence === "unknown")) continue;
-    const group = requests.every(
-      (s) =>
-        s.mode === "canary" &&
-        (dispatches.get(s)?.kind === "started" ||
-          (panel.status === "noStart" && s.actual_route === null)),
-    )
-      ? "canary"
-      : requests.every((s) => rotationSamples.has(s))
-        ? "rotation"
-        : null;
-    if (!group) continue;
-    const key = stratum(origin);
-    const counts = strata.get(key) ?? {
-      workClass: origin.work_class,
-      canary: { full: 0, total: 0 },
-      rotation: { full: 0, total: 0 },
-    };
-    counts[group].total++;
-    if (panel.status === "full") counts[group].full++;
-    strata.set(key, counts);
-  }
-  function rate({ full, total: n }: { full: number; total: number }) {
-    if (!n) return null;
-    const proportion = full / n;
-    // Wilson intervals remain finite for small samples and zero failures.
-    const z = 1.96,
-      w = (z * z) / n,
-      denominator = 1 + w;
-    const half = (z * Math.sqrt((proportion * (1 - proportion)) / n + w / (4 * n))) / denominator;
-    const center = (proportion + w / 2) / denominator;
-    return {
-      completed: full,
-      terminal: n,
-      proportion,
-      lower95: Math.max(0, center - half),
-      upper95: Math.min(1, center + half),
-    };
-  }
-  const comparisons = [...strata.values()].map(({ workClass, canary, rotation }) => {
-    const trial = rate(canary),
-      control = rate(rotation);
-    const evidence =
-      !trial || !control
-        ? "insufficient"
-        : trial.lower95 > control.upper95
-          ? "higher"
-          : trial.upper95 < control.lower95
-            ? "lower"
-            : "inconclusive";
-    return { workClass, canary: trial, observedRotation: control, evidence };
-  });
-  const panelEvidence = comparisons.some((group) => group.evidence === "lower")
-    ? "lower"
-    : !comparisons.length || comparisons.some((group) => group.evidence === "insufficient")
-      ? "insufficient"
-      : comparisons.every((group) => group.evidence === "higher")
-        ? "higher"
-        : "inconclusive";
-  const decision =
-    canary.plannedVersusDispatched.mismatches || panelEvidence === "lower"
-      ? "rollback"
-      : shadow.requested === shadow.incompleteFundingDecisions
-        ? "collect-shadow"
-        : !canary.requested
-          ? "await-canary"
-          : panelEvidence === "insufficient"
-            ? "need-comparable-panels"
-            : panelEvidence === "inconclusive"
-              ? "continue-observing"
-              : "need-rollout-evidence";
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     migrationPresent: !!table,
     sinceMs,
-    shadow,
-    canary,
-    observedRotation: rotation,
-    comparablePanels: { groups: comparisons, evidence: panelEvidence },
-    mixedModePanels: panels.filter((p) => new Set([...p.requests].map((s) => s.mode)).size > 1)
-      .length,
-    decision,
+    auto: cohort(samples),
   };
 });
 

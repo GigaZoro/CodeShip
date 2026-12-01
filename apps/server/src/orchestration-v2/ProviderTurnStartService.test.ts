@@ -203,16 +203,6 @@ const layerWorktreeLocation = (
           enabled: true,
         },
       },
-      autoModeModels: {
-        [ProviderDriverKind.make("codex")]: {
-          model: "gpt-review-custom",
-          options: [{ id: "reasoningEffort", value: "ultra" }],
-        },
-        [ProviderDriverKind.make("claudeAgent")]: {
-          model: "claude-opus-5-5",
-          options: [{ id: "effort", value: "max" }],
-        },
-      },
     }),
     skillFailure === undefined
       ? ProviderSkillsTestkit.layer
@@ -684,10 +674,7 @@ function makeLocalCommandHarness(input: {
   };
   /** Opens a session and starts an ordinary provider turn, like a prompt. */
   readonly nativeTurn?: boolean;
-  readonly autoAccount?: boolean;
   readonly quotaAwareAuto?: boolean;
-  readonly otherAutoProvider?: boolean;
-  readonly limitsReadFailure?: boolean;
   /** The thread is a delegated task's child. */
   readonly delegatedChild?: boolean;
   /** The thread is an assignment-isolated review. */
@@ -724,7 +711,6 @@ function makeLocalCommandHarness(input: {
     modelSelection: {
       instanceId: newInstanceId,
       model: "gpt-5.4",
-      ...(input.autoAccount ? { autoAccount: true } : {}),
       ...(input.quotaAwareAuto ? { quotaAwareAuto: true } : {}),
     },
     providerThreadId,
@@ -1670,68 +1656,7 @@ function makeLocalCommandHarness(input: {
           input.stateDir,
         ),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.succeed(
-            input.otherAutoProvider
-              ? [
-                  ...["codex-personal", "codex-other"].map((id) => ({
-                    instanceId: ProviderInstanceId.make(id),
-                    driver: ProviderDriverKind.make("codex"),
-                    enabled: true,
-                    installed: true,
-                    version: null,
-                    status: "ready" as const,
-                    auth: { status: "authenticated" as const },
-                    checkedAt: "2026-11-08T00:00:00Z",
-                    slashCommands: [],
-                    skills: [],
-                    models: (id === "codex-personal"
-                      ? ["gpt-review-custom", "gpt-own-model"]
-                      : ["gpt-unreachable-account"]
-                    ).map((slug) => ({ slug, name: slug, isCustom: false, capabilities: null })),
-                  })),
-                  {
-                    instanceId: ProviderInstanceId.make("claude_work"),
-                    driver: ProviderDriverKind.make("claudeAgent"),
-                    displayName: "Work Claude",
-                    enabled: true,
-                    installed: true,
-                    version: null,
-                    status: "ready",
-                    auth: { status: "authenticated" },
-                    checkedAt: "2026-11-08T00:00:00.000Z",
-                    models: [
-                      {
-                        slug: "legacy",
-                        name: "Legacy",
-                        isLegacy: true,
-                        isCustom: false,
-                        capabilities: null,
-                      },
-                      {
-                        slug: "claude-opus-5-5",
-                        name: "Opus",
-                        capabilities: {
-                          optionDescriptors: [
-                            {
-                              id: "effort",
-                              label: "Effort",
-                              type: "select",
-                              options: [
-                                { id: "high", label: "High" },
-                                { id: "max", label: "Max" },
-                              ],
-                            },
-                          ],
-                        },
-                        isCustom: false,
-                      },
-                    ],
-                    slashCommands: [],
-                    skills: [],
-                  },
-                ]
-              : [],
-          ),
+          getProviders: Effect.succeed([]),
         }),
         Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
           list: () => Effect.succeed([ProviderInstanceId.make("claude_work")]),
@@ -1766,14 +1691,7 @@ function makeLocalCommandHarness(input: {
           : Layer.succeed(GitWorkflow.GitWorkflowService, input.gitWorkflow),
         Layer.mock(ProjectService.ProjectService)({ getById: getProject }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getUsageLimitedProviderInstances: () =>
-            input.limitsReadFailure
-              ? Effect.fail(
-                  new ProjectionStore.ProjectionStoreSetupError({
-                    cause: new Error("database unavailable"),
-                  }),
-                )
-              : Effect.succeed(new Map()),
+          getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
           getForkSourceRunIds: () => Effect.succeed(parentRecords.runs.map((run) => run.id)),
           listActiveCommandCwds: () => Effect.succeed(input.activeCommandCwds ?? []),
           getThreadRecords,
@@ -4699,55 +4617,6 @@ effectIt.effect.each([
     }),
 );
 effectIt.effect.each([
-  { autoAccount: true, text: "Add a retry to the upload client", briefed: true },
-  {
-    autoAccount: true,
-    text: "Continue despite advisory read failure",
-    limitsReadFailure: true,
-    briefed: true,
-  },
-  {
-    autoAccount: true,
-    otherAutoProvider: true,
-    text: "Add a retry to the upload client",
-    briefed: true,
-  },
-  {
-    autoAccount: false,
-    otherAutoProvider: true,
-    text: "Add a retry to the upload client",
-    briefed: false,
-  },
-  { autoAccount: true, delegatedChild: true, text: "Add a retry", briefed: false },
-] as const)(
-  "briefs Auto's coordinator only on a top-level Auto prompt: %j",
-  ({ briefed, ...turn }) =>
-    Effect.gen(function* () {
-      const harness = makeLocalCommandHarness({ ...turn, nativeTurn: true });
-
-      yield* harness.start;
-
-      const sent = harness.startTurn.mock.calls[0]?.[0].autoModeInstructions ?? "";
-      expect(sent.includes("Auto: coordinate")).toBe(briefed);
-      expect(sent).not.toContain("<t3_auto_mode>");
-      if (briefed && "otherAutoProvider" in turn) {
-        expect(sent).toContain("gpt-review-custom, reasoningEffort ultra");
-        expect(sent).toContain('"model":"claude-opus-5-5","options":{"effort":"max"}');
-        expect(sent).toContain("Claude via `delegate_task`");
-        expect(sent).toContain('{"providerInstanceId":"claude_work","model":"<slug>"');
-        expect(sent).toContain(
-          "\n  - Opus (`claude-opus-5-5`): hardest design, subtle bugs, reviews",
-        );
-        expect(sent).not.toContain("Legacy");
-        expect(sent).toContain("gpt-own-model");
-        expect(sent).not.toContain("gpt-unreachable-account");
-      } else {
-        expect(sent).not.toContain("delegate_task");
-      }
-      expect(harness.startTurn.mock.calls[0]?.[0].message.text.endsWith(turn.text)).toBe(true);
-    }),
-);
-effectIt.effect.each([
   { scheduled: false, status: "superseded" },
   { scheduled: true, status: "ready" },
 ] as const)(
@@ -6600,7 +6469,6 @@ effectIt.effect("rejects citation expansion before opening a provider session", 
 
 function makeUsageLimitFailoverHarness(input: {
   readonly prompt?: string;
-  readonly autoAccount?: boolean;
   readonly failoverLaunch?: AccountRouting.AccountRouting["Service"]["failoverLaunch"];
   readonly failoverLimitedThreads?: boolean;
   readonly providerInstances?: Record<
@@ -6715,7 +6583,6 @@ function makeUsageLimitFailoverHarness(input: {
     modelSelection: {
       instanceId: accountA,
       model,
-      ...(input.autoAccount ? { autoAccount: true } : {}),
     },
     providerThreadId,
     userMessageId: priorMessageId,
@@ -6736,7 +6603,6 @@ function makeUsageLimitFailoverHarness(input: {
     modelSelection: {
       instanceId: accountA,
       model,
-      ...(input.autoAccount ? { autoAccount: true } : {}),
     },
     providerThreadId,
     userMessageId: messageId,
@@ -6789,7 +6655,6 @@ function makeUsageLimitFailoverHarness(input: {
       modelSelection: {
         instanceId: accountA,
         model,
-        ...(input.autoAccount ? { autoAccount: true } : {}),
       },
       runtimeMode: "full-access",
       interactionMode: "default",
@@ -8365,58 +8230,6 @@ effectIt.effect(
 );
 
 effectIt.effect(
-  "AB#7416: fresh Auto retries the next eligible target on confirmed pre-send option rejection with zero prompts to the rejected target",
-  () =>
-    Effect.gen(function* () {
-      const accountA = ProviderInstanceId.make("codex-account-a");
-      const accountB = ProviderInstanceId.make("codex-account-b");
-      const failoverLaunch = vi.fn<AccountRouting.AccountRouting["Service"]["failoverLaunch"]>(
-        ({ excludedInstanceIds }) =>
-          Effect.succeed(
-            excludedInstanceIds?.includes(accountA)
-              ? {
-                  selection: {
-                    instanceId: accountB,
-                    model: "gpt-6.2-astra",
-                    options: [{ id: "reasoningEffort", value: "xhigh" }],
-                    autoAccount: true,
-                  },
-                  failover: { reason: "usageLimit", crossProviderFrom: accountA },
-                }
-              : {
-                  selection: { instanceId: accountA, model: "gpt-6.2-astra", autoAccount: true },
-                  failover: null,
-                },
-          ),
-      );
-      const harness = makeUsageLimitFailoverHarness({
-        prompt: "Deep architecture design",
-        autoAccount: true,
-        failoverLaunch,
-        openNonLimitErrors: new Map([
-          [
-            accountA,
-            new ProviderOptionSelectionError({
-              model: "gemini-4-neon",
-              optionId: "thought_level",
-              value: "xhigh",
-              reason: "unsupported_value",
-            }),
-          ],
-        ]),
-      });
-
-      yield* harness.start;
-
-      expect(failoverLaunch).toHaveBeenCalledTimes(1);
-      expect(harness.openedInstances).toEqual([accountA, accountB]);
-      expect(harness.startedTurns).toEqual([
-        { instanceId: accountB, text: "Deep architecture design" },
-      ]);
-    }),
-);
-
-effectIt.effect(
   "AB#7416: manual named effort stays binding on confirmed pre-send option rejection and never retries or sends a prompt",
   () =>
     Effect.gen(function* () {
@@ -8424,13 +8237,12 @@ effectIt.effect(
       const accountB = ProviderInstanceId.make("codex-account-b");
       const failoverLaunch = vi.fn<AccountRouting.AccountRouting["Service"]["failoverLaunch"]>(() =>
         Effect.succeed({
-          selection: { instanceId: accountB, model: "gpt-6.2-astra", autoAccount: true },
+          selection: { instanceId: accountB, model: "gpt-6.2-astra" },
           failover: { reason: "usageLimit", crossProviderFrom: accountA },
         }),
       );
       const harness = makeUsageLimitFailoverHarness({
         prompt: "Binding named effort request",
-        autoAccount: false,
         failoverLaunch,
         openNonLimitErrors: new Map([
           [
@@ -8454,32 +8266,5 @@ effectIt.effect(
       expect(errorItem?.type === "error" ? errorItem.failure.code : undefined).toBe(
         OPTION_NOT_SUPPORTED_FAILURE_CODE,
       );
-    }),
-);
-
-effectIt.effect(
-  "AB#7416: ambiguous non-presend error on fresh Auto never triggers duplicate target execution",
-  () =>
-    Effect.gen(function* () {
-      const accountA = ProviderInstanceId.make("codex-account-a");
-      const accountB = ProviderInstanceId.make("codex-account-b");
-      const failoverLaunch = vi.fn<AccountRouting.AccountRouting["Service"]["failoverLaunch"]>(() =>
-        Effect.succeed({
-          selection: { instanceId: accountB, model: "gpt-6.2-astra", autoAccount: true },
-          failover: { reason: "usageLimit", crossProviderFrom: accountA },
-        }),
-      );
-      const harness = makeUsageLimitFailoverHarness({
-        prompt: "Ambiguous transport failure",
-        autoAccount: true,
-        failoverLaunch,
-        openNonLimitErrors: new Map([[accountA, new Error("ECONNRESET during handshake")]]),
-      });
-
-      yield* harness.start;
-
-      expect(failoverLaunch).not.toHaveBeenCalled();
-      expect(harness.openedInstances).toEqual([accountA]);
-      expect(harness.startedTurns).toEqual([]);
     }),
 );

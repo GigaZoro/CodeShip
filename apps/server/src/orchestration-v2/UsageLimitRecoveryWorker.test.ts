@@ -208,35 +208,6 @@ const failover = (overrides: Partial<Parameters<typeof limitFailoverCommand>[0]>
     ...overrides,
   });
 
-// Auto moved from Fable to Opus since the thread last ran, and claude_first holds only Fable.
-const autoMovedOffFable = {
-  modelSelection: {
-    instanceId: ProviderInstanceId.make("claudeAgent"),
-    model: "claude-fable-5-2",
-    autoAccount: true,
-  },
-  settings: {
-    ...settings,
-    autoModeProvider: claude,
-    autoModeModels: { [claude]: { model: "claude-opus-4-1" } },
-  },
-  recordedLimits: new Map([
-    [
-      ProviderInstanceId.make("claude_limited"),
-      [{ resetAt: null, refusedAt: "2026-10-29T11:00:00Z" }],
-    ],
-    [
-      ProviderInstanceId.make("claude_first"),
-      [{ resetAt, refusedAt: "2026-10-29T11:00:00Z", modelScope: "fable" }],
-    ],
-  ]),
-  withFable: (accounts: ReadonlyArray<ServerProvider>) =>
-    accounts.map((account) => ({
-      ...account,
-      models: [...account.models, model("claude-fable-5-2", "Claude Fable 5.2")],
-    })),
-};
-
 describe("limitFailoverCommand", () => {
   it("captures the eligible accounts and exclusions at the stop without account labels", () => {
     const { evidence, command } = UsageLimitRecoveryWorker.limitFailoverDecision({
@@ -334,15 +305,6 @@ describe("limitFailoverCommand", () => {
     assert.isNull(failover({ thread: { ...thread, ...overrides } }));
   });
 
-  it("moves an Auto thread for its current Auto model, not the one it last ran", () => {
-    const { modelSelection, withFable, ...auto } = autoMovedOffFable;
-    assert.include(
-      failover({ ...auto, thread: { ...thread, modelSelection }, providers: withFable(providers) })
-        ?.modelSelection,
-      { instanceId: ProviderInstanceId.make("claude_first"), model: "claude-opus-4-1" },
-    );
-  });
-
   it("restarts a held turn on the first account that can still run", () => {
     const command = failover({ thread: heldThread });
     assert.deepEqual(command?.dispatchMode, { type: "restart_active", targetRunId: runId });
@@ -385,263 +347,43 @@ describe("limitFailoverCommand", () => {
   });
 });
 
-describe("limitFailoverCommand across providers", () => {
-  const claudeAgent = ProviderInstanceId.make("claudeAgent");
-  const codexId = ProviderInstanceId.make("codex");
-  const codexDriver = ProviderDriverKind.make("codex");
-  const autoThread: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+describe("Antigravity per-meter recovery sweep (AB#7597)", () => {
+  const antigravity = ProviderDriverKind.make("antigravity");
+  const agMain = ProviderInstanceId.make("antigravity_asd");
+  const agSpare = ProviderInstanceId.make("antigravity_akucheri");
+  const agModels: ServerProvider["models"] = [
+    model("gemini-4-neon", "Gemini 4 Neon"),
+    model("claude-opus-5-5", "Claude Opus 5.5"),
+  ];
+  const agThread: ProjectionStore.ProjectionLimitRecoveryCandidate = {
     ...thread,
-    modelSelection: { instanceId: claudeAgent, model: "opus", autoAccount: true },
+    providerInstanceId: agMain,
+    latestRunProviderInstanceId: agMain,
+    latestRunModel: "claude-opus-5-5",
+    modelSelection: { instanceId: agMain, model: "claude-opus-5-5" },
   };
-  const claudeOut = { resetAt, refusedAt: "2026-10-29T11:00:00Z" };
-  const crossSettings = {
-    ...settings,
-    failoverLimitedThreads: true,
-    autoModeProvider: claude,
-    autoModeModels: { [claude]: { model: "claude-opus-4-1" }, codex: { model: "gpt-main" } },
-  };
-  const codexAccount = provider("codex", {
-    driver: codexDriver,
-    models: [model("gpt-main", "GPT Main")],
-  });
-  const crossFailover = (overrides: Partial<Parameters<typeof limitFailoverCommand>[0]> = {}) =>
-    limitFailoverCommand({
+  const thirdPartyOut = { resetAt, refusedAt: "2026-10-29T11:00:00Z", modelScope: "third-party" };
+
+  it("moves a third-party-limited Antigravity chat to another Antigravity account with room", () => {
+    const command = limitFailoverCommand({
       mcpSignInsNeeded: new Map(),
-      thread: autoThread,
-      settings: crossSettings,
-      providers: [provider("claudeAgent"), codexAccount],
-      recordedLimits: new Map([[claudeAgent, [claudeOut]]]),
-      nowMs: now,
-      ...overrides,
-    });
-
-  it("moves a stopped Auto thread to the other provider and records why", () => {
-    const command = crossFailover();
-    assert.deepEqual(
-      {
-        id: command?.commandId,
-        selection: command?.modelSelection,
-        from: command?.usageLimitMove?.from,
-        notice: command?.usageLimitMove?.notice,
-        mode: command?.dispatchMode,
-      },
-      {
-        id: CommandId.make("limit-failover:thread:failover:run:failover:codex"),
-        selection: { instanceId: codexId, model: "gpt-main", autoAccount: true },
-        from: claudeAgent,
-        notice: `Every Claude account is out of plan usage until 2026-10-30 12:00 UTC. Continued on Codex (gpt-main).`,
-        mode: { type: "start_immediately" },
-      },
-    );
-  });
-
-  it("moves to another account of its own provider first, with no provider record", () => {
-    const command = crossFailover({
-      providers: [provider("claudeAgent"), provider("claude_first"), codexAccount],
-    });
-    assert.deepEqual(
-      { instanceId: command?.modelSelection?.instanceId, move: command?.usageLimitMove },
-      { instanceId: ProviderInstanceId.make("claude_first"), move: undefined },
-    );
-  });
-
-  it("does not move back once the thread runs on the other provider", () => {
-    const moved: ProjectionStore.ProjectionLimitRecoveryCandidate = {
-      ...autoThread,
-      providerInstanceId: codexId,
-      latestRunProviderInstanceId: codexId,
-      modelSelection: { instanceId: codexId, model: "gpt-main", autoAccount: true },
-    };
-    // Claude has room again and Codex does too: nothing pulls the thread back.
-    assert.isNull(crossFailover({ thread: moved, recordedLimits: new Map() }));
-  });
-
-  it.each([
-    [
-      "the selection is pinned",
-      { thread: { ...autoThread, modelSelection: thread.modelSelection } },
-    ],
-    ["switch-and-resume is off", { settings: { ...crossSettings, failoverLimitedThreads: false } }],
-    ["the provider holds a pinned turn", { thread: heldThread }],
-    [
-      "no provider has room",
-      {
-        recordedLimits: new Map([
-          [claudeAgent, [claudeOut]],
-          [codexId, [claudeOut]],
-        ]),
-      },
-    ],
-  ] as const)("keeps the thread in place when %s", (_, overrides) => {
-    assert.isNull(crossFailover(overrides));
-  });
-
-  it("leaves another provider's move to the failover, not the same-provider resume target", () => {
-    const target = limitRecoveryTarget({
-      mcpSignInsNeeded: new Map(),
-      thread: { ...autoThread, latestRunModel: "opus" },
-      settings: crossSettings,
-      providers: [provider("claudeAgent"), codexAccount],
-      recordedLimits: new Map([[claudeAgent, [claudeOut]]]),
-      nowMs: now,
-    });
-    assert.notEqual(target?.selection.instanceId, codexId);
-  });
-
-  describe("Antigravity per-meter Auto recovery sweep (AB#7597)", () => {
-    const antigravity = ProviderDriverKind.make("antigravity");
-    const agMain = ProviderInstanceId.make("antigravity_asd");
-    const agSpare = ProviderInstanceId.make("antigravity_akucheri");
-    const thinkingXhigh = {
-      optionDescriptors: [
-        {
-          id: "thinking_level",
-          label: "Thinking",
-          type: "select" as const,
-          options: [
-            { id: "high", label: "High" },
-            { id: "xhigh", label: "Extra high" },
-          ],
+      thread: agThread,
+      settings: {
+        ...settings,
+        failoverLimitedThreads: true,
+        providerInstanceFailoverOrder: [agMain, agSpare],
+        providerInstances: {
+          [agMain]: { driver: antigravity, enabled: true },
+          [agSpare]: { driver: antigravity, enabled: true },
         },
-      ],
-    };
-    const agModels: ServerProvider["models"] = [
-      { ...model("gemini-4-neon", "Gemini 4 Neon"), isDefault: true, capabilities: thinkingXhigh },
-      model("gemini-4-argon", "Gemini 4 Argon"),
-      model("claude-opus-5-5", "Claude Opus 5.5"),
-    ];
-    const agAccount = (instanceId: ProviderInstanceId) =>
-      provider(instanceId, {
-        driver: antigravity,
-        models: agModels,
-      });
-    const agThread: ProjectionStore.ProjectionLimitRecoveryCandidate = {
-      ...thread,
-      providerInstanceId: agMain,
-      latestRunProviderInstanceId: agMain,
-      latestRunModel: "claude-opus-5-5",
-      modelSelection: { instanceId: agMain, model: "claude-opus-5-5", autoAccount: true },
-    };
-    const agSettings = (savedModel?: string) => ({
-      ...crossSettings,
-      autoModeProvider: antigravity,
-      autoModeModels: {
-        [claude]: { model: "claude-opus-4-1" },
-        ...(savedModel === undefined ? {} : { [antigravity]: { model: savedModel } }),
       },
-      providerInstanceFailoverOrder: [agMain, agSpare, claudeAgent],
-      providerInstances: {
-        [agMain]: { driver: antigravity, enabled: true },
-        [agSpare]: { driver: antigravity, enabled: true },
-        [claudeAgent]: { driver: claude, enabled: true },
-      },
+      providers: [agMain, agSpare].map((instanceId) =>
+        provider(instanceId, { driver: antigravity, models: agModels }),
+      ),
+      recordedLimits: new Map([[agMain, [thirdPartyOut]]]),
+      nowMs: now,
     });
-    const thirdPartyOut = {
-      resetAt,
-      refusedAt: "2026-10-29T11:00:00Z",
-      modelScope: "third-party",
-    };
-    const geminiOut = {
-      resetAt,
-      refusedAt: "2026-10-29T11:00:00Z",
-      modelScope: "gemini-default",
-    };
-
-    it("moves a third-party-limited Antigravity Auto chat to another Antigravity account with room", () => {
-      const command = limitFailoverCommand({
-        mcpSignInsNeeded: new Map(),
-        thread: agThread,
-        settings: agSettings("claude-opus-5-5"),
-        providers: [agAccount(agMain), agAccount(agSpare), provider("claudeAgent")],
-        recordedLimits: new Map([[agMain, [thirdPartyOut]]]),
-        nowMs: now,
-      });
-      assert.include(command?.modelSelection, {
-        instanceId: agSpare,
-        model: "claude-opus-5-5",
-        autoAccount: true,
-      });
-      assert.isUndefined(command?.usageLimitMove);
-    });
-
-    it("moves a third-party-limited Antigravity Auto chat to Gemini on another account or on its own account when Gemini has room", () => {
-      const peerGemini = limitFailoverCommand({
-        mcpSignInsNeeded: new Map(),
-        thread: agThread,
-        settings: agSettings(),
-        providers: [agAccount(agMain), agAccount(agSpare), provider("claudeAgent")],
-        recordedLimits: new Map([
-          [agMain, [thirdPartyOut]],
-          [agSpare, [thirdPartyOut]],
-        ]),
-        nowMs: now,
-      });
-      assert.include(peerGemini?.modelSelection, {
-        instanceId: agSpare,
-        model: "gemini-4-neon",
-        autoAccount: true,
-      });
-      assert.isUndefined(peerGemini?.usageLimitMove);
-
-      // When agSpare is also out on Gemini and only agMain still has Gemini room, switch meters on agMain.
-      const ownGemini = limitFailoverCommand({
-        mcpSignInsNeeded: new Map(),
-        thread: agThread,
-        settings: agSettings(),
-        providers: [agAccount(agMain), agAccount(agSpare), provider("claudeAgent")],
-        recordedLimits: new Map([
-          [agMain, [thirdPartyOut]],
-          [agSpare, [thirdPartyOut, geminiOut]],
-        ]),
-        nowMs: now,
-      });
-      assert.include(ownGemini?.modelSelection, {
-        instanceId: agMain,
-        model: "gemini-4-neon",
-        autoAccount: true,
-      });
-      assert.equal(
-        ownGemini?.commandId,
-        CommandId.make("limit-failover:thread:failover:run:failover:antigravity_asd:gemini-4-neon"),
-      );
-      assert.isUndefined(ownGemini?.usageLimitMove);
-    });
-
-    it("moves an Antigravity Auto chat to Claude when its refused meter has no room on any Antigravity account", () => {
-      const command = limitFailoverCommand({
-        mcpSignInsNeeded: new Map(),
-        thread: agThread,
-        settings: agSettings("claude-opus-5-5"),
-        providers: [agAccount(agMain), agAccount(agSpare), provider("claudeAgent")],
-        recordedLimits: new Map([
-          [agMain, [thirdPartyOut]],
-          [agSpare, [thirdPartyOut]],
-        ]),
-        nowMs: now,
-      });
-      assert.include(command?.modelSelection, {
-        instanceId: claudeAgent,
-        model: "claude-opus-4-1",
-        autoAccount: true,
-      });
-      assert.equal(command?.usageLimitMove?.from, agMain);
-    });
-
-    it("keeps the Antigravity Auto chat waiting when no Antigravity meter or other provider has room", () => {
-      const command = limitFailoverCommand({
-        mcpSignInsNeeded: new Map(),
-        thread: agThread,
-        settings: agSettings(),
-        providers: [agAccount(agMain), agAccount(agSpare), provider("claudeAgent")],
-        recordedLimits: new Map([
-          [agMain, [thirdPartyOut, geminiOut]],
-          [agSpare, [thirdPartyOut, geminiOut]],
-          [claudeAgent, [claudeOut]],
-        ]),
-        nowMs: now,
-      });
-      assert.isNull(command);
-    });
+    assert.include(command?.modelSelection, { instanceId: agSpare, model: "claude-opus-5-5" });
   });
 });
 
@@ -650,7 +392,7 @@ describe("limitRecoveryTarget", () => {
   // Claude held only Fable on this account until its weekly reset.
   const stopped: ProjectionStore.ProjectionLimitRecoveryCandidate = {
     ...thread,
-    modelSelection: { instanceId: claudeAgent, model: "claude-fable-5-2", autoAccount: true },
+    modelSelection: { instanceId: claudeAgent, model: "claude-fable-5-2", quotaAwareAuto: true },
     latestRunModel: "claude-fable-5-2",
     limitRecovery: { runId, resetAt, autoResume: true },
   };
@@ -664,11 +406,7 @@ describe("limitRecoveryTarget", () => {
     limitRecoveryTarget({
       mcpSignInsNeeded: new Map(),
       thread: stopped,
-      settings: {
-        ...DEFAULT_SERVER_SETTINGS,
-        autoModeProvider: claude,
-        autoModeModels: { [claude]: { model: "claude-opus-5-5" } },
-      },
+      settings: DEFAULT_SERVER_SETTINGS,
       providers: [
         provider("claudeAgent", {
           models: [
@@ -682,57 +420,8 @@ describe("limitRecoveryTarget", () => {
       ...overrides,
     });
 
-  it("resumes an Auto thread now on the Auto model the limit does not hold", () => {
-    const target = recoveryTarget();
-    assert.include(target?.selection, { instanceId: claudeAgent, model: "claude-opus-5-5" });
-    assert.equal(target?.roomAtMs, now);
-    assert.deepInclude(limitRecoveryCommand(stopped, true, now, false, target), {
-      type: "message.dispatch",
-      commandId: CommandId.make(
-        "limit-resume:thread:failover:run:failover:1793361600000:legacy:claudeAgent:claude-opus-5-5",
-      ),
-      modelSelection: target!.selection,
-      usageLimitContinuationOfRunId: runId,
-    });
-    assert.isNull(limitRecoveryCommand(stopped, true, now));
-  });
-
-  it("resumes when the Auto model's own limit ends, before the stop's reset", () => {
-    const opusFreeAt = now + 60 * 60_000;
-    const target = recoveryTarget({
-      recordedLimits: new Map([
-        [
-          claudeAgent,
-          [
-            fableHold,
-            {
-              resetAt: DateTime.formatIso(DateTime.makeUnsafe(opusFreeAt)),
-              refusedAt: "2026-10-29T11:00:00Z",
-              modelScope: "opus",
-            },
-          ],
-        ],
-      ]),
-    });
-    assert.equal(target?.roomAtMs, opusFreeAt);
-    assert.isNull(limitRecoveryCommand(stopped, true, now, false, target));
-    assert.equal(
-      limitRecoveryCommand(stopped, true, opusFreeAt, false, target)?.type,
-      "message.dispatch",
-    );
-  });
-
   it.each([
-    [
-      "Auto still runs the held model",
-      {
-        settings: {
-          ...DEFAULT_SERVER_SETTINGS,
-          autoModeProvider: claude,
-          autoModeModels: { [claude]: { model: "claude-fable-5-2" } },
-        },
-      },
-    ],
+    ["the Auto thread ran the held model", {}],
     ["the thread names the held model", { thread: named }],
     [
       // Claude gave no reset, so the five-hour hold since 06:00 was a guess that has passed.
@@ -770,24 +459,37 @@ describe("limitRecoveryTarget", () => {
     });
   });
 
-  it("moves to another account only when the reset is more than minutes away", () => {
+  it("moves a pay-per-use thread to a plan account only when the reset is more than minutes away", () => {
     const models = [model("claude-opus-5-5", "Claude Opus 5.5")];
+    const apiBilled = provider("claudeAgent", {
+      models,
+      billingKind: "payPerUse",
+      auth: { status: "authenticated", type: "apiKey" },
+      payPerUse: {
+        balanceState: "available",
+        linkedPlanInstanceId: ProviderInstanceId.make("claude_first"),
+        grantUsd: 50,
+        meteringStartedAt: "2026-09-01T00:00:00.000Z",
+        unpricedUsage: false,
+        cycleStart: "2026-10-01T00:00:00.000Z",
+        cycleEnd: "2026-11-30T00:00:00.000Z",
+        estimatedRemainingUsd: 46.5,
+        checkedAt: "2026-10-29T11:59:00.000Z",
+        spendUsd: 3.5,
+        spendSource: "metered",
+      },
+    });
     const accountWide = (resetIso: string) =>
       recoveryTarget({
         thread: {
           ...stopped,
-          modelSelection: { instanceId: claudeAgent, model: "claude-opus-5-5", autoAccount: true },
+          modelSelection: { instanceId: claudeAgent, model: "claude-opus-5-5" },
           latestRunModel: "claude-opus-5-5",
           usageLimitResetAt: resetIso,
           limitRecovery: { runId, resetAt: resetIso, autoResume: true },
         },
-        settings: {
-          ...settings,
-          autoModeProvider: claude,
-          autoModeModels: { [claude]: { model: "claude-opus-5-5" } },
-          failoverLimitedThreads: true,
-        },
-        providers: [provider("claudeAgent", { models }), provider("claude_first", { models })],
+        settings: { ...settings, failoverLimitedThreads: true },
+        providers: [apiBilled, provider("claude_first", { models })],
         recordedLimits: new Map([
           [claudeAgent, [{ resetAt: resetIso, refusedAt: "2026-10-29T11:00:00Z" }]],
         ]),
@@ -876,8 +578,6 @@ describe("limitRecoveryTarget", () => {
           Layer.mock(ServerSettings.ServerSettingsService)({
             getSettings: Effect.succeed({
               ...DEFAULT_SERVER_SETTINGS,
-              autoModeProvider: claude,
-              autoModeModels: { [claude]: { model: "claude-opus-5-5" } },
               redeemUsageResets: input.credit ?? false,
               autoResumeLimitedThreads: true,
               failoverLimitedThreads: false,
@@ -1123,73 +823,6 @@ describe("limitRecoveryTarget", () => {
     }),
   );
 
-  it.effect(
-    "a sweep dispatches on another provider at its earlier reset without a registry update",
-    () =>
-      Effect.gen(function* () {
-        yield* TestClock.setTime(now);
-        const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
-        const sweeps = yield* Queue.unbounded<number>();
-        const codex = ProviderDriverKind.make("codex");
-        const codexAccount = provider("codex", { driver: codex, models: [model("gpt", "GPT")] });
-        const candidate = {
-          ...stopped,
-          providerInstanceId: codexAccount.instanceId,
-          latestRunProviderInstanceId: codexAccount.instanceId,
-          latestRunModel: "gpt",
-          modelSelection: { instanceId: codexAccount.instanceId, model: "gpt", autoAccount: true },
-        };
-        const layer = sweepLayer({
-          candidate,
-          dispatched,
-          sweeps,
-          providers: [codexAccount, provider("claudeAgent")],
-          settings: {
-            failoverLimitedThreads: true,
-            autoModeModels: { [codex]: { model: "gpt" }, [claude]: { model: "claude-opus-4-1" } },
-          },
-          limits: () =>
-            new Map([
-              [codexAccount.instanceId, [{ resetAt, refusedAt: "2026-10-29T11:00:00Z" }]],
-              [
-                claudeAgent,
-                [{ resetAt: "2026-10-29T12:00:25Z", refusedAt: "2026-10-29T11:00:00Z" }],
-              ],
-            ]),
-        });
-        yield* Effect.gen(function* () {
-          assert.equal(yield* Queue.take(sweeps), 0);
-          yield* TestClock.adjust("20 seconds");
-          assert.isEmpty(yield* Queue.clear(dispatched));
-          yield* TestClock.adjust("5 seconds");
-          const [command] = yield* Queue.clear(dispatched);
-          assert(command?.type === "message.dispatch");
-          assert.deepEqual(command.modelSelection, {
-            instanceId: claudeAgent,
-            model: "claude-opus-4-1",
-            autoAccount: true,
-          });
-        }).pipe(Effect.provide(layer));
-      }),
-  );
-  it.effect("a sweep resumes it early with account switching off", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(now);
-      const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
-      const layer = sweepLayer({
-        candidate: stopped,
-        limits: () => new Map([[claudeAgent, [fableHold]]]),
-        dispatched,
-      });
-      yield* Effect.gen(function* () {
-        const command = yield* Queue.take(dispatched);
-        assert(command.type === "message.dispatch");
-        assert.equal(command.usageLimitContinuationOfRunId, runId);
-        assert.equal(command.modelSelection?.model, "claude-opus-5-5");
-      }).pipe(Effect.provide(layer));
-    }),
-  );
-
   it.effect("a sweep resumes it where it stopped within a minute of its hold lifting", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(now);
@@ -1300,43 +933,15 @@ describe("limitRecoveryTarget", () => {
           instanceId: spare,
         },
       },
-      {
-        name: "moves an Auto thread to another provider's plan before another account's credits",
-        switching: true,
-        auto: true,
-        providers: [
-          planUsedUp(paid),
-          planUsedUp(spare),
-          provider("claudeAgent", { models: [model("claude-opus-5-5", "Claude Opus 5.5")] }),
-        ],
-        limits: new Map([[paid, [{ resetAt, refusedAt: "2026-10-29T11:00:00Z" }]]]),
-        expected: {
-          commandId: `limit-failover:${onPaid.id}:${runId}:claudeAgent`,
-          instanceId: "claudeAgent",
-        },
-      },
-    ] as const)("a sweep $name", ({ switching, providers, limits, expected, ...row }) =>
+    ] as const)("a sweep $name", ({ switching, providers, limits, expected }) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(now);
         const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
-        const auto = "auto" in row;
         const layer = sweepLayer({
-          candidate: auto
-            ? { ...onPaid, modelSelection: { ...onPaid.modelSelection, autoAccount: true } }
-            : onPaid,
+          candidate: onPaid,
           limits: () => limits,
           dispatched,
-          settings: {
-            ...allowedOnBoth(switching),
-            ...(auto
-              ? {
-                  autoModeModels: {
-                    [claude]: { model: "claude-opus-5-5" },
-                    [codexDriver]: { model: gpt },
-                  },
-                }
-              : {}),
-          },
+          settings: allowedOnBoth(switching),
           providers,
           // As the ledger reads it: nothing spent yet, and the asking thread is the requester.
           creditAccess: (requesterThreadId) =>
@@ -1663,46 +1268,6 @@ describe("reset credits", () => {
     assert.isNull(resetCreditResumeCommand(input(overrides)));
   });
 
-  it("judges the model an Auto thread runs next, not the one it stopped on", () => {
-    // Auto moved from Fable to Opus since the thread stopped on Fable.
-    const autoWithUsedUp = (scope: string) =>
-      input({
-        thread: {
-          ...thread,
-          modelSelection: { instanceId: own, model: "claude-fable-5-2", autoAccount: true },
-        },
-        settings: {
-          ...settings,
-          redeemUsageResets: true,
-          autoModeProvider: claude,
-          autoModeModels: { [claude]: { model: "claude-opus-5-5" } },
-        },
-        providers: [
-          provider("claudeAgent", {
-            models: [
-              model("claude-fable-5-2", "Claude Fable 5.2"),
-              model("claude-opus-5-5", "Claude Opus 5.5"),
-            ],
-            usageLimits: {
-              ...limits(0).usageLimits,
-              windows: [
-                {
-                  id: `seven_day_${scope}`,
-                  kind: "weekly",
-                  label: "Weekly",
-                  usedPercent: 100,
-                  resetsAt: resetAt,
-                },
-              ],
-            },
-          }),
-        ],
-        recordedLimits: new Map(),
-      });
-    assert.isNull(resetCreditResumeCommand(autoWithUsedUp("opus")));
-    assert.equal(resetCreditResumeCommand(autoWithUsedUp("fable"))?.type, "message.dispatch");
-  });
-
   it("stops retrying a limit-reset-resume run that failed again without work on the same model", () => {
     const resetResumeId = MessageId.make("limit-reset-resume:thread:failover:run:previous");
     const withRoom = (overrides: Partial<ProjectionStore.ProjectionLimitRecoveryCandidate>) =>
@@ -1740,37 +1305,6 @@ describe("reset credits", () => {
         latestRunModel: "claude-opus-4-1",
         latestRunWorkDone: true,
       })?.commandId,
-      CommandId.make("limit-reset-resume:thread:failover:run:failover"),
-    );
-    // If Auto moved to another model with room since the zero-progress resume, it can try that model.
-    assert.equal(
-      resetCreditResumeCommand(
-        input({
-          thread: {
-            ...thread,
-            modelSelection: { instanceId: own, model: "claude-fable-5-2", autoAccount: true },
-            latestRunUserMessageId: resetResumeId,
-            latestRunModel: "claude-fable-5-2",
-            latestRunWorkDone: false,
-          },
-          settings: {
-            ...settings,
-            redeemUsageResets: true,
-            autoModeProvider: claude,
-            autoModeModels: { [claude]: { model: "claude-opus-5-5" } },
-          },
-          providers: [
-            provider("claudeAgent", {
-              ...limits(0, 1),
-              models: [
-                model("claude-fable-5-2", "Claude Fable 5.2"),
-                model("claude-opus-5-5", "Claude Opus 5.5"),
-              ],
-            }),
-          ],
-          recordedLimits: new Map(),
-        }),
-      )?.commandId,
       CommandId.make("limit-reset-resume:thread:failover:run:failover"),
     );
   });
@@ -1871,18 +1405,6 @@ describe("signedOutFailoverCommand", () => {
     assert.equal(
       move({ recordedLimits: limited })?.modelSelection?.instanceId,
       ProviderInstanceId.make("claude_second"),
-    );
-  });
-
-  it("moves an Auto thread for its current Auto model, not the one it last ran", () => {
-    const { modelSelection, withFable, ...auto } = autoMovedOffFable;
-    assert.include(
-      move({
-        ...auto,
-        thread: { ...signedOutThread, modelSelection },
-        providers: withFable(signedOutProviders),
-      })?.modelSelection,
-      { instanceId: ProviderInstanceId.make("claude_first"), model: "claude-opus-4-1" },
     );
   });
 

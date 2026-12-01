@@ -32,22 +32,20 @@ rejects the given options fails the call.
 
 A child whose target names no provider, model or options runs as its parent
 does, or on its role's model from Settings, and stays Auto when that selection
-is Auto. A role's model set to Auto starts where Auto mode starts a new chat,
-and on its saved model while Auto mode cannot run, as the Settings picker shows
-it. Auto picks its own provider, account, model and options when a child
-starts, so a target that names any of them runs exactly as named instead, even
-in an Auto chat. Auto's saved options keep only the values the child's model
-still offers. `auto: true` starts the child on Auto mode's pick, as for
-`create_threads`; it cannot be combined with `target` and fails with
-`auto_mode_unavailable` while Auto mode is off. `auto: false` turns Auto off
-for the inherited selection: the child starts on that account and leaves it, as
-any child that is not Auto does, only when usage-limit failover moves it to an
-account with room, possibly on the other provider. A child in another project's
-worktree uses that project's accounts and Auto settings. A child of an Auto
-chat on a linked machine, whose target names only where it runs, stays Auto
-there on that machine's Auto settings; while Auto mode is off there, the
-refused launch made no thread, so the same request starts it on the parent's
-model.
+is Auto. Auto picks its own provider, account, model and options from remaining
+quota when a child starts, so a target that names any of them runs exactly as
+named instead, even in an Auto chat. Auto's saved options keep only the values
+the child's model still offers. `auto: true` starts the child on Auto, as for
+`create_threads`; it cannot be combined with a target that names a provider or
+model, and fails with `auto_mode_unavailable` when no account has room for it.
+`auto: false` turns Auto off for the inherited selection: the child starts on
+that account and leaves it, as any child that is not Auto does, only when
+usage-limit failover moves it to an account with room, possibly on the other
+provider. A child in another project's worktree uses that project's accounts.
+A child of an Auto chat on a linked machine, whose target names only where it
+runs, stays Auto there and routes by that machine's accounts. A linked machine
+running a T3.CodeShip without Auto refuses it with `auto_mode_unavailable`
+before any thread is made; update it, or name a model in `target`.
 
 For local delegation, use `isolation: "worktree"` for a separate prepared checkout from
 the parent's commit; the default `"shared"` uses the parent's checkout. Uncommitted parent

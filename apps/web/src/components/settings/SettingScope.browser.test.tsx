@@ -39,7 +39,7 @@ const environments = [
       settings: DEFAULT_SERVER_SETTINGS,
       environment: {
         platform: { machine: "server" },
-        capabilities: environmentId === remoteId ? { autoMode: true } : {},
+        capabilities: environmentId === remoteId ? { quotaAwareAuto: true } : {},
       },
     },
   })),
@@ -106,7 +106,7 @@ describe("SettingScope", () => {
 
   // Offline, no connected machine may support it either: the pill still has to lead back.
   it.each([
-    ["lacks it", primaryId, "autoMode"],
+    ["lacks it", primaryId, "quotaAwareAuto"],
     ["is offline", offlineId, "delegatedTaskModels"],
   ] as const)("keeps the pill when the scoped machine %s", async (_, machine, capability) => {
     await using _screen = await render(

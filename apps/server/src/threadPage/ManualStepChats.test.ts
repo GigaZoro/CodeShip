@@ -238,27 +238,17 @@ describe("ManualStepChats", () => {
     }),
   );
 
-  it.effect.each([
-    [
-      "moves an auto-account default off a turned-off account",
-      { autoAccount: true },
-      { instanceId: signedIn, model: "small", autoAccount: true },
-    ],
-    [
-      "preserves quota-aware Auto for the turn router when its placeholder account is off",
-      { quotaAwareAuto: true },
-      { instanceId: signedOut, model: "small", quotaAwareAuto: true },
-    ],
-  ] as const)("%s", ([, mode, expected]) =>
+  it.effect("preserves Auto for the turn router when its placeholder account is off", () =>
     Effect.gen(function* () {
+      const auto = { instanceId: signedOut, model: "small", quotaAwareAuto: true };
       const { launches } = yield* start([provider(signedOut), provider(signedIn)], {
         quotaAwareAuto: true,
         settings: {
-          defaultModelSelection: { instanceId: signedOut, model: "small", ...mode },
+          defaultModelSelection: auto,
           providerInstances: { [signedOut]: { driver: claude, enabled: false } },
         },
       });
-      expect(launches[0]?.modelSelection).toEqual(expected);
+      expect(launches[0]?.modelSelection).toEqual(auto);
     }),
   );
 

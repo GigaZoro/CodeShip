@@ -1,17 +1,9 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Pure synchronous hashing derives pin keys inside adapter option builders.
 import * as NodeCrypto from "node:crypto";
 
-import {
-  PROVIDER_DISPLAY_NAMES,
-  REASONING_EFFORT_OPTION_IDS,
-  type ProviderOptionDescriptor,
-  type ProviderOptionSelection,
-} from "@t3tools/contracts/model";
-import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
+import type { ProviderOptionSelection } from "@t3tools/contracts/model";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
-import { supportsAutoCoordinator } from "@t3tools/shared/serverSettings";
-import { CLAUDE_MODEL_FAMILIES } from "@t3tools/shared/usageLimits";
 
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
 export const T3_CODE_ORCHESTRATION_SECTIONS: ReadonlyArray<string> = [
@@ -71,83 +63,6 @@ export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = `
 ${T3_CODE_ORCHESTRATION_SECTIONS.join("\n\n")}
 `;
 
-// One per native-subagent coordinator driver: the native subagent tool and how it takes a model.
-const AUTO_COORDINATOR_SUBAGENT_TOOLS: ReadonlyMap<string, string> = new Map([
-  ["claudeAgent", "Claude `Agent` with `model`"],
-  ["codex", "Codex `spawn_agent`"],
-  ["antigravity", "Antigravity `invoke_subagent`"],
-]);
-
-const AUTO_COORDINATOR_NATIVE_LAUNCH: ReadonlyMap<
-  string,
-  (nativeClaudeEfforts: ReadonlyArray<string>) => string
-> = new Map<string, (nativeClaudeEfforts: ReadonlyArray<string>) => string>([
-  [
-    "codex",
-    () =>
-      'Use the fields your tool offers. For an authorized model or effort override, give a standalone brief and set `fork_turns:"none"` (legacy `fork_context:false`). For full history use `"all"` (legacy `true`) and omit overrides. Wait for the child.',
-  ],
-  [
-    "claudeAgent",
-    (nativeClaudeEfforts) =>
-      nativeClaudeEfforts.length > 0
-        ? "Set Agent effort only when the tool offers it and instructions authorize that level. Forks inherit. Honor specialist settings."
-        : "Honor specialist settings. Forks inherit.",
-  ],
-  [
-    "antigravity",
-    () =>
-      "Use `invoke_subagent` for same-provider subagents when offered, or `delegate_task` for cross-provider work and explicit targets. Honor specialist settings.",
-  ],
-]);
-
-const AUTO_COORDINATOR_DEFAULT_CHOICE: ReadonlyMap<string, ReadonlyArray<string>> = new Map([
-  ["claudeAgent", ["Claude", "Codex"]],
-  ["codex", ["Claude", "Codex"]],
-]);
-
-const CODEX_SPAWN_EFFORT_PARAMETER = "reasoning_effort";
-const MAX_AUTO_COORDINATOR_MODELS = 8;
-// Other providers' models listed together, each provider at most MAX_AUTO_COORDINATOR_MODELS.
-const MAX_OTHER_PROVIDER_MODELS = 16;
-// Codex truncates an entry over 4,000 bytes; this leaves room for the `t3_auto_mode` tags around the brief.
-const MAX_AUTO_BRIEF_BYTES = 3_900;
-const AUTO_MODEL_HINTS = [
-  ["opus", "hardest design, subtle bugs, reviews"],
-  ["fable", "frontier: the hardest problems"],
-  ["sonnet", "features, fixes and tests"],
-  ["haiku", "fast and cheap: searches, mechanical edits, test runs"],
-  ["astra", "frontier: the most demanding work"],
-  ["sol", "coding and everyday work"],
-  ["terra", "straightforward work"],
-  ["luna", "fast and cheap: easier tasks"],
-  ["neon", "frontier: the hardest problems"],
-  ["hydrogen", "demanding reasoning and coding"],
-  ["carbon", "coding and everyday work"],
-  ["argon", "straightforward work"],
-  ["flash", "fast and cheap: searches, mechanical edits, test runs"],
-] as const;
-
-const autoProviderName = (driver: ProviderDriverKind, fallback?: string) =>
-  PROVIDER_DISPLAY_NAMES[driver] ?? fallback ?? driver;
-
-function formatProviderChoice(names: ReadonlyArray<string>): string {
-  if (names.length === 1) return names[0]!;
-  if (names.length === 2) return `either ${names[0]} or ${names[1]}`;
-  return `${names.slice(0, -1).join(", ")}, or ${names.at(-1)}`;
-}
-
-interface AutoBriefModel {
-  readonly slug: string;
-  readonly name: string;
-  readonly nativeModelFamily?: string | undefined;
-  readonly aliases?: ReadonlyArray<string> | undefined;
-  readonly capabilities?:
-    | { readonly optionDescriptors?: ReadonlyArray<ProviderOptionDescriptor> | undefined }
-    | null
-    | undefined;
-}
-
 /** Codex delivers the brief as an additionalContext entry under this key and wraps it in the same tag. */
 export const AUTO_MODE_CONTEXT_KEY = "t3_auto_mode";
 
@@ -165,315 +80,52 @@ export function activeAutoCoordinatorBlock(
     : undefined;
 }
 
-/** A provider's Settings primary, else its Auto profile, on an account with room to run it as a `delegate_task` reviewer. */
-interface AutoReviewer {
-  readonly providerInstanceId: string;
-  readonly model: string;
-  readonly options?: ReadonlyArray<ProviderOptionSelection>;
-}
+const MAX_AUTO_COORDINATOR_MODELS = 8;
 
 /** The brief's body, without its `t3_auto_mode` tag. */
 export function autoCoordinatorInstructions(input: {
-  readonly driver: ProviderDriverKind;
   readonly model: string;
-  readonly workerPolicy?: "established" | "task-aware";
-  readonly nativeClaudeEfforts?: ReadonlyArray<string>;
-  readonly configuredWorkerRoles?: ReadonlyArray<DelegatedTaskRole>;
-  readonly quotaPeers?: ReadonlyArray<AutoReviewer & { readonly driver: ProviderDriverKind }>;
-  readonly primary: {
+  readonly quotaPeers: ReadonlyArray<{
+    readonly driver: ProviderDriverKind;
+    readonly providerInstanceId: string;
     readonly model: string;
     readonly options?: ReadonlyArray<ProviderOptionSelection>;
-  } | null;
-  /** Another provider's reviewer, absent while no other provider's account can run its primary. */
-  readonly otherReviewer?: AutoReviewer;
-  /** This provider's reviewer, which takes the independent review while no other provider can. */
-  readonly ownReviewer?: AutoReviewer;
-  readonly otherProviders?: ReadonlyArray<{
-    readonly providerInstanceId: string;
-    readonly displayName: string;
-    readonly driver: ProviderDriverKind;
-    readonly models: ReadonlyArray<AutoBriefModel>;
   }>;
-  readonly models: ReadonlyArray<AutoBriefModel>;
-  /** True when this coordinator adapter can delegate via T3 MCP tools even without a native subagent tool. */
-  readonly canDelegate?: boolean | undefined;
-}): string | null {
-  if (input.quotaPeers !== undefined) {
-    const counts = new Map<ProviderDriverKind, number>();
-    const ranked = input.quotaPeers
-      .map((peer) => {
-        const ordinal = counts.get(peer.driver) ?? 0;
-        counts.set(peer.driver, ordinal + 1);
-        return { peer, ordinal };
-      })
-      .sort((a, b) => a.ordinal - b.ordinal);
-    const listed = ranked.slice(0, MAX_AUTO_COORDINATOR_MODELS);
-    const targets = listed.map(({ peer }) =>
-      JSON.stringify({
-        providerInstanceId: peer.providerInstanceId,
-        model: peer.model,
-        ...(peer.options?.length
-          ? { options: Object.fromEntries(peer.options.map(({ id, value }) => [id, value])) }
-          : {}),
-      }),
-    );
-    const review =
-      targets.length === 0
-        ? "After implementation, review the diff and request an independent review. No other provider currently has a verified default available. Check orchestrator_capabilities. If the workflow allows, delegate a fresh review on this provider. If no reviewer can run, report that."
-        : "After implementation, review the diff and delegate an independent review to a different provider. If a target becomes unavailable, use another eligible provider allowed by the requested workflow.";
-    return [
-      `Coordinate this Auto turn on ${input.model}. Handle simple requests directly.`,
-      "For cross-provider work use delegate_task. Follow the requested roles and independent rounds. Keep any named model, provider or effort. When the role supplies its model and no target was requested, pass the role without a target.",
-      ...(targets.length === 0
-        ? []
-        : [
-            `Eligible peer targets, in this driver order: ${listed.map(({ peer }) => peer.driver).join(", ")}.`,
-            ...targets,
-          ]),
-      "Use orchestrator_capabilities to search for other models and their native options. Wait for the delegated results before using them.",
-      review,
-    ].join("\n");
-  }
-  const tool = AUTO_COORDINATOR_SUBAGENT_TOOLS.get(input.driver);
-  const canCoordinate =
-    (tool !== undefined && supportsAutoCoordinator(input.driver)) || input.canDelegate === true;
-  if (input.primary === null || !canCoordinate) return null;
-  const nativeModel = (model: AutoBriefModel) =>
-    input.driver === "claudeAgent"
-      ? model.aliases?.find((alias) => CLAUDE_MODEL_FAMILIES.includes(alias))
-      : model.slug;
-  const modelHint = (model: AutoBriefModel) => {
-    const tokens = new Set(
-      `${model.slug} ${model.nativeModelFamily ?? ""}`
-        .toLowerCase()
-        .split(/[^a-z0-9]+/)
-        .filter(Boolean),
-    );
-    return AUTO_MODEL_HINTS.find(([family]) => tokens.has(family))?.[1];
-  };
-  const nativeClaudeEfforts = input.nativeClaudeEfforts ?? [];
-  const effort = (model: AutoBriefModel, native: boolean) => {
-    const descriptor =
-      model.capabilities?.optionDescriptors?.find(
-        (option) => option.type === "select" && option.role === "reasoning",
-      ) ??
-      model.capabilities?.optionDescriptors?.find(
-        (option) => option.type === "select" && REASONING_EFFORT_OPTION_IDS.includes(option.id),
-      );
-    if (descriptor?.type !== "select") return null;
-    const values = descriptor.options.map((option) => option.id);
-    if (native && input.driver === "claudeAgent") {
-      const offered = values.filter((value) => nativeClaudeEfforts.includes(value));
-      return offered.length === 0 ? null : { id: "effort", values: offered.join(", ") };
-    }
-    if (native && input.driver === "codex") {
-      return { id: CODEX_SPAWN_EFFORT_PARAMETER, values: values.join(", ") };
-    }
-    return { id: descriptor.id, values: values.join(", ") };
-  };
-  const nativeEffortKey =
-    input.driver === "codex"
-      ? CODEX_SPAWN_EFFORT_PARAMETER
-      : nativeClaudeEfforts.length > 0
-        ? "effort"
-        : null;
-  const describeModels = (models: ReadonlyArray<AutoBriefModel>, native: boolean) => {
-    const efforts = models.map((model) => effort(model, native));
-    const keys = efforts.map((value) => (value === null ? "" : `${value.id}: ${value.values}`));
-    const counts = new Map<string, number>();
-    for (const key of keys) {
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-    const commonKey = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "";
-    const common = efforts[keys.indexOf(commonKey)];
-    const lines = models.map((model, index) => {
-      const hint = modelHint(model);
-      const own = efforts[index] ?? null;
-      const differs = keys[index] !== commonKey;
-      const effortNote = !differs
-        ? ""
-        : own === null
-          ? "; no effort option"
-          : own.id === common?.id
-            ? `; effort: ${own.values}`
-            : `; \`${own.id}\`: ${own.values}`;
-      return `  - ${model.name} (\`${native ? nativeModel(model) : model.slug}\`)${hint ? `: ${hint}` : ""}${effortNote}`;
-    });
-    return { common: common ?? null, lines: lines.join("\n") };
-  };
-  const nativeModels = input.models.filter((model) => nativeModel(model) !== undefined);
-  const own = describeModels(nativeModels.slice(0, MAX_AUTO_COORDINATOR_MODELS), true);
-  const nativeEffort =
-    nativeEffortKey !== null && own.common !== null
-      ? `, \`${nativeEffortKey}\` ${own.common.values}`
-      : "";
-  const sections =
-    tool !== undefined
-      ? [
-          `- ${autoProviderName(input.driver)} native subagents (${tool})${nativeEffort}:\n${own.lines}`,
-        ]
-      : [];
-  const otherProviders = input.otherProviders ?? [];
-  // Each provider's distinct models, in its fullest account's catalog order, so a model only a later
-  // account has room for (Claude on an Antigravity account whose first sibling is out of that quota)
-  // still ranks where the catalog puts it.
-  const byDriver = new Map<
-    ProviderDriverKind,
-    { readonly accounts: typeof otherProviders; readonly slugs: string[] }
-  >();
-  for (const driver of new Set(otherProviders.map((provider) => provider.driver))) {
-    const accounts = otherProviders.filter((provider) => provider.driver === driver);
-    const catalog = accounts.reduce((fullest, account) =>
-      account.models.length > fullest.models.length ? account : fullest,
-    ).models;
-    const slugs = [
-      ...new Set([...catalog, ...accounts.flatMap((account) => account.models)].map((m) => m.slug)),
-    ];
-    byDriver.set(driver, { accounts, slugs });
-  }
-  // Water-filling: the smallest providers take their models first and hand any unused share to the
-  // rest, so the shared budget fills before any provider is cut. Reversed first, so on a tie the
-  // paired provider, listed first, goes last and takes the remainder. Every eligible provider gets
-  // at least one model so a long catalog never crowds out another eligible provider.
-  const limits = new Map<ProviderDriverKind, number>();
-  let budget = Math.max(MAX_OTHER_PROVIDER_MODELS, byDriver.size);
-  [...byDriver]
-    .reverse()
-    .sort(([, left], [, right]) => left.slugs.length - right.slugs.length)
-    .forEach(([driver, { slugs }], index, ordered) => {
-      const share = Math.max(1, Math.floor(budget / (ordered.length - index)));
-      const limit = Math.min(MAX_AUTO_COORDINATOR_MODELS, slugs.length, share);
-      limits.set(driver, limit);
-      budget = Math.max(0, budget - limit);
-    });
-  const baseOmitted = tool !== undefined && nativeModels.length > MAX_AUTO_COORDINATOR_MODELS;
-  const buildOtherSections = (driverLimits: ReadonlyMap<ProviderDriverKind, number>) => {
-    let sectionOmitted = baseOmitted;
-    const built: Array<{ readonly driver: ProviderDriverKind; readonly text: string }> = [];
-    for (const [driver, { accounts, slugs }] of byDriver) {
-      const chosen = new Set(slugs.slice(0, driverLimits.get(driver) ?? 0));
-      sectionOmitted ||= slugs.length > chosen.size;
-      // Each chosen model is listed once, on the first account in failover order with room for it.
-      const placed = new Set<string>();
-      for (const provider of accounts) {
-        const models = provider.models.filter(
-          (model) => chosen.has(model.slug) && !placed.has(model.slug),
-        );
-        if (models.length === 0) continue;
-        for (const model of models) placed.add(model.slug);
-        const group = describeModels(models, false);
-        const target = JSON.stringify({
-          providerInstanceId: provider.providerInstanceId,
-          model: "<slug>",
-          ...(group.common === null ? {} : { options: { [group.common.id]: "<effort>" } }),
-        });
-        built.push({
-          driver,
-          text: `- ${autoProviderName(driver, provider.displayName)} via \`delegate_task\`, target \`${target}\`${group.common === null ? "" : `, effort ${group.common.values}`}:\n${group.lines}`,
-        });
-      }
-    }
-    return { sections: built, omitted: sectionOmitted };
-  };
-  const ownPrimary = input.models.find((model) => model.slug === input.primary!.model);
-  const primary = `${ownPrimary?.name ?? input.primary.model}${(input.primary.options ?? []).map(({ id, value }) => `, ${id} ${value}`).join("")}`;
-  // Both providers review while both can run; with one, the independent review stays on that one.
-  const target = (reviewer: AutoReviewer) =>
-    `\`${JSON.stringify({ model: reviewer.model, options: Object.fromEntries((reviewer.options ?? []).map(({ id, value }) => [id, value])), providerInstanceId: reviewer.providerInstanceId })}\``;
-  const alone = "your own review is the only one: say so in your report.";
-  const otherFallback =
-    input.ownReviewer === undefined
-      ? alone
-      : `take the review from your own provider's Settings primary instead, target ${target(input.ownReviewer)}; if neither can run, ${alone}`;
+}): string {
+  const counts = new Map<ProviderDriverKind, number>();
+  const ranked = input.quotaPeers
+    .map((peer) => {
+      const ordinal = counts.get(peer.driver) ?? 0;
+      counts.set(peer.driver, ordinal + 1);
+      return { peer, ordinal };
+    })
+    .sort((a, b) => a.ordinal - b.ordinal);
+  const listed = ranked.slice(0, MAX_AUTO_COORDINATOR_MODELS);
+  const targets = listed.map(({ peer }) =>
+    JSON.stringify({
+      providerInstanceId: peer.providerInstanceId,
+      model: peer.model,
+      ...(peer.options?.length
+        ? { options: Object.fromEntries(peer.options.map(({ id, value }) => [id, value])) }
+        : {}),
+    }),
+  );
   const review =
-    input.otherReviewer !== undefined
-      ? ` Also obtain an independent review from another provider: \`delegate_task\` role "review", target ${target(input.otherReviewer)}. Preserve its model and options. If it cannot run, ${otherFallback}`
-      : input.ownReviewer !== undefined
-        ? ` No other provider can review now, so take the independent review from your own provider's Settings primary: \`delegate_task\` role "review", target ${target(input.ownReviewer)}. Preserve its model and options. If it cannot run, ${alone}`
-        : ` No account can run an independent reviewer now, so ${alone}`;
-  const reviewNonRecursive =
-    input.otherReviewer !== undefined || input.ownReviewer !== undefined
-      ? " A review returns its critique once and does not spawn another review."
-      : "";
-  const nativeLaunch =
-    AUTO_COORDINATOR_NATIVE_LAUNCH.get(input.driver)?.(nativeClaudeEfforts) ??
-    "Use `delegate_task` for delegated work and independent review. Honor specialist settings.";
-  const configuredRoles = input.configuredWorkerRoles?.length
-    ? ` For configured roles (${input.configuredWorkerRoles.join(", ")}), use \`delegate_task\` with the role and any explicit choices.`
-    : "";
-  const recovery =
-    input.workerPolicy === "task-aware"
-      ? "On failure, correct context, raise effort for reasoning, change model for capability, or retry infrastructure. Hand off the diff and failing check after the writer stops."
-      : "Verify the result. If a worker needs help, pass its diff and failing check after it stops.";
-  const render = (
-    kept: ReadonlyArray<{ readonly driver: ProviderDriverKind; readonly text: string }>,
-    cut: boolean,
-  ) => {
-    const listedDrivers = new Set([input.driver, ...kept.map(({ driver }) => driver)]);
-    const choiceNames =
-      listedDrivers.size <= 1
-        ? (AUTO_COORDINATOR_DEFAULT_CHOICE.get(input.driver) ?? [autoProviderName(input.driver)])
-        : [...listedDrivers].map((driver) => autoProviderName(driver));
-    const choice = formatProviderChoice(choiceNames);
-    const workerGuidance =
-      input.workerPolicy === "task-aware"
-        ? `Honor user and skill pins. Keep tiny or tightly coupled work inline; otherwise choose the best model for each task from ${choice}, the cheapest capable one available to the tool. Use low effort for a known edit, medium for a bounded feature and higher for competing causes or interacting invariants, when offered. Check missing evidence first. Include goal, files, prior decisions and checks in the brief.`
-        : `Honor user and skill pins. Do tiny requests yourself; otherwise choose the best model for each task from ${choice}. Use the cheapest capable model and match effort to complexity when offered (\`low\` for searches, mechanical edits, checks; \`medium\` for ordinary features, fixes, tests; \`high\` only for subtle bugs, architecture, reviews). Keep judgment, subtle bugs and review. Brief workers with the goal, files, prior decisions and checks.`;
-    const bodyLines = [...sections, ...kept.map(({ text }) => text)];
-    const bodyBlock = bodyLines.length === 0 ? "" : `\n${bodyLines.join("\n")}`;
-    return `Auto: coordinate as ${input.models.find((model) => model.slug === input.model)?.name ?? input.model}. ${workerGuidance}${configuredRoles}
-- ${nativeLaunch}${bodyBlock}
-- For non-trivial code changes, review the diff yourself on your Settings primary, ${primary}.${review}${reviewNonRecursive} Skip independent review only for trivial, low-risk edits (typos, docs, comments; never auth, data, money, or concurrency changes).
-- ${recovery}${cut ? "\n- More accounts and models: call `orchestrator_capabilities`." : ""}`;
-  };
-  // The review instructions close the brief, so shrink oversized provider catalogs first (keeping
-  // at least one model per eligible provider) before dropping trailing duplicate or extra sections
-  // when the brief would pass Codex's 4,000-byte entry limit.
-  const activeLimits = new Map(limits);
-  let built = buildOtherSections(activeLimits);
-  let kept = built.sections;
-  let cut = built.omitted;
-  let brief = render(kept, cut);
-  const byteLength = (value: string) => new TextEncoder().encode(value).length;
-  while (byteLength(brief) > MAX_AUTO_BRIEF_BYTES) {
-    // Trim the provider with the most listed models first (ties break toward trailing providers).
-    let trimDriver: ProviderDriverKind | null = null;
-    let maxLimit = 1;
-    for (const [driver, limit] of activeLimits) {
-      if (limit > maxLimit || (limit === maxLimit && limit > 1)) {
-        maxLimit = limit;
-        trimDriver = driver;
-      }
-    }
-    if (trimDriver !== null) {
-      activeLimits.set(trimDriver, maxLimit - 1);
-      built = buildOtherSections(activeLimits);
-      kept = built.sections;
-      cut = true;
-      brief = render(kept, cut);
-      continue;
-    }
-    if (kept.length === 0) break;
-    // Prefer dropping a trailing duplicate-driver account before removing a provider's sole entry.
-    const driverCounts = new Map<ProviderDriverKind, number>();
-    for (const entry of kept) {
-      driverCounts.set(entry.driver, (driverCounts.get(entry.driver) ?? 0) + 1);
-    }
-    let dropIndex = -1;
-    for (let i = kept.length - 1; i >= 0; i -= 1) {
-      if ((driverCounts.get(kept[i]!.driver) ?? 0) > 1) {
-        dropIndex = i;
-        break;
-      }
-    }
-    kept =
-      dropIndex >= 0
-        ? [...kept.slice(0, dropIndex), ...kept.slice(dropIndex + 1)]
-        : kept.slice(0, -1);
-    cut = true;
-    brief = render(kept, cut);
-  }
-  return brief;
+    targets.length === 0
+      ? "After implementation, review the diff and request an independent review. No other provider currently has a verified default available. Check orchestrator_capabilities. If the workflow allows, delegate a fresh review on this provider. If no reviewer can run, report that."
+      : "After implementation, review the diff and delegate an independent review to a different provider. If a target becomes unavailable, use another eligible provider allowed by the requested workflow.";
+  return [
+    `Coordinate this Auto turn on ${input.model}. Handle simple requests directly.`,
+    "For cross-provider work use delegate_task. Follow the requested roles and independent rounds. Keep any named model, provider or effort. When the role supplies its model and no target was requested, pass the role without a target.",
+    ...(targets.length === 0
+      ? []
+      : [
+          `Eligible peer targets, in this driver order: ${listed.map(({ peer }) => peer.driver).join(", ")}.`,
+          ...targets,
+        ]),
+    "Use orchestrator_capabilities to search for other models and their native options. Wait for the delegated results before using them.",
+    review,
+  ].join("\n");
 }
 
 export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `

@@ -770,7 +770,7 @@ function ThreadRouteContent(
 
   const handleContinueOnProvider = async (alternative: ProviderLimitAlternative) => {
     if (!selectedThread) return;
-    const modelSelection = limitAlternativeSelection(alternative, selectedThread.modelSelection);
+    const modelSelection = limitAlternativeSelection(alternative);
     const switched = await updateThreadMetadata({
       environmentId: selectedThread.environmentId,
       input: {

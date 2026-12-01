@@ -13,7 +13,7 @@ pnpm worker-routing catalog
 
 Set `CODEX_BIN` to the bundled CodeShip Codex executable if several versions are installed. The runner uses the native ChatGPT login in `CODEX_HOME` or the user's default Codex home. Each trial starts a separate app-server with a temporary home and the existing access token in memory. The account must report available included usage and no paid credit balance before every trial. Each fixture is a disposable Git repository. The runner launches with workspace-write permissions and keeps `.env` out of the invocation.
 
-Use `--candidate task-aware` to compare the experimental task-aware effort policy with the installed default on the same catalog. For an exact replay, use two Auto policy files produced from the same catalog, coordinator model and effort. Pass the old text as `--baseline` and its replacement as `--candidate`. Select one task to verify the setup, then add samples and cases for a comparison. Use model IDs and effort levels from `catalog`.
+Without `--baseline`, the baseline is the current Auto coordinator brief for the coordinator model, with no peer targets. To compare a replacement, pass its text in a file as `--candidate`. For an exact replay, use two Auto policy files produced for the same coordinator model and effort, passed as `--baseline` and `--candidate`. Select one task to verify the setup, then add samples and cases for a comparison. Use model IDs and effort levels from `catalog`.
 
 ```sh
 pnpm worker-routing run --out runs/routing-pilot --case mechanical \

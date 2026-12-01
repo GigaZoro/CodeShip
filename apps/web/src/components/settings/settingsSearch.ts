@@ -1276,11 +1276,11 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "auto-mode",
-    title: msg("Auto mode"),
+    title: msg("Auto"),
     to: "/settings/providers",
     scope: "environment",
     searchTerms: [
-      "auto model coordinator cheaper model subagent primary provider default model effort models role",
+      "auto mode model provider account choose allowance usage limit quota reset times",
     ],
     providerSettingsOnly: true,
   },
@@ -1290,7 +1290,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/providers",
     scope: "environment",
     searchTerms: [
-      "account order failover switch accounts usage limit quota multiple accounts priority second account auto mode",
+      "account order failover switch accounts usage limit quota multiple accounts priority second account",
     ],
     providerSettingsOnly: true,
   },

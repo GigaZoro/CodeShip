@@ -4935,12 +4935,6 @@ export type OrchestrationV2ServerCommand =
     })
   | (LaunchCommand & {
       readonly crossProviderFailoverFrom?: ProviderInstanceId;
-      /** A thread that already ran moved to another provider because every account of its own was out of usage. */
-      readonly usageLimitMove?: {
-        readonly expectedSourceSelection: ModelSelection;
-        readonly from: ProviderInstanceId;
-        readonly notice: string;
-      };
       readonly requestedModelSelection?: ModelSelection;
       readonly autoRoute?: AutoRouteDecision;
       readonly launchAlreadyRouted?: true;

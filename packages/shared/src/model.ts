@@ -131,27 +131,18 @@ export function modelSelectionsEqual(left: ModelSelection, right: ModelSelection
   );
 }
 
-function modelRoutingIntent(selection: ModelSelection) {
-  if (selection.quotaAwareAuto === true) return "quota-aware";
-  return selection.autoAccount === true ? "auto-account" : "pinned";
-}
-
-/** Same pick, including how the server chooses its destination. */
+/** Same pick, including whether Auto chooses its destination. */
 export function modelPicksEqual(left: ModelSelection, right: ModelSelection): boolean {
   return (
-    modelRoutingIntent(left) === modelRoutingIntent(right) && modelSelectionsEqual(left, right)
+    (left.quotaAwareAuto === true) === (right.quotaAwareAuto === true) &&
+    modelSelectionsEqual(left, right)
   );
 }
 
-/** `selection` with the server picking its account, or pinned to the account it names. */
-export function withAutoAccount(selection: ModelSelection, autoAccount: boolean): ModelSelection {
-  const {
-    autoAccount: _autoAccount,
-    quotaAwareAuto: _quotaAwareAuto,
-    quotaBinding: _quotaBinding,
-    ...pinned
-  } = selection;
-  return autoAccount ? { ...pinned, autoAccount: true } : pinned;
+/** `selection` pinned to the account and model it names instead of Auto choosing them. */
+export function pinnedModelSelection(selection: ModelSelection): ModelSelection {
+  const { quotaAwareAuto: _quotaAwareAuto, quotaBinding: _quotaBinding, ...pinned } = selection;
+  return pinned;
 }
 
 /** Keeps the selected destination and routing intent while replacing the options. */
@@ -179,8 +170,7 @@ export function composerModelPicksEqual(left: ModelSelection, right: ModelSelect
  * Two matching Auto picks match: the server runs both on the model and account Auto settles on.
  */
 export function draftModelPickMatchesThread(pick: ModelSelection, thread: ModelSelection): boolean {
-  const intent = modelRoutingIntent(pick);
-  if (intent !== "pinned" && intent === modelRoutingIntent(thread)) return true;
+  if (pick.quotaAwareAuto === true && thread.quotaAwareAuto === true) return true;
   return composerModelPicksEqual(pick, thread);
 }
 

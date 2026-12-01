@@ -137,10 +137,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     model: string,
     options?: {
       focusComposer?: boolean;
-      autoAccount?: boolean;
       quotaAwareAuto?: boolean;
-      /** The effort to pick with, such as the Auto model's, instead of the model's remembered one. */
-      modelOptions?: ModelSelection["options"];
     },
   ) => {
     if (!activeThread) return;
@@ -214,7 +211,6 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       return;
     }
     const rememberedOptions =
-      options?.modelOptions ??
       useComposerDraftStore.getState().stickyOptionsByModelByProvider[instanceId]?.[resolvedModel];
     const threadSelection = activeThread.modelSelection;
     // This pick replaces the stored options, so the thread's own model carries them over.
@@ -234,11 +230,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       instanceId,
       model: resolvedModel,
       ...(pickOptions !== undefined && pickOptions.length > 0 ? { options: [...pickOptions] } : {}),
-      ...(options?.quotaAwareAuto
-        ? { quotaAwareAuto: true }
-        : options?.autoAccount
-          ? { autoAccount: true }
-          : {}),
+      ...(options?.quotaAwareAuto ? { quotaAwareAuto: true } : {}),
     };
     const modelChangeBlockReason = getStartedThreadModelChangeBlockReason({
       hasStartedSession: activeRuntime !== null,

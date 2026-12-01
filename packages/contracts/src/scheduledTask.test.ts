@@ -103,7 +103,7 @@ describe("ScheduledTask routingConstraints", () => {
     projectId: "project-1",
     threadId: null,
     workspaceStrategy: { type: "root" },
-    modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5", autoAccount: true },
+    modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5", quotaAwareAuto: true },
     runtimeMode: "full-access",
     interactionMode: "default",
     createdBy: "user",

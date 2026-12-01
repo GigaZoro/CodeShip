@@ -2652,10 +2652,8 @@ export const layer = Layer.effect(
           });
       return {
         selection: route.selection,
-        requestedModelSelection: route.failover && own.autoAccount === true ? own : undefined,
         crossProviderFailoverFrom:
           route.failover?.reason === "usageLimit" ? route.failover.crossProviderFrom : undefined,
-        ...(route.degradedReason === undefined ? {} : { degradedReason: route.degradedReason }),
         failover:
           route.failover === null
             ? null
@@ -3280,14 +3278,6 @@ export const layer = Layer.effect(
                     yield* nameRunChat(task.id, runRecordId, threadId, active.group ?? null);
                   }
                   yield* milestone("launching", threadId);
-                  if (target.degradedReason !== undefined) {
-                    yield* Effect.logInfo("Scheduled task Auto routing degraded gracefully", {
-                      taskId: active.id,
-                      degradedReason: target.degradedReason,
-                      instanceId: target.selection.instanceId,
-                      model: target.selection.model,
-                    });
-                  }
                   const launched = yield* threadLaunch.launch({
                     commandId,
                     requestedAtMs: DateTime.toEpochMillis(startedAt),
@@ -3309,18 +3299,12 @@ export const layer = Layer.effect(
                       messageId,
                       scheduledTaskId: active.id,
                       ...demand,
-                      ...(target.requestedModelSelection === undefined
-                        ? {}
-                        : { requestedModelSelection: target.requestedModelSelection }),
                       ...(target.crossProviderFailoverFrom === undefined
                         ? {}
                         : { crossProviderFailoverFrom: target.crossProviderFailoverFrom }),
                       ...(active.routingConstraints == null
                         ? {}
                         : { routingConstraints: active.routingConstraints }),
-                      ...(target.degradedReason === undefined
-                        ? {}
-                        : { degradedReason: target.degradedReason }),
                       text: prompt.success,
                       attachments: [],
                     },

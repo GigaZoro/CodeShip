@@ -103,6 +103,7 @@ export function ComposerModelPicker({
   onMultipleModelSelectionsChange,
   selectedModelSelection,
   autoPick,
+  autoChosen,
   onProviderModelSelect,
   ...pickerProps
 }: Omit<
@@ -115,16 +116,16 @@ export function ComposerModelPicker({
     selections: ReadonlyArray<ModelSelection> | null,
   ) => void;
   readonly selectedModelSelection: ModelSelection;
-  /** What picking Auto runs here; null where Auto is off or cannot run. */
+  /** What picking Auto stores here; null where the chat cannot switch to Auto. */
   readonly autoPick: ModelSelection | null;
+  /** The model Auto chose for the chat's current or next turn; null before its first choice. */
+  readonly autoChosen: Pick<ModelSelection, "instanceId" | "model"> | null;
   readonly onProviderModelSelect: (
     instanceId: ProviderInstanceId,
     model: string,
     options?: {
       focusComposer?: boolean;
-      autoAccount?: boolean;
       quotaAwareAuto?: boolean;
-      modelOptions?: ModelSelection["options"];
     },
   ) => void;
 }) {
@@ -170,20 +171,19 @@ export function ComposerModelPicker({
         onMultipleModelSelectionsChange(null);
         onProviderModelSelect(instanceId, model);
       }}
-      {...(multipleModelSelections === null
+      {...(multipleModelSelections === null &&
+      (autoPick !== null || isAutoModePickSelected(selectedModelSelection))
         ? {
             auto: {
-              pick: autoPick,
-              checked: isAutoModePickSelected(selectedModelSelection, autoPick),
+              checked: isAutoModePickSelected(selectedModelSelection),
               onSelect: () => {
                 if (autoPick === null) return;
-                // Auto's own options, never the model's remembered ones.
                 onProviderModelSelect(autoPick.instanceId, autoPick.model, {
                   focusComposer: false,
-                  ...(autoPick.quotaAwareAuto ? { quotaAwareAuto: true } : { autoAccount: true }),
-                  modelOptions: autoPick.options ?? [],
+                  quotaAwareAuto: true,
                 });
               },
+              chosen: autoChosen,
             },
           }
         : {})}

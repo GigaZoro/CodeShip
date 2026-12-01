@@ -1,4 +1,3 @@
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DocumentText from "../provider/DocumentText.ts";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -110,7 +109,7 @@ import { SettlementRequests } from "./SettlementRequests.ts";
 // would for a local child.
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
-const box = descriptorOf("environment-box", "Box");
+const box = descriptorOf("environment-box", "Box", { quotaAwareAuto: true });
 const boxProject = ProjectId.make("project:box");
 const instanceId = ProviderInstanceId.make("codex");
 const driver = ProviderDriverKind.make("codex");
@@ -1917,13 +1916,9 @@ it.effect("an old box takes inherited options but refuses required options and r
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-const autoParent = { ...modelSelection, autoAccount: true };
+const autoParent: ModelSelection = { ...modelSelection, quotaAwareAuto: true };
 // The box's codex account is not a default instance, so it is enabled once Settings lists it.
-const boxAutoOn = {
-  autoModeProvider: driver,
-  autoModeModels: { [driver]: { model: "gpt-6" } },
-  providerInstances: { [boxCodex]: { driver, enabled: true } },
-};
+const boxCodexOn = { providerInstances: { [boxCodex]: { driver, enabled: true } } };
 const boxImplementation = {
   instanceId: boxCodex,
   model: "gpt-5.4",
@@ -1932,9 +1927,10 @@ const boxImplementation = {
 
 it.effect.each([
   {
-    name: "a role-only task uses the box's implementation model before its Auto pick",
+    name: "a role-only task uses the box's implementation model",
+    parent: modelSelection,
     settings: {
-      ...boxAutoOn,
+      ...boxCodexOn,
       delegatedTaskModelSelections: { implementation: boxImplementation },
     },
     input: { role: "implementation" },
@@ -1942,8 +1938,9 @@ it.effect.each([
   },
   {
     name: "an options-only target overrides the box's configured role without changing the model",
+    parent: modelSelection,
     settings: {
-      ...boxAutoOn,
+      ...boxCodexOn,
       delegatedTaskModelSelections: { implementation: boxImplementation },
     },
     input: { role: "implementation", target: { options: { reasoningEffort: "low" } } },
@@ -1951,47 +1948,39 @@ it.effect.each([
   },
   {
     name: "a model-only target keeps its explicit choice despite a configured review role",
+    parent: modelSelection,
     settings: {
-      ...boxAutoOn,
+      ...boxCodexOn,
       delegatedTaskModelSelections: { review: boxImplementation },
     },
     input: { role: "review", target: { model: "gpt-6" } },
     started: { instanceId, model: "gpt-6" },
   },
   {
-    name: "a role configured with a missing model falls back to the box's Auto pick",
+    name: "a role configured with a missing model falls back to the parent's model",
+    parent: modelSelection,
     settings: {
-      ...boxAutoOn,
+      ...boxCodexOn,
       delegatedTaskModelSelections: { implementation: { ...boxImplementation, model: "retired" } },
     },
     input: { role: "implementation" },
-    started: { instanceId: boxCodex, model: "gpt-6", autoAccount: true },
-  },
-  {
-    name: "an Auto parent's task named only by environment starts on the box's Auto pick",
-    settings: boxAutoOn,
-    input: {},
-    started: { instanceId: boxCodex, model: "gpt-6", autoAccount: true },
-  },
-  {
-    name: "an Auto parent's task starts on the parent's model while Auto mode is off on the box",
-    settings: { autoModeProvider: null },
-    input: {},
     started: modelSelection,
   },
   {
     name: "an Auto parent's task with auto:false starts on the parent's model",
-    settings: boxAutoOn,
+    parent: autoParent,
+    settings: boxCodexOn,
     input: { auto: false },
     started: modelSelection,
   },
   {
     name: "an Auto parent's task that names a model there runs it as named",
-    settings: boxAutoOn,
+    parent: autoParent,
+    settings: boxCodexOn,
     input: { target: { providerInstanceId: boxCodex, model: "gpt-5.4" } },
     started: { instanceId: boxCodex, model: "gpt-5.4" },
   },
-])("$name", ({ settings, input, started }) =>
+])("$name", ({ parent, settings, input, started }) =>
   Effect.scoped(
     Effect.gen(function* () {
       const thread = yield* makeBoxThread;
@@ -2009,7 +1998,7 @@ it.effect.each([
       const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
       const a = yield* makeLaptop(database, offers);
       yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a, ProjectId.make("project:laptop"), autoParent);
+      yield* seedParent(a, ProjectId.make("project:laptop"), parent);
 
       const result = yield* a.call("delegate_task", {
         task: "Run the suite on the box.",
@@ -2039,17 +2028,16 @@ it.effect.each([
 );
 
 it.effect.each([
-  { name: "Auto parent", parentSelection: autoParent },
-  { name: "non-Auto parent", parentSelection: modelSelection },
+  { name: "an Auto parent's task", parentSelection: autoParent, auto: undefined },
+  { name: "auto:true from a non-Auto parent", parentSelection: modelSelection, auto: true },
 ])(
-  "explicit auto:true fails with auto_mode_unavailable instead of falling back ($name)",
-  ({ name, parentSelection }) =>
+  "$name fails with auto_mode_unavailable on a box that predates Auto",
+  ({ name, parentSelection, auto }) =>
     Effect.scoped(
       Effect.gen(function* () {
         const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread, boxProjects, {
-          settings: { autoModeProvider: null },
-        });
+        const b = yield* serveBox(thread, boxProjects);
+        yield* Ref.set(b.descriptor, descriptorOf("environment-box", "Box"));
         const offers = yield* SubscriptionRef.make<
           ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
         >([]);
@@ -2065,20 +2053,23 @@ it.effect.each([
             { thread: parentProjection.thread, runId: parentRunId, nodeId: parentRootNode },
             {
               task: "Run the suite on the box.",
-              auto: true,
+              ...(auto === undefined ? {} : { auto }),
               target: { environmentId: box.environmentId },
             },
             {
-              key: `explicit-auto-${name}`,
-              commandId: CommandId.make(`command:explicit-auto-${name}`),
+              key: `old-box-auto-${name}`,
+              commandId: CommandId.make(`command:old-box-auto-${name}`),
             },
           )
           .pipe(Effect.result);
 
         expect(result._tag).toBe("Failure");
-        if (result._tag === "Failure") {
-          expect(result.failure.code).toBe("auto_mode_unavailable");
-        }
+        if (result._tag === "Failure")
+          expect(result.failure).toMatchObject({
+            code: "auto_mode_unavailable",
+            message:
+              "Box runs an older T3.CodeShip that has no Auto. Update it, or name a model in target.",
+          });
         expect(yield* Ref.get(thread.launched)).toBeNull();
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -2289,10 +2280,7 @@ it.effect.each([false, true])(
           [...b.launches.values()].map((row) => row.input.modelSelection.quotaBinding?.driver),
         ).toEqual([firstDriver, secondDriver]);
       }),
-    ).pipe(
-      Effect.provide(NodeHttpServer.layerTest),
-      Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
-    ),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("a task from a No-project chat runs in the box's No project", () =>

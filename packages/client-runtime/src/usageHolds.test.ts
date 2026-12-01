@@ -92,19 +92,10 @@ describe("limitAlternativeSelection", () => {
     driver: ProviderDriverKind.make("claudeAgent"),
     model: "claude-opus-5-5",
   };
-  it.each([
-    ["a pinned chat stays pinned", false],
-    ["an Auto chat stays on Auto", true],
-  ])("%s on the other provider", (_label, autoAccount) => {
-    const current = {
-      instanceId: ProviderInstanceId.make("codex"),
-      model: "gpt-main",
-      ...(autoAccount ? { autoAccount: true } : {}),
-    };
-    expect(limitAlternativeSelection(alternative, current)).toEqual({
+  it("switches to the alternative's account and model", () => {
+    expect(limitAlternativeSelection(alternative)).toEqual({
       instanceId: alternative.instanceId,
       model: alternative.model,
-      ...(autoAccount ? { autoAccount: true } : {}),
     });
   });
 });

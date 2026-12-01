@@ -52,7 +52,7 @@ import * as WorkflowForge from "../workflows/WorkflowForge.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
-import { AccountRouting, autoRoute, runLiftsScope } from "./AccountRouting.ts";
+import { AccountRouting, runLiftsScope } from "./AccountRouting.ts";
 import { limitFailoverCommand, limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
@@ -2321,11 +2321,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         text: "Start work.",
         attachments: [],
         // Only the account choice changes; the thread still keeps it.
-        modelSelection: { ...modelSelection, autoAccount: true },
+        modelSelection: { ...modelSelection, quotaAwareAuto: true },
         dispatchMode: { type: "start_immediately" },
       });
       const initial = yield* orchestrator.getThreadProjection(threadId);
-      assert.isTrue(initial.thread.modelSelection.autoAccount);
+      assert.isTrue(initial.thread.modelSelection.quotaAwareAuto);
       const run = initial.runs[0]!;
       const { now, providerSession, providerThread, providerTurn } = yield* attachRunningTurn(
         threadId,
@@ -17024,7 +17024,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
                 Layer.mergeAll(
                   CommandReceiptStore.layer,
                   Layer.mock(AccountRouting)({
-                    route: (input) => Effect.succeed({ selection: input.selection, move: null }),
+                    route: (input) => Effect.succeed(input.selection),
                   }),
                   ServerSettings.layerTest({
                     providerInstances: { [alternateInstanceId]: { driver, enabled: true } },
@@ -17677,10 +17677,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         threadId,
         projectId,
         title: "Limited thread",
-        modelSelection:
-          scenario === "resume-failover"
-            ? { ...modelSelection, autoAccount: true }
-            : modelSelection,
+        modelSelection,
         runtimeMode: "full-access",
         interactionMode: "default",
         branch: null,
@@ -18363,55 +18360,22 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
             alternateInstanceId,
             ...(enabled ? [ProviderInstanceId.make("third")] : []),
           ];
-          const providers = instances.map((instanceId): ServerProvider => ({
-            instanceId,
-            driver,
-            enabled: true,
-            installed: true,
-            version: null,
-            status: "ready",
-            auth: { status: "authenticated" },
-            checkedAt: DateTime.formatIso(now),
-            models: [
-              { slug: modelSelection.model, name: "GPT", isCustom: false, capabilities: null },
-            ],
-            slashCommands: [],
-            skills: [],
-          }));
-          const settings = {
-            ...DEFAULT_SERVER_SETTINGS,
-            failoverLimitedThreads: true,
-            autoModeProvider: driver,
-            autoModeModels: { codex: { model: modelSelection.model } },
-            providerInstances: Object.fromEntries(instances.map((id) => [id, { driver }])),
-            providerInstanceFailoverOrder: [alternateInstanceId],
-          };
           const dispatchLayer = ThreadManagementService.layer.pipe(
             Layer.provide(
               Layer.mergeAll(
                 CommandReceiptStore.layer,
                 Layer.mock(AccountRouting)({
-                  route: (input) =>
-                    Effect.succeed(
-                      autoRoute({
-                        ...input,
-                        settings,
-                        providers,
-                        nowMs,
-                        mcpSignInsNeeded: new Map(),
-                        recordedLimits: new Map([
-                          [
-                            modelSelection.instanceId,
-                            [
-                              {
-                                refusedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
-                                resetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 60000)),
-                              },
-                            ],
-                          ],
-                        ]),
-                      }),
-                    ),
+                  route: (input) => {
+                    for (const id of instances)
+                      input.observe?.(
+                        id,
+                        id === modelSelection.instanceId ? "usage_limited" : "eligible",
+                      );
+                    return Effect.succeed({
+                      instanceId: alternateInstanceId,
+                      model: modelSelection.model,
+                    });
+                  },
                 }),
                 ServerSettings.layerTest({
                   providerInstances: { [alternateInstanceId]: { driver, enabled } },
