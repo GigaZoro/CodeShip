@@ -14,13 +14,15 @@ const descriptor = {
 } as const;
 
 describe("ExecutionEnvironmentDescriptor", () => {
-  it("advertises quota-aware Auto independently of legacy Auto support", () => {
+  it("advertises Auto only through quotaAwareAuto, ignoring an older server's retired autoMode", () => {
     const capabilities = { ...descriptor.capabilities, autoMode: true };
-    expect(decodeDescriptor({ ...descriptor, capabilities }).capabilities).toEqual(capabilities);
+    expect(decodeDescriptor({ ...descriptor, capabilities }).capabilities).toEqual(
+      descriptor.capabilities,
+    );
     expect(
       decodeDescriptor({ ...descriptor, capabilities: { ...capabilities, quotaAwareAuto: true } })
         .capabilities,
-    ).toEqual({ ...capabilities, quotaAwareAuto: true });
+    ).toEqual({ ...descriptor.capabilities, quotaAwareAuto: true });
   });
 
   it("decodes old, recognized and future manual installation descriptors", () => {
