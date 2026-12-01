@@ -7,11 +7,13 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import { BOOT_SERVICE_LOG_FILE } from "./bootService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import * as UpdateDrain from "./updateDrain.ts";
@@ -221,6 +223,30 @@ it.layer(NodeServices.layer)("update receipts", (it) => {
             });
           }),
         ),
+    );
+
+    it.effect("points a boot-service receipt at the installer log the launcher wrote", () =>
+      withDatabase(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const baseDir = yield* fs.makeTempDirectoryScoped();
+          yield* TestClock.setTime(Date.parse(at("10:00:00")));
+          const server = yield* boot(baseDir, "1.0.0");
+          const config = yield* ServerConfig.ServerConfig.pipe(
+            Effect.provide(ServerConfig.layerTest(baseDir, baseDir)),
+          );
+          const logPath = (yield* Path.Path).join(config.logsDir, BOOT_SERVICE_LOG_FILE);
+          yield* fs.makeDirectory(config.logsDir, { recursive: true });
+          yield* fs.writeFileString(logPath, "installer output\n");
+          yield* server.recordHandoff({ method: "boot-service", targetVersion: "1.1.0" });
+
+          const restarted = yield* boot(baseDir, "1.1.0");
+          yield* restarted.settleAfterRestart;
+          const receipts = yield* restarted.list({ limit: 10 });
+
+          expect(receipts.map((receipt) => receipt.installer.logPath)).toEqual([logPath]);
+        }),
+      ),
     );
 
     it.effect("settles a desktop install that failed in place as failed, once", () =>

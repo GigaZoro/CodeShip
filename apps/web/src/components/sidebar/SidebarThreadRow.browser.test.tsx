@@ -1,3 +1,4 @@
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { RegistryContext } from "@effect/atom-react";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
@@ -17,10 +18,14 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
+import {
+  __resetClientSettingsPersistenceForTests,
+  __setClientSettingsForTests,
+} from "../../hooks/useSettings";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { makeThreadFixture } from "../../test-fixtures";
 import { useThreadOutboxStore } from "../../threadOutboxStore";
@@ -396,6 +401,64 @@ describe("SidebarThreadRow marker priority", () => {
         node.getAttribute("data-row-marker"),
       ),
     ).toEqual(["machineOffline"]);
+  });
+
+  it.each([
+    { variant: "card" as const, testId: null },
+    { variant: "slim" as const, testId: "sidebar-row-slim" },
+    { variant: "folder" as const, testId: "sidebar-row-folder" },
+  ])(
+    "draws the identity rail on a $variant row and clears its forced-colors tag only when not indented",
+    async ({ variant, testId }) => {
+      using env = setup();
+      __resetClientSettingsPersistenceForTests();
+      __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, identityRail: "machine" });
+      onTestFinished(() => __resetClientSettingsPersistenceForTests());
+      const thread = makeShell(localEnvId, {
+        id: ThreadId.make(`thread-rail-${variant}`),
+        title: `${variant} rail`,
+      });
+
+      await using screen = await render(
+        <RegistryContext.Provider value={env.registry}>
+          <TooltipProvider delay={0}>
+            <ul>
+              <SortableThreadRow {...makeRowProps({ thread, variant })} />
+            </ul>
+          </TooltipProvider>
+        </RegistryContext.Provider>,
+      );
+
+      expect(screen.container.querySelectorAll("[data-identity-rail]")).toHaveLength(1);
+      if (testId === null) {
+        // The card pads its inner content, not the row.
+        expect(screen.container.querySelector(".forced-colors\\:ps-6")).not.toBeNull();
+        return;
+      }
+      const row = screen.container.querySelector(`[data-testid="${testId}"]`);
+      expect(row).not.toBeNull();
+      expect(row?.classList.contains("forced-colors:ps-6")).toBe(variant !== "folder");
+    },
+  );
+
+  it("draws no identity rail while the setting is off", async () => {
+    using env = setup();
+    __resetClientSettingsPersistenceForTests();
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, identityRail: "off" });
+    onTestFinished(() => __resetClientSettingsPersistenceForTests());
+    const thread = makeShell(localEnvId, { id: ThreadId.make("thread-rail-off") });
+
+    await using screen = await render(
+      <RegistryContext.Provider value={env.registry}>
+        <TooltipProvider delay={0}>
+          <ul>
+            <SortableThreadRow {...makeRowProps({ thread })} />
+          </ul>
+        </TooltipProvider>
+      </RegistryContext.Provider>,
+    );
+
+    expect(screen.container.querySelector("[data-identity-rail]")).toBeNull();
   });
 
   it("suppresses the machine badge when grouped by machine and the project badge when grouped by project", async () => {

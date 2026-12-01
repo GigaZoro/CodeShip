@@ -62,14 +62,14 @@ function RailLine(props: { rail: IdentityRailColors; placement: Placement }) {
       style={style}
       className={cn(
         "pointer-events-none absolute bg-(--identity-rail-light) dark:bg-(--identity-rail-dark) forced-colors:bg-transparent",
-        placement === "row" ? "inset-y-0 left-0 w-0.5" : "inset-x-0 bottom-0 h-px",
+        placement === "row" ? "inset-y-0 start-0 w-0.5" : "inset-x-0 bottom-0 h-px",
       )}
     >
       <span
         data-identity-rail-tag
         className={cn(
           "hidden font-mono text-4xs leading-none text-foreground forced-colors:block",
-          placement === "row" ? "absolute top-0 left-0.5" : "absolute bottom-px left-1",
+          placement === "row" ? "absolute top-0 start-0.5" : "absolute bottom-px left-1",
         )}
       >
         {rail.tag}

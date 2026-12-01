@@ -418,8 +418,16 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
                 error,
               ),
             ),
-            // The launcher stops this server next; one from before its serving lock holds nothing
-            // until the new server starts, so this marker is what an SSH launch waits on.
+            // The launcher may stop this server the moment it accepts, so the handoff is recorded first.
+            Effect.tap((updateId) =>
+              receipts.recordHandoff({
+                method: "boot-service",
+                targetVersion: prepared.targetVersion,
+                updateId,
+              }),
+            ),
+            // One from before its serving lock holds nothing until the new server starts, so this
+            // marker is what an SSH launch waits on.
             Effect.tap(() =>
               DesktopUpdateMarker.publish(
                 path.join(serverConfig.baseDir, "runtime", DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE),
@@ -428,17 +436,10 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
                 Effect.ignore({ log: true }),
               ),
             ),
-            Effect.tap((updateId) =>
-              receipts
-                .recordHandoff({
-                  method: "boot-service",
-                  targetVersion: prepared.targetVersion,
-                  updateId,
-                })
-                .pipe(
-                  Effect.andThen(holdDrainAfterHandoff(prepared.targetVersion)),
-                  Effect.andThen(onHandoffAccepted()),
-                ),
+            Effect.tap(() =>
+              holdDrainAfterHandoff(prepared.targetVersion).pipe(
+                Effect.andThen(onHandoffAccepted()),
+              ),
             ),
           ),
       );

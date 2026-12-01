@@ -208,4 +208,24 @@ describe("summarizeT3ToolCalls", () => {
       failedCount: 0,
     });
   });
+
+  it("counts update receipt reads, and says so when they failed", () => {
+    expect(summarizeT3ToolCalls("update-receipts", [completed({})]).label).toBe(
+      "Read update receipts 1 time",
+    );
+    expect(summarizeT3ToolCalls("update-receipts", [completed({}), completed({})]).label).toBe(
+      "Read update receipts 2 times",
+    );
+    expect(
+      summarizeT3ToolCalls("update-receipts", [
+        { input: {}, output: undefined, outcome: "failed" },
+      ]),
+    ).toEqual({ label: "Tried to read update receipts 1 time", failedCount: 1 });
+    expect(
+      summarizeT3ToolCalls("update-receipts", [
+        { input: {}, output: undefined, outcome: "failed" },
+        { input: {}, output: undefined, outcome: "failed" },
+      ]),
+    ).toEqual({ label: "Tried to read update receipts 2 times", failedCount: 2 });
+  });
 });
