@@ -68,7 +68,7 @@ export const legacyCodeShipMigrationNames = [
 const FIRST_LEGACY_ID_AFTER_SYNC_FORK_MIGRATIONS = 131;
 
 /** The fork ledger id that a released fork migration recorded upstream at `legacyId` moves to. */
-export const codeShipMigrationIdForLegacyId = (legacyId: number) =>
+const codeShipMigrationIdForLegacyId = (legacyId: number) =>
   legacyId - (legacyId < FIRST_LEGACY_ID_AFTER_SYNC_FORK_MIGRATIONS ? 77 : 75);
 
 /** Resumable fork migrations whose cursor released builds kept in `migration_progress`. */
