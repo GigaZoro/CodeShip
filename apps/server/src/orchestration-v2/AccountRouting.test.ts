@@ -217,6 +217,70 @@ describe("pay-per-use account priority", () => {
     },
   );
 
+  it.each([true, false])(
+    "keeps the plan account a selection names (API account enabled: %s)",
+    (enabled) => {
+      const search = input([
+        { ...api("available"), enabled },
+        plan(second, "2026-11-06T12:00:00.000Z"),
+        plan(third, "2026-11-04T12:00:00.000Z"),
+      ]);
+      const selection = { instanceId: second, model: auto.model };
+      for (const failoverLimitedThreads of [false, true]) {
+        for (const started of [false, true]) {
+          assert.deepEqual(
+            autoRoute({
+              ...search,
+              settings: { ...search.settings, failoverLimitedThreads },
+              selection,
+              currentInstanceId: started ? second : null,
+              started,
+              background: true,
+            }),
+            { selection, move: null },
+          );
+        }
+      }
+    },
+  );
+
+  it("keeps the model and options a selection names when it leaves API billing", () => {
+    // Neither plan lists the default model, so Auto would offer two other models here.
+    const catalog = (opus: string) =>
+      [opus, "claude-sonnet-5-5"].map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "effort",
+              label: "Effort",
+              type: "select" as const,
+              options: [
+                { id: "high", label: "High" },
+                { id: "xhigh", label: "Extra high" },
+              ],
+            },
+          ],
+        },
+      }));
+    const options = [{ id: "effort", value: "high" }];
+    assert.deepEqual(
+      routeAutoAccount({
+        ...input([
+          { ...api("available"), models: catalog("claude-opus-6") },
+          provider(second, { models: catalog("claude-opus-6") }),
+          provider(third, { models: catalog("claude-opus-7") }),
+        ]),
+        selection: { instanceId: primary, model: "claude-sonnet-5-5", options },
+        currentInstanceId: null,
+        started: false,
+      }),
+      { instanceId: second, model: "claude-sonnet-5-5", options },
+    );
+  });
+
   it("keeps provider admission open until API credits are spent, then waits for a real plan reset", () => {
     for (const balance of ["available", "exhausted"] as const) {
       const search = input([api(balance), provider(second, { usageLimits: full })]);
@@ -273,7 +337,8 @@ describe("pay-per-use account priority", () => {
           currentInstanceId: expected === primary ? second : primary,
           started: true,
         });
-        assert.equal(selected.instanceId, expected);
+        // A plan account named without Auto stays, even when an API cycle expires first.
+        assert.equal(selected.instanceId, autoAccount || expected !== primary ? expected : second);
         assert.equal(selected.model, auto.model);
       }
     }

@@ -650,6 +650,15 @@ function driverKnowsModelRoom(
   );
 }
 
+/** A disabled API account takes no work, so it must not change how the others are chosen. */
+const hasEnabledApiAccount = (
+  providers: ReadonlyArray<ServerProvider>,
+  driver: ProviderDriverKind,
+) =>
+  providers.some(
+    (provider) => provider.enabled && provider.driver === driver && isPayPerUseAccount(provider),
+  );
+
 export function accountsWithRoom(
   input: AccountSearch & McpSignIns,
   observe?: ObserveAccount,
@@ -695,9 +704,7 @@ export function accountsWithRoom(
       },
     ];
   });
-  const billingPriority = input.providers.some(
-    (provider) => provider.driver === input.driver && isPayPerUseAccount(provider),
-  );
+  const billingPriority = hasEnabledApiAccount(input.providers, input.driver);
   const needsSignIn = (account: { readonly instanceId: ProviderInstanceId }) =>
     pendingSignIns(input, account.instanceId).length > 0;
   return orderProviderInstancesForFailover(input.settings.providerInstanceFailoverOrder, eligible)
@@ -1023,11 +1030,13 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
   const namedSelection = input.providers.find(
     (provider) => provider.instanceId === input.selection.instanceId,
   );
+  // A named plan account is the caller's choice and stays. A named API account still leaves paid
+  // billing for plan capacity, and Auto ranks by billing while an API account is enabled.
   const billingPriority =
     namedSelection !== undefined &&
-    input.providers.some(
-      (provider) => provider.driver === namedSelection.driver && isPayPerUseAccount(provider),
-    );
+    (isPayPerUseAccount(namedSelection) ||
+      (input.selection.autoAccount === true &&
+        hasEnabledApiAccount(input.providers, namedSelection.driver)));
   if (
     input.selection.quotaAwareAuto === true ||
     (input.selection.autoAccount !== true && !billingPriority)
@@ -1089,7 +1098,11 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
       input.observe && input.settings.failoverLimitedThreads
         ? accountsWithRoom(backgroundSearch, input.observe)
         : undefined;
-    const candidates = autoDriverCandidates(input.settings, input.providers, driver);
+    // Only Auto may change the model or options a selection names.
+    const candidates =
+      input.selection.autoAccount === true
+        ? autoDriverCandidates(input.settings, input.providers, driver)
+        : [];
     const pickForSearch = (
       candidateSearch: AccountSearch,
       withRoomList: ReadonlyArray<ReturnType<typeof accountsWithRoom>[number]>,
@@ -3466,13 +3479,13 @@ export const layer = Layer.effect(
                 background: isBackgroundContext(input),
               })
             : input.selection;
-          const driver = providers.find(
+          const namedAccount = providers.find(
             (provider) => provider.instanceId === named.instanceId,
-          )?.driver;
-          if (driver === undefined) return stay;
-          const billingPriority = providers.some(
-            (provider) => provider.driver === driver && isPayPerUseAccount(provider),
           );
+          if (namedAccount === undefined) return stay;
+          const { driver } = namedAccount;
+          const billingPriority =
+            isPayPerUseAccount(namedAccount) || hasEnabledApiAccount(providers, driver);
           const backgroundDisallowed =
             isBackgroundContext(input) &&
             !isProviderInstanceBackgroundAllowed(settings, named.instanceId);

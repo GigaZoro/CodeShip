@@ -572,11 +572,10 @@ export function resolveNewThreadModelSelection(input: {
     !provider ||
     (!window && !apiSpent && !disallowedForBackground) ||
     (!disallowedForBackground &&
+      // A named API account moves to plan capacity even with account switching off.
       (selection.autoAccount === true ||
         input.settings?.failoverLimitedThreads === true ||
-        input.providers.some(
-          (entry) => entry.driver === provider.driver && isPayPerUseAccount(entry),
-        )) &&
+        isPayPerUseAccount(provider)) &&
       anyAccountUsable(provider.driver, selection.model))
   )
     return unchanged;

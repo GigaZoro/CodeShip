@@ -145,7 +145,12 @@ describe("new thread model fallback", () => {
               },
               providers: [claudePlan, api, codexFallback],
             }).selection,
-          ).toEqual(balanceState === "available" ? defaultSelection : selection);
+          ).toEqual(
+            // A named plan account moves only through Auto or account switching.
+            balanceState === "available" && (autoAccount || failoverLimitedThreads)
+              ? defaultSelection
+              : selection,
+          );
         }
       }
     },
