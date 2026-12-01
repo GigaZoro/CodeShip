@@ -874,7 +874,9 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "thread-notifications",
     title: msg("Thread notifications"),
     to: "/settings/general",
-    searchTerms: ["notification sound alert completion input approval desktop in-app toasts popup"],
+    searchTerms: [
+      "notification sound alert completion input approval desktop in-app toasts popup volume failed done needs you per-event preview",
+    ],
   },
   {
     id: "language",

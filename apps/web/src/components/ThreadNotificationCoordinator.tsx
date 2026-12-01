@@ -249,7 +249,7 @@ export function startThreadNotifications(
         : null;
     const incidentView = incident === null ? null : presentIncident(incident);
     if (hasNotificationSound(mode)) {
-      playNotificationEvent({
+      void playNotificationEvent({
         event: notificationSoundEvent(kind, status),
         sounds: notificationSounds,
         threadIsFocused:

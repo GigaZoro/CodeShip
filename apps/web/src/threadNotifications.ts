@@ -103,21 +103,28 @@ function loadNotificationBuffer(context: AudioContext, url: string): Promise<Aud
 }
 
 /** Called from a gesture so browsers allow later background playback. */
-export function unlockNotificationAudio() {
+export function unlockNotificationAudio(): Promise<void> {
   const firstUnlock = audioContext === undefined;
   audioContext ??= new AudioContext();
-  void audioContext.resume().catch(() => undefined);
-  if (!firstUnlock) return;
-  // Fetch and decode during interaction so the first alert is ready when the thread finishes.
-  for (const url of [completionUrl, inputUrl]) {
-    void loadNotificationBuffer(audioContext, url).catch(() => undefined);
+  const resumed = audioContext.resume().catch(() => undefined);
+  if (firstUnlock) {
+    // Fetch and decode during interaction so the first alert is ready when the thread finishes.
+    for (const url of [completionUrl, inputUrl]) {
+      void loadNotificationBuffer(audioContext, url).catch(() => undefined);
+    }
   }
+  return resumed;
 }
 
 async function playBuffer(
   kind: "completion" | "input",
   shouldPlay: () => boolean,
-  options?: { readonly volume: number; readonly coalesce: boolean },
+  options?: {
+    readonly volume: number;
+    readonly coalesce: boolean;
+    /** Runs right before the sound starts; false drops it. */
+    readonly beforeStart?: () => boolean;
+  },
 ) {
   if (!audioContext || audioContext.state !== "running") return;
   const context = audioContext;
@@ -128,12 +135,17 @@ async function playBuffer(
     // Coalesce same-sound bursts after decode to avoid clipping; input and completion alerts keep separate slots.
     const coalesce = options?.coalesce ?? true;
     if (coalesce && context.currentTime < (playingUntil.get(url) ?? 0)) return;
+    if (options?.beforeStart?.() === false) return;
     const source = context.createBufferSource();
     source.buffer = decoded;
     if (options) {
       const gain = context.createGain();
       gain.gain.value = options.volume;
       source.connect(gain).connect(context.destination);
+      source.onended = () => {
+        source.disconnect();
+        gain.disconnect();
+      };
     } else {
       source.connect(context.destination);
     }
@@ -169,17 +181,21 @@ function playFailedTone(volume: number) {
     gain.gain.setValueAtTime(volume, noteEnd - FAILED_NOTE_FADE_SECONDS);
     gain.gain.linearRampToValueAtTime(0, noteEnd);
     oscillator.connect(gain).connect(context.destination);
+    oscillator.onended = () => {
+      oscillator.disconnect();
+      gain.disconnect();
+    };
     oscillator.start(noteStart);
     oscillator.stop(noteEnd);
   });
 }
 
 /** Plays one event's sound at a volume, with no gate or enabled check; the settings preview uses it. */
-export function previewNotificationSound(event: NotificationSoundEvent, volume: number) {
-  unlockNotificationAudio();
+export async function previewNotificationSound(event: NotificationSoundEvent, volume: number) {
+  await unlockNotificationAudio();
   if (event === "failed") playFailedTone(volume);
   else
-    void playBuffer(event === "done" ? "completion" : "input", () => true, {
+    await playBuffer(event === "done" ? "completion" : "input", () => true, {
       volume,
       coalesce: false,
     });
@@ -198,7 +214,7 @@ export function notificationSoundEvent(
 
 const soundGate = createNotificationSoundGate();
 
-export function playNotificationEvent(options: {
+export async function playNotificationEvent(options: {
   readonly event: NotificationSoundEvent;
   readonly sounds: NotificationSounds;
   /** The window is visible and focused on the thread this event belongs to. */
@@ -207,17 +223,26 @@ export function playNotificationEvent(options: {
 }) {
   const { event, sounds, threadIsFocused, shouldPlay } = options;
   if (!sounds.perEvent) {
-    void playNotificationSound(event === "done" ? "completion" : "input", shouldPlay);
+    await playNotificationSound(event === "done" ? "completion" : "input", shouldPlay);
     return;
   }
   const { enabled, volume } = sounds[event];
-  if (!enabled || !soundGate.shouldPlay({ event, now: Date.now(), threadIsFocused })) return;
+  if (!enabled || volume <= 0 || audioContext?.state !== "running") return;
+  // Budget is spent only when the sound starts, so a declined or failed one never silences the next.
+  const startable = () => soundGate.allows({ event, now: Date.now(), threadIsFocused });
+  if (!startable()) return;
+  const commit = () => {
+    if (!startable()) return false;
+    soundGate.record(event, Date.now());
+    return true;
+  };
   if (event === "failed") {
-    if (shouldPlay()) playFailedTone(volume);
+    if (shouldPlay() && commit()) playFailedTone(volume);
     return;
   }
-  void playBuffer(event === "done" ? "completion" : "input", shouldPlay, {
+  await playBuffer(event === "done" ? "completion" : "input", shouldPlay, {
     volume,
     coalesce: false,
+    beforeStart: commit,
   });
 }

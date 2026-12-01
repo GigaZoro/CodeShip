@@ -2,16 +2,49 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 const SOUND_SECONDS = 0.6;
 
-const audio = { currentTime: 0, started: 0 };
+const audio = {
+  currentTime: 0,
+  started: 0,
+  initialState: "running",
+  resumes: true,
+  gains: [] as Array<{ gain: { value: number } }>,
+  oscillators: 0,
+};
 
 class FakeAudioContext {
-  state = "running";
+  state = audio.initialState;
   destination = {};
   get currentTime() {
     return audio.currentTime;
   }
-  resume() {
-    return Promise.resolve();
+  async resume() {
+    await Promise.resolve();
+    if (audio.resumes) this.state = "running";
+  }
+  createGain() {
+    const node = {
+      gain: {
+        value: 1,
+        setValueAtTime() {},
+        linearRampToValueAtTime() {},
+      },
+      connect: (target: unknown) => target,
+      disconnect() {},
+    };
+    audio.gains.push(node);
+    return node;
+  }
+  createOscillator() {
+    audio.oscillators += 1;
+    return {
+      type: "",
+      frequency: { value: 0 },
+      connect: (target: unknown) => target,
+      disconnect() {},
+      start() {},
+      stop() {},
+      onended: null,
+    };
   }
   decodeAudioData() {
     return Promise.resolve({ duration: SOUND_SECONDS });
@@ -19,7 +52,9 @@ class FakeAudioContext {
   createBufferSource() {
     return {
       buffer: null,
-      connect() {},
+      connect: (target: unknown) => target,
+      disconnect() {},
+      onended: null,
       start() {
         audio.started += 1;
       },
@@ -37,6 +72,10 @@ beforeEach(() => {
   vi.resetModules();
   audio.currentTime = 0;
   audio.started = 0;
+  audio.initialState = "running";
+  audio.resumes = true;
+  audio.gains = [];
+  audio.oscillators = 0;
   vi.stubGlobal("AudioContext", FakeAudioContext);
   vi.stubGlobal(
     "fetch",
@@ -111,5 +150,125 @@ describe("notificationSoundEvent", () => {
     for (const status of ["input", "approval", "request", "limited"]) {
       expect(notificationSoundEvent("input", status)).toBe("needsYou");
     }
+  });
+});
+
+const sounds = (
+  overrides: { perEvent?: boolean; done?: { enabled: boolean; volume: number } } = {},
+) => ({
+  perEvent: true,
+  done: { enabled: true, volume: 0.5 },
+  needsYou: { enabled: true, volume: 0.8 },
+  failed: { enabled: true, volume: 0.8 },
+  ...overrides,
+});
+
+describe("playNotificationEvent", () => {
+  it("keeps the original sounds and no gain node when per-event sounds are off", async () => {
+    const { playNotificationEvent } = await loadUnlocked();
+
+    await playNotificationEvent({
+      event: "failed",
+      sounds: sounds({ perEvent: false }),
+      threadIsFocused: true,
+      shouldPlay: () => true,
+    });
+
+    expect(audio.started).toBe(1);
+    expect(audio.gains).toHaveLength(0);
+  });
+
+  it("plays an event at its configured volume", async () => {
+    const { playNotificationEvent } = await loadUnlocked();
+
+    await playNotificationEvent({
+      event: "done",
+      sounds: sounds(),
+      threadIsFocused: false,
+      shouldPlay: () => true,
+    });
+
+    expect(audio.started).toBe(1);
+    expect(audio.gains[0]?.gain.value).toBe(0.5);
+  });
+
+  it("synthesises the failed tone", async () => {
+    const { playNotificationEvent } = await loadUnlocked();
+
+    await playNotificationEvent({
+      event: "failed",
+      sounds: sounds(),
+      threadIsFocused: false,
+      shouldPlay: () => true,
+    });
+
+    expect(audio.oscillators).toBe(2);
+    expect(audio.started).toBe(0);
+  });
+
+  it("plays nothing for a disabled event", async () => {
+    const { playNotificationEvent } = await loadUnlocked();
+
+    await playNotificationEvent({
+      event: "done",
+      sounds: sounds({ done: { enabled: false, volume: 0.5 } }),
+      threadIsFocused: false,
+      shouldPlay: () => true,
+    });
+
+    expect(audio.started).toBe(0);
+  });
+
+  it("uses no gate budget when shouldPlay declines the sound", async () => {
+    const { playNotificationEvent } = await loadUnlocked();
+    await playNotificationEvent({
+      event: "done",
+      sounds: sounds(),
+      threadIsFocused: false,
+      shouldPlay: () => false,
+    });
+
+    await playNotificationEvent({
+      event: "done",
+      sounds: sounds(),
+      threadIsFocused: false,
+      shouldPlay: () => true,
+    });
+
+    expect(audio.started).toBe(1);
+  });
+
+  it("uses no gate budget while the audio context is suspended", async () => {
+    audio.initialState = "suspended";
+    audio.resumes = false;
+    const { playNotificationEvent } = await loadUnlocked();
+    const play = () =>
+      playNotificationEvent({
+        event: "failed",
+        sounds: sounds(),
+        threadIsFocused: false,
+        shouldPlay: () => true,
+      });
+    await play();
+    expect(audio.oscillators).toBe(0);
+
+    audio.resumes = true;
+    const { unlockNotificationAudio } = await import("./threadNotifications");
+    await unlockNotificationAudio();
+    await play();
+
+    expect(audio.oscillators).toBe(2);
+  });
+});
+
+describe("previewNotificationSound", () => {
+  it("plays on the first click, after the audio context resumes", async () => {
+    audio.initialState = "suspended";
+    const { previewNotificationSound } = await import("./threadNotifications");
+
+    await previewNotificationSound("done", 0.6);
+
+    expect(audio.started).toBe(1);
+    expect(audio.gains[0]?.gain.value).toBe(0.6);
   });
 });

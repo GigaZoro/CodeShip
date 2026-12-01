@@ -12331,7 +12331,7 @@ const catalog: MessageCatalog = {
   Preview: "Попередній перегляд",
   "Preview · {title}": "Попередній перегляд · {title}",
   "preview · desktop only": "попередній перегляд · лише на комп’ютері",
-  "Preview {event} sound": "Прослухати звук: {event}",
+  "Preview {event} sound": "Попередній перегляд звуку: {event}",
   "Preview {name}": "Попередній перегляд {name}",
   "Preview {path}": "Попередній перегляд {path}",
   "Preview & diff": "Перегляд і зміни",

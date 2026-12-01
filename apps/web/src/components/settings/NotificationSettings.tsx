@@ -38,6 +38,7 @@ function EventSoundRow({
   onChange: (next: EventSoundSettings) => void;
 }) {
   const label = t(SOUND_EVENT_LABELS[event]);
+  const volumeId = `notification-volume-${event}`;
   const percent = Math.round(value.volume * 100);
   const sliderStyle = {
     "--settings-slider-progress": `${percent}%`,
@@ -53,7 +54,14 @@ function EventSoundRow({
         />
         {label}
       </label>
+      <output
+        className="min-w-12 rounded-md bg-muted px-2 py-1 text-center font-mono text-xs font-medium tabular-nums text-foreground"
+        htmlFor={volumeId}
+      >
+        {percent}%
+      </output>
       <input
+        id={volumeId}
         aria-label={t("{event} volume", { event: label })}
         aria-valuetext={`${percent}%`}
         className="settings-slider min-w-24 flex-1 sm:max-w-52"
@@ -73,7 +81,7 @@ function EventSoundRow({
         size="xs"
         variant="outline"
         aria-label={t("Preview {event} sound", { event: label })}
-        onClick={() => previewNotificationSound(event, value.volume)}
+        onClick={() => void previewNotificationSound(event, value.volume)}
       >
         {t("Preview")}
       </Button>
@@ -181,7 +189,7 @@ export function NotificationSettings() {
             {t("Different sound for each event")}
           </label>
           {sounds.perEvent ? (
-            <div className="mt-2">
+            <div className="mt-2 pb-2">
               {SOUND_EVENTS.map((event) => (
                 <EventSoundRow
                   key={event}
