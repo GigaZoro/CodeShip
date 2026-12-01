@@ -14,6 +14,7 @@ import "~/index.css";
 
 import { AppRoot } from "~/AppRoot";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { isMacPlatform } from "~/lib/utils";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { getRouter, type AppRouter } from "~/router";
 import {
@@ -278,9 +279,10 @@ it("app-switch-thread", async () => {
   await report("app-switch-thread", [await measure(go(B)), await measure(go(A))]);
 });
 
-// Through the diff.toggle shortcut, the same handler as the header's diff button.
+// Through the diff.toggle shortcut (mod+d), the same handler as the header's diff button.
+const modD = isMacPlatform(navigator.platform) ? "{Meta>}d{/Meta}" : "{Control>}d{/Control}";
 const toggleDiff = (to: "open" | "close") => async () => {
-  await userEvent.keyboard("{Control>}d{/Control}");
+  await userEvent.keyboard(modD);
   const diff = page.getByRole("group", { name: "Diff layout" });
   if (to === "open") await expect.element(diff).toBeVisible();
   else await expect.element(diff).not.toBeInTheDocument();
