@@ -44,7 +44,7 @@ import {
   MemoryGuardReserveGiB,
 } from "./hostMemory.ts";
 import { RunLoopGuardSettings, RunLoopGuardSettingsPatch } from "./runLoopGuard.ts";
-import { ModelSelection } from "./modelSelection.ts";
+import { ModelPick, ModelSelection } from "./modelSelection.ts";
 import { ProjectScript, type ProjectMutation } from "./project.ts";
 import { DEFAULT_RUNTIME_MODE, RuntimeMode } from "./providerPolicy.ts";
 import {
@@ -1532,7 +1532,7 @@ export type ProjectProviderInstanceOverride = typeof ProjectProviderInstanceOver
 export const ProjectSettingsOverrides = Schema.Struct({
   skillAvailability: Schema.optionalKey(Schema.Literals(["provider", "shared"])),
   worktreeCleanup: Schema.optionalKey(WorktreeCleanup),
-  defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelPick)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
   defaultThreadEnvMode: Schema.optionalKey(ThreadEnvMode),
   newWorktreesStartFromOrigin: Schema.optionalKey(Schema.Boolean),
@@ -1799,7 +1799,7 @@ export const ServerSettings = Schema.Struct({
   projectAutoPullOverrides: Schema.Record(ProjectId, Schema.Boolean).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
-  defaultModelSelection: Schema.NullOr(ModelSelection).pipe(
+  defaultModelSelection: Schema.NullOr(ModelPick).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   fallbackModelSelection: Schema.NullOr(ModelSelection).pipe(
@@ -1808,7 +1808,7 @@ export const ServerSettings = Schema.Struct({
   /** Clients start new threads on the model last picked on that device; scheduled tasks and agents ignore it. */
   newThreadsUseLastModel: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Model for scheduled tasks that follow the default; null runs the project's new-thread default. */
-  scheduledTaskModelSelection: Schema.NullOr(ModelSelection).pipe(
+  scheduledTaskModelSelection: Schema.NullOr(ModelPick).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   defaultRuntimeMode: RuntimeMode.pipe(
@@ -1870,7 +1870,7 @@ export const ServerSettings = Schema.Struct({
   /** Model for a task an agent delegates without naming one. Unlisted roles run on the parent's model. */
   delegatedTaskModelSelections: Schema.Record(
     DelegatedTaskRole,
-    Schema.optionalKey(ModelSelection),
+    Schema.optionalKey(ModelPick),
   ).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   snoozePresets: SnoozePresetSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SNOOZE_PRESETS)),
@@ -2367,11 +2367,11 @@ export const ServerSettingsPatch = Schema.Struct({
   projectAutoPullOverrides: Schema.optionalKey(
     Schema.Record(ProjectId, Schema.NullOr(Schema.Boolean)),
   ),
-  defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelPick)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
   fallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   newThreadsUseLastModel: Schema.optionalKey(Schema.Boolean),
-  scheduledTaskModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  scheduledTaskModelSelection: Schema.optionalKey(Schema.NullOr(ModelPick)),
   /** Replaces each project's override set; null removes it. Omitted providerInstances retains its stored value. */
   projectSettingsOverrides: Schema.optionalKey(
     Schema.Record(
@@ -2415,7 +2415,7 @@ export const ServerSettingsPatch = Schema.Struct({
   maxPlanResetWaitHours: Schema.optionalKey(MaxPlanResetWaitHours),
   /** Per role; null clears a role back to the parent's model. */
   delegatedTaskModelSelections: Schema.optionalKey(
-    Schema.Record(DelegatedTaskRole, Schema.optionalKey(Schema.NullOr(ModelSelection))),
+    Schema.Record(DelegatedTaskRole, Schema.optionalKey(Schema.NullOr(ModelPick))),
   ),
   snoozePresets: Schema.optionalKey(SnoozePresetSettings),
   hiddenThreadTags: Schema.optionalKey(Schema.Array(Schema.String)),

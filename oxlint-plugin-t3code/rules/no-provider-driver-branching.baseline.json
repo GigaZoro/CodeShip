@@ -79,7 +79,7 @@
   "packages/contracts/src/providerUsageLimits.ts": 1,
   "packages/provider-core/src/server/maintenanceResolver.ts": 2,
   "packages/shared/src/commandOutput.ts": 1,
-  "packages/shared/src/serverSettings.ts": 2,
+  "packages/shared/src/serverSettings.ts": 1,
   "packages/shared/src/usageFormat.ts": 1,
   "packages/shared/src/usageLimits.ts": 22
 }

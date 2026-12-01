@@ -542,31 +542,6 @@ export function codexCreditStanding(
   return Number.isFinite(balance) && balance <= 0 ? "used_up" : "usable";
 }
 
-/**
- * Like `exhaustedUsageWindow`, counting only windows that leave the account's other models
- * usable, such as Claude's weekly Opus cap. Cursor's two pools back each other up, so neither counts.
- */
-export function exhaustedModelUsageWindow(
-  provider: ServerProvider | undefined,
-  now: number,
-  model: string,
-) {
-  const used = usedUpWindows(provider, now);
-  if (provider === undefined || used === null) return undefined;
-  return latestEnding(
-    used.windows.filter((window) => {
-      const scope = usageWindowScope(provider.driver, window);
-      return (
-        scope !== "cursor-auto" &&
-        scope !== "cursor-api" &&
-        scope !== "account" &&
-        usageWindowAppliesToModel(provider, window, model)
-      );
-    }),
-    used.end,
-  );
-}
-
 export function resolveNewThreadModelSelection(input: {
   readonly defaultSelection: ModelSelection | null;
   readonly explicitSelection?: ModelSelection | null;

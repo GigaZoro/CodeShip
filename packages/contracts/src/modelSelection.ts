@@ -33,44 +33,52 @@ const ModelSelectionSource = Schema.Struct({
   quotaBinding: Schema.optionalKey(Schema.Unknown).annotateKey({ readOnly: true }),
 });
 
-export const ModelSelection = ModelSelectionSource.pipe(
-  Schema.decodeTo(
-    ModelSelectionWire,
-    SchemaTransformation.transform({
-      decode: (raw) => {
-        const instanceIdSource =
-          raw.instanceId !== undefined
-            ? raw.instanceId
-            : typeof raw.provider === "string"
-              ? raw.provider
-              : undefined;
-        const base: Record<string, unknown> = {
-          instanceId: instanceIdSource,
-          model: raw.model,
-        };
-        if (raw.options !== undefined && raw.options !== null) base.options = raw.options;
-        // Picks saved before Auto chose providers itself (`autoAccount`) now run as Auto.
-        const auto = raw.quotaAwareAuto === true || raw.autoAccount === true;
-        if (auto) base.quotaAwareAuto = true;
-        else if (raw.quotaAwareAuto !== undefined) base.quotaAwareAuto = raw.quotaAwareAuto;
-        if (raw.quotaAwareAuto === true && raw.quotaBinding !== undefined)
-          base.quotaBinding = raw.quotaBinding;
-        return base as typeof ModelSelectionWire.Encoded;
-      },
-      encode: (value) => {
-        const base: Record<string, unknown> = {
-          instanceId: value.instanceId,
-          model: value.model,
-        };
-        if (value.options !== undefined) base.options = value.options;
-        if (value.quotaAwareAuto !== undefined) base.quotaAwareAuto = value.quotaAwareAuto;
-        if (value.quotaAwareAuto === true && value.quotaBinding !== undefined)
-          base.quotaBinding = value.quotaBinding;
-        return base as typeof ModelSelectionSource.Encoded;
-      },
-    }),
-  ),
-);
+/**
+ * `legacyAuto` is what a selection saved by the retired Auto (`autoAccount: true`) becomes. It
+ * always named the account and model that Auto chose, so it is that pinned selection, except
+ * where the field holds the user's pick (`ModelPick`).
+ */
+const modelSelectionSchema = (legacyAuto: "pinned" | "auto") =>
+  ModelSelectionSource.pipe(
+    Schema.decodeTo(
+      ModelSelectionWire,
+      SchemaTransformation.transform({
+        decode: (raw) => {
+          const instanceIdSource =
+            raw.instanceId !== undefined
+              ? raw.instanceId
+              : typeof raw.provider === "string"
+                ? raw.provider
+                : undefined;
+          const base: Record<string, unknown> = {
+            instanceId: instanceIdSource,
+            model: raw.model,
+          };
+          if (raw.options !== undefined && raw.options !== null) base.options = raw.options;
+          if (legacyAuto === "auto" && raw.autoAccount === true) base.quotaAwareAuto = true;
+          else if (raw.quotaAwareAuto !== undefined) base.quotaAwareAuto = raw.quotaAwareAuto;
+          if (raw.quotaAwareAuto === true && raw.quotaBinding !== undefined)
+            base.quotaBinding = raw.quotaBinding;
+          return base as typeof ModelSelectionWire.Encoded;
+        },
+        encode: (value) => {
+          const base: Record<string, unknown> = {
+            instanceId: value.instanceId,
+            model: value.model,
+          };
+          if (value.options !== undefined) base.options = value.options;
+          if (value.quotaAwareAuto !== undefined) base.quotaAwareAuto = value.quotaAwareAuto;
+          if (value.quotaAwareAuto === true && value.quotaBinding !== undefined)
+            base.quotaBinding = value.quotaBinding;
+          return base as typeof ModelSelectionSource.Encoded;
+        },
+      }),
+    ),
+  );
+
+export const ModelSelection = modelSelectionSchema("pinned");
+/** A model the user picked as a default (settings, delegated roles, scheduled tasks), where the retired Auto becomes Auto. */
+export const ModelPick = modelSelectionSchema("auto");
 export type ModelSelection = typeof ModelSelection.Type;
 
 /**

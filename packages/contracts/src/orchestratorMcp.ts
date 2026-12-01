@@ -1943,7 +1943,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "landing_not_allowed",
       /** A fourth review round of one part of a change, refused until it is re-planned or split. */
       "review_round_limit",
-      /** Auto mode is off where the thread would start, or its provider has no enabled account there. */
+      /** Auto has no account with room where the thread would start, or that T3.CodeShip has no Auto. */
       "auto_mode_unavailable",
       /**
        * A linked environment's answer did not arrive, so whether it acted is unknown. The same
