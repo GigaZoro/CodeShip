@@ -41,6 +41,7 @@ import {
 } from "@t3tools/client-runtime/scheduled-task-run-condition";
 import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-time-zone";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { createModelSelection } from "@t3tools/shared/model";
 
 import {
   resolveScheduledTaskDefaultModelSelection,
@@ -547,6 +548,21 @@ export function scheduledTaskDestinationThreads(
         thread.title.toLocaleLowerCase().includes(search),
     )
     .toSorted((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+}
+
+/** The selection a model picked by name makes, or null when that plain selection is already active,
+ * so its options stay. An Auto pick on the same model becomes the named model. */
+export function pickedScheduledTaskModel(
+  active: ModelSelection | null,
+  instanceId: ModelSelection["instanceId"],
+  model: string,
+): ModelSelection | null {
+  return active?.instanceId === instanceId &&
+    active.model === model &&
+    !active.autoAccount &&
+    active.quotaAwareAuto !== true
+    ? null
+    : createModelSelection(instanceId, model);
 }
 
 export function scheduledTaskDefaultModel(

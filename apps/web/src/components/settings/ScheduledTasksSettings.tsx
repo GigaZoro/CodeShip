@@ -205,6 +205,7 @@ import {
   runConditionLostOnTarget,
   scheduleFromDraft,
   scheduleLabel,
+  pickedScheduledTaskModel,
   scheduledTaskDefaultModel,
   WEEKDAY_LABELS,
   taskToDraft,
@@ -254,7 +255,7 @@ import { Empty, EmptyHeader, EmptyTitle, EmptyDescription, EmptyMedia } from "..
 import { Skeleton } from "../ui/skeleton";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
-import { createModelSelection, withModelSelectionOptions } from "@t3tools/shared/model";
+import { withModelSelectionOptions } from "@t3tools/shared/model";
 import { Badge } from "../ui/badge";
 import { Checkbox } from "../ui/checkbox";
 import { Button } from "../ui/button";
@@ -4157,16 +4158,9 @@ function ScheduledTaskEditorForm({
                 isComposerOwned={false}
                 triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
                 onInstanceModelChange={(instanceId, model) => {
-                  if (
-                    instanceId === activeSelection?.instanceId &&
-                    model === activeSelection.model &&
-                    !activeSelection.autoAccount
-                  )
-                    return;
-                  setDraft((current) => ({
-                    ...current,
-                    modelSelection: createModelSelection(instanceId, model),
-                  }));
+                  const picked = pickedScheduledTaskModel(activeSelection, instanceId, model);
+                  if (picked === null) return;
+                  setDraft((current) => ({ ...current, modelSelection: picked }));
                 }}
                 auto={{
                   pick: autoPick,

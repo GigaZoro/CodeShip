@@ -25,6 +25,7 @@ import {
   defaultScheduledTaskProjectId,
   matchingProjectId,
   matchesScheduledTaskScope,
+  pickedScheduledTaskModel,
   runConditionLostOnTarget,
   scheduleFromDraft,
   scheduleLabel,
@@ -671,4 +672,34 @@ it("shows schedule times in the Time format setting", () => {
     }).format(runAt);
     expect(scheduleLabel(once, hour12 ? "12-hour" : "24-hour")).toBe(`Once, ${dateTime}`);
   }
+});
+
+describe("pickedScheduledTaskModel", () => {
+  const instanceId = ProviderInstanceId.make("codex");
+  const plain = {
+    instanceId,
+    model: "gpt-5.4",
+    options: [{ id: "reasoningEffort", value: "high" }],
+  };
+
+  it("keeps a plain selection's options when its own model is picked again", () => {
+    expect(pickedScheduledTaskModel(plain, instanceId, "gpt-5.4")).toBeNull();
+  });
+
+  it.each([
+    ["an Auto account pick", { autoAccount: true }],
+    ["a quota-aware Auto pick", { quotaAwareAuto: true }],
+  ] as const)("turns %s on the same model into that plain model", (_label, auto) => {
+    expect(pickedScheduledTaskModel({ ...plain, ...auto }, instanceId, "gpt-5.4")).toEqual({
+      instanceId,
+      model: "gpt-5.4",
+    });
+  });
+
+  it("selects another model as named", () => {
+    expect(pickedScheduledTaskModel(plain, instanceId, "gpt-5.5")).toEqual({
+      instanceId,
+      model: "gpt-5.5",
+    });
+  });
 });
