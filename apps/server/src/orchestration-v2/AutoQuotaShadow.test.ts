@@ -277,7 +277,7 @@ it.effect(
   "keeps the first pre-dispatch comparison and correlates actual run and workflow outcomes without storing identifying labels",
   () =>
     Effect.gen(function* () {
-      yield* runMigrations({ toMigrationInclusive: 132 });
+      yield* runMigrations();
       expect((yield* readQuotaShadowReport(0)).decision).toBe("collect-shadow");
       yield* runMigrations();
       const sql = yield* SqlClient.SqlClient;

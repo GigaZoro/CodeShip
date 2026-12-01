@@ -198,7 +198,9 @@ describe("runMigrations", () => {
         yield* sql`INSERT INTO auto_quota_shadow
         (request_key, project_key, work_class, mode, observed_ms, event_cursor, funding_evidence)
         VALUES ('existing', 'project', 'interactive', 'shadow', 5, 41, 'unknown')`;
-        assert.deepEqual(yield* runMigrations(), [[59, "AutoQuotaRequestTime"]]);
+        assert.deepEqual(yield* runMigrations({ toCodeShipMigrationInclusive: 59 }), [
+          [59, "AutoQuotaRequestTime"],
+        ]);
         assert.deepEqual((yield* codeShipHistory).slice(-24), [
           [36, "IncrementalEventStoreCompaction"],
           [37, "UsageStopReplay"],
@@ -232,6 +234,7 @@ describe("runMigrations", () => {
         assert.deepEqual(yield* sql`SELECT request_key, requested_ms FROM auto_quota_shadow`, [
           { request_key: "existing", requested_ms: null },
         ]);
+        assert.deepEqual(yield* runMigrations(), [[60, "WorkflowParticipantIndexJsonValid"]]);
         assert.deepEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

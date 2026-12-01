@@ -152,7 +152,7 @@ it.effect(
   "prices declared future roles on this project and consumes an accepted seat only once",
   () =>
     Effect.gen(function* () {
-      yield* runMigrations({ toMigrationInclusive: 132 });
+      yield* runMigrations();
       const sql = yield* SqlClient.SqlClient;
       yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
       VALUES ('thread','local','test','a','full-access','default','today','today','{}')`;
@@ -370,7 +370,7 @@ it.effect(
   "reassigns only the unstarted local workflow task within its destination project and accepted constraints",
   () =>
     Effect.gen(function* () {
-      yield* runMigrations({ toMigrationInclusive: 132 });
+      yield* runMigrations();
       const sql = yield* SqlClient.SqlClient;
       const child = ThreadId.make("child");
       const parent = ThreadId.make("parent");
@@ -507,7 +507,7 @@ const selectAccount = (
 it.effect("respects explicit native effort and uses the funded catalog model that can run", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(now);
-    yield* runMigrations({ toMigrationInclusive: 132 });
+    yield* runMigrations();
     const select = (...args: Parameters<typeof selectAccount>) =>
       selectAccount(...args).pipe(
         Effect.map((choice) => (choice.kind === "selected" ? choice.decision.selection : null)),
@@ -606,7 +606,7 @@ it.effect.each([false, true])(
   (sharedPool) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(now);
-      yield* runMigrations({ toMigrationInclusive: 132 });
+      yield* runMigrations();
       const sql = yield* SqlClient.SqlClient;
       const generic = provider("custom");
       const models = ["z-default", "a-spare"].map((slug) => ({
@@ -689,7 +689,7 @@ it.effect.each(["profile", "generation"] as const)(
   "binds an unpooled admission to its private %s after a restart",
   (identity) =>
     Effect.gen(function* () {
-      yield* runMigrations({ toMigrationInclusive: 132 });
+      yield* runMigrations();
       const destination = (label: string) => {
         const { usageLimits: _limits, ...base } = provider("adapter");
         const account = {
@@ -742,7 +742,7 @@ it.effect.each(["profile", "generation"] as const)(
 
 it.effect("routes around an excluded vendor family and falls back when no other has room", () =>
   Effect.gen(function* () {
-    yield* runMigrations({ toMigrationInclusive: 132 });
+    yield* runMigrations();
     const pick = (excludeVendorFamily: string | string[]) =>
       chooseQuotaDestination(context, "scheduled", {
         routingConstraints: { excludeVendorFamily },
@@ -762,7 +762,7 @@ it.effect("routes around an excluded vendor family and falls back when no other 
 
 it.effect("rotates a burst on committed decisions before any native turn starts", () =>
   Effect.gen(function* () {
-    yield* runMigrations({ toMigrationInclusive: 132 });
+    yield* runMigrations();
     const sql = yield* SqlClient.SqlClient;
     yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
       VALUES ('thread','local','test','a','full-access','default','today','today','{}')`;

@@ -21,7 +21,8 @@ const assignmentProfile = Schema.Struct({
 const decodeAssignment = Schema.decodeEffect(Schema.fromJsonString(assignmentProfile));
 const decodeRounds = Schema.decodeEffect(Schema.fromJsonString(ProviderWorkflowRounds));
 
-/** One statement observes the same committed child assignments and completion deliveries after a restart. */
+/** One statement observes the same committed child assignments and completion deliveries after a restart.
+ * Its participant terms repeat migration 60's guarded index expressions exactly. */
 export const readAcceptedQuotaWorkflows = Effect.fn("AutoWorkflowDemand.readAccepted")(function* (
   projectId?: ProjectId,
   declarationTaskId?: NodeId,
@@ -41,16 +42,16 @@ export const readAcceptedQuotaWorkflows = Effect.fn("AutoWorkflowDemand.readAcce
     status: string;
   }>`
     WITH active AS (
-      SELECT DISTINCT s.thread_id, COALESCE(json_extract(s.payload_json, '$.workflowParticipation.declaredBy'), s.subagent_id) AS owner
+      SELECT DISTINCT s.thread_id, COALESCE(CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json, '$.workflowParticipation.declaredBy') END, s.subagent_id) AS owner
       FROM orchestration_v2_projection_subagents s
       JOIN orchestration_v2_projection_threads t ON t.thread_id = s.thread_id
       LEFT JOIN orchestration_v2_projection_runs parent ON parent.run_id = s.run_id
       LEFT JOIN orchestration_v2_projection_runs observer ON observer.run_id = COALESCE(
         json_extract(s.payload_json, '$.completionDelivery.observedByRunId'),
         json_extract(s.payload_json, '$.terminalResultObservation.runId'))
-      WHERE json_type(s.payload_json, '$.workflowParticipation') = 'object'
+      WHERE CASE WHEN json_valid(s.payload_json) THEN json_type(s.payload_json, '$.workflowParticipation') END = 'object'
         AND (${projectId === undefined ? sql`TRUE` : sql`t.project_id = ${projectId}`}
-          OR COALESCE(json_extract(s.payload_json, '$.workflowParticipation.declaredBy'), s.subagent_id) = ${declarationTaskId ?? null})
+          OR COALESCE(CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json, '$.workflowParticipation.declaredBy') END, s.subagent_id) = ${declarationTaskId ?? null})
         AND t.archived_at IS NULL AND t.deleted_at IS NULL
         AND (s.status IN ('idle','pending','running','waiting')
           OR parent.status IN ('queued','preparing','starting','running','waiting')
@@ -71,9 +72,9 @@ export const readAcceptedQuotaWorkflows = Effect.fn("AutoWorkflowDemand.readAcce
     JOIN orchestration_v2_projection_threads t ON t.thread_id = root.thread_id
     JOIN orchestration_v2_projection_runs owner_run ON owner_run.run_id = root.run_id
     JOIN orchestration_v2_projection_subagents s ON s.thread_id = active.thread_id
-      AND COALESCE(json_extract(s.payload_json, '$.workflowParticipation.declaredBy'), s.subagent_id) = active.owner
+      AND COALESCE(CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json, '$.workflowParticipation.declaredBy') END, s.subagent_id) = active.owner
     LEFT JOIN orchestration_v2_projection_threads child ON child.thread_id = s.child_thread_id
-    WHERE json_type(s.payload_json, '$.workflowParticipation') = 'object'
+    WHERE CASE WHEN json_valid(s.payload_json) THEN json_type(s.payload_json, '$.workflowParticipation') END = 'object'
       AND json_type(root.payload_json, '$.workflowParticipation.rounds') = 'array'
       AND owner_run.status NOT IN ('cancelled','rolled_back')
       AND COALESCE(json_extract(owner_run.payload_json, '$.delegatedCompletion.disposition'), 'open') != 'stopped'

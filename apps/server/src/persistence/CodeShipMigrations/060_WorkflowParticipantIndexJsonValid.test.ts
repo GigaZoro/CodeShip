@@ -1,0 +1,28 @@
+import { assert, it } from "@effect/vitest";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+
+import { readAcceptedQuotaWorkflows } from "../../orchestration-v2/AutoWorkflowDemand.ts";
+import { runMigrations } from "../Migrations.ts";
+
+const BROKEN = "{broken";
+
+it.effect("keeps a malformed subagent payload writable and workflow demand readable", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* runMigrations();
+    yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('thread','project','example','custom','full-access','default','today','today','{}')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+      VALUES ('parent','thread',1,'custom','running','today','{}')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,parent_node_id,provider,driver,origin,status,updated_at,completion_delivery_state,payload_json)
+      VALUES ('broken','thread','parent','node','custom','custom','app_owned','running','today','pending',${BROKEN})`;
+
+    assert.deepStrictEqual(
+      yield* sql`SELECT payload_json FROM orchestration_v2_projection_subagents`,
+      [{ payload_json: BROKEN }],
+    );
+    assert.deepStrictEqual(yield* readAcceptedQuotaWorkflows(), []);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);

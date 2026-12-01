@@ -7,7 +7,7 @@ import { readAcceptedQuotaWorkflows } from "./AutoWorkflowDemand.ts";
 
 it.effect("recovers outstanding seats across upgrade, failed tries and result delivery", () =>
   Effect.gen(function* () {
-    yield* runMigrations({ toMigrationInclusive: 131 });
+    yield* runMigrations({ toCodeShipMigrationInclusive: 56 });
     const sql = yield* SqlClient.SqlClient;
     yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
       VALUES ('thread','project','example','custom','full-access','default','today','today','{}')`;
@@ -28,12 +28,13 @@ it.effect("recovers outstanding seats across upgrade, failed tries and result de
         VALUES (${id},'thread','parent','node','custom','custom','app_owned',${status},'today',${delivery},
           ${JSON.stringify({ workflowParticipation: { participant, ...(declaration ? { rounds } : { declaredBy: "owner" }) } })})`;
     yield* member("owner", "author", "waiting", "pending", true);
-    yield* runMigrations({ toMigrationInclusive: 132 });
+    yield* runMigrations();
     const indexed = yield* sql<{
       detail: string;
     }>`EXPLAIN QUERY PLAN SELECT subagent_id FROM orchestration_v2_projection_subagents
-      WHERE thread_id = 'thread' AND json_type(payload_json, '$.workflowParticipation') = 'object'
-        AND COALESCE(json_extract(payload_json, '$.workflowParticipation.declaredBy'), subagent_id) = 'owner'`;
+      WHERE thread_id = 'thread'
+        AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.workflowParticipation') END = 'object'
+        AND COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.workflowParticipation.declaredBy') END, subagent_id) = 'owner'`;
     expect(indexed.some((r) => r.detail.includes("orchestration_v2_workflow_participants"))).toBe(
       true,
     );
