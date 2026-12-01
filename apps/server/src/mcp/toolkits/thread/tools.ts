@@ -54,7 +54,7 @@ const runningChildrenField = {
 
 const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
   description:
-    "Pin, snooze, settle, archive, mark unread, or move a thread to a sidebar folder. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. `move_to_folder` needs `folder`. Settling or archiving this thread applies at turn end. A failed turn or queued message leaves it active. Settle, or say it can settle, only when everything requested is done; filed or scheduled work is not. Work `t3_worktree_status` counts as unmerged is not done unless the user asked for it elsewhere. Running child chats keep running and are listed in `runningChildren`; stop unwanted ones by calling `t3_thread_interrupt` with their `threadId` and `stop: true`.",
+    "Pin, snooze, settle, archive, mark unread, or move a thread to a sidebar folder. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. `move_to_folder` needs `folder`. Settling or archiving this thread applies at turn end. A failed turn or queued message leaves it active. Settle, or say it can settle, when this chat's own requested work is done and nothing it started is still running. Work `t3_worktree_status` counts as unmerged is not done unless the user asked for it elsewhere. Work only another owner can finish now (a filed item an automation takes, another chat) does not keep this chat open: name each as pending with its link, never as done. Running child chats keep running and are listed in `runningChildren`; stop unwanted ones by calling `t3_thread_interrupt` with their `threadId` and `stop: true`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
