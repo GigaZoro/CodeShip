@@ -1,4 +1,5 @@
 import { threadPreferenceLabels } from "@t3tools/client-runtime/thread-preferences";
+import { IdentityRail } from "../IdentityRail";
 import type { ThreadColor } from "@t3tools/contracts";
 import {
   failedHoldingWorkLabel,
@@ -1984,6 +1985,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               />
             }
           >
+            <IdentityRail
+              environmentId={thread.environmentId}
+              project={props.project}
+              placement="row"
+            />
             {/* `contents` keeps one-line rows a single flex row. */}
             <div className={multiline ? "flex h-6 min-w-0 items-center gap-2.5" : "contents"}>
               {childDisclosure}
@@ -2201,6 +2207,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             />
           }
         >
+          <IdentityRail
+            environmentId={thread.environmentId}
+            project={props.project}
+            placement="row"
+          />
           {accessibleTitle}
           <div
             className={cn(

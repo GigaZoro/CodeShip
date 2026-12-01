@@ -1,4 +1,5 @@
 import { useQueuedMessagesBanner } from "./chat/useQueuedMessagesBanner";
+import { IdentityRail } from "./IdentityRail";
 import { t } from "~/i18n";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
@@ -3633,6 +3634,11 @@ export default function ChatView(props: ChatViewProps) {
               COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
             )}
           >
+            <IdentityRail
+              environmentId={activeThread.environmentId}
+              project={activeProject ?? null}
+              placement="header"
+            />
             {isElectron && rightPanelControlsAtRoot ? (
               <span
                 aria-hidden

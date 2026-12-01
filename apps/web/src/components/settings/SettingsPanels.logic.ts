@@ -370,6 +370,10 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/appearance", msg("Effort display"), ["effortDisplay"]),
   restorable("/settings/chat", msg("Render math"), ["mathRenderingEnabled"]),
   restorable("/settings/chat", msg("Fold finished work"), ["foldFinishedWork"]),
+  restorable("/settings/appearance", msg("Identity rail"), [
+    "identityRail",
+    "machineAccentOverrides",
+  ]),
   restorable("/settings/appearance", msg("Motion"), ["motionLevel", "pauseContinuousIndicators"]),
   restorable("/settings/appearance", msg("Environment identification"), [
     "environmentIdentificationMode",

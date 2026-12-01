@@ -2,11 +2,12 @@ import type { EnvironmentId } from "@t3tools/contracts";
 
 /**
  * Badge backgrounds, each at least 4.5:1 against white text and at least 35° of hue from the
- * next, with one neutral, so two machines on screen never share a look-alike colour.
+ * next, with one neutral, so two machines on screen never share a look-alike colour. Red and
+ * amber stay out because status uses them.
  */
 export const MACHINE_ACCENT_COLORS = [
-  "#b91c1c",
-  "#a16207",
+  "#be185d",
+  "#13861d",
   "#4d7c0f",
   "#047857",
   "#0369a1",
@@ -14,6 +15,18 @@ export const MACHINE_ACCENT_COLORS = [
   "#86198f",
   "#475569",
 ] as const;
+
+/** The light-appearance rail is the badge colour itself; dark backgrounds need these lighter tones. */
+export const MACHINE_ACCENT_DARK_RAIL_COLORS = {
+  "#be185d": "#f472b6",
+  "#13861d": "#52e05e",
+  "#4d7c0f": "#a3e635",
+  "#047857": "#34d399",
+  "#0369a1": "#38bdf8",
+  "#4338ca": "#818cf8",
+  "#86198f": "#e879f9",
+  "#475569": "#94a3b8",
+} as const satisfies Record<(typeof MACHINE_ACCENT_COLORS)[number], string>;
 
 export interface MachineAccent {
   readonly color: (typeof MACHINE_ACCENT_COLORS)[number];
@@ -44,6 +57,15 @@ function twoLetterInitial(label: string): string {
   if (first === undefined) return "?";
   const second = words[1]?.[0] ?? [...first][1] ?? "";
   return `${[...first][0]}${second}`.toLocaleUpperCase();
+}
+
+/** A stored override wins when it names one of the accent colours; anything else is ignored. */
+export function applyMachineAccentOverride(
+  accent: MachineAccent,
+  override: string | undefined,
+): MachineAccent {
+  const color = MACHINE_ACCENT_COLORS.find((candidate) => candidate === override);
+  return color === undefined ? accent : { ...accent, color };
 }
 
 /**

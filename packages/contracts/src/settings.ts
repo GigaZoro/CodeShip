@@ -212,6 +212,14 @@ export const MOTION_LEVEL_PANEL_DURATION_MS = {
 const motionLevelFromPanelDuration = (durationMs: number): MotionLevel =>
   durationMs <= 0 ? "off" : durationMs <= 200 ? "calm" : "expressive";
 
+/** Which identity a thin colour rail on sidebar rows and the chat header stands for. */
+export const IdentityRail = Schema.Literals(["off", "project", "machine"]);
+export type IdentityRail = typeof IdentityRail.Type;
+const DEFAULT_IDENTITY_RAIL: IdentityRail = "project";
+
+export const MachineAccentOverrides = Schema.Record(TrimmedNonEmptyString, Schema.String);
+export type MachineAccentOverrides = typeof MachineAccentOverrides.Type;
+
 export const MIN_INTERFACE_FONT_SIZE = 12;
 export const MAX_INTERFACE_FONT_SIZE = 20;
 export const InterfaceFontSize = Schema.Int.check(
@@ -424,6 +432,13 @@ export const ClientSettingsSchema = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_APPEARANCE_CONTRAST)),
   ),
   motionLevel: MotionLevel.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_MOTION_LEVEL))),
+  identityRail: IdentityRail.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_IDENTITY_RAIL)),
+  ),
+  /** Machine accent colours picked by hand, by environment id; an unknown value is ignored where it is read. */
+  machineAccentOverrides: MachineAccentOverrides.pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   /** Reduced motion in the OS pauses them as well, whatever this says. */
   pauseContinuousIndicators: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   browserDefaultViewport: PreviewViewportSetting.pipe(
@@ -2269,6 +2284,8 @@ export const ClientSettingsPatch = Schema.Struct({
   loadBalancingWeights: Schema.optionalKey(LoadBalancingWeights),
   appearanceContrast: Schema.optionalKey(AppearanceContrast),
   motionLevel: Schema.optionalKey(MotionLevel),
+  identityRail: Schema.optionalKey(IdentityRail),
+  machineAccentOverrides: Schema.optionalKey(MachineAccentOverrides),
   pauseContinuousIndicators: Schema.optionalKey(Schema.Boolean),
   browserDefaultViewport: Schema.optionalKey(PreviewViewportSetting),
   browserDefaultZoomFactor: Schema.optionalKey(PreviewZoomFactor),

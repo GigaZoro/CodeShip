@@ -7,6 +7,7 @@ import {
   type EffortDisplay,
   type InterfaceDensity,
   type MotionLevel,
+  type IdentityRail,
   type StatusColors,
   type EnvironmentIdentificationMode,
   MAX_APPEARANCE_CONTRAST,
@@ -43,6 +44,7 @@ import { AdvancedSettings } from "./AdvancedSettings";
 import { PanelAnimationsPreview } from "./PanelAnimationsPreview";
 import { AccentColorPicker } from "./AccentColorPicker";
 import { CalmPresetRow } from "./CalmPresetRow";
+import { MachineRailColorRows } from "./MachineRailColorRows";
 import { TypographySection } from "./TypographySettings";
 
 const ENVIRONMENT_IDENTIFICATION_LABELS: Record<EnvironmentIdentificationMode, Message> = {
@@ -104,6 +106,14 @@ const MOTION_LEVEL_LABELS: Record<MotionLevel, Message> = {
 };
 const isMotionLevel = (value: unknown): value is MotionLevel =>
   typeof value === "string" && Object.hasOwn(MOTION_LEVEL_LABELS, value);
+
+const IDENTITY_RAIL_LABELS: Record<IdentityRail, Message> = {
+  off: msg("Off"),
+  project: msg("Project"),
+  machine: msg("Machine"),
+};
+const isIdentityRail = (value: unknown): value is IdentityRail =>
+  typeof value === "string" && Object.hasOwn(IDENTITY_RAIL_LABELS, value);
 
 const EFFORT_DISPLAY_LABELS: Record<EffortDisplay, Message> = {
   label: msg("Word"),
@@ -441,6 +451,40 @@ export function AppearanceSettingsPanel() {
             </div>
           }
         />
+        <SettingsRow
+          {...searchableSetting("identity-rail")}
+          description={t(
+            "A thin colored line on sidebar rows and under the chat header that shows which project or machine a chat belongs to. The label or badge stays alongside it.",
+          )}
+          resetAction={
+            settings.identityRail !== DEFAULT_UNIFIED_SETTINGS.identityRail ? (
+              <SettingResetButton
+                label={t("identity rail")}
+                onClick={() =>
+                  updateSettings({ identityRail: DEFAULT_UNIFIED_SETTINGS.identityRail })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Select
+              value={settings.identityRail}
+              onValueChange={(value) => {
+                if (isIdentityRail(value)) updateSettings({ identityRail: value });
+              }}
+            >
+              <SelectTrigger size="sm" className="w-full sm:w-40" aria-label={t("Identity rail")}>
+                <SelectValue>{t(IDENTITY_RAIL_LABELS[settings.identityRail])}</SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="end" alignItemWithTrigger={false}>
+                <SelectItem value="off">{t("Off")}</SelectItem>
+                <SelectItem value="project">{t("Project (default)")}</SelectItem>
+                <SelectItem value="machine">{t("Machine")}</SelectItem>
+              </SelectPopup>
+            </Select>
+          }
+        />
+        {settings.identityRail === "machine" ? <MachineRailColorRows /> : null}
         <SettingsRow
           {...searchableSetting("motion")}
           description={t(

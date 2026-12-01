@@ -47,6 +47,7 @@ export const DEVICE_SETTINGS_PROFILE_KEYS = [
   "glassOpacity",
   "appearanceContrast",
   "motionLevel",
+  "identityRail",
   "pauseContinuousIndicators",
   "timestampFormat",
   "language",

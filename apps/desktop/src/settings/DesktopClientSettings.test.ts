@@ -52,6 +52,8 @@ const clientSettings: ClientSettings = {
   glassOpacity: 80,
   onboardingCompletedAt: null,
   motionLevel: "off",
+  identityRail: "machine",
+  machineAccentOverrides: { "environment-1": "#0369a1" },
   pauseContinuousIndicators: false,
   proactivePanelsEnabled: true,
   showSkillsInSlashMenu: false,

@@ -1,4 +1,4 @@
-import { PROJECT_ICON_COLORS } from "./projectIconColors";
+import { IDENTITY_RAIL_COLORS } from "./projectIconColors";
 import type { ProjectIconColor } from "@t3tools/contracts";
 
 export interface ProjectIdentity {
@@ -24,13 +24,14 @@ function projectMonogram(projectName: string): string {
   return Array.from(`${first}${second}`.toUpperCase()).slice(0, 2).join("");
 }
 
+// Automatic colours come from the rail hues, so a project's icon and identity rail always match.
 function projectColor(projectName: string): ProjectIconColor {
   const seed = normalizeProjectName(projectName).toLocaleLowerCase("en-US") || "project";
   let index = 0;
   for (const glyph of seed) {
-    index = (index * 31 + (glyph.codePointAt(0) ?? 0)) % PROJECT_ICON_COLORS.length;
+    index = (index * 31 + (glyph.codePointAt(0) ?? 0)) % IDENTITY_RAIL_COLORS.length;
   }
-  return PROJECT_ICON_COLORS[index]?.value ?? "blue";
+  return IDENTITY_RAIL_COLORS[index]?.value ?? "blue";
 }
 
 export function deriveProjectIdentity(projectName: string): ProjectIdentity {

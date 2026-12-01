@@ -415,6 +415,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["collapse fold tool calls rows worked for turn summary hide noise"],
   },
   {
+    id: "identity-rail",
+    title: msg("Identity rail"),
+    to: "/settings/appearance",
+    searchTerms: ["color line stripe project machine hairline sidebar header wrong chat"],
+  },
+  {
     id: "motion",
     title: msg("Motion"),
     to: "/settings/appearance",

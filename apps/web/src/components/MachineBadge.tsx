@@ -1,10 +1,8 @@
-import { useAtomValue } from "@effect/atom-react";
-import { machineAccent } from "@t3tools/client-runtime/connection";
 import type { EnvironmentId } from "@t3tools/contracts";
 
 import { useNowMinute } from "../hooks/useNowMinute";
 import { cn } from "../lib/utils";
-import { environmentPresentations } from "../state/presentation";
+import { useMachineAccent } from "../hooks/useMachineAccent";
 import { formatRelativeTimeLabel } from "../timestampFormat";
 import { t } from "~/i18n";
 
@@ -14,9 +12,7 @@ export function MachineBadge(props: {
   label: string;
   className?: string;
 }) {
-  const accent =
-    useAtomValue(environmentPresentations.machineAccentsAtom).get(props.environmentId) ??
-    machineAccent(props.environmentId, props.label);
+  const accent = useMachineAccent(props.environmentId, props.label);
   return (
     <span
       aria-hidden
