@@ -695,6 +695,35 @@ export function dispatchProviderTurn(
   ) {
     return send({ ...input, admitUnbufferedTurn: admission });
   }
+  return sendAdmitted(admission, input, send);
+}
+
+/** A native resume sends no message, but the provider still works on the run, so it is admitted
+ * like a prompt: the confirmed execution profile and Auto payer are checked before it is sent. */
+export function dispatchProviderResume(
+  runtime: ProviderAdapterV2SessionRuntime,
+  input: ProviderAdapterV2ResumeTurnInput,
+): Effect.Effect<void, ProviderAdapterV2Error> {
+  const resume = runtime.resumeTurn;
+  if (!resume)
+    return Effect.fail(
+      executionProfileRefusal(
+        runtime.driver,
+        input,
+        new ProviderResumeUnsupportedError({
+          driver: runtime.driver,
+          providerThreadId: input.providerThread.id,
+        }),
+      ),
+    );
+  return sendAdmitted(verifyProviderPrompt(runtime, input), input, resume);
+}
+
+function sendAdmitted<Input extends AdmittedTurnInput>(
+  admission: Effect.Effect<ProviderWorkspaceFundingAccount | null, ProviderAdapterTurnStartError>,
+  input: Input,
+  send: (input: Input) => Effect.Effect<void, ProviderAdapterV2Error>,
+) {
   return admission.pipe(
     Effect.flatMap((account) =>
       send(account === null ? input : { ...input, workspaceFundingAccount: account }),
@@ -702,10 +731,18 @@ export function dispatchProviderTurn(
   );
 }
 
-function verifyProviderPrompt(
-  runtime: ProviderAdapterV2SessionRuntime,
-  input: ProviderAdapterV2TurnInput,
-) {
+type AdmittedTurnInput = Pick<
+  ProviderAdapterV2TurnInput,
+  | "expectedExecutionProfile"
+  | "modelSelection"
+  | "providerThread"
+  | "runId"
+  | "threadId"
+  | "verifyAutoFunding"
+  | "workspaceFundingAccount"
+>;
+
+function verifyProviderPrompt(runtime: ProviderAdapterV2SessionRuntime, input: AdmittedTurnInput) {
   const expected = input.expectedExecutionProfile;
   const selection = input.modelSelection;
   if (

@@ -3587,7 +3587,7 @@ export const layerWithOptions = (
             : {
                 resumeTurn: (input: ProviderAdapter.ProviderAdapterV2ResumeTurnInput) =>
                   busyTurn(input, () =>
-                    runtime.resumeTurn!(input).pipe(
+                    ProviderAdapter.dispatchProviderResume(runtime, input).pipe(
                       turnMetrics("resume", input.modelSelection.model),
                     ),
                   ),

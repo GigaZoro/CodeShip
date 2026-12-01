@@ -2762,6 +2762,76 @@ it.effect.each([
   ({ start }) => idleReleaseAroundRun(start),
 );
 
+it.effect(
+  "ProviderSessionManagerV2 refuses a native resume whose Auto funding fails, before the prompt",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const resumeCalls = yield* Ref.make(0);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-resume-funding");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: `native-${threadId}`,
+        });
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        const resume = {
+          appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+          threadId,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+          rootNodeId: idAllocator.derive.rootNode({ runId }),
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+          messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+        };
+
+        const refused = yield* Effect.flip(
+          runtime.resumeTurn!({
+            ...resume,
+            verifyAutoFunding: Effect.fail(
+              ProviderAdapter.executionProfileRefusal(CODEX_DRIVER, resume, "payer changed"),
+            ),
+          }),
+        );
+
+        assert.include(refused, { _tag: "ProviderAdapterTurnStartError", beforePrompt: true });
+        assert.strictEqual(yield* Ref.get(resumeCalls), 0);
+        // A resume with nothing to verify still reaches the provider.
+        yield* runtime.resumeTurn!(resume);
+        assert.strictEqual(yield* Ref.get(resumeCalls), 1);
+      }).pipe(
+        Effect.provide(
+          layerTest({ state, startTurn: Ref.update(resumeCalls, (calls) => calls + 1) }),
+        ),
+      );
+    }),
+);
+
 it.effect.each(["session metadata", "session status changes", "provider work"] as const)(
   "ProviderSessionManagerV2 expires idle sessions according to %s",
   (activity) =>
