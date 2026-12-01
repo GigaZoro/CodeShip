@@ -1,13 +1,12 @@
-import {
-  ATTACHMENT_UPLOAD_URL_TTL_MS,
-  MessageId,
-  OrchestratorMcpFailure,
-} from "@t3tools/contracts";
+import { ATTACHMENT_UPLOAD_URL_TTL_MS } from "@t3tools/contracts/assets";
+import { MessageId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as Upload from "../../../assets/AttachmentUpload.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
+import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { newCommandId, readThread, unavailable } from "../../threadAccess.ts";
 import { withResolvedAttachments } from "./references.ts";
@@ -22,7 +21,10 @@ const uploadOwner = McpInvocationContext.McpInvocationContext.pipe(
 
 export const layer = McpToolAccess.toLayer(
   AttachmentToolkit,
-  Effect.sync(() => {
+  Effect.gen(function* () {
+    const admission = yield* Effect.serviceOption(
+      RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+    );
     const uploadOwners = new Map<string, { readonly owner: string; readonly issuedAt: number }>();
     return {
       // A pending upload belongs to its caller until a send claims it, so
@@ -61,7 +63,7 @@ export const layer = McpToolAccess.toLayer(
         (input) => [input.threadId],
         (input) =>
           Effect.gen(function* () {
-            const context = yield* readThread(input.threadId, ["messages"]);
+            const context = yield* readThread(input.threadId, ["messages", "runs"]);
             const { caller, projection } = context;
             if (projection.thread.archivedAt !== null)
               return yield* new OrchestratorMcpFailure({
@@ -70,7 +72,7 @@ export const layer = McpToolAccess.toLayer(
               });
             const commandId = yield* newCommandId();
             const messageId = MessageId.make(commandId);
-            const result = yield* withResolvedAttachments(
+            const send = withResolvedAttachments(
               {
                 requested: input.attachments,
                 owned: projection.messages.flatMap((message) => message.attachments),
@@ -82,7 +84,16 @@ export const layer = McpToolAccess.toLayer(
                   threadId: projection.thread.id,
                   commandId,
                   messageId,
-                  ...(caller === undefined ? {} : { senderThreadId: caller.id }),
+                  ...(caller === undefined
+                    ? {
+                        demandId: McpInvocationContext.demandWithoutCaller(
+                          context.scope,
+                          "thread-send-attachments",
+                          projection.thread.id,
+                          messageId,
+                        ),
+                      }
+                    : { senderThreadId: caller.id }),
                   text: input.message ?? "",
                   attachments,
                   mode: "auto",
@@ -95,10 +106,28 @@ export const layer = McpToolAccess.toLayer(
                           code: "orchestration_error",
                           message: error.message,
                         })
-                      : unavailable(),
+                      : error._tag === "OrchestratorAutoRouteUnavailableError"
+                        ? new OrchestratorMcpFailure({
+                            code: "auto_mode_unavailable",
+                            message: error.detail,
+                          })
+                        : unavailable(),
                   ),
                 ),
             );
+            const result = RepoConcurrencyAdmission.wakesIdleImplementationThread({
+              target: projection,
+              senderThreadId: caller?.id,
+              linkedCaller: context.scope.client?.linked === true,
+              mode: "auto",
+            })
+              ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+                  admission,
+                  projectId: projection.thread.projectId,
+                  wakeThreadId: projection.thread.id,
+                  use: () => send,
+                })
+              : yield* send;
             return {
               threadId: projection.thread.id,
               messageId,

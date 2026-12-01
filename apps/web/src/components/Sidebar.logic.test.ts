@@ -9,8 +9,10 @@ import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import {
   capSidebarFolderThreads,
+  keepsSidebarFolderPreviewPlace,
   resolveSidebarSelectableThreads,
   partitionSidebarUserFolders,
+  sidebarNestedParentRowId,
   newThreadAsksForProject,
   deleteSelectedThreadEntries,
   getFallbackThreadIdAfterDelete,
@@ -29,6 +31,7 @@ import {
   sortInboxThreadsByReturn,
   resolveSidebarDropTarget,
   planSidebarThreadDrop,
+  sidebarDropOrders,
   resolveSidebarReorderableThreadKeys,
   sortPinnedThreadsForSidebar,
   sortProjectsByRecentActivity,
@@ -367,6 +370,16 @@ describe("resolveThreadStatusPill", () => {
     });
   });
 
+  it("shows Stalled in place of Working or Starting once the run stalls", () => {
+    for (const status of ["running", "starting"] as const) {
+      const thread = { ...baseThread, runtime: { ...baseThread.runtime, status } };
+      expect(resolveThreadStatusPill({ thread, stalled: true })).toMatchObject({
+        label: "Stalled",
+        pulse: false,
+      });
+    }
+  });
+
   it("shows waiting for an idle thread with pending background tasks", () => {
     expect(
       resolveThreadStatusPill({
@@ -384,8 +397,9 @@ describe("resolveThreadStatusPill", () => {
       }),
     ).toMatchObject({
       label: "Waiting",
-      colorClass: "text-sidebar-muted-foreground",
-      dotClass: "bg-sidebar-muted-foreground",
+      colorClass: "text-sidebar-muted-foreground calm:text-calm-quiet",
+      dotClass:
+        "bg-sidebar-muted-foreground calm:bg-transparent calm:ring-1 calm:ring-inset calm:ring-calm-quiet",
       pulse: false,
     });
   });
@@ -408,6 +422,34 @@ describe("resolveThreadStatusPill", () => {
         },
       }),
     ).toMatchObject({ label: "Limited" });
+  });
+
+  it("counts the held work, and shows it once a failed parent's failure was seen", () => {
+    const children = [
+      { taskId: "child-1", description: "Review", kind: "subagent" as const },
+      { taskId: "dev", description: "Dev server", kind: "command" as const },
+    ];
+    const failed = {
+      ...baseThread,
+      latestRun: { ...makeLatestRun(), status: "failed" as const },
+      pendingBackgroundTasks: children,
+      runtime: { ...baseThread.runtime, status: "failed" as const, activeRunId: null },
+    };
+    const seen = { ...failed, lastVisitedAt: "2026-03-09T10:06:00.000Z" };
+    const limitedSeen = {
+      ...seen,
+      runtime: { ...seen.runtime, lastErrorClass: "usage_limit" as const },
+    };
+    expect(
+      [failed, seen, limitedSeen].map((thread) => {
+        const pill = resolveThreadStatusPill({ thread });
+        return [pill?.label, pill?.waitingOn];
+      }),
+    ).toEqual([
+      ["Failed", undefined],
+      ["Waiting", 1],
+      ["Waiting", 1],
+    ]);
   });
 
   it("shows plan ready when a settled plan turn has a proposed plan ready for follow-up", () => {
@@ -459,6 +501,47 @@ describe("resolveThreadStatusPill", () => {
         },
       }),
     ).toMatchObject({ label: "Done", pulse: false });
+  });
+
+  it("gives each grey Calm pill its own dot shape, since Calm drops their colors and pulse", () => {
+    const settled = { ...baseThread.runtime, status: "completed" as const, activeRunId: null };
+    const pills = [
+      resolveThreadStatusPill({ thread: baseThread }),
+      resolveThreadStatusPill({
+        thread: {
+          ...baseThread,
+          runtime: settled,
+          pendingBackgroundTasks: [
+            { taskId: "bg-1", description: "Watch build", kind: "monitor", awaited: true },
+          ],
+        },
+      }),
+      resolveThreadStatusPill({
+        thread: {
+          ...baseThread,
+          hasActionableProposedPlan: true,
+          latestRun: makeLatestRun(),
+          runtime: settled,
+        },
+      }),
+      resolveThreadStatusPill({
+        thread: {
+          ...baseThread,
+          interactionMode: "default",
+          latestRun: makeLatestRun(),
+          lastVisitedAt: "2026-03-09T10:04:00.000Z",
+          runtime: settled,
+        },
+      }),
+    ];
+    const calmShapes = pills.map((pill) =>
+      (pill?.dotClass ?? "")
+        .split(" ")
+        .filter((name) => name.startsWith("calm:"))
+        .join(" "),
+    );
+    expect(pills.map((pill) => pill?.label)).toEqual(["Working", "Waiting", "Plan ready", "Done"]);
+    expect(new Set(calmShapes).size).toBe(pills.length);
   });
 
   it("shows failed, not completed, when the unseen run failed", () => {
@@ -1096,6 +1179,52 @@ describe("Working shelf (beta)", () => {
       },
     );
 
+    describe("with child chats nested under their parent", () => {
+      const nested: readonly SidebarListItem[] = [
+        marker("pinned-header"),
+        row("p1", "pinned"),
+        marker("pinned-divider"),
+        row("a1", "active"),
+        row("c1", "active"),
+        row("a2", "active"),
+      ];
+      const plan = (activeKey: string, activeSection: SidebarSection, overId: string) =>
+        planSidebarThreadDrop({
+          activeKey,
+          activeSection,
+          target: resolveSidebarDropTarget(nested, activeKey, overId)!,
+          pinnedOrder: ["p1"],
+          pinnedKeysById: new Map([["p1", "m"]]),
+          activeOrder: ["c1", "a1", "a2"],
+          activeKeysById: new Map([
+            ["c1", "c"],
+            ["a1", "f"],
+            ["a2", "t"],
+          ]),
+          topLevelKeys: new Set(["p1", "a1", "a2"]),
+        });
+
+      it.each([
+        ["a top-level row dropped between a parent and its child", "a2", "c1"],
+        ["a child dropped inside its own section", "c1", "a2"],
+      ] as const)("leaves the order alone for %s", (_, activeKey, overId) => {
+        expect(plan(activeKey, "active", overId)).toEqual({ kind: "none" });
+      });
+
+      it("orders top-level rows only, so a child keeps following its parent", () => {
+        const moved = plan("a2", "active", "a1");
+        expect(moved.kind === "move-active" && moved.order).toEqual(["a2", "a1"]);
+        expect(moved.kind === "move-active" && moved.assignments.map(({ id }) => id)).toEqual([
+          "a2",
+        ]);
+      });
+
+      it("still pins a child dragged out of its section", () => {
+        const pinned = plan("c1", "active", "p1");
+        expect(pinned.kind === "pin" && pinned.order).toEqual(["c1", "p1"]);
+      });
+    });
+
     it("arranges the rows it can write when another row's server cannot store an order", () => {
       const plan = planSidebarThreadDrop({
         activeKey: "a2",
@@ -1577,6 +1706,22 @@ describe("sidebarSectionsListThread", () => {
     expect(sidebarSectionsListThread(thread, { ...base, tagFilter: new Set(["bug"]) })).toBe(false);
   });
 
+  it("files a stalled run under Needs you rather than Working", () => {
+    const runId = RunId.make("run-stalled");
+    const stalled = {
+      ...shell({
+        status: "running",
+        latestRunId: runId,
+        activeRunId: runId,
+        createdBy: "agent",
+        updatedAt: DateTime.makeUnsafe("2026-06-20T11:50:05.000Z"),
+      }),
+      stalledAfterMs: 10 * 60_000,
+    };
+    expect(sidebarSectionsListThread(stalled, { ...base, statusFilter: "attention" })).toBe(true);
+    expect(sidebarSectionsListThread(stalled, { ...base, statusFilter: "working" })).toBe(false);
+  });
+
   it("reads a snooze wake from the epoch clock in every time zone", () => {
     const snoozed = shell({
       status: "completed",
@@ -1715,6 +1860,28 @@ describe("partitionSidebarUserFolders", () => {
         settled: [],
       }).folders,
     ).toEqual([]);
+  });
+
+  it("drops a saved or older-named folder with no listed thread when empty folders are not kept", () => {
+    const active = [thread("a1", "Family"), thread("a2")];
+    const result = partitionSidebarUserFolders({
+      saved: ["Machine care", "Family"],
+      older: ["Review loop"],
+      active,
+      folderActive: active,
+      settled: [thread("s1", "Settled family")],
+      keepEmpty: false,
+    });
+    expect(
+      result.folders.map((folder) => [
+        folder.entry.name,
+        folder.threads.length,
+        folder.settled.length,
+      ]),
+    ).toEqual([
+      ["Family", 1, 0],
+      ["Settled family", 0, 1],
+    ]);
   });
 
   it("lists no folder for a thread outside Active and Settled", () => {
@@ -1908,6 +2075,22 @@ describe("capSidebarFolderThreads", () => {
     });
     expect(capSidebarFolderThreads(ids, 1, keep, 4)).toEqual({ visible: ids, overflow: [] });
   });
+
+  it("counts a parent and the chats under it as one row, and pages in chats", () => {
+    // "a1" and "c1" sit under "a", "d1" under "d"; each family moves as one row.
+    const ids = ["a", "a1", "c1", "b", "c", "d", "d1", "e"];
+    const familyOf = (id: string) => (id === "a1" || id === "c1" ? "a" : id === "d1" ? "d" : id);
+    const keep = (id: string) => id === "d1";
+
+    expect(capSidebarFolderThreads(ids, 2, keep, undefined, familyOf)).toEqual({
+      visible: ["a", "a1", "c1", "b", "d", "d1"],
+      overflow: ["c", "e"],
+    });
+    expect(capSidebarFolderThreads(ids, 1, () => false, 4, familyOf)).toEqual({
+      visible: ["a", "a1", "c1", "b"],
+      overflow: ["c", "d", "d1", "e"],
+    });
+  });
 });
 
 describe("resolveSidebarFolderDot", () => {
@@ -1944,6 +2127,17 @@ describe("resolveSidebarFolderDot", () => {
     expect(resolveSidebarFolderDot([idle, working])).toBe("working");
     expect(resolveSidebarFolderDot([working, unread])).toBe("unread");
     expect(resolveSidebarFolderDot([unread, limited])).toBe("attention");
+    // Past a folder's preview, an unread completion folds; work that needs the user stays.
+    expect(keepsSidebarFolderPreviewPlace(unread)).toBe(false);
+    expect(keepsSidebarFolderPreviewPlace(idle)).toBe(false);
+    expect(keepsSidebarFolderPreviewPlace(limited)).toBe(true);
+    expect(keepsSidebarFolderPreviewPlace(working)).toBe(true);
+    expect(
+      keepsSidebarFolderPreviewPlace({
+        ...unread,
+        latestRun: { ...makeLatestRun(), status: "failed" as const },
+      }),
+    ).toBe(true);
   });
 });
 
@@ -1955,5 +2149,46 @@ describe("newThreadAsksForProject", () => {
     expect(newThreadAsksForProject(ungrouped, 1, 3)).toBe(false);
     expect(newThreadAsksForProject(ungrouped, 0, 0)).toBe(false);
     expect(newThreadAsksForProject({ project: true, machine: false }, 2, 2)).toBe(false);
+  });
+});
+
+describe("sidebarNestedParentRowId", () => {
+  const copies = new Set(["parent-in-folder"]);
+  it.each([
+    {
+      name: "a Working row under a parent copied from a folder",
+      parent: "parent-in-folder",
+      working: true,
+      expected: "copy:parent-in-folder",
+    },
+    {
+      name: "a Working row under a parent only on the shelf",
+      parent: "shelf-parent",
+      working: true,
+      expected: "shelf-parent",
+    },
+    {
+      name: "a folder row under its parent",
+      parent: "parent-in-folder",
+      working: false,
+      expected: "parent-in-folder",
+    },
+  ])("$name", ({ parent, working, expected }) => {
+    expect(sidebarNestedParentRowId(parent, working, copies)).toBe(expected);
+  });
+});
+
+describe("sidebarDropOrders", () => {
+  it("keeps a child whose parent is in another list top-level, and its key in the order", () => {
+    const chat = (key: string, parent: string | null = null) => ({ key, parent });
+    const keyOf = (thread: { key: string }) => thread.key;
+    const orders = sidebarDropOrders(
+      [chat("p1")],
+      [chat("c1", "f1"), chat("a1"), chat("a2", "a1")],
+      { keyOf, parentKeyOf: (thread) => thread.parent },
+      keyOf,
+    );
+    expect(orders.activeKeys).toEqual(["c1", "a1", "a2"]);
+    expect([...orders.topLevelKeys!].toSorted()).toEqual(["a1", "c1", "p1"]);
   });
 });

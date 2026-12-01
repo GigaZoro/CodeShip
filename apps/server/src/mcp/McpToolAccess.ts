@@ -1,12 +1,12 @@
 import {
   type EnvironmentId,
-  type OrchestrationV2LinkOrigin,
   OrchestratorMcpEnvironmentTarget,
-  OrchestratorMcpFailure,
-  type ProviderInteractionMode,
-  type RuntimeMode,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2LinkOrigin } from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -397,6 +397,12 @@ export class HandlersLayer<Tools extends Record<string, Tool.Any>, EX = never, R
 const checkedHandlers = <Handlers>(declarations: Declarations<Handlers>): Handlers =>
   Struct.map(declarations, checkedHandler);
 
+/** True while a handler runs for a call that named this environment as its `environmentId`. */
+export const NamedThisEnvironment = Context.Reference<boolean>(
+  "t3/mcp/McpToolAccess/NamedThisEnvironment",
+  { defaultValue: () => false },
+);
+
 /**
  * A tool runs in a linked environment when its parameters take this target
  * as `environmentId`. Other tools may name an environment for their own
@@ -502,12 +508,24 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const target = PeerForwarding.remoteTarget(scope, environmentId);
-        if (target === undefined) return yield* here(params);
+        if (target === undefined)
+          return yield* here(params).pipe(
+            Effect.provideService(NamedThisEnvironment, environmentId !== undefined),
+          );
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
-        // The peer trusts `delegatedFrom` from this link, so only RemoteDelegation sets it, never a caller.
-        const { delegatedFrom: _claimed, ...forwarded } = params as { delegatedFrom?: unknown };
+        // The peer trusts `delegatedFrom`, `delegatedRole` and `delegatedTaskRole` from this link, so only RemoteDelegation sets them, never a caller.
+        const {
+          delegatedFrom: _claimed,
+          delegatedRole: _claimedRole,
+          delegatedTaskRole: _claimedTaskRole,
+          ...forwarded
+        } = params as {
+          delegatedFrom?: unknown;
+          delegatedRole?: unknown;
+          delegatedTaskRole?: unknown;
+        };
         return yield* forwarding.value.call(scope, tool, target, { ...forwarded, environmentId });
       });
   }

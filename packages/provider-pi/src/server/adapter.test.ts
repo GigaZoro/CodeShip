@@ -3,23 +3,24 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CheckpointId,
-  ChatAttachmentId,
   EnvironmentId,
   NodeId,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
-  type ChatAttachment,
-  type ModelSelection,
+} from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId, type ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderThread,
   OrchestrationV2UserInputQuestion,
   type OrchestrationV2ProviderTurn,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -512,10 +513,12 @@ const startTurn = Effect.fnUntraced(function* (
   runOrdinal = 1,
   threadId = THREAD_ID,
   continuation = false,
+  expectedExecutionProfile?: ProviderAdapter.ProviderExecutionProfile,
 ) {
   const appThread = yield* makeAppThread(model, threadId);
   const runId = RunId.make(`run:${threadId}:${runOrdinal}`);
-  yield* runtime.startTurn({
+  yield* ProviderAdapter.dispatchProviderTurn(runtime, {
+    ...(expectedExecutionProfile === undefined ? {} : { expectedExecutionProfile }),
     appThread,
     threadId,
     runId,
@@ -1112,6 +1115,7 @@ describe("PiAdapterV2", () => {
         1,
         THREAD_ID,
         true,
+        { ...modelSelection("new-login"), options: [] },
       );
       const message = yield* takeEvent((event) => event.type === "message.updated");
       assert.equal(
@@ -1824,6 +1828,54 @@ describe("PiAdapterV2", () => {
         updated.type === "provider_thread.updated" && updated.providerThread.id === placeholder.id,
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["exact", "downgraded", "no-effort", "unsupported"] as const)(
+    "compares a generic automatic model selection with Pi RPC state: %s",
+    (mode) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime } = yield* openRuntime(fake);
+        const model = "xai/grok-4.6";
+        const profile = {
+          instanceId: PI_INSTANCE_ID,
+          model,
+          options: mode === "no-effort" ? [] : [{ id: "thinking", value: "high" }],
+        };
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: profile,
+          runtimePolicy,
+        });
+        fake.queueState({
+          model: { provider: "xai", id: "grok-4.6" },
+          thinkingLevel: mode === "downgraded" ? "low" : "high",
+        });
+        const { confirmsExecutionProfile, ...legacy } = runtime;
+        assert.isTrue(confirmsExecutionProfile);
+        const turn = startTurn(
+          mode === "unsupported" ? legacy : runtime,
+          providerThread,
+          model,
+          [],
+          "Hello",
+          profile,
+          1,
+          THREAD_ID,
+          false,
+          profile,
+        );
+        if (mode === "exact" || mode === "no-effort") {
+          yield* turn;
+          yield* fake.takeRequest("prompt");
+        } else {
+          assert.include(yield* Effect.flip(turn), {
+            _tag: "ProviderAdapterTurnStartError",
+            beforePrompt: true,
+          });
+          assert.isFalse(fake.allRequests().some((request) => request.type === "prompt"));
+        }
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("resets applied thinking when returning to Pi default", () =>

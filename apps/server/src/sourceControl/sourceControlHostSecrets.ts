@@ -1,10 +1,10 @@
+import type { SecretReference } from "@t3tools/contracts/secretReference";
+import { type ServerSettings, ThreadPageSettings } from "@t3tools/contracts/settings";
 import {
   isSecretReference,
   secretReferencesInSettings,
   secretSettingsFields,
-  type SecretReference,
-  type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settingsSecretValue";
 import type * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Effect from "effect/Effect";
 
@@ -91,10 +91,15 @@ export const resolveSourceControlHostSecrets = Effect.fn("SourceControlHost.reso
 /** Settings that cannot be read clear every cached secret, so a refresh never keeps a stale one. */
 export const invalidateSettingsSecrets = Effect.fn("SettingsSecrets.invalidate")(function* <E>(
   resolver: SecretResolver.SecretResolver["Service"],
-  settings: Effect.Effect<Pick<ServerSettings, "sourceControlHosts">, E>,
+  settings: Effect.Effect<Pick<ServerSettings, "sourceControlHosts" | "threadPage">, E>,
 ) {
   const references = yield* settings.pipe(
-    Effect.map((current) => collectSourceControlHostSecretReferences(current.sourceControlHosts)),
+    Effect.map((current) => [
+      ...collectSourceControlHostSecretReferences(current.sourceControlHosts),
+      ...secretReferencesInSettings(ThreadPageSettings, current.threadPage).map(
+        ({ reference }) => reference,
+      ),
+    ]),
     Effect.orElseSucceed(() => undefined),
   );
   yield* resolver.invalidate(references);

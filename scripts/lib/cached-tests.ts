@@ -15,13 +15,36 @@ const vitePlusTestDefaults = {
 };
 
 // On macOS file tracking replaces Bash and resolves PATH before applying a child's
-// working directory. These suites rely on native shells, job control, or exec lookup.
-const darwinNativeProcessTests = [
+// working directory. It also runs /bin/ls and other system tools as Vite+'s bundled
+// coreutils, which refuse BSD flags such as ls -O. These suites rely on native shells,
+// job control, exec lookup, or the BSD tools that check a released worktree's backup.
+export const darwinNativeProcessTests = [
+  "apps/server/src/cli/thread.test.ts",
   "apps/server/src/cli/triage.test.ts",
+  "apps/server/src/commandRunner/CommandRunner.test.ts",
+  "apps/server/src/git/GitManager.test.ts",
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAgentSdkQueryRunner.test.ts",
+  "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts",
   "apps/server/src/preview/PortScanner.test.ts",
   "apps/server/src/process/WorkerProcessSpawner.test.ts",
   "apps/server/src/project/ProjectSetupScriptRunner.test.ts",
+  "apps/server/src/server.test.ts",
+  "apps/server/src/storageCleanup.test.ts",
+  "apps/server/src/vcs/GitVcsDriverCore.worktrees.test.ts",
+  "apps/server/src/workspace/worktreeRelease.test.ts",
+  "apps/server/src/ws.test.ts",
+  "packages/provider-opencode/src/server/OpenCodeServerLedger.test.ts",
+  "packages/shared/src/processGroup.test.ts",
   "scripts/release-desktop-workflow.test.ts",
+];
+
+// On Linux Vite+'s fspy file tracker intercepts execvp and stops with ENOENT on a missing
+// shebang interpreter instead of continuing PATH search.
+const linuxNativeProcessTests = ["packages/shared/src/processGroup.test.ts"];
+
+/** Host-specific tests kept out of Vite+'s file tracker on macOS or Linux. */
+export const hostUncachedTests: ReadonlyArray<string> = [
+  ...new Set([...darwinNativeProcessTests, ...linuxNativeProcessTests]),
 ];
 
 export function missingVitePlusTestEnv() {
@@ -120,6 +143,12 @@ const changedTestEnv = "T3_CHECK_CHANGED_TEST_RUNTIME";
 const testInstallEnv = "T3_CHECK_CHANGED_TEST_INSTALL";
 const testWorkersEnv = "T3CODE_TEST_MAX_WORKERS";
 const checkoutEnv = "T3_CHECK_CHANGED_TEST_CHECKOUT";
+/**
+ * The commit a check runs at. No task's key holds it: a group's runner reads it through Vite+'s
+ * runner client, which adds it to that group's key, only when the group's tests read this checkout's
+ * Git state.
+ */
+export const CHECKOUT_HEAD_ENV = "T3_CHECK_CHANGED_TEST_HEAD";
 const searchPathEnv = "T3_CHECK_CHANGED_TEST_PATH";
 const workspaceRoot = NodePath.resolve(import.meta.dirname, "../..");
 // Tests run without the user's global Git config, as on CI. Git for Windows maps /dev/null too.
@@ -172,6 +201,9 @@ const testEnv = [
   "PATHEXT",
   "ProgramFiles",
   "ProgramFiles[(]x86[)]",
+  // Without it, Windows PowerShell takes about 20 seconds instead of a quarter of one to load a
+  // module (Add-Type, the CIM cmdlets), so tests that run PowerShell for worktrees or processes time out.
+  "PSModulePath",
   "ELECTRON_RUN_AS_NODE",
   "JB_INTERPRETER",
   "_JETBRAINS_TEST_RUNNER_RUN_SCOPE_TYPE",
@@ -182,6 +214,23 @@ const testEnv = [
   "COMPOSE_*",
   "PLAYWRIGHT_*",
   "VP_*",
+  // Transient per-invocation and shim-injected Vite+ runner metadata (for example,
+  // VP_PATH_INJECTED_TOOLS differs between `vp run` and direct `node` invocations) that does not
+  // affect test behavior. Actual PATH, Node runtime, and installed Vite+ version are already keyed
+  // via T3_CHECK_CHANGED_TEST_PATH, T3_CHECK_CHANGED_TEST_RUNTIME, and T3_CHECK_CHANGED_TEST_INSTALL.
+  "!VP_RUN",
+  "!VP_PATH_INJECTED_TOOLS",
+  "!VP_CLI_BIN",
+  "!VP_RAW_SUBCOMMAND",
+  "!VP_USER_AGENT",
+  "!VP_PACKAGE_NAME",
+  "!VP_RUN_IPC_NAME",
+  "!VP_RUN_NODE_CLIENT_PATH",
+  "!VP_RUN_CONCURRENCY_LIMIT",
+  "!VP_TOOL_RECURSION",
+  "!VP_SHIM_TOOL",
+  "!VP_EMIT_MILESTONES",
+  "!VP_RESOLVING_CONFIG_METADATA",
   "*_TOKEN",
   "LC_*",
   "NODE_ENV",
@@ -310,10 +359,12 @@ export function changedTestRequestEnv(
   workers: number,
   cache: string,
   checkout: string,
+  head: string,
   install = installFingerprint(),
 ) {
   return {
     [requestFile]: file,
+    [CHECKOUT_HEAD_ENV]: head,
     [changedTestEnv]: runtime,
     [testInstallEnv]: install,
     T3_CACHED_TESTS: "",
@@ -323,6 +374,18 @@ export function changedTestRequestEnv(
     VITE_CACHE_PATH: cache,
     ...testGitEnv,
   };
+}
+
+// check:changed's groups average this many files and hold at most twice as many. A changed input
+// reruns its whole group, while each group boots its own Vitest inside its server chain.
+export const CHANGED_TEST_GROUP_SIZE = 4;
+
+// Cap concurrent apps/server test chains so parallel Vitest processes do not contend on CPU or RAM.
+export const MAX_SERVER_CHAINS = 4;
+
+/** How many independent serial apps/server test chains fit in `slots`. */
+export function serverTestChainCount(slots: number): number {
+  return Math.max(1, Math.min(MAX_SERVER_CHAINS, Math.floor(slots / 2)));
 }
 
 // Windows cannot start a process whose command line passes 32,767 characters, and vp passes
@@ -417,62 +480,27 @@ export const nameKey = (name: string) =>
  * builds or tests the files in them. */
 export const isReferenceRepoPath = (file: string) => nameKey(file).startsWith(".repos/");
 
-export function cachedTestTasks(
-  raw: string | undefined,
-  root = workspaceRoot,
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Vite loads this before dependency installation; tests supply the platform directly.
-  platform: NodeJS.Platform = process.platform,
-): Record<string, CachedTestTask> {
-  const file = process.env[requestFile];
-  const changed = !raw && !!file;
-  if (changed) raw = NodeFS.readFileSync(file, "utf8");
-  if (!raw) return {};
-  const request: unknown = JSON.parse(raw);
-  if (
-    typeof request !== "object" ||
-    request === null ||
-    !("files" in request) ||
-    !Array.isArray(request.files) ||
-    !("groupSize" in request) ||
-    typeof request.groupSize !== "number" ||
-    !Number.isSafeInteger(request.groupSize) ||
-    request.groupSize < 1
-  ) {
-    throw new Error("Invalid cached test request");
-  }
-  const uncached = "uncached" in request ? request.uncached : [];
-  if (!Array.isArray(uncached) || !uncached.every((file) => typeof file === "string")) {
-    throw new Error("Invalid uncached test files");
-  }
-  const completed: unknown = changed && "completed" in request ? request.completed : [];
-  if (!Array.isArray(completed) || !completed.every((task) => typeof task === "string")) {
-    throw new Error("Invalid completed test tasks");
-  }
-  const skip = new Set(completed);
-  const files: Array<string> = [];
-  for (const file of request.files) {
-    if (
-      typeof file !== "string" ||
-      NodePath.isAbsolute(file) ||
-      file.split(/[\\/]/).includes("..") ||
-      !TEST_FILE.test(file)
-    ) {
-      throw new Error("Cached tests must be test files inside the checkout");
-    }
-    files.push(file);
-  }
-  refuseBackslashNames(files);
+function packageArgument(root: string, directory: string, file: string): string {
+  return quoteArgument("./" + relativeTestPath(directory, NodePath.join(root, file)));
+}
+
+function resolveTestPackages(
+  root: string,
+  files: ReadonlyArray<string>,
+  uncached: ReadonlyArray<string>,
+  platform: NodeJS.Platform,
+) {
   // The group runner takes only the files Vitest reports, which it spells as the disk does, so each
   // test, and each uncached test, goes by that spelling. A deleted test keeps its own.
   const resolve = testPathResolver(root);
   const onDisk = (file: string) => resolve(file) ?? file;
-  const hostUncached = platform === "darwin" ? darwinNativeProcessTests : [];
+  const hostUncached =
+    platform === "darwin"
+      ? darwinNativeProcessTests
+      : platform === "linux"
+        ? linuxNativeProcessTests
+        : [];
   const uncachedFiles = new Set([...hostUncached, ...uncached].map(onDisk));
-  const tasks: Record<string, CachedTestTask> = {};
-  const nodeCommand = [
-    ...missingVitePlusTestEnv().map(([name, value]) => `${name}=${quoteArgument(value)}`),
-    "node",
-  ].join(" ");
   const sorted = [...new Set(files.map(onDisk))].sort();
   const testScripts = new Map<string, string | undefined>();
   const testScript = (directory: string) => {
@@ -501,14 +529,284 @@ export function cachedTestTasks(
     // A package without a test script runs its tests in the enclosing package's suite.
     let directory = NodePath.dirname(NodePath.join(root, file));
     while (directory !== root && testScript(directory) === undefined) {
-      directory = NodePath.dirname(directory);
+      const parent = NodePath.dirname(directory);
+      if (parent === directory) {
+        directory = root;
+        break;
+      }
+      directory = parent;
     }
     const entries = packages.get(directory) ?? [];
     entries.push(file);
     packages.set(directory, entries);
   }
+  return { packages, testScript, uncachedFiles };
+}
+
+function groupPackageTestFiles(
+  root: string,
+  directory: string,
+  entries: ReadonlyArray<string>,
+  groupSize: number,
+  uncachedFiles: ReadonlySet<string>,
+): Array<Array<string>> {
+  const cacheable = entries.filter((file) => !uncachedFiles.has(file));
+  const groups: Array<Array<string>> = [];
+  let group: Array<string> = [];
+  let length = 0;
+  const close = () => {
+    groups.push(group);
+    group = [];
+    length = 0;
+  };
+  for (const file of cacheable) {
+    const characters = packageArgument(root, directory, file).length + 1;
+    if (group.length > 0 && length + characters > ARGUMENT_CHARACTERS) close();
+    group.push(file);
+    length += characters;
+    const hash = NodeCrypto.createHash("sha256").update(file).digest().readUInt32BE();
+    if (hash % groupSize === 0 || group.length === 2 * groupSize) close();
+  }
+  if (group.length > 0) groups.push(group);
+  groups.push(...entries.filter((file) => uncachedFiles.has(file)).map((file) => [file]));
+  return groups;
+}
+
+/**
+ * Count how many `apps/server` test groups `cachedTestTasks` will produce for `request`.
+ * Shares the exact package resolution and grouping logic so slot budgets match runnable groups.
+ */
+export function countServerTestGroups(
+  request: {
+    readonly files: ReadonlyArray<string>;
+    readonly groupSize: number;
+    readonly uncached?: ReadonlyArray<string>;
+  },
+  root = workspaceRoot,
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Vite loads this before dependency installation; tests supply the platform directly.
+  platform: NodeJS.Platform = process.platform,
+): number {
+  if (!Number.isSafeInteger(request.groupSize) || request.groupSize < 1) {
+    throw new Error("Invalid cached test request");
+  }
+  if (request.files.length === 0) return 0;
+  const normalizedRoot = NodePath.resolve(root);
+  const { packages, uncachedFiles } = resolveTestPackages(
+    normalizedRoot,
+    request.files,
+    request.uncached ?? [],
+    platform,
+  );
+  const serverDirectory = NodePath.join(normalizedRoot, "apps", "server");
+  const serverEntries = packages.get(serverDirectory);
+  if (!serverEntries || serverEntries.length === 0) return 0;
+  return groupPackageTestFiles(
+    normalizedRoot,
+    serverDirectory,
+    serverEntries,
+    request.groupSize,
+    uncachedFiles,
+  ).length;
+}
+
+// Median duration (ms) of an unrecorded apps/server test file, matching WeightedShardSequencer.
+const UNRECORDED_SERVER_FILE_WEIGHT_MS = 600;
+const SERVER_SHARD_WEIGHTS_RELATIVE = NodePath.join(
+  "apps",
+  "server",
+  "src",
+  "testUtils",
+  "shardWeights.json",
+);
+
+function loadServerTestWeightsMs(root: string): ReadonlyMap<string, number> {
+  const raw = unlessAbsent(() =>
+    NodeFS.readFileSync(NodePath.join(root, SERVER_SHARD_WEIGHTS_RELATIVE), "utf8"),
+  );
+  const weights = new Map<string, number>();
+  if (raw === undefined) return weights;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return weights;
+    for (const [file, seconds] of Object.entries(parsed)) {
+      if (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0) {
+        weights.set(file, Math.max(1, Math.round(seconds * 1_000)));
+      }
+    }
+  } catch {
+    return weights;
+  }
+  return weights;
+}
+
+// Workspaces whose unused exports `knip:check` reports.
+const KNIP_EXPORT_WORKSPACES = [
+  "apps/server",
+  "apps/desktop",
+  "apps/web",
+  "packages/client-runtime",
+  "packages/contracts",
+  "packages/effect-acp",
+  "packages/effect-codex-app-server",
+  "packages/shared",
+  "packages/ssh",
+  "packages/tailscale",
+  "packages/provider-core",
+  "packages/provider-acp",
+  "packages/provider-acp-registry",
+  "packages/provider-testing",
+  "packages/provider-pi",
+  "packages/provider-muse",
+  "packages/provider-opencode",
+  "packages/provider-cursor",
+  "packages/provider-fx",
+  "packages/provider-grok",
+  "packages/secret-provider-core",
+  "packages/secret-provider-definitions",
+  "packages/secret-provider-onepassword",
+  "packages/source-control-core",
+  "packages/source-control-definitions",
+  "packages/source-control-azure-devops",
+  "packages/source-control-bitbucket",
+  "packages/source-control-forgejo",
+  "packages/source-control-gitcafe",
+  "packages/source-control-github",
+  "packages/source-control-gitlab",
+  "packages/source-control-testing",
+];
+
+/**
+ * Whether knip may read ignore patterns Vite+ cannot fingerprint: `.git/info/exclude`, under `.git`
+ * which Vite+ skips, or, without a `.git` at the root, the `.gitignore` files above the workspace.
+ * knip caches only while this is false, and anything unreadable here counts as true.
+ */
+export function knipReadsUntrackedIgnores(root: string): boolean {
+  try {
+    const dotGit = NodePath.join(root, ".git");
+    const stat = NodeFS.statSync(dotGit, { throwIfNoEntry: false });
+    let excludePath: string;
+    if (stat?.isDirectory()) {
+      excludePath = NodePath.join(dotGit, "info/exclude");
+    } else if (stat?.isFile()) {
+      const gitDir = /^gitdir:\s*(.+)$/.exec(NodeFS.readFileSync(dotGit, "utf8").trim())?.[1];
+      if (gitDir === undefined) return true;
+      excludePath = NodePath.resolve(root, gitDir, "info/exclude");
+    } else {
+      return true;
+    }
+    if (!NodeFS.statSync(excludePath, { throwIfNoEntry: false })?.isFile()) return false;
+    return NodeFS.readFileSync(excludePath, "utf8")
+      .split(/\r?\n/)
+      .some((line) => line.trim() !== "" && !line.startsWith("#"));
+  } catch {
+    // Failing to read an ignore file must not break every `vp` command's config load.
+    return true;
+  }
+}
+
+/**
+ * The whole-repository checks that `knip:check` and check:changed run. Vite+ learns their inputs by
+ * tracking the files they read, the directories they list and the files they probe for, so a
+ * rebase over commits that touch none of those replays the result. They write nothing to restore.
+ */
+export function repositoryCheckTasks(root = workspaceRoot): Record<string, CachedTestTask> {
+  const check = (
+    command: string,
+    cached: boolean,
+    exclude: Array<string> = [],
+  ): CachedTestTask => ({
+    command,
+    cache: cached
+      ? {
+          env: [],
+          // Both read packages through pnpm's links, and Vite+ hashes what a link points at rather
+          // than the link, so a reinstall that only relinks a package must change a fingerprint.
+          input: [{ auto: true }, "pnpm-lock.yaml", "node_modules/.pnpm/lock.yaml", ...exclude],
+          output: [],
+        }
+      : false,
+  });
+  const knipCached = !knipReadsUntrackedIgnores(root);
+  // Every landing adds a release note. knip has no Markdown compiler, so neither the notes' text nor
+  // their presence changes its result.
+  const releaseNotes = ["!docs/release-notes.md", "!docs/release-notes.d/**"];
+  const knip = (args: string) => check(`knip ${args}`, knipCached, releaseNotes);
+  const workspaces = KNIP_EXPORT_WORKSPACES.map((workspace) => `--workspace ${workspace}`);
+  return {
+    "licenses:check": check("node scripts/check-third-party-licenses.ts", true),
+    "knip:check:files": knip("--include files,dependencies --no-config-hints"),
+    "knip:check:exports": knip(
+      `${workspaces.join(" ")} --exports --preprocessor ./scripts/knip-schemas.ts --no-config-hints`,
+    ),
+  };
+}
+
+export function cachedTestTasks(
+  raw: string | undefined,
+  root = workspaceRoot,
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Vite loads this before dependency installation; tests supply the platform directly.
+  platform: NodeJS.Platform = process.platform,
+): Record<string, CachedTestTask> {
+  const normalizedRoot = NodePath.resolve(root);
+  const file = process.env[requestFile];
+  const changed = !raw && !!file;
+  if (changed) raw = NodeFS.readFileSync(file, "utf8");
+  if (!raw) return {};
+  const request: unknown = JSON.parse(raw);
+  if (
+    typeof request !== "object" ||
+    request === null ||
+    !("files" in request) ||
+    !Array.isArray(request.files) ||
+    !("groupSize" in request) ||
+    typeof request.groupSize !== "number" ||
+    !Number.isSafeInteger(request.groupSize) ||
+    request.groupSize < 1
+  ) {
+    throw new Error("Invalid cached test request");
+  }
+  const uncached = "uncached" in request ? request.uncached : [];
+  if (!Array.isArray(uncached) || !uncached.every((file) => typeof file === "string")) {
+    throw new Error("Invalid uncached test files");
+  }
+  const completed: unknown = changed && "completed" in request ? request.completed : [];
+  if (!Array.isArray(completed) || !completed.every((task) => typeof task === "string")) {
+    throw new Error("Invalid completed test tasks");
+  }
+  const serverChains: unknown =
+    changed && "serverChains" in request && request.serverChains !== undefined
+      ? request.serverChains
+      : 1;
+  if (typeof serverChains !== "number" || !Number.isSafeInteger(serverChains) || serverChains < 1) {
+    throw new Error("Invalid server test chain count");
+  }
+  const skip = new Set(completed);
+  const files: Array<string> = [];
+  for (const file of request.files) {
+    if (
+      typeof file !== "string" ||
+      NodePath.isAbsolute(file) ||
+      file.split(/[\\/]/).includes("..") ||
+      !TEST_FILE.test(file)
+    ) {
+      throw new Error("Cached tests must be test files inside the checkout");
+    }
+    files.push(file);
+  }
+  refuseBackslashNames(files);
+  const { packages, testScript, uncachedFiles } = resolveTestPackages(
+    normalizedRoot,
+    files,
+    uncached,
+    platform,
+  );
+  const tasks: Record<string, CachedTestTask> = {};
+  const nodeCommand = [
+    ...missingVitePlusTestEnv().map(([name, value]) => `${name}=${quoteArgument(value)}`),
+    "node",
+  ].join(" ");
   for (const [directory, entries] of packages) {
-    const command = directory === root ? "vp test run" : testScript(directory)!;
+    const command = directory === normalizedRoot ? "vp test run" : testScript(directory)!;
     if (
       (changed && !isChangedTestScript(command)) ||
       (command !== "vp test run" && !command.startsWith("vp test run "))
@@ -517,7 +815,7 @@ export function cachedTestTasks(
     }
     const runner = relativeTestPath(
       directory,
-      NodePath.join(root, "scripts/lib/run-cached-test-group.ts"),
+      NodePath.join(normalizedRoot, "scripts/lib/run-cached-test-group.ts"),
     );
     // check:changed runs the tests beside a change as `vp test run --passWithNoTests` would, so a
     // test the package's config leaves out passes there, while test:cached refuses one.
@@ -527,49 +825,69 @@ export function cachedTestTasks(
     const moduleCache = relativeTestPath(
       directory,
       NodePath.join(
-        root,
+        normalizedRoot,
         "node_modules/.vitest-cache/check-changed",
         process.env[testInstallEnv] ?? "",
       ),
     );
     const options = `${command.slice("vp test run".length)}${allowEmpty ? " --passWithNoTests" : ""}${changed ? ` --fsModuleCachePath ${quoteArgument(moduleCache)}` : ""}`;
-    const argument = (file: string) =>
-      quoteArgument("./" + relativeTestPath(directory, NodePath.join(root, file)));
-    const cacheable = entries.filter((file) => !uncachedFiles.has(file));
-    const groups: Array<Array<string>> = [];
-    const groupSize = request.groupSize;
-    let group: Array<string> = [];
-    let length = 0;
-    const close = () => {
-      groups.push(group);
-      group = [];
-      length = 0;
-    };
-    for (const file of cacheable) {
-      const characters = argument(file).length + 1;
-      if (group.length > 0 && length + characters > ARGUMENT_CHARACTERS) close();
-      group.push(file);
-      length += characters;
-      const hash = NodeCrypto.createHash("sha256").update(file).digest().readUInt32BE();
-      if (hash % groupSize === 0 || group.length === 2 * groupSize) close();
+    const argument = (file: string) => packageArgument(normalizedRoot, directory, file);
+    const groups = groupPackageTestFiles(
+      normalizedRoot,
+      directory,
+      entries,
+      request.groupSize,
+      uncachedFiles,
+    );
+    const server = changed && directory === NodePath.join(normalizedRoot, "apps", "server");
+    const activeGroups = groups
+      .map((group) => {
+        const key = NodeCrypto.createHash("sha256").update(group.join("\0")).digest("hex");
+        return { group, task: `test-cache:${key}` };
+      })
+      .filter(({ task }) => !skip.has(task));
+    const serverDependsOn = new Map<string, Array<string>>();
+    if (server && activeGroups.length > 0) {
+      // Schedule server groups onto K serial chains using duration-weighted LPT so heavy suites
+      // start first on separate chains without changing group membership, commands, or cache keys.
+      const weightsMs = loadServerTestWeightsMs(normalizedRoot);
+      const weightedGroups = activeGroups
+        .map(({ group, task }, index) => ({
+          task,
+          index,
+          weight: group.reduce((total, file) => {
+            const key = relativeTestPath(directory, NodePath.join(normalizedRoot, file));
+            return total + (weightsMs.get(key) ?? UNRECORDED_SERVER_FILE_WEIGHT_MS);
+          }, 0),
+        }))
+        .toSorted((left, right) => right.weight - left.weight || left.index - right.index);
+      const serverChainLast: Array<string | undefined> = Array.from(
+        { length: serverChains },
+        () => undefined,
+      );
+      const serverChainLoad: Array<number> = Array.from({ length: serverChains }, () => 0);
+      for (const { task, weight } of weightedGroups) {
+        let chain = 0;
+        for (let index = 1; index < serverChains; index += 1) {
+          if (serverChainLoad[index]! < serverChainLoad[chain]!) chain = index;
+        }
+        const previous = serverChainLast[chain];
+        if (previous) serverDependsOn.set(task, [previous]);
+        serverChainLast[chain] = task;
+        serverChainLoad[chain]! += weight;
+      }
     }
-    if (group.length > 0) groups.push(group);
-    groups.push(...entries.filter((file) => uncachedFiles.has(file)).map((file) => [file]));
-    const server = changed && directory === NodePath.join(root, "apps", "server");
-    let previousServerTask: string | undefined;
-    for (const group of groups) {
-      const key = NodeCrypto.createHash("sha256").update(group.join("\0")).digest("hex");
-      const task = `test-cache:${key}`;
-      if (skip.has(task)) continue;
-      const dependsOn = previousServerTask ? [previousServerTask] : undefined;
-      if (server) previousServerTask = task;
+    for (const { group, task } of activeGroups) {
+      const dependsOn = serverDependsOn.get(task);
       const uncachedGroup = uncachedFiles.has(group[0]!);
       // Vite+ reports VITE_CACHE_PATH to Vite's loadEnv and keys the group by it, so it is set
       // empty here and removed again in each test by packages/shared/src/testing/providerEnv.ts.
       const prefix = changed ? `${uncachedGroup ? `${requestFile}= ` : ""}VITE_CACHE_PATH= ` : "";
       tasks[task] = {
         command: `${prefix}${program} ${group.map(argument).join(" ")} --${options}`,
-        ...(directory === root ? {} : { cwd: relativeTestPath(root, directory) }),
+        ...(directory === normalizedRoot
+          ? {}
+          : { cwd: relativeTestPath(normalizedRoot, directory) }),
         ...(dependsOn ? { dependsOn } : {}),
         cache: uncachedGroup
           ? false
@@ -591,7 +909,10 @@ export function cachedTestTasks(
               output: [],
               // Worker count (scripts/lib/test-workers.ts) and the step's isolated temp directory
               // reach tests without entering the cache key.
-              ...(changed ? { untrackedEnv: [testWorkersEnv, "TMP", "TEMP", "TMPDIR"] } : {}),
+              untrackedEnv: changed
+                ? [testWorkersEnv, "TMP", "TEMP", "TMPDIR"]
+                : // Vite+'s untracked defaults lack it; see testEnv.
+                  ["PSModulePath"],
             },
       };
     }

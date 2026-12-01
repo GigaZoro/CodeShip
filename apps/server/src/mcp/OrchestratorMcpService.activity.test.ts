@@ -1,16 +1,17 @@
 import {
   EnvironmentId,
   NodeId,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2ThreadShell,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   RunId,
   ScheduledTaskId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -28,6 +29,7 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as CommandRunner from "../commandRunner/CommandRunner.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -123,17 +125,43 @@ function makeRun(input: {
   };
 }
 
+const autoDecision = {
+  version: 1,
+  driver: codexDriver,
+  reason: "upcoming_reset",
+  alternative: ProviderDriverKind.make("another"),
+  selection: {
+    instanceId: parentInstanceId,
+    model: "gpt-5.4",
+    options: [{ id: "extra", value: "private prompt" }],
+  },
+  entitlement: "private-account",
+  accountBinding: "private-execution-binding",
+  pool: "private-window",
+  poolScope: "account",
+  poolMinutes: 300,
+  decidedAt: DateTime.formatIso(now),
+  observedAt: DateTime.formatIso(now),
+  resetsAt: null,
+  workClass: "interactive",
+  inventory: "measured",
+} as const;
+
 it("readThread preserves caller access errors and prefers activity-run status over a newer cancelled queued run", async () => {
   let callerUnavailable = false;
+  const launcher = { threadId: ThreadId.make("thread:launcher") };
   const projection = {
-    thread: baseThread({
-      threadId: parentThreadId,
-      title: "Parent",
-      instanceId: parentInstanceId,
-      model: "gpt-5.4",
-    }),
+    thread: {
+      ...baseThread({
+        threadId: parentThreadId,
+        title: "Parent",
+        instanceId: parentInstanceId,
+        model: "gpt-5.4",
+      }),
+      launchedFrom: launcher,
+    },
     runs: [
-      makeRun({ id: activeRunId, ordinal: 1, status: "running" }),
+      { ...makeRun({ id: activeRunId, ordinal: 1, status: "running" }), autoRoute: autoDecision },
       makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" }),
     ],
     visibleTurnItems: [],
@@ -198,6 +226,19 @@ it("readThread preserves caller access errors and prefers activity-run status ov
     expect(result.thread.status).toBe("running");
     expect(result.thread.latestRunId).toBe(cancelledRunId);
     expect(result.thread.activeRunId).toBe(activeRunId);
+    expect(result.thread.launchedFrom).toEqual(launcher);
+    const routed = result.recentRuns?.find((run) => run.runId === activeRunId)?.autoRoute;
+    expect(routed).toMatchObject({
+      reason: "upcoming_reset",
+      model: "gpt-5.4",
+      alternative: "another",
+      poolScope: "account",
+      poolMinutes: 300,
+    });
+    expect(JSON.stringify(routed)).not.toContain("private");
+    expect(result.recentRuns?.find((run) => run.runId === cancelledRunId)).not.toHaveProperty(
+      "autoRoute",
+    );
 
     callerUnavailable = true;
     const denied = yield* service
@@ -360,12 +401,18 @@ it("taskStatus returns task.providerInstanceId rather than the driver kind", asy
       createdBy: "agent",
     },
     runs: [
-      makeRun({
-        id: childRunId,
-        ordinal: 1,
-        status: "running",
-        instanceId: customCodexInstanceId,
-      }),
+      {
+        ...makeRun({
+          id: childRunId,
+          ordinal: 1,
+          status: "running",
+          instanceId: customCodexInstanceId,
+        }),
+        autoRoute: {
+          ...autoDecision,
+          selection: { ...autoDecision.selection, instanceId: customCodexInstanceId },
+        },
+      },
     ],
     visibleTurnItems: [],
     runtimeRequests: [],
@@ -416,6 +463,12 @@ it("taskStatus returns task.providerInstanceId rather than the driver kind", asy
   await Effect.gen(function* () {
     const service = yield* OrchestratorMcpService.OrchestratorMcpService;
     const result = yield* service.taskStatus(makeScope(), taskId);
+    expect(result.autoRoute).toMatchObject({
+      driver: codexDriver,
+      reason: "upcoming_reset",
+      poolMinutes: 300,
+    });
+    expect(JSON.stringify(result.autoRoute)).not.toContain("private");
     expect(result.providerInstanceId).toBe(customCodexInstanceId);
     expect(result.providerInstanceId).not.toBe(ProviderInstanceId.make(String(codexDriver)));
     expect(result.status).toBe("running");
@@ -666,5 +719,115 @@ it("readThread and sendToThread reach threads in other projects", async () => {
       .sendToThread(makeScope(), { threadId: foreignThreadId, message: "after stop" })
       .pipe(Effect.flip);
     expect(stopped.code).toBe("parent_not_active");
+  }).pipe(Effect.provide(layer), Effect.runPromise);
+});
+
+it("an agent waking an idle implementation thread takes a repository slot", async () => {
+  const idleThreadId = ThreadId.make("thread-mcp-orchestrator-idle");
+  const projection = (
+    threadId: ThreadId,
+    input: { readonly runs?: ReadonlyArray<unknown>; readonly thread?: object } = {},
+  ) =>
+    ({
+      thread: {
+        ...baseThread({
+          threadId,
+          title: threadId,
+          instanceId: parentInstanceId,
+          model: "gpt-5.4",
+        }),
+        ...input.thread,
+      },
+      runs: input.runs ?? [],
+      visibleTurnItems: [],
+      runtimeRequests: [],
+      messages: [],
+      contextTransfers: [],
+      subagents: [],
+      updatedAt: now,
+    }) as unknown as OrchestrationV2ThreadProjection;
+  const parentProjection = projection(parentThreadId, {
+    runs: [makeRun({ id: RunId.make("run-parent-live"), ordinal: 1, status: "running" })],
+  });
+  let target = projection(idleThreadId);
+  let replayed = false;
+  const checks: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
+  const sends: Array<ThreadId> = [];
+
+  const layer = layerOrchestratorService.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadRecords: (threadId) =>
+            Effect.succeed(threadId === parentThreadId ? parentProjection : target),
+          getProjectThreadRecords: () => Effect.succeed(target),
+          getThreadShell: (threadId) =>
+            Effect.succeed(
+              threadId === idleThreadId
+                ? (target.thread as unknown as OrchestrationV2ThreadShell)
+                : null,
+            ),
+          hasReceipt: () => Effect.succeed(replayed),
+          sendToThread: (input) =>
+            Effect.sync(() => {
+              sends.push(input.threadId);
+              return {
+                run: { id: "run-woken", status: "queued" },
+                delivery: "started",
+              } as unknown as ThreadManagementService.ThreadManagementSendResult;
+            }),
+        } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
+        RepoConcurrencyAdmission.layerTest((input) =>
+          Effect.sync(() => {
+            checks.push(input);
+            return {
+              allowed: false,
+              activeCount: 4,
+              requestedCount: 1,
+              limit: 4,
+              repoKey: "github.com/gigazoro/codeship",
+              breakdown: [{ environmentId, label: "local", count: 4 }],
+            };
+          }),
+        ),
+        ServerSettings.layerTest(),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(CommandRunner.CommandRunner)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([]),
+        }),
+        NodeCrypto.layer,
+      ),
+    ),
+  );
+
+  await Effect.gen(function* () {
+    const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+    const wake = () => service.sendToThread(makeScope(), { threadId: idleThreadId, message: "go" });
+
+    const refused = yield* wake().pipe(Effect.flip);
+    expect(refused.code).toBe("repo_capacity_full");
+    expect(refused.message).toContain("before waking this idle implementation thread");
+    expect(checks).toEqual([{ projectId, wakeThreadId: idleThreadId }]);
+    expect(sends).toEqual([]);
+
+    replayed = true;
+    yield* wake();
+    replayed = false;
+    target = projection(idleThreadId, {
+      runs: [makeRun({ id: RunId.make("run-idle-live"), ordinal: 1, status: "running" })],
+    });
+    yield* wake();
+    target = projection(idleThreadId, { thread: { interactionMode: "plan" } });
+    yield* wake();
+    target = projection(idleThreadId, { thread: { tags: ["review"] } });
+    yield* wake();
+
+    expect(checks).toHaveLength(1);
+    expect(sends).toEqual([idleThreadId, idleThreadId, idleThreadId, idleThreadId]);
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });

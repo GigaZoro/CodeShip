@@ -6,7 +6,7 @@ import type {
   ServerProviderUsageCredits,
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerUsageLimits";
 
 const WINDOW_KIND_ORDER: Record<ServerProviderUsageWindow["kind"], number> = {
   session: 0,
@@ -127,6 +127,35 @@ function observedAt(limits: ServerProviderUsageLimits, window: ServerProviderUsa
 export function fullReadAt(limits: ServerProviderUsageLimits | undefined): string | undefined {
   if (!limits || limits.streamOnly || limits.unavailable) return undefined;
   return limits.accountReadAt ?? limits.checkedAt;
+}
+
+const USAGE_OBSERVATION_MAX_AGE_MS = 10 * 60_000;
+
+export function usageObservationFresh(at: string | undefined, nowMs: number): boolean {
+  const age = nowMs - Date.parse(at ?? "");
+  return age >= 0 && age <= USAGE_OBSERVATION_MAX_AGE_MS;
+}
+
+export function usageWindowCapacity(
+  limits: ServerProviderUsageLimits,
+  window: ServerProviderUsageWindow,
+  nowMs: number,
+) {
+  const observedAt = window.observedAt ?? fullReadAt(limits);
+  const reset = window.resetsAt === undefined ? NaN : Date.parse(window.resetsAt);
+  const timeToResetMs = Number.isFinite(reset) ? Math.max(0, reset - nowMs) : null;
+  const measured =
+    limits.unavailable?.reason !== "unsupported" &&
+    usageObservationFresh(observedAt, nowMs) &&
+    (timeToResetMs === null || timeToResetMs > 0);
+  return {
+    id: window.id,
+    observedAt: observedAt ?? null,
+    evidence: measured ? ("measured" as const) : ("unknown" as const),
+    remainingPercent: measured ? 100 - window.usedPercent : null,
+    resetsAt: window.resetsAt ?? null,
+    timeToResetMs,
+  };
 }
 
 export function creditsReadAt(limits: ServerProviderUsageLimits | undefined): string | undefined {

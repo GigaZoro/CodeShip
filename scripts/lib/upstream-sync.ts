@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off - A maintainer script over git.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
 import { requirePass } from "../../.github/scripts/check-changed-receipt.cjs";
 import {
@@ -8,7 +9,7 @@ import {
   REAL_HISTORY_ENV,
   markedFiles,
 } from "../../.github/scripts/git-history.cjs";
-import { MERGE_DRIVER_CONFIG, notesMergeProblem } from "../../.github/scripts/release-notes.cjs";
+import { FRAGMENTS_DIR, foldReleaseNotes } from "../../.github/scripts/release-notes.cjs";
 // Loaded with this script, so a checkout that moves while `land` runs cannot swap the push it runs.
 import { pushChecked } from "../../.github/scripts/landing-turn.cjs";
 import { gitPaths } from "./cached-tests.ts";
@@ -200,6 +201,67 @@ export function begin(worktree: string, now: Date): SyncResult {
   return { status: conflicts.length === 0 ? "merged" : "conflicts", base, upstream, conflicts };
 }
 
+// Past this a note is a changelog nobody reads; the sync's commits hold the rest.
+const MAX_NOTE_BULLETS = 40;
+
+/** Upstream's pull request titles as release note bullets: features first, maintenance left out. */
+function noteBullets(titles: ReadonlyArray<string>): ReadonlyArray<string> {
+  const features: Array<string> = [];
+  const others: Array<string> = [];
+  for (const title of titles) {
+    const [, type, summary = title] = /^([a-z]+)(?:\([^)]*\))?!?:\s+(.*)$/.exec(title) ?? [];
+    if (type !== undefined && !["feat", "fix", "perf"].includes(type)) continue;
+    const text = summary
+      .replace(/(?:\s*\(#\d+\))+$/, "")
+      .replace(/\bT3 Code\b/g, "T3.CodeShip")
+      // GitHub notifies whoever a commit message or pull request body names.
+      .replace(/(?<![`\w])@[\w-]+(?:\/[\w-]+)?/g, "`$&`")
+      .trim();
+    if (!text) continue;
+    const sentence = `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+    (type === "feat" ? features : others).push(
+      /[.!?]$/.test(sentence) ? `- ${sentence}` : `- ${sentence}.`,
+    );
+  }
+  const bullets = [...new Set([...features, ...others])];
+  if (bullets.length === 0) return ["- Maintenance updates from T3 Code."];
+  const left = bullets.length - MAX_NOTE_BULLETS;
+  return left > 0
+    ? [...bullets.slice(0, MAX_NOTE_BULLETS), `- And ${left} more fixes and improvements.`]
+    : bullets;
+}
+
+/**
+ * Writes the sync's release note fragment from the titles upstream gained, once, and moves the
+ * fragments the run's base holds into docs/release-notes.md: the sync alone compiles them.
+ */
+export function writeReleaseNote(worktree: string, now: Date) {
+  const state = readState(worktree);
+  const compiled = foldReleaseNotes(worktree, state.base).length;
+  const short = gitOrThrow(worktree, "rev-parse", "--short", state.upstream);
+  const directory = NodePath.join(worktree, FRAGMENTS_DIR);
+  NodeFS.mkdirSync(directory, { recursive: true });
+  const suffix = `-upstream-sync-${short}.md`;
+  const written = NodeFS.readdirSync(directory).find((name) => name.endsWith(suffix));
+  if (written !== undefined) return { fragment: `${FRAGMENTS_DIR}/${written}`, compiled };
+  const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()]
+    .map((part) => String(part).padStart(2, "0"))
+    .join("-");
+  const titles = gitOrThrow(
+    worktree,
+    "log",
+    "--no-merges",
+    "--format=%s",
+    `${state.base}..${state.upstream}`,
+  );
+  const fragment = `${FRAGMENTS_DIR}/${date}${suffix}`;
+  NodeFS.writeFileSync(
+    NodePath.join(worktree, fragment),
+    `## ${date} — Updates from T3 Code (${short})\n\n${noteBullets(titles.split("\n")).join("\n")}\n`,
+  );
+  return { fragment, compiled };
+}
+
 export function status(worktree: string, now: Date): SyncStatus {
   const state = readState(worktree);
   const left = Date.parse(state.startedAt) + RUN_LIMIT_MS - now.getTime();
@@ -283,8 +345,7 @@ function parseMergeTree(output: Buffer) {
 
 /**
  * Main merged into the checked commit away from the checkout: the merge commit, the checked commit
- * when it holds main already, or null when Git leaves anything to decide. The release notes merge
- * by date with the repository's driver, as in a landing.
+ * when it holds main already, or null when Git leaves anything to decide.
  */
 function mergeMain(
   worktree: string,
@@ -294,20 +355,7 @@ function mergeMain(
   if (git(worktree, "merge-base", "--is-ancestor", main, checked).ok) {
     return { commit: checked, conflicts: [] };
   }
-  const problem = notesMergeProblem(worktree);
-  if (problem !== null) throw new Error(problem);
-  const driver = MERGE_DRIVER_CONFIG.flatMap(([key, value]) => ["-c", `${key}=${value}`]);
-  // Main as ours and the sync as theirs, the sides a landing's rebase gives them, so the driver
-  // puts the sync's entries above main's of one date.
-  const merged = run(worktree, [
-    ...driver,
-    "merge-tree",
-    "--write-tree",
-    "--name-only",
-    "-z",
-    main,
-    checked,
-  ]);
+  const merged = run(worktree, ["merge-tree", "--write-tree", "--name-only", "-z", checked, main]);
   if (merged.status !== 0 && merged.status !== 1) {
     throw new Error(`git merge-tree failed: ${merged.stderr}`);
   }

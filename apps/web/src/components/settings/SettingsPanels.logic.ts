@@ -365,6 +365,7 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/chat", msg("Diff colors"), ["diffColorScheme"]),
   restorable("/settings/appearance", msg("Chat width"), ["chatWidth"]),
   restorable("/settings/appearance", msg("Interface density"), ["interfaceDensity"]),
+  restorable("/settings/appearance", msg("Status colors"), ["statusColors"]),
   restorable("/settings/appearance", msg("Accent color"), ["accentColor"]),
   restorable("/settings/appearance", msg("Effort display"), ["effortDisplay"]),
   restorable("/settings/chat", msg("Render math"), ["mathRenderingEnabled"]),
@@ -386,6 +387,7 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   ]),
   restorable("/settings/general", msg("Project grouping"), ["sidebarProjectGroupingMode"]),
   restorable("/settings/general", msg("Working section"), ["sidebarWorkingShelfEnabled"]),
+  restorable("/settings/general", msg("Nest child chats"), ["sidebarNestChildChats"]),
   restorable("/settings/general", msg("Unpin confirmation"), ["confirmThreadUnpin"]),
   restorable("/settings/general", msg("Archive confirmation"), ["confirmThreadArchive"]),
   restorable("/settings/general", msg("Delete confirmation"), ["confirmThreadDelete"]),
@@ -411,7 +413,7 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/threads", msg("Open a PR for unmerged work"), [
     "sidebarAutoSettleOpensPullRequests",
   ]),
-  restorable("/settings/threads", msg("Auto-settle completed scheduled threads"), [
+  restorable("/settings/threads", msg("Auto-settle finished threads an agent started"), [
     "sidebarAutoSettleScheduledThreads",
   ]),
   restorable("/settings/threads", msg("Auto-settle merged threads"), ["sidebarAutoSettleOnMerge"]),

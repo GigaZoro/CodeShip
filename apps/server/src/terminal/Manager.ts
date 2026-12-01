@@ -2,6 +2,9 @@
 import * as NodeCrypto from "node:crypto";
 
 import { withWorkspaceLease, withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ResourceMonitorProcessTableEntry } from "@t3tools/contracts/resourceTelemetry";
+import { ClaudeSettings, CodexSettings } from "@t3tools/contracts/settings";
 import {
   DEFAULT_TERMINAL_ID,
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
@@ -26,15 +29,11 @@ import {
   type TerminalOpenInput,
   type TerminalObserveInput,
   type TerminalResizeInput,
-  type ResourceMonitorProcessTableEntry,
   type TerminalSessionSnapshot,
   type TerminalSessionStatus,
   type TerminalSummary,
   type TerminalWriteInput,
-  ClaudeSettings,
-  CodexSettings,
-  ProviderInstanceId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/terminal";
 import { makeKeyedCoalescingWorker } from "@t3tools/shared/KeyedCoalescingWorker";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { AgentScope } from "@t3tools/shared/AgentScope";
@@ -179,6 +178,9 @@ export class TerminalManager extends Context.Service<
 
     /** The thread's terminals with their retained raw output, for agents to read. */
     readonly readThread: (threadId: string) => Effect.Effect<ReadonlyArray<TerminalThreadRead>>;
+
+    /** Active terminal working directories (starting or running), for workspace removal admission. */
+    readonly activeWorkspaces: Effect.Effect<ReadonlyArray<string>>;
 
     /**
      * Attached viewers share one PTY sized to the smallest of them, so a narrow client
@@ -2514,10 +2516,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     if (!candidate) {
       return yield* (
         lastError ??
-          new PtyAdapter.PtySpawnError({
-            adapter: "terminal-manager",
-            attemptedShells: [],
-          })
+        new PtyAdapter.PtySpawnError({
+          adapter: "terminal-manager",
+          attemptedShells: [],
+        })
       );
     }
 
@@ -3124,6 +3126,11 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         input.cwd,
         input.worktreePath ?? input.cwd,
       ]),
+    ).pipe(
+      Effect.catchTags({
+        WorkspaceLeasePathError: (cause) =>
+          Effect.fail(new TerminalCwdStatError({ cwd: cause.cwd, cause })),
+      }),
     );
 
   const open: TerminalManager["Service"]["open"] = (input) =>
@@ -3736,11 +3743,24 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       ),
     );
 
+  const activeWorkspaces: TerminalManager["Service"]["activeWorkspaces"] = readManagerState.pipe(
+    Effect.map((state) => {
+      const paths: string[] = [];
+      for (const session of state.sessions.values()) {
+        if (session.status !== "starting" && session.status !== "running") continue;
+        paths.push(session.cwd);
+        if (session.worktreePath !== null) paths.push(session.worktreePath);
+      }
+      return paths;
+    }),
+  );
+
   return TerminalManager.of({
     open,
     getShell,
     commandRunning,
     readThread,
+    activeWorkspaces,
     attachStream,
     attachOutputStream,
     observeStream,

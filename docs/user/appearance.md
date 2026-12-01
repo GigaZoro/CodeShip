@@ -1,13 +1,15 @@
 # Appearance, themes, and language
 
 On web and desktop, open **Settings → Appearance** to choose a theme and follow the system
-appearance or stay in light or dark mode. To use different themes for light and dark mode, select
+appearance, stay in light or dark mode, or choose **Day and night** to switch between light and dark
+at the times you set (07:00 and 19:00 by default, on the device's clock). The built-in **Paper & Graphite**
+theme is designed as a matched day and night pair. To use different themes for light and dark mode, select
 the corresponding preview within each theme. Appearance preferences are saved separately on each
 device or browser, unless you [use the same look on all your devices](#the-same-look-on-all-your-devices). Each Settings page has a **Reset page** button in its header to restore that page's defaults.
 
 On web and desktop, use **Change theme** in the command palette to select a theme without leaving chat.
 Press **Cmd+Option+A** on macOS or **Ctrl+Alt+A** on Windows/Linux to open the theme picker directly.
-Use **Change appearance** in the command palette to choose System, Light, or Dark independently of
+Use **Change appearance** in the command palette to choose System, Light, Dark, or Day and night independently of
 the theme. **Cmd+Option+Shift+A** on macOS or **Ctrl+Alt+Shift+A** on Windows/Linux cycles through
 those modes. Customize these shortcuts under **Settings → Keybindings**.
 
@@ -21,9 +23,11 @@ Android uses **Material You Layout** by default unless you have turned it off in
 It changes shapes, spacing, and controls independently
 of the selected theme.
 
-## Density and accent color
+## Density, status colors and accent color
 
+- **Calm preset** (web, desktop and mobile): apply a single quiet setup from **Settings → Appearance** or the **Apply Calm preset** command palette action. On web and desktop it sets **Compact spacing**, **Essentials** thread details, **Older turns** for folding finished work, and **Calm** status colors; on mobile it sets **Compact spacing** and **Calm** status colors. Notifications stay unchanged, and the diff list lets you **Undo** back to your prior values.
 - **Interface density**: **Compact spacing** tightens thread rows, folder headers, chat message gaps and settings rows on web and desktop, and the home thread list on mobile. Every button and row stays easy to hit. **Comfortable** is the default.
+- **Status colors** (web, desktop and mobile): **Calm**, the default, shows healthy statuses such as Working, Waiting and Done in gray, each with its own icon, and keeps color for what needs you: amber when you need to answer and red when something failed. On web and desktop it also stops the pulsing status dots and the shimmer on running tools, and quiets borders and long lines of text in chat. **Vivid** gives every status its own color, as before.
 - **Accent color** (web, desktop and mobile): pick a color for buttons, selection and focus rings. It applies over any theme, and **Theme** goes back to the theme's own color.
 
 ## The same look on all your devices
@@ -41,7 +45,7 @@ device to turn it on makes its own settings the profile. When the profile brings
 a message offers to reload, since the app shows a new language only after a reload.
 
 The profile holds fonts and sizes, word wrap, sidebar grouping and sorting, the Working and manual
-steps shelves, confirmations, diff preferences, chat width, interface density, accent color, effort display, glass opacity, contrast,
+steps shelves, confirmations, diff preferences, chat width, interface density, status colors, accent color, effort display, glass opacity, contrast,
 panel animations, time format, language, composer and send behavior, math rendering and
 notifications. Themes, window sizes, browser settings, model favorites and per-project choices stay
 on each device.
@@ -91,7 +95,11 @@ without replaying its transitions.
 
 On web and desktop, choose **Create theme** to adjust a palette, or import a T3.CodeShip or VS Code
 theme. The theme editor's color picker lets you select an area of the app to find the color to
-change. Export your theme as JSON to share it.
+change. Its **Contrast** list names each text or control color that falls below WCAG AA on its
+background; **Fix** changes only that color's lightness until it passes, **Fix all** fixes every
+listed pair at once, and **Undo contrast fix** puts the colors back. A fix turns on **Advanced**
+so the fixed color is saved as it is. **Greyscale preview** shows the app without color, to check that nothing relies on hue
+alone. Export your theme as JSON to share it.
 
 ## Environment themes
 

@@ -1,6 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import { threadLastSendAt } from "@t3tools/client-runtime/state/thread-inbox";
-import { resolveThreadStatus } from "@t3tools/client-runtime/state/thread-status";
+import {
+  resolveThreadStatus,
+  threadWaitingOnCount,
+} from "@t3tools/client-runtime/state/thread-status";
 import { t, tn } from "~/i18n";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
@@ -13,6 +16,7 @@ import { composerDraftHasUserContent } from "~/composerDraftStore";
 import { cn } from "~/lib/utils";
 import { useNowMinute } from "~/hooks/useNowMinute";
 import { useSidebarScopedProjectKeys } from "~/hooks/useSidebarProjectGroups";
+import { useThreadStall } from "~/hooks/useThreadStall";
 import { useDelegatedUnderParent, useProjects, useQuietThreadShells } from "~/state/entities";
 import { environmentPresentations } from "~/state/presentation";
 import { environmentThreadShells, hiddenScheduledTaskThreadKeysAtom } from "~/state/threads";
@@ -45,11 +49,14 @@ function RecentThreadRow(props: {
   );
   const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
   const nowMinute = useNowMinute();
+  const stall = useThreadStall(thread);
   const status = resolveThreadRowStatus({
     status: resolveThreadStatus(thread),
     goalActive: thread.goal?.status === "active",
     isWoke: false,
     isUnread: hasUnseenCompletion({ ...thread, lastVisitedAt }),
+    waitingOn: threadWaitingOnCount(thread),
+    stalled: stall !== null,
   });
   return (
     <li>

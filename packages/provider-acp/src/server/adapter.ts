@@ -1,9 +1,17 @@
 // @effect-diagnostics nodeBuiltinImport:off
 
 import {
-  type ChatAttachment,
   MessageId,
-  type ModelSelection,
+  type RunId,
+  type ProviderThreadId,
+  type RuntimeRequestId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import { REASONING_EFFORT_OPTION_IDS } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  AUTHENTICATION_FAILED_FAILURE_CODE,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2PlanArtifact,
@@ -12,30 +20,27 @@ import {
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderRetry,
   type OrchestrationV2ProviderSession,
+  type OrchestrationV2PinnedSystemInstructions,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderThreadNativeMetadata,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2RuntimeRequest,
-  type RunId,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
   type OrchestrationV2UserInputQuestion,
   type OrchestrationV2WebSearchResult,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import {
   type ProviderApprovalDecision,
   type ProviderApprovalOption,
-  type ProviderInstanceId,
   type ProviderInteractionMode,
-  type ProviderDriverKind,
   type ProviderRequestKind,
-  type ProviderThreadId,
   type ProviderUserInputAnswers,
   type RuntimeMode,
-  type RuntimeRequestId,
-  type ThreadTokenUsageSnapshot,
-  type ThreadId,
   isRuntimeModeAbove,
-  type TurnTokenUsage,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerPolicy";
+import type { ThreadTokenUsageSnapshot, TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
@@ -108,9 +113,11 @@ import {
 } from "./sessionConfig.ts";
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
+  pinnedSystemInstructionsChanged,
   t3AcpPromptWithInstructions,
   type T3AcpInstructionState,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { activeAutoCoordinatorBlock } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -124,6 +131,7 @@ import {
   makeProviderFailure,
   makeProviderRetryTurnItem,
   providerErrorClass,
+  ProviderOptionSelectionError,
 } from "@t3tools/provider-core/server/failure";
 import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
@@ -157,6 +165,7 @@ export interface AcpAdapterV2RuntimeInput {
   readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly resumeSessionId?: string;
+  readonly pinnedSystemInstructions?: string;
   readonly interruptPromptOnCancel?: boolean;
   readonly clientCapabilities: EffectAcpSchema.InitializeRequest["clientCapabilities"];
   readonly clientInfo: AcpSessionRuntime.AcpSessionRuntimeOptions["clientInfo"];
@@ -276,6 +285,7 @@ export function acpPerTurnPromptUsage(
 }
 
 export interface AcpAdapterV2Flavor {
+  readonly requiresAutoModelFunding?: true;
   readonly buildPrompt?: (input: {
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -285,7 +295,12 @@ export interface AcpAdapterV2Flavor {
     /** The session's model after selection, with its display name when the agent lists it. */
     readonly currentModel: { readonly id: string; readonly name: string | undefined } | undefined;
   }) => Effect.Effect<ReadonlyArray<EffectAcpSchema.ContentBlock>, EffectAcpErrors.AcpError>;
-  readonly promptFailure?: (cause: unknown) => OrchestrationV2ProviderFailure;
+  readonly promptFailure?: (cause: unknown) => OrchestrationV2ProviderFailure | undefined;
+  /**
+   * Partial per-turn usage accumulated before a prompt failed (for example, a stalled
+   * model request aborted after earlier tool calls).
+   */
+  readonly extractPromptFailureUsage?: (cause: unknown) => EffectAcpSchema.Usage | undefined;
   /**
    * Runs before `session/prompt`. The returned check sees a prompt the agent ended
    * without an error or cancel, and reports a failure its stop reason hid. A reported
@@ -293,12 +308,14 @@ export interface AcpAdapterV2Flavor {
    */
   readonly watchPromptOutcome?: (
     sessionId: string,
+    model: string,
   ) => Effect.Effect<
     (
       result: EffectAcpSchema.PromptResponse,
     ) => Effect.Effect<OrchestrationV2ProviderFailure | undefined>
   >;
   readonly requiresSignIn?: (cause: unknown) => boolean;
+  readonly signInRequiredMessage?: string;
   /**
    * Runs before attachment paths, T3 instructions and native slash-command detection,
    * so a rewrite can turn the user's text into a native command.
@@ -446,6 +463,8 @@ export interface AcpAdapterV2Flavor {
   readonly restartRuntimeAfterInterrupt?: boolean;
   /** Prompt failures after which the agent process keeps failing until replaced. */
   readonly restartRuntimeAfterPromptError?: (error: unknown) => boolean;
+  /** Completed prompts after which the flavor retired its process, so the next use starts one. */
+  readonly restartRuntimeAfterPromptResult?: (result: EffectAcpSchema.PromptResponse) => boolean;
   readonly restartRuntimeOnEveryInterrupt?: boolean;
   readonly terminateRuntimeProcessGroupOnInterrupt?: boolean;
   readonly preserveRuntimeOnSettledInterrupt?: boolean;
@@ -465,6 +484,17 @@ export interface AcpAdapterV2Flavor {
   readonly sessionCarriesPullRequestLinking?: (
     initializeResult: EffectAcpSchema.InitializeResponse,
   ) => boolean;
+  /**
+   * The session-level system prompt append pinned on provider threads. A stored pin whose key
+   * equals `current.key` is reused verbatim on load, resume and fork; any other is rebuilt.
+   */
+  readonly sessionSystemPrompt?: {
+    readonly current: OrchestrationV2PinnedSystemInstructions;
+    readonly appliesTo: (initializeResult: EffectAcpSchema.InitializeResponse) => boolean;
+    readonly activationSessionMeta: (
+      text: string,
+    ) => AcpSessionRuntime.AcpSessionRuntimeOptions["sessionMeta"];
+  };
 }
 
 function acpSupportsImagePrompts(input: {
@@ -651,6 +681,8 @@ export const AcpProviderCapabilitiesV2 = {
     enforcement: "client-boundary",
     // The client policy denies every non-read tool call and terminal.
     readOnlySandbox: true,
+    // ACP agents can operate outside the client permission handlers.
+    readOnlyGuestAnalysis: false,
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
@@ -1644,6 +1676,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
   const continuationRequests = options.continuationRequests;
   const postSettleContinuationEnabled =
     flavor.enablePostSettleContinuation === true && continuationRequests !== undefined;
+  const signInRequiredFailure = (cause: unknown): OrchestrationV2ProviderFailure | undefined =>
+    flavor.requiresSignIn?.(cause) === true
+      ? makeProviderFailure({
+          message:
+            flavor.signInRequiredMessage ??
+            "This account's sign-in was rejected. Sign in again in Settings → Providers & models.",
+          code: AUTHENTICATION_FAILED_FAILURE_CODE,
+          class: "provider_error",
+        })
+      : undefined;
 
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
@@ -2308,13 +2350,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               yield* cancelPendingRuntimeRequests();
               const context = yield* Ref.get(activeTurn);
               if (context !== null) {
+                if (flavor.reportsPerTurnPromptUsage === true && !context.finalized) {
+                  const partialUsage = flavor.extractPromptFailureUsage?.(error);
+                  if (partialUsage !== undefined) {
+                    context.promptUsage = partialUsage;
+                  }
+                }
                 const failure = flavor.promptFailure?.(error);
                 yield* finalizeTurn(
                   context,
                   "failed",
-                  failure === undefined || failure.class === "provider_error"
-                    ? makeProviderFailure({ class: "transport_error", cause: error })
-                    : failure,
+                  signInRequiredFailure(error) ??
+                    (failure === undefined || failure.class === "provider_error"
+                      ? makeProviderFailure({ class: "transport_error", cause: error })
+                      : failure),
                 );
               }
             }),
@@ -2325,6 +2374,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           resumeSessionId?: string,
           onTermination: AcpAdapterV2RuntimeInput["onTermination"] = (error) =>
             handleRuntimeTerminationAtGeneration(runtimeGeneration, error),
+          pinnedSystemInstructions?: string,
         ): AcpAdapterV2RuntimeInput => {
           return {
             cwd: input.runtimePolicy.cwd ?? process.cwd(),
@@ -2336,6 +2386,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ? {}
               : { processEnvironment: mcpContext.processEnvironment }),
             ...(resumeSessionId === undefined ? {} : { resumeSessionId }),
+            ...(pinnedSystemInstructions === undefined ? {} : { pinnedSystemInstructions }),
             interruptPromptOnCancel: flavor.interruptPromptOnCancel ?? false,
             clientCapabilities: {
               fs: {
@@ -4886,19 +4937,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return true;
         });
 
-        const idleErrorFailure = (error: EffectAcpSchema.PromptResponse["error"]) =>
-          flavor.promptFailure?.(
-            new EffectAcpErrors.AcpRequestError({
-              code: error?.code ?? -32603,
-              errorMessage: error?.message ?? "Provider turn failed.",
-              ...(error?.data === undefined ? {} : { data: error.data }),
-            }),
-          ) ??
-          makeProviderFailure({
-            message: error?.message,
-            code: error == null ? null : String(error.code),
-            class: providerErrorClass(error?.message),
+        const idleErrorFailure = (error: EffectAcpSchema.PromptResponse["error"]) => {
+          const requestError = new EffectAcpErrors.AcpRequestError({
+            code: error?.code ?? -32603,
+            errorMessage: error?.message ?? "Provider turn failed.",
+            ...(error?.data === undefined ? {} : { data: error.data }),
           });
+          return (
+            signInRequiredFailure(requestError) ??
+            flavor.promptFailure?.(requestError) ??
+            makeProviderFailure({
+              message: error?.message,
+              code: error == null ? null : String(error.code),
+              class: providerErrorClass(error?.message),
+            })
+          );
+        };
 
         const settleIdleWork = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
@@ -6301,7 +6355,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (notification.update.sessionUpdate === "available_commands_update") {
                 yield* (
                   flavor.onAvailableCommandsUpdate?.(notification.update.availableCommands) ??
-                    Effect.void
+                  Effect.void
                 );
               }
               if (
@@ -6842,6 +6896,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const spawnAcpRuntime = Effect.fnUntraced(function* (
           threadId: ThreadId | null,
           resumeSessionId?: string,
+          pinnedSystemInstructions?: string,
         ) {
           if (runtimeScope !== undefined) {
             yield* runtimeCallbackPermit.withPermit(
@@ -6860,7 +6915,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           runtimeMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, runtimeScope);
           const runtimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
           runtime = yield* flavor
-            .makeRuntime(makeRuntimeInput(runtimeGeneration, mcpContext, resumeSessionId))
+            .makeRuntime(
+              makeRuntimeInput(
+                runtimeGeneration,
+                mcpContext,
+                resumeSessionId,
+                undefined,
+                pinnedSystemInstructions,
+              ),
+            )
             .pipe(
               Effect.provideService(Scope.Scope, runtimeScope),
               Effect.provideService(Crypto.Crypto, crypto),
@@ -6874,9 +6937,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const startAcpRuntime = Effect.fnUntraced(function* (
           threadId: ThreadId | null,
           resumeSessionId?: string,
+          pinnedSystemInstructions?: string,
         ) {
           const startup = Effect.gen(function* () {
-            const generation = yield* spawnAcpRuntime(threadId, resumeSessionId);
+            const generation = yield* spawnAcpRuntime(
+              threadId,
+              resumeSessionId,
+              pinnedSystemInstructions,
+            );
             yield* wireAcpRuntimeHandlers(runtime, generation);
             return yield* runtime.start();
           });
@@ -7055,11 +7123,55 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return replacementExit.value.started;
         });
 
+        // The pin each native session was started or loaded with, when the agent takes one.
+        const pinnedSystemInstructionsByNativeSessionId = new Map<
+          string,
+          OrchestrationV2PinnedSystemInstructions
+        >();
+        const reusablePinnedSystemInstructions = (
+          stored: OrchestrationV2PinnedSystemInstructions | null | undefined,
+        ): OrchestrationV2PinnedSystemInstructions | undefined => {
+          const current = flavor.sessionSystemPrompt?.current;
+          return current !== undefined && stored?.key === current.key ? stored : current;
+        };
+        const rememberSessionPinnedSystemInstructions = (
+          sessionId: string,
+          initializeResult: EffectAcpSchema.InitializeResponse,
+          stored: OrchestrationV2PinnedSystemInstructions | null | undefined,
+        ): void => {
+          const pinned =
+            flavor.sessionSystemPrompt?.appliesTo(initializeResult) === true
+              ? reusablePinnedSystemInstructions(stored)
+              : undefined;
+          if (pinned === undefined) {
+            pinnedSystemInstructionsByNativeSessionId.delete(sessionId);
+          } else {
+            pinnedSystemInstructionsByNativeSessionId.set(sessionId, pinned);
+          }
+        };
+        const activationOptionsWithSessionMeta = (
+          mcpContext: AcpMcpContext,
+          stored: OrchestrationV2PinnedSystemInstructions | null | undefined,
+        ): AcpSessionRuntime.AcpSessionActivationOptions => {
+          const pinned = reusablePinnedSystemInstructions(stored);
+          return {
+            ...acpMcpActivation(mcpContext),
+            ...(pinned === undefined || flavor.sessionSystemPrompt === undefined
+              ? {}
+              : { sessionMeta: flavor.sessionSystemPrompt.activationSessionMeta(pinned.text) }),
+          };
+        };
+
         const commitReplacementSession = Effect.fn("AcpAdapterV2.commitReplacementSession")(
           function* (
             threadId: ThreadId | null,
             candidate: AcpSessionRuntime.AcpSessionRuntimeStartResult,
           ) {
+            rememberSessionPinnedSystemInstructions(
+              candidate.sessionId,
+              candidate.initializeResult,
+              null,
+            );
             rememberTerminalEnvironment(candidate.sessionId, yield* readMcpContext(threadId));
             yield* Ref.set(runtimeRestartRequired, false);
             yield* Ref.set(activeSessionId, candidate.sessionId);
@@ -7081,8 +7193,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           },
         );
 
+        const initialPinnedSystemInstructions =
+          input.initialNativeThreadId === undefined
+            ? undefined
+            : input.initialPinnedSystemInstructions;
         const initialStart = yield* Effect.result(
-          startAcpRuntime(input.threadId, input.initialNativeThreadId),
+          startAcpRuntime(
+            input.threadId,
+            input.initialNativeThreadId,
+            reusablePinnedSystemInstructions(initialPinnedSystemInstructions)?.text,
+          ),
         );
         const started = Result.isSuccess(initialStart)
           ? initialStart.success
@@ -7104,6 +7224,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               prepareClaimableTerminalEnvironment(yield* readMcpContext(input.threadId));
               return yield* startAcpRuntime(input.threadId);
             });
+        rememberSessionPinnedSystemInstructions(
+          started.sessionId,
+          started.initializeResult,
+          Result.isSuccess(initialStart) ? initialPinnedSystemInstructions : null,
+        );
         yield* Ref.set(activeSessionId, started.sessionId);
         yield* setActiveSessionSetup(started);
         rememberTerminalEnvironment(started.sessionId, yield* readMcpContext(input.threadId));
@@ -7120,6 +7245,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const activateSession = Effect.fnUntraced(function* (
           sessionId: string,
           threadId: ThreadId | null,
+          pinnedSystemInstructions: OrchestrationV2PinnedSystemInstructions | null | undefined,
         ) {
           const initialFailure = yield* Ref.modify(initialSessionActivationFailure, (failure) =>
             failure?.sessionId === sessionId ? [failure.error, null] : [undefined, failure],
@@ -7128,7 +7254,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return yield* initialFailure;
           }
           const mcpContext = yield* readMcpContext(threadId);
-          const activationOptions = acpMcpActivation(mcpContext);
+          const activationOptions = activationOptionsWithSessionMeta(
+            mcpContext,
+            pinnedSystemInstructions,
+          );
           prepareTerminalEnvironment(mcpContext, sessionId);
           const activated = canLoadSession
             ? yield* runtime.loadSession(sessionId, activationOptions)
@@ -7138,6 +7267,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   driver,
                   detail: `ACP driver cannot load or resume session ${sessionId}`,
                 });
+          rememberSessionPinnedSystemInstructions(
+            activated.sessionId,
+            activated.initializeResult,
+            pinnedSystemInstructions,
+          );
           rememberTerminalEnvironment(activated.sessionId, yield* readMcpContext(threadId));
           return activated;
         });
@@ -7244,6 +7378,40 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             });
           }
           const configOptions = yield* runtime.getConfigOptions;
+          const requestedConcreteModel = modelSelection.model.trim();
+          const isExplicitModelSelection =
+            requestedConcreteModel.length > 0 &&
+            requestedConcreteModel !== "default" &&
+            requestedConcreteModel !== "auto" &&
+            !requestedConcreteModel.endsWith("-default");
+          if (
+            isExplicitModelSelection &&
+            appliedModel !== undefined &&
+            appliedModel.length > 0 &&
+            appliedModel !== "default" &&
+            appliedModel !== "auto"
+          ) {
+            const modelCategoryOptions = configOptions.filter(
+              (option) =>
+                option.category === "model" &&
+                option.type === "select" &&
+                option.id.trim().length > 0,
+            );
+            const activeModelOption = modelCategoryOptions.find(
+              (option) => typeof option.currentValue === "string" && option.currentValue.length > 0,
+            );
+            if (
+              activeModelOption !== undefined &&
+              !modelCategoryOptions.some((option) => option.currentValue === appliedModel)
+            ) {
+              return yield* new AcpModelSelectionError({
+                model: modelSelection.model,
+                cause: EffectAcpErrors.AcpRequestError.invalidParams(
+                  `The session remained on model "${activeModelOption.currentValue}" instead of "${appliedModel}".`,
+                ),
+              });
+            }
+          }
           // Under a policy ceiling, a mode the user picks applies only when the flavor can place
           // it under the ceiling; an unknown mode could be the agent's own skip-approval mode.
           const ceiling = runtimePolicy.maxRuntimeMode;
@@ -7254,6 +7422,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 option.id === id &&
                 (option.category === "mode" || option.category === "collaboration_mode"),
             );
+          const isBindingEffortOption = (id: string) =>
+            REASONING_EFFORT_OPTION_IDS.includes(id) ||
+            configOptions.some((option) => option.id === id && option.category === "thought_level");
           const withinCeiling = (selection: { readonly id: string; readonly value: unknown }) => {
             if (ceiling === undefined || ceiling === "full-access" || !isModeChoice(selection.id)) {
               return true;
@@ -7280,10 +7451,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const configSelections = hasNativeConfigWithSyntheticModeId
             ? optionSelections
             : optionSelections.filter((selection) => selection.id !== ACP_SESSION_MODE_OPTION_ID);
-          // Probe descriptors union models; skip options absent from the live session and use agent defaults.
+          // Explicitly requested effort options are binding and verified against the live post-model-switch
+          // session options before any prompt is sent; other probe-unioned options remain best-effort.
           const unsupportedConfigIds = configSelections
             .map((selection) => selection.id)
-            .filter((id) => !availableConfigIds.has(id));
+            .filter((id) => !availableConfigIds.has(id) && !isBindingEffortOption(id));
           if (unsupportedConfigIds.length > 0) {
             yield* Effect.logWarning(
               "ACP session does not expose requested configuration option(s)",
@@ -7295,9 +7467,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             );
           }
           for (const selection of configSelections) {
-            if (!availableConfigIds.has(selection.id)) continue;
-            // Advertised values union models; skip per-model rejections instead of failing session open.
-            const option = configOptions.find((candidate) => candidate.id === selection.id);
+            const bindingEffort =
+              isBindingEffortOption(selection.id) &&
+              typeof selection.value === "string" &&
+              selection.value.trim().length > 0;
+            if (!availableConfigIds.has(selection.id)) {
+              if (bindingEffort && typeof selection.value === "string") {
+                return yield* new ProviderOptionSelectionError({
+                  model: modelSelection.model,
+                  optionId: selection.id,
+                  value: selection.value,
+                  reason: "missing_option",
+                });
+              }
+              continue;
+            }
+            // Re-read live options so a model switch that removes e.g. xhigh is caught before sending.
+            const liveConfigOptions = yield* runtime.getConfigOptions;
+            const option = liveConfigOptions.find((candidate) => candidate.id === selection.id);
             if (
               option !== undefined &&
               option.type === "select" &&
@@ -7306,18 +7493,58 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const advertisedValues = option.options.flatMap((entry) =>
                 "value" in entry ? [entry.value] : entry.options.map((choice) => choice.value),
               );
-              if (!advertisedValues.includes(selection.value)) continue;
-            }
-            yield* runtime.setConfigOption(selection.id, selection.value).pipe(
-              Effect.catchTags({
-                AcpRequestError: (error) =>
-                  Effect.logWarning("ACP session rejected a configuration option value", {
+              if (!advertisedValues.includes(selection.value)) {
+                if (bindingEffort) {
+                  return yield* new ProviderOptionSelectionError({
+                    model: modelSelection.model,
                     optionId: selection.id,
                     value: selection.value,
-                    detail: error.message,
-                  }),
-              }),
-            );
+                    reason: "unsupported_value",
+                  });
+                }
+                continue;
+              }
+            }
+            if (bindingEffort && typeof selection.value === "string") {
+              const requestedValue = selection.value;
+              const setResult = yield* runtime.setConfigOption(selection.id, requestedValue).pipe(
+                Effect.mapError((error) =>
+                  error._tag === "AcpRequestError"
+                    ? new ProviderOptionSelectionError({
+                        model: modelSelection.model,
+                        optionId: selection.id,
+                        value: requestedValue,
+                        reason: "rejected",
+                        cause: error,
+                      })
+                    : error,
+                ),
+              );
+              const afterOptions = setResult?.configOptions ?? (yield* runtime.getConfigOptions);
+              const appliedOption = afterOptions.find((candidate) => candidate.id === selection.id);
+              if (
+                appliedOption?.type === "select" &&
+                appliedOption.currentValue !== requestedValue
+              ) {
+                return yield* new ProviderOptionSelectionError({
+                  model: modelSelection.model,
+                  optionId: selection.id,
+                  value: requestedValue,
+                  reason: "not_applied",
+                });
+              }
+            } else {
+              yield* runtime.setConfigOption(selection.id, selection.value).pipe(
+                Effect.catchTags({
+                  AcpRequestError: (error) =>
+                    Effect.logWarning("ACP session rejected a configuration option value", {
+                      optionId: selection.id,
+                      value: selection.value,
+                      detail: error.message,
+                    }),
+                }),
+              );
+            }
           }
           const policyMode = flavor.sessionModeForPolicy?.(runtimePolicy);
           if (policyMode !== undefined) {
@@ -7719,7 +7946,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
           yield* (
             options.testHooks?.onDeferredFinalizeScheduled?.(ACP_DEFERRED_FINALIZE_DEBOUNCE) ??
-              Effect.void
+            Effect.void
           );
         });
 
@@ -7733,6 +7960,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
+            ...(turnInput.autoModeInstructions === undefined
+              ? {}
+              : { autoModeInstructions: turnInput.autoModeInstructions }),
           } satisfies T3AcpInstructionState;
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
           const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
@@ -7754,8 +7984,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             resolveExtractedTextPath: host.resolveExtractedTextPath,
           });
           const isNativeSlashCommand = userText.trimStart().startsWith("/");
+          const coordinator = activeAutoCoordinatorBlock(
+            turnInput.autoModeInstructions,
+            !isNativeSlashCommand && mcpSession?.capabilities?.has("orchestration") === true,
+          );
           const text = t3AcpPromptWithInstructions({
-            prompt: messageText,
+            prompt: coordinator === undefined ? messageText : `${coordinator}\n\n${messageText}`,
             state: instructionState,
             ...(previousInstructionState === undefined || compactionMarker !== undefined
               ? {}
@@ -7852,7 +8086,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           return {
             prompt,
-            instructionState: text === messageText ? undefined : instructionState,
+            instructionState: isNativeSlashCommand
+              ? undefined
+              : text !== messageText ||
+                  previousInstructionState?.autoModeInstructions !==
+                    instructionState.autoModeInstructions
+                ? instructionState
+                : undefined,
             compactionMarker,
           };
         });
@@ -7868,6 +8108,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(activeSessionSetup, null);
           yield* Ref.set(activeSelection, null);
           yield* Ref.set(activeInteractionMode, null);
+          yield* Ref.set(promptInstructionStates, new Map());
+          yield* Ref.set(compactionMarkers, new Map());
           yield* Ref.set(snapshot, {
             order: [],
             messages: new Map(),
@@ -7901,10 +8143,72 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             );
             const needsSessionActivation =
               (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartAfterInterrupt;
+            yield* Ref.set(lastTurnRoute, {
+              threadId: requestedTurnInput.threadId,
+              providerThreadId: requestedTurnInput.providerThread.id,
+            });
+            yield* Ref.set(suppressPostSettleMonitorPrompt, false);
+            yield* Ref.set(handledBackgroundTaskIdsInActiveTurn, new Set());
+            const {
+              turnInput: delivery,
+              frames,
+              continuationWasRequested,
+            } = yield* continuationPermit.withPermit(
+              Effect.gen(function* () {
+                const message = requestedTurnInput.message;
+                const wasRequested = yield* Ref.get(continuationRequested);
+                const generation = yield* Ref.get(continuationGeneration);
+                const providerWake = acpIsProviderContinuationMessage(message);
+                const wake = providerWake ? acceptedWakes.get(message.messageId) : undefined;
+                if (
+                  !needsSessionActivation &&
+                  wake !== undefined &&
+                  wake.runtimeGeneration === (yield* Ref.get(runtimeCallbackGeneration)) &&
+                  wake.sessionId === requestedSessionId &&
+                  wake.threadId === requestedTurnInput.threadId &&
+                  wake.providerThreadId === requestedTurnInput.providerThread.id
+                ) {
+                  acceptedWakes.delete(message.messageId);
+                  wakeEvidence.attached();
+                  let frames = wake.frames;
+                  const ownsOffer = wake.offerGeneration === generation;
+                  if (ownsOffer) {
+                    frames = frames.concat(
+                      yield* takeWakeFrames(requestedSessionId, wake.promptIds),
+                    );
+                    yield* Ref.update(continuationGeneration, (value) => value + 1);
+                    yield* Ref.set(continuationRequested, false);
+                  }
+                  return {
+                    turnInput: requestedTurnInput,
+                    frames,
+                    continuationWasRequested: ownsOffer && wasRequested,
+                  };
+                }
+                const turnInput = providerWake
+                  ? {
+                      ...requestedTurnInput,
+                      message: { ...message, creationSource: "server" as const },
+                    }
+                  : requestedTurnInput;
+                // An older wake or intervening user turn can prompt while another wake awaits dispatch.
+                if (!wasRequested && !acpIsAppOwnedWakeTurn(turnInput.message)) {
+                  yield* Ref.set(wakeBuffer, []);
+                  if ((yield* Ref.get(runningBackgroundTaskIds)).size === 0)
+                    wakeEvidence.consume(true);
+                }
+                return { turnInput, frames: null, continuationWasRequested: false };
+              }),
+            );
+            const turnInput = yield* ProviderAdapter.resolveBufferedTurnInput(
+              delivery,
+              frames !== null,
+            );
             if (needsSessionActivation) {
               const activated = yield* activateSession(
                 requestedSessionId,
                 requestedTurnInput.threadId,
+                requestedTurnInput.providerThread.pinnedSystemInstructions,
               );
               yield* Ref.set(activeSessionId, activated.sessionId);
               yield* setActiveSessionSetup(activated);
@@ -7918,7 +8222,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 activeInteractionMode,
                 requestedTurnInput.runtimePolicy.interactionMode,
               );
-            } else {
+            } else if (frames === null) {
               const configuredSelection = yield* Ref.get(activeSelection);
               const configuredInteractionMode = yield* Ref.get(activeInteractionMode);
               if (
@@ -7945,60 +8249,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 );
               }
             }
-            yield* validateModelSelection(requestedTurnInput.modelSelection);
-            yield* Ref.set(lastTurnRoute, {
-              threadId: requestedTurnInput.threadId,
-              providerThreadId: requestedTurnInput.providerThread.id,
-            });
-            yield* Ref.set(suppressPostSettleMonitorPrompt, false);
-            yield* Ref.set(handledBackgroundTaskIdsInActiveTurn, new Set());
-            const { turnInput, frames, continuationWasRequested } =
-              yield* continuationPermit.withPermit(
-                Effect.gen(function* () {
-                  const message = requestedTurnInput.message;
-                  const wasRequested = yield* Ref.get(continuationRequested);
-                  const generation = yield* Ref.get(continuationGeneration);
-                  const providerWake = acpIsProviderContinuationMessage(message);
-                  const wake = providerWake ? acceptedWakes.get(message.messageId) : undefined;
-                  if (
-                    wake !== undefined &&
-                    wake.runtimeGeneration === (yield* Ref.get(runtimeCallbackGeneration)) &&
-                    wake.sessionId === requestedSessionId &&
-                    wake.threadId === requestedTurnInput.threadId &&
-                    wake.providerThreadId === requestedTurnInput.providerThread.id
-                  ) {
-                    acceptedWakes.delete(message.messageId);
-                    wakeEvidence.attached();
-                    let frames = wake.frames;
-                    const ownsOffer = wake.offerGeneration === generation;
-                    if (ownsOffer) {
-                      frames = frames.concat(
-                        yield* takeWakeFrames(requestedSessionId, wake.promptIds),
-                      );
-                      yield* Ref.update(continuationGeneration, (value) => value + 1);
-                      yield* Ref.set(continuationRequested, false);
-                    }
-                    return {
-                      turnInput: requestedTurnInput,
-                      frames,
-                      continuationWasRequested: ownsOffer && wasRequested,
-                    };
-                  }
-                  const turnInput = providerWake
-                    ? {
-                        ...requestedTurnInput,
-                        message: { ...message, creationSource: "server" as const },
-                      }
-                    : requestedTurnInput;
-                  // An older wake or intervening user turn can prompt while another wake awaits dispatch.
-                  if (!wasRequested && !acpIsAppOwnedWakeTurn(turnInput.message)) {
-                    yield* Ref.set(wakeBuffer, []);
-                    if ((yield* Ref.get(runningBackgroundTaskIds)).size === 0)
-                      wakeEvidence.consume(true);
-                  }
-                  return { turnInput, frames: null, continuationWasRequested: false };
-                }),
-              );
+            const expected = turnInput.expectedExecutionProfile;
+            if (expected !== undefined) {
+              const observed =
+                runtime.getExecutionProfile === undefined
+                  ? undefined
+                  : yield* runtime.getExecutionProfile(requestedSessionId);
+              if (
+                observed === undefined ||
+                (flavor.requiresAutoModelFunding && !observed.modelFundingIncluded) ||
+                !ProviderAdapter.executionProfileMatches(expected, observed.model, observed.options)
+              ) {
+                return yield* ProviderAdapter.executionProfileRefusal(
+                  driver,
+                  turnInput,
+                  "ACP did not confirm the selected profile and its required funding in this session.",
+                );
+              }
+            }
+            if (frames === null) yield* validateModelSelection(turnInput.modelSelection);
             if (!acpIsAppOwnedWakeTurn(turnInput.message)) {
               yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
             }
@@ -8096,6 +8365,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               threadId: turnInput.threadId,
               providerTurn: runningTurn,
             });
+            // The thread carries its stored pin, so a session pin that differs is reported once.
+            const pinnedSystemInstructions =
+              pinnedSystemInstructionsByNativeSessionId.get(requestedSessionId);
             const activeProviderThread: OrchestrationV2ProviderThread = {
               ...turnInput.providerThread,
               providerSessionId: input.providerSessionId,
@@ -8111,6 +8383,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               type: "provider_thread.updated",
               driver,
               providerThread: activeProviderThread,
+              ...(pinnedSystemInstructions !== undefined &&
+              pinnedSystemInstructionsChanged(
+                pinnedSystemInstructions,
+                turnInput.providerThread.pinnedSystemInstructions,
+              )
+                ? { pinnedSystemInstructions }
+                : {}),
             });
             yield* rememberSnapshotMessage({
               createdBy: turnInput.message.createdBy,
@@ -8173,7 +8452,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const checkPromptOutcome =
               flavor.watchPromptOutcome === undefined
                 ? undefined
-                : yield* flavor.watchPromptOutcome(requestedSessionId);
+                : yield* flavor.watchPromptOutcome(
+                    requestedSessionId,
+                    requestedTurnInput.modelSelection.model,
+                  );
             const promptGeneration = yield* Ref.get(runtimeCallbackGeneration);
             yield* runtime.prompt({ prompt: promptParts!.prompt }).pipe(
               Effect.tap(() =>
@@ -8217,6 +8499,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 runRuntimeCallbackAtGeneration(
                   promptGeneration,
                   Effect.gen(function* () {
+                    // Even a turn that already settled must not reuse a process the flavor retired.
+                    if (flavor.restartRuntimeAfterPromptResult?.(result) === true) {
+                      yield* Ref.set(runtimeRestartRequired, true);
+                    }
                     if (context.finalized || followsAgentWorkState) return;
                     // ACP v2 reports a failed prompt as an idle `error`, not an RPC error.
                     const idleError = result.stopReason === "error" && !context.interrupted;
@@ -8286,13 +8572,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         error.success._tag === "AcpRequestError" &&
                         error.success.code === -32800);
                     const failure = Cause.squash(cause);
+                    if (flavor.reportsPerTurnPromptUsage === true && !context.finalized) {
+                      const partialUsage = flavor.extractPromptFailureUsage?.(failure);
+                      if (partialUsage !== undefined) {
+                        context.promptUsage = partialUsage;
+                      }
+                    }
                     if (!interrupted && flavor.restartRuntimeAfterPromptError?.(failure) === true) {
                       yield* Ref.set(runtimeRestartRequired, true);
                     }
                     yield* finalizeTurn(
                       context,
                       interrupted ? "interrupted" : "failed",
-                      flavor.promptFailure?.(failure) ??
+                      signInRequiredFailure(failure) ??
+                        flavor.promptFailure?.(failure) ??
                         makeProviderFailure({
                           cause: failure,
                           // Only classifies; the provider's own text stays out of the message.
@@ -8319,15 +8612,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           },
           (effect, turnInput) =>
             effect.pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver,
-                    threadId: turnInput.threadId,
-                    providerThreadId: turnInput.providerThread.id,
-                    runId: turnInput.runId,
-                    cause,
-                  }),
+              Effect.mapError((cause) =>
+                ProviderAdapter.isTurnStartError(cause)
+                  ? cause
+                  : new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver,
+                      threadId: turnInput.threadId,
+                      providerThreadId: turnInput.providerThread.id,
+                      runId: turnInput.runId,
+                      cause,
+                    }),
               ),
             ),
         );
@@ -8493,9 +8787,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ...(itemIdentityVersion === undefined ? {} : { itemIdentityVersion }),
                     now,
                   });
+                  // A replacement keeps the row's stored pin so startTurn reports only a real change.
                   const providerThread =
                     threadInput.forceNewNativeThread && threadInput.existingProviderThread
-                      ? { ...created, id: threadInput.existingProviderThread.id }
+                      ? {
+                          ...created,
+                          id: threadInput.existingProviderThread.id,
+                          pinnedSystemInstructions:
+                            threadInput.existingProviderThread.pinnedSystemInstructions ?? null,
+                        }
                       : created;
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(sessionId, providerThread),
@@ -8548,6 +8848,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     const activated = yield* activateSession(
                       sessionId,
                       threadInput.providerThread.appThreadId,
+                      threadInput.providerThread.pinnedSystemInstructions,
                     ).pipe(Effect.tapError(() => restorePreviousItemIdentity));
                     yield* Ref.set(activeSessionId, activated.sessionId);
                     yield* setActiveSessionSetup(activated);
@@ -8580,6 +8881,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 ),
               ),
           ),
+          resolvesBufferedTurns: true,
+          confirmsExecutionProfile: true,
           startTurn,
           ...(flavor.supportsCompaction === true
             ? {
@@ -8999,7 +9302,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     prepareTerminalEnvironment(mcpContext, sessionId);
                     const activated = yield* runtime.loadSession(
                       sessionId,
-                      acpMcpActivation(mcpContext),
+                      activationOptionsWithSessionMeta(
+                        mcpContext,
+                        snapshotInput.providerThread.pinnedSystemInstructions,
+                      ),
+                    );
+                    rememberSessionPinnedSystemInstructions(
+                      activated.sessionId,
+                      activated.initializeResult,
+                      snapshotInput.providerThread.pinnedSystemInstructions,
                     );
                     rememberTerminalEnvironment(
                       activated.sessionId,
@@ -9126,7 +9437,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   prepareTerminalEnvironment(mcpContext);
                   const forked = yield* runtime.forkSession(
                     sourceSessionId,
-                    acpMcpActivation(mcpContext),
+                    activationOptionsWithSessionMeta(
+                      mcpContext,
+                      forkInput.sourceProviderThread.pinnedSystemInstructions,
+                    ),
+                  );
+                  rememberSessionPinnedSystemInstructions(
+                    forked.sessionId,
+                    forked.initializeResult,
+                    forkInput.sourceProviderThread.pinnedSystemInstructions,
                   );
                   rememberTerminalEnvironment(
                     forked.sessionId,
@@ -9181,15 +9500,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
       },
       (effect, input) =>
         effect.pipe(
-          Effect.mapError(
-            (cause) =>
-              new ProviderAdapter.ProviderAdapterOpenSessionError({
-                driver,
-                providerSessionId: input.providerSessionId,
-                ...(flavor.requiresSignIn?.(cause) === true ? { requiresSignIn: true } : {}),
-                cause,
-              }),
-          ),
+          Effect.mapError((cause) => {
+            const failure = signInRequiredFailure(cause);
+            return new ProviderAdapter.ProviderAdapterOpenSessionError({
+              driver,
+              providerSessionId: input.providerSessionId,
+              ...(failure === undefined ? {} : { requiresSignIn: true, failure }),
+              cause,
+            });
+          }),
         ),
     ),
   });

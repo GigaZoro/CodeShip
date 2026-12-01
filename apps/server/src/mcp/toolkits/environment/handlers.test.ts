@@ -1,19 +1,19 @@
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { expect, it } from "@effect/vitest";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  MACHINE_SHARED_SETTING_KEYS,
-  type MachineSharedSettingKey,
-  ProviderInstanceId,
-  ProviderDriverKind,
   ServerSettingsError,
   type ServerSettingsPatch,
-  type ServerProvider,
-  ThreadId,
-  type OrchestrationV2ThreadShell,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
+import {
+  MACHINE_SHARED_SETTING_KEYS,
+  type MachineSharedSettingKey,
+} from "@t3tools/contracts/sharedSettings";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -645,7 +645,6 @@ const SHARED_SETTING_EXCLUSIONS = {
     "The user controls the instructions for generated thread titles in Settings.",
   sourceControlWriterModelSelection: "The user selects the model that writes commits and PR text.",
   reviewGuideModelSelection: "The user selects the model that generates review guides.",
-  finalReviewByDefault: "The user sets when new threads should request a final review.",
   defaultRuntimeMode: "The user chooses the default approval mode for future agent turns.",
   responseStreamingMode: "The user controls how streamed responses appear in clients.",
   idleCompaction: "The user controls automatic compaction of idle conversation context.",
@@ -653,6 +652,8 @@ const SHARED_SETTING_EXCLUSIONS = {
   autoResumeLimitedThreads: "The tools read and update recovery modes through usageLimitRecovery.",
   failoverLimitedThreads: "The tools read and update recovery modes through usageLimitRecovery.",
   sidebarAutoSettleAfterDays: "The user decides how long idle threads remain in the sidebar.",
+  stalledThreadAfterMinutes:
+    "The user decides how long a quiet running thread takes to appear as Stalled.",
   sidebarAutoSettleOnMerge: "The user decides whether a merge automatically settles a thread.",
   sidebarAutoSettleScheduledThreads:
     "The user decides whether completed scheduled threads settle automatically.",

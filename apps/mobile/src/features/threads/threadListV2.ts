@@ -31,8 +31,11 @@ import { collectFinishedNotSeen } from "@t3tools/client-runtime/state/needs-you-
 import { matchesAnyThreadTag } from "@t3tools/client-runtime/state/thread-tag-filter";
 import {
   hasUnseenCompletion as threadHasUnseenCompletion,
+  isThreadStalled,
   matchesThreadListStatus,
   resolveThreadStatus,
+  threadListDeadlines,
+  type ThreadListDeadlineInput,
   type ThreadListStatusFilter,
 } from "@t3tools/client-runtime/state/thread-status";
 
@@ -47,6 +50,13 @@ import {
   type ThreadListSort,
 } from "@t3tools/client-runtime/state/thread-sort";
 import { isListedThreadLineage, type EnvironmentId, type ProjectId } from "@t3tools/contracts";
+import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
+import {
+  type ChatNestingAccessors,
+  type ChatParentOpenState,
+  type NestedChatRow,
+  nestChatRows,
+} from "@t3tools/client-runtime/chat-nesting";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 
 import type { ThreadListProvider } from "../../state/thread-list-environments";
@@ -164,39 +174,40 @@ export function resolveThreadListV2SnoozeGateExpiryMs(
   return messageAtMs + QUEUED_TURN_START_GRACE_MS;
 }
 
-/** The earliest `snoozedUntil` strictly after `nowMs`, in epoch ms. */
-export function nextSnoozeWakeAfter(
-  threads: ReadonlyArray<{ readonly snoozedUntil?: string | null }>,
+/** The earliest snooze end or stall strictly after `nowMs`, in epoch ms. */
+export function nextThreadListDeadlineAfter(
+  threads: ReadonlyArray<ThreadListDeadlineInput>,
   nowMs: number,
 ): number | null {
   let next: number | null = null;
   for (const thread of threads) {
-    if (thread.snoozedUntil == null) continue;
-    const wakeAtMs = Date.parse(thread.snoozedUntil);
-    if (wakeAtMs > nowMs && (next === null || wakeAtMs < next)) next = wakeAtMs;
+    for (const deadline of threadListDeadlines(thread)) {
+      if (deadline > nowMs && (next === null || deadline < next)) next = deadline;
+    }
   }
   return next;
 }
 
-// Outside search, the clock only changes list membership/order at snooze deadlines.
+// Outside search, the clock only changes list membership/order at snooze and stall deadlines.
 export function threadListV2LayoutTime(input: {
-  readonly threads: ReadonlyArray<{ readonly snoozedUntil?: string | null }>;
+  readonly threads: ReadonlyArray<ThreadListDeadlineInput>;
   readonly now: string;
   readonly searchQuery: string;
 }) {
   if (input.searchQuery !== "") return input.now;
   const nowMs = Date.parse(input.now);
   if (!Number.isFinite(nowMs)) return input.now;
-  let previousWakeAt: number | undefined;
-  let nextWakeAt: number | undefined;
+  let previousDeadline: number | undefined;
+  let nextDeadline: number | undefined;
   for (const thread of input.threads) {
-    if (thread.snoozedUntil == null) continue;
-    const wakeAt = Date.parse(thread.snoozedUntil);
-    if (!Number.isFinite(wakeAt)) continue;
-    if (wakeAt <= nowMs) previousWakeAt = Math.max(previousWakeAt ?? wakeAt, wakeAt);
-    else nextWakeAt = Math.min(nextWakeAt ?? wakeAt, wakeAt);
+    for (const deadline of threadListDeadlines(thread)) {
+      if (deadline <= nowMs) previousDeadline = Math.max(previousDeadline ?? deadline, deadline);
+      else nextDeadline = Math.min(nextDeadline ?? deadline, deadline);
+    }
   }
-  return new Date(previousWakeAt ?? (nextWakeAt === undefined ? 0 : nextWakeAt - 1)).toISOString();
+  return new Date(
+    previousDeadline ?? (nextDeadline === undefined ? 0 : nextDeadline - 1),
+  ).toISOString();
 }
 
 export const THREAD_LIST_V2_SETTLED_INITIAL_COUNT = 10;
@@ -288,7 +299,31 @@ export interface ThreadListV2Item {
   readonly later?: boolean;
   /** Listed under "Finished, not seen", and again in its own shelf below. */
   readonly finishedNotSeen?: boolean;
+  /** "Nest child chats": the row's depth in its chat tree and the rows listed under it. */
+  readonly nestDepth?: number;
+  readonly nestedChildCount?: number;
+  readonly nestedChildrenExpanded?: boolean;
 }
+
+const NO_OPEN_CHAT_PARENTS: ChatParentOpenState = new Map();
+
+/** The key a chat's parent open state and the selected thread are stored under. */
+export function threadListChatKey(thread: {
+  readonly environmentId: string;
+  readonly id: string;
+}): string {
+  return `${thread.environmentId}:${thread.id}`;
+}
+
+const THREAD_LIST_CHAT_NESTING: ChatNestingAccessors<EnvironmentThreadShell> = {
+  keyOf: threadListChatKey,
+  parentKeyOf: (thread) => {
+    const parent = chatParentRef(thread);
+    return parent === null
+      ? null
+      : threadListChatKey({ environmentId: parent.environmentId, id: parent.threadId });
+  },
+};
 
 interface ThreadListV2FolderBase {
   readonly key: string;
@@ -414,6 +449,8 @@ export interface ThreadListV2ThreadListItem {
   readonly canMoveDown: boolean;
   /** The kind of folder the row sits in; its row leaves out what the folder already says. */
   readonly folderKind: ThreadListV2Folder["kind"] | null;
+  readonly inMachineFolder: boolean;
+  readonly inProjectFolder: boolean;
 }
 
 export interface ThreadListV2PendingListItem {
@@ -525,6 +562,9 @@ export function threadListV2ListItemsAreEqual(
         previous.item.pinned === item.item.pinned &&
         previous.item.needsYou === item.item.needsYou &&
         previous.item.finishedNotSeen === item.item.finishedNotSeen &&
+        previous.item.nestDepth === item.item.nestDepth &&
+        previous.item.nestedChildCount === item.item.nestedChildCount &&
+        previous.item.nestedChildrenExpanded === item.item.nestedChildrenExpanded &&
         previous.item.waitingSince === item.item.waitingSince &&
         previous.item.wokeAt === item.item.wokeAt &&
         previous.snoozeWakeLabelText === item.snoozeWakeLabelText &&
@@ -534,7 +574,9 @@ export function threadListV2ListItemsAreEqual(
         previous.hasQueuedMessages === item.hasQueuedMessages &&
         previous.canMoveUp === item.canMoveUp &&
         previous.canMoveDown === item.canMoveDown &&
-        previous.folderKind === item.folderKind
+        previous.folderKind === item.folderKind &&
+        previous.inMachineFolder === item.inMachineFolder &&
+        previous.inProjectFolder === item.inProjectFolder
       );
     case "v2-pending":
       return (
@@ -703,6 +745,8 @@ export function buildThreadListV2ListItems(input: {
       canMoveUp: move?.canMoveUp === true,
       canMoveDown: move?.canMoveDown === true,
       folderKind: null,
+      inMachineFolder: false,
+      inProjectFolder: false,
     };
   });
   const pendingItems = input.pendingTasks.map((pendingTask, index): ThreadListV2ListItem => ({
@@ -762,6 +806,8 @@ export function buildThreadListV2ListItems(input: {
   let folderHeaderIndex = 0;
   let folderFooterIndex = 0;
   let folderKind: ThreadListV2Folder["kind"] | null = null;
+  let inMachineFolder = false;
+  let inProjectFolder = false;
   // A closed folder can end the active rows, so its header sits at `activeEnd`.
   for (let index = finishedEnd; index <= activeEnd; index += 1) {
     // An empty folder's header, its footer and the next folder's header can share one index.
@@ -786,6 +832,10 @@ export function buildThreadListV2ListItems(input: {
         // A nested project folder sits in a machine folder, whose machine its rows leave out too.
         folderKind =
           header.folder.kind === "project" && header.folder.nested ? "machine" : header.folder.kind;
+        inMachineFolder =
+          header.folder.kind === "machine" ||
+          (header.folder.kind === "project" && header.folder.nested);
+        inProjectFolder = header.folder.kind === "project";
         result.push({
           type: "v2-folder",
           key: `v2-folder:${header.folder.key}`,
@@ -799,7 +849,7 @@ export function buildThreadListV2ListItems(input: {
     }
     const threadItem = index < activeEnd ? threadItems[index] : undefined;
     if (threadItem?.type === "v2-thread" && folderKind !== null) {
-      result.push({ ...threadItem, folderKind });
+      result.push({ ...threadItem, folderKind, inMachineFolder, inProjectFolder });
     } else if (threadItem !== undefined) {
       result.push(threadItem);
     }
@@ -915,6 +965,8 @@ export function buildThreadListV2Items(input: {
   readonly chatFolderOlder?: ReadonlyMap<string, ThreadListV2ChatFolderOlder>;
   /** Scoped keys of threads that scheduled tasks placed nowhere; they list only while they need the user. */
   readonly hiddenTaskThreadKeys?: ReadonlySet<string>;
+  /** Set while "Nest child chats" is on: lists forks and launched chats under their parent. */
+  readonly chatNesting?: { readonly openState: ChatParentOpenState } | null;
 }): ThreadListV2Layout {
   const now = input.now;
   const pending =
@@ -968,6 +1020,7 @@ export function buildThreadListV2Items(input: {
       (statusFilter === "all" ||
         matchesThreadListStatus(thread, statusFilter, {
           woke: resolveThreadListV2WokeAt(thread, { now }) !== null,
+          stalled: isThreadStalled(thread, nowMs),
         })),
   );
   const awaiting = collectNeedsYouThreads(listableThreads, { now });
@@ -1153,6 +1206,39 @@ export function buildThreadListV2Items(input: {
           (thread) => `${thread.environmentId}:${thread.id}` === selectedThreadKey,
         );
 
+  // Each list nests on its own; Working shelf rows can be copies of folder rows.
+  type NestedRows = Map<EnvironmentThreadShell, NestedChatRow<EnvironmentThreadShell>>;
+  const nestedRows: NestedRows = new Map();
+  const workingNestedRows: NestedRows = new Map();
+  const nest = (
+    list: ReadonlyArray<EnvironmentThreadShell>,
+    into: NestedRows = nestedRows,
+  ): ReadonlyArray<EnvironmentThreadShell> => {
+    if (input.chatNesting == null) return list;
+    const rows = nestChatRows(list, THREAD_LIST_CHAT_NESTING, {
+      openState: input.chatNesting.openState,
+      revealKey: selectedThreadKey,
+    });
+    for (const row of rows) into.set(row.thread, row);
+    return rows.map((row) => row.thread);
+  };
+  // A child follows its parent, so moves step between rows not nested under one.
+  const topLevelRows = (list: ReadonlyArray<EnvironmentThreadShell>) =>
+    input.chatNesting == null
+      ? list
+      : nestChatRows(list, THREAD_LIST_CHAT_NESTING, { openState: NO_OPEN_CHAT_PARENTS }).map(
+          (row) => row.thread,
+        );
+  const nestFields = (thread: EnvironmentThreadShell, from: NestedRows = nestedRows) => {
+    const row = from.get(thread);
+    return row === undefined
+      ? {}
+      : {
+          nestDepth: row.depth,
+          nestedChildCount: row.childCount,
+          nestedChildrenExpanded: row.expanded,
+        };
+  };
   const items: ThreadListV2Item[] = needsYou.map((thread) => ({
     thread,
     variant: "card",
@@ -1182,7 +1268,7 @@ export function buildThreadListV2Items(input: {
     "pinned",
     pending,
   );
-  for (const thread of orderedPinned) {
+  for (const thread of nest(orderedPinned)) {
     items.push({
       thread,
       variant: "card",
@@ -1190,6 +1276,7 @@ export function buildThreadListV2Items(input: {
       pinned: true,
       wokeAt: resolveThreadListV2WokeAt(thread, { now }),
       isLast: false,
+      ...nestFields(thread),
     });
   }
   const pushActive = (thread: EnvironmentThreadShell) =>
@@ -1200,6 +1287,7 @@ export function buildThreadListV2Items(input: {
       pinned: false,
       wokeAt: resolveThreadListV2WokeAt(thread, { now }),
       isLast: false,
+      ...nestFields(thread),
     });
   const folderHeaders: ThreadListV2FolderHeader[] = [];
   const groupThreads = (
@@ -1288,7 +1376,7 @@ export function buildThreadListV2Items(input: {
       )
         continue;
       listedFolderSettledCounts.set(folder.key, listedCount);
-      for (const thread of pushFolderHeader(folder, visible, unlistedCount)) {
+      for (const thread of nest(pushFolderHeader(folder, visible, unlistedCount))) {
         if (settledChats.has(thread)) {
           items.push({
             thread,
@@ -1297,6 +1385,7 @@ export function buildThreadListV2Items(input: {
             pinned: false,
             wokeAt: null,
             isLast: false,
+            ...nestFields(thread),
           });
         } else {
           pushFolderThread(thread);
@@ -1315,7 +1404,7 @@ export function buildThreadListV2Items(input: {
     }
   }
   if (grouping === null) {
-    for (const thread of orderedActive) pushActive(thread);
+    for (const thread of nest(orderedActive)) pushActive(thread);
   } else {
     const threadsByFolder = groupThreads(orderedActive, grouping.folderKeyOf);
     for (const folder of grouping.folders) {
@@ -1326,21 +1415,21 @@ export function buildThreadListV2Items(input: {
         ? grouping.inner?.foldersByKey.get(folder.key)
         : undefined;
       if (grouping.inner === null || innerFolders === undefined) {
-        for (const thread of visible) pushFolderThread(thread);
+        for (const thread of nest(visible)) pushFolderThread(thread);
         continue;
       }
       const threadsByInnerFolder = groupThreads(folderThreads, grouping.inner.folderKeyOf);
       for (const innerFolder of innerFolders) {
         const innerThreads = threadsByInnerFolder.get(innerFolder.key);
         if (innerThreads === undefined) continue;
-        for (const thread of pushFolderHeader(innerFolder, innerThreads)) {
+        for (const thread of nest(pushFolderHeader(innerFolder, innerThreads))) {
           pushFolderThread(thread);
         }
       }
     }
   }
   const workingShelfHeaderIndex = orderedWorking.length > 0 ? items.length : null;
-  for (const thread of visibleWorking) {
+  for (const thread of nest(visibleWorking, workingNestedRows)) {
     items.push({
       thread,
       variant: "card",
@@ -1349,10 +1438,11 @@ export function buildThreadListV2Items(input: {
       wokeAt: resolveThreadListV2WokeAt(thread, { now }),
       isLast: false,
       copy: listedInFolder.has(thread),
+      ...nestFields(thread, workingNestedRows),
     });
   }
   const snoozedShelfHeaderIndex = orderedSnoozed.length > 0 ? items.length : null;
-  for (const thread of visibleSnoozed) {
+  for (const thread of nest(visibleSnoozed)) {
     items.push({
       thread,
       variant: "slim",
@@ -1360,6 +1450,7 @@ export function buildThreadListV2Items(input: {
       pinned: false,
       wokeAt: null,
       isLast: false,
+      ...nestFields(thread),
     });
   }
   // Under a filter older pages may still hold matches, so the shelf stays open to page them.
@@ -1367,7 +1458,7 @@ export function buildThreadListV2Items(input: {
     settledTotal > 0 || olderSettled.uncounted || input.settledReadFailed === true
       ? items.length
       : null;
-  for (const thread of visibleSettled) {
+  for (const thread of nest(visibleSettled)) {
     items.push({
       thread,
       variant: "slim",
@@ -1375,6 +1466,7 @@ export function buildThreadListV2Items(input: {
       pinned: false,
       wokeAt: null,
       isLast: false,
+      ...nestFields(thread),
     });
   }
   const last = items.at(-1);
@@ -1404,6 +1496,10 @@ export function buildThreadListV2Items(input: {
     settledShelfHeaderIndex,
     nextSnoozeWakeAt,
     contentOnlyThreadKeys,
-    listedSections: { pinned: orderedPinned, active: orderedActive, activeManualOrder },
+    listedSections: {
+      pinned: topLevelRows(orderedPinned),
+      active: topLevelRows(orderedActive),
+      activeManualOrder,
+    },
   };
 }

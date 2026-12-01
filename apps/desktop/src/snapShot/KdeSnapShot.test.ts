@@ -14,6 +14,7 @@ vi.mock("electron", () => ({
   },
 }));
 import { KdeCaptureSetup, captureKdeWindow, kdeCapturePaths } from "./KdeSnapShot.ts";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 let directory: string;
 let paths: { bundle: string; dataHome: string };
@@ -126,12 +127,15 @@ it("does not report a successful install when the registry cannot be refreshed",
   await expect(setup.perform("install-kde-helper")).rejects.toThrow("KDE couldn't register");
 });
 
-it("refuses symlink destinations and unrelated desktop entries", async () => {
-  const { desktop, executable } = kdeCapturePaths(paths);
+it("refuses unrelated desktop entries", async () => {
+  const { desktop } = kdeCapturePaths(paths);
   await NodeFSP.mkdir(NodePath.dirname(desktop), { recursive: true });
   await NodeFSP.writeFile(desktop, "[Desktop Entry]\nName=Unrelated");
   await expect(setup.perform("install-kde-helper")).rejects.toThrow("Another desktop entry");
-  await NodeFSP.unlink(desktop);
+});
+
+it.skipIf(!symlinksSupported)("refuses symlink destinations", async () => {
+  const { executable } = kdeCapturePaths(paths);
   await NodeFSP.mkdir(NodePath.dirname(executable), { recursive: true });
   await NodeFSP.symlink(paths.bundle, executable);
   await expect(setup.perform("install-kde-helper")).rejects.toThrow("regular files");

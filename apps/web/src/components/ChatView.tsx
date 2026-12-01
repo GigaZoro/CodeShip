@@ -33,6 +33,8 @@ import { useRightPanelActions } from "./chat/useRightPanelActions";
 import { type TerminalLaunchContext, useChatTerminalActions } from "./chat/useChatTerminalActions";
 import { useComposerSend } from "./chat/useComposerSend";
 import { useComposerResume } from "./chat/useComposerResume";
+import { limitAlternativeSelection } from "@t3tools/client-runtime/usage-holds";
+import { providerLimitBannerItem, useThreadLimitStand } from "./chat/ProviderLimitBanner";
 import { useImplementPlanInNewThread } from "./chat/useProposedPlanSend";
 import { ThreadFind, ThreadFindCanvas } from "./chat/ThreadFindProvider";
 import { closeThreadFind, openThreadFind, useThreadFindOpen } from "./chat/threadFindStore";
@@ -60,6 +62,7 @@ import type { UsageLimitSourceSnapshots } from "@t3tools/contracts";
 import { feedbackBannerItem } from "./chat/ComposerFeedback";
 import { useUsageLimitsPanel } from "./chat/useUsageLimitsPanel";
 import { useWorktreeSetup } from "./chat/useWorktreeSetup";
+import { readLoadedChatParentRef } from "../lib/chatParent";
 import { type ChatShortcutCommands, useChatShortcuts } from "./chat/useChatShortcuts";
 import {
   APPROVAL_SHORTCUT_DECISIONS,
@@ -125,6 +128,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { resolveAutoModelSelection } from "@t3tools/shared/serverSettings";
+import { describeAutoRoute, threadAutoRouteDecision } from "@t3tools/client-runtime/model-traits";
 import { projectScriptCwd, resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveThreadReferenceCopyTarget } from "@t3tools/client-runtime/thread-reference";
@@ -310,13 +314,15 @@ import {
 } from "./chat/PanelLayoutControls";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { ThreadDetailsPanel } from "./chat/ThreadDetailsPanel";
+import { ThreadVitalsStrip } from "./chat/ThreadVitalsStrip";
 import { publishAgentActionsTarget } from "./chat/agentActions";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import { DraftRecentThreads } from "./chat/DraftRecentThreads";
 import { resolveEffectiveEnvMode, resolveLocalCheckoutBranchMismatch } from "./BranchToolbar.logic";
 import {
-  getProviderStatusBannerKey,
-  shouldShowProviderStatusBanner,
+  getProviderStatusNoticeKey,
+  providerStatusNotice,
+  shouldShowProviderStatusNotice,
 } from "./chat/ProviderStatusBanner";
 import {
   getThreadErrorBannerKey,
@@ -399,6 +405,7 @@ import type { CodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplat
 
 const EMPTY_FEEDBACK_SUBMISSIONS: ReadonlyArray<CodexFeedbackSubmission> = [];
 const EMPTY_TURN_ITEMS: ThreadStructure["turnItems"] = [];
+const EMPTY_SUBAGENTS: ThreadStructure["subagents"] = [];
 const EMPTY_AUTO_UPDATE_ENVIRONMENTS: ReadonlyArray<EnvironmentPresentation> = [];
 const EMPTY_COMPOSER_BANNER_ITEMS: ReadonlyArray<ThreadNotice> = [];
 
@@ -1252,6 +1259,7 @@ export default function ChatView(props: ChatViewProps) {
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
+  const autoReceipt = threadAutoRouteDecision(serverProjection);
   const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
     ?.environmentId;
   const providerStatuses =
@@ -1742,20 +1750,28 @@ export default function ChatView(props: ChatViewProps) {
     null,
     DismissedFallbackWindowSchema,
   );
-  const providerStatusBannerKey = getProviderStatusBannerKey(activeProviderStatus);
-  const [dismissedProviderStatusBannerKey, setDismissedProviderStatusBannerKey] = useState<
+  const awaitingAutoSelection =
+    activeLatestRun == null &&
+    (
+      composerSelectedModelSelection ??
+      activeThread?.modelSelection ??
+      activeProjectDefaultModelSelection
+    )?.quotaAwareAuto === true;
+  const noticeProviderStatus = awaitingAutoSelection ? null : activeProviderStatus;
+  const providerStatusNoticeKey = getProviderStatusNoticeKey(noticeProviderStatus);
+  const [dismissedProviderStatusNoticeKey, setDismissedProviderStatusNoticeKey] = useState<
     string | null
   >(null);
-  if (providerStatusBannerKey === null && dismissedProviderStatusBannerKey !== null) {
-    setDismissedProviderStatusBannerKey(null);
+  if (providerStatusNoticeKey === null && dismissedProviderStatusNoticeKey !== null) {
+    setDismissedProviderStatusNoticeKey(null);
   }
-  const visibleProviderStatus = shouldShowProviderStatusBanner(
-    activeProviderStatus,
-    dismissedProviderStatusBannerKey,
+  const visibleProviderStatus = shouldShowProviderStatusNotice(
+    noticeProviderStatus,
+    dismissedProviderStatusNoticeKey,
   )
-    ? activeProviderStatus
+    ? noticeProviderStatus
     : null;
-  const hasTimelineTopBanner = Boolean(timelineThreadError) || visibleProviderStatus !== null;
+  const hasTimelineTopBanner = Boolean(timelineThreadError);
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
   const activeThreadWorktreePath = activeThread?.worktreePath ?? null;
   const activeWorkspaceRoot = activeThreadWorktreePath ?? activeProjectCwd ?? undefined;
@@ -1994,7 +2010,7 @@ export default function ChatView(props: ChatViewProps) {
       : null;
   const canvasPreview = useThreadPreviewCanvasSource(activeThreadRef, shownPreviewMiniPlayer);
   const threadPanelInlineOpen = useRightPanelStore((state) =>
-    selectThreadPanelOpen(state.threadPanelVisibilityByThreadKey, activeThreadRef, "inline"),
+    selectThreadPanelOpen(state, activeThreadRef, "inline", draftId !== null),
   );
   // Selects only the mode, so canvas resizes rerender the chat view only when the
   // card switches presentation.
@@ -2010,11 +2026,7 @@ export default function ChatView(props: ChatViewProps) {
       }).detailsCardMode,
   );
   const threadPanelOpen = useRightPanelStore((state) =>
-    selectThreadPanelOpen(
-      state.threadPanelVisibilityByThreadKey,
-      activeThreadRef,
-      threadPanelPresentation,
-    ),
+    selectThreadPanelOpen(state, activeThreadRef, threadPanelPresentation, draftId !== null),
   );
   const supportsThreadPullRequests = serverConfig !== null;
   const visiblePullRequests = visibleThreadPullRequests(
@@ -2429,6 +2441,7 @@ export default function ChatView(props: ChatViewProps) {
     deviceStateLoaded,
     pullRequestPanelTarget,
     threadPanelPresentation,
+    isDraft: draftId !== null,
     isServerThread,
     embedded,
     isGitRepo,
@@ -2484,6 +2497,7 @@ export default function ChatView(props: ChatViewProps) {
     isWorking,
     pendingBackgroundTasks,
     turnItems: serverProjection?.turnItems ?? EMPTY_TURN_ITEMS,
+    subagents: serverProjection?.subagents ?? EMPTY_SUBAGENTS,
     activePendingApproval,
     activePendingUserInput,
     localCheckoutBranchMismatch,
@@ -2634,7 +2648,7 @@ export default function ChatView(props: ChatViewProps) {
           },
         })
       : null;
-  const composerBannerItems = ((): ThreadNotice[] => {
+  const baseComposerBannerItems = ((): ThreadNotice[] => {
     const fallbackSelection = draftFallback?.selection;
     const defaultSelection =
       draftDefaultModelSelection ??
@@ -2664,7 +2678,7 @@ export default function ChatView(props: ChatViewProps) {
         ? [
             modelFallbackBannerItem({
               fallbackModelName:
-                fallbackSelection.autoAccount === true
+                fallbackSelection.autoAccount === true || fallbackSelection.quotaAwareAuto === true
                   ? "Auto"
                   : (providerStatuses
                       .find((provider) => provider.instanceId === fallbackSelection.instanceId)
@@ -2685,6 +2699,7 @@ export default function ChatView(props: ChatViewProps) {
               onUseDefault: () =>
                 onProviderModelSelectStable(defaultSelection.instanceId, defaultSelection.model, {
                   autoAccount: defaultSelection.autoAccount === true,
+                  ...(defaultSelection.quotaAwareAuto ? { quotaAwareAuto: true } : {}),
                   ...(defaultSelection.autoAccount === true
                     ? { modelOptions: defaultSelection.options }
                     : {}),
@@ -2889,6 +2904,15 @@ export default function ChatView(props: ChatViewProps) {
       "thread.copyReference": ({ event }) => {
         if (!event.repeat) copyActiveThreadReference();
       },
+      "thread.goToParent": ({ event }) => {
+        const parentRef = activeThread ? readLoadedChatParentRef(activeThread) : null;
+        if (parentRef === null) return false;
+        if (event.repeat) return;
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams(parentRef),
+        });
+      },
       "thread.sideChat": ({ event }) => {
         if (!sideChat.available || sideChatDisabledReason !== null) return false;
         if (!event.repeat) void sideChat.open();
@@ -2992,7 +3016,7 @@ export default function ChatView(props: ChatViewProps) {
     setPendingServerThreadStartFromOriginByThreadId,
     scheduleComposerFocus,
   });
-  const { onResume, isResuming } = useComposerResume({
+  const { onResume, resumeOn, isResuming } = useComposerResume({
     environmentId,
     routeThreadKey,
     currentRouteThreadKeyRef,
@@ -3012,6 +3036,55 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     setThreadError,
   });
+  const { limited: limitStand, refresh: refreshLimitStand } = useThreadLimitStand(
+    environmentId,
+    activeThreadShell?.id ?? null,
+  );
+  const composerBannerItems: ThreadNotice[] =
+    limitStand === null || !activeThreadShell
+      ? baseComposerBannerItems
+      : [
+          ...baseComposerBannerItems,
+          providerLimitBannerItem({
+            threadId: activeThreadShell.id,
+            limited: limitStand,
+            providers: providerStatuses,
+            timestampFormat,
+            onContinueOn: async (alternative) => {
+              const modelSelection = limitAlternativeSelection(
+                alternative,
+                activeThreadShell.modelSelection,
+              );
+              const switched = await updateThreadMetadata({
+                environmentId,
+                input: {
+                  threadId: activeThreadShell.id,
+                  modelSelection,
+                  continueQueuedFrom: activeThreadShell.modelSelection,
+                },
+              });
+              if (switched._tag === "Failure") throw squashAtomCommandFailure(switched);
+              onProviderModelSelectStable(alternative.instanceId, alternative.model, {
+                autoAccount: modelSelection.autoAccount === true,
+                focusComposer: false,
+              });
+              refreshLimitStand();
+              await resumeOn(modelSelection);
+            },
+          }),
+        ];
+  const threadNoticeItems =
+    visibleProviderStatus === null
+      ? composerBannerItems
+      : [
+          ...composerBannerItems,
+          providerStatusNotice({
+            environmentId,
+            status: visibleProviderStatus,
+            onDismiss: () => setDismissedProviderStatusNoticeKey(providerStatusNoticeKey),
+            onOpenProviderSetup: openProviderSetupStable,
+          }),
+        ];
   const onImplementPlanInNewThread = useImplementPlanInNewThread({
     environmentId,
     routeThreadKey,
@@ -3582,6 +3655,18 @@ export default function ChatView(props: ChatViewProps) {
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+              trailing={
+                threadPanelPresentation === "inline" && threadPanelInlineOpen ? null : (
+                  <ThreadVitalsStrip
+                    environmentId={activeThread.environmentId}
+                    gitCwd={gitCwd}
+                    isGitRepo={isGitRepo}
+                    pullRequests={visiblePullRequests}
+                    contextUsedPercentage={activeContextWindow?.usedPercentage ?? null}
+                    handle={threadPanelPopoverHandle}
+                  />
+                )
+              }
             />
           </header>
         )}
@@ -3599,6 +3684,7 @@ export default function ChatView(props: ChatViewProps) {
             preview={canvasPreview}
             detailsCardTopInset={isThreadFindActive ? THREAD_FIND_BAR_RESERVED_HEIGHT : 0}
             hostsNeedsYou={!embedded}
+            detailsCardInlineOpen={threadPanelInlineOpen}
             composerOverlayElement={isDraftHeroState ? null : composerOverlayElement}
             data-chat-workspace-drop-target="true"
             onDragEnter={workspaceFileDropHandlers.onDragEnter}
@@ -3609,11 +3695,6 @@ export default function ChatView(props: ChatViewProps) {
             <ThreadFind onClose={focusComposerStable} />
             {isWorkspaceFileDragActive ? <WorkspaceFileDropOverlay /> : null}
             <ChatBannerLane
-              environmentId={activeThread.environmentId}
-              providerStatus={visibleProviderStatus}
-              providerStatusBannerKey={providerStatusBannerKey}
-              setDismissedProviderStatusBannerKey={setDismissedProviderStatusBannerKey}
-              onOpenProviderSetup={openProviderSetupStable}
               threadId={activeThread.id}
               threadError={timelineThreadError}
               threadErrorClass={
@@ -3794,6 +3875,11 @@ export default function ChatView(props: ChatViewProps) {
                     }
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
+                    {autoReceipt ? (
+                      <p className="px-3 pb-1 text-xs text-muted-foreground">
+                        {describeAutoRoute(autoReceipt, providerStatuses)}
+                      </p>
+                    ) : null}
                     <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                       <ComposerSurface.Host
                         inert={queuedRunEdit.isSaving}
@@ -3896,9 +3982,9 @@ export default function ChatView(props: ChatViewProps) {
                               }
                               isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
                               bannerItems={
-                                composerBannerItems.length === 0
+                                threadNoticeItems.length === 0
                                   ? EMPTY_COMPOSER_BANNER_ITEMS
-                                  : composerBannerItems
+                                  : threadNoticeItems
                               }
                               detachedNoticeTarget={
                                 isDraftHeroState ? heroNoticeElement : undefined

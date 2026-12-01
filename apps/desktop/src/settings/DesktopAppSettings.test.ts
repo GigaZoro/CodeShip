@@ -2,9 +2,11 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -243,32 +245,34 @@ describe("DesktopSettings", () => {
     ),
   );
 
-  it.effect("saves through a symlinked settings file without replacing the link", () =>
-    withSettings(
-      Effect.gen(function* () {
-        const environment = yield* DesktopEnvironment.DesktopEnvironment;
-        const fileSystem = yield* FileSystem.FileSystem;
-        const settings = yield* DesktopAppSettings.DesktopAppSettings;
-        const dotfiles = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-desktop-settings-dotfiles-",
-        });
-        const linkedSettingsPath = `${dotfiles}/desktop-settings.json`;
-        yield* fileSystem.writeFileString(linkedSettingsPath, "{}\n");
-        yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
-        yield* fileSystem.symlink(linkedSettingsPath, environment.desktopSettingsPath);
+  it.effect.skipIf(!symlinksSupported)(
+    "saves through a symlinked settings file without replacing the link",
+    () =>
+      withSettings(
+        Effect.gen(function* () {
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          const dotfiles = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-desktop-settings-dotfiles-",
+          });
+          const linkedSettingsPath = (yield* Path.Path).join(dotfiles, "desktop-settings.json");
+          yield* fileSystem.writeFileString(linkedSettingsPath, "{}\n");
+          yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+          yield* fileSystem.symlink(linkedSettingsPath, environment.desktopSettingsPath);
 
-        yield* settings.setServerExposureMode("network-accessible");
+          yield* settings.setServerExposureMode("network-accessible");
 
-        assert.equal(
-          yield* fileSystem.readLink(environment.desktopSettingsPath),
-          linkedSettingsPath,
-        );
-        const persisted = yield* decodeDesktopSettingsPatch(
-          yield* fileSystem.readFileString(linkedSettingsPath),
-        );
-        assert.equal(persisted.serverExposureMode, "network-accessible");
-      }),
-    ),
+          assert.equal(
+            yield* fileSystem.readLink(environment.desktopSettingsPath),
+            linkedSettingsPath,
+          );
+          const persisted = yield* decodeDesktopSettingsPatch(
+            yield* fileSystem.readFileString(linkedSettingsPath),
+          );
+          assert.equal(persisted.serverExposureMode, "network-accessible");
+        }),
+      ),
   );
 
   it.effect("migrates legacy implicit update channels to the runtime default", () =>

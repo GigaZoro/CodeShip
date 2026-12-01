@@ -1,3 +1,5 @@
+import { OrchestratorMcpEnvironmentTarget } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationV2StopWorkflowInput } from "@t3tools/contracts/orchestrationV2";
 import {
   OrchestratorMcpAskUserInput,
   OrchestratorMcpAskUserResult,
@@ -7,7 +9,6 @@ import {
   OrchestratorMcpClaimScheduledTaskOccurrenceResult,
   OrchestratorMcpReportScheduledRunInput,
   OrchestratorMcpReportScheduledRunResult,
-  OrchestrationV2StopWorkflowInput,
   OrchestratorMcpEnvironmentLinkInput,
   OrchestratorMcpEnvironmentLinkResult,
   OrchestratorMcpEnvironmentLinksResult,
@@ -21,11 +22,12 @@ import {
   OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpDeleteScheduledTaskInput,
   OrchestratorMcpDeleteScheduledTaskResult,
-  OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpRequestSecretInput,
   OrchestratorMcpRequestSecretResult,
   OrchestratorMcpRunCommandInput,
   OrchestratorMcpRunCommandResult,
+  OrchestratorMcpReviewAssignmentInput,
+  OrchestratorMcpReviewAssignmentResult,
   OrchestratorMcpFailure,
   OrchestratorMcpListScheduledTasksInput,
   OrchestratorMcpListScheduledTasksResult,
@@ -47,9 +49,11 @@ import {
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadWaitInput,
   OrchestratorMcpThreadWaitResult,
+} from "@t3tools/contracts/orchestratorMcp";
+import {
   ThreadMetadataMcpUpdateInput,
   ThreadMetadataMcpUpdateResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/threadMetadataMcp";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
@@ -90,7 +94,7 @@ const threadMetadataDependencies = [
 
 const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   description:
-    "List providers, models, options, runtime modes, and usage-limited accounts for `delegate_task`. Short list. `search` finds others. Any catalog model works. `usage` adds each Claude and Codex account's usage meters, resets and banked resets.",
+    "List providers, models, options and modes for `delegate_task`, including limited accounts. Use `search` for more catalog models and `usage` for meters and resets.",
   parameters: OrchestratorMcpCapabilitiesInput,
   success: OrchestratorMcpCapabilitiesResult,
   failure: OrchestratorMcpFailure,
@@ -168,6 +172,16 @@ const CommandRunTool = Tool.make("t3_command_run", {
   .annotate(Tool.Title, "Run a command")
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
+
+const ReviewAssignmentTool = Tool.make("t3_review_assignment", {
+  description:
+    "`register` snapshots files under a new handle for `delegate_task` with `isolation:{type:'assignment',handle}`: that reviewer reads only them. `revoke` ends the handle. `register` needs Full access.",
+  parameters: OrchestratorMcpReviewAssignmentInput,
+  success: OrchestratorMcpReviewAssignmentResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+}).annotate(Tool.Title, "Register review material");
 
 const ScheduleTaskTool = Tool.make("schedule_task", {
   description:
@@ -450,6 +464,7 @@ export const OrchestratorToolkit = Toolkit.make(
   TaskCancelTool,
   WorkflowStopTool,
   CommandRunTool,
+  ReviewAssignmentTool,
   ScheduleTaskTool,
   ListScheduledTasksTool,
   SharedScheduledTasksTool,

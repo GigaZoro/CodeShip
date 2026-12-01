@@ -138,6 +138,12 @@ timestamp shows when the displayed wait started. With a second Claude account,
 and continues it on an account with usage left, unless the reset is less than
 five minutes away.
 
+Claude accepts saved thinking only from the account that produced it. When a
+thread with saved thinking moves to a different account, whether you switch it or
+a limit does, it starts a fresh Claude session there with a text summary of the
+conversation. So an Auto thread with saved thinking stays on its account while
+that account has plan usage left.
+
 ## Skills
 
 Claude skills come from the config directory's `skills` folder, the project's

@@ -10,80 +10,232 @@ import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 const Step = Schema.Record(Schema.String, Schema.Unknown);
+const Job = Schema.Struct({
+  needs: Schema.optional(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
+  env: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  steps: Schema.Array(Step),
+});
 const Workflow = Schema.Struct({
   env: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-  jobs: Schema.Struct({
-    build: Schema.Struct({
-      env: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-      steps: Schema.Array(Step),
-    }),
-  }),
+  jobs: Schema.Record(Schema.String, Job),
 });
 const workflow = Schema.decodeSync(fromYaml(Workflow))(
   NodeFS.readFileSync(new URL("../.github/workflows/release-desktop.yml", import.meta.url), "utf8"),
 );
-const build = workflow.jobs.build;
+const build = workflow.jobs.build!;
+const sign = workflow.jobs.sign!;
+const verify = workflow.jobs.verify!;
 
 const runOf = (step: typeof Step.Type) => (typeof step.run === "string" ? step.run : "");
+const usesOf = (step: typeof Step.Type) => (typeof step.uses === "string" ? step.uses : "");
+const withOf = (step: typeof Step.Type): Record<string, unknown> =>
+  typeof step.with === "object" && step.with !== null ? (step.with as Record<string, unknown>) : {};
+const needsOf = (job: typeof Job.Type): ReadonlyArray<string> =>
+  job.needs === undefined ? [] : typeof job.needs === "string" ? [job.needs] : job.needs;
 const readsSecrets = (value: unknown) => /\$\{\{[^}]*\bsecrets\./.test(JSON.stringify(value));
-const builds = build.steps.flatMap((step, index) => {
-  const run = runOf(step);
-  const kind = /dist:desktop:artifact/.test(run)
-    ? "desktop"
-    : /build-cli-archive\.ts/.test(run)
-      ? "cli"
-      : undefined;
-  if (kind === undefined) return [];
-  return [
-    {
-      index,
-      kind,
-      name: step.name,
-      phase: /--phase\s+(\w+)/.exec(run)?.[1],
-      stageDir: /--stage-dir\s+"([^"]+)"/.exec(run)?.[1],
-    },
-  ];
-});
 
-describe("desktop release build", () => {
-  it("installs and stages every dependency before signing secrets reach the runner", () => {
-    const lastStage = builds.findLast((step) => step.phase === "stage");
-    expect(lastStage).toBeDefined();
-
-    expect(readsSecrets(workflow.env ?? {})).toBe(false);
-    expect(readsSecrets(build.env ?? {})).toBe(false);
-    const earlySecretSteps = build.steps
-      .slice(0, lastStage!.index + 1)
-      .filter(readsSecrets)
-      .map((step) => step.name);
-    expect(earlySecretSteps).toEqual([]);
+const extractPackagerCalls = (jobName: string, job: typeof Job.Type) =>
+  job.steps.flatMap((step, index) => {
+    const run = runOf(step);
+    const kind = /dist:desktop:artifact/.test(run)
+      ? "desktop"
+      : /build-cli-archive\.ts/.test(run)
+        ? "cli"
+        : undefined;
+    if (kind === undefined) return [];
+    return [
+      {
+        jobName,
+        index,
+        kind,
+        name: step.name,
+        condition: typeof step.if === "string" ? step.if : "",
+        phase: /--phase\s+(\w+)/.exec(run)?.[1],
+        stageDir: /--stage-dir\s+"([^"]+)"/.exec(run)?.[1],
+      },
+    ];
   });
 
-  it("signs only what an earlier stage step built", () => {
-    // A build without a phase installs and signs in the same step.
-    expect(builds.filter((step) => step.phase !== "stage" && step.phase !== "package")).toEqual([]);
-    for (const kind of ["cli", "desktop"]) {
-      expect(builds.filter((step) => step.kind === kind).map((step) => step.phase)).toEqual([
-        "stage",
-        "package",
-      ]);
+const findSigningJobViolations = (candidate: typeof Workflow.Type): Array<string> => {
+  const violations: Array<string> = [];
+  if (readsSecrets(candidate.env ?? {})) {
+    violations.push("workflow.env reads secrets");
+  }
+  for (const [jobName, job] of Object.entries(candidate.jobs)) {
+    if (!readsSecrets(job)) continue;
+    if (readsSecrets(job.env ?? {})) {
+      violations.push(`${jobName}.env exposes secrets to every step`);
     }
-    for (const packaged of builds.filter((step) => step.phase === "package")) {
-      const staged = builds.find(
+    for (const step of job.steps) {
+      const label = `${jobName}/${String(step.name ?? usesOf(step) ?? "step")}`;
+      const uses = usesOf(step);
+      if (uses.includes("setup-ci-deps")) {
+        const installArgs = String(withOf(step)["install-args"] ?? "");
+        if (!/(^|\s)--ignore-scripts(\s|$)/.test(installArgs)) {
+          violations.push(`${label}: setup-ci-deps must pass --ignore-scripts`);
+        }
+        if (!/(^|\s)--frozen-lockfile(\s|$)/.test(installArgs)) {
+          violations.push(`${label}: setup-ci-deps must pass --frozen-lockfile`);
+        }
+      }
+      const run = runOf(step);
+      for (const line of run.split("\n")) {
+        if (/^\s*#/.test(line)) continue;
+        if (
+          /\b(?:pnpm|vp|npm|yarn)\s+(?:install|ci|add)\b/.test(line) &&
+          !/--ignore-scripts/.test(line)
+        ) {
+          violations.push(`${label}: package install without --ignore-scripts (${line.trim()})`);
+        }
+      }
+      for (const forbidden of [
+        { pattern: /\bcargo\s+build\b|\bcargo-xwin\b/, reason: "compiles Rust in signing job" },
+        { pattern: /\bbuild-exe\b/, reason: "builds CLI executable in signing job" },
+        { pattern: /\besbuild\b/, reason: "runs esbuild in signing job" },
+        { pattern: /--phase\s+stage\b/, reason: "runs staging phase in signing job" },
+        {
+          pattern: /smoke-desktop-app|smoke-cli-archive|verify-windows-desktop-artifact/,
+          reason: "executes packaged artifact in signing job",
+        },
+      ]) {
+        if (forbidden.pattern.test(run)) {
+          violations.push(`${label}: ${forbidden.reason}`);
+        }
+      }
+    }
+  }
+  return violations;
+};
+
+describe("desktop release build", () => {
+  it("isolates signing secrets to a dedicated sign job separate from build and verify", () => {
+    expect(build).toBeDefined();
+    expect(sign).toBeDefined();
+    expect(verify).toBeDefined();
+
+    expect(readsSecrets(workflow.env ?? {})).toBe(false);
+    expect(readsSecrets(build)).toBe(false);
+    expect(readsSecrets(verify)).toBe(false);
+    expect(readsSecrets(sign)).toBe(true);
+
+    expect(needsOf(sign)).toContain("build");
+    expect(needsOf(verify)).toContain("sign");
+    expect(findSigningJobViolations(workflow)).toEqual([]);
+  });
+
+  it("rejects any signing job that runs dependency install scripts, builds from source, or runs the packaged app", () => {
+    const clone = () =>
+      structuredClone(workflow) as {
+        env?: Record<string, unknown>;
+        jobs: Record<
+          string,
+          {
+            needs?: string | Array<string>;
+            env?: Record<string, unknown>;
+            steps: Array<Record<string, unknown>>;
+          }
+        >;
+      };
+
+    const withoutIgnoreScripts = clone();
+    const setupStep = withoutIgnoreScripts.jobs.sign!.steps.find((step) =>
+      usesOf(step).includes("setup-ci-deps"),
+    )!;
+    setupStep.with = { "install-args": "--frozen-lockfile" };
+    expect(findSigningJobViolations(withoutIgnoreScripts)).toContainEqual(
+      expect.stringContaining("--ignore-scripts"),
+    );
+
+    const withRawInstall = clone();
+    withRawInstall.jobs.sign!.steps.push({
+      name: "Rogue install",
+      run: "pnpm install --frozen-lockfile",
+    });
+    expect(findSigningJobViolations(withRawInstall)).toContainEqual(
+      expect.stringContaining("package install without --ignore-scripts"),
+    );
+
+    const withBuildStep = clone();
+    withBuildStep.jobs.sign!.steps.push({
+      name: "Stage inside sign",
+      run: "vp run dist:desktop:artifact --phase stage",
+    });
+    expect(findSigningJobViolations(withBuildStep)).toContainEqual(
+      expect.stringContaining("staging phase in signing job"),
+    );
+
+    const withLaunchInSign = clone();
+    withLaunchInSign.jobs.sign!.steps.push({
+      name: "Launch inside sign",
+      run: "node scripts/smoke-desktop-app.ts --executable app",
+    });
+    expect(findSigningJobViolations(withLaunchInSign)).toContainEqual(
+      expect.stringContaining("executes packaged artifact in signing job"),
+    );
+  });
+
+  it("signs only staged build output transferred from the secret-free build job", () => {
+    const buildCalls = extractPackagerCalls("build", build);
+    const signCalls = extractPackagerCalls("sign", sign);
+
+    // Every packager invocation declares an explicit phase.
+    for (const call of [...buildCalls, ...signCalls]) {
+      expect(call.phase === "stage" || call.phase === "package", String(call.name)).toBe(true);
+    }
+
+    // Build stages both desktop and CLI, and only packages the unsigned Linux CLI archive early
+    // so Windows builds can consume it without waiting for signing.
+    expect(buildCalls.filter((call) => call.kind === "desktop").map((call) => call.phase)).toEqual([
+      "stage",
+    ]);
+    for (const buildPkg of buildCalls.filter((call) => call.phase === "package")) {
+      expect(buildPkg.kind).toBe("cli");
+      expect(buildPkg.condition).toContain("inputs.platform == 'linux'");
+    }
+
+    // Sign only packages pre-staged outputs matching build's stage directories.
+    expect(signCalls.map((call) => [call.kind, call.phase])).toEqual([
+      ["cli", "package"],
+      ["desktop", "package"],
+    ]);
+    for (const packaged of signCalls) {
+      const staged = buildCalls.find(
         (step) =>
           step.phase === "stage" &&
           step.kind === packaged.kind &&
-          step.index < packaged.index &&
           step.stageDir === packaged.stageDir,
       );
       expect(staged, String(packaged.name)).toBeDefined();
     }
+
+    // Build uploads the staged output archive and sign downloads it before packaging.
+    const uploadStage = build.steps.find(
+      (step) =>
+        usesOf(step).startsWith("actions/upload-artifact@") &&
+        String(withOf(step).name ?? "").startsWith("desktop-stage-"),
+    );
+    const downloadStageIndex = sign.steps.findIndex(
+      (step) =>
+        usesOf(step).startsWith("actions/download-artifact@") &&
+        String(withOf(step).name ?? "").startsWith("desktop-stage-"),
+    );
+    expect(uploadStage).toBeDefined();
+    expect(downloadStageIndex).toBeGreaterThanOrEqual(0);
+    for (const packaged of signCalls) {
+      expect(downloadStageIndex).toBeLessThan(packaged.index);
+    }
+  });
+
+  it("runs launch checks, CLI smoke tests, and Windows native checks in the secret-free verify job", () => {
+    const verifyNames = verify.steps.map((step) => String(step.name ?? ""));
+    expect(verifyNames).toContain("Verify packaged natives");
+    expect(verifyNames).toContain("Smoke-test CLI archive");
+    expect(verifyNames).toContain("Smoke-test resource monitor");
+    expect(verifyNames).toContain("Launch check");
   });
 
   it("removes the signing material a step wrote before the next step runs", () => {
-    // Steps after signing run the archive and the app, so nothing a signing step wrote or
-    // unlocked may outlive it.
-    for (const step of build.steps.filter(readsSecrets)) {
+    for (const step of sign.steps.filter(readsSecrets)) {
       const run = runOf(step);
       const name = String(step.name);
       expect(run, name).not.toMatch(/GITHUB_ENV|GITHUB_PATH|GITHUB_OUTPUT/);
@@ -110,7 +262,7 @@ describe("desktop release build", () => {
   });
 
   it("gives each platform only the secrets it signs with", () => {
-    for (const step of build.steps.filter(readsSecrets)) {
+    for (const step of sign.steps.filter(readsSecrets)) {
       for (const [variable, value] of Object.entries(step.env ?? {})) {
         if (!readsSecrets(value)) continue;
         const scoped = /^\$\{\{ inputs\.platform == '(\w+)' && secrets\.(\w+) \|\| '' \}\}$/.exec(
@@ -125,7 +277,7 @@ describe("desktop release build", () => {
   });
 
   describe.skipIf(isWindowsHost)("signing step cleanup", () => {
-    const cleanupSteps = build.steps.filter(
+    const cleanupSteps = sign.steps.filter(
       (step) => readsSecrets(step) && runOf(step).includes("trap cleanup EXIT"),
     );
     // A keychain electron-builder added, in a folder whose path has a space.
@@ -227,8 +379,7 @@ ${body}
     );
     const download = build.steps.findIndex(
       (step) =>
-        typeof step.uses === "string" &&
-        step.uses.startsWith("actions/download-artifact@") &&
+        usesOf(step).startsWith("actions/download-artifact@") &&
         JSON.stringify(step.with).includes("relay-client-tracing-config"),
     );
     // Downloaded just before the one step that reads it, which deletes it on exit and keeps it

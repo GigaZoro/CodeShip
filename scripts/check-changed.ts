@@ -79,20 +79,36 @@ import {
 import {
   ARGUMENT_CHARACTERS,
   cachedTestTasks,
+  CHANGED_TEST_GROUP_SIZE,
   changedTestRequestEnv,
   changedTestRuntime,
+  countServerTestGroups,
   gitEnvironment,
   gitPaths,
+  hostUncachedTests,
   installFingerprint,
   isFileAt,
   isReferenceRepoPath,
+  MAX_SERVER_CHAINS,
   nameKey,
+  serverTestChainCount,
   unlessAbsent,
 } from "./lib/cached-tests.ts";
-import { isSqliteBusy, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
+import {
+  isErasedTypeEditCandidate,
+  isProvablyErasedTypeEdit,
+  parseModifiedRegularFiles,
+} from "./lib/erased-type-edit.ts";
+import {
+  ensureSqliteHeader,
+  isSqliteBusy,
+  isSqliteNotADb,
+  stageTestCache,
+  testCachePartition,
+} from "./lib/staged-test-cache.ts";
 
 const GiB = 1024 ** 3;
-// The test step's limit grows by this much per selected file: server tests run one at a time.
+// The test step's limit grows by this much per selected file: each server chain runs its test files one at a time.
 const TEST_FILE_SECONDS = 120;
 // Without an explicit timeout, a test step stops growing here, so a run selecting thousands of files ends.
 // A landing raises it to what its lease has left (CHECK_CHANGED_TEST_STEP_MAX).
@@ -134,18 +150,87 @@ export const defaultConcurrency = (cores: number, availableBytes: number) =>
 
 // Another run frees its slots without telling this one, so a run that found none looks again this often.
 const SLOT_POLL_INTERVAL = "1 second";
+const CHECK_METRICS_FILE_ENV = "CHECK_CHANGED_METRICS_FILE";
+const CHECK_METRICS_SCHEMA = 1;
+
+// Unsets CHECK_CHANGED_METRICS_FILE (in any case variant) in spawned child environments so a per-run
+// temp path never leaks into nested `vp run --cache` keys or child `check:changed` runs.
+const clearMetricsEnv = (
+  source: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string | undefined> => {
+  const env: Record<string, string | undefined> = { [CHECK_METRICS_FILE_ENV]: undefined };
+  for (const key of Object.keys(source)) {
+    if (key.toUpperCase() === CHECK_METRICS_FILE_ENV) env[key] = undefined;
+  }
+  return env;
+};
+
+// Monotonic tie-breaker when multiple sharedBudget instances enqueue at the same millisecond
+// inside one process (for example, concurrent runs under TestClock).
+let nextWaiterSequence = 0;
+
+const WAITER_MARKER_PREFIX = "waiter-";
+const WAITER_MARKER_PATTERN = /^waiter-(\d+)-(\d+)-(\d+)\.sqlite$/;
+
+interface WaiterMarkerKey {
+  readonly name: string;
+  readonly timestamp: number;
+  readonly pid: number;
+  readonly sequence: number;
+}
+
+const parseWaiterMarker = (name: string): WaiterMarkerKey | undefined => {
+  const match = WAITER_MARKER_PATTERN.exec(name);
+  if (!match) return undefined;
+  return {
+    name,
+    timestamp: Number(match[1]),
+    pid: Number(match[2]),
+    sequence: Number(match[3]),
+  };
+};
+
+const compareWaiterMarker = (left: WaiterMarkerKey, right: WaiterMarkerKey) =>
+  left.timestamp - right.timestamp ||
+  left.pid - right.pid ||
+  left.sequence - right.sequence ||
+  (left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
 
 // Every run sharing `directory` draws from this budget. A slot is an open exclusive
 // transaction on its file, which the OS releases when the process exits, killed or not.
 // Open the files only through SQLite: closing any other handle drops this process's lock.
-const sharedBudget = (directory: string, size: number, landing: boolean) => {
+const sharedBudget = (
+  directory: string,
+  size: number,
+  landing: boolean,
+  platform: NodeJS.Platform,
+) => {
   const files = Array.from({ length: size }, (_, index) =>
     NodePath.join(directory, `slot-${index}.sqlite`),
   );
   let holding = 0;
   let announced = false;
+  let totalSlotWaitMs = 0;
+  let waitStartedAt: number | undefined;
   // Completed when this run frees slots, so its next step starts without waiting for a poll.
   let freed = Deferred.makeUnsafe<void>();
+
+  const startWait = Clock.currentTimeMillis.pipe(
+    Effect.map((now) => {
+      if (holding === 0 && waitStartedAt === undefined) {
+        waitStartedAt = now;
+      }
+    }),
+  );
+
+  const flushWait = Clock.currentTimeMillis.pipe(
+    Effect.map((now) => {
+      if (waitStartedAt === undefined) return;
+      const elapsed = now - waitStartedAt;
+      waitStartedAt = undefined;
+      if (elapsed > 0) totalSlotWaitMs += elapsed;
+    }),
+  );
 
   const release = Effect.fn("checkChanged.releaseSlots")(function* (
     held: ReadonlyArray<NodeSqlite.DatabaseSync>,
@@ -159,58 +244,186 @@ const sharedBudget = (directory: string, size: number, landing: boolean) => {
   });
 
   // A landing run (the one holding main's landing turn, .github/scripts/landing-turn.cjs) holds a marker file's
-  // transaction while it waits for a slot; other runs leave free slots to it. The OS drops the marker with
-  // its process, so a crashed landing blocks nobody.
+  // transaction from before its first slot until `close`; other runs start no step meanwhile, so its
+  // load-sensitive tests get the machine. The OS drops the marker with its process, so a crashed landing blocks nobody.
   const markerPrefix = "landing-wait-";
+  const markerFile = NodePath.join(directory, `${markerPrefix}${process.pid}.sqlite`);
+  const isSqliteCantOpen = (cause: unknown) =>
+    cause instanceof Error && "errcode" in cause && cause.errcode === 14;
   let marker: NodeSqlite.DatabaseSync | undefined;
+  // Each waiting non-landing run holds a FIFO waiter marker so an active run releasing a slot
+  // between steps, or a later-arriving run, cannot jump ahead of older waiting runs.
+  let waiter:
+    | { readonly key: WaiterMarkerKey; readonly file: string; readonly db: NodeSqlite.DatabaseSync }
+    | undefined;
+  let waiterTicket: { readonly key: WaiterMarkerKey; readonly file: string } | undefined;
+  // False when Windows keeps the file: another run has it open.
+  const removeMarker = (file: string) => {
+    try {
+      NodeFS.rmSync(file, { force: true });
+      return true;
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException).code;
+      if (platform === "win32" && (code === "EBUSY" || code === "EPERM")) return false;
+      throw cause;
+    }
+  };
+  const NOTADB_WARN_THRESHOLD = 3;
+  const notADbPolls = new Map<string, number>();
+  const warnedNotADb = new Set<string>();
+  /** True when another live process holds an exclusive transaction on `file`; removes stale markers. */
+  const probeMarkerLive = (file: string) => {
+    let db: NodeSqlite.DatabaseSync;
+    try {
+      db = new NodeSqlite.DatabaseSync(file);
+    } catch (cause) {
+      if (isSqliteCantOpen(cause)) return false;
+      if (isSqliteNotADb(cause)) return true;
+      throw cause;
+    }
+    try {
+      db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+    } catch (cause) {
+      db.close();
+      if (isSqliteBusy(cause) || isSqliteNotADb(cause)) return true;
+      throw cause;
+    }
+    // Nobody held it: a stale marker left behind by an exited process. Remove it while still locked,
+    // so a process reopening the name meanwhile fails its lock and retries; Windows cannot remove an open file.
+    if (platform !== "win32") removeMarker(file);
+    db.close();
+    // Kept on Windows only when another process opened it again since the close.
+    return platform === "win32" && !removeMarker(file);
+  };
+  /** False while a landing run has yet to hold its marker; true for every other run. */
   const markLanding = () => {
-    if (!landing || marker) return;
-    marker = new NodeSqlite.DatabaseSync(
-      NodePath.join(directory, `${markerPrefix}${process.pid}.sqlite`),
-    );
-    marker.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+    if (!landing || marker) return true;
+    let db: NodeSqlite.DatabaseSync;
+    try {
+      db = new NodeSqlite.DatabaseSync(markerFile);
+    } catch (cause) {
+      if (isSqliteCantOpen(cause) || isSqliteNotADb(cause)) return false;
+      throw cause;
+    }
+    try {
+      db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+    } catch (cause) {
+      db.close();
+      // Another run's stale-marker check holds it for a moment, or its empty header is still syncing.
+      if (isSqliteBusy(cause) || isSqliteNotADb(cause)) return false;
+      throw cause;
+    }
+    // That check may have removed the file before this lock; a lock on a removed file holds nobody back.
+    if (!NodeFS.existsSync(markerFile)) {
+      db.close();
+      return false;
+    }
+    marker = db;
+    return true;
   };
   const unmarkLanding = () => {
-    marker?.close();
+    if (!marker) return;
+    marker.close();
     marker = undefined;
-    NodeFS.rmSync(NodePath.join(directory, `${markerPrefix}${process.pid}.sqlite`), {
-      force: true,
-    });
+    // On Windows, unlinking a marker while another run probes it fails with EPERM or EBUSY;
+    // its transaction is already closed, so a later probe removes it once the handle closes.
+    removeMarker(markerFile);
+  };
+  /** Acquires a FIFO waiter marker for a non-landing run that is waiting with zero held slots. */
+  const markWaiter = (now: number) => {
+    if (landing || waiter) return true;
+    if (waiterTicket === undefined) {
+      const sequence = ++nextWaiterSequence;
+      const timestamp = Math.max(0, Math.floor(now));
+      const name = `${WAITER_MARKER_PREFIX}${String(timestamp).padStart(16, "0")}-${String(process.pid).padStart(10, "0")}-${String(sequence).padStart(6, "0")}.sqlite`;
+      waiterTicket = {
+        key: { name, timestamp, pid: process.pid, sequence },
+        file: NodePath.join(directory, name),
+      };
+    }
+    let db: NodeSqlite.DatabaseSync;
+    try {
+      db = new NodeSqlite.DatabaseSync(waiterTicket.file);
+    } catch (cause) {
+      if (isSqliteCantOpen(cause) || isSqliteNotADb(cause)) return false;
+      throw cause;
+    }
+    try {
+      db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+      ensureSqliteHeader(db, waiterTicket.file);
+    } catch (cause) {
+      db.close();
+      if (isSqliteBusy(cause) || isSqliteNotADb(cause)) return false;
+      throw cause;
+    }
+    // A concurrent stale-marker probe may have removed the file during ensureSqliteHeader's COMMIT window.
+    if (!NodeFS.existsSync(waiterTicket.file)) {
+      db.close();
+      return false;
+    }
+    waiter = { ...waiterTicket, db };
+    return true;
+  };
+  const unmarkWaiter = () => {
+    const current = waiter;
+    waiter = undefined;
+    waiterTicket = undefined;
+    if (!current) return;
+    current.db.close();
+    removeMarker(current.file);
   };
   const landingWaits = () =>
     NodeFS.readdirSync(directory)
-      .filter((name) => name.startsWith(markerPrefix))
-      .some((name) => {
-        const file = NodePath.join(directory, name);
-        const db = new NodeSqlite.DatabaseSync(file);
-        try {
-          db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
-        } catch (cause) {
-          if (isSqliteBusy(cause)) return true;
-          throw cause;
-        } finally {
-          db.close();
-        }
-        // Nobody held it: a marker its landing left behind.
-        NodeFS.rmSync(file, { force: true });
-        return false;
-      });
+      // A held marker's -journal file is not a database.
+      .filter((name) => name.startsWith(markerPrefix) && name.endsWith(".sqlite"))
+      .some((name) => probeMarkerLive(NodePath.join(directory, name)));
+  const olderWaiterExists = () => {
+    const self = waiter?.key;
+    const candidates = NodeFS.readdirSync(directory)
+      .flatMap((name) => {
+        const parsed = parseWaiterMarker(name);
+        if (parsed === undefined) return [];
+        if (self !== undefined && compareWaiterMarker(parsed, self) >= 0) return [];
+        return [parsed];
+      })
+      .toSorted(compareWaiterMarker);
+    return candidates.some((entry) => probeMarkerLive(NodePath.join(directory, entry.name)));
+  };
 
   const lockFree = (max: number) =>
     Effect.try({
       try: () => {
         const held: Array<NodeSqlite.DatabaseSync> = [];
-        if (!landing && landingWaits()) return held;
+        const warnNotADb: Array<string> = [];
+        if (!landing && (landingWaits() || olderWaiterExists())) return { held, warnNotADb };
         try {
           for (const file of files) {
             if (held.length === max) break;
-            const db = new NodeSqlite.DatabaseSync(file);
+            let db: NodeSqlite.DatabaseSync | undefined;
             try {
+              db = new NodeSqlite.DatabaseSync(file);
               db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+              ensureSqliteHeader(db, file);
+              notADbPolls.delete(file);
               held.push(db);
             } catch (cause) {
-              db.close();
-              if (!isSqliteBusy(cause)) throw cause;
+              db?.close();
+              if (isSqliteBusy(cause)) {
+                notADbPolls.delete(file);
+                continue;
+              }
+              if (isSqliteNotADb(cause)) {
+                // On macOS under load, a live holder's 0-byte slot file + hot journal can surface
+                // as SQLITE_NOTADB (26). Never unlink a potentially held lock; treat it as busy.
+                const count = (notADbPolls.get(file) ?? 0) + 1;
+                notADbPolls.set(file, count);
+                if (count >= NOTADB_WARN_THRESHOLD && !warnedNotADb.has(file)) {
+                  warnedNotADb.add(file);
+                  warnNotADb.push(NodePath.basename(file));
+                }
+                continue;
+              }
+              throw cause;
             }
           }
         } catch (cause) {
@@ -218,7 +431,7 @@ const sharedBudget = (directory: string, size: number, landing: boolean) => {
           throw cause;
         }
         holding += held.length;
-        return held;
+        return { held, warnNotADb };
       },
       catch: (cause) =>
         `check:changed: cannot take a budget slot in ${directory}: ${String(cause)}`,
@@ -226,36 +439,64 @@ const sharedBudget = (directory: string, size: number, landing: boolean) => {
 
   /** Waits for a free slot, then holds as many free ones as it can, up to `max`, until the scope closes. */
   const take = Effect.fnUntraced(function* (max: number) {
-    for (;;) {
-      const signal = freed;
-      const held = yield* Effect.uninterruptible(
-        lockFree(max).pipe(
-          Effect.tap((held) =>
-            held.length > 0 ? Effect.addFinalizer(() => release(held)) : Effect.void,
+    return yield* Effect.gen(function* () {
+      for (;;) {
+        // A landing starts no step unmarked.
+        if (!(yield* Effect.try({ try: markLanding, catch: String }))) {
+          if (holding === 0) yield* startWait;
+          yield* Effect.sleep(SLOT_POLL_INTERVAL);
+          continue;
+        }
+        const signal = freed;
+        const { held, warnNotADb } = yield* Effect.uninterruptible(
+          lockFree(max).pipe(
+            Effect.tap(({ held }) =>
+              held.length > 0
+                ? Effect.addFinalizer(() => release(held)).pipe(
+                    Effect.andThen(Effect.sync(unmarkWaiter)),
+                  )
+                : Effect.void,
+            ),
           ),
-        ),
-      );
-      if (held.length > 0) {
-        unmarkLanding();
-        return held.length;
-      }
-      yield* Effect.try({ try: markLanding, catch: String });
-      if (holding === 0 && !announced) {
-        announced = true;
-        yield* Console.log(
-          "check:changed: other check:changed runs on this machine hold every slot; waiting for one.",
         );
+        for (const slotName of warnNotADb) {
+          yield* Console.warn(
+            `check:changed: budget slot ${slotName} in ${directory} returned SQLITE_NOTADB across ${NOTADB_WARN_THRESHOLD} polls; treating as busy while waiting. If this persists with no other check:changed runs active, remove ${NodePath.join(directory, slotName)}.`,
+          );
+        }
+        if (held.length > 0) {
+          yield* flushWait;
+          return held.length;
+        }
+        if (holding === 0) {
+          const now = yield* Clock.currentTimeMillis;
+          yield* Effect.try({ try: () => markWaiter(now), catch: String });
+          yield* startWait;
+          if (!announced) {
+            announced = true;
+            yield* Console.log(
+              "check:changed: other check:changed runs on this machine hold every slot; waiting for one.",
+            );
+          }
+        }
+        yield* Effect.timeoutOrElse(Deferred.await(signal), {
+          duration: SLOT_POLL_INTERVAL,
+          orElse: () => Effect.void,
+        });
       }
-      yield* Effect.timeoutOrElse(Deferred.await(signal), {
-        duration: SLOT_POLL_INTERVAL,
-        orElse: () => Effect.void,
-      });
-    }
+    }).pipe(Effect.ensuring(flushWait.pipe(Effect.andThen(Effect.sync(unmarkWaiter)))));
   });
-  return { take };
+  const close = () => {
+    try {
+      unmarkLanding();
+    } finally {
+      unmarkWaiter();
+    }
+  };
+  return { take, close, flushWait, slotWaitMs: () => totalSlotWaitMs };
 };
 
-export type Outcome = "pass" | "FAIL" | "TIMEOUT";
+export type Outcome = "pass" | "FAIL" | "TIMEOUT" | "STOPPED";
 
 // Not traced: it only waits. On macOS a timer counts the time asleep, so one long timer would end on
 // the first wake past it. Each tick counts as a second however late it fires: a sleep costs one.
@@ -286,6 +527,72 @@ export const noticingSleep = Effect.fn("checkChanged.noticingSleep")(function* <
   return { ...result, slept };
 });
 
+export const SLOW_TEST_MARKER = "__T3_SLOW_TEST__=";
+
+export interface SlowPassingTest {
+  readonly file: string;
+  readonly name: string;
+  readonly durationMs: number;
+  readonly timeoutMs: number;
+}
+
+const ANSI_CSI_PATTERN = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
+
+const SlowPassingTestSchema = Schema.Struct({
+  file: Schema.String,
+  name: Schema.String,
+  durationMs: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+  timeoutMs: Schema.Finite.check(Schema.isGreaterThan(0)),
+});
+const decodeSlowPassingTest = Schema.decodeUnknownOption(
+  Schema.fromJsonString(SlowPassingTestSchema),
+);
+
+export const extractSlowPassingTests = (
+  output: string,
+): { readonly tests: ReadonlyArray<SlowPassingTest>; readonly cleanedOutput: string } => {
+  const byKey = new Map<string, SlowPassingTest>();
+  const keptLines: Array<string> = [];
+  for (const line of output.split(/\r?\n/)) {
+    const stripped = line.replace(ANSI_CSI_PATTERN, "");
+    const markerIndex = stripped.indexOf(SLOW_TEST_MARKER);
+    if (markerIndex >= 0) {
+      const parsed = decodeSlowPassingTest(
+        stripped.slice(markerIndex + SLOW_TEST_MARKER.length).trim(),
+      );
+      if (Option.isSome(parsed)) {
+        byKey.set(`${parsed.value.file}\0${parsed.value.name}`, parsed.value);
+        continue;
+      }
+    }
+    keptLines.push(line);
+  }
+  const tests = [...byKey.values()].toSorted(
+    (left, right) =>
+      right.durationMs / right.timeoutMs - left.durationMs / left.timeoutMs ||
+      right.durationMs - left.durationMs ||
+      left.file.localeCompare(right.file) ||
+      left.name.localeCompare(right.name),
+  );
+  return { tests, cleanedOutput: keptLines.join("\n") };
+};
+
+const formatSlowTestDuration = (ms: number) =>
+  ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
+
+export const formatSlowPassingTestsSummary = (
+  tests: ReadonlyArray<SlowPassingTest>,
+): ReadonlyArray<string> => {
+  if (tests.length === 0) return [];
+  return [
+    "  slow passing tests (>25% of timeout; test at a lower layer or make the case cheaper):",
+    ...tests.map((test) => {
+      const percent = Math.round((test.durationMs / test.timeoutMs) * 100);
+      return `    ${test.file} :: ${test.name} (${formatSlowTestDuration(test.durationMs)} / ${formatSlowTestDuration(test.timeoutMs)}, ${percent}%)`;
+    }),
+  ];
+};
+
 export interface Step<R> {
   readonly name: string;
   // Gets the number of budget slots the step holds, which is how many workers it may run.
@@ -294,7 +601,12 @@ export interface Step<R> {
     slots: number,
     collect: (chunk: string) => void,
   ) => Effect.Effect<
-    { readonly ok: boolean; readonly output: string; readonly note?: ReadonlyArray<string> },
+    {
+      readonly ok: boolean;
+      readonly output: string;
+      readonly note?: ReadonlyArray<string>;
+      readonly slowTests?: ReadonlyArray<SlowPassingTest>;
+    },
     never,
     R
   >;
@@ -303,13 +615,15 @@ export interface Step<R> {
   readonly workers?: number;
   // Vitest runs started together race to rebuild node_modules/.vitest-cache (ENOTEMPTY).
   readonly serial?: boolean;
+  // Slow test or suite step: stopped immediately when any fast static check ends FAIL or TIMEOUT.
+  readonly slowTest?: boolean;
   // Replaces the run's timeout for a step whose work grows with its input.
   readonly timeoutSeconds?: number;
 }
 
-// Interrupting a step at its timeout closes the scopes of the processes it
-// spawned, which kills each one's process group, or its tree on Windows
-// (endingWindowsTrees).
+// Interrupting a step closes its process scopes, killing its process group (or tree on Windows).
+// Under the landing turn the first FAIL or TIMEOUT stops every remaining step; outside it, a
+// failing static check stops pending or in-flight slowTest steps while sibling static checks finish.
 export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   steps: ReadonlyArray<Step<R>>,
   options: {
@@ -317,28 +631,66 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
     readonly timeoutSeconds: number;
     // An existing directory holding the machine's budget slots; every run given the same one shares them.
     readonly slotDirectory: string;
-    // Set for the run that holds main's landing turn: it gets the next free slots ahead of other runs.
+    // Set for the run that holds main's landing turn: other runs start no step until it ends,
+    // and its first failing step stops the rest.
     readonly landing?: boolean;
+    // Called once when the run ends with cumulative milliseconds waited while holding zero slots.
+    readonly onSlotWaitMs?: (ms: number) => void;
   },
 ) {
-  const budget = sharedBudget(options.slotDirectory, options.concurrency, options.landing ?? false);
+  const stopped = yield* Deferred.make<void>();
+  const staticFailed = yield* Deferred.make<void>();
+  let staticFailure: { readonly name: string; readonly outcome: "FAIL" | "TIMEOUT" } | undefined;
+  const budget = sharedBudget(
+    options.slotDirectory,
+    options.concurrency,
+    options.landing ?? false,
+    yield* HostProcess.Platform,
+  );
   // Steps claim budget one at a time, in order, so a step later in the list
   // never starts ahead of one still waiting for a slot.
   const admission = yield* Semaphore.make(1);
   const serial = yield* Semaphore.make(1);
+  const hasSlowTests = steps.some((candidate) => candidate.slowTest);
+  const stopSignalFor = (step: Step<R>) =>
+    options.landing ? stopped : step.slowTest ? staticFailed : undefined;
   return yield* Effect.forEach(
     steps,
     (step) => {
+      const stopSignal = stopSignalFor(step);
+      const untilStopped = <A, E, R2>(effect: Effect.Effect<A, E, R2>) =>
+        stopSignal !== undefined
+          ? Effect.raceFirst(
+              Effect.asSome(effect),
+              Effect.as(Deferred.await(stopSignal), Option.none<A>()),
+            )
+          : Effect.asSome(effect);
+      const isStopped =
+        stopSignal !== undefined ? Deferred.isDone(stopSignal) : Effect.succeed(false);
+      const stoppedResult = () => ({
+        name: step.name,
+        outcome: "STOPPED" as const,
+        time: "",
+        note:
+          !options.landing && staticFailure !== undefined
+            ? [`stopped after ${staticFailure.name} ended ${staticFailure.outcome}`]
+            : [],
+        slowTests: [] as ReadonlyArray<SlowPassingTest>,
+      });
       const timed = Effect.fnUntraced(function* (slots: number) {
         const timeoutSeconds = step.timeoutSeconds ?? options.timeoutSeconds;
         const started = yield* Clock.currentTimeMillis;
         let collected = "";
-        const result = yield* awakeTimeoutOption(
-          step.run(slots, (chunk) => {
-            collected += chunk;
-          }),
-          timeoutSeconds,
+        const ran = yield* untilStopped(
+          awakeTimeoutOption(
+            step.run(slots, (chunk) => {
+              collected += chunk;
+            }),
+            timeoutSeconds,
+          ),
         );
+        if (Option.isNone(ran)) return stoppedResult();
+        const result = ran.value;
         const seconds = ((yield* Clock.currentTimeMillis) - started) / 1000;
         const outcome: Outcome = Option.match(result, {
           onNone: () => "TIMEOUT",
@@ -347,19 +699,81 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
         const time =
           outcome === "TIMEOUT" ? `killed after ${timeoutSeconds}s` : `${seconds.toFixed(1)}s`;
         yield* Console.log(`\n> vp ${step.name}  ${outcome}  ${time}`);
-        const output = Option.isSome(result) ? result.value.output.trimEnd() : collected.trimEnd();
+        const { output, note, slowTests } = Option.match(result, {
+          onSome: (stepResult) => ({
+            output: stepResult.output.trimEnd(),
+            note: stepResult.note ?? [],
+            slowTests: stepResult.slowTests ?? [],
+          }),
+          onNone: () => {
+            const extracted = extractSlowPassingTests(collected);
+            return {
+              output: extracted.cleanedOutput.trimEnd(),
+              note: [],
+              slowTests: extracted.tests,
+            };
+          },
+        });
         if (output) yield* Console.log(output);
-        const note = Option.isSome(result) ? (result.value.note ?? []) : [];
-        return { name: step.name, outcome, time, note };
+        return { name: step.name, outcome, time, note, slowTests };
       });
       const limited = Effect.scoped(
-        admission
-          .withPermit(budget.take(Math.min(step.workers ?? 1, options.concurrency)))
-          .pipe(Effect.flatMap(timed)),
+        Effect.gen(function* () {
+          const slots = yield* untilStopped(
+            admission.withPermit(budget.take(Math.min(step.workers ?? 1, options.concurrency))),
+          );
+          // A step whose slots came as the run stopped does not start.
+          if (Option.isNone(slots) || (yield* isStopped)) return stoppedResult();
+          const result = yield* timed(slots.value);
+          // Stops affected steps before this step frees its slots, so none of them starts on one.
+          if (result.outcome === "FAIL" || result.outcome === "TIMEOUT") {
+            if (options.landing) {
+              if (yield* Deferred.succeed(stopped, undefined)) {
+                yield* Console.log(
+                  `\ncheck:changed: ${step.name} ended ${result.outcome} under the landing turn; stopping the other steps.`,
+                );
+              }
+            } else if (!step.slowTest && staticFailure === undefined) {
+              staticFailure = { name: step.name, outcome: result.outcome };
+              yield* Deferred.succeed(staticFailed, undefined);
+              if (hasSlowTests) {
+                yield* Console.log(
+                  `\ncheck:changed: ${step.name} ended ${result.outcome}; stopping slow test steps while the remaining static checks finish.`,
+                );
+              }
+            }
+          }
+          return result;
+        }),
       );
-      return step.serial ? serial.withPermit(limited) : limited;
+      if (!step.serial) return limited;
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const permit = yield* untilStopped(
+            Effect.acquireRelease(serial.take(1), () => serial.release(1), {
+              interruptible: true,
+            }),
+          );
+          if (Option.isNone(permit) || (yield* isStopped)) return stoppedResult();
+          return yield* limited;
+        }),
+      );
     },
     { concurrency: "unbounded" },
+  ).pipe(
+    Effect.ensuring(
+      budget.flushWait.pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            try {
+              budget.close();
+            } finally {
+              options.onSlotWaitMs?.(budget.slotWaitMs());
+            }
+          }),
+        ),
+      ),
+    ),
   );
 });
 
@@ -368,11 +782,33 @@ const CacheEntry = Schema.fromJsonString(
 );
 const decodeCacheEntry = Schema.decodeEffect(CacheEntry);
 const encodeCacheEntry = Schema.encodeEffect(CacheEntry);
+const FailedStep = Schema.Struct({
+  name: Schema.String,
+  outcome: Schema.Literals(["FAIL", "TIMEOUT"]),
+});
+type FailedStep = typeof FailedStep.Type;
+const encodeCheckMetrics = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      schema: Schema.Number,
+      slotWaitMs: Schema.Number,
+      failedSteps: Schema.Array(FailedStep),
+    }),
+  ),
+);
+// The landing turn backs off a commit whose steps failed, so it learns which ones did.
+const failedStepsOf = (
+  results: ReadonlyArray<{ readonly name: string; readonly outcome: Outcome }>,
+): Array<FailedStep> =>
+  results.flatMap(({ name, outcome }) =>
+    outcome === "FAIL" || outcome === "TIMEOUT" ? [{ name, outcome }] : [],
+  );
 const TestRequest = Schema.Struct({
   files: Schema.Array(Schema.String),
   groupSize: Schema.Number,
   uncached: Schema.Array(Schema.String),
   completed: Schema.optional(Schema.Array(Schema.String)),
+  serverChains: Schema.optional(Schema.Number),
 });
 const encodeTestRequest = Schema.encodeEffect(Schema.fromJsonString(TestRequest));
 const decodeTestSummary = Schema.decodeEffect(
@@ -419,7 +855,7 @@ const gitRun = Effect.fn("checkChanged.gitRun")(function* (
       const handle = yield* spawner.spawn(
         ChildProcess.make("git", ["-c", "core.quotePath=false", ...args], {
           cwd,
-          env: { ...REAL_HISTORY_ENV, ...env },
+          env: { ...clearMetricsEnv(), ...REAL_HISTORY_ENV, ...env },
           extendEnv: true,
           forceKillAfter: "5 seconds",
         }),
@@ -591,12 +1027,15 @@ const isNestedRepository = async (folder: string) => {
 
 const GENERATED_INPUT = /(?:^|\/)\.generated\//;
 const ENV_INPUT = /(?:^|\/)\.env[^/]*$/;
+// Astro regenerates .astro/ (including .astro/*.d.ts) whenever `astro check` runs; apps/marketing/vite.config.ts
+// already excludes !.astro/** from its own task cache inputs.
+const ASTRO_OUTPUT = /(?:^|\/)\.astro(?:\/|$)/;
 // Of the ignored inputs, tests read env files and the generated sources that are not declarations.
 export const isTestInput = (file: string) =>
   !file.endsWith(".d.ts") && (GENERATED_INPUT.test(file) || ENV_INPUT.test(file));
 
-// The ignored files checks read: generated sources, Astro's generated types, declarations and env
-// files.
+// The ignored files checks read: generated sources, declarations and env files (excluding Astro's
+// derived .astro/ folder).
 export const ignoredInputs = Effect.fn("checkChanged.ignoredInputs")(function* (root: string) {
   // Pathspec exclusions filter output, but do not prune Git for Windows' junction traversal.
   const output = yield* git(root, [
@@ -640,15 +1079,13 @@ export const ignoredInputs = Effect.fn("checkChanged.ignoredInputs")(function* (
   return yield* Effect.tryPromise(async () => {
     const files = new Set<string>();
     const matches = (file: string) =>
-      GENERATED_INPUT.test(file) ||
-      ENV_INPUT.test(file) ||
-      /(?:^|\/)\.astro\//.test(file) ||
-      file.endsWith(".d.ts");
+      !ASTRO_OUTPUT.test(file) &&
+      (GENERATED_INPUT.test(file) || ENV_INPUT.test(file) || file.endsWith(".d.ts"));
     // Git can list a folder together with folders inside it; each is read once. A path removed since
     // Git listed it is no input, as for `add` in checkChanged.
     const seen = new Set<string>();
     const walk = async (file: string): Promise<void> => {
-      if (seen.has(file) || (await inNodeModules(file))) return;
+      if (seen.has(file) || ASTRO_OUTPUT.test(file) || (await inNodeModules(file))) return;
       seen.add(file);
       const absolute = NodePath.join(root, file);
       const info = await unlessAbsentAsync(NodeFSP.lstat(absolute));
@@ -663,7 +1100,7 @@ export const ignoredInputs = Effect.fn("checkChanged.ignoredInputs")(function* (
         }
         for (const entry of entries) {
           // Git never lists a .git entry, whatever it holds.
-          if (isDotGit(entry.name)) continue;
+          if (isDotGit(entry.name) || entry.name === ".astro") continue;
           const child = `${file}/${entry.name}`;
           if (entry.isDirectory() && !entry.isSymbolicLink()) await walk(child);
           else if (matches(child)) files.add(child);
@@ -691,7 +1128,15 @@ export const ignoredInputs = Effect.fn("checkChanged.ignoredInputs")(function* (
 });
 // Directories `scripts/i18n-catalog.ts` reads messages from.
 const TRANSLATED_SOURCE = /^(apps\/(web|mobile|desktop)|packages\/(client-runtime|shared))\/src\//;
-const TEST = /\.test\.[cm]?[jt]sx?$/;
+// The render scenarios mount most of the web client, so any of its source or the harness can move a budget.
+const RENDER_BUDGET_SECONDS = 600;
+const RENDER_BUDGET_INPUT =
+  /^(apps\/web\/(src|test)\/|packages\/(client-runtime|contracts|shared)\/src\/|apps\/web\/(vite\.config\.ts|package\.json)$|pnpm-lock\.yaml$|scripts\/render-metrics\.ts$)/;
+const TEST = /\.test(?:-d)?\.[cm]?[jt]sx?$/;
+const TYPE_TEST = /\.test-d\.[cm]?tsx?$/;
+export const movesRenderBudget = (file: string) =>
+  RENDER_BUDGET_INPUT.test(file) && !TEST.test(file);
+const TYPE_ASSERTION = /\b(?:expectTypeOf|assertType)\b/;
 
 // Git can spell a file, its directory and the tests beside it in different cases or Unicode forms.
 const testsByDirectory = (files: Iterable<string>) =>
@@ -745,6 +1190,10 @@ const isTestSupport = (file: string) => {
 // Tests that enumerate inputs at runtime can declare relative path patterns.
 const TEST_INPUT = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;
 const RELATIVE_REFERENCE = /["'`](\.\.?\/[^"'`\s$]+)["'`]/g;
+// Preceding token for module specifiers (`from`, `import`, `import(`, `require(`, `vi.mock(`);
+// omits `require.resolve(` so path-reading helpers stay classified as source readers.
+const MODULE_SPECIFIER_PREFIX =
+  /(?:\b(?:from|import)|(?:^|[^\w$])(?:import|require|vi\.(?:mock|unmock|doMock|importActual|importMock))\s*\()\s*$/;
 const PACKAGE_IMPORT = /\b(?:from|import|import\s*\(|vi\.mock\()\s*["']([^"'./][^"']*)["']/g;
 const RE_EXPORT =
   /export\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s+["'][^"']+["'];?/g;
@@ -768,10 +1217,9 @@ const exportTarget = (exports: unknown, subpath: string) => {
 };
 
 /**
- * Tests that import a changed file directly or through test-support code, and
- * those beside a production file that imports it. The walk stops there: the full
- * import graph pulled 252 of 406 server tests in for one leaf file. A barrel
- * that only re-exports selects nothing; typecheck covers it.
+ * Tests reaching changed files directly, via test-support, or beside importing production files.
+ * Barrel-only re-exports select nothing; provably erased type-only edits skip runtime fan-out
+ * while retaining source-reading tests, `@test-input` guards, and type-assertion tests.
  */
 export const testsReaching = (input: {
   readonly changed: ReadonlyArray<string>;
@@ -782,7 +1230,10 @@ export const testsReaching = (input: {
     readonly exports: unknown;
   }>;
   readonly read: (file: string) => string;
+  readonly erased?: ReadonlySet<string>;
 }) => {
+  const erased = input.erased ?? new Set<string>();
+  const erasedChanged = input.changed.filter((file) => erased.has(file));
   const byKey = Map.groupBy(input.files, nameKey);
   // A disk that ignores case and Unicode form opens a file an import spells otherwise than Git, so
   // an import reaches every file it can open up to the first that Git spells as the import does.
@@ -820,11 +1271,17 @@ export const testsReaching = (input: {
     tests.add(argumentGuard);
   }
   const importers = new Map<string, Array<string>>();
+  const sourceReaders = new Map<string, Array<string>>();
+  const typeTests = new Set<string>();
   const sources = [...input.files].filter((file) => CODE.test(file) && !isReferenceRepoPath(file));
   const testsIn = testsByDirectory(sources);
+  const trackErased = erasedChanged.length > 0;
   for (const file of sources) {
     const text = input.read(file);
+    const targets = new Set<string>();
+    const readerTargets = trackErased ? new Set<string>() : undefined;
     if (TEST.test(file)) {
+      if (trackErased && (TYPE_TEST.test(file) || TYPE_ASSERTION.test(text))) typeTests.add(file);
       for (const [, pattern] of text.matchAll(TEST_INPUT)) {
         const glob = NodePath.posix.join(NodePath.posix.dirname(file), pattern!);
         if (input.changed.some((changed) => NodePath.posix.matchesGlob(changed, glob))) {
@@ -832,25 +1289,86 @@ export const testsReaching = (input: {
         }
       }
     }
-    const targets = new Set([
-      ...[...text.matchAll(RELATIVE_REFERENCE)].flatMap(([, specifier]) =>
-        resolvePath(NodePath.posix.join(NodePath.posix.dirname(file), specifier!)),
-      ),
-      ...[...text.matchAll(PACKAGE_IMPORT)].flatMap(([, specifier]) => resolvePackage(specifier!)),
-    ]);
+    if (readerTargets !== undefined && (TEST.test(file) || isTestSupport(file))) {
+      // Preserve tests and helpers referencing an erased file by quoted repo-relative path.
+      for (const changed of erasedChanged) {
+        if (
+          text.includes(`"${changed}"`) ||
+          text.includes(`'${changed}'`) ||
+          text.includes(`\`${changed}\``)
+        ) {
+          readerTargets.add(changed);
+        }
+      }
+    }
+    for (const match of text.matchAll(RELATIVE_REFERENCE)) {
+      const specifier = match[1]!;
+      const resolved = resolvePath(NodePath.posix.join(NodePath.posix.dirname(file), specifier));
+      let isModuleSpecifier = true;
+      if (readerTargets !== undefined) {
+        const index = match.index ?? 0;
+        const prefix = text.slice(Math.max(0, index - 80), index);
+        isModuleSpecifier = MODULE_SPECIFIER_PREFIX.test(prefix);
+      }
+      for (const target of resolved) {
+        targets.add(target);
+        if (readerTargets !== undefined && !isModuleSpecifier) readerTargets.add(target);
+      }
+    }
+    for (const [, specifier] of text.matchAll(PACKAGE_IMPORT)) {
+      for (const target of resolvePackage(specifier!)) targets.add(target);
+    }
     for (const target of targets) {
       if (target === file) continue;
       const known = importers.get(target);
       if (known === undefined) importers.set(target, [file]);
       else known.push(file);
     }
+    if (readerTargets !== undefined) {
+      for (const target of readerTargets) {
+        if (target === file) continue;
+        const known = sourceReaders.get(target);
+        if (known === undefined) sourceReaders.set(target, [file]);
+        else known.push(file);
+      }
+    }
   }
 
   const isBarrel = (file: string) =>
     CODE.test(file) &&
     input.read(file).replace(COMMENT, "").replace(RE_EXPORT, "").trim().length === 0;
-  const queue = input.changed.filter((file) => !input.files.has(file) || !isBarrel(file));
+  const queue = input.changed.filter(
+    (file) => !erased.has(file) && (!input.files.has(file) || !isBarrel(file)),
+  );
   const seen = new Set(queue);
+
+  // Erased type-only edits skip runtime importer fan-out, but still reach source-reading
+  // tests/helpers and type-assertion tests (*.test-d.* or expectTypeOf/assertType).
+  for (const file of erasedChanged) {
+    for (const reader of sourceReaders.get(file) ?? []) {
+      if (seen.has(reader)) continue;
+      seen.add(reader);
+      if (TEST.test(reader)) tests.add(reader);
+      else if (isTestSupport(reader)) queue.push(reader);
+      else for (const test of testsBeside(testsIn, reader)) tests.add(test);
+    }
+    const typeQueue = [file];
+    const typeSeen = new Set(typeQueue);
+    for (let index = 0; index < typeQueue.length; index += 1) {
+      for (const importer of importers.get(typeQueue[index]!) ?? []) {
+        if (typeSeen.has(importer)) continue;
+        typeSeen.add(importer);
+        if (typeTests.has(importer)) tests.add(importer);
+        else if (isTestSupport(importer)) typeQueue.push(importer);
+        else {
+          for (const test of testsBeside(testsIn, importer)) {
+            if (typeTests.has(test)) tests.add(test);
+          }
+        }
+      }
+    }
+  }
+
   for (let index = 0; index < queue.length; index += 1) {
     for (const importer of importers.get(queue[index]!) ?? []) {
       if (seen.has(importer)) continue;
@@ -1010,7 +1528,35 @@ export const uncachedTests = [
   "scripts/lib/cached-tests.test.ts",
 ];
 
-// Output is piped, so keep the colors a terminal would get.
+const REGULAR_GIT_FILE_MODES = new Set(["100644", "100755"]);
+
+/** Parses `git ls-tree -r -z` records into all listed paths and regular-file paths. */
+export const parseTreeEntries = (entries: ReadonlyArray<string>) => {
+  const files = new Set<string>();
+  const regularFiles = new Set<string>();
+  for (const entry of entries) {
+    const tab = entry.indexOf("\t");
+    if (tab === -1) continue;
+    const space = entry.indexOf(" ");
+    const mode = space === -1 || space > tab ? "" : entry.slice(0, space);
+    const file = entry.slice(tab + 1);
+    if (!file) continue;
+    files.add(file);
+    if (REGULAR_GIT_FILE_MODES.has(mode)) regularFiles.add(file);
+  }
+  return { files, regularFiles };
+};
+
+/** Entries from an uncached test list that are not regular files listed by Git and on disk. */
+export const invalidUncachedTests = (
+  entries: ReadonlyArray<string>,
+  regularFiles: ReadonlySet<string>,
+  isRegularFileOnDisk: (file: string) => boolean,
+) => entries.filter((file) => !regularFiles.has(file) || !isRegularFileOnDisk(file));
+
+// Output is piped, so keep the colors a terminal would get, and only those: on Windows the color
+// libraries color piped output too, and a test group that runs uncached logs those codes raw. Node
+// ignores NO_COLOR, warning in every tool, while a FORCE_COLOR the check inherited is set.
 export const spawnVp = (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
   platform: NodeJS.Platform,
@@ -1027,7 +1573,13 @@ export const spawnVp = (
       const handle = yield* endingWindowsTrees(spawner, platform, "always").spawn(
         ChildProcess.make(command, commandArgs, {
           cwd,
-          env: { ...(process.stdout.isTTY ? { FORCE_COLOR: "1" } : {}), ...extraEnv },
+          env: {
+            ...(process.stdout.isTTY
+              ? { FORCE_COLOR: "1" }
+              : { NO_COLOR: "1", FORCE_COLOR: undefined }),
+            ...extraEnv,
+            ...clearMetricsEnv(),
+          },
           extendEnv: true,
           forceKillAfter: "5 seconds",
         }),
@@ -1081,14 +1633,150 @@ const removeTempDirectory = (directory: string, platform: NodeJS.Platform): Effe
     ),
   );
 
+const SHM_TEMP_BASE = "/dev/shm";
+const POSIX_SHORT_TEMP_BASE = "/tmp";
+const MIN_SHM_AVAILABLE_BYTES = 2 * GiB;
+// Keep `${base}/t3-cct-XXXXXX/g-YYYYYY` (23 bytes beyond `base`) well below Unix socket `sun_path`
+// limits (103 bytes on macOS, 107 on Linux) by falling back to `/tmp` when `os.tmpdir()` is long.
+const MAX_POSIX_TEMP_BASE_BYTES = 32;
+
+const isWritableDirectory = (directory: string): boolean => {
+  try {
+    if (!NodeFS.statSync(directory).isDirectory()) return false;
+    NodeFS.accessSync(
+      directory,
+      NodeFS.constants.R_OK | NodeFS.constants.W_OK | NodeFS.constants.X_OK,
+    );
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Check Linux `/proc/self/mountinfo` to determine whether the deepest mount covering `targetPath`
+ * allows execution (neither its VFS mount options nor its superblock options contain `noexec`).
+ * Returns `false` when no mount matches.
+ */
+export const isMountExecutable = (mountinfo: string, targetPath: string): boolean => {
+  const normalizedTarget = targetPath.length > 1 ? targetPath.replace(/\/+$/, "") : targetPath;
+  if (!normalizedTarget.startsWith("/")) return false;
+  let matchedLength = -1;
+  let matchedExecutable = false;
+  for (const line of mountinfo.split(/\r?\n/)) {
+    if (!line) continue;
+    const fields = line.split(" ");
+    if (fields.length < 10) continue;
+    const separatorIndex = fields.indexOf("-", 6);
+    if (separatorIndex < 6 || separatorIndex + 3 >= fields.length) continue;
+    const unescaped = fields[4]!.replace(/\\([0-7]{3})/g, (_, octal: string) =>
+      String.fromCharCode(Number.parseInt(octal, 8)),
+    );
+    const mountPoint = unescaped.length > 1 ? unescaped.replace(/\/+$/, "") : unescaped;
+    if (!mountPoint.startsWith("/")) continue;
+    const covers =
+      mountPoint === "/"
+        ? true
+        : normalizedTarget === mountPoint || normalizedTarget.startsWith(`${mountPoint}/`);
+    if (!covers || mountPoint.length < matchedLength) continue;
+    const vfsOptions = fields[5]!.split(",");
+    const superOptions = fields[separatorIndex + 3]!.split(",");
+    matchedLength = mountPoint.length;
+    matchedExecutable = !vfsOptions.includes("noexec") && !superOptions.includes("noexec");
+  }
+  return matchedLength >= 0 && matchedExecutable;
+};
+
+interface TestTempBaseProbes {
+  readonly shmStatFs?: () => { readonly bavail: number; readonly bsize: number };
+  readonly isShmDir?: () => boolean;
+  readonly shmRealpath?: () => string;
+  readonly readMountInfo?: () => string;
+  readonly isShortTmpWritable?: () => boolean;
+  readonly shortTmpRealpath?: () => string;
+}
+
+const defaultShmStatFs = (): { readonly bavail: number; readonly bsize: number } =>
+  NodeFS.statfsSync(SHM_TEMP_BASE);
+
+/**
+ * Pick `/dev/shm` on Linux when writable, executable, and >= 2 GiB free; otherwise `/tmp` on POSIX
+ * when `fallback` would crowd Unix socket `sun_path` limits; otherwise `fallback` (`os.tmpdir()`).
+ */
+export const selectTestTempBase = (
+  platform: NodeJS.Platform,
+  probes: TestTempBaseProbes = {},
+  fallback: string = NodeOS.tmpdir(),
+): string => {
+  let cachedMountInfo: string | null | undefined;
+  const readMountInfoOnce = (): string | null => {
+    if (cachedMountInfo !== undefined) return cachedMountInfo;
+    try {
+      cachedMountInfo = probes.readMountInfo
+        ? probes.readMountInfo()
+        : NodeFS.readFileSync("/proc/self/mountinfo", "utf8");
+    } catch {
+      cachedMountInfo = null;
+    }
+    return cachedMountInfo;
+  };
+  if (platform === "linux") {
+    try {
+      const shmDirOk = probes.isShmDir ? probes.isShmDir() : isWritableDirectory(SHM_TEMP_BASE);
+      if (shmDirOk) {
+        const realShmPath = probes.shmRealpath
+          ? probes.shmRealpath()
+          : NodeFS.realpathSync(SHM_TEMP_BASE);
+        const mountinfo = readMountInfoOnce();
+        if (mountinfo !== null && isMountExecutable(mountinfo, realShmPath)) {
+          const { bavail, bsize } = (probes.shmStatFs ?? defaultShmStatFs)();
+          if (
+            Number.isFinite(bavail) &&
+            Number.isFinite(bsize) &&
+            bavail >= 0 &&
+            bsize > 0 &&
+            bavail * bsize >= MIN_SHM_AVAILABLE_BYTES
+          ) {
+            return SHM_TEMP_BASE;
+          }
+        }
+      }
+    } catch {
+      // Fall back when /dev/shm or /proc/self/mountinfo is absent, unwritable, or unreadable.
+    }
+  }
+  if (platform !== "win32" && Buffer.byteLength(fallback) > MAX_POSIX_TEMP_BASE_BYTES) {
+    try {
+      const shortTmpOk = probes.isShortTmpWritable
+        ? probes.isShortTmpWritable()
+        : isWritableDirectory(POSIX_SHORT_TEMP_BASE);
+      if (shortTmpOk) {
+        if (platform !== "linux") return POSIX_SHORT_TEMP_BASE;
+        const realTmpPath = probes.shortTmpRealpath
+          ? probes.shortTmpRealpath()
+          : NodeFS.realpathSync(POSIX_SHORT_TEMP_BASE);
+        const mountinfo = readMountInfoOnce();
+        if (mountinfo !== null && isMountExecutable(mountinfo, realTmpPath)) {
+          return POSIX_SHORT_TEMP_BASE;
+        }
+      }
+    } catch {
+      // Fall back to `fallback` when /tmp is absent, unwritable, or mounted noexec.
+    }
+  }
+  return fallback;
+};
+
 // Removes the temp directory when the scope closes, swallowing Windows handle teardown noise.
 export const makeScopedTempDir = (
   fs: FileSystem.FileSystem,
   prefix: string,
   platform: NodeJS.Platform,
+  directory?: string,
 ) =>
-  Effect.acquireRelease(fs.makeTempDirectory({ prefix }), (directory) =>
-    removeTempDirectory(directory, platform),
+  Effect.acquireRelease(
+    fs.makeTempDirectory({ prefix, ...(directory !== undefined ? { directory } : {}) }),
+    (created) => removeTempDirectory(created, platform),
   );
 
 export const spawnVpIsolated = (
@@ -1136,17 +1824,21 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   requestFile: string,
   request: typeof TestRequest.Type,
   concurrency: number,
-  platform: string,
+  platform: NodeJS.Platform,
   run: (concurrency: number) => Effect.Effect<{
     readonly ok: boolean;
     readonly output: string;
     readonly slept?: boolean;
   }>,
+  // Under the landing turn the first real failure ends the step: Vite+ has already stopped the
+  // groups in flight, and resuming them would hold the turn only to report more failures.
+  options: { readonly landing?: boolean } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const remaining = new Set(
-    cachedTestTasks(yield* encodeTestRequest(request))["test-cache"]?.dependsOn,
+    cachedTestTasks(yield* encodeTestRequest(request), undefined, platform)["test-cache"]
+      ?.dependsOn,
   );
   const completed: Array<string> = [];
   let output = "";
@@ -1175,6 +1867,11 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
         "\ncheck:changed: the Mac slept during the tests; retrying unfinished or failed groups.\n";
     } else {
       ok = false;
+      if (options.landing) {
+        output +=
+          "\ncheck:changed: a test group failed under the landing turn; the remaining groups were not run.\n";
+        break;
+      }
     }
 
     // Vite+ 1.4 kills in-flight siblings after a failure. Leave those groups pending so they get a
@@ -1245,6 +1942,7 @@ export const suiteSteps = (
     // apps/server runs its test files one at a time, so more workers would sit idle.
     workers: directory === "apps/server" ? 1 : concurrency,
     serial: true,
+    slowTest: true,
   }));
 
 // Without -z, Git quotes a path that holds a quote, backslash, control or non-ASCII character.
@@ -1254,27 +1952,26 @@ const gitNames = (root: string, objects: string, args: ReadonlyArray<string>) =>
     (stdout) => Effect.try({ try: () => gitPaths(stdout), catch: String }),
   );
 
-// Cached passes key on the files tests read, which leave out modes. Git's modes leave out the
-// execute bits of files it trusts the index for, of symlinks it checks out as files, and of the
-// files in embedded repositories, so also key on HEAD, working-tree types and modes, and the
-// on-disk execute bits and access of every file outside .git and installed node_modules.
+// Cached passes key on the files tests read, which leave out modes, link targets and gitlink
+// commits. Git's modes leave out the execute bits of files it trusts the index for, of symlinks it
+// checks out as files, and of files in embedded repositories, so also key on the on-disk execute
+// bits and access of every file outside .git and installed node_modules.
 export const checkoutState = Effect.fn("checkChanged.checkoutState")(function* (input: {
   readonly root: string;
   readonly objects: string;
-  readonly head: string;
   readonly tree: string;
 }) {
-  const { root, objects, head, tree } = input;
+  const { root, objects, tree } = input;
   const inRoot = (file: string) => NodePath.join(root, file);
   const names = (args: ReadonlyArray<string>) => gitNames(root, objects, args);
-  const hash = NodeCrypto.createHash("sha256").update(`${head}\0`);
-  const fields = yield* names(["diff-tree", "-r", "-z", "--no-renames", head, tree]);
-  for (let index = 0; index + 1 < fields.length; index += 2) {
-    const [from, to] = fields[index]!.slice(1).split(" ");
-    const modeChanged = from !== "000000" && to !== "000000" && from !== to;
-    if (modeChanged || (from === "000000" && to !== "100644")) {
-      hash.update(`${to}\0${fields[index + 1]}\0`);
-    }
+  const hash = NodeCrypto.createHash("sha256");
+  for (const entry of yield* names(["ls-tree", "-r", "-z", tree])) {
+    const tab = entry.indexOf("\t");
+    if (tab < 0) continue;
+    const [mode, , object] = entry.slice(0, tab).split(" ");
+    if (mode === "100644") continue;
+    const content = mode === "120000" || mode === "160000" ? object : "";
+    hash.update(`${mode}\0${content}\0${entry.slice(tab + 1)}\0`);
   }
   // Windows files carry no execute bits.
   if ((yield* HostProcess.Platform) === "win32") return hash.digest("hex");
@@ -1359,6 +2056,15 @@ export const changedWhileCheckingMessage = (paths: ReadonlyArray<string>) =>
       : []),
   ].join("\n");
 
+export const formatErasedTypeOnlyMessage = (files: ReadonlyArray<string>): string | undefined => {
+  if (files.length === 0) return undefined;
+  const sorted = files.toSorted();
+  const shown = sorted.slice(0, CHANGED_PATHS_SHOWN);
+  const rest = sorted.length - shown.length;
+  const list = rest > 0 ? `${shown.join(", ")}, and ${rest} more` : shown.join(", ");
+  return `check:changed: skipping runtime importer fan-out for ${sorted.length} provably erased type-only ${sorted.length === 1 ? "edit" : "edits"} (typecheck, colocated, and source-reading tests kept): ${list}`;
+};
+
 // What the test step's results depend on beyond its test files: the bytes of the changed files, the
 // ignored files tests read, the install, the checkout's modes and names, and Git's environment.
 interface TestInputs {
@@ -1424,7 +2130,10 @@ const loadConfig = Effect.fn("checkChanged.loadConfig")(function* (
           {
             cwd: root,
             extendEnv: true,
-            env: { CHECK_CHANGED_CONFIG: NodeURL.pathToFileURL(NodePath.join(root, file)).href },
+            env: {
+              ...clearMetricsEnv(),
+              CHECK_CHANGED_CONFIG: NodeURL.pathToFileURL(NodePath.join(root, file)).href,
+            },
             forceKillAfter: "5 seconds",
           },
         ),
@@ -1449,12 +2158,19 @@ const loadConfig = Effect.fn("checkChanged.loadConfig")(function* (
   yield* Console.log(`check:changed: loaded ${file} in ${seconds}s`);
 });
 
-const checkChanged = Effect.fn("checkChanged")(function* (input: {
-  readonly ref: Option.Option<string>;
-  readonly concurrency: Option.Option<number>;
-  readonly timeout: Option.Option<number>;
-  readonly suites: ReadonlyArray<string>;
-}) {
+const checkChangedRun = Effect.fn("checkChanged.run")(function* (
+  input: {
+    readonly ref: Option.Option<string>;
+    readonly concurrency: Option.Option<number>;
+    readonly timeout: Option.Option<number>;
+    readonly suites: ReadonlyArray<string>;
+  },
+  metrics: {
+    readonly onSlotWaitMs: (ms: number) => void;
+    readonly slotWaitMs: () => number;
+    readonly onFailedSteps: (steps: ReadonlyArray<FailedStep>) => void;
+  },
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -1462,11 +2178,21 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   const inRoot = (file: string) => path.join(root, file);
   // Runtime selection can change without a source edit, so check before accepting cached results.
   yield* Console.log(yield* Effect.try(() => checkNodeRuntime()));
-  yield* Effect.sync(() => sweepStaleTempDirs());
-
   // macOS counts its file cache as used, so available memory there would
   // starve a large Mac. Elsewhere availableMemory() honors a cgroup limit.
   const platform = yield* HostProcess.Platform;
+  yield* Effect.sync(() => {
+    const systemTmp = NodeOS.tmpdir();
+    sweepStaleTempDirs();
+    if (platform === "linux" && SHM_TEMP_BASE !== systemTmp) {
+      sweepStaleTempDirs({ dir: SHM_TEMP_BASE });
+    }
+    if (platform !== "win32" && POSIX_SHORT_TEMP_BASE !== systemTmp) {
+      sweepStaleTempDirs({ dir: POSIX_SHORT_TEMP_BASE });
+    }
+  });
+  // The landing command (.github/scripts/landing-turn.cjs) gives its checks the turn it holds.
+  const landing = Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
   const concurrency = Option.getOrElse(
     yield* override("concurrency", input.concurrency, "CHECK_CHANGED_CONCURRENCY"),
     () =>
@@ -1512,13 +2238,17 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
         concurrency,
         timeoutSeconds: explicitTimeout ? timeoutSeconds : TEST_STEP_MAX_SECONDS,
         slotDirectory: yield* budgetDirectory(root),
-        landing: Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN"))),
+        landing,
+        onSlotWaitMs: metrics.onSlotWaitMs,
       },
     );
+    metrics.onFailedSteps(failedStepsOf(results));
+    const waitedMs = metrics.slotWaitMs();
     yield* Console.log(
       [
         "\ncheck:changed suites summary",
         ...results.map((r) => `  ${r.outcome}  ${r.name}  ${r.time}`),
+        ...(waitedMs >= 50 ? [`  slot wait: ${(waitedMs / 1000).toFixed(1)}s`] : []),
       ].join("\n"),
     );
     return results.every((result) => result.outcome === "pass");
@@ -1585,7 +2315,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     return yield* recordPassForPush;
   }
   yield* Console.log(`check:changed: ${files.length} files since ${base.slice(0, 12)} (${ref})`);
-  const workspaceFiles = new Set(yield* paths("ls-tree", "-r", "--name-only", tree));
+  const { files: workspaceFiles, regularFiles: regularWorkspaceFiles } = parseTreeEntries(
+    yield* paths("ls-tree", "-r", tree),
+  );
   // Where core.ignoreCase is on for a disk that tells case apart, Git can record a name the disk
   // does not hold, whose checks would then find nothing.
   const requireOnDisk = Effect.fn("checkChanged.requireOnDisk")(function* (
@@ -1607,6 +2339,22 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     );
   });
   yield* requireOnDisk(files);
+  const invalidUncached = yield* Effect.try({
+    try: () =>
+      invalidUncachedTests(
+        [...new Set([...uncachedTests, ...hostUncachedTests])],
+        regularWorkspaceFiles,
+        (file) => unlessAbsent(() => NodeFS.lstatSync(inRoot(file)))?.isFile() === true,
+      ),
+    catch: (cause) => `check:changed cannot read the working tree: ${String(cause)}`,
+  });
+  if (invalidUncached.length > 0) {
+    return yield* Effect.fail(
+      `check:changed: uncached test list names entries that are not regular files Git lists: ${invalidUncached.join(", ")}. ` +
+        "Update uncachedTests in scripts/check-changed.ts or " +
+        "hostUncachedTests in scripts/lib/cached-tests.ts when a listed test is renamed or removed.",
+    );
+  }
 
   const vp = (
     args: ReadonlyArray<string>,
@@ -1682,7 +2430,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   const installed = () => Effect.try({ try: () => installFingerprint(root), catch: String });
   const testInputs = Effect.fn("checkChanged.testInputs")(function* (head: string, git: string) {
     const install = yield* installed();
-    const state = yield* checkoutState({ root, objects, head, tree: yield* checkedTree });
+    const state = yield* checkoutState({ root, objects, tree: yield* checkedTree });
     const { hash, bytes: sources } = yield* sourceFingerprint(head);
     const ignored = yield* addFiles(
       NodeCrypto.createHash("sha256"),
@@ -1701,8 +2449,16 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   const fingerprints = Effect.fn("checkChanged.fingerprints")(function* (against: string) {
     const { hash, tree: checked, bytes } = yield* sourceFingerprint(against);
     const source = hash.copy().digest("hex");
-    yield* addFiles(hash, yield* ignoredInputs(root));
-    return { source, tree: checked, bytes, inputs: hash.update(yield* installed()).digest("hex") };
+    const ignored = yield* addFiles(hash, yield* ignoredInputs(root));
+    const install = yield* installed();
+    return {
+      source,
+      tree: checked,
+      bytes,
+      ignored,
+      install,
+      inputs: hash.update(install).digest("hex"),
+    };
   });
   const fingerprintStarted = yield* Clock.currentTimeMillis;
   const before = yield* fingerprints(base);
@@ -1761,11 +2517,53 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       }),
     { concurrency: 64, discard: true },
   );
+  const erasedTypeOnly = new Set<string>();
+  const modifiedRegularFiles = yield* names([
+    "diff-tree",
+    "-r",
+    "--no-renames",
+    "--raw",
+    "-z",
+    base,
+    tree,
+  ]).pipe(
+    Effect.map((fields) =>
+      parseModifiedRegularFiles(fields).filter(
+        (file) => !TEST.test(file) && !isReferenceRepoPath(file) && isErasedTypeEditCandidate(file),
+      ),
+    ),
+    Effect.orElseSucceed(() => [] as Array<string>),
+  );
+  yield* Effect.forEach(
+    modifiedRegularFiles,
+    (file) =>
+      Effect.gen(function* () {
+        const beforeBytes = yield* Effect.option(git(root, ["show", `${base}:${file}`]));
+        if (Option.isNone(beforeBytes)) return;
+        const afterBytes = yield* Effect.option(fs.readFile(inRoot(file)));
+        if (Option.isNone(afterBytes)) return;
+        if (
+          yield* Effect.promise(() =>
+            isProvablyErasedTypeEdit({
+              filePath: file,
+              before: beforeBytes.value,
+              after: afterBytes.value,
+            }),
+          )
+        ) {
+          erasedTypeOnly.add(file);
+        }
+      }),
+    { concurrency: 8, discard: true },
+  );
+  const erasedMessage = formatErasedTypeOnlyMessage([...erasedTypeOnly]);
+  if (erasedMessage !== undefined) yield* Console.log(erasedMessage);
   for (const test of testsReaching({
     changed: files,
     files: workspaceFiles,
     packages,
     read: (file) => contents.get(file) ?? "",
+    erased: erasedTypeOnly,
   })) {
     tests.add(test);
   }
@@ -1804,9 +2602,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     );
   }
 
-  // Web browser tests run in the Chromium build CI installs for this Playwright, which no
-  // package install fetches. Already installed, this takes about two seconds.
-  if (vitestTests.some((file) => WEB_BROWSER_TEST.test(file))) {
+  // Web browser tests and the render budget run in the Chromium build CI installs for this
+  // Playwright, which no package install fetches. Already installed, this takes about two seconds.
+  if (vitestTests.some((file) => WEB_BROWSER_TEST.test(file)) || files.some(movesRenderBudget)) {
     const chromium = yield* vp([
       "exec",
       "node",
@@ -1817,7 +2615,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     ]);
     if (!chromium.ok) {
       return yield* Effect.fail(
-        `check:changed could not install Chromium for the browser tests:\n${chromium.output}`,
+        `check:changed could not install Chromium for the browser tests and render budget:\n${chromium.output}`,
       );
     }
   }
@@ -1861,19 +2659,20 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   const runKnip = files.some(
     (file) => CODE.test(file) || path.basename(file) === "package.json" || file === "knip.jsonc",
   );
-  // CI runs knip:check as one script of `knip ... && knip ...` passes. The passes
-  // do not depend on each other, so they run side by side here.
+  // CI runs knip:check as one script of `vp run <task> && vp run <task>` passes, each a
+  // cached task in vite.config.ts. The passes do not depend on each other, so they run side by
+  // side here.
   const rootPackage = yield* fs
     .readFileString(inRoot("package.json"))
     .pipe(Effect.flatMap(decodeRootPackageJson), Effect.orDie);
   const knipCheck = rootPackage.scripts["knip:check"];
   const knipPasses: Array<Array<string>> = [];
   for (const command of knipCheck.split(" && ")) {
-    const [bin, ...args] = command.trim().split(/\s+/);
-    if (bin !== "knip" || /["'$\\|;&<>]/.test(command)) {
+    const task = /^vp run ([\w:-]+)$/.exec(command.trim())?.[1];
+    if (task === undefined) {
       return yield* Effect.fail(`check:changed cannot split knip:check: ${command}`);
     }
-    knipPasses.push(["exec", "knip", ...args]);
+    knipPasses.push(["run", task]);
   }
 
   // A version bump can leave a patch unused, causing pnpm to reject the install
@@ -1949,10 +2748,25 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     );
   };
 
-  // Server test files run one at a time (fileParallelism in apps/server/vite.config.ts),
-  // so they keep one worker busy however many there are.
-  const serverTests = vitestTests.filter((file) => file.startsWith("apps/server/")).length;
-  const testWorkers = vitestTests.length - serverTests + Math.min(serverTests, 1);
+  const requestUncached = keepProviderEnv ? vitestTests : uncachedTests;
+  // Each apps/server Vitest runs one file at a time (fileParallelism in apps/server/vite.config.ts),
+  // so check:changed runs up to MAX_SERVER_CHAINS independent chains concurrently when slots allow.
+  const serverGroups = countServerTestGroups(
+    {
+      files: vitestTests,
+      groupSize: CHANGED_TEST_GROUP_SIZE,
+      uncached: requestUncached,
+    },
+    root,
+    platform,
+  );
+  const nonServerTests =
+    serverGroups === 0
+      ? vitestTests.length
+      : vitestTests.length - vitestTests.filter((file) => file.startsWith("apps/server/")).length;
+  const serverSlots =
+    serverGroups <= 1 ? serverGroups : Math.min(serverGroups, MAX_SERVER_CHAINS) * 2;
+  const testWorkers = nonServerTests + serverSlots;
 
   const slotDirectory = yield* budgetDirectory(root);
   const testStep: Step<never> = {
@@ -1961,14 +2775,20 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       Effect.scoped(
         Effect.gen(function* () {
           const temp = yield* makeScopedTempDir(fs, "t3-check-changed-tests-", platform);
-          // Keep the step TMPDIR a short sibling so Unix socket paths stay within sun_path.
-          const stepTmp = yield* makeScopedTempDir(fs, "t3-cct-", platform);
+          // Keep the step TMPDIR a short sibling (in /dev/shm on Linux when room allows, or /tmp
+          // on POSIX when os.tmpdir() is long) so Unix socket paths stay within sun_path.
+          const stepTmp = yield* makeScopedTempDir(
+            fs,
+            "t3-cct-",
+            platform,
+            selectTestTempBase(platform),
+          );
           const head = yield* gitCommit(root, "HEAD");
           const started = yield* testInputs(head, testGit);
           const { install, state } = started;
           const cache = path.join(temp, "cache");
           const { finish } = yield* stageTestCache(
-            yield* testCachePartition(path.join(slotDirectory, "tests"), head),
+            yield* testCachePartition(path.join(slotDirectory, "tests"), install),
             cache,
             Effect.gen(function* () {
               const current = yield* gitCommit(root, "HEAD");
@@ -1980,10 +2800,15 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
             }),
           );
           const request = path.join(temp, "tests.json");
-          const groups = Math.max(1, Math.floor(slots / 3));
-          const workers = Math.floor(slots / groups);
+          const serverChains = serverTestChainCount(slots);
+          const concurrencyLimit = Math.max(
+            1,
+            Math.floor(slots / 3),
+            Math.min(serverGroups, serverChains),
+          );
+          const workers = Math.max(1, Math.floor(slots / concurrencyLimit));
           const env = {
-            ...changedTestRequestEnv(request, testRuntime, workers, cache, state, install),
+            ...changedTestRequestEnv(request, testRuntime, workers, cache, state, head, install),
             ...hostCapabilitiesEnv(hostCapabilities),
             ...tempDirEnv(stepTmp),
           };
@@ -1993,10 +2818,11 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
             request,
             {
               files: vitestTests,
-              groupSize: 16,
-              uncached: keepProviderEnv ? vitestTests : uncachedTests,
+              groupSize: CHANGED_TEST_GROUP_SIZE,
+              uncached: requestUncached,
+              serverChains,
             },
-            groups,
+            concurrencyLimit,
             platform,
             (limit) => {
               const run = spawnVp(
@@ -2016,11 +2842,13 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
               );
               return platform === "darwin" ? noticingSleep(run, macAwakeMs) : run;
             },
+            { landing },
           );
           const changed = yield* finish;
+          const { tests: slowTests, cleanedOutput } = extractSlowPassingTests(result.output);
           return changed.length === 0
-            ? result
-            : { ...result, ok: false, note: discardedTestsNote(changed) };
+            ? { ...result, output: cleanedOutput, slowTests }
+            : { ...result, output: cleanedOutput, ok: false, note: discardedTestsNote(changed) };
         }),
       ).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
@@ -2030,6 +2858,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       ),
     workers: testWorkers,
     serial: true,
+    slowTest: true,
     timeoutSeconds: testStepTimeoutSeconds(
       vitestTests.length,
       timeoutSeconds,
@@ -2042,7 +2871,8 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     command("release notes", ["exec", "node", ".github/scripts/release-notes.cjs", "check", base]),
     ...(runPatchCheck ? [{ name: "unused patches", run: () => checkPatches }] : []),
     // The web and mobile builds stop on a shipped package without a license notice. Notices come
-    // from installed packages and files the license config names anywhere, so this always runs.
+    // from installed packages and files the license config names anywhere, so this always runs, and
+    // its task replays the last result while none of those changed.
     command("third-party licenses", ["run", "licenses:check"]),
     ...batched(present, (batch, part) =>
       command(`format${part}`, ["fmt", "--check", "--no-error-on-unmatched-pattern", ...batch]),
@@ -2067,14 +2897,33 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       command(`typecheck ${name}`, ["run", "--cache", "--filter", name, "typecheck"]),
     ),
     ...(vitestTests.length > 0 ? [testStep] : []),
-    ...batched(nodeTests, (batch, part) =>
-      isolatedCommand(`node --test (${batch.length} files)${part}`, [
-        "exec",
-        "node",
-        "--test",
-        ...batch,
-      ]),
-    ),
+    // CI's Test Web job runs the same check; the fork's CI skips it, so the gate runs it here too.
+    ...(files.some(movesRenderBudget)
+      ? [
+          {
+            ...command("render budget", ["exec", "node", "scripts/render-metrics.ts", "check"]),
+            serial: true,
+            slowTest: true,
+            timeoutSeconds: explicitTimeout ? timeoutSeconds : RENDER_BUDGET_SECONDS,
+          },
+        ]
+      : []),
+    // node --test runs each file in its own process, so the step holds a slot for each it runs at once.
+    ...batched(nodeTests, (batch, part) => ({
+      name: `node --test (${batch.length} files)${part}`,
+      workers: batch.length,
+      slowTest: true,
+      run: (slots: number, collect: (chunk: string) => void) =>
+        spawnVpIsolated(
+          fs,
+          spawner,
+          platform,
+          ["exec", "node", "--test", `--test-concurrency=${slots}`, ...batch],
+          root,
+          {},
+          collect,
+        ),
+    })),
     ...batched(
       compilerApps.flatMap((app) => app.pattern),
       (batch, part) => ({
@@ -2088,6 +2937,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
           batch.join("|"),
         ]),
         serial: true,
+        slowTest: true,
       }),
     ),
   ];
@@ -2099,19 +2949,32 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     concurrency,
     timeoutSeconds,
     slotDirectory,
-    // The landing command (.github/scripts/landing-turn.cjs) gives its checks the turn it holds.
-    landing: Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN"))),
+    landing,
+    onSlotWaitMs: metrics.onSlotWaitMs,
   });
+  metrics.onFailedSteps(failedStepsOf(results));
 
   const summary = ["check:changed summary"];
   for (const result of results) {
     summary.push(`  ${result.outcome}  ${result.name}  ${result.time}`);
     for (const line of result.note) summary.push(`        ${line}`);
   }
+  summary.push(
+    ...formatSlowPassingTestsSummary(results.flatMap((result) => result.slowTests ?? [])),
+  );
   if (results.some((result) => result.outcome === "TIMEOUT")) {
     summary.push(
       "  TIMEOUT: ran past its time limit and was killed; this is not a check failure. " +
         "Raise --timeout or lower --concurrency.",
+    );
+  }
+  if (results.some((result) => result.outcome === "STOPPED")) {
+    summary.push(
+      landing
+        ? "  STOPPED: the landing turn ends its checks at the first failure. " +
+            "Run check:changed outside the landing to see every failure."
+        : "  STOPPED: a static check failed, so slow test steps were stopped. " +
+            "Fix the static check failure and run check:changed again.",
     );
   }
   const ciOnly = Object.entries({
@@ -2124,6 +2987,8 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   if (ciOnly.length > 0) summary.push(`  CI also runs: ${ciOnly.join(", ")}`);
   if (!runPatchCheck) summary.push("  unused patch check skipped: no dependency files changed");
   if (!runKnip) summary.push("  knip skipped: no code or manifest changed");
+  const waitedMs = metrics.slotWaitMs();
+  const slotWaitLine = waitedMs >= 50 ? `  slot wait: ${(waitedMs / 1000).toFixed(1)}s` : undefined;
   // A test run keeps the version of each file it loaded first, so its result
   // can mix two versions of the code, and a pass would not describe these files.
   const after = yield* fingerprints(base);
@@ -2135,9 +3000,10 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     if (!(yield* treeUnchanged)) return false;
     yield* Console.log("Checks passed with the previous run's summary.\n");
     for (const line of previousPass.value.summary) yield* Console.log(line);
+    if (slotWaitLine !== undefined) yield* Console.log(slotWaitLine);
     return yield* recordCheckedPass;
   }
-  yield* Console.log(`\n${summary.join("\n")}`);
+  yield* Console.log(`\n${[...summary, ...(slotWaitLine ? [slotWaitLine] : [])].join("\n")}`);
   if (after.source !== before.source) {
     const changes = yield* changesBetween(before.tree, after.tree);
     yield* Console.log(
@@ -2156,7 +3022,15 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       );
       return false;
     }
-    yield* Console.log("  pass not cached: generated files changed during the run");
+    const changedIgnored = [...new Set([...before.ignored.keys(), ...after.ignored.keys()])]
+      .filter((file) => before.ignored.get(file) !== after.ignored.get(file))
+      .sort();
+    if (before.install !== after.install) changedIgnored.push("node_modules install");
+    const detail =
+      changedIgnored.length > 0
+        ? ` (${changedIgnored.slice(0, CHANGED_PATHS_SHOWN).join(", ")}${changedIgnored.length > CHANGED_PATHS_SHOWN ? `, and ${changedIgnored.length - CHANGED_PATHS_SHOWN} more` : ""})`
+        : "";
+    yield* Console.log(`  pass not cached: generated files changed during the run${detail}`);
     return yield* recordCheckedPass;
   }
   // Write then rename, so a concurrent run never reads half a file.
@@ -2168,6 +3042,53 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   }).pipe(Effect.catch((error) => Console.warn(`  pass not cached: ${error.message}`)));
   return yield* recordCheckedPass;
 }, Effect.scoped);
+
+const checkChanged = Effect.fn("checkChanged")(function* (input: {
+  readonly ref: Option.Option<string>;
+  readonly concurrency: Option.Option<number>;
+  readonly timeout: Option.Option<number>;
+  readonly suites: ReadonlyArray<string>;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const metricsFile = Option.filter(
+    yield* Config.option(Config.String(CHECK_METRICS_FILE_ENV)),
+    (value) => value.trim().length > 0,
+  );
+  let totalSlotWaitMs = 0;
+  let failedSteps: ReadonlyArray<FailedStep> = [];
+  const recordSlotWaitMs = (ms: number) => {
+    if (Number.isFinite(ms) && ms > 0) totalSlotWaitMs += ms;
+  };
+  const writeMetrics = Option.match(metricsFile, {
+    onNone: () => Effect.void,
+    onSome: (file) => {
+      const temp = `${file}.${process.pid}.tmp`;
+      return Effect.gen(function* () {
+        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+        const payload = yield* encodeCheckMetrics({
+          schema: CHECK_METRICS_SCHEMA,
+          slotWaitMs: Math.round(totalSlotWaitMs),
+          failedSteps,
+        });
+        yield* fs.writeFileString(temp, payload);
+        yield* fs.rename(temp, file);
+      }).pipe(
+        Effect.onError(() => fs.remove(temp, { force: true }).pipe(Effect.ignore)),
+        Effect.catch((error) =>
+          Console.warn(`check:changed: could not write metrics to ${file}: ${String(error)}`),
+        ),
+      );
+    },
+  });
+  return yield* checkChangedRun(input, {
+    onSlotWaitMs: recordSlotWaitMs,
+    slotWaitMs: () => totalSlotWaitMs,
+    onFailedSteps: (steps) => {
+      failedSteps = steps;
+    },
+  }).pipe(Effect.ensuring(writeMetrics));
+});
 
 export const checkChangedCommand = Command.make(
   "check-changed",

@@ -2,21 +2,24 @@ import {
   AuthMcpClientAccess,
   AuthMcpRegistrationError,
   AuthMcpTokenError,
-  EnvironmentHttpApi,
-  EnvironmentId,
-  type ExecutionEnvironmentCapabilities,
   MCP_PEER_LINK_SOFTWARE_ID,
+} from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ExecutionEnvironmentCapabilities } from "@t3tools/contracts/environment";
+import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
+import {
   type PeerLink,
   type PeerLinkCreateInput,
   PeerLinkError,
   type PeerLinkSummary,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/peerLink";
 import type * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FiberSet from "effect/FiberSet";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
@@ -25,6 +28,7 @@ import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -54,6 +58,15 @@ const LINK_REDIRECT_URI = "http://127.0.0.1/t3code-peer-link";
  */
 const probeTimeout = (origin: string) =>
   isLocalLoopbackHost(new URL(origin).hostname) ? Duration.seconds(3) : Duration.seconds(10);
+/**
+ * A link renews once it expires within this. Its session lasts 30 days, so a peer that is off
+ * or asleep most of the time keeps the link if it answers once in the last 20 of them.
+ */
+const RENEW_BEFORE_EXPIRY = { days: 20 } as const;
+/** A peer that answers or calls in often is asked to renew at most this often. */
+const RENEW_ON_CONTACT_INTERVAL = Duration.minutes(10);
+/** A renewal that failed, such as on a network still settling after wake, is retried sooner. */
+const RENEW_ON_CONTACT_RETRY = Duration.minutes(1);
 
 /** A usable link: where to reach the peer and the token to send there. */
 export interface ResolvedPeerLink {
@@ -105,6 +118,13 @@ export class PeerLinks extends Context.Service<
       options?: { readonly onlyNew?: boolean },
     ) => Effect.Effect<PeerLink, PeerLinkError>;
     readonly renew: (environmentId: EnvironmentId) => Effect.Effect<void, PeerLinkError>;
+    /**
+     * Renews the link in the background because the peer just answered or called in, so a
+     * machine that is up only for minutes between the hourly checks still renews it. Asks
+     * each peer at most once per `RENEW_ON_CONTACT_INTERVAL`, or `RENEW_ON_CONTACT_RETRY`
+     * after a renewal that failed.
+     */
+    readonly renewOnContact: (environmentId: EnvironmentId) => Effect.Effect<void>;
     readonly start: Effect.Effect<void, never, Scope.Scope>;
     /**
      * The environment answering at `url`, or nothing when it is not a usable
@@ -627,7 +647,11 @@ const make = Effect.gen(function* () {
       (link) =>
         statusOf(link, now).pipe(
           Effect.tap(({ serverVersion }) =>
-            serverVersion === null ? Effect.void : sawVersion(link.environmentId, serverVersion),
+            serverVersion === null
+              ? Effect.void
+              : sawVersion(link.environmentId, serverVersion).pipe(
+                  Effect.andThen(renewOnContact(link.environmentId)),
+                ),
           ),
           Effect.map(({ status }) => ({ link, status })),
         ),
@@ -743,6 +767,7 @@ const make = Effect.gen(function* () {
         });
       }
       yield* sawVersion(environmentId, serverVersion);
+      yield* renewOnContact(environmentId);
       return {
         link,
         url: url.value,
@@ -770,94 +795,141 @@ const make = Effect.gen(function* () {
       Effect.ignoreCause({ log: true }),
     );
 
-  const renew: PeerLinks["Service"]["renew"] = Effect.fn("PeerLinks.renew")(
-    function* (environmentId) {
-      if (!(yield* enabled)) return;
-      const row = yield* readRow(environmentId);
-      if (Option.isNone(row)) return;
-      const link = yield* toLink(row.value);
-      const now = yield* DateTime.now;
-      if (
-        DateTime.isLessThanOrEqualTo(link.expiresAt, now) ||
-        DateTime.isGreaterThan(link.expiresAt, DateTime.add(now, { days: 10 }))
-      )
-        return;
-      const { primary, peer } = yield* answeringAs(link.urls, environmentId, link.label);
-      if (!linkLimitsHold(peer)) {
-        return yield* new PeerLinkError({
-          reason: "incompatible",
-          message: `${link.label} cannot keep a linked agent's limits. Update it, then link again.`,
-        });
-      }
-      const stored = yield* secrets.get(row.value.secret_name).pipe(Effect.catch(failStorage));
-      if (Option.isNone(stored)) return;
-      const client = yield* clientFor(primary);
-      const issued = yield* client.mcpOAuth
-        .token({
-          payload: {
-            grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-            subject_token: Redacted.make(new TextDecoder().decode(stored.value)),
-            subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
-            resource: `${primary}/mcp`,
-          },
-        })
-        .pipe(
-          Effect.timeout(probeTimeout(primary)),
-          Effect.asSome,
-          Effect.catchIf(Schema.is(AuthMcpTokenError), (error) =>
-            Effect.gen(function* () {
-              if (error.error === "unsupported_grant_type") {
-                yield* sql`
+  // The `PeerLinks.renew` span below covers this; it holds the link's lock.
+  const renewLocked = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
+    if (!(yield* enabled)) return;
+    const row = yield* readRow(environmentId);
+    if (Option.isNone(row)) return;
+    const link = yield* toLink(row.value);
+    const now = yield* DateTime.now;
+    if (
+      DateTime.isLessThanOrEqualTo(link.expiresAt, now) ||
+      DateTime.isGreaterThan(link.expiresAt, DateTime.add(now, RENEW_BEFORE_EXPIRY))
+    )
+      return;
+    const { primary, peer } = yield* answeringAs(link.urls, environmentId, link.label);
+    if (!linkLimitsHold(peer)) {
+      return yield* new PeerLinkError({
+        reason: "incompatible",
+        message: `${link.label} cannot keep a linked agent's limits. Update it, then link again.`,
+      });
+    }
+    const stored = yield* secrets.get(row.value.secret_name).pipe(Effect.catch(failStorage));
+    if (Option.isNone(stored)) return;
+    const client = yield* clientFor(primary);
+    const issued = yield* client.mcpOAuth
+      .token({
+        payload: {
+          grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+          subject_token: Redacted.make(new TextDecoder().decode(stored.value)),
+          subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
+          resource: `${primary}/mcp`,
+        },
+      })
+      .pipe(
+        Effect.timeout(probeTimeout(primary)),
+        Effect.asSome,
+        Effect.catchIf(Schema.is(AuthMcpTokenError), (error) =>
+          Effect.gen(function* () {
+            if (error.error === "unsupported_grant_type") {
+              yield* sql`
             UPDATE peer_environment_links
             SET last_error = ${`Update ${link.label} so this link can renew itself.`}
             WHERE environment_id = ${environmentId} AND secret_name = ${row.value.secret_name}
           `.pipe(Effect.catch(failStorage));
-              }
-              return Option.none();
+            }
+            return Option.none();
+          }),
+        ),
+        Effect.mapError(
+          () =>
+            new PeerLinkError({
+              reason: "unreachable",
+              message: `${link.label} did not answer the link renewal.`,
             }),
-          ),
-          Effect.mapError(
-            () =>
-              new PeerLinkError({
-                reason: "unreachable",
-                message: `${link.label} did not answer the link renewal.`,
-              }),
-          ),
-        );
-      if (Option.isNone(issued)) return;
-      if (!Number.isFinite(issued.value.expires_in) || issued.value.expires_in <= 0) {
-        return yield* new PeerLinkError({
-          reason: "incompatible",
-          message: `${link.label} returned an invalid link expiry.`,
-        });
-      }
-      const expiresAt = DateTime.add(now, { seconds: issued.value.expires_in });
-      if (!DateTime.isGreaterThan(expiresAt, link.expiresAt)) {
-        return yield* new PeerLinkError({
-          reason: "incompatible",
-          message: `${link.label} returned an invalid link expiry.`,
-        });
-      }
-      yield* Effect.gen(function* () {
-        const secretName = yield* newSecretName;
-        yield* secrets
-          .set(secretName, new TextEncoder().encode(issued.value.access_token))
-          .pipe(Effect.catch(failStorage));
-        const updated = yield* sql<{ environment_id: string }>`
+        ),
+      );
+    if (Option.isNone(issued)) return;
+    if (!Number.isFinite(issued.value.expires_in) || issued.value.expires_in <= 0) {
+      return yield* new PeerLinkError({
+        reason: "incompatible",
+        message: `${link.label} returned an invalid link expiry.`,
+      });
+    }
+    const expiresAt = DateTime.add(now, { seconds: issued.value.expires_in });
+    if (!DateTime.isGreaterThan(expiresAt, link.expiresAt)) {
+      return yield* new PeerLinkError({
+        reason: "incompatible",
+        message: `${link.label} returned an invalid link expiry.`,
+      });
+    }
+    yield* Effect.gen(function* () {
+      const secretName = yield* newSecretName;
+      yield* secrets
+        .set(secretName, new TextEncoder().encode(issued.value.access_token))
+        .pipe(Effect.catch(failStorage));
+      const updated = yield* sql<{ environment_id: string }>`
         UPDATE peer_environment_links SET
           secret_name = ${secretName}, expires_at = ${DateTime.formatIso(expiresAt)}, last_error = NULL
         WHERE environment_id = ${environmentId} AND secret_name = ${row.value.secret_name}
         RETURNING environment_id
       `.pipe(
-          Effect.catch(failStorage),
-          Effect.onError(() => secrets.remove(secretName).pipe(Effect.ignore)),
-        );
-        yield* secrets
-          .remove(updated.length > 0 ? row.value.secret_name : secretName)
-          .pipe(Effect.catch(failStorage));
-      }).pipe(Effect.uninterruptible);
+        Effect.catch(failStorage),
+        Effect.onError(() => secrets.remove(secretName).pipe(Effect.ignore)),
+      );
+      yield* secrets
+        .remove(updated.length > 0 ? row.value.secret_name : secretName)
+        .pipe(Effect.catch(failStorage));
+    }).pipe(Effect.uninterruptible);
+  });
+
+  // One renewal per link at a time: two would both exchange the same token, and the session the
+  // losing one gets stays live on the peer until it expires. The next sees the renewed expiry.
+  const renewLocks = yield* Ref.make<ReadonlyMap<EnvironmentId, Semaphore.Semaphore>>(new Map());
+  const renew: PeerLinks["Service"]["renew"] = Effect.fn("PeerLinks.renew")(
+    function* (environmentId) {
+      const lock = yield* Ref.modify(renewLocks, (current) => {
+        const existing = current.get(environmentId);
+        if (existing !== undefined) return [existing, current];
+        const created = Semaphore.makeUnsafe(1);
+        return [created, new Map(current).set(environmentId, created)];
+      });
+      return yield* lock.withPermit(renewLocked(environmentId));
     },
   );
+
+  // Peers asked to renew within the last interval. A timer clears each, not a wall-clock
+  // comparison, so a clock step neither repeats nor blocks a renewal.
+  const coolingDown = yield* Ref.make<ReadonlySet<EnvironmentId>>(new Set());
+  const contactRenewals = yield* FiberSet.make<void, never>();
+  const renewOnContact: PeerLinks["Service"]["renewOnContact"] = Effect.fn(
+    "PeerLinks.renewOnContact",
+  )(function* (environmentId) {
+    const due = yield* Ref.modify(coolingDown, (current) =>
+      current.has(environmentId) ? [false, current] : [true, new Set(current).add(environmentId)],
+    );
+    if (!due) return;
+    yield* FiberSet.run(
+      contactRenewals,
+      renew(environmentId).pipe(
+        Effect.as(RENEW_ON_CONTACT_INTERVAL),
+        Effect.catch((error) =>
+          Effect.logDebug("Could not renew a linked environment that answered", {
+            environmentId,
+            reason: error.reason,
+          }).pipe(Effect.as(RENEW_ON_CONTACT_RETRY)),
+        ),
+        Effect.flatMap(Effect.sleep),
+        Effect.ensuring(
+          Ref.update(coolingDown, (current) => {
+            const next = new Set(current);
+            next.delete(environmentId);
+            return next;
+          }),
+        ),
+      ),
+    );
+  });
 
   const renewOnce = Effect.fn("PeerLinks.renewOnce")(
     function* () {
@@ -887,6 +959,7 @@ const make = Effect.gen(function* () {
     enabled,
     link,
     renew,
+    renewOnContact,
     start,
     describe: describeUrl,
     list,

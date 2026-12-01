@@ -32,7 +32,8 @@ import {
   type VcsStatusRemoteResult,
   type VcsStatusResult,
   type VcsUnmergedWorkResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/git";
+import { gitOutputLine } from "@t3tools/shared/git";
 
 import * as GitManager from "./GitManager.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -40,10 +41,21 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { gitFailureFacts } from "../vcs/GitVcsDriverCore.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
-import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import {
+  type CheckoutRecoveryOptions,
+  finishInterruptedRemoval,
+  finishWindowsSetupRemoval,
+  type ReleaseRequest,
+  readReleasedBranchBase,
+  recoverInterruptedWorktree,
+} from "../workspace/worktreeRelease.ts";
+import { withWorkspaceLease, WorkspaceLeasePathError } from "../workspace/workspaceLease.ts";
 
 export interface ReleasedBranch {
   readonly previousHead: string;
+  readonly recordedBase?: NonNullable<ReleaseRequest["branchBase"]> & {
+    readonly receiptHash: string;
+  };
   readonly baseRef: string;
   /** The receipt's refs that held the head when the worktree was released. */
   readonly durableRefs: ReadonlyArray<string>;
@@ -100,6 +112,17 @@ export class GitWorkflowService extends Context.Service<
     readonly listRefs: (
       input: VcsListRefsInput,
     ) => Effect.Effect<VcsListRefsResult, GitCommandError>;
+    readonly recoverInterruptedWorktree: (
+      worktreePath: string,
+      projectRoot: string,
+      branch: string,
+      options?: CheckoutRecoveryOptions,
+    ) => Effect.Effect<void, GitCommandError>;
+    readonly finishStagedWindowsRemoval: (
+      projectRoot: string,
+      request: ReleaseRequest,
+      receipt: string,
+    ) => Effect.Effect<boolean, GitCommandError>;
     readonly createWorktree: (
       input: VcsCreateWorktreeInput,
       options?: GitVcsDriver.CreateWorktreeOptions & {
@@ -211,6 +234,9 @@ export const make = Effect.gen(function* () {
   const threads = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
 
+  const worktreeContext = yield* Effect.context<
+    GitVcsDriver.GitVcsDriver | FileSystem.FileSystem | Path.Path
+  >();
   const realPath = (target: string) =>
     fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => path.resolve(target)));
   const contains = (parent: string, child: string) => {
@@ -223,7 +249,21 @@ export const make = Effect.gen(function* () {
 
   // Nested projects and path aliases must share the checkout's branch-mutation lease.
   const withCheckoutLease = <A, E, R>(rootPath: string, effect: Effect.Effect<A, E, R>) =>
-    realPath(rootPath).pipe(Effect.flatMap((cwd) => withWorkspaceLease(cwd, effect)));
+    withWorkspaceLease(rootPath, effect).pipe(
+      Effect.catchIf(
+        (error): error is WorkspaceLeasePathError => error instanceof WorkspaceLeasePathError,
+        (cause) =>
+          Effect.fail(
+            new GitCommandError({
+              operation: "GitWorkflowService.workspaceLease",
+              command: "workspace-lease",
+              cwd: rootPath,
+              detail: cause.message,
+              cause,
+            }),
+          ),
+      ),
+    );
 
   const findActiveTurnIn = Effect.fn("GitWorkflowService.findActiveTurnIn")(function* (
     checkoutRoot: string,
@@ -278,7 +318,7 @@ export const make = Effect.gen(function* () {
   ) =>
     realPath(rootPath).pipe(
       Effect.flatMap((checkoutRoot) =>
-        withWorkspaceLease(
+        withCheckoutLease(
           checkoutRoot,
           ensureCheckoutIdle(operation, cwd, checkoutRoot).pipe(Effect.andThen(effect)),
         ),
@@ -377,89 +417,6 @@ export const make = Effect.gen(function* () {
     (input: Input) =>
       ensureGit(operation, input.cwd).pipe(Effect.andThen(run(input)));
 
-  // A Git error (a deleted durable ref, exit 128) answers no, which only keeps the branch.
-  const isAncestor = (cwd: string, commit: string, ref: string) =>
-    git
-      .execute({
-        operation: "GitWorkflowService.isAncestor",
-        cwd,
-        args: ["merge-base", "--is-ancestor", commit, ref],
-        allowNonZeroExit: true,
-      })
-      .pipe(Effect.map((result) => result.exitCode === 0));
-
-  // A released branch whose tip is still the receipt head carries nothing new, so it restarts
-  // from the base. Rebased, squashed and archived work is not an ancestor of the base.
-  const advanceReleasedBranch = Effect.fn("GitWorkflowService.advanceReleasedBranch")(function* (
-    cwd: string,
-    branch: string,
-    released: ReleasedBranch,
-  ) {
-    const operation = "GitWorkflowService.advanceReleasedBranch";
-    const ref = "refs/heads/" + branch;
-    const { commitSha } = yield* git.resolveCommit({ cwd, revision: ref });
-    if (commitSha !== released.previousHead) return;
-    // Local fetch refuses a branch another worktree has checked out, rebases or bisects.
-    const fetchIntoBranch = (refspec: string, options: ReadonlyArray<string>, detail: string) =>
-      git.executeRemote({
-        cwd,
-        operation,
-        timeoutMs: 30_000,
-        fallbackErrorDetail: detail,
-        args: [
-          "fetch",
-          ...options,
-          "--quiet",
-          "--no-tags",
-          "--no-recurse-submodules",
-          "--no-write-fetch-head",
-          "--no-auto-maintenance",
-          "--",
-          ".",
-          refspec,
-        ],
-      });
-    if (yield* isAncestor(cwd, released.previousHead, released.baseRef)) {
-      yield* fetchIntoBranch(
-        released.baseRef + ":" + ref,
-        [],
-        "Git could not fast-forward the released branch to the project's current base.",
-      );
-      return;
-    }
-    let durable = false;
-    for (const durableRef of released.durableRefs) {
-      durable = yield* isAncestor(cwd, released.previousHead, durableRef);
-      if (durable) break;
-    }
-    if (!durable) {
-      // Moving the branch would lose the head; keeping it costs only a stale starting point.
-      yield* Effect.logWarning("released branch head is no longer durable; keeping its tip", {
-        branch,
-        head: released.previousHead,
-      });
-      return;
-    }
-    const { commitSha: baseSha } = yield* git.resolveCommit({ cwd, revision: released.baseRef });
-    yield* fetchIntoBranch(
-      "+" + baseSha + ":" + ref,
-      ["--dry-run"],
-      "Git would not move the released branch; another worktree may be using it.",
-    );
-    yield* git.execute({
-      operation,
-      cwd,
-      args: [
-        "update-ref",
-        "-m",
-        "t3: restart released branch",
-        ref,
-        baseSha,
-        released.previousHead,
-      ],
-    });
-  });
-
   return GitWorkflowService.of({
     isRepository: Effect.fn("GitWorkflowService.isRepository")(function (cwd) {
       return registry.detect({ cwd }).pipe(
@@ -541,7 +498,10 @@ export const make = Effect.gen(function* () {
         timeoutMs: 5_000,
       });
       if (result.exitCode === 0) {
-        return result.stdout.trim().replace(/^refs\/heads\//, "") || null;
+        const ref = gitOutputLine(result.stdout);
+        return ref.startsWith("refs/heads/") && ref.length > "refs/heads/".length
+          ? ref.slice("refs/heads/".length)
+          : null;
       }
       if (result.exitCode === 1) return null;
       return yield* new GitCommandError({
@@ -691,10 +651,241 @@ export const make = Effect.gen(function* () {
         ),
       );
     }),
+    recoverInterruptedWorktree: Effect.fn("GitWorkflowService.recoverInterruptedWorktree")(
+      (worktreePath, projectRoot, branch, options) =>
+        recoverInterruptedWorktree(worktreePath, projectRoot, branch, options).pipe(
+          Effect.provide(worktreeContext),
+          Effect.mapError((cause) =>
+            cause._tag === "GitCommandError"
+              ? cause
+              : new GitCommandError({
+                  operation: "GitWorkflowService.recoverInterruptedWorktree",
+                  command: "restore",
+                  cwd: worktreePath,
+                  detail: "Could not verify the interrupted checkout.",
+                  cause,
+                }),
+          ),
+        ),
+    ),
+    finishStagedWindowsRemoval: Effect.fn("GitWorkflowService.finishStagedWindowsRemoval")(
+      (projectRoot, request, receipt) =>
+        Effect.gen(function* () {
+          yield* finishWindowsSetupRemoval(projectRoot, request, receipt);
+          return (yield* finishInterruptedRemoval(projectRoot, request)) === null;
+        }).pipe(
+          Effect.provide(worktreeContext),
+          Effect.mapError(
+            (cause) =>
+              new GitCommandError({
+                operation: "GitWorkflowService.finishStagedWindowsRemoval",
+                command: "git worktree remove",
+                cwd: request.worktreePath,
+                detail: "Could not finish the interrupted worktree removal.",
+                cause,
+              }),
+          ),
+        ),
+    ),
     createWorktree: Effect.fn("GitWorkflowService.createWorktree")(function* (input, options) {
       yield* ensureGitCommand("GitWorkflowService.createWorktree", input.cwd);
-      if (options?.releasedBranch) {
-        yield* advanceReleasedBranch(input.cwd, input.refName, options.releasedBranch);
+      const released = options?.releasedBranch;
+      if (!released) return yield* gitManager.createWorktree(input, options);
+      const { cwd } = input;
+      const operation = "GitWorkflowService.advanceReleasedBranch";
+      const branch = input.newRefName ?? input.refName;
+      const branchRef = "refs/heads/" + branch;
+      const saved = released.recordedBase;
+      const restoreLog = saved
+        ? `CodeShip restored released branch ${saved.receiptHash}`
+        : undefined;
+      // Create the ref and its receipt-specific reflog entry atomically. On retry, only that
+      // creation is allowed to finish configuring the branch. A user's recreation has a different log.
+      const finishBranchConfig = Effect.fn("GitWorkflowService.finishRestoredBranchConfig")(
+        function* () {
+          if (!saved || !restoreLog) return;
+          const last = yield* git.execute({
+            cwd,
+            operation,
+            args: ["reflog", "show", "-1", "--format=%gs", branchRef, "--"],
+          });
+          if (last.stdout.trimEnd() !== restoreLog) return;
+          const current = yield* readReleasedBranchBase(cwd, branch).pipe(
+            Effect.provide(worktreeContext),
+          );
+          if (
+            (current.name !== null && current.name !== saved.name) ||
+            (current.ref !== null && current.ref !== saved.ref) ||
+            (current.legacyName !== undefined && current.legacyName !== saved.legacyName)
+          )
+            return;
+          for (const [property, expected, actual] of [
+            ["t3-merge-base", saved.name, current.name],
+            ["t3-merge-base-ref", saved.ref, current.ref],
+            ["gh-merge-base", saved.legacyName ?? null, current.legacyName ?? null],
+          ] as const) {
+            if (expected !== null && actual === null) {
+              yield* git.execute({
+                cwd,
+                operation,
+                args: [
+                  "check-ref-format",
+                  property === "t3-merge-base-ref" ? expected : "refs/heads/" + expected,
+                ],
+              });
+              yield* git.writeConfigValue({
+                cwd,
+                key: `branch.${branch}.${property}`,
+                value: expected,
+              });
+            }
+          }
+        },
+      );
+      if (!input.newRefName) {
+        const { commitSha } = yield* git.resolveCommit({ cwd, revision: branchRef });
+        yield* finishBranchConfig();
+        if (commitSha !== released.previousHead)
+          return yield* gitManager.createWorktree(input, options);
+      }
+
+      const { commitSha: base } = yield* git.resolveCommit({ cwd, revision: released.baseRef });
+      const grafts = yield* git.execute({
+        cwd,
+        operation,
+        args: ["rev-parse", "--path-format=absolute", "--git-path", "info/grafts"],
+      });
+      if (yield* fileSystem.exists(grafts.stdout.trim()).pipe(Effect.orElseSucceed(() => true)))
+        return yield* new GitCommandError({
+          cwd,
+          operation,
+          command: "git rev-list",
+          detail: "Cannot verify that released task history is free of grafts.",
+        });
+      const ancestry = yield* git.execute({
+        cwd,
+        operation,
+        args: [
+          "--no-replace-objects",
+          "rev-list",
+          "--max-count=1",
+          released.previousHead,
+          "--not",
+          base,
+          "--",
+        ],
+      });
+      const isPreservedByDurableRef = Effect.fn("GitWorkflowService.isPreservedByDurableRef")(
+        function* () {
+          // A ref pattern also matches descendants, and a symbolic ref could point at the task itself.
+          const anchors = new Set(released.durableRefs.filter((ref) => ref !== branchRef));
+          if (anchors.size === 0) return false;
+          const { stdout, stdoutTruncated } = yield* git.execute({
+            cwd,
+            operation,
+            args: [
+              "--no-replace-objects",
+              "for-each-ref",
+              "--contains=" + released.previousHead,
+              "--format=%(refname)%00%(symref)",
+              "--",
+              ...anchors,
+            ],
+          });
+          const directRefs = new Set(stdout.split(/\r?\n/));
+          return !stdoutTruncated && Array.from(anchors).some((ref) => directRefs.has(ref + "\0"));
+        },
+      );
+      const isAncestorOfBase = ancestry.stdout.trim().length === 0;
+      if (input.newRefName) {
+        if (!isAncestorOfBase && !(yield* isPreservedByDurableRef()))
+          return yield* new GitCommandError({
+            cwd,
+            operation,
+            command: "git for-each-ref --contains",
+            detail: "The released task commit is no longer preserved by a recorded durable ref.",
+          });
+        const create = { ...input, refName: base };
+        if (restoreLog) {
+          yield* git.execute({
+            cwd,
+            operation,
+            args: [
+              "update-ref",
+              "--no-deref",
+              "--create-reflog",
+              "-m",
+              restoreLog,
+              branchRef,
+              base,
+              "",
+            ],
+          });
+          yield* finishBranchConfig();
+          delete create.newRefName;
+          delete create.baseRefName;
+          create.refName = branch;
+          return yield* gitManager.createWorktree(create, options);
+        }
+        return yield* gitManager.createWorktree(create, options);
+      }
+
+      // Local fetch refuses a branch another worktree has checked out, rebases or bisects.
+      const fetchIntoBranch = (
+        refspec: string,
+        fetchOptions: ReadonlyArray<string>,
+        detail: string,
+      ) =>
+        git.executeRemote({
+          cwd,
+          operation,
+          timeoutMs: 30_000,
+          fallbackErrorDetail: detail,
+          args: [
+            "fetch",
+            ...fetchOptions,
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--",
+            ".",
+            refspec,
+          ],
+        });
+      if (isAncestorOfBase) {
+        if (base !== released.previousHead) {
+          yield* fetchIntoBranch(
+            base + ":" + branchRef,
+            [],
+            "Git could not fast-forward the released branch to the project's current base.",
+          );
+        }
+      } else if (!(yield* isPreservedByDurableRef())) {
+        // Moving the branch would lose the head; keeping it costs only a stale starting point.
+        yield* Effect.logWarning("released branch head is no longer durable; keeping its tip", {
+          branch,
+          head: released.previousHead,
+        });
+      } else {
+        yield* fetchIntoBranch(
+          "+" + base + ":" + branchRef,
+          ["--dry-run"],
+          "Git would not move the released branch; another worktree may be using it.",
+        );
+        yield* git.execute({
+          operation,
+          cwd,
+          args: [
+            "update-ref",
+            "-m",
+            "t3: restart released branch",
+            branchRef,
+            base,
+            released.previousHead,
+          ],
+        });
       }
       return yield* gitManager.createWorktree(input, options);
     }),

@@ -1,13 +1,15 @@
-import type {
-  OrchestrationV2PendingBackgroundTask,
-  OrchestrationV2ProviderThread,
-  OrchestrationV2Run,
-  OrchestrationV2TaskCommand,
-  OrchestrationV2TurnItem,
-  ThreadId,
-  ThreadPullRequestLink,
-} from "@t3tools/contracts";
-import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  type OrchestrationV2PendingBackgroundTask,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2RemoteTaskChild,
+  type OrchestrationV2Run,
+  type OrchestrationV2TaskCommand,
+  type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItem,
+  isOrchestrationV2WorkActive,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as Predicate from "effect/Predicate";
 
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
@@ -124,6 +126,56 @@ export function backgroundWorkHoldsCompletion(
   return tasks.some((task) => backgroundTaskHoldsCompletion(task));
 }
 
+const CHILD_RUN_ACTIVE_STATUSES: ReadonlySet<OrchestrationV2ThreadShell["status"]> = new Set([
+  "queued",
+  "preparing",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+/** What deciding whether a child chat still works reads from its shell, on the server or a client. */
+export interface RunningChildThreadInput {
+  readonly archivedAt: unknown;
+  readonly deletedAt: unknown;
+  readonly activityRunStatus?: OrchestrationV2ThreadShell["activityRunStatus"] | undefined;
+  readonly status: OrchestrationV2ThreadShell["status"];
+  readonly pendingRuntimeRequest: Pick<
+    NonNullable<OrchestrationV2ThreadShell["pendingRuntimeRequest"]>,
+    "kind" | "blocking"
+  > | null;
+  readonly pendingBackgroundTasks?:
+    | ReadonlyArray<Pick<PendingBackgroundWorkTask, "kind" | "awaited">>
+    | undefined;
+}
+
+/** A request the run stops for; auth refreshes resolve themselves and async questions do not block. */
+function blocksOnRequest(thread: RunningChildThreadInput): boolean {
+  const request = thread.pendingRuntimeRequest;
+  return (
+    request !== null &&
+    thread.status !== "failed" &&
+    request.kind !== "auth_refresh" &&
+    request.blocking !== false
+  );
+}
+
+/**
+ * A child chat's work is still going: a run is active, it asks for an approval or an answer, or
+ * it waits on background work it started. A subset of `isLiveSubagentShell`, so trimmed shells
+ * keep it.
+ */
+export function isRunningChildThread(thread: RunningChildThreadInput): boolean {
+  if (thread.archivedAt !== null || thread.deletedAt !== null) return false;
+  return (
+    (thread.activityRunStatus ?? null) !== null ||
+    CHILD_RUN_ACTIVE_STATUSES.has(thread.status) ||
+    blocksOnRequest(thread) ||
+    (thread.status !== "failed" &&
+      backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []))
+  );
+}
+
 /** Whether the run waits on this task, as against work it started and left running. */
 export function backgroundTaskHoldsCompletion(
   task: Pick<PendingBackgroundWorkTask, "kind" | "awaited">,
@@ -173,6 +225,9 @@ type PendingBackgroundWorkTurnItem = {
   readonly monitor?: boolean | undefined;
   readonly prompt?: string | undefined;
   readonly childThreadId?: ThreadId | null;
+  readonly remoteChild?:
+    | Pick<OrchestrationV2RemoteTaskChild, "environmentId" | "threadId" | "label">
+    | undefined;
   readonly command?: OrchestrationV2TaskCommand | undefined;
   readonly startedAt?: OrchestrationV2TurnItem["startedAt"];
 };
@@ -237,6 +292,15 @@ function pendingTaskFromTurnItem(
           ? {}
           : { providerInstanceId: item.owningProviderInstanceId }),
         ...(item.childThreadId == null ? {} : { childThreadId: item.childThreadId }),
+        ...(item.remoteChild === undefined
+          ? {}
+          : {
+              remoteChild: {
+                environmentId: item.remoteChild.environmentId,
+                threadId: item.remoteChild.threadId,
+                label: item.remoteChild.label,
+              },
+            }),
       };
     case "command_execution":
       return { ...named, kind: item.monitor === true ? "monitor" : "command" };

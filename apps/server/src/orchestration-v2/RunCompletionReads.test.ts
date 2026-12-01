@@ -2,13 +2,17 @@ import { assert, it } from "@effect/vitest";
 import {
   EventId,
   MessageId,
+  NodeId,
   ProjectId,
-  ProviderInstanceId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2Run,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -121,6 +125,81 @@ it.effect.each(["sqlite"] as const)(
         assert.equal((yield* Effect.exit(store.getThreadProjection(threadId)))._tag, "Failure");
       }
       assert.deepEqual(yield* store.getRunMessage(threadId, runId), message);
+      // Steered user messages join the opening one; replies and other runs' messages stay out.
+      const steered = {
+        ...message,
+        id: MessageId.make("message:steered"),
+        createdAt: DateTime.add(now, { seconds: 1 }),
+      };
+      for (const extra of [
+        steered,
+        { ...message, id: MessageId.make("message:reply"), role: "assistant" as const },
+        { ...message, id: MessageId.make("message:elsewhere"), runId: RunId.make("run:other") },
+      ]) {
+        yield* store.apply({
+          id: EventId.make(`event:${extra.id}`),
+          type: "message.updated",
+          threadId,
+          runId: extra.runId,
+          occurredAt: now,
+          payload: extra,
+        });
+      }
+      assert.deepEqual(yield* store.getRunUserMessages(threadId, runId), [message, steered]);
+      // Only an agent's answer to a question this run asked counts.
+      const putQuestion = (name: string, nodeRunId: RunId, answeredByAgent?: true) =>
+        Effect.gen(function* () {
+          const nodeId = NodeId.make(`node:${name}`);
+          yield* store.apply({
+            id: EventId.make(`event:node:${name}`),
+            type: "node.updated",
+            threadId,
+            runId: nodeRunId,
+            nodeId,
+            occurredAt: now,
+            payload: {
+              id: nodeId,
+              threadId,
+              runId: nodeRunId,
+              parentNodeId: null,
+              rootNodeId: nodeId,
+              kind: "user_input_request",
+              status: "completed",
+              countsForRun: false,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: RuntimeRequestId.make(name),
+              checkpointScopeId: null,
+              startedAt: null,
+              completedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:request:${name}`),
+            type: "runtime-request.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: RuntimeRequestId.make(name),
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "user_input",
+              status: "resolved",
+              responseCapability: { type: "message" },
+              createdAt: now,
+              resolvedAt: now,
+              answers: { pick: "A" },
+              ...(answeredByAgent ? { answeredByAgent } : {}),
+            },
+          });
+        });
+      yield* putQuestion("answered-by-person", runId);
+      yield* putQuestion("answered-by-agent-elsewhere", RunId.make("run:other"), true);
+      assert.isFalse(yield* store.runHasAgentAnswer(threadId, runId));
+      yield* putQuestion("answered-by-agent", runId, true);
+      assert.isTrue(yield* store.runHasAgentAnswer(threadId, runId));
       assert.isTrue(yield* store.canStartQueuedRun(threadId));
       yield* putRun({ ...run, queueHeld: true });
       assert.isFalse(yield* store.canStartQueuedRun(threadId));
@@ -143,6 +222,7 @@ it.effect.each(["sqlite"] as const)(
       yield* putThread({ ...thread, id: otherId });
       assert.isUndefined(yield* store.getRunMessage(otherId, runId));
       assert.isUndefined(yield* store.getRunMessage(threadId, RunId.make("missing-run")));
+      assert.deepEqual(yield* store.getRunUserMessages(threadId, RunId.make("missing-run")), []);
       const missing = ThreadId.make("missing-thread");
       assert.instanceOf(
         yield* store.canStartQueuedRun(missing).pipe(Effect.flip),

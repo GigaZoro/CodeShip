@@ -9,8 +9,25 @@ import * as Effect from "effect/Effect";
 const databaseName = "cache.db";
 
 const SQLITE_BUSY = 5;
+const SQLITE_NOTADB = 26;
 export const isSqliteBusy = (cause: unknown) =>
   cause instanceof Error && "errcode" in cause && cause.errcode === SQLITE_BUSY;
+export const isSqliteNotADb = (cause: unknown) =>
+  cause instanceof Error &&
+  (("errcode" in cause && cause.errcode === SQLITE_NOTADB) ||
+    ("errstr" in cause &&
+      typeof cause.errstr === "string" &&
+      /not a database/i.test(cause.errstr)) ||
+    /not a database/i.test(cause.message));
+
+// Commit one header page on a 0-byte lock file so subsequent opens never race an empty file plus
+// hot rollback journal (SQLITE_NOTADB on macOS under load). If another run acquires the lock during
+// the brief COMMIT -> BEGIN EXCLUSIVE window, the caller handles SQLITE_BUSY / SQLITE_NOTADB.
+export function ensureSqliteHeader(db: NodeSqlite.DatabaseSync, file: string) {
+  if (NodeFS.statSync(file, { throwIfNoEntry: false })?.size === 0) {
+    db.exec("PRAGMA user_version = 1; COMMIT; BEGIN EXCLUSIVE;");
+  }
+}
 
 function cacheVersions(cache: string) {
   if (!NodeFS.existsSync(cache)) return [];
@@ -31,7 +48,7 @@ function seedVersion(source: string, destination: string, seed: string) {
     using database = new NodeSqlite.DatabaseSync(NodePath.join(source, databaseName), {
       readOnly: true,
     });
-    database.exec("PRAGMA busy_timeout = 100");
+    database.exec("PRAGMA busy_timeout = 10000");
     database.prepare("VACUUM INTO ?").run(snapshot);
     NodeFS.copyFileSync(snapshot, file, NodeFS.constants.COPYFILE_FICLONE);
   } catch (error) {
@@ -39,6 +56,26 @@ function seedVersion(source: string, destination: string, seed: string) {
     NodeFS.rmSync(file, { force: true });
     throw error;
   }
+}
+
+const quoteIdentifier = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+function tableColumns(
+  database: NodeSqlite.DatabaseSync,
+  schema: "main" | "src",
+  table: string,
+): { readonly names: Array<string>; readonly primaryKeys: Array<string> } {
+  const rows = database.prepare(`PRAGMA ${schema}.table_info(${quoteIdentifier(table)})`).all();
+  const names: Array<string> = [];
+  const pks: Array<{ readonly order: number; readonly name: string }> = [];
+  for (const row of rows) {
+    if (typeof row.name !== "string") continue;
+    names.push(row.name);
+    const pk = Number(row.pk ?? 0);
+    if (pk > 0) pks.push({ order: pk, name: row.name });
+  }
+  pks.sort((left, right) => left.order - right.order);
+  return { names, primaryKeys: pks.map((entry) => entry.name) };
 }
 
 function publishVersion(source: string, destination: string, seed: string) {
@@ -64,16 +101,233 @@ function publishVersion(source: string, destination: string, seed: string) {
     if (existing === undefined) database.exec(sql);
     else if (existing.sql !== sql) throw new Error(`Schema differs for table ${name}`);
 
-    const table = `"${name.replaceAll('"', '""')}"`;
-    const seededTable =
-      seeded &&
-      database
-        .prepare("SELECT 1 FROM seed.sqlite_schema WHERE type = 'table' AND name = ?")
-        .get(name);
-    const difference = seededTable ? ` EXCEPT SELECT * FROM seed.${table}` : "";
+    const table = quoteIdentifier(name);
+    const seededSchema = seeded
+      ? database
+          .prepare("SELECT sql FROM seed.sqlite_schema WHERE type = 'table' AND name = ?")
+          .get(name)
+      : undefined;
+    const useSeedDiff = seededSchema !== undefined && seededSchema.sql === sql;
+
+    if (existing !== undefined) {
+      const { names, primaryKeys } = tableColumns(database, "main", name);
+      if (primaryKeys.length > 0) {
+        const cols = names.map(quoteIdentifier).join(", ");
+        const diffCols = names.map((col) => `diff.${quoteIdentifier(col)}`).join(", ");
+        const pkSet = new Set(primaryKeys);
+        const predicates = [
+          ...primaryKeys.map((col) => `m.${quoteIdentifier(col)} = diff.${quoteIdentifier(col)}`),
+          ...names
+            .filter((col) => !pkSet.has(col))
+            .map((col) => `m.${quoteIdentifier(col)} IS diff.${quoteIdentifier(col)}`),
+        ].join(" AND ");
+        const difference = useSeedDiff ? ` EXCEPT SELECT ${cols} FROM seed.${table}` : "";
+        database.exec(
+          `INSERT OR REPLACE INTO main.${table} (${cols}) SELECT ${diffCols} FROM (SELECT ${cols} FROM p.${table}${difference}) AS diff WHERE NOT EXISTS (SELECT 1 FROM main.${table} AS m WHERE ${predicates})`,
+        );
+        continue;
+      }
+    }
+
+    const difference = useSeedDiff ? ` EXCEPT SELECT * FROM seed.${table}` : "";
     database.exec(`INSERT OR REPLACE INTO main.${table} SELECT * FROM p.${table}${difference}`);
   }
   database.exec("COMMIT");
+}
+
+const isWithoutRowId = (sql: string) => /\bWITHOUT\s+ROWID\b/i.test(sql);
+
+function hasKeyValueColumns(database: NodeSqlite.DatabaseSync, table: string): boolean {
+  const { names } = tableColumns(database, "src", table);
+  return names.length === 2 && names.includes("key") && names.includes("value");
+}
+
+/**
+ * Copies the newest entries from `source/cache.db` into `destination/cache.db` within `targetBytes`
+ * (and strictly below `maxBytes` on disk), prioritizing `task_fingerprints`-referenced entries.
+ */
+function compactVersion(
+  source: string,
+  destination: string,
+  targetBytes: number,
+  maxBytes: number,
+): number {
+  if (targetBytes <= 0 || maxBytes <= 0) return 0;
+  NodeFS.mkdirSync(destination, { recursive: true });
+  const file = NodePath.join(destination, databaseName);
+  const tmpFile = `${file}.compact.tmp`;
+  NodeFS.rmSync(tmpFile, { force: true });
+  try {
+    let retainedRows = 0;
+    {
+      using out = new NodeSqlite.DatabaseSync(tmpFile);
+      out.exec(
+        "PRAGMA busy_timeout = 60000; PRAGMA main.journal_mode = OFF; PRAGMA main.synchronous = OFF;",
+      );
+      out.prepare("ATTACH DATABASE ? AS src").run(NodePath.join(source, databaseName));
+      out.exec("BEGIN");
+      const userVersion = Number(out.prepare("PRAGMA src.user_version").get()?.user_version ?? 0);
+      if (Number.isSafeInteger(userVersion) && userVersion > 0) {
+        out.exec(`PRAGMA main.user_version = ${userVersion}`);
+      }
+      const rawTables = out
+        .prepare(
+          "SELECT name, sql FROM src.sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+        )
+        .all();
+      const tables: Array<{ readonly name: string; readonly sql: string }> = [];
+      for (const row of rawTables) {
+        if (typeof row.name !== "string" || typeof row.sql !== "string") {
+          throw new Error("Invalid test cache table schema");
+        }
+        tables.push({ name: row.name, sql: row.sql });
+      }
+      if (tables.length > 0) {
+        for (const { sql } of tables) out.exec(sql);
+        let remaining = targetBytes;
+        const handled = new Set<string>();
+        const tableByName = new Map(tables.map((table) => [table.name, table.sql]));
+        const cacheEntriesSql = tableByName.get("cache_entries");
+        const taskFingerprintsSql = tableByName.get("task_fingerprints");
+
+        if (
+          cacheEntriesSql !== undefined &&
+          taskFingerprintsSql !== undefined &&
+          !isWithoutRowId(cacheEntriesSql) &&
+          !isWithoutRowId(taskFingerprintsSql) &&
+          hasKeyValueColumns(out, "cache_entries") &&
+          hasKeyValueColumns(out, "task_fingerprints")
+        ) {
+          const candidates = out
+            .prepare(
+              `SELECT
+                c.rowid AS id,
+                COALESCE(OCTET_LENGTH(c.key), 0)
+                  + COALESCE(OCTET_LENGTH(c.value), 0)
+                  + COALESCE(tf.tfBytes, 0) AS bytes,
+                CASE WHEN tf.tfCount > 0 THEN 0 ELSE 1 END AS tier
+              FROM src.cache_entries c
+              LEFT JOIN (
+                SELECT
+                  value AS entryKey,
+                  COUNT(*) AS tfCount,
+                  SUM(
+                    COALESCE(OCTET_LENGTH(key), 0)
+                      + COALESCE(OCTET_LENGTH(value), 0)
+                  ) AS tfBytes
+                FROM src.task_fingerprints
+                GROUP BY value
+              ) tf ON tf.entryKey = c.key
+              ORDER BY tier ASC, c.rowid DESC`,
+            )
+            .all();
+          const keptIds: Array<number> = [];
+          for (const row of candidates) {
+            const bytes = Number(row.bytes ?? 0);
+            if (bytes > remaining) continue;
+            remaining -= bytes;
+            keptIds.push(Number(row.id));
+          }
+          if (keptIds.length > 0) {
+            out.exec("CREATE TEMP TABLE keep_ids (id INTEGER PRIMARY KEY)");
+            const insertId = out.prepare("INSERT INTO keep_ids (id) VALUES (?)");
+            for (const id of keptIds) insertId.run(id);
+            out.exec(
+              "INSERT INTO main.cache_entries (key, value) SELECT c.key, c.value FROM src.cache_entries c JOIN temp.keep_ids k ON k.id = c.rowid ORDER BY c.rowid ASC",
+            );
+            out.exec(
+              "INSERT INTO main.task_fingerprints (key, value) SELECT t.key, t.value FROM src.task_fingerprints t WHERE EXISTS (SELECT 1 FROM main.cache_entries c WHERE c.key = t.value) ORDER BY t.rowid ASC",
+            );
+            out.exec("DROP TABLE temp.keep_ids");
+            retainedRows += keptIds.length;
+          }
+          handled.add("cache_entries");
+          handled.add("task_fingerprints");
+        }
+
+        for (const { name, sql } of tables) {
+          if (handled.has(name) || remaining <= 0) continue;
+          const { names } = tableColumns(out, "src", name);
+          if (names.length === 0) continue;
+          const quoted = quoteIdentifier(name);
+          const cols = names.map(quoteIdentifier).join(", ");
+          const bytesExpr = names
+            .map((col) => `COALESCE(OCTET_LENGTH(${quoteIdentifier(col)}), 0)`)
+            .join(" + ");
+          if (!isWithoutRowId(sql)) {
+            const candidates = out
+              .prepare(
+                `SELECT rowid AS id, (${bytesExpr}) AS bytes FROM src.${quoted} ORDER BY rowid DESC`,
+              )
+              .all();
+            const keptIds: Array<number> = [];
+            for (const row of candidates) {
+              const bytes = Number(row.bytes ?? 0);
+              if (bytes > remaining) continue;
+              remaining -= bytes;
+              keptIds.push(Number(row.id));
+            }
+            if (keptIds.length > 0) {
+              out.exec("CREATE TEMP TABLE keep_ids (id INTEGER PRIMARY KEY)");
+              const insertId = out.prepare("INSERT INTO keep_ids (id) VALUES (?)");
+              for (const id of keptIds) insertId.run(id);
+              out.exec(
+                `INSERT INTO main.${quoted} (${cols}) SELECT ${names.map((col) => `t.${quoteIdentifier(col)}`).join(", ")} FROM src.${quoted} t JOIN temp.keep_ids k ON k.id = t.rowid ORDER BY t.rowid ASC`,
+              );
+              out.exec("DROP TABLE temp.keep_ids");
+              retainedRows += keptIds.length;
+            }
+          } else {
+            const rows = out
+              .prepare(`SELECT ${cols}, (${bytesExpr}) AS __row_bytes FROM src.${quoted}`)
+              .iterate();
+            const placeholders = names.map(() => "?").join(", ");
+            const insertRow = out.prepare(
+              `INSERT OR REPLACE INTO main.${quoted} (${cols}) VALUES (${placeholders})`,
+            );
+            for (const row of rows) {
+              const bytes = Number(row.__row_bytes ?? 0);
+              if (bytes > remaining) continue;
+              remaining -= bytes;
+              insertRow.run(...names.map((col) => row[col] as NodeSqlite.SQLInputValue));
+              retainedRows += 1;
+            }
+          }
+        }
+
+        const indexes = out
+          .prepare("SELECT sql FROM src.sqlite_schema WHERE type = 'index' AND sql IS NOT NULL")
+          .all();
+        for (const index of indexes) {
+          if (typeof index.sql === "string") out.exec(index.sql);
+        }
+      }
+      out.exec("COMMIT");
+      out.exec("DETACH DATABASE src");
+    }
+
+    const compactedSize =
+      retainedRows > 0 ? (NodeFS.statSync(tmpFile, { throwIfNoEntry: false })?.size ?? 0) : 0;
+    if (compactedSize > 0 && compactedSize < maxBytes) {
+      NodeFS.renameSync(tmpFile, file);
+      return compactedSize;
+    }
+    NodeFS.rmSync(tmpFile, { force: true });
+    try {
+      NodeFS.rmdirSync(destination);
+    } catch {
+      // Destination may already contain other files or not exist.
+    }
+    return 0;
+  } catch (error) {
+    NodeFS.rmSync(tmpFile, { force: true });
+    try {
+      NodeFS.rmdirSync(destination);
+    } catch {
+      // Ignore cleanup errors on destination directory.
+    }
+    throw error;
+  }
 }
 
 const transferCache = Effect.fn("checkChanged.transferTestCache")(
@@ -115,13 +369,16 @@ const partitionLockWaitMillis = 60_000;
 // The lock is an exclusive transaction on this file, which the OS releases with its process.
 function tryLockPartitions(partitions: string) {
   NodeFS.mkdirSync(partitions, { recursive: true });
-  const lock = new NodeSqlite.DatabaseSync(`${partitions}.sqlite`);
+  const file = `${partitions}.sqlite`;
+  let lock: NodeSqlite.DatabaseSync | undefined;
   try {
+    lock = new NodeSqlite.DatabaseSync(file);
     lock.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+    ensureSqliteHeader(lock, file);
     return lock;
   } catch (cause) {
-    lock.close();
-    if (isSqliteBusy(cause)) return undefined;
+    lock?.close();
+    if (isSqliteBusy(cause) || isSqliteNotADb(cause)) return undefined;
     throw cause;
   }
 }
@@ -144,22 +401,121 @@ const holdPartitionLock = Effect.fnUntraced(function* (partitions: string) {
   }
 });
 
+// A single full-repo check:changed run writes ~320-380 MiB into cache.db. Keeping the partition
+// limit at 1 GiB holds 2-3 full runs before rollover, and rollover compacts the newest entries
+// (half the limit) into the next generation rather than starting empty.
+export const PARTITION_BYTES_LIMIT = 1024 * 1024 * 1024;
+
+const cacheBytes = (partition: string) =>
+  cacheVersions(partition).reduce(
+    (total, version) =>
+      total + NodeFS.statSync(NodePath.join(partition, version, databaseName)).size,
+    0,
+  );
+
 /**
- * Results replay only at the HEAD that recorded them, so each HEAD keeps its own partition. Under
- * one lock a run marks its partition used and removes those unused for days; a Windows removal that
- * another run's open database blocks waits for a later run. A run that cannot lock or mark its
- * partition gets none, since another run may remove it as unused while this one copies.
+ * Every task key holds the install, so each install's partitions serve every commit. A run that
+ * cannot lock or mark its partition gets none, since another run may remove it as unused while
+ * this one copies; a Windows removal that another run's open database blocks waits for a later run.
  */
 export const testCachePartition = Effect.fn("checkChanged.testCachePartition")(
-  function* (partitions: string, head: string) {
+  function* (partitions: string, install: string, limit = PARTITION_BYTES_LIMIT) {
     yield* holdPartitionLock(partitions);
     const now = yield* Clock.currentTimeMillis;
-    const others = yield* Effect.try({
+    const { name, partition, previous, full, others } = yield* Effect.try({
       try: () => {
-        const partition = NodePath.join(partitions, head);
-        NodeFS.mkdirSync(partition, { recursive: true });
+        const entries = NodeFS.readdirSync(partitions);
+        const generations = entries.flatMap((entry) => {
+          const generation = entry.startsWith(`${install}.`) ? entry.slice(install.length + 1) : "";
+          return /^(?:0|[1-9][0-9]*)$/.test(generation) ? [Number(generation)] : [];
+        });
+        const newest = Math.max(0, ...generations);
+        const previous = NodePath.join(partitions, `${install}.${newest}`);
+        const full = cacheBytes(previous) >= limit;
+        const name = `${install}.${full ? newest + 1 : newest}`;
+        const partition = NodePath.join(partitions, name);
+        if (!full) NodeFS.mkdirSync(partition, { recursive: true });
+        return {
+          name,
+          partition,
+          previous,
+          full,
+          others: entries.filter((entry) => entry !== name),
+        };
+      },
+      catch: String,
+    });
+    if (full) {
+      // Stage compaction into a non-numeric sibling directory so an interruption or crash mid-copy
+      // never leaves an empty generation directory shadowing the previous partition.
+      const staged = `${partition}.rollover.tmp`;
+      yield* Effect.acquireRelease(
+        Effect.try({
+          try: () => {
+            NodeFS.rmSync(staged, { recursive: true, force: true });
+            NodeFS.mkdirSync(staged, { recursive: true });
+            return staged;
+          },
+          catch: String,
+        }),
+        (dir) =>
+          Effect.sync(() => {
+            NodeFS.rmSync(dir, { recursive: true, force: true });
+          }),
+      );
+      const versions = yield* Effect.try({
+        try: () =>
+          cacheVersions(previous)
+            .map((version) => ({
+              version,
+              mtimeMs:
+                NodeFS.statSync(NodePath.join(previous, version, databaseName), {
+                  throwIfNoEntry: false,
+                })?.mtimeMs ?? 0,
+            }))
+            .toSorted((left, right) => right.mtimeMs - left.mtimeMs)
+            .map((entry) => entry.version),
+        catch: String,
+      }).pipe(
+        Effect.catch((error) =>
+          Console.warn(`Could not list test cache versions for rollover: ${error}`).pipe(
+            Effect.as([] as Array<string>),
+          ),
+        ),
+      );
+      let remainingTarget = Math.floor(limit / 2);
+      let remainingDisk = limit;
+      for (const version of versions) {
+        if (remainingTarget <= 0 || remainingDisk <= 0) break;
+        const written = yield* Effect.try({
+          try: () =>
+            compactVersion(
+              NodePath.join(previous, version),
+              NodePath.join(staged, version),
+              remainingTarget,
+              remainingDisk,
+            ),
+          catch: String,
+        }).pipe(
+          Effect.catch((error) =>
+            Console.warn(`Could not compact test cache ${version} on rollover: ${error}`).pipe(
+              Effect.as(0),
+            ),
+          ),
+        );
+        remainingTarget -= written;
+        remainingDisk -= written;
+      }
+      yield* Effect.try({
+        try: () => {
+          NodeFS.renameSync(staged, partition);
+        },
+        catch: String,
+      });
+    }
+    yield* Effect.try({
+      try: () => {
         NodeFS.utimesSync(partition, now / 1000, now / 1000);
-        return NodeFS.readdirSync(partitions).filter((entry) => entry !== head);
       },
       catch: String,
     });
@@ -177,14 +533,14 @@ export const testCachePartition = Effect.fn("checkChanged.testCachePartition")(
         Effect.catch((error) => Console.warn(`Could not remove test cache ${entry}: ${error}`)),
       );
     }
+    return NodePath.join(partitions, name);
   },
-  (effect, partitions, head) =>
+  (effect, _partitions, install, _limit?: number) =>
     effect.pipe(
       Effect.scoped,
-      Effect.as<string | undefined>(NodePath.join(partitions, head)),
       Effect.catch((error) =>
         Console.warn(
-          `Could not prepare test cache ${head}, so this run keeps its own: ${error}`,
+          `Could not prepare test cache ${install}, so this run keeps its own: ${error}`,
         ).pipe(Effect.as(undefined)),
       ),
     ),

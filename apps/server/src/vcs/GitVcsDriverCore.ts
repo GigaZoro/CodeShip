@@ -25,17 +25,20 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import {
   GitCommandError,
-  MIN_AUTOMATIC_GIT_FETCH_INTERVAL,
   type GitCommandFailureReason,
-  T3_PROJECT_FILE_NAME,
-  type ReviewBranchCommitsInput,
-  type ReviewDiffFileContentsInput,
-  type ReviewDiffPreviewInput,
-  type ReviewDiffFileStat,
-  type ReviewDiffPreviewSource,
+  type VcsCreateWorktreeInput,
   type VcsRef,
-} from "@t3tools/contracts";
-import { dedupeRemoteBranchesWithLocalMatches } from "@t3tools/shared/git";
+} from "@t3tools/contracts/git";
+import type {
+  ReviewBranchCommitsInput,
+  ReviewDiffFileContentsInput,
+  ReviewDiffPreviewInput,
+  ReviewDiffFileStat,
+  ReviewDiffPreviewSource,
+} from "@t3tools/contracts/review";
+import { MIN_AUTOMATIC_GIT_FETCH_INTERVAL } from "@t3tools/contracts/settings";
+import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
+import { dedupeRemoteBranchesWithLocalMatches, gitOutputLine } from "@t3tools/shared/git";
 import { summarizeChangedFiles } from "@t3tools/shared/changedFileKind";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
@@ -46,10 +49,21 @@ import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import { timeoutProcessOption } from "../process/processDeadline.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import {
+  existingWorkspacePath,
+  foldedWorkspacePath,
+  resolveWorkspacePath,
+  withWorkspaceLease,
+} from "../workspace/workspaceLease.ts";
+import {
+  directoryEntryExists,
+  releaseReservesWorktree,
+} from "../workspace/worktreeReleaseReceipt.ts";
+import { familyCheckoutHook } from "./familyWorktreeCheckout.ts";
 import { countGitSpawn } from "./GitSpawnBudget.ts";
 import { removeEmptyDirectory } from "./removeEmptyDirectory.ts";
 import { explicitBareRepositoryEnv, gitConfigEnv } from "./VcsProcess.ts";
-import { removeLinkedWorktree } from "./worktreeRemoval.ts";
+import { listWindowsRemovalStages, prepareLinkedWorktreeRemoval } from "./worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import {
   parseRemoteNames,
@@ -420,8 +434,8 @@ function parseUpstreamRefByFirstSeparator(
     return null;
   }
 
-  const remoteName = upstreamRef.slice(0, separatorIndex).trim();
-  const branchName = upstreamRef.slice(separatorIndex + 1).trim();
+  const remoteName = upstreamRef.slice(0, separatorIndex);
+  const branchName = upstreamRef.slice(separatorIndex + 1);
   if (remoteName.length === 0 || branchName.length === 0) {
     return null;
   }
@@ -434,14 +448,8 @@ function parseUpstreamRefByFirstSeparator(
 }
 
 function parseTrackingBranchByUpstreamRef(stdout: string, upstreamRef: string): string | null {
-  for (const line of stdout.split("\n")) {
-    const trimmedLine = line.trim();
-    if (trimmedLine.length === 0) {
-      continue;
-    }
-    const [branchNameRaw, upstreamBranchRaw = ""] = trimmedLine.split("\t");
-    const branchName = branchNameRaw?.trim() ?? "";
-    const candidateUpstreamRef = upstreamBranchRaw.trim();
+  for (const line of stdout.split(/\r?\n/)) {
+    const [branchName = "", candidateUpstreamRef = ""] = line.split("\t");
     if (branchName.length === 0 || candidateUpstreamRef.length === 0) {
       continue;
     }
@@ -458,7 +466,7 @@ function deriveLocalBranchNameFromRemoteRef(branchName: string): string | null {
   if (separatorIndex <= 0 || separatorIndex === branchName.length - 1) {
     return null;
   }
-  const localBranch = branchName.slice(separatorIndex + 1).trim();
+  const localBranch = branchName.slice(separatorIndex + 1);
   return localBranch.length > 0 ? localBranch : null;
 }
 
@@ -474,8 +482,8 @@ function gitCommandContext(
 }
 
 // Stderr can echo credentials from argv/URLs; classify fixed patterns without exposing matched text.
-const CONFIG_UNREADABLE_RETRIES = 10;
-const CONFIG_UNREADABLE_RETRY_DELAY = "50 millis";
+const TRANSIENT_FAILURE_RETRIES = 10;
+const TRANSIENT_FAILURE_RETRY_DELAY = "50 millis";
 
 const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFailureReason]> = [
   [/would clobber existing tag/i, "tag_would_be_clobbered"],
@@ -486,6 +494,12 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
   // On Windows a reader that opens .git/config while another git renames config.lock over it
   // gets an access error instead of ENOENT. Git dies before it acts, so repeating is safe.
   [/unknown error occurred while reading the configuration files/i, "config_unreadable"],
+  // Git (seen on 2.39) lists every worktree to refuse a branch checked out twice, and dies on
+  // one a parallel `worktree add` is still registering. It dies before creating anything.
+  [
+    /^fatal: failed to read (?:[^\r\n]*[\\/])?worktrees[\\/][^\\/\r\n]+[\\/](?:commondir|gitdir)\b/im,
+    "worktree_registration_incomplete",
+  ],
   [
     /(?:authentication failed|could not read Username|could not read Password|permission denied \([a-z-]+(?:,[a-z-]+)*\)|permission denied, please try again)/i,
     "authentication_failed",
@@ -524,6 +538,8 @@ const GIT_FAILURE_REASON_DETAILS: Partial<Record<GitCommandFailureReason, string
     "Another Git process kept the repository's config locked. Wait for it to finish, then retry.",
   config_unreadable:
     "Git could not read the repository's config while another Git process replaced it. Retry.",
+  worktree_registration_incomplete:
+    "Git refused while another worktree of this repository was still being created. Retry.",
 };
 
 function gitFailureDetail(reason: GitCommandFailureReason | null): string {
@@ -566,19 +582,19 @@ function classifyGitFailure(stderr: string): GitCommandFailureReason | null {
 // `--short` and `--abbrev-ref` print `heads/<name>` when a tag shares the branch's name, so
 // branch reads take the full ref and strip the prefix themselves.
 function branchNameFromHeadRef(value: string): string | null {
-  const ref = value.trim();
+  const ref = gitOutputLine(value);
   return ref.startsWith("refs/heads/") && ref.length > "refs/heads/".length
     ? ref.slice("refs/heads/".length)
     : null;
 }
 
 function parseDefaultBranchFromRemoteHeadRef(value: string, remoteName: string): string | null {
-  const trimmed = value.trim();
+  const ref = gitOutputLine(value);
   const prefix = `refs/remotes/${remoteName}/`;
-  if (!trimmed.startsWith(prefix)) {
+  if (!ref.startsWith(prefix)) {
     return null;
   }
-  const refName = trimmed.slice(prefix.length).trim();
+  const refName = ref.slice(prefix.length);
   return refName.length > 0 ? refName : null;
 }
 
@@ -1266,7 +1282,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const { worktreesDir } = yield* ServerConfig.ServerConfig;
+  const { worktreesDir, stateDir } = yield* ServerConfig.ServerConfig;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const crypto = yield* Crypto.Crypto;
   const hostPlatform = yield* HostProcess.Platform;
@@ -1441,9 +1457,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // Git reads its config before doing anything, so a command that died reading it did nothing.
   const executeRetryingUnreadableConfig = (
     input: GitVcsDriver.ExecuteGitInput,
-    attemptsLeft = CONFIG_UNREADABLE_RETRIES,
+    attemptsLeft = TRANSIENT_FAILURE_RETRIES,
   ): ReturnType<GitVcsDriver.GitVcsDriver["Service"]["execute"]> => {
-    const again = Effect.sleep(CONFIG_UNREADABLE_RETRY_DELAY).pipe(
+    const again = Effect.sleep(TRANSIENT_FAILURE_RETRY_DELAY).pipe(
       Effect.andThen(
         Effect.suspend(() => executeRetryingUnreadableConfig(input, attemptsLeft - 1)),
       ),
@@ -1730,7 +1746,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       cwd,
       ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
       true,
-    ).pipe(Effect.map((stdout) => stdout.trim()));
+    ).pipe(Effect.map(gitOutputLine));
 
     if (upstreamRef.length === 0 || upstreamRef === "@{upstream}") {
       return null;
@@ -2273,7 +2289,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ["rev-parse", "--symbolic-full-name", `${refName}@{upstream}`],
       { allowNonZeroExit: true },
     );
-    const comparisonRef = upstream.stdout.trim();
+    const comparisonRef = gitOutputLine(upstream.stdout);
     if (upstream.exitCode !== 0 || !comparisonRef.startsWith("refs/remotes/")) return null;
     return { baseRef: comparisonRef.slice("refs/remotes/".length), comparisonRef };
   });
@@ -2287,8 +2303,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       readonly knownDefaultBranch?: string | null;
     },
   ) {
-    const configuredBaseRef =
-      refName === null ? null : yield* readConfigValue(cwd, `branch.${refName}.t3-merge-base-ref`);
+    const configuredBaseRef = refName === null ? null : yield* readBranchBaseRef(cwd, refName);
     if (
       configuredBaseRef?.startsWith("refs/heads/") ||
       configuredBaseRef?.startsWith("refs/remotes/")
@@ -2673,16 +2688,22 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const changedFilesWithoutNumstat = new Set<string>();
     const untrackedRoots: string[] = [];
 
+    let ambiguousHeadValue = false;
     const statusRecords = statusStdout.split("\0");
     for (let index = 0; index < statusRecords.length; index++) {
       const line = statusRecords[index]!;
       if (line.startsWith("# branch.head ")) {
-        const value = line.slice("# branch.head ".length).trim();
-        refName = value.startsWith("(") ? null : value;
+        const value = line.slice("# branch.head ".length);
+        if (value === "(detached)" || value === "(initial)") {
+          refName = null;
+          ambiguousHeadValue = true;
+        } else {
+          refName = value;
+        }
         continue;
       }
       if (line.startsWith("# branch.upstream ")) {
-        const value = line.slice("# branch.upstream ".length).trim();
+        const value = line.slice("# branch.upstream ".length);
         upstreamRef = value.length > 0 ? value : null;
         continue;
       }
@@ -2707,6 +2728,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           if (originalPath) changedFilesWithoutNumstat.add(originalPath);
         }
       }
+    }
+    if (ambiguousHeadValue) {
+      const headRef = yield* executeGitWithStableDiagnostics(
+        "GitVcsDriver.localStatus.currentBranch",
+        cwd,
+        ["symbolic-ref", "--quiet", "HEAD"],
+        { timeoutMs: 5_000, allowNonZeroExit: true },
+      ).pipe(
+        Effect.map((result) =>
+          result.exitCode === 0 ? branchNameFromHeadRef(result.stdout) : null,
+        ),
+        Effect.orElseSucceed(() => null),
+      );
+      refName = headRef;
     }
 
     const isDefaultBranch =
@@ -3183,7 +3218,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             key: branchBaseConfigKey(branch),
             value: currentUpstream.branchName,
           });
-          if (!(yield* readConfigValue(cwd, `branch.${branch}.t3-merge-base-ref`))) {
+          if (!(yield* readBranchBaseRef(cwd, branch))) {
             yield* writeConfigValue({
               cwd,
               key: `branch.${branch}.t3-merge-base-ref`,
@@ -4124,11 +4159,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return { oldContents, newContents };
   });
 
-  const readConfigValue: GitVcsDriver.GitVcsDriver["Service"]["readConfigValue"] = (cwd, key) =>
+  const readConfigString = (cwd: string, key: string, parse: (value: string) => string) =>
     runGitStdout("GitVcsDriver.readConfigValue", cwd, ["config", "--get", key], true).pipe(
-      Effect.map((stdout) => stdout.trim()),
-      Effect.map((trimmed) => (trimmed.length > 0 ? trimmed : null)),
+      Effect.map((stdout) => parse(stdout) || null),
     );
+
+  const readConfigValue: GitVcsDriver.GitVcsDriver["Service"]["readConfigValue"] = (cwd, key) =>
+    readConfigString(cwd, key, (value) => value.trim());
 
   // Git never waits for .git/config.lock, and git run outside T3, such as an agent's, can hold it.
   // Only writes that are safe to repeat retry.
@@ -4172,7 +4209,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       input.cwd,
       ["rev-parse", "--symbolic-full-name", startPoint],
       { allowNonZeroExit: true },
-    ).pipe(Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : "")));
+    ).pipe(Effect.map((result) => (result.exitCode === 0 ? gitOutputLine(result.stdout) : "")));
     if (!startRef.startsWith("refs/remotes/")) return;
     yield* executeGitWithStableDiagnostics(
       `${operation}.track`,
@@ -4194,11 +4231,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     yield* createBranchAt("GitVcsDriver.createBranch", input, "git branch create failed");
   });
 
+  const readBranchBaseRef = (cwd: string, branch: string) =>
+    readConfigString(cwd, `branch.${branch}.t3-merge-base-ref`, gitOutputLine);
+
   const readBranchBase: GitVcsDriver.GitVcsDriver["Service"]["readBranchBase"] = Effect.fn(
     "GitVcsDriver.readBranchBase",
   )(function* (cwd, branch) {
-    const base = yield* readConfigValue(cwd, branchBaseConfigKey(branch));
-    return base ?? (yield* readConfigValue(cwd, legacyBranchBaseConfigKey(branch)));
+    const base = yield* readConfigString(cwd, branchBaseConfigKey(branch), gitOutputLine);
+    return base ?? (yield* readConfigString(cwd, legacyBranchBaseConfigKey(branch), gitOutputLine));
   });
 
   const resolveBranchBase = Effect.fn("GitVcsDriver.resolveBranchBase")(function* (
@@ -4219,7 +4259,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ? { baseRef: `refs/remotes/${remoteName}/${refName}`, branchName: refName }
         : null;
     }
-    const ref = result.stdout.trim();
+    const ref = gitOutputLine(result.stdout);
     if (ref.startsWith("refs/heads/")) {
       const branchName = ref.slice("refs/heads/".length);
       return { baseRef: ref, branchName };
@@ -4294,7 +4334,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
     const defaultBranch =
       defaultRefResult.exitCode === 0
-        ? defaultRefResult.stdout.trim().replace(/^refs\/remotes\/origin\//, "")
+        ? gitOutputLine(defaultRefResult.stdout).replace(/^refs\/remotes\/origin\//, "")
         : null;
     const parsedWorktreeEntries =
       worktreeListResult.exitCode === 0
@@ -4565,42 +4605,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       : refName;
   });
 
-  const createWorktree: GitVcsDriver.GitVcsDriver["Service"]["createWorktree"] = Effect.fn(
-    "createWorktree",
-  )(function* (input, options) {
-    yield* refuseOptionLikeRefName("GitVcsDriver.createWorktree", input.cwd, input.refName);
-    yield* refuseOptionLikeRefName("GitVcsDriver.createWorktree", input.cwd, input.newRefName);
+  const addWorktree = Effect.fn("GitVcsDriver.addWorktree")(function* (
+    input: VcsCreateWorktreeInput,
+    worktreePath: string,
+    options?: GitVcsDriver.CreateWorktreeOptions,
+  ) {
     const targetBranch = input.newRefName ?? input.refName;
-    // Resolve sub/.. before taking the basename.
-    const repoName = path.basename(path.resolve(input.cwd));
-    let worktreePath = input.path;
-    if (worktreePath == null) {
-      const parentDir = resolveWorktreesDirectory(
-        options?.worktreesDirectory ?? "",
-        worktreesDir,
-        path,
-        yield* HostProcess.HomeDirectory,
-      );
-      if (parentDir === null) {
-        return yield* new GitCommandError({
-          operation: "GitVcsDriver.createWorktree",
-          command: "git worktree add",
-          cwd: input.cwd,
-          detail: `The worktree location "${options?.worktreesDirectory}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`,
-        });
-      }
-      let directoryName = targetBranch.replace(/\//g, "-");
-      // Leave room for files beneath the worktree on Windows, regardless of branch length.
-      if (directoryName.length > 40) {
-        const digest = yield* crypto
-          .digest("SHA-256", new TextEncoder().encode(targetBranch))
-          .pipe(Effect.orDie);
-        // Avoid splitting a surrogate pair, which Git would list back as a different path.
-        const prefix = directoryName.slice(0, 23).replace(/[\uD800-\uDBFF]$/, "");
-        directoryName = `${prefix}-${Hex.encode(digest).slice(0, 16)}`;
-      }
-      worktreePath = path.join(parentDir, repoName, directoryName);
-    }
     if (input.newRefName) {
       // Kept apart from the checkout so the shared-config lock only covers the tracking write.
       yield* createBranchAt(
@@ -4613,7 +4623,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "git branch create failed",
       );
     }
-    const args = ["worktree", "add", "--", worktreePath, input.newRefName ?? input.refName];
+    const args = [
+      "worktree",
+      "add",
+      ...(options?.releasedFamily ? ["--no-checkout"] : []),
+      "--",
+      worktreePath,
+      input.newRefName ?? input.refName,
+    ];
     const progress = options?.progress;
     const onCheckoutProgress = progress?.onCheckoutProgress;
 
@@ -4628,7 +4645,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { concurrency: "unbounded" },
     );
     const checkoutWorkers = configuredCheckoutWorkers ?? "0";
-    yield* executeGitWithStableDiagnostics(
+    const addCheckout = executeGitWithStableDiagnostics(
       "GitVcsDriver.createWorktree",
       input.cwd,
       ["-c", `checkout.workers=${checkoutWorkers}`, ...args],
@@ -4653,7 +4670,78 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           : {}),
       },
     );
+    // Git can die listing a sibling worktree another `worktree add` is still registering. That
+    // add created nothing, so it is repeated; a checkout already on disk means Git got further
+    // (a post-checkout hook can hit the same race) and its failure stands.
+    const addCheckoutRetryingSiblingRegistration = (
+      attemptsLeft: number,
+    ): Effect.Effect<unknown, GitCommandError> =>
+      addCheckout.pipe(
+        Effect.catchIf(
+          (error) => attemptsLeft > 0 && error.reason === "worktree_registration_incomplete",
+          (error) =>
+            fileSystem.exists(worktreePath).pipe(
+              Effect.orElseSucceed(() => true),
+              Effect.flatMap((checkoutExists) =>
+                checkoutExists
+                  ? Effect.fail(error)
+                  : Effect.sleep(TRANSIENT_FAILURE_RETRY_DELAY).pipe(
+                      Effect.andThen(
+                        Effect.suspend(() =>
+                          addCheckoutRetryingSiblingRegistration(attemptsLeft - 1),
+                        ),
+                      ),
+                    ),
+              ),
+            ),
+        ),
+      );
+    yield* addCheckoutRetryingSiblingRegistration(TRANSIENT_FAILURE_RETRIES);
 
+    if (options?.releasedFamily) {
+      const cwd = worktreePath;
+      const operation = "GitVcsDriver.createWorktree";
+      yield* Effect.gen(function* () {
+        const admin = yield* existingWorkspacePath(
+          (yield* runGitStdout(operation, cwd, ["rev-parse", "--absolute-git-dir"])).trim(),
+        );
+        const head = (yield* runGitStdout(operation, cwd, [
+          "rev-parse",
+          "--verify",
+          "HEAD",
+        ])).trim();
+        const runCheckoutGit = (args: string[]) =>
+          executeGit(operation, cwd, ["-c", `checkout.workers=${checkoutWorkers}`, ...args], {
+            timeoutMs: null,
+          }).pipe(Effect.map((result) => result.stdout));
+        if ((yield* fileSystem.readDirectory(cwd)).some((entry) => entry !== ".git"))
+          return yield* new GitCommandError({
+            operation,
+            command: "git read-tree",
+            cwd,
+            detail: "The new checkout contains local files.",
+          });
+        yield* familyCheckoutHook(cwd, admin, head, "prepare", runCheckoutGit, options.followUpAt);
+        // Unlike an ordinary add, Git's transient "initializing" lock is gone before any
+        // filters run. read-tree protects the materialization with Git's own index.lock.
+        yield* runCheckoutGit(["read-tree", "-m", "-u", head]);
+        yield* familyCheckoutHook(cwd, admin, head, "finish", runCheckoutGit, options.followUpAt);
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.mapError((cause) =>
+          cause._tag === "GitCommandError"
+            ? cause
+            : new GitCommandError({
+                operation,
+                command: "git worktree add",
+                cwd,
+                detail: "Could not verify the family checkout or its post-checkout hook.",
+                cause,
+              }),
+        ),
+      );
+    }
     if (progress?.onWorktreeClaimed) {
       yield* progress.onWorktreeClaimed(worktreePath);
     }
@@ -4769,6 +4857,73 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     };
   });
 
+  const createWorktree: GitVcsDriver.GitVcsDriver["Service"]["createWorktree"] = Effect.fn(
+    "createWorktree",
+  )(function* (input, options) {
+    yield* refuseOptionLikeRefName("GitVcsDriver.createWorktree", input.cwd, input.refName);
+    yield* refuseOptionLikeRefName("GitVcsDriver.createWorktree", input.cwd, input.newRefName);
+    if (input.path != null) return yield* addWorktree(input, input.path, options);
+    const targetBranch = input.newRefName ?? input.refName;
+    const repoName = path.basename(path.resolve(input.cwd));
+    const parentDir = resolveWorktreesDirectory(
+      options?.worktreesDirectory ?? "",
+      worktreesDir,
+      path,
+      yield* HostProcess.HomeDirectory,
+    );
+    if (parentDir === null) {
+      return yield* new GitCommandError({
+        operation: "GitVcsDriver.createWorktree",
+        command: "git worktree add",
+        cwd: input.cwd,
+        detail: `The worktree location "${options?.worktreesDirectory}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`,
+      });
+    }
+    let directoryName = targetBranch.replace(/\//g, "-");
+    // Leave room for files beneath the worktree on Windows, regardless of branch length.
+    if (directoryName.length > 40) {
+      const digest = yield* crypto
+        .digest("SHA-256", new TextEncoder().encode(targetBranch))
+        .pipe(Effect.orDie);
+      // Avoid splitting a surrogate pair, which Git would list back as a different path.
+      const prefix = directoryName.slice(0, 23).replace(/[\uD800-\uDBFF]$/, "");
+      directoryName = `${prefix}-${Hex.encode(digest).slice(0, 16)}`;
+    }
+    const receipts = path.join(stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+    for (let number = 1; ; number++) {
+      const suffix = number === 1 ? "" : `-${number}`;
+      const leaf =
+        directoryName.slice(0, 40 - suffix.length).replace(/[\uD800-\uDBFF]$/, "") + suffix;
+      const candidate = path.join(parentDir, repoName, leaf);
+      const reserved = releaseReservesWorktree(fileSystem, receipts, candidate);
+      const created = yield* Effect.gen(function* () {
+        if ((yield* directoryEntryExists(candidate)) && (number > 1 || (yield* reserved)))
+          return null;
+        return yield* withWorkspaceLease(
+          candidate,
+          Effect.gen(function* () {
+            if ((number > 1 && (yield* directoryEntryExists(candidate))) || (yield* reserved))
+              return null;
+            return yield* addWorktree(input, candidate, options);
+          }),
+        );
+      }).pipe(
+        Effect.mapError((cause) =>
+          cause._tag === "GitCommandError"
+            ? cause
+            : new GitCommandError({
+                operation: "GitVcsDriver.createWorktree",
+                command: "git worktree add",
+                cwd: candidate,
+                detail: "Could not verify whether the managed worktree directory is available.",
+                cause,
+              }),
+        ),
+      );
+      if (created !== null) return created;
+    }
+  });
+
   const fetchRefIntoBranch: GitVcsDriver.GitVcsDriver["Service"]["fetchRefIntoBranch"] = Effect.fn(
     "GitVcsDriver.fetchRefIntoBranch",
   )(function* (input) {
@@ -4821,7 +4976,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             head,
           );
         }
-        const refName = head.exitCode === 0 ? head.stdout.trim().replace(/^refs\/heads\//, "") : "";
+        const refName =
+          head.exitCode === 0 ? gitOutputLine(head.stdout).replace(/^refs\/heads\//, "") : "";
         const branch = refName === "" ? null : refName;
         base = (yield* resolveBaseBranchForNoUpstream(cwd, branch))?.comparisonRef ?? null;
         // A branch keeps its commits; a detached HEAD's are reachable only from this checkout.
@@ -5426,9 +5582,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   )(function* (input) {
     // Git also matches a worktree by its short name, which can name a different
     // folder than this path. Resolving it once keeps Git, the Windows deletion
-    // in removeLinkedWorktree, and the leftover cleanup below on one directory.
+    // in prepareLinkedWorktreeRemoval, and the leftover cleanup below on one directory.
     const target = path.resolve(input.cwd, input.path);
-    const result = yield* removeLinkedWorktree({
+    const result = yield* prepareLinkedWorktreeRemoval({
       operation: "GitVcsDriver.removeWorktree",
       cwd: input.cwd,
       worktreePath: target,
@@ -5440,6 +5596,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           allowNonZeroExit: true,
         }).pipe(Effect.map((result) => ({ ...result, args }))),
     }).pipe(
+      Effect.flatten,
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );
@@ -5489,6 +5646,71 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const pruneWorktrees: GitVcsDriver.GitVcsDriver["Service"]["pruneWorktrees"] = Effect.fn(
     "pruneWorktrees",
   )(function* (input) {
+    if (yield* HostProcess.isWindows) {
+      // An interrupted release from before staging acquired Git locks may still need its registration.
+      // Pin each surviving staged sibling with our own Git lock so unrelated stale worktrees still prune.
+      const listing = yield* executeWorktreeList("GitVcsDriver.pruneWorktrees", input.cwd, []);
+      if (listing.stdoutTruncated) return;
+      let commonWorktreesDir: string | undefined;
+      for (const record of listing.stdout.split("\0\0")) {
+        const [name, ...fields] = record.split("\0");
+        if (
+          !name?.startsWith("worktree ") ||
+          !fields.some((field) => field === "prunable" || field.startsWith("prunable ")) ||
+          fields.some((field) => field === "locked" || field.startsWith("locked "))
+        )
+          continue;
+        const worktreePath = name.slice("worktree ".length);
+        const stages = yield* listWindowsRemovalStages(worktreePath);
+        if (stages === null) return;
+        for (const stage of stages) {
+          const pointer = path.join(stage, ".git");
+          const hasPointer = yield* fileSystem
+            .exists(pointer)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (hasPointer === null) return;
+          if (!hasPointer) continue;
+          const pinned = yield* Effect.gen(function* () {
+            const line = gitOutputLine(yield* fileSystem.readFileString(pointer));
+            if (!line.startsWith("gitdir: ")) return false;
+            const registered = path.resolve(worktreePath, line.slice(8));
+            const admin = yield* existingWorkspacePath(registered);
+            if (commonWorktreesDir === undefined) {
+              const commonStdout = yield* runGitStdout(
+                "GitVcsDriver.pruneWorktrees.commonDir",
+                input.cwd,
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+              );
+              const common = yield* existingWorkspacePath(gitOutputLine(commonStdout));
+              commonWorktreesDir = path.join(common, "worktrees");
+            }
+            if (path.relative(path.dirname(admin), commonWorktreesDir) !== "") return false;
+            const backlinkFile = path.join(admin, "gitdir");
+            const back = gitOutputLine(yield* fileSystem.readFileString(backlinkFile));
+            const [resolvedBack, resolvedPointer] = yield* Effect.all([
+              resolveWorkspacePath(path.resolve(admin, back)),
+              resolveWorkspacePath(path.join(worktreePath, ".git")),
+            ]);
+            if (
+              foldedWorkspacePath(resolvedBack.toLowerCase()) !==
+              foldedWorkspacePath(resolvedPointer.toLowerCase())
+            )
+              return false;
+            const lockFile = path.join(admin, "locked");
+            if (!(yield* fileSystem.exists(lockFile))) {
+              yield* fileSystem.link(backlinkFile, lockFile).pipe(
+                Effect.catchIf(
+                  (error) => error.reason._tag === "AlreadyExists",
+                  () => Effect.void,
+                ),
+              );
+            }
+            return yield* fileSystem.exists(lockFile);
+          }).pipe(Effect.orElseSucceed(() => false));
+          if (!pinned) return;
+        }
+      }
+    }
     yield* executeGit("GitVcsDriver.pruneWorktrees", input.cwd, ["worktree", "prune"], {
       timeoutMs: 15_000,
       fallbackErrorDetail: "git worktree prune failed",
@@ -5616,7 +5838,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const refName = yield* runGitStdout("GitVcsDriver.switchRef.currentBranch", input.cwd, [
         "branch",
         "--show-current",
-      ]).pipe(Effect.map((stdout) => stdout.trim() || null));
+      ]).pipe(Effect.map((stdout) => gitOutputLine(stdout) || null));
 
       return { refName };
     },
@@ -5652,18 +5874,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       "--list",
       "--no-column",
       "--format=%(refname:lstrip=2)",
-    ]).pipe(
-      Effect.map((stdout) => {
-        const branchNames: Array<string> = [];
-        for (const line of stdout.split("\n")) {
-          const branchName = line.trim();
-          if (branchName.length > 0) {
-            branchNames.push(branchName);
-          }
-        }
-        return branchNames;
-      }),
-    );
+    ]).pipe(Effect.map((stdout) => stdout.split(/\r?\n/).filter((name) => name.length > 0)));
 
   const listWorktreePaths: GitVcsDriver.GitVcsDriver["Service"]["listWorktreePaths"] = (cwd) =>
     executeWorktreeList("GitVcsDriver.listWorktreePaths", cwd, []).pipe(
@@ -5749,6 +5960,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     getReviewDiffFileContents,
     readConfigValue,
     readBranchBase,
+    readBranchBaseRef,
     resolveBranchName,
     listRefs,
     createWorktree: Effect.fnUntraced(function* (input, options) {

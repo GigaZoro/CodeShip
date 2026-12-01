@@ -1,7 +1,6 @@
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
   BrowserNavigationTarget,
-  OrchestratorMcpFailure,
-  ToolActivityIcon,
   PreviewAutomationActInput,
   PreviewAutomationDialogInput,
   PreviewAutomationError,
@@ -19,7 +18,9 @@ import {
   PreviewAutomationStatus,
   PreviewAutomationTabTargetInput,
   PreviewAutomationWaitForInput,
-} from "@t3tools/contracts";
+  PreviewHeadlessFields,
+} from "@t3tools/contracts/previewAutomation";
+import { ToolActivityIcon } from "@t3tools/contracts/providerRuntime";
 import * as Schema from "effect/Schema";
 import * as FileSystem from "effect/FileSystem";
 import { Tool, Toolkit } from "effect/ai";
@@ -174,6 +175,7 @@ const PreviewActTool = browserTool(
 /** Wrap non-objects: MCP requires object structuredContent, and Claude Code rejects invalid results entirely. */
 export const PreviewEvaluateResult = Schema.Struct({
   ...presentationFields,
+  ...PreviewHeadlessFields,
   value: Schema.Unknown.annotate({
     description: "The JSON-serializable value the expression produced, or null.",
   }),

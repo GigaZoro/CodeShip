@@ -1,10 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
-  ANTIGRAVITY_DEFAULT_MODEL,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   type ChatAttachment,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/chatAttachment";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -63,8 +63,9 @@ describe("Antigravity release gates", () => {
     { version: "1.4.2", filter: true, native: false },
     { version: "1.4.4", filter: true, native: false },
     { version: "1.4.5", filter: true, native: true },
-    { version: "1.4.6", filter: false, native: false },
-    { version: "1.5.2", filter: false, native: false },
+    { version: "1.4.6", filter: true, native: false },
+    { version: "1.5.2", filter: true, native: false },
+    { version: "2.0.0", filter: true, native: false },
     { version: "1.3.0", filter: false, native: false },
     { version: undefined, filter: false, native: false },
     { version: "unknown", filter: false, native: false },

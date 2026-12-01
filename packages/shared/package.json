@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./landingMetrics": {
+      "types": "./src/landingMetrics.ts",
+      "import": "./src/landingMetrics.ts"
+    },
     "./windowsJobNode": {
       "types": "./src/windowsJobNode.ts",
       "import": "./src/windowsJobNode.ts"
@@ -31,6 +35,10 @@
       "types": "./src/delimitedPreview.ts",
       "import": "./src/delimitedPreview.ts"
     },
+    "./diffPreview": {
+      "types": "./src/diffPreview.ts",
+      "import": "./src/diffPreview.ts"
+    },
     "./composerPullRequestMatches": {
       "types": "./src/composerPullRequestMatches.ts",
       "import": "./src/composerPullRequestMatches.ts"
@@ -38,6 +46,10 @@
     "./accentPalette": {
       "types": "./src/accentPalette.ts",
       "import": "./src/accentPalette.ts"
+    },
+    "./brandMark": {
+      "types": "./src/brandMark.ts",
+      "import": "./src/brandMark.ts"
     },
     "./themePalettes": {
       "types": "./src/themePalettes.ts",
@@ -383,6 +395,10 @@
       "types": "./src/HostProcess.ts",
       "import": "./src/HostProcess.ts"
     },
+    "./processGroup": {
+      "types": "./src/processGroup.ts",
+      "import": "./src/processGroup.ts"
+    },
     "./processProbe": {
       "types": "./src/processProbe.ts",
       "import": "./src/processProbe.ts"
@@ -423,6 +439,10 @@
       "types": "./src/testing/hostCapabilityProbe.ts",
       "import": "./src/testing/hostCapabilityProbe.ts"
     },
+    "./testing/freedProcessGroups": {
+      "types": "./src/testing/freedProcessGroups.ts",
+      "import": "./src/testing/freedProcessGroups.ts"
+    },
     "./testing/symlinks": {
       "types": "./src/testing/symlinks.ts",
       "import": "./src/testing/symlinks.ts"
@@ -442,6 +462,10 @@
     "./usageMerge": {
       "types": "./src/usageMerge.ts",
       "import": "./src/usageMerge.ts"
+    },
+    "./apiCredits": {
+      "types": "./src/apiCredits.ts",
+      "import": "./src/apiCredits.ts"
     },
     "./usageFormat": {
       "types": "./src/usageFormat.ts",

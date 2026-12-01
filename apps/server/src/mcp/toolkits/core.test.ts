@@ -3,27 +3,26 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
-  DEFAULT_SERVER_SETTINGS,
-  ChatImageAttachment,
   CommandId,
   EnvironmentId,
   NodeId,
-  OrchestratorMcpThreadReadResult,
-  ProviderDriverKind,
-  ProviderInstanceId,
   RunId,
-  ScheduledTaskError,
-  ScheduledTask,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import { ChatImageAttachment, type ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import {
   OrchestrationV2Command,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ThreadShell,
-  type ChatAttachment,
-  type ServerProvider,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpThreadReadResult } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ScheduledTaskError, ScheduledTask } from "@t3tools/contracts/scheduledTask";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -49,6 +48,7 @@ import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapter
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import { originalDemandId } from "../../orchestration-v2/demandId.ts";
 import * as ThreadSearch from "../../orchestration-v2/ThreadSearch.ts";
 import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
@@ -56,6 +56,7 @@ import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as CommandRunner from "../../commandRunner/CommandRunner.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
+import * as RepoConcurrencyAdmission from "../../peer/RepoConcurrencyAdmission.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as MemoryAdmission from "../../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -228,84 +229,99 @@ it.effect("checks capability through the production registration", () =>
   ),
 );
 
-it.effect("an answered question reports already answered instead of not found", () => {
-  const shell = McpToolAccessTestkit.liveThreadShell(threadId);
-  const requestId = RuntimeRequestId.make("answered-question");
-  const projection = McpToolAccessTestkit.idleThreadProjection(shell);
-  return Effect.gen(function* () {
-    const server = yield* McpServer.McpServer;
-    const respond = (id: string) =>
-      server
-        .callTool({
-          name: "t3_pending_request",
-          arguments: { action: "respond", requestId: id, answers: { size: "large" } },
-        })
-        .pipe(
-          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-          Effect.provideService(McpSchema.McpServerClient, client),
-        );
-    expect(declaredFailure(yield* respond(requestId))).toMatchObject({
-      code: "invalid_request",
-      message: "The user-input request was already answered.",
+it.effect(
+  "an answered question reports already answered, and an agent's answer is marked its own",
+  () => {
+    const shell = McpToolAccessTestkit.liveThreadShell(threadId);
+    const requestId = RuntimeRequestId.make("answered-question");
+    const pendingId = RuntimeRequestId.make("pending-question");
+    const projection = McpToolAccessTestkit.idleThreadProjection(shell);
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const question = (id: RuntimeRequestId, status: "pending" | "resolved") => ({
+      request: {
+        id,
+        nodeId: NodeId.make("root"),
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input" as const,
+        status,
+        responseCapability: { type: "message" as const },
+        createdAt: shell.createdAt,
+        resolvedAt: status === "resolved" ? shell.updatedAt : null,
+        ...(status === "resolved" ? { answers: { size: "large" } } : {}),
+      },
+      item: {
+        id: TurnItemId.make(`${id}-item`),
+        threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 0,
+        status: status === "resolved" ? ("completed" as const) : ("running" as const),
+        title: null,
+        startedAt: shell.createdAt,
+        completedAt: status === "resolved" ? shell.updatedAt : null,
+        updatedAt: shell.updatedAt,
+        type: "user_input_request" as const,
+        requestId: id,
+        questions: [],
+      },
     });
-    expect(declaredFailure(yield* respond("missing-question"))).toMatchObject({
-      code: "invalid_request",
-      message: "The pending user-input request was not found.",
-    });
-  }).pipe(
-    Effect.provide(
-      layerThreadToolkit.pipe(
-        Layer.provideMerge(McpServer.McpServer.layer),
-        Layer.provide(NodeCrypto.layer),
-        Layer.provide(
-          Layer.mock(ThreadManagement.ThreadManagementService)({
-            getThreadShell: () => Effect.succeed(shell),
-            getProjectThreadRecords: () =>
-              Effect.succeed({
-                ...projection,
-                runtimeRequests: [
-                  {
-                    id: requestId,
-                    nodeId: NodeId.make("root"),
-                    providerTurnId: null,
-                    nativeRequestRef: null,
-                    kind: "user_input",
-                    status: "resolved",
-                    responseCapability: { type: "message" },
-                    createdAt: shell.createdAt,
-                    resolvedAt: shell.updatedAt,
-                    answers: { size: "large" },
-                  },
-                ],
-                turnItems: [
-                  {
-                    id: TurnItemId.make("answered-question-item"),
-                    threadId,
-                    runId: null,
-                    nodeId: null,
-                    providerThreadId: null,
-                    providerTurnId: null,
-                    nativeItemRef: null,
-                    parentItemId: null,
-                    ordinal: 0,
-                    status: "completed",
-                    title: null,
-                    startedAt: shell.createdAt,
-                    completedAt: shell.updatedAt,
-                    updatedAt: shell.updatedAt,
-                    type: "user_input_request",
-                    requestId,
-                    questions: [],
-                  },
-                ],
-              }),
-            dispatch: () => Effect.die("an answered question must not dispatch again"),
-          }),
+    const questions = [question(requestId, "resolved"), question(pendingId, "pending")];
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const respond = (id: string) =>
+        server
+          .callTool({
+            name: "t3_pending_request",
+            arguments: { action: "respond", requestId: id, answers: { size: "large" } },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      expect(declaredFailure(yield* respond(requestId))).toMatchObject({
+        code: "invalid_request",
+        message: "The user-input request was already answered.",
+      });
+      expect(declaredFailure(yield* respond("missing-question"))).toMatchObject({
+        code: "invalid_request",
+        message: "The pending user-input request was not found.",
+      });
+      expect(dispatched).toEqual([]);
+      expect((yield* respond(pendingId)).isError).toBe(false);
+      expect(dispatched).toMatchObject([
+        { type: "runtime-request.respond", requestId: pendingId, answeredByAgent: true },
+      ]);
+    }).pipe(
+      Effect.provide(
+        layerThreadToolkit.pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: () => Effect.succeed(shell),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  ...projection,
+                  runtimeRequests: questions.map((entry) => entry.request),
+                  turnItems: questions.map((entry) => entry.item),
+                }),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command);
+                  return { sequence: 3, storedEvents: [] };
+                }),
+            }),
+          ),
         ),
       ),
-    ),
-  );
-});
+    );
+  },
+);
 
 it.effect("t3_queue shows a held queue and sends every queue command the composer can", () => {
   const heldThreadId = ThreadId.make("held-queue-thread");
@@ -727,6 +743,7 @@ it.effect("sending attachments copies one from the caller's thread into the targ
     sizeBytes: 3,
   });
   const sent: Array<ReadonlyArray<ChatAttachment>> = [];
+  const slotChecks: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
   return Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const { attachmentsDir } = yield* ServerConfig.ServerConfig;
@@ -748,6 +765,8 @@ it.effect("sending attachments copies one from the caller's thread into the targ
       );
 
     expect(result.isError).toBe(false);
+    // The target is idle, so an agent's send takes a repository slot like a launch.
+    expect(slotChecks.map((check) => check.wakeThreadId)).toEqual([target]);
     const [copy, reused] = sent[0] ?? [];
     expect(copy?.id).toMatch(/^thread-target-/);
     expect(copy?.name).toBe("screenshot.png");
@@ -764,6 +783,21 @@ it.effect("sending attachments copies one from the caller's thread into the targ
         Layer.provideMerge(McpServer.McpServer.layer),
         Layer.provide(NodeCrypto.layer),
         Layer.provide(Layer.mock(ServerSecretStore.ServerSecretStore)({})),
+        Layer.provide(
+          RepoConcurrencyAdmission.layerTest((input) =>
+            Effect.sync(() => {
+              slotChecks.push(input);
+              return {
+                allowed: true,
+                activeCount: 0,
+                requestedCount: 1,
+                limit: 4,
+                repoKey: null,
+                breakdown: [],
+              };
+            }),
+          ),
+        ),
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
@@ -803,6 +837,71 @@ const clientScope = (
   client: { sessionId: "session-1", label: "Claude Code", access },
   issuedAt: 0,
   capabilities: new Set(["orchestration", "worktree", "pull-requests"]),
+});
+
+it.effect("attachments a client outside any thread sends serve a demand", () => {
+  const target = ThreadId.make("thread-target");
+  const owned = ChatImageAttachment.make({
+    type: "image",
+    id: "thread-target-00000000-0000-4000-8000-000000000003",
+    name: "owned.png",
+    mimeType: "image/png",
+    sizeBytes: 5,
+  });
+  const forwardedDemand = originalDemandId("message", "thread:laptop", "message:laptop");
+  const sent: Array<ThreadManagement.ThreadManagementSendInput> = [];
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const send = (invocation: McpInvocationContext.McpInvocationScope) =>
+      server
+        .callTool({
+          name: "t3_thread_send_attachments",
+          arguments: { threadId: target, attachments: [{ id: owned.id }] },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const own = clientScope("full-access");
+    expect((yield* send(own)).isError).toBe(false);
+    expect(
+      (yield* send({ ...own, client: { ...own.client!, linked: true, demandId: forwardedDemand } }))
+        .isError,
+    ).toBe(false);
+    expect(sent.map((input) => input.demandId)).toEqual([
+      originalDemandId("thread-send-attachments", target, sent[0]!.messageId),
+      forwardedDemand,
+    ]);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerAttachmentToolkit.pipe(
+        Layer.provideMerge(McpServer.McpServer.layer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(Layer.mock(ServerSecretStore.ServerSecretStore)({})),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+            getProjectThreadRecords: () =>
+              Effect.succeed({
+                thread: { ...McpToolAccessTestkit.liveThreadShell(target), archivedAt: null },
+                messages: [{ attachments: [owned] }],
+              } as never),
+            sendToThread: (input) =>
+              Effect.sync(() => {
+                sent.push(input);
+                return {
+                  message: { attachments: input.attachments },
+                  run: { id: RunId.make("run:sent"), status: "queued" },
+                } as never;
+              }),
+          }),
+        ),
+        Layer.provideMerge(DocumentText.layer),
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-demand-" })),
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  );
 });
 
 it.effect("a client caller targets any thread within its ceiling and cannot act as a thread", () =>
@@ -1031,6 +1130,108 @@ it.effect(
                     deletedAt: null,
                   },
                 } as never),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  commands.push(command);
+                  return { sequence: 7, storedEvents: [] };
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_configure switches intent by tag, and leaving a passive intent takes a repository slot",
+  () => {
+    const commands: Array<unknown> = [];
+    let full = true;
+    const threadRecord = (id: string, extra: Record<string, unknown>) => ({
+      thread: {
+        id: ThreadId.make(id),
+        projectId: "other-project",
+        providerInstanceId: "codex",
+        modelSelection: { instanceId: "codex", model: "gpt-5" },
+        runtimeMode: "auto",
+        interactionMode: "default",
+        deletedAt: null,
+        ...extra,
+      },
+    });
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const configure = (threadId: string, intent?: string) =>
+        server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: { threadId, ...(intent === undefined ? {} : { intent }) },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      const read = yield* configure("brainstorm-thread");
+      expect(read.structuredContent).toMatchObject({ intent: "brainstorm" });
+
+      const research = yield* configure("brainstorm-thread", "research");
+      expect(research.isError).toBe(false);
+      expect(commands).toMatchObject([
+        { type: "thread.tag.set", tag: "research", tagged: true },
+        { type: "thread.tag.set", tag: "Brainstorm", tagged: false },
+      ]);
+      commands.length = 0;
+
+      const refused = yield* configure("brainstorm-thread", "implementation");
+      expect(declaredFailure(refused)).toMatchObject({ code: "repo_capacity_full" });
+      expect(commands).toEqual([]);
+
+      const reviewRead = yield* configure("review-thread");
+      expect(reviewRead.structuredContent).toMatchObject({ intent: "review" });
+      for (const intent of ["implementation", "research"]) {
+        const review = yield* configure("review-thread", intent);
+        expect(declaredFailure(review)).toMatchObject({ code: "invalid_request" });
+        expect(commands).toEqual([]);
+      }
+
+      full = false;
+      const implementation = yield* configure("brainstorm-thread", "implementation");
+      expect(implementation.isError).toBe(false);
+      expect(commands).toMatchObject([
+        { type: "thread.tag.set", tag: "Brainstorm", tagged: false },
+      ]);
+    }).pipe(
+      Effect.provide(
+        layerThreadToolkit.pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            RepoConcurrencyAdmission.layerTest(({ requestedCount }) =>
+              Effect.sync(() => ({
+                allowed: !full,
+                activeCount: full ? 4 : 0,
+                requestedCount: requestedCount ?? 1,
+                limit: 4,
+                repoKey: "github.com/pingdotgg/t3code",
+                breakdown: [],
+              })),
+            ),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(McpToolAccessTestkit.liveThreadShell(id, { runtimeMode: "auto" })),
+              getProjectThreadRecords: ({ threadId }) =>
+                Effect.succeed(
+                  (threadId === "review-thread"
+                    ? threadRecord(threadId, {
+                        tags: ["review"],
+                        reviewAssignment: { handle: "review-handle" },
+                      })
+                    : threadRecord(threadId, { tags: ["Brainstorm", "keep"] })) as never,
+                ),
               dispatch: (command) =>
                 Effect.sync(() => {
                   commands.push(command);

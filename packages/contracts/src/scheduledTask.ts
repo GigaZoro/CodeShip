@@ -13,7 +13,7 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { MemoryShortage } from "./hostMemory.ts";
-import { ModelSelection } from "./modelSelection.ts";
+import { AutoRoutingConstraints, ModelSelection } from "./modelSelection.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import {
   OrchestrationV2Actor,
@@ -21,14 +21,13 @@ import {
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
 } from "./orchestrationV2.ts";
 import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
+import { RepoCapExemption } from "./repoCap.ts";
+import { ScheduledTaskPlacement } from "./settingsPrimitives.ts";
 import { ThreadFolder } from "./threadFolders.ts";
 
 const TimeOfDay = TrimmedNonEmptyString.check(
   Schema.isPattern(/^([01]?\d|2[0-3]):([0-5]\d)$/),
 ).pipe(Schema.annotateEncoded({ description: "Local time as HH:MM, such as 09:30." }));
-
-export const ScheduledTaskPlacement = Schema.Literals(["none", "chat", "pinned"]);
-export type ScheduledTaskPlacement = typeof ScheduledTaskPlacement.Type;
 
 /** Free text such as "Machine care"; tasks whose labels match form one group, the folder of their chats. */
 export const ScheduledTaskGroupLabel = ThreadFolder;
@@ -299,6 +298,8 @@ export const ScheduledTaskRunSkipReason = Schema.Literals([
   "live_run_limit",
   /** This machine's memory read short, so nothing new started on it. */
   "memory",
+  /** The repository already had its maximum concurrent active or landing implementation threads across linked machines. */
+  "repo_capacity",
   /** A machine that would run this one-machine task follows another claim protocol, named in `ranOn`. */
   "other_version",
 ]);
@@ -308,7 +309,7 @@ export type ScheduledTaskRunSkipReason = typeof ScheduledTaskRunSkipReason.Type;
  * How this build checks, claims and settles one-machine occurrences. Machines that follow different
  * ones can each decide the occurrence is theirs, so raise it with any change to that protocol.
  */
-export const SCHEDULED_TASK_CLAIM_PROTOCOL = 1;
+export const SCHEDULED_TASK_CLAIM_PROTOCOL = 2;
 
 export const DEFAULT_RUN_CONDITION_TIMEOUT_SECONDS = 60;
 export const MAX_RUN_CONDITION_TIMEOUT_SECONDS = 600;
@@ -381,7 +382,7 @@ export type ScheduledTaskRunCheck = typeof ScheduledTaskRunCheck.Type;
 /** The provider whose accounts were all out of usage, and when the first of them got room. */
 export const ScheduledTaskRunUsageLimit = Schema.Struct({
   driver: ProviderDriverKind,
-  until: IsoDateTime,
+  until: Schema.NullOr(IsoDateTime),
 });
 export type ScheduledTaskRunUsageLimit = typeof ScheduledTaskRunUsageLimit.Type;
 
@@ -574,9 +575,27 @@ export type ScheduledTaskSharing = typeof ScheduledTaskSharing.Type;
 export const ScheduledTaskProjectMachineOrder = Schema.Struct({
   project: ScheduledTaskSharedProject,
   order: Schema.Array(EnvironmentId),
+  /**
+   * A machine in `order` whose claim copy counts twice and breaks ties, so in an order of up to
+   * three machines it alone, or any one other member with it, decides who holds an occurrence. It
+   * counts even for tasks that exclude it, though it never runs those. Null: none; absent: written
+   * by a machine before witnesses.
+   */
+  witnessEnvironmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
   revision: ScheduledTaskSharedRevision,
 });
 export type ScheduledTaskProjectMachineOrder = typeof ScheduledTaskProjectMachineOrder.Type;
+
+/** The order's witness, only while the order names it; null: none. */
+export function scheduledTaskMachineOrderWitness(
+  order:
+    | Pick<ScheduledTaskProjectMachineOrder, "order" | "witnessEnvironmentId">
+    | null
+    | undefined,
+): EnvironmentId | null {
+  const witness = order?.witnessEnvironmentId;
+  return witness != null && order?.order.includes(witness) === true ? witness : null;
+}
 
 /** How this machine last settled an occurrence of a one-machine task. */
 export const ScheduledTaskOneMachineDecision = Schema.Struct({
@@ -714,6 +733,8 @@ export const ScheduledTask = Schema.Struct({
   pinnedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   /** Where a pinned task sits once moved by hand; null until then. Absent from servers without reordering. */
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  /** When `pinOrderKey` was last written; a shared task's row takes the key its latest copy has. */
+  pinOrderedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   /** The thread the last successful run used: the bound thread, or the one it started. */
   lastRunThreadId: Schema.optional(Schema.NullOr(ThreadId)),
   /** The scheduled time the last run was for; null for one run now or by a webhook. Absent when an older app ran it. */
@@ -752,6 +773,10 @@ export const ScheduledTask = Schema.Struct({
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   /** Absent from servers without a live-run limit. */
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
+  /** Null when not exempt from the per-repository implementation thread cap. */
+  capExemption: Schema.optional(Schema.NullOr(RepoCapExemption)),
+  /** Optional declarative Auto routing constraints (tier floor, vendor exclusion). Null when unset. */
+  routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)),
   /** Null when unknown: changed before changes were recorded, or by a machine without them. */
   changedBy: Schema.optional(Schema.NullOr(ScheduledTaskChangedBy)),
 });
@@ -866,6 +891,11 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
     description:
       "How many runs of a recurring task that starts a new chat may work at once, delegated tasks included. A scheduled occurrence is skipped while that many still work. Omitted keeps the stored limit, or for a new task 1.",
   }),
+  capExemption: Schema.optional(Schema.NullOr(RepoCapExemption)),
+  routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)).annotate({
+    description:
+      "Auto routing constraints (capabilityTier, minTier, excludeVendorFamily) applied when running in Auto mode. Null clears; omitted keeps the stored constraints.",
+  }),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   createdBy: Schema.optional(OrchestrationV2Actor),
@@ -881,6 +911,10 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
         machineOrder: Schema.optional(Schema.Array(EnvironmentId)).annotate({
           description:
             "Sets the machine order of the task's project, for all its one-machine tasks.",
+        }),
+        witnessEnvironmentId: Schema.optional(Schema.NullOr(EnvironmentId)).annotate({
+          description:
+            "Sets the always-on witness of the project's machine order, a machine in it. Null clears it; omitted keeps it.",
         }),
       }),
     ),
@@ -914,6 +948,10 @@ export const ScheduledTaskSharedCopy = Schema.Struct({
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   /** Absent from machines without a live-run limit; the receiving machine keeps its own. */
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
+  /** Absent from machines without repo cap exemptions; the receiving machine keeps its own. */
+  capExemption: Schema.optional(Schema.NullOr(RepoCapExemption)),
+  /** Absent from machines without routing constraints; the receiving machine keeps its own. */
+  routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   createdBy: OrchestrationV2Actor,
@@ -925,6 +963,8 @@ export const ScheduledTaskSharedCopy = Schema.Struct({
   pausedWithGroup: Schema.optional(Schema.Boolean),
   /** Who made this revision. Null or absent: unknown, as from a machine that does not record it. */
   changedBy: Schema.optional(Schema.NullOr(ScheduledTaskChangedBy)),
+  /** Where the sending machine shows the task. Only a machine creating its copy uses it; it is not part of the revision. */
+  placement: Schema.optional(ScheduledTaskPlacement),
 });
 export type ScheduledTaskSharedCopy = typeof ScheduledTaskSharedCopy.Type;
 
@@ -1165,6 +1205,8 @@ export class ScheduledTaskError extends Schema.TaggedError<ScheduledTaskError>()
   {
     message: Schema.String,
     taskId: Schema.optional(ScheduledTaskId),
+    /** A save refused for its witness, which the caller can fix in what it sends. */
+    reason: Schema.optional(Schema.Literals(["witness_not_in_order", "witness_unconfirmed"])),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}

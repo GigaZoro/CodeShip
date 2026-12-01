@@ -1,5 +1,7 @@
 import {
   MAX_PLAN_RESET_WAIT_HOURS,
+  MAX_STALLED_THREAD_AFTER_MINUTES,
+  MIN_STALLED_THREAD_AFTER_MINUTES,
   UsageLimitRecoveryChoice,
   usageLimitRecoveryChoice,
   usageLimitRecoveryPatch,
@@ -56,6 +58,7 @@ const recoveryLabels = {
 };
 
 const AUTO_SETTLE_DEFAULT_DAYS = DEFAULT_SERVER_SETTINGS.sidebarAutoSettleAfterDays ?? 3;
+const STALLED_THREAD_DEFAULT_MINUTES = DEFAULT_SERVER_SETTINGS.stalledThreadAfterMinutes ?? 10;
 
 /**
  * Usage-limit and auto-settle rows. The Threads page owns their writes, so they share its queue
@@ -99,6 +102,7 @@ export function AutoSettleSettingsRows(props: {
       maxPlanResetWaitHours?: number;
       continueThreadsAfterServerUpdate?: boolean;
       retryThreadsAfterNetworkErrors?: boolean;
+      stalledThreadAfterMinutes?: number | null;
     },
   ) => props.write(patch);
 
@@ -120,6 +124,7 @@ export function AutoSettleSettingsRows(props: {
   const disabledFor = (...keys: string[]) =>
     disabled || managedSettingReason(displayTargets, ...keys) !== undefined;
   const afterDays = referenceSettings.sidebarAutoSettleAfterDays;
+  const stalledAfterMinutes = referenceSettings.stalledThreadAfterMinutes;
   const recoveryChoice = usageLimitRecoveryChoice(referenceSettings);
   const recoveryMixed = (["autoResumeLimitedThreads", "failoverLimitedThreads"] as const).some(
     (key) => uniformMobileSetting(displayTargets, key) === null,
@@ -200,6 +205,40 @@ export function AutoSettleSettingsRows(props: {
               disabled={disabledFor("retryThreadsAfterNetworkErrors")}
               onValueChange={(value) => writeToAll({ retryThreadsAfterNetworkErrors: value })}
             />
+            <SettingsSwitchRow
+              icon="timer"
+              label={t("Mark stalled threads")}
+              subtitle={
+                managedSettingReason(displayTargets, "stalledThreadAfterMinutes") ??
+                t(
+                  "Mark a working thread Stalled when its agent sends nothing for this long. Stalled threads you started appear in Needs you.",
+                )
+              }
+              value={stalledAfterMinutes !== null}
+              disabled={disabledFor("stalledThreadAfterMinutes")}
+              onValueChange={(value) =>
+                writeToAll({
+                  stalledThreadAfterMinutes: value ? STALLED_THREAD_DEFAULT_MINUTES : null,
+                })
+              }
+            />
+            {stalledAfterMinutes !== null ? (
+              <View className="flex-row items-center gap-4 px-4 py-4 android:min-h-14 android:py-3">
+                <View className="w-[22px] android:w-6" />
+                <Text className="flex-1 text-foreground text-lg android:text-base">
+                  {t("Minutes without events before Stalled")}
+                </Text>
+                <NumberField
+                  label={t("Minutes without events before Stalled")}
+                  min={MIN_STALLED_THREAD_AFTER_MINUTES}
+                  max={MAX_STALLED_THREAD_AFTER_MINUTES}
+                  formatValue={(value) => tn(value, "{count} minute", "{count} minutes")}
+                  value={stalledAfterMinutes}
+                  disabled={disabledFor("stalledThreadAfterMinutes")}
+                  onValueChange={(value) => writeToAll({ stalledThreadAfterMinutes: value })}
+                />
+              </View>
+            ) : null}
           </>
         ) : null}
         <SettingsSwitchRow
@@ -217,9 +256,9 @@ export function AutoSettleSettingsRows(props: {
       <SettingsSection title={t("Auto-settle")}>
         <SettingsSwitchRow
           icon="clock"
-          label={t("Auto-settle completed scheduled threads")}
+          label={t("Auto-settle finished threads an agent started")}
           subtitle={t(
-            "Settle threads started by a scheduled task when they finish and have no pending work.",
+            "Settle threads a scheduled task or another chat started once they finish cleanly with nothing pending. Writing in one keeps it active.",
           )}
           value={referenceSettings.sidebarAutoSettleScheduledThreads}
           disabled={disabledFor("sidebarAutoSettleScheduledThreads")}
@@ -335,6 +374,8 @@ export function WorkingSectionSettings() {
   const preferences = useAtomValue(mobilePreferencesAtom);
   const workingShelfEnabled =
     AsyncResult.isSuccess(preferences) && preferences.value.workingShelfEnabled !== false;
+  const nestChildChats =
+    AsyncResult.isSuccess(preferences) && preferences.value.nestChildChats === true;
 
   return (
     <View className="gap-3">
@@ -350,6 +391,17 @@ export function WorkingSectionSettings() {
         {t(
           "Fold working and monitoring threads into a Working section. They return to the top of the list when they need you. While this is on, active threads are ordered by time and cannot be moved.",
         )}
+      </Text>
+      <SettingsSection title={t("Child chats")}>
+        <SettingsSwitchRow
+          icon="arrow.turn.down.right"
+          label={t("Nest child chats")}
+          value={nestChildChats}
+          onValueChange={(value) => savePreferences({ nestChildChats: value })}
+        />
+      </SettingsSection>
+      <Text className="px-2 text-sm text-foreground-muted">
+        {t("List forks and launched chats under the chat they came from. Children start folded.")}
       </Text>
     </View>
   );

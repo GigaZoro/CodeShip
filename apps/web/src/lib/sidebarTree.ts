@@ -20,6 +20,10 @@ export const SIDEBAR_TREE_PROPS = {
 } as const;
 
 /** Ref callback for a sidebar list; installs the tree and returns its cleanup. */
+/** A row whose click opens something else marks the control that expands it. */
+const expanderOf = (row: HTMLElement) =>
+  row.querySelector<HTMLElement>("[data-sidebar-expander]") ?? row;
+
 export function attachSidebarTree(element: HTMLElement | null) {
   return element ? installSidebarTree(element) : undefined;
 }
@@ -213,14 +217,14 @@ export function installSidebarTree(
         target = rows.at(-1);
         break;
       case "ArrowRight":
-        if (row.getAttribute("aria-expanded") === "false") row.click();
+        if (row.getAttribute("aria-expanded") === "false") expanderOf(row).click();
         else
           target = rows.find(
             (candidate) => candidate.dataset.sidebarParent === row.dataset.sidebarRow,
           );
         break;
       case "ArrowLeft":
-        if (row.getAttribute("aria-expanded") === "true") row.click();
+        if (row.getAttribute("aria-expanded") === "true") expanderOf(row).click();
         else
           target = rows.find(
             (candidate) => candidate.dataset.sidebarRow === row.dataset.sidebarParent,

@@ -1,3 +1,4 @@
+import * as ApiCreditBalance from "./ApiCreditBalance.ts";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import { vi } from "vite-plus/test";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -21,20 +22,18 @@ import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS } from "@t3tools/contracts/provider";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ServerProvider, type ServerProviderSlashCommand } from "@t3tools/contracts/server";
 import {
-  EnvironmentId,
   ClaudeSettings,
   CodexSettings,
   DEFAULT_SERVER_SETTINGS,
-  PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ServerSettings,
   ServerSettingsError,
-  ServerProvider,
-  type ServerProviderSlashCommand,
   type ServerSettings as ContractServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -889,6 +888,141 @@ it.layer(
   });
 
   describe("ProviderRegistry.layer", () => {
+    it.effect("rejects invalid API links and preserves exhaustion through healthy refreshes", () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("claudeAgent");
+        const planId = ProviderInstanceId.make("plan");
+        const apiId = ProviderInstanceId.make("api");
+        const makeSnapshot = (instanceId: ProviderInstanceId): ServerProvider => ({
+          instanceId,
+          driver,
+          enabled: true,
+          installed: true,
+          version: "2.1.0",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-11-19T00:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+          billingKind: instanceId === apiId ? "payPerUse" : "plan",
+        });
+        const instances = [planId, apiId].map((instanceId): ProviderInstance => ({
+          instanceId,
+          driverKind: driver,
+          continuationIdentity: { driverKind: driver, continuationKey: instanceId },
+          displayName: undefined,
+          enabled: true,
+          snapshot: {
+            getSnapshot: Effect.succeed(makeSnapshot(instanceId)),
+            refresh: Effect.succeed(makeSnapshot(instanceId)),
+            streamChanges: Stream.empty,
+            bindUsageLimits: Effect.succeed(() => Effect.void),
+            refreshAfterRedemption: Effect.die("unused"),
+            resolveMaintenance: () =>
+              Effect.succeed(
+                makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: driver,
+                  packageName: null,
+                }),
+              ),
+          },
+          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+          textGeneration: {} as ProviderInstance["textGeneration"],
+        }));
+        const config = {
+          ...defaultClaudeSettings,
+          billingKind: "payPerUse" as const,
+          apiKey: "test-only-key",
+          linkedPlanInstanceId: "missing",
+          apiCreditGrantUsd: 100,
+          apiCreditCycleEnd: "2026-12-01T00:00:00.000Z",
+        };
+        const settings = yield* ServerSettingsModule.ServerSettingsService.pipe(
+          Effect.provide(
+            ServerSettingsModule.layerTest({
+              providerInstances: {
+                [planId]: { driver, enabled: true },
+                [apiId]: { driver, enabled: true, config },
+              },
+            }),
+          ),
+        );
+        const balance = yield* ApiCreditBalance.make;
+        yield* Effect.gen(function* () {
+          const registry = yield* ProviderRegistry.ProviderRegistry;
+          assert.equal(
+            (yield* registry.getProviders).find((p) => p.instanceId === apiId)?.availability,
+            "unavailable",
+          );
+          yield* settings.updateSettings({
+            providerInstances: {
+              [apiId]: {
+                driver,
+                enabled: true,
+                config: { ...config, linkedPlanInstanceId: planId },
+              },
+            },
+          });
+          assert.equal(
+            (yield* registry.getProviders).find((p) => p.instanceId === apiId)?.payPerUse
+              ?.balanceState,
+            "available",
+          );
+          assert.equal(
+            (yield* registry.refreshUsageIfStale({
+              instanceIds: [],
+              staleObservations: () => [],
+              waitMs: 0,
+            })).find((p) => p.instanceId === apiId)?.payPerUse?.balanceState,
+            "available",
+          );
+          yield* balance.recordFailure(apiId, "claudeAgent", "Credit balance is too low");
+          yield* registry.refreshInstance(apiId);
+          assert.equal(
+            (yield* registry.getProviders).find((p) => p.instanceId === apiId)?.payPerUse
+              ?.balanceState,
+            "exhausted",
+          );
+          yield* settings.updateSettings({
+            providerInstances: {
+              [apiId]: {
+                driver,
+                enabled: true,
+                config: { ...config, linkedPlanInstanceId: apiId },
+              },
+            },
+          });
+          assert.equal(
+            (yield* registry.getProviders).find((p) => p.instanceId === apiId)?.payPerUse,
+            undefined,
+          );
+        }).pipe(
+          Effect.provide(
+            ProviderRegistry.layer.pipe(
+              Layer.provide(layerUnusedMutator),
+              Layer.provide(Layer.succeed(ApiCreditBalance.ApiCreditBalance, balance)),
+              Layer.provide(Layer.succeed(ServerSettingsModule.ServerSettingsService, settings)),
+              Layer.provide(
+                Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+                  getInstance: (id) =>
+                    Effect.succeed(instances.find((instance) => instance.instanceId === id)),
+                  listInstances: Effect.succeed(instances),
+                  listUnavailable: Effect.succeed([]),
+                  streamChanges: Stream.empty,
+                  subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+                }),
+              ),
+              Layer.provide(ModelManifest.layerTest),
+              Layer.provide(
+                ServerConfig.layerTest(process.cwd(), { prefix: "api-registry-validation-" }),
+              ),
+            ),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+    );
+
     it("stores workspace skills, commands and options without changing machine metadata", () => {
       const provider = {
         instanceId: ProviderInstanceId.make("codex"),
@@ -1821,13 +1955,18 @@ it.layer(
             auth: { status: "authenticated" },
             checkedAt: "2026-06-10T00:00:00.000Z",
             version: "1.0.0",
-            models: [],
+            models: [
+              { slug: "workspace-model", name: "Workspace", isCustom: false, capabilities: null },
+            ],
             slashCommands: [],
             skills: [],
           } as const satisfies ServerProvider;
           const scanStarted = yield* Deferred.make<void>();
           const releaseScan = yield* Deferred.make<void>();
           const scans = yield* Ref.make(0);
+          const catalogStarted = yield* Deferred.make<void>();
+          const releaseCatalog = yield* Deferred.make<void>();
+          const catalogReads = yield* Ref.make(0);
           const instance: ProviderInstance = {
             instanceId,
             driverKind: driver,
@@ -1848,6 +1987,27 @@ it.layer(
               bindUsageLimits: Effect.succeed(() => Effect.void),
               refreshAfterRedemption: Effect.die("unused"),
             },
+            fundingForWorkspace: () => Effect.succeed("included"),
+            autoCatalogForCwd: (cwd) =>
+              Effect.gen(function* () {
+                yield* Ref.update(catalogReads, (count) => count + 1);
+                yield* Deferred.succeed(catalogStarted, undefined);
+                yield* Deferred.await(releaseCatalog);
+                return {
+                  ...provider,
+                  auth:
+                    cwd === "/different-login"
+                      ? { ...provider.auth, workspaceId: "other" }
+                      : provider.auth,
+                  models: [
+                    {
+                      ...provider.models[0],
+                      slug: cwd === "/workspace" ? "showcase" : "other",
+                      funding: "included" as const,
+                    },
+                  ],
+                };
+              }),
             snapshotForCwd: () =>
               Ref.update(scans, (count) => count + 1).pipe(
                 Effect.andThen(Deferred.succeed(scanStarted, undefined)),
@@ -1896,6 +2056,46 @@ it.layer(
               ["/workspace"],
             );
             assert.strictEqual(yield* Ref.get(scans), 1);
+            const current = (yield* registry.getProviders)[0]!;
+            const lookup = (cwd: string, cachedOnly: boolean) =>
+              registry.autoWorkspaceModels!({ provider: current, cwd, cachedOnly });
+            assert.isNull(yield* lookup("/workspace", true));
+            const abandoned = yield* Effect.forkChild(lookup("/workspace", false));
+            yield* Deferred.await(catalogStarted);
+            const waiting = yield* Effect.forkChild(lookup("/workspace", false), {
+              startImmediately: true,
+            });
+            const alsoWaiting = yield* Effect.forkChild(lookup("/workspace", false), {
+              startImmediately: true,
+            });
+            assert.isNull(yield* lookup("/workspace", true));
+            yield* Fiber.interrupt(abandoned);
+            yield* Deferred.succeed(releaseCatalog, undefined);
+            assert.equal((yield* Fiber.join(waiting))?.[0]?.slug, "showcase");
+            assert.equal((yield* Fiber.join(alsoWaiting))?.[0]?.slug, "showcase");
+            assert.equal(yield* Ref.get(catalogReads), 1);
+            assert.equal((yield* lookup("/workspace", false))?.[0]?.slug, "showcase");
+            assert.equal(yield* Ref.get(catalogReads), 2);
+            assert.equal((yield* lookup("/workspace", true))?.[0]?.funding, "included");
+            assert.isNull(yield* lookup("/other", true));
+            assert.isNull(yield* lookup("/different-login", false));
+            assert.isNull(yield* lookup("/different-login", true));
+            assert.equal((yield* registry.getProviders)[0]?.models[0]?.slug, "workspace-model");
+            const input = { provider: current, cwd: "/workspace", model: "workspace-model" };
+            assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "unknown");
+            assert.strictEqual(yield* registry.fundingForWorkspace!(input), "included");
+            assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "included");
+            assert.strictEqual(
+              yield* registry.observedWorkspaceFunding!({ ...input, cwd: "/other" }),
+              "unknown",
+            );
+            assert.strictEqual(
+              yield* registry.observedWorkspaceFunding!({ ...input, model: "other" }),
+              "unknown",
+            );
+            yield* TestClock.adjust(60_001);
+            assert.isNull(yield* lookup("/workspace", true));
+            assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "unknown");
           }).pipe(Effect.provide(runtimeServices));
         }),
     );
@@ -2764,6 +2964,7 @@ it.layer(
           assert.deepStrictEqual(yield* registry.refreshInstance(codexInstanceId), [
             withBundledCompatibility(cachedProvider),
           ]);
+          assert.isNull(yield* registry.observeAutoStartAccount!(codexInstanceId));
         }).pipe(Effect.provide(runtimeServices));
       }),
     );
@@ -3476,7 +3677,12 @@ it.layer(
             JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://state-dir.example" } }),
           );
           const status = yield* checkClaudeProviderStatus(
-            { ...defaultClaudeSettings, homePath: configDir },
+            {
+              ...defaultClaudeSettings,
+              homePath: configDir,
+              billingKind: "payPerUse",
+              apiKey: "test-api-key",
+            },
             claudeCapabilities({
               tokenSource: "ANTHROPIC_AUTH_TOKEN",
               apiKeySource: "none",
@@ -3578,28 +3784,44 @@ it.layer(
       ),
     );
 
-    it.effect("keeps an API key install authenticated when it reports no token source", () =>
-      Effect.gen(function* () {
-        const status = yield* checkClaudeProviderStatus(
-          defaultClaudeSettings,
-          claudeCapabilities({
-            tokenSource: "none",
-            apiKeySource: "ANTHROPIC_API_KEY",
-            apiProvider: "firstParty",
-          }),
-        );
-        assert.strictEqual(status.status, "ready");
-        assert.strictEqual(status.auth.status, "authenticated");
-        assert.strictEqual(status.auth.funding, "metered");
-      }).pipe(
-        Effect.provide(
-          layerMockSpawner((args) => {
-            const joined = args.join(" ");
-            if (joined === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
-            throw new Error(`Unexpected args: ${joined}`);
-          }),
+    it.effect.each([
+      { billingKind: "plan", apiKey: "", apiAuth: true, expected: "unauthenticated" },
+      {
+        billingKind: "payPerUse",
+        apiKey: "test-api-key",
+        apiAuth: true,
+        expected: "authenticated",
+      },
+      { billingKind: "payPerUse", apiKey: "", apiAuth: true, expected: "unauthenticated" },
+      {
+        billingKind: "payPerUse",
+        apiKey: "test-api-key",
+        apiAuth: false,
+        expected: "unauthenticated",
+      },
+    ] as const)(
+      "requires matching Claude billing credentials: $billingKind / $apiAuth / $apiKey",
+      (row) =>
+        Effect.gen(function* () {
+          const status = yield* checkClaudeProviderStatus(
+            { ...defaultClaudeSettings, billingKind: row.billingKind, apiKey: row.apiKey },
+            claudeCapabilities({
+              tokenSource: row.apiAuth ? "none" : "oauth",
+              apiKeySource: row.apiAuth ? "ANTHROPIC_API_KEY" : "none",
+              apiProvider: "firstParty",
+            }),
+          );
+          assert.strictEqual(status.status, row.expected === "authenticated" ? "ready" : "error");
+          assert.strictEqual(status.auth.status, row.expected);
+        }).pipe(
+          Effect.provide(
+            layerMockSpawner((args) => {
+              const joined = args.join(" ");
+              if (joined === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
         ),
-      ),
     );
 
     it.effect("names the login behind each Claude account so one login counts once", () =>

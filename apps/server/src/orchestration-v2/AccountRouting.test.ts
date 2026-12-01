@@ -13,8 +13,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import type * as SqlClient from "effect/sql/SqlClient";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as AccountRouting from "./AccountRouting.ts";
+import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -22,29 +23,27 @@ import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { assert, describe, it } from "@effect/vitest";
+import { MessageId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderMcpServer } from "@t3tools/contracts/providerMcp";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   DEFAULT_SERVER_SETTINGS,
-  MessageId,
-  type ModelSelection,
-  NodeId,
-  type OrchestrationV2Run,
-  type ProviderMcpServer,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
   type CodexCreditSpending,
-  type ServerProvider,
   type ServerSettings as ServerSettingsValue,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import {
   type AccountRoutingContext,
   accountsWithRoom,
   automaticAccountEligibility,
+  autoRoute,
   failoverLimitedLaunch,
   routeAutoAccount,
+  routeAutoAccountWithDetails,
+  threadLimitStand,
   usageBlock,
 } from "./AccountRouting.ts";
 
@@ -91,6 +90,213 @@ const settings = (order: ReadonlyArray<ProviderInstanceId>) => ({
 
 const auto: ModelSelection = { instanceId: third, model: "claude-opus-5-5", autoAccount: true };
 
+describe("pay-per-use account priority", () => {
+  const full = {
+    checkedAt: "2026-11-03T11:59:00.000Z",
+    windows: [
+      {
+        id: "seven_day",
+        label: "Weekly",
+        kind: "weekly" as const,
+        usedPercent: 100,
+        resetsAt: "2026-11-04T12:00:00.000Z",
+      },
+    ],
+  };
+  const api = (balanceState: "available" | "exhausted", cycleEnd = "2026-11-05T12:00:00.000Z") =>
+    provider(primary, {
+      billingKind: "payPerUse",
+      auth: { status: "authenticated", type: "apiKey" },
+      payPerUse: {
+        balanceState,
+        linkedPlanInstanceId: second,
+        grantUsd: 50,
+        meteringStartedAt: "2026-09-01T00:00:00.000Z",
+        unpricedUsage: false,
+        cycleStart: "2026-11-01T00:00:00.000Z",
+        cycleEnd,
+        estimatedRemainingUsd: 46.5,
+        checkedAt: "2026-11-03T11:59:00.000Z",
+        spendUsd: 3.5,
+        spendSource: "metered",
+      },
+    });
+  const input = (providers: ReadonlyArray<ServerProvider>) => ({
+    settings: settings([primary, second, third]),
+    providers,
+    recordedLimits: new Map(),
+    nowMs,
+    projectId,
+    model: auto.model,
+    driver: claude,
+    mcpSignInsNeeded: new Map(),
+  });
+
+  it.each([
+    [
+      "plan room with no known reset precedes API balance",
+      provider(second),
+      "available",
+      [second, primary],
+    ],
+    [
+      "API balance follows exhausted plan windows",
+      provider(second, { usageLimits: full }),
+      "available",
+      [primary],
+    ],
+    [
+      "API balance precedes extra plan credits",
+      provider(second, { usageLimits: { ...full, credits: { unlimited: false, balance: "50" } } }),
+      "available",
+      [primary, second],
+    ],
+    [
+      "spent API credits stay unavailable with no reset clock",
+      provider(second, { usageLimits: full }),
+      "exhausted",
+      [],
+    ],
+  ] as const)("%s", (_, plan, balance, expected) => {
+    assert.deepEqual(
+      accountsWithRoom(input([api(balance), plan])).map((account) => account.instanceId),
+      [...expected],
+    );
+  });
+
+  it("leaves API billing when plan capacity returns, even on an existing turn or with switching off", () => {
+    const search = input([api("available"), provider(second)]);
+    for (const autoAccount of [false, true]) {
+      for (const failoverLimitedThreads of [false, true]) {
+        for (const currentHoldsThinking of [false, true]) {
+          assert.strictEqual(
+            routeAutoAccount({
+              ...search,
+              settings: { ...search.settings, failoverLimitedThreads },
+              selection: { instanceId: primary, model: auto.model, autoAccount },
+              currentInstanceId: primary,
+              currentHoldsThinking,
+              started: true,
+            }).instanceId,
+            second,
+          );
+        }
+      }
+    }
+  });
+
+  const plan = (instanceId: ProviderInstanceId, resetsAt: string) =>
+    provider(instanceId, {
+      usageLimits: {
+        ...full,
+        windows: [{ ...full.windows[0]!, usedPercent: 20, resetsAt }],
+      },
+    });
+
+  it.each([
+    { history: "no saved thinking", currentHoldsThinking: false, expected: third },
+    { history: "saved thinking", currentHoldsThinking: true, expected: second },
+  ])(
+    "gives a thread with $history the account its API-billing rank calls for",
+    ({ currentHoldsThinking, expected }) => {
+      const search = input([
+        api("available"),
+        plan(second, "2026-11-06T12:00:00.000Z"),
+        plan(third, "2026-11-04T12:00:00.000Z"),
+      ]);
+      assert.strictEqual(
+        routeAutoAccount({
+          ...search,
+          selection: { instanceId: second, model: auto.model, autoAccount: true },
+          currentInstanceId: second,
+          currentHoldsThinking,
+          started: true,
+        }).instanceId,
+        expected,
+      );
+    },
+  );
+
+  it("keeps provider admission open until API credits are spent, then waits for a real plan reset", () => {
+    for (const balance of ["available", "exhausted"] as const) {
+      const search = input([api(balance), provider(second, { usageLimits: full })]);
+      const block = usageBlock({
+        ...search,
+        selection: { ...auto, instanceId: second },
+        delegates: [],
+      });
+      assert.deepEqual(
+        block,
+        balance === "available"
+          ? null
+          : { driver: claude, until: "2026-11-04T12:00:00.000Z", accounts: [primary, second] },
+      );
+    }
+  });
+
+  it("waits until the exhausted credit snapshot becomes available", () => {
+    const search = input([api("exhausted")]);
+    assert.deepEqual(accountsWithRoom(search), []);
+    assert.deepEqual(
+      accountsWithRoom({ ...search, providers: [api("available")] }).map(
+        (account) => account.instanceId,
+      ),
+      [primary],
+    );
+  });
+
+  it.each([
+    ["plan expires first", "2026-11-04T12:00:00.000Z", "2026-11-05T12:00:00.000Z", second],
+    ["API cycle expires first", "2026-11-05T12:00:00.000Z", "2026-11-04T12:00:00.000Z", primary],
+    ["equal expiry prefers plan", "2026-11-04T12:00:00.000Z", "2026-11-04T12:00:00.000Z", second],
+  ] as const)("%s for named and Auto accounts", (_, planReset, cycleEnd, expected) => {
+    const search = input([
+      api("available", cycleEnd),
+      provider(second, {
+        usageLimits: {
+          ...full,
+          windows: [{ ...full.windows[0]!, usedPercent: 20, resetsAt: planReset }],
+        },
+      }),
+    ]);
+    assert.equal(accountsWithRoom(search)[0]?.instanceId, expected);
+    for (const autoAccount of [false, true]) {
+      for (const failoverLimitedThreads of [false, true]) {
+        const selected = routeAutoAccount({
+          ...search,
+          settings: { ...search.settings, failoverLimitedThreads },
+          selection: {
+            instanceId: expected === primary ? second : primary,
+            model: auto.model,
+            autoAccount,
+          },
+          currentInstanceId: expected === primary ? second : primary,
+          started: true,
+        });
+        assert.equal(selected.instanceId, expected);
+        assert.equal(selected.model, auto.model);
+      }
+    }
+  });
+
+  it("uses the earliest of multiple API cycles ahead of extra plan credit", () => {
+    const early = { ...api("available", "2026-11-04T12:00:00.000Z"), instanceId: third };
+    const plan = provider(second, {
+      usageLimits: { ...full, credits: { unlimited: false, balance: "50" } },
+    });
+    assert.deepEqual(
+      accountsWithRoom(input([api("available"), plan, early])).map((account) => account.instanceId),
+      [third, primary, second],
+    );
+    assert.deepEqual(
+      accountsWithRoom(input([api("exhausted"), plan, provider(third)])).map(
+        (account) => account.instanceId,
+      ),
+      [third, second],
+    );
+  });
+});
+
 const THREADPAGE = "threadpage";
 const signIns = (needing: ReadonlyArray<ProviderInstanceId> = []) =>
   new Map(needing.map((instanceId) => [instanceId, [THREADPAGE]]));
@@ -106,11 +312,13 @@ const route = (input: {
   readonly limitedUntil?: ReadonlyArray<readonly [ProviderInstanceId, string]>;
   /** API-key accounts, which have no usage limits. */
   readonly metered?: ReadonlyArray<ProviderInstanceId>;
+  readonly holdsThinking?: boolean;
 }) =>
   routeAutoAccount({
     selection: input.selection ?? auto,
     projectId,
     currentInstanceId: input.currentInstanceId,
+    currentHoldsThinking: input.holdsThinking,
     mcpSignInsNeeded: signIns(input.needingSignIn),
     started: input.currentInstanceId !== null,
     // Listed out of settings order, so the saved order decides.
@@ -148,6 +356,41 @@ describe("routeAutoAccount", () => {
       instanceId: expected,
     });
   });
+
+  // Claude refuses a conversation's saved thinking from another account, so a move starts fresh.
+  it.each([
+    {
+      name: "moves for an MCP sign-in",
+      holdsThinking: false,
+      blocked: "signIn",
+      expected: primary,
+    },
+    {
+      name: "keeps it for an MCP sign-in",
+      holdsThinking: true,
+      blocked: "signIn",
+      expected: second,
+    },
+    { name: "leaves a limited one", holdsThinking: true, blocked: "limit", expected: primary },
+    { name: "waits on it, all limited", holdsThinking: true, blocked: "all", expected: second },
+    { name: "leaves a signed-out one", holdsThinking: true, blocked: "signOut", expected: primary },
+  ])(
+    "a thread on an account (saved thinking: $holdsThinking) $name",
+    ({ holdsThinking, blocked, expected }) => {
+      const current = [second];
+      assert.strictEqual(
+        route({
+          currentInstanceId: second,
+          holdsThinking,
+          ...(blocked === "signIn" ? { needingSignIn: current } : {}),
+          ...(blocked === "limit" ? { limited: current } : {}),
+          ...(blocked === "all" ? { limited: [primary, second, third] } : {}),
+          ...(blocked === "signOut" ? { signedOut: current } : {}),
+        }).instanceId,
+        expected,
+      );
+    },
+  );
 
   // Every account is limited here, in reverse of the saved order: third gets room first.
   const limitedUntil = [
@@ -460,6 +703,99 @@ describe("routeAutoAccount", () => {
     ] as const)("%s", (_, selection, currentInstanceId, expected) => {
       assert.deepEqual(routeWith({ selection, currentInstanceId }), {
         ...expected,
+        autoAccount: true,
+      });
+    });
+
+    it("routes an unsaved Antigravity Auto primary across Gemini accounts before falling back to Claude Opus", () => {
+      const antigravity = ProviderDriverKind.make("antigravity");
+      const agFirst = ProviderInstanceId.make("ag_first");
+      const agSecond = ProviderInstanceId.make("ag_second");
+      const thinkingXhigh = {
+        optionDescriptors: [
+          {
+            id: "thinking_level",
+            label: "Thinking",
+            type: "select" as const,
+            options: [{ id: "xhigh", label: "Extra high" }],
+          },
+        ],
+      };
+      const agModels = [
+        {
+          slug: "claude-opus-5-5",
+          name: "Claude Opus 5.5",
+          aliases: ["antigravity-default"],
+          isDefault: true,
+          isCustom: false,
+          capabilities: null,
+        },
+        {
+          slug: "gemini-4-neon",
+          name: "Gemini 4 Neon",
+          aliases: [],
+          isDefault: false,
+          isCustom: false,
+          capabilities: thinkingXhigh,
+        },
+      ];
+      const ag = (id: ProviderInstanceId, geminiUsed: number, thirdPartyUsed: number) =>
+        provider(id, {
+          driver: antigravity,
+          models: agModels,
+          usageLimits: {
+            checkedAt: "2026-11-03T11:59:00.000Z",
+            windows: [
+              {
+                id: "gemini-5h",
+                kind: "session",
+                label: "Gemini",
+                usedPercent: geminiUsed,
+                resetsAt: "2026-11-04T06:00:00.000Z",
+              },
+              {
+                id: "3p-5h",
+                kind: "session",
+                label: "Third-party",
+                usedPercent: thirdPartyUsed,
+                resetsAt: "2026-11-04T12:00:00.000Z",
+              },
+            ],
+          },
+        });
+      const routeAg = (providers: ReadonlyArray<ServerProvider>) =>
+        routeAutoAccount({
+          selection: { instanceId: agFirst, model: "antigravity-default", autoAccount: true },
+          projectId,
+          currentInstanceId: null,
+          started: false,
+          mcpSignInsNeeded: signIns(),
+          providers,
+          settings: {
+            ...settings([agFirst, agSecond]),
+            autoModeProvider: antigravity,
+            autoModeModels: {},
+            providerInstances: {
+              [agFirst]: { driver: antigravity, enabled: true },
+              [agSecond]: { driver: antigravity, enabled: true },
+            },
+          },
+          recordedLimits: new Map(),
+          nowMs,
+        });
+
+      // First account's Gemini is exhausted, second account's Gemini is free -> picks second on Gemini Neon.
+      assert.deepEqual(routeAg([ag(agFirst, 100, 0), ag(agSecond, 10, 100)]), {
+        instanceId: agSecond,
+        model: "gemini-4-neon",
+        options: [{ id: "thinking_level", value: "xhigh" }],
+        autoAccount: true,
+      });
+
+      // Both accounts' Gemini is exhausted, first account's 3P is free -> falls back to Claude Opus on first.
+      assert.deepEqual(routeAg([ag(agFirst, 100, 10), ag(agSecond, 100, 100)]), {
+        instanceId: agFirst,
+        model: "claude-opus-5-5",
         autoAccount: true,
       });
     });
@@ -1355,6 +1691,647 @@ describe("cross-provider launch routing", () => {
     });
     assert.includeMembers([...(block?.accounts ?? [])], [primary, second]);
   });
+
+  it("fails over an Auto launch to Antigravity's top Auto profile when Claude and Codex are exhausted, even if antigravity-default aliases an exhausted third-party model", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const agMain = ProviderInstanceId.make("antigravity_main");
+    const agSpare = ProviderInstanceId.make("antigravity_spare");
+    const neonReset = "2026-11-04T06:00:00.000Z";
+    const thirdPartyReset = "2026-11-04T12:00:00.000Z";
+    const thinkingXhigh = {
+      optionDescriptors: [
+        {
+          id: "thinking_level",
+          label: "Thinking",
+          type: "select" as const,
+          options: [
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra high" },
+          ],
+        },
+      ],
+    };
+    const agModels = [
+      {
+        slug: "claude-opus-5-5",
+        name: "Claude Opus 5.5",
+        aliases: ["antigravity-default"],
+        isDefault: true,
+        isCustom: false,
+        capabilities: null,
+      },
+      {
+        slug: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        aliases: [],
+        isDefault: false,
+        isCustom: false,
+        capabilities: thinkingXhigh,
+      },
+    ];
+    const agAccount = (
+      id: ProviderInstanceId,
+      geminiUsed: number,
+      thirdPartyUsed: number,
+    ): ServerProvider =>
+      provider(id, {
+        driver: antigravity,
+        models: agModels,
+        usageLimits: {
+          checkedAt: "2026-11-03T11:59:00.000Z",
+          windows: [
+            {
+              id: "gemini-5h",
+              kind: "session",
+              label: "Gemini",
+              usedPercent: geminiUsed,
+              resetsAt: neonReset,
+            },
+            {
+              id: "3p-5h",
+              kind: "session",
+              label: "Third-party",
+              usedPercent: thirdPartyUsed,
+              resetsAt: thirdPartyReset,
+            },
+          ],
+        },
+      });
+    const base = input([primary, second, codexMain, codexSpare, museMain]);
+    const makeContext = (agProviders: ReadonlyArray<ServerProvider>) => ({
+      ...base,
+      selection: auto,
+      scheduled: false,
+      providers: [...base.providers, ...agProviders],
+      settings: {
+        ...base.settings,
+        providerInstanceFailoverOrder: [
+          primary,
+          second,
+          codexMain,
+          codexSpare,
+          museMain,
+          agMain,
+          agSpare,
+        ],
+        providerInstances: {
+          ...base.settings.providerInstances,
+          [agMain]: { driver: antigravity, enabled: true },
+          [agSpare]: { driver: antigravity, enabled: true },
+        },
+      },
+    });
+
+    // Main Antigravity account has 3P exhausted (and aliased by antigravity-default) but Gemini free.
+    const geminiContext = makeContext([agAccount(agMain, 10, 100), agAccount(agSpare, 20, 0)]);
+    const geminiRoute = failoverLimitedLaunch(geminiContext);
+    assert.deepEqual(geminiRoute.failover, {
+      reason: "usageLimit",
+      crossProviderFrom: primary,
+    });
+    assert.include(geminiRoute.selection, {
+      instanceId: agMain,
+      model: "gemini-4-neon",
+      autoAccount: true,
+    });
+    assert.deepEqual(geminiRoute.selection.options, [{ id: "thinking_level", value: "xhigh" }]);
+    assert.isNull(usageBlock({ ...geminiContext, delegates: [] }));
+
+    // When Gemini is exhausted on all Antigravity accounts, falls back to rank-2 Claude Opus 3P.
+    const thirdPartyContext = makeContext([
+      agAccount(agMain, 100, 100),
+      agAccount(agSpare, 100, 5),
+    ]);
+    const thirdPartyRoute = failoverLimitedLaunch(thirdPartyContext);
+    assert.deepEqual(thirdPartyRoute.failover, {
+      reason: "usageLimit",
+      crossProviderFrom: primary,
+    });
+    assert.include(thirdPartyRoute.selection, {
+      instanceId: agSpare,
+      model: "claude-opus-5-5",
+      autoAccount: true,
+    });
+    assert.isNull(usageBlock({ ...thirdPartyContext, delegates: [] }));
+
+    // When both Gemini and 3P pools are exhausted on every Antigravity account, reports the earliest reset.
+    const allExhaustedContext = makeContext([
+      agAccount(agMain, 100, 100),
+      agAccount(agSpare, 100, 100),
+    ]);
+    assert.isNull(failoverLimitedLaunch(allExhaustedContext).failover);
+    const block = usageBlock({ ...allExhaustedContext, delegates: [] });
+    assert.isNotNull(block);
+    assert.equal(block.until, codexReset);
+    assert.equal(
+      block.accounts.filter((id) => id === agMain).length,
+      1,
+      "antigravity accounts should not be duplicated across profile ranks",
+    );
+  });
+});
+
+describe("a thread whose provider has no account with room", () => {
+  const codex = ProviderDriverKind.make("codex");
+  const codexMain = ProviderInstanceId.make("codex_main");
+  const codexSpare = ProviderInstanceId.make("codex_spare");
+  const codexModel = "gpt-main";
+  const mainReset = "2026-11-29T19:31:00.000Z";
+  const spareReset = "2026-11-28T08:59:00.000Z";
+  const claudeReset = "2026-11-30T00:00:00.000Z";
+  const codexAccount = (instanceId: ProviderInstanceId) =>
+    provider(instanceId, {
+      driver: codex,
+      models: [{ ...provider(primary).models[0]!, slug: codexModel, aliases: [] }],
+    });
+  const onCodex = (autoAccount: boolean): ModelSelection => ({
+    instanceId: codexMain,
+    model: codexModel,
+    ...(autoAccount ? { autoAccount: true } : {}),
+  });
+  const input = (
+    limited: ReadonlyArray<readonly [ProviderInstanceId, string]>,
+    overrides: {
+      readonly selection?: ModelSelection;
+      readonly switching?: boolean;
+      readonly needingSignIn?: ReadonlyArray<ProviderInstanceId>;
+      readonly currentInstanceId?: ProviderInstanceId | null;
+    } = {},
+  ) => ({
+    selection: overrides.selection ?? onCodex(true),
+    projectId,
+    nowMs,
+    started: true,
+    currentInstanceId:
+      overrides.currentInstanceId === undefined ? codexMain : overrides.currentInstanceId,
+    mcpSignInsNeeded: signIns(overrides.needingSignIn),
+    providers: [
+      codexAccount(codexMain),
+      codexAccount(codexSpare),
+      provider(primary, { displayName: "akucheri" }),
+      provider(second),
+    ],
+    settings: {
+      ...settings([codexMain, codexSpare, primary, second]),
+      failoverLimitedThreads: overrides.switching ?? true,
+      providerInstances: {
+        [codexMain]: { driver: codex, enabled: true },
+        [codexSpare]: { driver: codex, enabled: true },
+        [primary]: { driver: claude, enabled: true },
+        [second]: { driver: claude, enabled: true },
+      },
+      autoModeModels: {
+        [codex]: { model: codexModel },
+        [claude]: { model: "claude-opus-5-5" },
+      },
+    },
+    recordedLimits: new Map(
+      limited.map(([id, resetAt]) => [id, [{ resetAt, refusedAt: "2026-11-03T11:00:00Z" }]]),
+    ),
+  });
+  const codexOut = [
+    [codexMain, mainReset],
+    [codexSpare, spareReset],
+  ] as const;
+
+  describe("autoRoute", () => {
+    it("moves a started Auto thread to the other provider and names why", () => {
+      const routed = autoRoute(input(codexOut));
+      assert.deepEqual(
+        {
+          selection: routed.selection,
+          from: routed.move?.from,
+          until: routed.move?.until,
+          notice: routed.move?.notice,
+        },
+        {
+          selection: { instanceId: primary, model: "claude-opus-5-5", autoAccount: true },
+          from: codexMain,
+          until: spareReset,
+          notice:
+            "Every Codex account is out of plan usage until 2026-11-28 08:59 UTC. Continued on Claude account akucheri (claude-opus-5-5).",
+        },
+      );
+    });
+
+    it("does not move back once the old provider has room again", () => {
+      const moved = autoRoute(input(codexOut)).selection;
+      const later = autoRoute(input([], { selection: moved, currentInstanceId: primary }));
+      assert.deepEqual(
+        { instanceId: later.selection.instanceId, move: later.move },
+        { instanceId: primary, move: null },
+      );
+    });
+
+    it("keeps the thread on its provider while one of its accounts has room", () => {
+      const routed = autoRoute(input([[codexMain, mainReset]]));
+      assert.deepEqual(
+        { instanceId: routed.selection.instanceId, move: routed.move },
+        { instanceId: codexSpare, move: null },
+      );
+    });
+
+    it("tries accounts that need no MCP sign-in before the ones that do", () => {
+      assert.equal(
+        autoRoute(input(codexOut, { needingSignIn: [primary] })).selection.instanceId,
+        second,
+      );
+    });
+
+    it.each([
+      ["a pinned selection", { selection: onCodex(false) }],
+      ["account switching off", { switching: false }],
+    ] as const)("keeps %s on its provider", (_, overrides) => {
+      const routed = autoRoute(input(codexOut, overrides));
+      assert.deepEqual(
+        { onCodex: routed.selection.instanceId.startsWith("codex"), move: routed.move },
+        { onCodex: true, move: null },
+      );
+    });
+
+    it("moves no thread that never ran, which starts where Auto puts it", () => {
+      assert.isNull(
+        autoRoute({ ...input(codexOut, { currentInstanceId: null }), started: false }).move,
+      );
+    });
+
+    it("stays when no provider has room", () => {
+      const routed = autoRoute(input([...codexOut, [primary, claudeReset], [second, claudeReset]]));
+      assert.deepEqual(
+        { provider: routed.selection.instanceId.startsWith("claude"), move: routed.move },
+        { provider: false, move: null },
+      );
+    });
+
+    it("leaves the move to the caller when told to stay on the provider", () => {
+      assert.isNull(autoRoute(input(codexOut), false).move);
+    });
+  });
+
+  describe("threadLimitStand", () => {
+    const stand = (
+      limited: ReadonlyArray<readonly [ProviderInstanceId, string]>,
+      overrides: Parameters<typeof input>[1] = { selection: onCodex(false) },
+    ) => threadLimitStand(input(limited, overrides));
+
+    it("offers the other provider's account with room to a pinned chat", () => {
+      assert.deepEqual(stand(codexOut), {
+        driver: codex,
+        until: spareReset,
+        alternatives: [
+          { instanceId: primary, driver: claude, model: "claude-opus-5-5" },
+          { instanceId: second, driver: claude, model: "claude-opus-5-5" },
+        ],
+      });
+    });
+
+    it("offers it when account switching is off for an Auto chat, which waits on its own account", () => {
+      assert.deepEqual(stand(codexOut, { switching: false })?.until, mainReset);
+    });
+
+    it("names the earliest reset and offers nothing when no account anywhere has room", () => {
+      const earlierClaudeReset = "2026-11-27T12:00:00.000Z";
+      const limited = [...codexOut, [primary, earlierClaudeReset], [second, claudeReset]] as const;
+      assert.deepEqual(stand(limited), {
+        driver: codex,
+        until: spareReset,
+        alternatives: [],
+      });
+      assert.equal(stand(limited, { selection: onCodex(true) })?.until, earlierClaudeReset);
+      assert.equal(stand(limited, { switching: false })?.until, mainReset);
+    });
+
+    it("shows no limit while another account of the chat's provider can run", () => {
+      assert.isNull(stand([[codexMain, mainReset]]));
+    });
+
+    it("shows none when an Auto chat's next turn moves on its own", () => {
+      assert.isNull(stand(codexOut, { selection: onCodex(true) }));
+    });
+  });
+
+  describe("Antigravity per-meter Auto routing and known-room switching (AB#7597)", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const agMain = ProviderInstanceId.make("antigravity_asd");
+    const agSpare = ProviderInstanceId.make("antigravity_akucheri");
+    const meterReset = "2026-11-04T12:00:00.000Z";
+    const spareReset = "2026-11-04T10:00:00.000Z";
+    const refusedAt = "2026-11-03T11:50:00.000Z";
+
+    const thinkingXhigh = {
+      optionDescriptors: [
+        {
+          id: "thinking_level",
+          label: "Thinking",
+          type: "select" as const,
+          options: [
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra high" },
+          ],
+        },
+      ],
+    };
+    const agModels: ServerProvider["models"] = [
+      {
+        slug: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        isCustom: false,
+        isDefault: true,
+        capabilities: thinkingXhigh,
+      },
+      {
+        slug: "gemini-4-argon",
+        name: "Gemini 4 Argon",
+        isCustom: false,
+        capabilities: null,
+      },
+      {
+        slug: "claude-opus-5-5",
+        name: "Claude Opus 5.5",
+        isCustom: false,
+        capabilities: null,
+      },
+    ];
+
+    const agAccount = (
+      instanceId: ProviderInstanceId,
+      usage: {
+        readonly gemini?: number;
+        readonly argon?: number;
+        readonly thirdParty?: number;
+      } = {},
+    ) =>
+      provider(instanceId, {
+        driver: antigravity,
+        models: agModels,
+        usageLimits: {
+          checkedAt: "2026-11-03T11:59:00.000Z",
+          windows: [
+            {
+              id: "gemini-5h",
+              kind: "session" as const,
+              label: "Gemini",
+              usedPercent: usage.gemini ?? 10,
+              resetsAt: meterReset,
+            },
+            {
+              id: "gemini-argon-5h",
+              kind: "session" as const,
+              label: "Argon",
+              usedPercent: usage.argon ?? 10,
+              resetsAt: meterReset,
+            },
+            {
+              id: "3p-5h",
+              kind: "session" as const,
+              label: "Third-party",
+              usedPercent: usage.thirdParty ?? 10,
+              resetsAt: meterReset,
+            },
+          ],
+        },
+      });
+
+    const agSettings = (savedModel?: string) => ({
+      ...settings([agMain, agSpare, primary]),
+      autoModeProvider: antigravity,
+      autoModeModels: {
+        [claude]: { model: "claude-opus-5-5" },
+        ...(savedModel === undefined ? {} : { [antigravity]: { model: savedModel } }),
+      },
+      providerInstances: {
+        [agMain]: { driver: antigravity, enabled: true },
+        [agSpare]: { driver: antigravity, enabled: true },
+        [primary]: { driver: claude, enabled: true },
+      },
+    });
+
+    it.each([
+      {
+        meter: "third-party",
+        model: "claude-opus-5-5",
+        otherMeter: "gemini-default",
+      },
+      {
+        meter: "gemini-default",
+        model: "gemini-4-neon",
+        otherMeter: "third-party",
+      },
+      {
+        meter: "gemini-argon",
+        model: "gemini-4-argon",
+        otherMeter: "third-party",
+      },
+    ] as const)(
+      "routes a started Antigravity Auto chat on $meter by per-meter room",
+      ({ meter, model, otherMeter }) => {
+        const providers = [agAccount(agMain), agAccount(agSpare), provider(primary)];
+        const base = {
+          settings: agSettings(model),
+          providers,
+          mcpSignInsNeeded: new Map(),
+          nowMs,
+          projectId,
+          currentInstanceId: agMain,
+          started: true,
+          selection: { instanceId: agMain, model, autoAccount: true },
+        };
+
+        // Refused on agMain only -> moves to agSpare on the same provider.
+        const peerMove = autoRoute({
+          ...base,
+          recordedLimits: new Map([
+            [agMain, [{ resetAt: meterReset, refusedAt, modelScope: meter }]],
+          ]),
+        });
+        assert.isNull(peerMove.move);
+        assert.include(peerMove.selection, { instanceId: agSpare, model, autoAccount: true });
+
+        // Refused on every Antigravity account -> moves to Claude with a cross-provider notice.
+        const crossMove = autoRoute({
+          ...base,
+          recordedLimits: new Map([
+            [agMain, [{ resetAt: meterReset, refusedAt, modelScope: meter }]],
+            [agSpare, [{ resetAt: spareReset, refusedAt, modelScope: meter }]],
+          ]),
+        });
+        assert.include(crossMove.selection, {
+          instanceId: primary,
+          model: "claude-opus-5-5",
+          autoAccount: true,
+        });
+        assert.isNotNull(crossMove.move);
+        assert.equal(crossMove.move.from, agMain);
+        assert.equal(crossMove.move.until, spareReset);
+
+        // Another meter refused on every Antigravity account -> own meter still has room, so stays put.
+        const staysPut = autoRoute({
+          ...base,
+          recordedLimits: new Map([
+            [agMain, [{ resetAt: meterReset, refusedAt, modelScope: otherMeter }]],
+            [agSpare, [{ resetAt: spareReset, refusedAt, modelScope: otherMeter }]],
+          ]),
+        });
+        assert.isNull(staysPut.move);
+        assert.include(staysPut.selection, { instanceId: agMain, model, autoAccount: true });
+      },
+    );
+
+    it("falls back across Antigravity native Auto meters before leaving for another provider", () => {
+      const providers = [agAccount(agMain), agAccount(agSpare), provider(primary)];
+      const base = {
+        settings: agSettings(),
+        providers,
+        mcpSignInsNeeded: new Map(),
+        nowMs,
+        projectId,
+        currentInstanceId: agMain,
+        started: true,
+        selection: { instanceId: agMain, model: "claude-opus-5-5", autoAccount: true },
+      };
+
+      // Third-party refused on all Antigravity accounts, but Gemini still has room -> stays on Antigravity Gemini.
+      const geminiFallback = autoRoute({
+        ...base,
+        recordedLimits: new Map([
+          [agMain, [{ resetAt: meterReset, refusedAt, modelScope: "third-party" }]],
+          [agSpare, [{ resetAt: spareReset, refusedAt, modelScope: "third-party" }]],
+        ]),
+      });
+      assert.isNull(geminiFallback.move);
+      assert.include(geminiFallback.selection, {
+        instanceId: agMain,
+        model: "gemini-4-neon",
+        autoAccount: true,
+      });
+
+      // Both third-party and Gemini refused on every Antigravity account -> moves to Claude.
+      const crossMove = autoRoute({
+        ...base,
+        recordedLimits: new Map([
+          [
+            agMain,
+            [
+              { resetAt: meterReset, refusedAt, modelScope: "third-party" },
+              { resetAt: meterReset, refusedAt, modelScope: "gemini-default" },
+            ],
+          ],
+          [
+            agSpare,
+            [
+              { resetAt: spareReset, refusedAt, modelScope: "third-party" },
+              { resetAt: spareReset, refusedAt, modelScope: "gemini-default" },
+            ],
+          ],
+        ]),
+      });
+      assert.isNotNull(crossMove.move);
+      assert.include(crossMove.selection, {
+        instanceId: primary,
+        model: "claude-opus-5-5",
+        autoAccount: true,
+      });
+    });
+
+    it("gates account switching on known per-model room rather than only a driver allow-list", () => {
+      const customDriver = ProviderDriverKind.make("custom-quota-driver");
+      const customA = ProviderInstanceId.make("custom_a");
+      const customB = ProviderInstanceId.make("custom_b");
+      const customModels: ServerProvider["models"] = [
+        { slug: "custom-pro", name: "Custom Pro", isCustom: false, capabilities: null },
+      ];
+      const customAccount = (
+        instanceId: ProviderInstanceId,
+        usedPercent?: number,
+      ): ServerProvider =>
+        provider(instanceId, {
+          driver: customDriver,
+          models: customModels,
+          ...(usedPercent === undefined
+            ? {}
+            : {
+                usageLimits: {
+                  checkedAt: "2026-11-03T11:59:00.000Z",
+                  windows: [
+                    {
+                      id: "pro-5h",
+                      kind: "session" as const,
+                      label: "Pro",
+                      model: "custom-pro",
+                      usedPercent,
+                      resetsAt: meterReset,
+                    },
+                  ],
+                },
+              }),
+        });
+      const customSettings = {
+        ...settings([customA, customB, primary]),
+        autoModeProvider: claude,
+        autoModeModels: { [claude]: { model: "claude-opus-5-5" } },
+        providerInstances: {
+          [customA]: { driver: customDriver, enabled: true },
+          [customB]: { driver: customDriver, enabled: true },
+          [primary]: { driver: claude, enabled: true },
+        },
+      };
+
+      // Without usage windows or refusals, an unknown driver is not switched.
+      assert.deepEqual(
+        accountsWithRoom({
+          settings: customSettings,
+          providers: [customAccount(customA), customAccount(customB)],
+          recordedLimits: new Map(),
+          mcpSignInsNeeded: new Map(),
+          nowMs,
+          projectId,
+          driver: customDriver,
+          model: "custom-pro",
+        }),
+        [],
+      );
+
+      // With live per-model usage windows, switching moves from exhausted customA to customB.
+      const peerRoute = autoRoute({
+        settings: customSettings,
+        providers: [customAccount(customA, 100), customAccount(customB, 15), provider(primary)],
+        recordedLimits: new Map(),
+        mcpSignInsNeeded: new Map(),
+        nowMs,
+        projectId,
+        currentInstanceId: customA,
+        started: true,
+        selection: { instanceId: customA, model: "custom-pro", autoAccount: true },
+      });
+      assert.isNull(peerRoute.move);
+      assert.include(peerRoute.selection, {
+        instanceId: customB,
+        model: "custom-pro",
+        autoAccount: true,
+      });
+
+      // When every account of the custom driver is out on custom-pro, moves to Claude.
+      const crossRoute = autoRoute({
+        settings: customSettings,
+        providers: [customAccount(customA, 100), customAccount(customB, 100), provider(primary)],
+        recordedLimits: new Map(),
+        mcpSignInsNeeded: new Map(),
+        nowMs,
+        projectId,
+        currentInstanceId: customA,
+        started: true,
+        selection: { instanceId: customA, model: "custom-pro", autoAccount: true },
+      });
+      assert.isNotNull(crossRoute.move);
+      assert.include(crossRoute.selection, {
+        instanceId: primary,
+        model: "claude-opus-5-5",
+        autoAccount: true,
+      });
+    });
+  });
 });
 
 describe("usageBlock", () => {
@@ -1701,6 +2678,118 @@ describe("verified funding for automatic admission", () => {
   const antigravity = ProviderDriverKind.make("antigravity");
   const custom = ProviderDriverKind.make("custom-local-agent");
   const weeklyReset = "2026-11-06T00:00:00.000Z";
+
+  it.effect(
+    "discovers a project-only model and rechecks devReplay/showcase after a cold registry restart",
+    () => {
+      const id = ProviderInstanceId.make("devReplay");
+      const machine = provider(id, { driver: ProviderDriverKind.make("acpRegistry"), models: [] });
+      const native = (slug: string, funded: boolean) => ({
+        slug,
+        name: slug,
+        isDefault: true,
+        isCustom: false,
+        capabilities: null,
+        funding: funded ? ("included" as const) : ("metered" as const),
+      });
+      const cache = new Map<string, ServerProvider["models"]>();
+      const probes: string[] = [];
+      let revoked = false;
+      const layer = Layer.mergeAll(
+        ServerSettings.layerTest({
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: { [id]: { driver: "acpRegistry", enabled: true } },
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+        }),
+        Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([machine]),
+          refreshUsageIfStale: () => Effect.succeed([machine]),
+          autoWorkspaceModels: ({ cwd, cachedOnly }) =>
+            Effect.sync(() => {
+              if (!cwd) return null;
+              if (!cachedOnly) {
+                probes.push(cwd);
+                cache.set(
+                  cwd,
+                  cwd === "/empty"
+                    ? []
+                    : [
+                        cwd === "/project-a"
+                          ? native("showcase", !revoked)
+                          : native("other", false),
+                      ],
+                );
+              }
+              return cache.get(cwd) ?? null;
+            }),
+        }),
+      );
+      return Effect.gen(function* () {
+        const accounts = yield* AccountRouting.AccountRouting;
+        const registered = new Set([id]);
+        const request = { projectId, cwd: "/project-a", registered, seats: [] };
+        const shadow = yield* accounts.quotaCandidateContext({ ...request, cachedOnly: true });
+        assert.deepEqual(shadow.selections, []);
+        assert.equal(shadow.fundingEvidence, "unknown");
+        assert.deepEqual(probes, []);
+        const first = yield* accounts.quotaCandidateContext(request);
+        const selection = { instanceId: id, model: "showcase" };
+        assert.deepEqual(first.selections, [selection]);
+        assert.equal(first.fundingEvidence, "known");
+        const empty = { ...request, cwd: "/empty" };
+        const confirmed = yield* accounts.quotaCandidateContext(empty);
+        assert.deepEqual(confirmed.selections, []);
+        assert.equal(confirmed.fundingEvidence, "known");
+        assert.equal(
+          (yield* accounts.quotaCandidateContext({ ...empty, cachedOnly: true })).fundingEvidence,
+          "known",
+        );
+        assert.deepEqual(
+          (yield* accounts.quotaCandidateContext({ ...request, cwd: "/project-b" })).selections,
+          [],
+        );
+        assert.deepEqual(
+          (yield* accounts.quotaCandidateContext({ ...request, cachedOnly: true })).selections,
+          [selection],
+        );
+        assert.deepEqual(probes, ["/project-a", "/empty", "/project-b"]);
+        const recheck = verifyInitializedAutoRoute({
+          ...request,
+          threadId: ThreadId.make("cold-replay"),
+          accounts,
+          registry: { observeAutoStartAccount: () => Effect.succeed(machine) },
+          decision: {
+            version: 1,
+            driver: machine.driver,
+            entitlement: null,
+            selection,
+            decidedAt: machine.checkedAt,
+            workClass: "interactive",
+            reason: "only_available",
+            alternative: null,
+            resetsAt: null,
+            observedAt: null,
+            inventory: "unknown",
+          },
+        });
+        cache.clear();
+        assert.isNull(yield* recheck);
+        revoked = true;
+        assert.equal((yield* Effect.result(recheck))._tag, "Failure");
+        assert.deepEqual(probes, [
+          "/project-a",
+          "/empty",
+          "/project-b",
+          "/project-a",
+          "/project-a",
+        ]);
+        assert.deepEqual(machine.models, []);
+      }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(layer))));
+    },
+  );
 
   it.effect("verifies the resolved model in the launch worktree before selecting the account", () =>
     Effect.gen(function* () {
@@ -2204,6 +3293,166 @@ describe("prepaid Codex credits", () => {
     });
   });
 
+  describe("a started Auto thread leaving its provider", () => {
+    const claudeThread: ModelSelection = {
+      instanceId: primary,
+      model: "claude-opus-5-5",
+      autoAccount: true,
+    };
+    const crossing = (
+      providers: ReadonlyArray<ServerProvider>,
+      optedIn: ReadonlyArray<ProviderInstanceId>,
+    ) => {
+      const base = context([provider(primary), ...providers], optedIn);
+      return autoRoute({
+        ...base,
+        selection: claudeThread,
+        currentInstanceId: primary,
+        started: true,
+        settings: {
+          ...base.settings,
+          providerInstances: { ...base.settings.providerInstances, [primary]: { driver: claude } },
+          providerInstanceFailoverOrder: [primary, paid, spare],
+          autoModeProvider: claude,
+          autoModeModels: {
+            [claude]: { model: "claude-opus-5-5" },
+            [ProviderDriverKind.make("codex")]: { model },
+          },
+        },
+        recordedLimits: new Map([
+          [primary, [{ resetAt: "2026-11-03T20:00:00.000Z", refusedAt: "2026-11-03T11:00:00Z" }]],
+        ]),
+      });
+    };
+
+    it("spends prepaid credits on the other provider only where the user allowed it", () => {
+      assert.deepEqual(
+        [
+          crossing([codexAccount(paid)], [paid]).selection.instanceId,
+          crossing([codexAccount(paid)], []).selection.instanceId,
+        ],
+        [paid, primary],
+      );
+    });
+
+    it("prefers an account with plan usage left over one on credits", () => {
+      assert.equal(
+        crossing([codexAccount(paid), codexAccount(spare, { weeklyUsed: 30 })], [paid]).selection
+          .instanceId,
+        spare,
+      );
+    });
+  });
+
+  describe("plan usage on any provider before prepaid credits", () => {
+    const muse = ProviderDriverKind.make("muse");
+    const museMain = ProviderInstanceId.make("muse_main");
+    const codexThread: ModelSelection = { instanceId: paid, model, autoAccount: true };
+    const claudeThread: ModelSelection = {
+      instanceId: primary,
+      model: "claude-opus-5-5",
+      autoAccount: true,
+    };
+    /** A Codex account on the credits the user allowed, after it a Claude one, then a Muse one. */
+    const planFirst = (options: { readonly claudeOut?: boolean; readonly muse?: boolean } = {}) => {
+      const museAccount = provider(museMain, {
+        driver: muse,
+        models: [{ ...provider(primary).models[0]!, slug: "muse-main", aliases: [] }],
+      });
+      const base = context(
+        [codexAccount(paid), provider(primary), ...(options.muse === true ? [museAccount] : [])],
+        [paid],
+      );
+      return {
+        ...base,
+        settings: {
+          ...base.settings,
+          providerInstances: {
+            ...base.settings.providerInstances,
+            [primary]: { driver: claude },
+            [museMain]: { driver: muse, enabled: true },
+          },
+          providerInstanceFailoverOrder: [paid, primary, museMain],
+          autoModeModels: {
+            [codexDriver]: { model },
+            [claude]: { model: "claude-opus-5-5" },
+            [muse]: { model: "muse-main" },
+          },
+        },
+        recordedLimits: new Map(
+          options.claudeOut === true
+            ? [[primary, [{ resetAt: "2026-11-03T20:00:00Z", refusedAt: "2026-11-03T11:00:00Z" }]]]
+            : [],
+        ),
+      };
+    };
+    const started = (selection: ModelSelection) => ({
+      selection,
+      currentInstanceId: selection.instanceId,
+      started: true,
+    });
+
+    it("moves a started Auto thread off its credits to another provider's plan and says why", () => {
+      const input = { ...planFirst(), ...started(codexThread) };
+      const routed = autoRoute(input);
+      assert.deepEqual(
+        { selection: routed.selection, move: routed.move },
+        {
+          selection: claudeThread,
+          move: {
+            from: paid,
+            until: weeklyReset,
+            notice:
+              "Every Codex account is out of plan usage until 2026-11-06 00:00 UTC. Continued on Claude account claude_primary (claude-opus-5-5).",
+          },
+        },
+      );
+      for (const resetAt of ["2026-11-03T20:00:00.000Z", "2026-11-07T12:00:00.000Z"]) {
+        const refused = autoRoute({
+          ...input,
+          recordedLimits: new Map([[paid, [{ resetAt, refusedAt: "2026-11-03T11:00:00Z" }]]]),
+        });
+        assert.equal(refused.move?.until, resetAt > weeklyReset ? resetAt : weeklyReset);
+      }
+    });
+
+    it.each([
+      [
+        "a named launch",
+        { instanceId: paid, model },
+        { instanceId: primary, model: claudeThread.model },
+      ],
+      ["an Auto launch", codexThread, claudeThread],
+    ] as const)("fails %s over from credits to another provider's plan", (_, selection, to) => {
+      assert.deepEqual(failoverLimitedLaunch({ ...planFirst(), selection }), {
+        selection: to,
+        failover: { reason: "usageLimit", crossProviderFrom: paid },
+      });
+    });
+
+    it("keeps a thread and a launch on their credits when no other provider has plan usage", () => {
+      const input = planFirst({ claudeOut: true });
+      const routed = autoRoute({ ...input, ...started(codexThread) });
+      assert.deepEqual(
+        {
+          thread: routed.selection.instanceId,
+          move: routed.move,
+          launch: failoverLimitedLaunch({ ...input, selection: codexThread }).selection.instanceId,
+        },
+        { thread: paid, move: null, launch: paid },
+      );
+    });
+
+    it("takes a later provider's plan usage over an earlier provider's credits", () => {
+      const input = planFirst({ claudeOut: true, muse: true });
+      assert.deepEqual(autoRoute({ ...input, ...started(claudeThread) }).selection, {
+        instanceId: museMain,
+        model: "muse-main",
+        autoAccount: true,
+      });
+    });
+  });
+
   const shell = (lineage: {
     readonly parentThreadId: ThreadId | null;
     readonly relationshipToParent: "fork" | "subagent" | null;
@@ -2236,7 +3485,7 @@ describe("prepaid Codex credits", () => {
     AccountRouting.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
-          Layer.mock(ProviderMcp.ProviderMcp)({}),
+          Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
           ServerSettings.layerTest({
             providerInstances: instancesFor(input.optedIn, input.allowance),
           }),
@@ -2267,6 +3516,7 @@ describe("prepaid Codex credits", () => {
                   ),
           }),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
+            autoWorkspaceModels: ({ provider }) => Effect.succeed(provider.models),
             getProviders: Ref.get(input.reading).pipe(Effect.map((reading) => [reading])),
             refreshInstance: () =>
               input.fresh === undefined
@@ -2346,6 +3596,71 @@ describe("prepaid Codex credits", () => {
           assert.equal(refusal?.limitedUntil, report.limitedUntil);
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect("previews cached credit declines without changing the live spending ledger", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const reading = yield* Ref.make(codexAccount(paid));
+      const layer = routingLayer({
+        optedIn: [paid],
+        reading,
+        allowance: { capCredits: 5 },
+      });
+      yield* Effect.gen(function* () {
+        const routing = yield* AccountRouting.AccountRouting;
+        const sql = yield* SqlClient.SqlClient;
+        const ledger = sql`SELECT last_balance, spent_credits FROM prepaid_credit_spend WHERE instance_id = ${paid}`;
+        const request = {
+          projectId,
+          cwd: null,
+          registered: new Set([paid]),
+          seats: [],
+          cachedOnly: true,
+        };
+        const original = yield* ledger;
+        assert.deepEqual(original, [{ last_balance: 25, spent_credits: 0 }]);
+        for (const [balance, expected] of [
+          ["22", 3],
+          ["19", 6],
+          [null, undefined],
+        ] as const) {
+          const provider = codexAccount(paid, { balance });
+          yield* Ref.set(reading, provider);
+          const preview = yield* routing.quotaCandidateContext(request);
+          assert.equal(preview.creditAccess?.spent.get(paid), expected);
+          if (expected !== undefined)
+            assert.equal(
+              AccountRouting.creditUse(provider, preview),
+              expected < 5 ? "spending" : "cap_reached",
+            );
+          assert.deepEqual(yield* ledger, original);
+        }
+        yield* Ref.set(
+          reading,
+          codexAccount(paid, { balance: "24", checkedAt: "2026-11-03T11:50:00Z" }),
+        );
+        assert.isFalse(
+          (yield* routing.quotaCandidateContext(request)).creditAccess!.spent.has(paid),
+        );
+        const replacement = codexAccount(paid, { balance: "22" });
+        yield* Ref.set(reading, {
+          ...replacement,
+          usageLimits: { ...replacement.usageLimits!, accountKey: "different-login" },
+        });
+        assert.isFalse(
+          (yield* routing.quotaCandidateContext(request)).creditAccess!.spent.has(paid),
+        );
+        yield* Ref.set(reading, codexAccount(paid, { balance: "22" }));
+        yield* routing.quotaCandidateContext({ ...request, refreshWorkspaceInstanceId: paid });
+        assert.deepEqual(yield* ledger, [{ last_balance: 22, spent_credits: 3 }]);
+        yield* sql`DELETE FROM prepaid_credit_spend WHERE instance_id = ${paid}`;
+        assert.isFalse(
+          (yield* routing.quotaCandidateContext(request)).creditAccess!.spent.has(paid),
+        );
+        assert.deepEqual(yield* ledger, []);
+      }).pipe(Effect.provide(Layer.merge(SqlitePersistence.layerMemory, layer)));
+    }),
   );
 
   it.effect("stops admitting once the balance has fallen by the cap, counting no top-up", () =>
@@ -2631,6 +3946,7 @@ describe("MCP sign-ins in the layer", () => {
       readonly order?: ReadonlyArray<ProviderInstanceId>;
       /** Nothing is loaded until a discovery lists it, as on a machine no client polls. */
       readonly cold?: boolean;
+      readonly billingPriority?: boolean;
     } = {},
   ) =>
     Effect.gen(function* () {
@@ -2659,12 +3975,39 @@ describe("MCP sign-ins in the layer", () => {
                   ),
                 ),
             }),
-            ServerSettings.layerTest(settings(options.order ?? [primary, second, third])),
+            ServerSettings.layerTest({
+              ...settings(options.order ?? [primary, second, third]),
+              failoverLimitedThreads: !options.billingPriority,
+            }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
             }),
             Layer.mock(ProviderRegistry.ProviderRegistry)({
-              getProviders: Effect.succeed([provider(primary), provider(second), provider(third)]),
+              getProviders: Effect.succeed([
+                provider(
+                  primary,
+                  options.billingPriority
+                    ? {
+                        billingKind: "payPerUse",
+                        payPerUse: {
+                          linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
+                          grantUsd: 50,
+                          meteringStartedAt: "2026-09-01T00:00:00.000Z",
+                          unpricedUsage: false,
+                          cycleStart: "2026-09-01T00:00:00.000Z",
+                          cycleEnd: "2026-12-01T00:00:00.000Z",
+                          estimatedRemainingUsd: 48,
+                          balanceState: "available",
+                          checkedAt: "2026-11-03T11:59:00.000Z",
+                          spendUsd: 0,
+                          spendSource: "metered",
+                        },
+                      }
+                    : {},
+                ),
+                provider(second),
+                provider(third),
+              ]),
             }),
           ),
         ),
@@ -2673,24 +4016,26 @@ describe("MCP sign-ins in the layer", () => {
     });
   const harness = makeHarness();
 
-  it.effect("routes a turn from the loaded lists and never starts a provider to read them", () =>
-    Effect.gen(function* () {
-      const { reads, layer } = yield* harness;
-      const routed = yield* Effect.gen(function* () {
-        const routing = yield* AccountRouting.AccountRouting;
-        return yield* routing.route({
-          selection: auto,
-          projectId,
-          currentInstanceId: third,
-          started: true,
-        });
-      }).pipe(Effect.provide(layer));
-      assert.equal(routed.instanceId, primary);
-      assert.deepEqual(
-        (yield* Ref.get(reads)).filter((read) => !read.startsWith("loaded:")),
-        [],
-      );
-    }),
+  it.effect.each([false, true])(
+    "routes from loaded MCP lists with billing priority %s",
+    (billingPriority) =>
+      Effect.gen(function* () {
+        const { reads, layer } = yield* makeHarness({ billingPriority });
+        const routed = yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          return yield* routing.route({
+            selection: auto,
+            projectId,
+            currentInstanceId: third,
+            started: true,
+          });
+        }).pipe(Effect.provide(layer));
+        assert.equal(routed.selection.instanceId, billingPriority ? second : primary);
+        assert.deepEqual(
+          (yield* Ref.get(reads)).filter((read) => !read.startsWith("loaded:")),
+          [],
+        );
+      }),
   );
 
   it.effect("lists the servers of a launch's accounts, and says it moved for a sign-in", () =>
@@ -2734,7 +4079,7 @@ describe("MCP sign-ins in the layer", () => {
           return { launched, routed };
         }).pipe(Effect.provide(layer));
         assert.deepEqual(launched, { selection: auto, failover: null });
-        assert.equal(routed.instanceId, primary);
+        assert.equal(routed.selection.instanceId, primary);
         assert.includeMembers([...(yield* Ref.get(reads))], [`discover:${third}`]);
       }),
   );
@@ -2811,7 +4156,7 @@ describe("MCP sign-ins in the layer", () => {
           });
           return {
             withRoom: withRoom.map((candidate) => candidate.instanceId),
-            routed: routed.instanceId,
+            routed: routed.selection.instanceId,
           };
         }).pipe(Effect.provide(fullLayer));
 
@@ -3699,4 +5044,430 @@ describe("Auto request complexity routing", () => {
     });
     assert.strictEqual(routedExplicit, explicit);
   });
+});
+
+describe("routeAutoAccountWithDetails declarative capability tier and dissimilarity constraints", () => {
+  const codexDriver = ProviderDriverKind.make("codex");
+  const codexInstance = ProviderInstanceId.make("codex_secondary");
+
+  const multiVendorSetup = (options?: { readonly codexLimited?: boolean }) => {
+    const claudeAccount = provider(primary, {
+      driver: claude,
+      models: [
+        {
+          slug: "claude-opus-5-5",
+          name: "Claude Opus 5.5",
+          aliases: ["primary"],
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "medium", label: "Medium" },
+                  { id: "high", label: "High" },
+                  { id: "ultra", label: "Ultra" },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          slug: "claude-sonnet-5-5",
+          name: "Claude Sonnet 5.5",
+          isDefault: true,
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "high", label: "High" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const codexAccount = provider(codexInstance, {
+      driver: codexDriver,
+      models: [
+        {
+          slug: "gpt-6.2-astra",
+          name: "GPT 6.2 Astra",
+          aliases: ["primary"],
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning",
+                type: "select",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "medium", label: "Medium" },
+                  { id: "high", label: "High" },
+                  { id: "xhigh", label: "XHigh" },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          slug: "gpt-6.2-sol",
+          name: "GPT 6.2 Sol",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+      ...(options?.codexLimited
+        ? {
+            usageLimits: {
+              checkedAt: "2026-11-03T11:59:00.000Z",
+              usageAllowed: false,
+              windows: [],
+            },
+          }
+        : {}),
+    });
+    const routingSettings: ServerSettingsValue = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        [primary]: { driver: claude },
+        [codexInstance]: { driver: codexDriver },
+      },
+      providerInstanceFailoverOrder: [primary, codexInstance],
+      failoverLimitedThreads: true,
+      autoModeProvider: claude,
+      autoModeModels: {
+        [claude]: { model: "claude-opus-5-5", options: [{ id: "effort", value: "high" }] },
+        [codexDriver]: {
+          model: "gpt-6.2-astra",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      },
+    };
+    const selection: ModelSelection = {
+      instanceId: primary,
+      model: "claude-opus-5-5",
+      autoAccount: true,
+      options: [{ id: "effort", value: "high" }],
+    };
+    return {
+      settings: routingSettings,
+      providers: [claudeAccount, codexAccount],
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: signIns(),
+      nowMs,
+      selection,
+      projectId,
+      currentInstanceId: null,
+      started: false,
+    };
+  };
+
+  it("routes to a dissimilar vendor family when available and degrades with reason when dissimilar quota is exhausted", () => {
+    const dissimilar = routeAutoAccountWithDetails({
+      ...multiVendorSetup(),
+      requestPrompt: { text: "Check types in this file." },
+      routingConstraints: {
+        capabilityTier: "frontier",
+        excludeVendorFamily: "anthropic",
+      },
+    });
+    assert.equal(dissimilar.degradedReason, undefined);
+    assert.equal(dissimilar.selection.instanceId, codexInstance);
+    assert.equal(dissimilar.selection.model, "gpt-6.2-astra");
+    assert.deepEqual(dissimilar.selection.options, [{ id: "reasoningEffort", value: "xhigh" }]);
+
+    const degraded = routeAutoAccountWithDetails({
+      ...multiVendorSetup({ codexLimited: true }),
+      requestPrompt: { text: "git status" },
+      routingConstraints: {
+        minTier: "deep",
+        excludeVendorFamily: ["anthropic"],
+      },
+    });
+    assert.equal(degraded.degradedReason, "no-dissimilar-provider-available");
+    assert.equal(degraded.selection.instanceId, primary);
+    assert.equal(degraded.selection.model, "claude-opus-5-5");
+    assert.deepEqual(degraded.selection.options, [{ id: "effort", value: "high" }]);
+
+    const launchDissimilar = failoverLimitedLaunch({
+      ...multiVendorSetup(),
+      requestPrompt: { text: "git status" },
+      routingConstraints: {
+        capabilityTier: "fast",
+        minTier: "deep",
+        excludeVendorFamily: "anthropic",
+      },
+    });
+    assert.equal(launchDissimilar.degradedReason, undefined);
+    assert.equal(launchDissimilar.selection.instanceId, codexInstance);
+    assert.equal(launchDissimilar.selection.model, "gpt-6.2-astra");
+  });
+
+  it.effect(
+    "honors routingConstraints in failoverLaunch even when failoverLimitedThreads is false and avoids false usage blocks when the excluded vendor is limited",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const setup = multiVendorSetup();
+        const claudeLimited = new Map([
+          [
+            primary,
+            [{ resetAt: "2026-11-03T13:00:00.000Z", refusedAt: "2026-11-03T11:59:00.000Z" }],
+          ],
+        ]);
+        const layer = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                ...setup.settings,
+                failoverLimitedThreads: false,
+              }).pipe(Layer.orDie),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(setup.providers),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(claudeLimited),
+              }),
+              Layer.mock(ProviderMcp.ProviderMcp)({
+                listLoaded: () => Effect.succeedNone,
+                discover: () => Effect.succeedNone,
+              }),
+            ),
+          ),
+        );
+        const { routed, blockExcluded, blockDefault } = yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          const routed = yield* routing.failoverLaunch({
+            selection: setup.selection,
+            projectId,
+            scheduled: true,
+            routingConstraints: {
+              minTier: "deep",
+              excludeVendorFamily: "anthropic",
+            },
+          });
+          const blockExcluded = yield* routing.scheduledRunBlock({
+            selection: setup.selection,
+            projectId,
+            delegates: [],
+            routingConstraints: {
+              minTier: "deep",
+              excludeVendorFamily: "anthropic",
+            },
+          });
+          const blockDefault = yield* routing.scheduledRunBlock({
+            selection: setup.selection,
+            projectId,
+            delegates: [],
+          });
+          return { routed, blockExcluded, blockDefault };
+        }).pipe(Effect.provide(layer));
+        assert.equal(routed.degradedReason, undefined);
+        assert.equal(routed.selection.instanceId, codexInstance);
+        assert.equal(routed.selection.model, "gpt-6.2-astra");
+        assert.isNull(blockExcluded);
+        assert.isNotNull(blockDefault);
+      }),
+  );
+});
+
+describe("Operator Quota Firewall (allowBackground: false)", () => {
+  const reserved = ProviderInstanceId.make("claude_reserved");
+  const reservedSettings = (): ServerSettingsValue => ({
+    ...settings([primary, second, reserved]),
+    providerInstances: {
+      [primary]: { driver: claude, enabled: true },
+      [second]: { driver: claude, enabled: true },
+      [reserved]: { driver: claude, enabled: true, allowBackground: false },
+    },
+    autoModeProvider: claude,
+    autoModeModels: { [claude]: { model: "claude-opus-5-5" } },
+    failoverLimitedThreads: true,
+  });
+
+  it("never fails over onto an allowBackground: false instance even when all background accounts are limited", () => {
+    const limited = new Map([
+      [primary, [{ resetAt: null, refusedAt: "2026-11-03T11:00:00Z" }]],
+      [second, [{ resetAt: null, refusedAt: "2026-11-03T11:00:00Z" }]],
+    ]);
+    const providers = [provider(primary), provider(second), provider(reserved)];
+    const ctx = {
+      projectId,
+      providers,
+      settings: reservedSettings(),
+      recordedLimits: limited,
+      mcpSignInsNeeded: signIns(),
+      nowMs,
+    };
+
+    // Failover from limited primary skips reserved even when second is also limited.
+    assert.deepEqual(
+      failoverLimitedLaunch({
+        ...ctx,
+        selection: { instanceId: primary, model: "claude-opus-5-5" },
+      }),
+      { selection: { instanceId: primary, model: "claude-opus-5-5" }, failover: null },
+    );
+
+    // Background Auto route from reserved moves to healthy primary, and skips reserved when all background accounts are limited.
+    assert.equal(
+      routeAutoAccount({
+        ...ctx,
+        selection: { instanceId: reserved, model: "claude-opus-5-5", autoAccount: true },
+        currentInstanceId: reserved,
+        started: true,
+        recordedLimits: new Map(),
+        background: true,
+      }).instanceId,
+      primary,
+    );
+    assert.equal(
+      failoverLimitedLaunch({
+        ...ctx,
+        selection: { instanceId: reserved, model: "claude-opus-5-5", autoAccount: true },
+        background: true,
+      }).selection.instanceId,
+      reserved,
+    );
+    assert.deepEqual(
+      accountsWithRoom({ ...ctx, driver: claude, model: "claude-opus-5-5", background: true }).map(
+        (account) => account.instanceId,
+      ),
+      [],
+    );
+  });
+
+  it("moves a background failover off an allowBackground: false instance when failoverLimitedThreads is off", () => {
+    const baseSettings = { ...reservedSettings(), failoverLimitedThreads: false };
+    const result = failoverLimitedLaunch({
+      projectId,
+      selection: { instanceId: reserved, model: "claude-opus-5-5" },
+      providers: [provider(primary), provider(reserved)],
+      settings: baseSettings,
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: signIns(),
+      nowMs,
+      background: true,
+    });
+    assert.equal(result.selection.instanceId, primary);
+    assert.deepEqual(result.failover, { reason: "usageLimit" });
+  });
+
+  it("allows interactive chats to select and keep running on an allowBackground: false instance", () => {
+    const providers = [provider(primary), provider(reserved)];
+    const routed = routeAutoAccount({
+      projectId,
+      providers,
+      settings: reservedSettings(),
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: signIns(),
+      nowMs,
+      selection: { instanceId: reserved, model: "claude-opus-5-5", autoAccount: true },
+      currentInstanceId: reserved,
+      started: true,
+    });
+    assert.equal(routed.instanceId, reserved);
+    assert.deepEqual(
+      accountsWithRoom({
+        projectId,
+        driver: claude,
+        model: "claude-opus-5-5",
+        providers,
+        settings: reservedSettings(),
+        recordedLimits: new Map(),
+        mcpSignInsNeeded: signIns(),
+        nowMs,
+      }).map((account) => account.instanceId),
+      [primary, reserved],
+    );
+  });
+
+  it.effect(
+    "scheduledRunBlock never counts allowBackground: false room for scheduled runs or delegates",
+    () =>
+      Effect.gen(function* () {
+        const limited = new Map([
+          [
+            primary,
+            [{ resetAt: "2026-11-03T18:00:00.000Z", refusedAt: "2026-11-03T11:00:00.000Z" }],
+          ],
+        ]);
+        const layerWithLimits = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderMcp.ProviderMcp)({}),
+              ServerSettings.layerTest(reservedSettings()),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(limited),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([provider(primary), provider(reserved)]),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          // Pinned scheduled run targeting reserved still blocks when the only background account (primary) is limited.
+          const pinnedBlock = yield* routing.scheduledRunBlock({
+            selection: { instanceId: reserved, model: "claude-opus-5-5" },
+            projectId,
+            delegates: [],
+          });
+          assert.deepEqual(pinnedBlock, {
+            driver: claude,
+            until: "2026-11-03T18:00:00.000Z",
+            accounts: [primary],
+          });
+
+          // Delegate check also ignores reserved's room.
+          const delegateBlock = yield* routing.scheduledRunBlock({
+            selection: null,
+            projectId,
+            delegates: [claude],
+          });
+          assert.deepEqual(delegateBlock, {
+            driver: claude,
+            until: "2026-11-03T18:00:00.000Z",
+            accounts: [primary],
+          });
+        }).pipe(Effect.provide(layerWithLimits));
+
+        // When a healthy background account exists and failover is allowed, scheduledRunBlock is null (dispatch moves onto primary).
+        const layerHealthy = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderMcp.ProviderMcp)({}),
+              ServerSettings.layerTest(reservedSettings()),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([provider(primary), provider(reserved)]),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          const unblocked = yield* routing.scheduledRunBlock({
+            selection: { instanceId: reserved, model: "claude-opus-5-5" },
+            projectId,
+            delegates: [],
+          });
+          assert.equal(unblocked, null);
+        }).pipe(Effect.provide(layerHealthy));
+      }),
+  );
 });

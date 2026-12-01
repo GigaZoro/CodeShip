@@ -54,6 +54,17 @@ import {
   requireCompletedStage,
   stageCommitMarker,
 } from "./lib/stage-dir.ts";
+import {
+  SERVER_COMPILE_CACHE_DIR,
+  UNSIGNED_APP_MANIFEST_FILE,
+  captureUnsignedAppManifest,
+  findUnpackedAppDir,
+  readUnsignedAppManifest,
+  sha256File,
+  resolveElectronBuilderTargetAddedFiles,
+  verifySignedAppAgainstManifest,
+  writeUnsignedAppManifest,
+} from "./lib/desktop-stage-manifest.ts";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -2199,13 +2210,7 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
     return yield* new StageDirRequiredError({ phase });
   }
   if (phase === "stage") {
-    const packagingOption = signed
-      ? "--signed"
-      : mockUpdates
-        ? "--mock-updates"
-        : wslRuntime !== undefined
-          ? "--wsl-runtime"
-          : undefined;
+    const packagingOption = signed ? "--signed" : mockUpdates ? "--mock-updates" : undefined;
     if (packagingOption) {
       return yield* new DesktopStagePhaseOptionError({ option: packagingOption });
     }
@@ -4500,7 +4505,202 @@ const stageDesktopApp = Effect.fn("stageDesktopApp")(function* (
     distDir: path.join(stageRoot, ELECTRON_DIST_DIR),
     download: downloadElectronArchive(options.verbose),
   });
+
+  const wslRuntimeBundled = bundlesWslRuntime({
+    platform: options.platform,
+    runtimeArchivePath: options.wslRuntime,
+  });
+  if (options.wslRuntime !== undefined && wslRuntimeBundled) {
+    yield* stageWslRuntimeArchive({
+      sourceArchivePath: options.wslRuntime,
+      archivePath: path.join(stageAppDir, WSL_RUNTIME_ARCHIVE_EXTRA_RESOURCE.from),
+      hashPath: path.join(stageAppDir, WSL_RUNTIME_ARCHIVE_HASH_EXTRA_RESOURCE.from),
+    });
+  }
+
+  // Split stage/package runs every step that executes packaged code here, without signing secrets:
+  // unsigned dir pack, afterPack server bytecode generation, packaged-payload probes, and the
+  // SHA-256 manifest that the isolated signing job checks before uploading.
+  if (options.phase === "stage") {
+    const hostPlatform = yield* HostProcess.Platform;
+    const stagePackageJsonPath = path.join(stageAppDir, "package.json");
+    const cleanStagePackageJson = yield* fs.readFileString(stagePackageJsonPath);
+    const stagedPackageJson = yield* decodeReleasePackageManifest(cleanStagePackageJson);
+    const stageDistDir = path.join(stageAppDir, "dist");
+    yield* fs.remove(stageDistDir, { recursive: true, force: true });
+
+    const unsignedBuildConfig = {
+      ...(yield* createBuildConfig(
+        options.platform,
+        "dir",
+        appVersion,
+        false,
+        false,
+        undefined,
+        undefined,
+        wslRuntimeBundled,
+        options.arch,
+      )),
+      electronDist: path.join(stageRoot, ELECTRON_DIST_DIR),
+      afterExtract: path.join(repoRoot, "scripts/electron-after-extract.cjs"),
+    };
+    yield* fs.writeFileString(
+      stagePackageJsonPath,
+      `${yield* encodeJsonString({ ...stagedPackageJson, build: unsignedBuildConfig })}\n`,
+    );
+
+    yield* runElectronBuilder({
+      repoRoot,
+      stageAppDir,
+      platform: options.platform,
+      target: "dir",
+      arch: options.arch,
+      appVersion,
+      signed: false,
+      verbose: options.verbose,
+      hostPlatform,
+      prebuiltCompileCacheDir: undefined,
+    });
+
+    if (!(yield* fs.exists(stageDistDir))) {
+      return yield* new DesktopBuildDistDirectoryMissingError({
+        distPath: stageDistDir,
+        platform: options.platform,
+        arch: options.arch,
+      });
+    }
+
+    const unpacked = yield* findUnpackedAppDir(stageDistDir, options.platform);
+    const generatedCompileCache = path.join(unpacked.resourcesDir, SERVER_COMPILE_CACHE_DIR);
+    if (yield* fs.exists(generatedCompileCache)) {
+      const stagedCompileCache = path.join(stageRoot, SERVER_COMPILE_CACHE_DIR);
+      yield* fs.remove(stagedCompileCache, { recursive: true, force: true });
+      yield* fs.copy(generatedCompileCache, stagedCompileCache);
+      yield* Effect.log(`[desktop-artifact] Saved server bytecode cache to ${stagedCompileCache}.`);
+    }
+
+    if (options.platform === "win") {
+      yield* validateWindowsPackagedPayload({
+        stageDistDir,
+        appExecutableName: `${resolveDesktopProductName(appVersion)}.exe`,
+        targetArch: options.arch,
+        appVersion,
+        expectWslRuntime: wslRuntimeBundled,
+        verbose: options.verbose,
+      });
+    }
+    // x64 builds on arm64 runners; the arm64 check covers the shared JS bundle.
+    if (options.platform === "mac" && options.arch === "arm64" && hostPlatform === "darwin") {
+      yield* validateMacPackagedPayload({ stageDistDir, verbose: options.verbose });
+    }
+
+    const manifest = yield* captureUnsignedAppManifest(unpacked.fullPath);
+    yield* writeUnsignedAppManifest(path.join(stageRoot, UNSIGNED_APP_MANIFEST_FILE), manifest);
+    yield* Effect.log(
+      `[desktop-artifact] Recorded unsigned app manifest (${String(Object.keys(manifest.files).length)} entries).`,
+    );
+
+    // Drop the temporary unsigned dist output and restore package.json before uploading the stage.
+    yield* fs.remove(stageDistDir, { recursive: true, force: true });
+    yield* fs.writeFileString(stagePackageJsonPath, cleanStagePackageJson);
+  }
+
   yield* markStageComplete(stageRoot, yield* desktopStageMarker(options, appVersion));
+});
+
+const runElectronBuilder = Effect.fn("runElectronBuilder")(function* (input: {
+  readonly repoRoot: string;
+  readonly stageAppDir: string;
+  readonly platform: typeof BuildPlatform.Type;
+  readonly target: string;
+  readonly arch: typeof BuildArch.Type;
+  readonly appVersion: string;
+  readonly signed: boolean;
+  readonly verbose: boolean;
+  readonly hostPlatform: NodeJS.Platform;
+  readonly prebuiltCompileCacheDir: string | undefined;
+}) {
+  // electron-builder treats empty signing variables as enabled; scrub them before spawning.
+  const buildEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+  };
+  buildEnv.npm_config_user_agent = resolvePackageManagerUserAgent(rootPackageJson.packageManager);
+  for (const [key, value] of Object.entries(buildEnv)) {
+    if (value === "") {
+      delete buildEnv[key];
+    }
+  }
+  if (input.prebuiltCompileCacheDir !== undefined) {
+    buildEnv.T3CODE_PREBUILT_SERVER_COMPILE_CACHE_DIR = input.prebuiltCompileCacheDir;
+  } else {
+    delete buildEnv.T3CODE_PREBUILT_SERVER_COMPILE_CACHE_DIR;
+  }
+  if (input.platform === "linux") {
+    // fpm uses system xz through tar; threading cuts compression time on many-core runners.
+    buildEnv.XZ_DEFAULTS = "-T0";
+  }
+  if (input.platform === "win") {
+    // Windows signs only through Azure Trusted Signing. Off Windows,
+    // electron-builder's signtool manager would read CSC_LINK (the macOS
+    // certificate) as a Windows certificate.
+    delete buildEnv.CSC_LINK;
+    delete buildEnv.CSC_KEY_PASSWORD;
+  }
+  if (!input.signed) {
+    buildEnv.CSC_IDENTITY_AUTO_DISCOVERY = "false";
+    delete buildEnv.CSC_LINK;
+    delete buildEnv.CSC_KEY_PASSWORD;
+    delete buildEnv.APPLE_API_KEY;
+    delete buildEnv.APPLE_API_KEY_ID;
+    delete buildEnv.APPLE_API_ISSUER;
+  }
+
+  if (input.hostPlatform === "win32") {
+    const python = yield* resolvePythonForNodeGyp();
+    if (python) {
+      buildEnv.PYTHON = python;
+      buildEnv.npm_config_python = python;
+    }
+    buildEnv.npm_config_msvs_version = buildEnv.npm_config_msvs_version ?? "2022";
+    buildEnv.GYP_MSVS_VERSION = buildEnv.GYP_MSVS_VERSION ?? "2022";
+  }
+  if (input.verbose) {
+    const debugNamespaces = [
+      "electron-builder",
+      "electron-builder:*",
+      ...(input.platform === "mac" ? ["electron-osx-sign*", "electron-notarize*"] : []),
+    ];
+    buildEnv.DEBUG = [buildEnv.DEBUG, ...debugNamespaces].filter(Boolean).join(",");
+  }
+
+  yield* Effect.log(
+    `[desktop-artifact] Building ${input.platform}/${input.target} (arch=${input.arch}, version=${input.appVersion})...`,
+  );
+  const builderArgs = [
+    "exec",
+    "--filter",
+    "@t3tools/desktop",
+    "--",
+    "electron-builder",
+    "--projectDir",
+    input.stageAppDir,
+    PLATFORM_CONFIG[input.platform].cliFlag,
+    `--${input.arch}`,
+    "--publish",
+    "never",
+  ];
+  const builderCommand = yield* resolveSpawnCommand("vp", builderArgs, { env: buildEnv });
+  yield* runCommand(
+    ChildProcess.make(builderCommand.command, builderCommand.args, {
+      cwd: input.repoRoot,
+      env: buildEnv,
+      shell: builderCommand.shell,
+    }),
+    {
+      label: `vp exec --filter @t3tools/desktop -- electron-builder --projectDir ${input.stageAppDir} ${PLATFORM_CONFIG[input.platform].cliFlag} --${input.arch} --publish never`,
+      verbose: input.verbose,
+    },
+  );
 });
 
 /** Signs and packages a finished stage; the only phase that reads signing credentials. */
@@ -4535,8 +4735,10 @@ const packageDesktopApp = Effect.fn("packageDesktopApp")(function* (
         ),
       }
     : undefined;
+  // Outside the app dir: electron-builder packs everything there into app.asar, which the
+  // signed-app check compares with the stage manifest.
   const macEntitlementsPath = macPasskeySigning
-    ? path.join(stageAppDir, "entitlements.mac.plist")
+    ? path.join(stageRoot, "entitlements.mac.plist")
     : undefined;
   let macWebAuthn: MacWebAuthnEntitlements | undefined;
   if (macPasskeySigning && macEntitlementsPath) {
@@ -4562,6 +4764,30 @@ const packageDesktopApp = Effect.fn("packageDesktopApp")(function* (
   const stagedPackageJson = yield* decodeReleasePackageManifest(
     yield* fs.readFileString(stagePackageJsonPath),
   );
+  const stagedWslRuntimePresent =
+    options.platform === "win" &&
+    (yield* fs.exists(path.join(stageAppDir, WSL_RUNTIME_ARCHIVE_EXTRA_RESOURCE.from)));
+  const wslRuntimeBundled =
+    stagedWslRuntimePresent ||
+    bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime });
+
+  const buildConfig = yield* createBuildConfig(
+    options.platform,
+    options.target,
+    appVersion,
+    options.signed,
+    options.mockUpdates,
+    options.mockUpdateServerPort,
+    macPasskeySigning && macEntitlementsPath
+      ? {
+          entitlementsPath: macEntitlementsPath,
+          provisioningProfilePath: macPasskeySigning.provisioningProfilePath,
+        }
+      : undefined,
+    wslRuntimeBundled,
+    options.arch,
+  );
+
   // Undefined fields drop out of the JSON, which also clears what an earlier attempt wrote.
   const packagedPackageJson = {
     ...stagedPackageJson,
@@ -4570,22 +4796,7 @@ const packageDesktopApp = Effect.fn("packageDesktopApp")(function* (
     // Read by apps/desktop/src/app/DesktopClerk.ts; self-signed and ad hoc builds have no Team ID.
     t3codeAppleTeamSigned: options.platform === "mac" ? options.signed : undefined,
     build: {
-      ...(yield* createBuildConfig(
-        options.platform,
-        options.target,
-        appVersion,
-        options.signed,
-        options.mockUpdates,
-        options.mockUpdateServerPort,
-        macPasskeySigning && macEntitlementsPath
-          ? {
-              entitlementsPath: macEntitlementsPath,
-              provisioningProfilePath: macPasskeySigning.provisioningProfilePath,
-            }
-          : undefined,
-        bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime }),
-        options.arch,
-      )),
+      ...buildConfig,
       // The zips the stage verified; without them electron-builder downloads Electron here.
       electronDist: path.join(stageRoot, ELECTRON_DIST_DIR),
       afterExtract: path.join(repoRoot, "scripts/electron-after-extract.cjs"),
@@ -4598,6 +4809,7 @@ const packageDesktopApp = Effect.fn("packageDesktopApp")(function* (
 
   if (
     options.wslRuntime !== undefined &&
+    !stagedWslRuntimePresent &&
     bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime })
   ) {
     yield* stageWslRuntimeArchive({
@@ -4607,82 +4819,20 @@ const packageDesktopApp = Effect.fn("packageDesktopApp")(function* (
     });
   }
 
-  // electron-builder treats empty signing variables as enabled; scrub them before spawning.
-  const buildEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-  };
-  buildEnv.npm_config_user_agent = resolvePackageManagerUserAgent(rootPackageJson.packageManager);
-  for (const [key, value] of Object.entries(buildEnv)) {
-    if (value === "") {
-      delete buildEnv[key];
-    }
-  }
-  if (options.platform === "linux") {
-    // fpm uses system xz through tar; threading cuts compression time on many-core runners.
-    buildEnv.XZ_DEFAULTS = "-T0";
-  }
-  if (options.platform === "win") {
-    // Windows signs only through Azure Trusted Signing. Off Windows,
-    // electron-builder's signtool manager would read CSC_LINK (the macOS
-    // certificate) as a Windows certificate.
-    delete buildEnv.CSC_LINK;
-    delete buildEnv.CSC_KEY_PASSWORD;
-  }
-  if (!options.signed) {
-    buildEnv.CSC_IDENTITY_AUTO_DISCOVERY = "false";
-    delete buildEnv.CSC_LINK;
-    delete buildEnv.CSC_KEY_PASSWORD;
-    delete buildEnv.APPLE_API_KEY;
-    delete buildEnv.APPLE_API_KEY_ID;
-    delete buildEnv.APPLE_API_ISSUER;
-  }
-
-  if (hostPlatform === "win32") {
-    const python = yield* resolvePythonForNodeGyp();
-    if (python) {
-      buildEnv.PYTHON = python;
-      buildEnv.npm_config_python = python;
-    }
-    buildEnv.npm_config_msvs_version = buildEnv.npm_config_msvs_version ?? "2022";
-    buildEnv.GYP_MSVS_VERSION = buildEnv.GYP_MSVS_VERSION ?? "2022";
-  }
-  if (options.verbose) {
-    const debugNamespaces = [
-      "electron-builder",
-      "electron-builder:*",
-      ...(options.platform === "mac" ? ["electron-osx-sign*", "electron-notarize*"] : []),
-    ];
-    buildEnv.DEBUG = [buildEnv.DEBUG, ...debugNamespaces].filter(Boolean).join(",");
-  }
-
-  yield* Effect.log(
-    `[desktop-artifact] Building ${options.platform}/${options.target} (arch=${options.arch}, version=${appVersion})...`,
-  );
-  const builderArgs = [
-    "exec",
-    "--filter",
-    "@t3tools/desktop",
-    "--",
-    "electron-builder",
-    "--projectDir",
+  yield* runElectronBuilder({
+    repoRoot,
     stageAppDir,
-    PLATFORM_CONFIG[options.platform].cliFlag,
-    `--${options.arch}`,
-    "--publish",
-    "never",
-  ];
-  const builderCommand = yield* resolveSpawnCommand("vp", builderArgs, { env: buildEnv });
-  yield* runCommand(
-    ChildProcess.make(builderCommand.command, builderCommand.args, {
-      cwd: repoRoot,
-      env: buildEnv,
-      shell: builderCommand.shell,
-    }),
-    {
-      label: `vp exec --filter @t3tools/desktop -- electron-builder --projectDir ${stageAppDir} ${PLATFORM_CONFIG[options.platform].cliFlag} --${options.arch} --publish never`,
-      verbose: options.verbose,
-    },
-  );
+    platform: options.platform,
+    target: options.target,
+    arch: options.arch,
+    appVersion,
+    signed: options.signed,
+    verbose: options.verbose,
+    hostPlatform,
+    // In a split package phase, afterPack copies the stage's bytecode cache instead of executing packaged Electron.
+    prebuiltCompileCacheDir:
+      options.phase === "package" ? path.join(stageRoot, SERVER_COMPILE_CACHE_DIR) : undefined,
+  });
 
   if (!(yield* fs.exists(stageDistDir))) {
     return yield* new DesktopBuildDistDirectoryMissingError({
@@ -4692,22 +4842,59 @@ const packageDesktopApp = Effect.fn("packageDesktopApp")(function* (
     });
   }
 
-  if (options.platform === "win") {
-    yield* validateWindowsPackagedPayload({
-      stageDistDir,
-      appExecutableName: `${resolveDesktopProductName(appVersion)}.exe`,
-      targetArch: options.arch,
-      appVersion,
-      expectWslRuntime: bundlesWslRuntime({
+  if (options.phase === "package") {
+    // Never execute packaged code while signing credentials are loaded. Verify every non-signed
+    // file of the signed app matches the stage job's SHA-256 manifest before publishing.
+    const manifest = yield* readUnsignedAppManifest(
+      path.join(stageRoot, UNSIGNED_APP_MANIFEST_FILE),
+    );
+    const unpacked = yield* findUnpackedAppDir(stageDistDir, options.platform);
+    const expectedProvisioningProfileSha256 =
+      macPasskeySigning !== undefined
+        ? yield* Effect.promise(() => sha256File(macPasskeySigning.provisioningProfilePath))
+        : undefined;
+    yield* verifySignedAppAgainstManifest({
+      signedAppRootDir: unpacked.fullPath,
+      manifest,
+      platform: options.platform,
+      allowAppUpdateYml:
+        (options.platform === "mac" || options.platform === "win") &&
+        buildConfig.publish !== null &&
+        options.target !== "dir",
+      targetAddedFiles: yield* resolveElectronBuilderTargetAddedFiles({
         platform: options.platform,
-        runtimeArchivePath: options.wslRuntime,
+        buildConfig,
       }),
-      verbose: options.verbose,
+      ...(expectedProvisioningProfileSha256 === undefined
+        ? {}
+        : { expectedProvisioningProfileSha256 }),
+      ...(options.platform === "mac"
+        ? {
+            macPackageJsonOverrides: {
+              ...(macWebAuthn === undefined ? {} : { t3codeWebAuthn: macWebAuthn }),
+              t3codeAppleTeamSigned: options.signed,
+            },
+          }
+        : {}),
     });
-  }
-  // x64 builds on arm64 runners; the arm64 check covers the shared JS bundle.
-  if (options.platform === "mac" && options.arch === "arm64" && hostPlatform === "darwin") {
-    yield* validateMacPackagedPayload({ stageDistDir, verbose: options.verbose });
+    yield* Effect.log(
+      `[desktop-artifact] Verified signed app against unsigned stage manifest (${String(Object.keys(manifest.files).length)} entries).`,
+    );
+  } else {
+    if (options.platform === "win") {
+      yield* validateWindowsPackagedPayload({
+        stageDistDir,
+        appExecutableName: `${resolveDesktopProductName(appVersion)}.exe`,
+        targetArch: options.arch,
+        appVersion,
+        expectWslRuntime: wslRuntimeBundled,
+        verbose: options.verbose,
+      });
+    }
+    // x64 builds on arm64 runners; the arm64 check covers the shared JS bundle.
+    if (options.platform === "mac" && options.arch === "arm64" && hostPlatform === "darwin") {
+      yield* validateMacPackagedPayload({ stageDistDir, verbose: options.verbose });
+    }
   }
 
   const copiedArtifacts = yield* copyDesktopBuildArtifacts(

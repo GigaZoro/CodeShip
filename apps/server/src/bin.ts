@@ -9,9 +9,9 @@ import { enableCliCompileCache } from "./cliCompileCache.ts";
 
 async function main() {
   const command = process.argv[2];
-  if (command === "__command-log") {
-    const { runPosixLogWriter } = await import("./commandRunner/posixLogWriter.ts");
-    runPosixLogWriter(process.argv.slice(3));
+  if (command === "__session-host") {
+    const { runSessionHostBroker } = await import("./sessionHost/broker.ts");
+    await runSessionHostBroker(process.argv.slice(3));
     return;
   }
   // Guard sockets before either dispatch path can load outbound-capable modules.

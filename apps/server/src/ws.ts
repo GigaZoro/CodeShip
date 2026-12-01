@@ -1,4 +1,100 @@
-import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
+import {
+  AcpRegistryOperationError,
+  type AcpRegistryImportSessionInput,
+  type AcpRegistryDeleteSessionInput,
+  type AcpRegistryDisableProviderInput,
+  type AcpRegistryListProvidersInput,
+  type AcpRegistryListSessionsInput,
+  type AcpRegistrySetProviderInput,
+} from "@t3tools/contracts/acpRegistry";
+import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
+import {
+  AssetWorkspaceContextNotFoundError,
+  AssetWorkspaceContextResolutionError,
+  SOURCE_CONTROL_MEDIA_ASSET,
+} from "@t3tools/contracts/assets";
+import {
+  authScopeResponse,
+  AuthAccessStreamError,
+  type AuthAccessStreamEvent,
+  AuthOrchestrationOperateScope,
+  type AuthEnvironmentScope,
+  EnvironmentAuthorizationError,
+} from "@t3tools/contracts/auth";
+import {
+  CommandId,
+  AuthSessionId,
+  ClientConnectionMethod,
+  ClientDeviceType,
+  ClientOs,
+  ClientSurface,
+  ClientWebDeployment,
+  type MessageId,
+  RpcClientId,
+  type ProjectId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId, PersistChatAttachmentsError } from "@t3tools/contracts/chatAttachment";
+import {
+  OrchestrationGetFullThreadDiffError,
+  OrchestrationGetTurnDiffError,
+} from "@t3tools/contracts/checkpointDiff";
+import type { EditorId, FileManagerRevealKind } from "@t3tools/contracts/editor";
+import {
+  ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+  ORCHESTRATION_PROTOCOL_VERSION,
+} from "@t3tools/contracts/environment";
+import { type FilesystemBrowseFailure, FilesystemBrowseError } from "@t3tools/contracts/filesystem";
+import type { GitActionProgressEvent, GitManagerServiceError } from "@t3tools/contracts/git";
+import { ManualStepStartChatError } from "@t3tools/contracts/manualSteps";
+import { MonitoringFixChatError } from "@t3tools/contracts/monitoring";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import {
+  type OrchestrationV2Command,
+  OrchestrationV2SearchThreadError,
+  ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2DispatchCommandError,
+  OrchestrationV2GetShellSnapshotError,
+  OrchestrationV2RestartHoldError,
+  OrchestrationV2GetThreadProjectionError,
+  OrchestrationV2ThreadLaunchError,
+  type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2ThreadStreamItem,
+} from "@t3tools/contracts/orchestrationV2";
+import type { DiscoveredLocalServerList } from "@t3tools/contracts/preview";
+import {
+  type ProjectEntriesFailure,
+  type ProjectFileFailure,
+  type ProjectFileOperation,
+  type ProjectMutation,
+  ProjectListEntriesError,
+  ProjectReadFileError,
+  ProjectSearchContentsError,
+  ProjectSearchEntriesError,
+  ProjectWriteFileError,
+  ProjectMutationError,
+} from "@t3tools/contracts/project";
+import { ProviderUploadFeedbackError } from "@t3tools/contracts/provider";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
+import type { PullRequestRef } from "@t3tools/contracts/pullRequest";
+import {
+  RelayClientInstallFailedError,
+  type RelayClientInstallProgressEvent,
+} from "@t3tools/contracts/relayClient";
+import { WsRpcGroup } from "@t3tools/contracts/rpc";
+import { WS_METHODS } from "@t3tools/contracts/wsMethods";
+import type { ScheduledTaskListResult } from "@t3tools/contracts/scheduledTask";
+import type {
+  ServerConfig as ClientServerConfig,
+  ServerConfigStreamEvent,
+  ServerLifecycleStreamEvent,
+  ServerProvider,
+} from "@t3tools/contracts/server";
+import type { ServerSettingsPatch } from "@t3tools/contracts/settings";
+import type { TerminalMetadataStreamEvent } from "@t3tools/contracts/terminal";
+import { OrchestrationSearchThreadsError } from "@t3tools/contracts/threadSearch";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
@@ -22,89 +118,6 @@ import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
 import { subscribeChatGptHandoff } from "./provider/CodexChatGptHandoff.ts";
-import {
-  AcpRegistryOperationError,
-  CommandId,
-  ManualStepStartChatError,
-  MonitoringFixChatError,
-  authScopeResponse,
-  AuthAccessStreamError,
-  type AuthAccessStreamEvent,
-  AuthOrchestrationOperateScope,
-  type AuthEnvironmentScope,
-  type ScheduledTaskListResult,
-  AuthSessionId,
-  ClientConnectionMethod,
-  ClientDeviceType,
-  ClientOs,
-  ClientSurface,
-  ClientWebDeployment,
-  type DiscoveredLocalServerList,
-  type EditorId,
-  type FileManagerRevealKind,
-  type OrchestrationV2Command,
-  type GitActionProgressEvent,
-  type GitManagerServiceError,
-  type MessageId,
-  type AcpRegistryImportSessionInput,
-  type AcpRegistryDeleteSessionInput,
-  type AcpRegistryDisableProviderInput,
-  type AcpRegistryListProvidersInput,
-  type AcpRegistryListSessionsInput,
-  type AcpRegistrySetProviderInput,
-  OrchestrationGetFullThreadDiffError,
-  OrchestrationSearchThreadsError,
-  OrchestrationV2SearchThreadError,
-  OrchestrationGetTurnDiffError,
-  ORCHESTRATION_V2_WS_METHODS,
-  ORCHESTRATION_PROTOCOL_QUERY_PARAM,
-  ORCHESTRATION_PROTOCOL_VERSION,
-  OrchestrationV2DispatchCommandError,
-  OrchestrationV2GetShellSnapshotError,
-  OrchestrationV2RestartHoldError,
-  OrchestrationV2GetThreadProjectionError,
-  OrchestrationV2ThreadLaunchError,
-  type OrchestrationProjectShell,
-  type OrchestrationV2ShellSnapshot,
-  type OrchestrationV2ThreadStreamItem,
-  type ApplicationStoredEvent,
-  type ProjectEntriesFailure,
-  type ProjectFileFailure,
-  type ProjectFileOperation,
-  type ProjectMutation,
-  ProjectListEntriesError,
-  ProjectReadFileError,
-  ProjectSearchContentsError,
-  ProjectSearchEntriesError,
-  ProjectWriteFileError,
-  ProjectMutationError,
-  ProviderUploadFeedbackError,
-  ProviderSetupError,
-  RelayClientInstallFailedError,
-  type RelayClientInstallProgressEvent,
-  type ServerConfig as ClientServerConfig,
-  type ServerConfigStreamEvent,
-  type ServerLifecycleStreamEvent,
-  type ServerProvider,
-  type FilesystemBrowseFailure,
-  FilesystemBrowseError,
-  AssetWorkspaceContextNotFoundError,
-  AssetWorkspaceContextResolutionError,
-  SOURCE_CONTROL_MEDIA_ASSET,
-  ChatAttachmentId,
-  PersistChatAttachmentsError,
-  RpcClientId,
-  EnvironmentAuthorizationError,
-  type ProjectId,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-  ThreadId,
-  type TerminalMetadataStreamEvent,
-  type PullRequestRef,
-  type ServerSettingsPatch,
-  WS_METHODS,
-  WsRpcGroup,
-} from "@t3tools/contracts";
 import {
   HttpRouter,
   HttpServerRequest,
@@ -196,6 +209,7 @@ import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner
 import * as ProviderAuthService from "./provider/ProviderAuthService.ts";
 import { makeProviderInstallation } from "./provider/providerInstallation.ts";
 import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
+import { drainUntilClosed, UpdateDrain } from "./cloud/updateDrain.ts";
 import * as NpmRelease from "./cloud/npmRelease.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
@@ -258,6 +272,7 @@ import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import { commandFeatureUsage, featureUsage } from "./telemetry/FeatureUsage.ts";
 import type { TelemetryOwner } from "./telemetry/Identify.ts";
+import * as ApiCreditUsage from "./provider/ApiCreditUsage.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as TriageService from "./triage/TriageService.ts";
@@ -1386,6 +1401,7 @@ export const layerWsRpc = (
               Effect.orElseSucceed(() => null),
             );
       const usage = yield* UsageService.UsageService;
+      const apiCreditUsage = yield* ApiCreditUsage.ApiCreditUsage;
       const usageLimitSources = yield* UsageLimitSources.UsageLimitSources;
       const accountRouting = yield* AccountRouting.AccountRouting;
       const resetCreditRedemption = yield* ResetCreditRedemption.ResetCreditRedemption;
@@ -1444,6 +1460,7 @@ export const layerWsRpc = (
       const storageCleanup = yield* StorageCleanup.StorageCleanup;
       const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
       const runtimeRecovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      const updateDrain = yield* UpdateDrain;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
       const sharedSettings = yield* SharedSettings.SharedSettings;
       const secretResolver = yield* SecretResolver.SecretResolver;
@@ -2615,13 +2632,20 @@ export const layerWsRpc = (
                 new ProviderSetupError({
                   instanceId: error.instanceId,
                   operation: "retry-usage-limit",
-                  detail: "Provider instance not found.",
+                  detail:
+                    error._tag === "ApiCreditRecoveryError"
+                      ? error.detail
+                      : "Provider instance not found.",
                   cause: error,
                 }),
             ),
           ),
         [WS_METHODS.providerUsageHolds]: () =>
           accountRouting.holds.pipe(Effect.map((holds) => ({ holds }))),
+        [WS_METHODS.providerThreadLimitStand]: (input) =>
+          accountRouting
+            .threadLimitStand(input.threadId)
+            .pipe(Effect.map((stand) => (stand === null ? {} : { limited: stand }))),
         [WS_METHODS.providerCreditGrants]: () =>
           accountRouting.limits().pipe(
             Effect.map(({ grants }) => ({
@@ -2716,6 +2740,20 @@ export const layerWsRpc = (
               (cause) => new OrchestrationV2RestartHoldError({ message: cause.message, cause }),
             ),
           ),
+        [WS_METHODS.serverDrainForUpdate]: () =>
+          Stream.unwrap(
+            drainUntilClosed("everything").pipe(
+              Effect.provideService(UpdateDrain, updateDrain),
+              Effect.as(
+                runtimeRecovery.watchRestartHold.pipe(
+                  Stream.mapError(
+                    (cause) =>
+                      new OrchestrationV2RestartHoldError({ message: cause.message, cause }),
+                  ),
+                ),
+              ),
+            ),
+          ),
         [WS_METHODS.peerLinksList]: (_input) =>
           peerLinks.list.pipe(Effect.map((links) => ({ links }))),
         [WS_METHODS.peerLinksLink]: (input) =>
@@ -2763,6 +2801,8 @@ export const layerWsRpc = (
           processResourceMonitor.readHistory(input),
         [WS_METHODS.serverGetResourceTelemetryHistory]: (input) =>
           resourceTelemetry.readHistory(input),
+        [WS_METHODS.serverGetApiCreditUsage]: () =>
+          providerRegistry.getProviders.pipe(Effect.flatMap(apiCreditUsage.listRows)),
         [WS_METHODS.serverGetUsageSummary]: (input) => usage.readSummary(input),
         [WS_METHODS.serverRefreshUsageRates]: (_input) => usage.refreshRates,
         [WS_METHODS.serverRetryResourceTelemetry]: (_input) => resourceTelemetry.retry,

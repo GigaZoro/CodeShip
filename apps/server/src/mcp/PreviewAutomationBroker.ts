@@ -1,3 +1,4 @@
+import { PreviewTabId } from "@t3tools/contracts/preview";
 import {
   PREVIEW_AUTOMATION_V1_OPERATIONS,
   PreviewAutomationClientDisconnectedError,
@@ -19,14 +20,13 @@ import {
   PreviewAutomationTargetNotEditableError,
   PreviewAutomationTimeoutError,
   PreviewAutomationUnsupportedClientError,
-  PreviewTabId,
   type PreviewAutomationError,
   type PreviewAutomationOperation,
   type PreviewAutomationHost,
   type PreviewAutomationHostFocus,
   type PreviewAutomationResponse,
   type PreviewAutomationStreamEvent,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/previewAutomation";
 import * as Context from "effect/Context";
 import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -55,6 +55,8 @@ export interface PreviewAutomationInvokeInput {
   /** Background metadata reads must not change the agent's current tab. */
   readonly updateCurrentTab?: boolean;
   readonly onTargetTab?: (tabId: PreviewTabId | undefined) => void;
+  /** Called when the host ran the operation on a tab in the server's headless browser. */
+  readonly onHeadless?: () => void;
 }
 
 export interface PreviewAutomationConnectOptions {
@@ -93,6 +95,7 @@ interface ClientConnection {
 interface PendingRequest {
   readonly queue: ClientConnection["queue"];
   readonly deferred: Deferred.Deferred<unknown, PreviewAutomationError>;
+  readonly onHeadless: (() => void) | undefined;
   readonly context: PreviewAutomationRequestErrorContext;
 }
 
@@ -491,6 +494,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     });
     if (!pending) return;
     if (response.ok) {
+      if (response.headless) pending.onHeadless?.();
       yield* Deferred.succeed(pending.deferred, response.result);
     } else {
       yield* Deferred.fail(
@@ -588,7 +592,12 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         ...selectorDiagnostics,
       };
       const pending = new Map(current.pending);
-      pending.set(requestId, { queue: connection.queue, deferred, context });
+      pending.set(requestId, {
+        queue: connection.queue,
+        deferred,
+        context,
+        onHeadless: input.onHeadless,
+      });
       return [
         { connection, requestId, requestContext: context, requestSequence },
         { ...current, assignments, pending, requestSequence: current.requestSequence + 1 },

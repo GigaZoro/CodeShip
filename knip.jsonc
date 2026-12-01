@@ -25,6 +25,8 @@
       // release-desktop.yml runs the desktop launch check through xvfb-run, which knip
       // does not trace. The upstream sync task's prompt runs upstream-sync.ts.
       "entry": [
+        // The `licenses:check` task (scripts/lib/cached-tests.ts) runs it by path.
+        "check-third-party-licenses.ts",
         // These fixture scripts are injected into a browser page by path.
         "fixtures/*/*.js",
         "knip-schemas.ts",
@@ -37,7 +39,12 @@
         "electron-after-extract.cjs",
         "prepare-server-compile-cache.cjs",
         "smoke-desktop-app.ts",
+        "i18n-diff-gate.mjs",
+        // Run by hand to rewrite a ratchet rule's baseline; the lint messages name it.
+        "lint-baseline.ts",
+        "upstream-drift-radar.mjs",
         "upstream-sync.ts",
+        "smoke-cli-archive.ts",
         "verify-windows-desktop-artifact.ts",
       ],
       "ignoreDependencies": ["agent-device", "esbuild"],
@@ -53,6 +60,7 @@
         "src/claude-history-worker.ts!",
         "scripts/cli.ts",
         "scripts/fetch-expo-schema.ts",
+        "scripts/auto-quota-report.ts",
         "scripts/probe-claude-fork-local-rollback-replay.ts",
         // run-replay-recorder.ts selects the recorder by filename.
         "scripts/record-claude-agent-sdk-replay-fixture.ts",
@@ -60,6 +68,9 @@
         "scripts/update-test-shard-weights.ts",
         "scripts/verify-background-live.ts",
         "src/provider/testFixtures/*.mjs",
+        // The upgrade chaos harness starts these as processes and preloads.
+        "integration/upgradeChaos/fakeProviderAgent.ts",
+        "integration/upgradeChaos/nextVersion.ts",
         // graphqlgen reads its config.
         "graphql.config.ts",
       ],

@@ -1,16 +1,20 @@
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { isManagedSettingPath, type ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
 import {
-  type EnvironmentId,
-  isBuiltInProviderInstance,
-  isManagedSettingPath,
-  type ManagedPolicySummary,
   type ProviderInstanceConfig,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderInstanceMutation,
+} from "@t3tools/contracts/providerInstance";
+import {
+  resolveProviderInstanceAllowBackground,
   resolveProviderInstanceEnabled,
   type ServerSettings,
+} from "@t3tools/contracts/settings";
+import {
+  isBuiltInProviderInstance,
   type SharedProviderInstanceValue,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/sharedSettings";
 import type { AnyProviderDriver } from "@t3tools/provider-core/server/driver";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -25,7 +29,15 @@ type ProviderInstances = ServerSettings["providerInstances"];
  * its requests go to.
  */
 const SHARED_CONFIG_FIELDS: Readonly<Record<string, ReadonlyArray<string>>> = {
-  claudeAgent: ["customModels", "autoCompactWindow", "idleCompaction"],
+  claudeAgent: [
+    "billingKind",
+    "linkedPlanInstanceId",
+    "apiCreditGrantUsd",
+    "apiCreditCycleEnd",
+    "customModels",
+    "autoCompactWindow",
+    "idleCompaction",
+  ],
   codex: ["customModels"],
   antigravity: ["customModels"],
   cursor: ["customModels"],
@@ -109,8 +121,11 @@ export function sharedProviderInstanceValue(
   if (driver === undefined) return undefined;
   const named = instance.displayName === undefined ? {} : { displayName: instance.displayName };
   const enabled = resolveProviderInstanceEnabled(instance);
+  const background = resolveProviderInstanceAllowBackground(instance)
+    ? {}
+    : { allowBackground: false };
   if (isBuiltInProviderInstance(instanceId, instance.driver)) {
-    return { driver: instance.driver, ...named, enabled };
+    return { driver: instance.driver, ...named, enabled, ...background };
   }
   const config = sharedConfig(driver, instance.config);
   return {
@@ -118,6 +133,7 @@ export function sharedProviderInstanceValue(
     ...named,
     ...(instance.accentColor === undefined ? {} : { accentColor: instance.accentColor }),
     enabled,
+    ...background,
     ...(Object.keys(config).length === 0 ? {} : { config }),
   };
 }
@@ -231,10 +247,12 @@ export function sharedProviderInstanceMutation(
   // The version's `enabled` replaces the legacy flag a config may still carry.
   const localConfig = withoutLegacyEnabled(local);
   const named = value.displayName === undefined ? {} : { displayName: value.displayName };
+  const background = value.allowBackground === false ? { allowBackground: false } : {};
   if (isBuiltInProviderInstance(instanceId, value.driver)) {
     const {
       displayName: _displayName,
       enabled: _enabled,
+      allowBackground: _allowBackground,
       ...kept
     } = local ?? {
       driver: value.driver,
@@ -243,6 +261,7 @@ export function sharedProviderInstanceMutation(
       ...kept,
       ...named,
       enabled: value.enabled,
+      ...background,
       ...(local?.config === undefined ? {} : { config: localConfig }),
     });
   }
@@ -255,6 +274,7 @@ export function sharedProviderInstanceMutation(
     ...(value.accentColor === undefined ? {} : { accentColor: value.accentColor }),
     ...(local?.environment === undefined ? {} : { environment: local.environment }),
     enabled: value.enabled,
+    ...background,
     // Only the fields this build shares, so a peer cannot set a path, binary or credential here.
     config: {
       ...withoutFields(localConfig, sharedFields),

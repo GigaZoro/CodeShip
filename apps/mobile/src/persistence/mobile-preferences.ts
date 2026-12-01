@@ -12,6 +12,7 @@ import {
   PullRequestInvolvement,
   PullRequestListFilters,
   PullRequestListState,
+  StatusColors,
   type ProviderInstanceId,
   type PullRequestMergeMethod,
   type SidebarProjectGroupingMode,
@@ -91,6 +92,7 @@ const isFolderExpanded = Schema.is(Schema.Record(Schema.String, Schema.Boolean))
 const isWorkspaceSelections = Schema.is(WorkspaceSelections);
 const isPullRequestListPreferences = Schema.is(PullRequestListPreferences);
 const isInterfaceDensity = Schema.is(InterfaceDensity);
+const isStatusColors = Schema.is(StatusColors);
 const isAccentColor = Schema.is(AccentColor);
 const ThreadProject = Schema.Struct({
   environmentId: Schema.NonEmptyString,
@@ -124,6 +126,8 @@ export interface Preferences {
   readonly mathRenderingEnabled?: boolean;
   /** Unset means comfortable. */
   readonly interfaceDensity?: InterfaceDensity;
+  /** Unset means calm: only what needs the user is coloured. */
+  readonly statusColors?: StatusColors;
   /** Unset means the theme's own primary. */
   readonly accentColor?: AccentColor;
   /** Unset means on: crash reports are sent unless the user turns them off. */
@@ -140,6 +144,7 @@ export interface Preferences {
   readonly projectGroupingEnabled?: boolean;
   readonly projectGroupingMode?: SidebarProjectGroupingMode;
   readonly workingShelfEnabled?: boolean;
+  readonly nestChildChats?: boolean;
   readonly useLastProjectForNewThreads?: boolean;
   readonly lastThreadProject?: typeof ThreadProject.Type;
   readonly modelFavorites?: ReadonlyArray<{
@@ -159,6 +164,73 @@ export interface Preferences {
   readonly threadListFilters?: ThreadListFilters;
   readonly pullRequestListFilters?: PullRequestListPreferences;
   readonly workspaceSelections?: WorkspaceSelections;
+}
+
+/**
+ * Mobile mirror of the Calm preset: compact spacing and calm status colors.
+ * Never touches notification preferences.
+ */
+export const CALM_PRESET_PREFERENCES = {
+  interfaceDensity: "compact",
+  statusColors: "calm",
+} as const satisfies Partial<Preferences>;
+
+export type CalmPresetPreferenceKey = keyof typeof CALM_PRESET_PREFERENCES;
+
+export type MobileCalmPresetChange =
+  | {
+      readonly key: "interfaceDensity";
+      readonly from: InterfaceDensity;
+      readonly to: InterfaceDensity;
+    }
+  | {
+      readonly key: "statusColors";
+      readonly from: StatusColors;
+      readonly to: StatusColors;
+    };
+
+export interface MobileCalmPresetPlan {
+  readonly isActive: boolean;
+  readonly changes: ReadonlyArray<MobileCalmPresetChange>;
+  readonly patch: Partial<Pick<Preferences, CalmPresetPreferenceKey>>;
+  readonly undoPatch: Partial<Pick<Preferences, CalmPresetPreferenceKey>>;
+}
+
+export function planMobileCalmPreset(
+  current: Pick<Preferences, CalmPresetPreferenceKey>,
+): MobileCalmPresetPlan {
+  const changes: MobileCalmPresetChange[] = [];
+  const patch: { interfaceDensity?: InterfaceDensity; statusColors?: StatusColors } = {};
+  const undoPatch: { interfaceDensity?: InterfaceDensity; statusColors?: StatusColors } = {};
+
+  const currentDensity = current.interfaceDensity ?? "comfortable";
+  if (currentDensity !== CALM_PRESET_PREFERENCES.interfaceDensity) {
+    changes.push({
+      key: "interfaceDensity",
+      from: currentDensity,
+      to: CALM_PRESET_PREFERENCES.interfaceDensity,
+    });
+    patch.interfaceDensity = CALM_PRESET_PREFERENCES.interfaceDensity;
+    undoPatch.interfaceDensity = currentDensity;
+  }
+
+  const currentStatusColors = current.statusColors ?? "calm";
+  if (currentStatusColors !== CALM_PRESET_PREFERENCES.statusColors) {
+    changes.push({
+      key: "statusColors",
+      from: currentStatusColors,
+      to: CALM_PRESET_PREFERENCES.statusColors,
+    });
+    patch.statusColors = CALM_PRESET_PREFERENCES.statusColors;
+    undoPatch.statusColors = currentStatusColors;
+  }
+
+  return {
+    isActive: changes.length === 0,
+    changes,
+    patch,
+    undoPatch,
+  };
 }
 
 export class MobilePreferencesLoadError extends Schema.TaggedError<MobilePreferencesLoadError>()(
@@ -222,6 +294,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     codeWordBreak?: boolean;
     mathRenderingEnabled?: boolean;
     interfaceDensity?: InterfaceDensity;
+    statusColors?: StatusColors;
     accentColor?: AccentColor;
     crashReportsEnabled?: boolean;
     connectOnboardingOptOutAccounts?: ReadonlyArray<string>;
@@ -234,6 +307,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     projectGroupingEnabled?: boolean;
     projectGroupingMode?: SidebarProjectGroupingMode;
     workingShelfEnabled?: boolean;
+    nestChildChats?: boolean;
     useLastProjectForNewThreads?: boolean;
     lastThreadProject?: typeof ThreadProject.Type;
     modelFavorites?: Preferences["modelFavorites"];
@@ -329,6 +403,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   if (isInterfaceDensity(parsed.interfaceDensity)) {
     preferences.interfaceDensity = parsed.interfaceDensity;
   }
+  if (isStatusColors(parsed.statusColors)) preferences.statusColors = parsed.statusColors;
   if (isAccentColor(parsed.accentColor)) preferences.accentColor = parsed.accentColor;
   if (typeof parsed.crashReportsEnabled === "boolean") {
     preferences.crashReportsEnabled = parsed.crashReportsEnabled;
@@ -384,6 +459,9 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (typeof parsed.workingShelfEnabled === "boolean") {
     preferences.workingShelfEnabled = parsed.workingShelfEnabled;
+  }
+  if (typeof parsed.nestChildChats === "boolean") {
+    preferences.nestChildChats = parsed.nestChildChats;
   }
   if (typeof parsed.useLastProjectForNewThreads === "boolean") {
     preferences.useLastProjectForNewThreads = parsed.useLastProjectForNewThreads;

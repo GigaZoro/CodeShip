@@ -1,54 +1,56 @@
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
+import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
 import {
-  AUTHENTICATION_FAILED_FAILURE_CODE,
-  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
-  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
-  SourceControlProviderKind,
-  orchestrationV2RunAwaitsMemory,
-} from "@t3tools/contracts";
-import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
-import * as CommandReceiptStore from "./CommandReceiptStore.ts";
-import { AccountRouting, routeAutoAccount, runLiftsScope } from "./AccountRouting.ts";
-import { limitFailoverCommand, limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
-import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
-import { vi } from "vite-plus/test";
-import {
-  type ApplicationStoredEvent,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
   CommandId,
   ContextTransferId,
-  DEFAULT_SERVER_SETTINGS,
   EventId,
-  MAX_THREAD_STARRED_MESSAGES,
   MessageId,
   NodeId,
   RuntimeRequestId,
   TurnItemId,
-  type ModelSelection,
-  type OrchestrationV2Command,
-  type OrchestrationV2Run,
-  type OrchestrationV2ShellSnapshot,
-  type OrchestrationV2RuntimeRequest,
   ProjectId,
-  type PullRequestDetail,
-  type PullRequestComment,
-  PullRequestOperationError,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   ScheduledTaskId,
-  type ServerProvider,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  AUTHENTICATION_FAILED_FAILURE_CODE,
+  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+  orchestrationV2RunAwaitsMemory,
+  MAX_THREAD_STARRED_MESSAGES,
+  type OrchestrationV2Command,
+  type OrchestrationV2Run,
+  type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2RuntimeRequest,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  type PullRequestDetail,
+  type PullRequestComment,
+  PullRequestOperationError,
+} from "@t3tools/contracts/pullRequest";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
+import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import { AccountRouting, autoRoute, runLiftsScope } from "./AccountRouting.ts";
+import { limitFailoverCommand, limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -140,10 +142,16 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 
 const layerPlatformTest = Layer.mergeAll(
   ProviderSkillsTestkit.layer,
+  WorktreeSetupTracker.layer,
+  Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
   NodeServices.layer,
   Layer.mock(DocumentText.DocumentText)({}),
   Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
     resolveLink: () => Effect.die("unused title link"),
+  }),
+  Layer.mock(TerminalManager.TerminalManager)({
+    close: () => Effect.void,
+    activeWorkspaces: Effect.succeed([]),
   }),
 );
 
@@ -397,7 +405,10 @@ const layerResourceCleanupTest = ResourceCleanupService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(PreviewManager.PreviewManager)({ close: () => Effect.void }),
-      Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),
+      Layer.mock(TerminalManager.TerminalManager)({
+        close: () => Effect.void,
+        activeWorkspaces: Effect.succeed([]),
+      }),
     ),
   ),
 );
@@ -1654,11 +1665,15 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           threadId,
           requestId,
           answers: { color: "Blue", sizes: ["Small", "Large"] },
+          answeredByAgent: true,
         });
         const answered = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(
           answered.runtimeRequests.find((row) => row.id === requestId)?.status,
           "resolved",
+        );
+        assert.isTrue(
+          answered.runtimeRequests.find((row) => row.id === requestId)?.answeredByAgent,
         );
         assert.equal(answered.nodes.find((row) => row.id === nodeId)?.status, "completed");
         assert.equal(answered.turnItems.find((row) => row.id === itemId)?.status, "completed");
@@ -1737,6 +1752,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       const answered = yield* orchestrator.getThreadProjection(threadId);
       assert.equal(answered.runtimeRequests[0]?.status, "resolved");
       assert.deepEqual(answered.runtimeRequests[0]?.answers, command.answers);
+      assert.isUndefined(answered.runtimeRequests[0]?.answeredByAgent);
       assert.equal(answered.nodes.find((node) => node.id === nodeId)?.status, "completed");
       assert.equal(answered.turnItems.find((item) => item.id === itemId)?.status, "completed");
       const answeredItem = answered.turnItems.find((item) => item.id === itemId);
@@ -3175,6 +3191,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const staleAutoSettle = yield* orchestrator
         .dispatch({
           type: "thread.auto-settle",
+          settledReason: "inactivity",
           commandId: CommandId.make("runtime-layer-lifecycle-auto-settle-stale"),
           threadId,
           snapshotAt: DateTime.makeUnsafe(
@@ -3185,6 +3202,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.instanceOf(staleAutoSettle, Orchestrator.OrchestratorDispatchError);
       yield* orchestrator.dispatch({
         type: "thread.auto-settle",
+        settledReason: "inactivity",
         commandId: CommandId.make("runtime-layer-lifecycle-auto-settle"),
         threadId,
         snapshotAt: preAutoProjection.thread.updatedAt,
@@ -3202,6 +3220,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const overriddenAutoSettle = yield* orchestrator
         .dispatch({
           type: "thread.auto-settle",
+          settledReason: "inactivity",
           commandId: CommandId.make("runtime-layer-lifecycle-auto-settle-overridden"),
           threadId,
           snapshotAt: postUnsettleProjection.thread.updatedAt,
@@ -3641,7 +3660,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       yield* orchestrator.dispatch({
         ...(mode === "manual"
           ? { type: "thread.settle" as const }
-          : { type: "thread.auto-settle" as const, snapshotAt: before.updatedAt }),
+          : {
+              type: "thread.auto-settle" as const,
+              snapshotAt: before.updatedAt,
+              settledReason: "inactivity" as const,
+            }),
         commandId: CommandId.make(`pr-watch-settle-${mode}`),
         threadId,
       });
@@ -8971,6 +8994,39 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         ["runtime-layer-queued-edit-attachment"],
         "an edit without attachments must leave the stored attachments untouched",
       );
+      const provenanceOf = (projection: typeof afterTextOnlyEdit) => {
+        const message = projection.messages.find((entry) => entry.id === queuedRun.userMessageId);
+        return [message?.createdBy, message?.creationSource];
+      };
+      assert.deepEqual(provenanceOf(afterTextOnlyEdit), ["user", "web"]);
+
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("runtime-layer-queued-edit-agent"),
+        threadId,
+        runId: queuedRun.id,
+        text: "An agent rewrote this.",
+        editedBy: { createdBy: "agent", creationSource: "mcp" },
+      });
+      assert.deepEqual(
+        provenanceOf(yield* orchestrator.getThreadProjection(threadId)),
+        ["agent", "mcp"],
+        "an agent's words must not keep the person's provenance",
+      );
+
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("runtime-layer-queued-edit-person-again"),
+        threadId,
+        runId: queuedRun.id,
+        text: "The person rewrote it back.",
+        editedBy: { createdBy: "user", creationSource: "mobile" },
+      });
+      assert.deepEqual(
+        provenanceOf(yield* orchestrator.getThreadProjection(threadId)),
+        ["user", "mobile"],
+        "a person's rewrite makes the words theirs again",
+      );
 
       const emptyEditError = yield* orchestrator
         .dispatch({
@@ -10725,7 +10781,9 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
               Layer.provide(
                 Layer.mergeAll(
                   CommandReceiptStore.layer,
-                  Layer.mock(AccountRouting)({}),
+                  Layer.mock(AccountRouting)({
+                    route: (input) => Effect.succeed({ selection: input.selection, move: null }),
+                  }),
                   ServerSettings.layerTest({
                     providerInstances: { [alternateInstanceId]: { driver, enabled: true } },
                   }),
@@ -12025,7 +12083,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
                 Layer.mock(AccountRouting)({
                   route: (input) =>
                     Effect.succeed(
-                      routeAutoAccount({
+                      autoRoute({
                         ...input,
                         settings,
                         providers,
@@ -12456,7 +12514,10 @@ const layerProductionBrowserAccessTest = RuntimeLayer.layerProduction.pipe(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(PreviewManager.PreviewManager)({ close: () => Effect.void }),
-      Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),
+      Layer.mock(TerminalManager.TerminalManager)({
+        close: () => Effect.void,
+        activeWorkspaces: Effect.succeed([]),
+      }),
     ),
   ),
   Layer.provide(

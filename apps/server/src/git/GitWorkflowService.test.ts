@@ -1,11 +1,7 @@
 import { assert, it } from "@effect/vitest";
-import {
-  GitCommandError,
-  ProjectId,
-  ThreadId,
-  VcsCheckoutBusyError,
-  VcsProcessTimeoutError,
-} from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { GitCommandError, VcsCheckoutBusyError } from "@t3tools/contracts/git";
+import { VcsProcessTimeoutError } from "@t3tools/contracts/vcs";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -44,7 +40,16 @@ const layerUnmergedWork = (
   GitWorkflowService.layer.pipe(
     Layer.provide(VcsDriverRegistry.layer),
     Layer.provide(
-      Layer.mock(GitManager.GitManager)({ branchPullRequest: () => Effect.sync(pullRequest) }),
+      Layer.unwrap(
+        GitVcsDriver.GitVcsDriver.pipe(
+          Effect.map((driver) =>
+            Layer.mock(GitManager.GitManager)({
+              branchPullRequest: () => Effect.sync(pullRequest),
+              createWorktree: driver.createWorktree,
+            }),
+          ),
+        ),
+      ),
     ),
     Layer.provide(layerActiveTurns()),
     Layer.provideMerge(GitVcsDriver.layer),
@@ -81,6 +86,155 @@ const unmergedWorkRepo = Effect.gen(function* () {
 });
 
 it.layer(NodeServices.layer)("GitWorkflowService", (it) => {
+  it.effect(
+    "finishes a released branch configuration after an interruption without replacing a live base",
+    () =>
+      Effect.gen(function* () {
+        const { cwd, root, git, driver, workflow } = yield* unmergedWorkRepo;
+        const { commitSha: start } = yield* driver.resolveCommit({ cwd, revision: "HEAD" });
+        const name = "release/1.2";
+        const ref = "refs/remotes/upstream/" + name;
+        const receiptHash = "a".repeat(64);
+        const recordedBase = { name, ref, receiptHash };
+        // Git created the ref and the first setting before the interrupted restore stopped.
+        yield* git(cwd, [
+          "update-ref",
+          "--create-reflog",
+          "-m",
+          "CodeShip restored released branch " + receiptHash,
+          "refs/heads/task",
+          start,
+          "",
+        ]);
+        yield* git(cwd, ["config", "branch.task.t3-merge-base", name]);
+        const restore = () =>
+          workflow.createWorktree(
+            { cwd, path: root + "/resumed", refName: "task" },
+            {
+              releasedBranch: {
+                previousHead: start,
+                baseRef: "main",
+                durableRefs: ["refs/heads/main"],
+                recordedBase,
+              },
+            },
+          );
+        yield* restore();
+        assert.equal(yield* driver.readConfigValue(cwd, "branch.task.t3-merge-base-ref"), ref);
+        yield* git(cwd, ["worktree", "remove", root + "/resumed"]);
+        yield* git(cwd, ["config", "branch.task.t3-merge-base", "other"]);
+        yield* git(cwd, ["config", "--unset", "branch.task.t3-merge-base-ref"]);
+        yield* restore();
+        assert.equal(yield* driver.readConfigValue(cwd, "branch.task.t3-merge-base"), "other");
+        assert.isNull(yield* driver.readConfigValue(cwd, "branch.task.t3-merge-base-ref"));
+      }).pipe(Effect.scoped, Effect.provide(layerUnmergedWork())),
+  );
+  it.effect(
+    "restores released branches at a fresh base, retries interrupted restores consistently, and keeps moved or unpreserved tips",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { cwd, root, git, change, driver, workflow } = yield* unmergedWorkRepo;
+        const head = (dir: string, revision = "HEAD") =>
+          driver
+            .resolveCommit({ cwd: dir, revision })
+            .pipe(Effect.map((commit) => commit.commitSha));
+        const initial = yield* head(cwd);
+        yield* git(cwd, ["switch", "-c", "task"]);
+        yield* change("delivered");
+        const delivered = yield* head(cwd);
+        yield* git(cwd, ["update-ref", "refs/archive/delivered", delivered]);
+        yield* git(cwd, ["switch", "main"]);
+        yield* change("new-main");
+        const main = yield* head(cwd);
+        const checkout = `${root}/resumed`;
+        const restore = (
+          previousHead: string,
+          create = false,
+          recordedBase?: GitWorkflowService.ReleasedBranch["recordedBase"],
+        ) =>
+          workflow.createWorktree(
+            {
+              cwd,
+              path: checkout,
+              refName: create ? "main" : "task",
+              ...(create ? { newRefName: "task" } : {}),
+            },
+            {
+              releasedBranch: {
+                previousHead,
+                baseRef: "main",
+                durableRefs: ["refs/heads/main", "refs/archive/delivered"],
+                ...(recordedBase ? { recordedBase } : {}),
+              },
+            },
+          );
+
+        yield* restore(delivered);
+        assert.equal(yield* head(checkout), main);
+        yield* git(cwd, ["worktree", "remove", checkout]);
+        yield* git(cwd, ["branch", "-D", "task"]);
+        yield* restore(delivered, true);
+        assert.equal(yield* head(checkout), main);
+        yield* git(cwd, ["worktree", "remove", checkout]);
+        yield* git(cwd, ["branch", "-D", "task"]);
+
+        // An interrupted deleted-branch restore creates the ref at base and lands on base on retry.
+        const recordedBase = {
+          name: "release/1.2",
+          ref: "refs/remotes/upstream/release/1.2",
+          receiptHash: "b".repeat(64),
+        };
+        yield* fs.writeFileString(checkout, "interrupted");
+        yield* Effect.flip(restore(delivered, true, recordedBase));
+        yield* fs.remove(checkout);
+        yield* git(cwd, ["config", "--unset", "branch.task.t3-merge-base-ref"]);
+        yield* restore(delivered, false, recordedBase);
+        assert.equal(yield* head(checkout), main);
+        assert.equal(
+          yield* driver.readConfigValue(cwd, "branch.task.t3-merge-base"),
+          "release/1.2",
+        );
+        assert.equal(
+          yield* driver.readConfigValue(cwd, "branch.task.t3-merge-base-ref"),
+          "refs/remotes/upstream/release/1.2",
+        );
+        yield* git(cwd, ["worktree", "remove", checkout]);
+
+        yield* git(cwd, ["branch", "-f", "task", initial]);
+        yield* restore(delivered);
+        assert.equal(yield* head(checkout), initial);
+        yield* git(cwd, ["worktree", "remove", checkout]);
+        yield* restore(initial);
+        assert.equal(yield* head(checkout), main);
+        yield* git(cwd, ["worktree", "remove", checkout]);
+        yield* git(cwd, ["branch", "-D", "task"]);
+        yield* restore(initial, true);
+        assert.equal(yield* head(checkout), main);
+        yield* git(cwd, ["worktree", "remove", checkout]);
+        yield* git(cwd, ["branch", "-D", "task"]);
+
+        yield* git(cwd, ["update-ref", "-d", "refs/archive/delivered"]);
+        yield* git(cwd, ["update-ref", "refs/archive/delivered/other", delivered]);
+        const error = yield* Effect.flip(restore(delivered, true));
+        assert.include(error.detail, "durable ref");
+        assert.isFalse(yield* workflow.hasCommit({ cwd, refName: "refs/heads/task" }));
+
+        // Existing branch refuses when info/grafts is present so ancestry cannot be forged.
+        yield* git(cwd, ["branch", "task", delivered]);
+        const graftsPath = (yield* git(cwd, [
+          "rev-parse",
+          "--path-format=absolute",
+          "--git-path",
+          "info/grafts",
+        ])).stdout.trim();
+        yield* fs.writeFileString(graftsPath, `${delivered} ${main}\n`);
+        const graftsError = yield* Effect.flip(restore(delivered));
+        assert.include(graftsError.detail, "free of grafts");
+        yield* fs.remove(graftsPath);
+      }).pipe(Effect.scoped, Effect.provide(layerUnmergedWork())),
+  );
+
   it.effect("finds a name among the refs of every namespace", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

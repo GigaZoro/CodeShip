@@ -1,16 +1,14 @@
-import type {
-  ThreadId,
-  WorktreeSetupSnapshot,
-  WorktreeSetupStage,
-  WorktreeSetupStageId,
-  WorktreeSetupStageStatus,
-} from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
+  type WorktreeSetupSnapshot,
+  type WorktreeSetupStage,
+  type WorktreeSetupStageId,
+  type WorktreeSetupStageStatus,
   WORKTREE_SETUP_DETAIL_MAX_LENGTH,
   WORKTREE_SETUP_ERROR_MAX_LENGTH,
   WORKTREE_SETUP_STAGE_ORDER,
   WORKTREE_SETUP_TAIL_LINE_MAX_LENGTH,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/worktreeSetup";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -20,6 +18,10 @@ import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import type {
+  ProjectSetupScriptRunner,
+  ProjectSetupScriptRunnerInput,
+} from "./ProjectSetupScriptRunner.ts";
 
 export class WorktreeSetupTracker extends Context.Service<
   WorktreeSetupTracker,
@@ -335,3 +337,49 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(WorktreeSetupTracker, make);
+
+export const runTrackedSetupScript = Effect.fn("WorktreeSetupTracker.runScript")(function* (
+  tracker: WorktreeSetupTracker["Service"],
+  runner: ProjectSetupScriptRunner["Service"],
+  input: ProjectSetupScriptRunnerInput & { readonly threadId: ThreadId },
+  observe: boolean,
+) {
+  const { threadId } = input;
+  yield* tracker.stageStatus(threadId, "setup-script", "running");
+  const setup = yield* runner.runForThread({
+    ...input,
+    ...(observe
+      ? {
+          observeCompletion: {
+            onOutputLine: (line) => tracker.appendTail(threadId, "setup-script", line),
+          },
+        }
+      : {}),
+  });
+  if (setup.status !== "started") {
+    yield* tracker.stageStatus(threadId, "setup-script", "skipped");
+    return null;
+  }
+  yield* tracker.update(threadId, (snapshot) => ({
+    ...snapshot,
+    setupScript: {
+      name: setup.scriptName,
+      command: setup.scriptCommand,
+      terminalId: setup.terminalId,
+    },
+  }));
+  if (!setup.completion) yield* tracker.stageStatus(threadId, "setup-script", "done");
+  return {
+    ...setup,
+    completion: setup.completion?.pipe(
+      Effect.tap(({ exitCode }) =>
+        tracker.stageStatus(
+          threadId,
+          "setup-script",
+          exitCode === 0 ? "done" : "failed",
+          `exited with ${exitCode ?? "no exit code"}`,
+        ),
+      ),
+    ),
+  };
+});

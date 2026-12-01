@@ -1,18 +1,17 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
-  DEFAULT_SERVER_SETTINGS,
   EventId,
   MessageId,
-  type OrchestrationV2ThreadProjection,
   NodeId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
   RunId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -235,7 +234,9 @@ describe("IdleCompactionService", () => {
             updatedAt: at(),
           };
           let historyReads = 0;
-          let dispatches = 0;
+          const dispatched: Array<
+            Parameters<Orchestrator.OrchestratorV2["Service"]["dispatch"]>[0]
+          > = [];
           const done = yield* Deferred.make<void>();
           const tracer = Tracer.make({
             span(options) {
@@ -259,9 +260,9 @@ describe("IdleCompactionService", () => {
                 occurredAt: at(),
                 payload: data.runs[0]!,
               }),
-              dispatch: () =>
+              dispatch: (command) =>
                 Effect.sync(() => {
-                  dispatches++;
+                  dispatched.push(command);
                   return { sequence: 1, storedEvents: [] };
                 }),
             }),
@@ -303,7 +304,11 @@ describe("IdleCompactionService", () => {
             yield* Deferred.await(done);
           }).pipe(Effect.provide(dependencies), Effect.withTracer(tracer));
           expect(historyReads).toBe(test.reads);
-          expect(dispatches).toBe(test.reads);
+          expect(dispatched).toEqual(
+            Array.from({ length: test.reads }, () =>
+              expect.objectContaining({ demandSourceRunId: runId }),
+            ),
+          );
         }),
       );
     },

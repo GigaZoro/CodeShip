@@ -5,12 +5,12 @@ import * as NodeCrypto from "node:crypto";
 
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
+import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import {
-  type ManagedPolicyDocument,
   ScheduledTaskUpsertInput,
   ScheduledTaskWebhookDeliveryId,
-  SecretRequestError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/scheduledTask";
+import { SecretRequestError } from "@t3tools/contracts/secretRequest";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Crypto from "effect/Crypto";
@@ -37,8 +37,9 @@ import {
 } from "../cloud/updateDrain.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
-import { layerSharedTaskDependencies } from "./sharedTaskTestLayers.ts";
+import { HERE_ENVIRONMENT_ID, layerSharedTaskDependencies } from "./sharedTaskTestLayers.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -156,8 +157,8 @@ it.effect.each(["local", "link"] as const)(
             const readHold = Queue.size(launches);
             const drain = yield* (
               kind === "local"
-                ? whileDraining(readHold)
-                : Effect.scoped(drainUntilClosed.pipe(Effect.andThen(readHold)))
+                ? whileDraining(readHold, "automatic")
+                : Effect.scoped(drainUntilClosed("automatic").pipe(Effect.andThen(readHold)))
             ).pipe(Effect.forkChild({ startImmediately: true }));
             assert.isFalse(yield* Effect.scoped(tryAdmitStart));
             yield* Deferred.succeed(release, undefined);
@@ -249,10 +250,14 @@ it.effect("persists immediate and coalesced webhooks across a draining restart",
             assert.equal(yield* Queue.size(launches), 0);
             assert.lengthOf(yield* sql`SELECT 1 FROM scheduled_task_webhook_pending`, 2);
           }),
+          "automatic",
         ),
       { sql, workers },
     ).pipe(
-      Effect.provideServiceEffect(UpdateDrain, SubscriptionRef.make({ holders: 0, admitting: 0 })),
+      Effect.provideServiceEffect(
+        UpdateDrain,
+        SubscriptionRef.make({ holders: 0, peopleHolders: 0, admitting: 0 }),
+      ),
     );
 
     const restartedWorkers = new Map<string, Effect.Effect<void>>();
@@ -474,9 +479,16 @@ it.effect("dispatches exactly the rendered prompt and logs the delivery", () =>
         /^Review this PR: <(webhook-data-[0-9a-f]{12})>https:\/\/github\.com\/org\/repo\/pull\/45<\/\1>\n\nText between <\1> and <\/\1> was copied from the webhook request\./;
       const frame = framed.exec(launched.initialMessage?.text ?? "")?.[1];
       assert.isDefined(frame);
+      const deliveryId = result._tag === "accepted" ? result.deliveryId : "";
+      assert.equal(launched.commandId, `scheduled-task:${task.id}:webhook:${deliveryId}`);
       assert.equal(
-        launched.commandId,
-        `scheduled-task:${task.id}:webhook:${result._tag === "accepted" ? result.deliveryId : ""}`,
+        launched.initialMessage?.demandId,
+        originalDemandId(
+          "scheduled-task",
+          HERE_ENVIRONMENT_ID,
+          task.id,
+          `${task.id}:webhook:${deliveryId}`,
+        ),
       );
 
       const { deliveries } = yield* service.listWebhookDeliveries({

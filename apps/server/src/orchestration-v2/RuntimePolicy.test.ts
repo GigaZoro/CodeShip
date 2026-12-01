@@ -1,17 +1,15 @@
 import { assert, it } from "@effect/vitest";
-import {
-  GuestShareId,
-  type GuestShareAccess,
-  type ManagedPolicySummary,
-  type ModelSelection,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2ProviderCapabilities,
-  ProjectId,
-  ProviderInstanceId,
-  type RuntimeMode,
-  type ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
+import { GuestShareId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { GuestShareAccess } from "@t3tools/contracts/guestShare";
+import type { ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ProviderCapabilities,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -97,7 +95,8 @@ const providerInstanceFor = (instanceId: ProviderInstanceId) =>
         Effect.succeed({
           runtimePolicy: {
             enforcement: "native",
-            readOnlySandbox: instanceId !== cursorInstanceId,
+            readOnlySandbox: true,
+            ...(instanceId === cursorInstanceId ? {} : { readOnlyGuestAnalysis: true }),
           },
         } as OrchestrationV2ProviderCapabilities),
     } as Pick<ProviderInstance["orchestrationAdapter"], "getCapabilities">,
@@ -194,6 +193,7 @@ it.layer(layerTest)("RuntimePolicyV2", (it) => {
           approvalPolicy: resolved.approvalPolicy,
           sandboxPolicy: resolved.sandboxPolicy,
           maxRuntimeMode: resolved.maxRuntimeMode,
+          readOnlyGuestShare: resolved.readOnlyGuestShare,
         });
         const readOnlyPolicy = {
           runtimeMode: "approval-required",
@@ -201,6 +201,7 @@ it.layer(layerTest)("RuntimePolicyV2", (it) => {
           approvalPolicy: "never",
           sandboxPolicy: { type: "readOnly" },
           maxRuntimeMode: "approval-required",
+          readOnlyGuestShare: true,
         };
 
         assert.deepStrictEqual(readOnlyFields(yield* resolve("read-only")), readOnlyPolicy);
@@ -211,6 +212,7 @@ it.layer(layerTest)("RuntimePolicyV2", (it) => {
         const approve = yield* resolve("approve");
         assert.equal(approve.runtimeMode, "full-access");
         assert.equal(approve.interactionMode, "plan");
+        assert.isUndefined(approve.readOnlyGuestShare);
         const refused = yield* resolve("read-only", { instanceId: cursorInstanceId }).pipe(
           Effect.flip,
         );

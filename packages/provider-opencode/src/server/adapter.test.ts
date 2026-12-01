@@ -10,7 +10,6 @@ import {
   CheckpointId,
   NodeId,
   ProjectId,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -18,10 +17,13 @@ import {
   RunId,
   MessageId,
   ThreadId,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurn,
-  type ProviderOptionSelection,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ProviderOptionSelection } from "@t3tools/contracts/model";
+import type {
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurn,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { OpenCodeSettings } from "../settings.ts";
 import * as Effect from "effect/Effect";
 import * as Clock from "effect/Clock";
@@ -31,9 +33,13 @@ import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import { attachWindowsJob } from "@t3tools/shared/windowsJob";
+import { markWindowsJobSpawner } from "@t3tools/shared/windowsJobSpawner";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -3144,24 +3150,55 @@ it.live.each([true, false])("opens an authenticated OpenCode session (external=%
       Layer.provide(
         Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make((command) => {
-            assert.isTrue(ChildProcess.isStandardCommand(command));
-            if (!ChildProcess.isStandardCommand(command)) return Effect.die("Unexpected pipeline");
-            assert.include(command.args, "serve");
-            assert.equal(command.options.env?.OPENCODE_SERVER_PASSWORD, password);
-            managedStarts += 1;
-            return spawner.spawn(
-              ChildProcess.make(
-                process.execPath,
-                [
-                  "-e",
-                  `console.log("server listening on " + process.argv[1]); setInterval(() => {}, 1000)`,
-                  url,
-                ],
-                command.options,
-              ),
-            );
-          }),
+          markWindowsJobSpawner(
+            ChildProcessSpawner.make((command) => {
+              assert.isTrue(ChildProcess.isStandardCommand(command));
+              if (!ChildProcess.isStandardCommand(command))
+                return Effect.die("Unexpected pipeline");
+              if (command.command === "fake-job-host.exe") {
+                return Effect.succeed(
+                  ChildProcessSpawner.makeHandle({
+                    pid: ChildProcessSpawner.ProcessId(999_999_998),
+                    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                    isRunning: Effect.succeed(false),
+                    kill: () => Effect.void,
+                    unref: Effect.succeed(Effect.void),
+                    stdin: Sink.drain,
+                    stdout: Stream.empty,
+                    stderr: Stream.empty,
+                    all: Stream.empty,
+                    getInputFd: () => Sink.drain,
+                    getOutputFd: () => Stream.empty,
+                  }),
+                );
+              }
+              assert.include(command.args, "serve");
+              assert.equal(command.options.env?.OPENCODE_SERVER_PASSWORD, password);
+              managedStarts += 1;
+              return spawner
+                .spawn(
+                  ChildProcess.make(
+                    process.execPath,
+                    [
+                      "-e",
+                      `console.log("server listening on " + process.argv[1]); setInterval(() => {}, 1000)`,
+                      url,
+                    ],
+                    { ...command.options, shell: false },
+                  ),
+                )
+                .pipe(
+                  Effect.map((handle) => {
+                    attachWindowsJob(handle, {
+                      host: "fake-job-host.exe",
+                      name: "Global\\CodeShip.Job.opencode-test",
+                      child: { pid: handle.pid, created: "134396649968103675" },
+                    });
+                    return handle;
+                  }),
+                );
+            }),
+          ),
         ),
       ),
       Layer.provide(OpenCodeServerLedger.layerTest),
@@ -3194,6 +3231,7 @@ it.live.each([true, false])("opens an authenticated OpenCode session (external=%
     assert.equal(managedStarts, external ? 0 : 1);
   }).pipe(
     Effect.scoped,
+    Effect.provideService(SpawnExecutableResolution, () => undefined),
     Effect.provide([
       NodeServices.layer,
       TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),

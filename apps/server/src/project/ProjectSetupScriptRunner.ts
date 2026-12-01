@@ -1,4 +1,6 @@
-import { linkOriginIsFenced, ProjectId, type ProjectScript, ThreadId } from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { linkOriginIsFenced } from "@t3tools/contracts/orchestrationV2";
+import type { ProjectScript } from "@t3tools/contracts/project";
 import {
   buildProjectScript,
   nextProjectScriptId,
@@ -40,6 +42,7 @@ export interface ProjectSetupScriptRunnerResultStarted {
   readonly async: boolean;
   /** Null exit code means the terminal exited or closed before the sentinel. */
   readonly completion?: Effect.Effect<ProjectSetupScriptCompletion>;
+  readonly cancel?: Effect.Effect<void>;
 }
 
 export interface ProjectSetupScriptCompletion {
@@ -621,7 +624,14 @@ export const make = Effect.gen(function* () {
       terminalId,
       cwd,
       async: script.async !== false,
-      ...(completion ? { completion } : {}),
+      ...(completion
+        ? {
+            completion,
+            cancel: terminalManager
+              .close({ threadId: input.threadId, terminalId })
+              .pipe(Effect.ignore({ log: true })),
+          }
+        : {}),
     } as const;
   });
 

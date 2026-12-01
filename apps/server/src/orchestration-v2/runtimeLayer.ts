@@ -37,9 +37,9 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as AccountRouting from "./AccountRouting.ts";
+import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import * as ResetCreditRedemption from "./ResetCreditRedemption.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
-import * as FinalReview from "./FinalReview.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -374,6 +374,8 @@ const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.laye
   Layer.provide(
     Layer.mergeAll(
       layerEffectWorkerProvided,
+      // Startup recovery hands provider processes kept through a planned update to their runs.
+      layerProviderTurnStartServiceProvided,
       layerStores,
       layerEventSink,
       IdAllocator.layer,
@@ -454,17 +456,16 @@ export const layerProduction = Layer.mergeAll(
   MemoryAdmissionQueue.layer.pipe(
     Layer.provide(Layer.mergeAll(ProjectionStore.layer, layerOrchestratorProvided, layerEventSink)),
   ),
-  FinalReview.layer.pipe(
-    Layer.provide(Layer.mergeAll(layerThreadManagementProvided, layerOrchestratorProvided)),
-  ),
   layerProviderContinuationWorkerProvided,
   layerAgentSessionScannerProvided,
   layerAgentSessionImporterProvided,
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 ).pipe(
   Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),
+  Layer.provide(layerProjectSetupScriptRunner),
   // Outside ResourceCleanupService, which builds the memoized session manager first: it
   // reads ProjectService optionally, and without it project overrides fail closed.
+  Layer.provide(AutoQuotaRouting.layer),
   Layer.provide(layerProjectService),
   // ThreadManagementService reads it optionally; without it auto-account turns keep their account.
   Layer.provide(AccountRouting.layer.pipe(Layer.provide(ProjectionStore.layer))),

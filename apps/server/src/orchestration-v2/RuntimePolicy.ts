@@ -1,15 +1,13 @@
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { isReadOnlyGuestShare } from "@t3tools/contracts/guestShare";
+import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
-  isReadOnlyGuestShare,
-  isRuntimeModeAbove,
-  managedRuntimeModeCeilingMessage,
-  ModelSelection,
   OrchestrationV2AppThread,
   type OrchestrationV2Run,
-  ProjectId,
-  ProviderInstanceId,
-  RuntimeMode,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { isRuntimeModeAbove, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -55,7 +53,7 @@ export class RuntimePolicyAboveCeilingError extends Schema.TaggedError<RuntimePo
 
 export const isRuntimePolicyAboveCeilingError = Schema.is(RuntimePolicyAboveCeilingError);
 
-/** A read-only guest link is open, and the thread's provider cannot refuse changes without asking. */
+/** The selected provider cannot isolate this guest turn on the host. */
 export class RuntimePolicyReadOnlyUnsupportedError extends Schema.TaggedError<RuntimePolicyReadOnlyUnsupportedError>()(
   "RuntimePolicyReadOnlyUnsupportedError",
   {
@@ -64,7 +62,7 @@ export class RuntimePolicyReadOnlyUnsupportedError extends Schema.TaggedError<Ru
   },
 ) {
   override get message(): string {
-    return "This thread has a read-only guest link, and its provider cannot block file changes. Switch the thread to a provider such as Codex or Claude, or close the guest link.";
+    return "This turn requires read-only guest access. Use a Claude thread on a Mac that supports guest analysis.";
   }
 }
 
@@ -86,6 +84,11 @@ export const RuntimePolicyV2Override = Schema.Struct({
   reasoningEffort: Schema.optional(Schema.String),
 });
 export type RuntimePolicyV2Override = typeof RuntimePolicyV2Override.Type;
+
+export const isReadOnlyGuestRun = (
+  thread: Pick<OrchestrationV2AppThread, "guestShare">,
+  run?: Pick<OrchestrationV2Run, "readOnlyGuestShare">,
+): boolean => isReadOnlyGuestShare(thread.guestShare) || run?.readOnlyGuestShare === true;
 
 export interface RuntimePolicyV2Shape {
   readonly resolve: (input: {
@@ -169,6 +172,7 @@ export const layerEnforcingCeiling: Layer.Layer<
  * answer. The lowest ceiling keeps a provider mode the user picked from skipping the sandbox.
  */
 const readOnlyGuestPolicy = {
+  readOnlyGuestShare: true,
   runtimeMode: "approval-required",
   interactionMode: "default",
   approvalPolicy: "never",
@@ -194,8 +198,7 @@ export const layerFromProjectStore: Layer.Layer<
       resolve: Effect.fn("RuntimePolicyV2.resolve")(function* (input) {
         yield* refuseAboveCeiling(managedPolicy, input.thread);
         const instance = yield* providerInstances.getInstance(input.modelSelection.instanceId);
-        const readOnly =
-          isReadOnlyGuestShare(input.thread.guestShare) || input.run?.readOnlyGuestShare === true;
+        const readOnly = isReadOnlyGuestRun(input.thread, input.run);
         if (readOnly) {
           const capabilities =
             instance === undefined
@@ -210,7 +213,7 @@ export const layerFromProjectStore: Layer.Layer<
                       }),
                   ),
                 );
-          if (capabilities?.runtimePolicy.readOnlySandbox !== true) {
+          if (capabilities?.runtimePolicy.readOnlyGuestAnalysis !== true) {
             return yield* new RuntimePolicyReadOnlyUnsupportedError({
               threadId: input.thread.id,
               providerInstanceId: input.modelSelection.instanceId,

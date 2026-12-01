@@ -15,6 +15,7 @@ import * as Layer from "effect/Layer";
 
 import {
   claudeKeychainService,
+  claudeCredentialPayer,
   parseClaudeLoginExpiry,
   readClaudeLoginExpiry,
 } from "./claudeLoginExpiry.ts";
@@ -22,6 +23,18 @@ import {
 const REFRESH_EXPIRES_AT = Date.parse("2026-12-01T02:46:43.298Z");
 const login = (oauth: Record<string, unknown>) => JSON.stringify({ claudeAiOauth: oauth });
 const TOKEN = "sk-ant-oat01-do-not-leak";
+
+it("extracts the account and organization bound to the saved OAuth credential", () => {
+  const record = (accountUuid: string, organizationUuid: string) =>
+    claudeCredentialPayer(login({ accountUuid, organizationUuid, accessToken: TOKEN }));
+  const first = record("member-a", "org-a");
+  const switched = record("member-a", "org-b");
+  assert.equal(first.workspaceId, "org-a");
+  assert.equal(switched.workspaceId, "org-b");
+  assert.equal(first.accountKey, switched.accountKey);
+  assert.notEqual(first.accountKey, record("member-b", "org-a").accountKey);
+  assert.notInclude(JSON.stringify(first), TOKEN);
+});
 
 describe("claudeKeychainService", () => {
   // Matches the items Claude Code wrote on the maintainer's Mac.

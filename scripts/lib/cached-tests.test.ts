@@ -1,25 +1,47 @@
 // @effect-diagnostics nodeBuiltinImport:off - verifies native task caching in isolated subprocesses.
 import { describe, expect, it, vi } from "vite-plus/test";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
-import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 
 import {
   ARGUMENT_CHARACTERS,
   cachedTestTasks,
+  CHANGED_TEST_GROUP_SIZE,
   changedTestRequestEnv,
   changedTestRuntime,
   checkoutSearchPath,
+  countServerTestGroups,
+  darwinNativeProcessTests,
   gitEnvironment,
   gitPaths,
   installFingerprint,
+  knipReadsUntrackedIgnores,
   matchesTestPath,
+  MAX_SERVER_CHAINS,
   relativeTestPath,
+  serverTestChainCount,
 } from "./cached-tests.ts";
+import { readsCheckoutGit } from "./run-cached-test-group.ts";
+
+// Vite+'s fspy skips tracking paths under /dev (such as Linux /dev/shm), so nested `vp run --cache`
+// fixture workspaces must live outside /dev even when the outer test runner sets TMPDIR to /dev/shm.
+const tracedTempDir = (): string => {
+  const dir = NodeOS.tmpdir();
+  if (!isLinuxHost) return dir;
+  let resolved = dir;
+  try {
+    resolved = NodeFS.realpathSync(dir);
+  } catch {
+    // Keep dir as-is if realpath fails.
+  }
+  return resolved === "/dev" || resolved.startsWith("/dev/") ? "/tmp" : dir;
+};
 
 describe("cachedTestTasks", () => {
   it.each(["darwin", "linux", "win32"] as const)(
@@ -28,26 +50,50 @@ describe("cachedTestTasks", () => {
       const files = [
         "apps/server/src/cli/triage.test.ts",
         "apps/server/src/cli/update.test.ts",
+        "apps/server/src/commandRunner/CommandRunner.test.ts",
+        "apps/server/src/orchestration-v2/Adapters/ClaudeAgentSdkQueryRunner.test.ts",
         "apps/server/src/preview/PortScanner.test.ts",
         "apps/server/src/process/WorkerProcessSpawner.test.ts",
         "apps/server/src/project/ProjectSetupScriptRunner.test.ts",
+        "apps/server/src/server.test.ts",
+        "packages/provider-opencode/src/server/OpenCodeServerLedger.test.ts",
+        "packages/shared/src/processGroup.test.ts",
         "scripts/release-desktop-workflow.test.ts",
       ];
       const tasks = cachedTestTasks(JSON.stringify({ files, groupSize: 16 }), undefined, platform);
       const runs = tasks["test-cache"]!.dependsOn!.map((key) => tasks[key]!);
 
       expect(runs.filter(({ cache }) => cache === false)).toHaveLength(
-        platform === "darwin" ? 5 : 0,
+        platform === "darwin" ? 10 : platform === "linux" ? 1 : 0,
       );
       for (const file of files) {
         const run = runs.find(({ command }) => command.includes(NodePath.basename(file)));
         expect(run, file).toBeDefined();
         expect(run?.cache === false).toBe(
-          platform === "darwin" && !file.endsWith("update.test.ts"),
+          (platform === "darwin" && !file.endsWith("update.test.ts")) ||
+            (platform === "linux" && file.endsWith("processGroup.test.ts")),
         );
       }
     },
   );
+
+  it("runs every suite that releases a worktree outside macOS file tracking", async () => {
+    const root = NodePath.resolve(import.meta.dirname, "../..");
+    const tests = NodeChildProcess.execFileSync(
+      "git",
+      ["ls-files", "-z", "--", "*.test.ts", "*.test.tsx", "*.test.mjs", ":(exclude).repos"],
+      { cwd: root, encoding: "utf8" },
+    )
+      .split("\0")
+      .filter((file) => file !== "");
+    const releasing = [];
+    for (const file of tests) {
+      const source = await NodeFSP.readFile(NodePath.join(root, file), "utf8");
+      if (/\/(?:worktreeRelease|storageCleanup)\.ts["']/.test(source)) releasing.push(file);
+    }
+    expect(releasing).toContain("apps/server/src/storageCleanup.test.ts");
+    expect(releasing.filter((file) => !darwinNativeProcessTests.includes(file))).toEqual([]);
+  });
 
   it("matches Git and shard selections to the same package, file and cache exception", () => {
     const root = NodePath.resolve(import.meta.dirname, "../..");
@@ -66,6 +112,7 @@ describe("cachedTestTasks", () => {
         uncached: [relativeTestPath(root, file)],
       }),
       root,
+      "linux",
     );
     const fileTasks = Object.entries(tasks).filter(([name]) => name !== "test-cache");
     expect(fileTasks).toHaveLength(1);
@@ -105,10 +152,18 @@ describe("cachedTestTasks", () => {
       { length: 80 },
       (_, index) => `src/${String(index * 2).padStart(3, "0")}.test.ts`,
     );
-    for (const groupSize of [1, 8]) {
-      const first = cachedTestTasks(JSON.stringify({ files, groupSize }));
+    for (const groupSize of [1, CHANGED_TEST_GROUP_SIZE, 8]) {
+      const first = cachedTestTasks(JSON.stringify({ files, groupSize }), undefined, "linux");
+      const largest = Math.max(
+        ...Object.entries(first)
+          .filter(([key]) => key !== "test-cache")
+          .map(([, task]) => task.command.match(/'\.\/src\/[0-9]+\.test\.ts'/g)!.length),
+      );
+      expect(largest).toBeLessThanOrEqual(2 * groupSize);
       const second = cachedTestTasks(
         JSON.stringify({ files: [...files, "src/001.test.ts"], groupSize }),
+        undefined,
+        "linux",
       );
       const removed = Object.keys(first).filter((key) => !(key in second));
       const added = Object.keys(second).filter((key) => !(key in first));
@@ -117,11 +172,15 @@ describe("cachedTestTasks", () => {
       for (const key of Object.keys(first).filter((key) => key !== "test-cache" && key in second))
         expect(second[key]).toEqual(first[key]);
     }
+    // So check:changed's groups, bounded above, hold at most 8 files.
+    expect(2 * CHANGED_TEST_GROUP_SIZE).toBeLessThanOrEqual(8);
   });
 
   it("keeps shell metacharacters in filenames out of the command", () => {
     const tasks = cachedTestTasks(
       JSON.stringify({ files: ["src/a'$(touch injected).test.ts"], groupSize: 1 }),
+      undefined,
+      "linux",
     );
     const task = Object.entries(tasks).find(([key]) => key !== "test-cache")![1];
     expect(task.command).toContain(
@@ -136,15 +195,23 @@ describe("cachedTestTasks", () => {
       { files: ["src/a.test.ts"], groupSize: 0 },
       { files: ["fixture\\..\\example.test.ts"], groupSize: 1 },
     ]) {
-      expect(() => cachedTestTasks(JSON.stringify(request))).toThrow();
+      expect(() => cachedTestTasks(JSON.stringify(request), undefined, "linux")).toThrow();
     }
     expect(() =>
-      cachedTestTasks(JSON.stringify({ files: ["a\\b.test.ts"], groupSize: 1 })),
+      cachedTestTasks(
+        JSON.stringify({ files: ["a\\b.test.ts"], groupSize: 1 }),
+        undefined,
+        "linux",
+      ),
     ).toThrow("so rename it: a\\b.test.ts");
   });
 
   it("accepts spec files discovered by Vitest", () => {
-    const tasks = cachedTestTasks(JSON.stringify({ files: ["src/example.spec.ts"], groupSize: 1 }));
+    const tasks = cachedTestTasks(
+      JSON.stringify({ files: ["src/example.spec.ts"], groupSize: 1 }),
+      undefined,
+      "linux",
+    );
     expect(
       Object.values(tasks).some((task) =>
         task.command.endsWith(
@@ -160,7 +227,9 @@ describe("cachedTestTasks", () => {
       { length: 40 },
       (_, index) => `src/${directory}/${directory}/${directory}/${directory}/${index}.test.ts`,
     );
-    const tasks = Object.entries(cachedTestTasks(JSON.stringify({ files, groupSize: 1000 })));
+    const tasks = Object.entries(
+      cachedTestTasks(JSON.stringify({ files, groupSize: 1000 }), undefined, "linux"),
+    );
     const commands = tasks.filter(([key]) => key !== "test-cache").map(([, task]) => task.command);
     expect(commands.length).toBeGreaterThan(1);
     const listed = commands.map((command) => command.match(/'\.\/[^']*'/g) ?? []);
@@ -183,6 +252,7 @@ describe("cachedTestTasks", () => {
       const tasks = cachedTestTasks(
         JSON.stringify({ files: ["apps/mobile/modules/x/src/a.test.ts"], groupSize: 1 }),
         root,
+        "linux",
       );
       expect(Object.values(tasks).find((task) => task.cwd)).toMatchObject({
         cwd: "apps/mobile",
@@ -212,12 +282,12 @@ describe("cachedTestTasks", () => {
         );
         const files = ["pkg/a.test.ts"];
         expect(
-          Object.keys(cachedTestTasks(JSON.stringify({ files, groupSize: 1 }), root)),
+          Object.keys(cachedTestTasks(JSON.stringify({ files, groupSize: 1 }), root, "linux")),
         ).toHaveLength(2);
         const request = NodePath.join(root, "request.json");
         await NodeFSP.writeFile(request, JSON.stringify({ files, groupSize: 1 }));
         vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", request);
-        expect(() => cachedTestTasks(undefined, root)).toThrow(
+        expect(() => cachedTestTasks(undefined, root, "linux")).toThrow(
           `Unsupported test command in ${NodePath.join(root, "pkg")}: ${test}`,
         );
       } finally {
@@ -365,7 +435,8 @@ describe("cachedTestTasks", () => {
         "apps/web/b.test.ts",
       ];
       const raw = { files, groupSize: 1 };
-      const keys = cachedTestTasks(JSON.stringify(raw))["test-cache"]!.dependsOn!;
+      const keys = cachedTestTasks(JSON.stringify(raw), undefined, "linux")["test-cache"]!
+        .dependsOn!;
       const [first, completed, third, fourth, ...nonServer] = keys as [
         string,
         string,
@@ -379,11 +450,12 @@ describe("cachedTestTasks", () => {
         "runtime",
         3,
         NodePath.join(directory, "cache"),
+        "state",
         "head",
       );
       vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", env.T3_CHECK_CHANGED_TEST_REQUEST);
 
-      const tasks = cachedTestTasks(undefined);
+      const tasks = cachedTestTasks(undefined, undefined, "linux");
       expect(env.T3CODE_TEST_MAX_WORKERS).toBe("3");
       expect(tasks["test-cache"]!.dependsOn).toEqual([first, third, fourth, ...nonServer]);
       expect(tasks[completed]).toBeUndefined();
@@ -406,11 +478,33 @@ describe("cachedTestTasks", () => {
         for (const name of ["T3CODE_TEST_MAX_WORKERS", "TMP", "TEMP", "TMPDIR"]) {
           expect(task.cache && task.cache.env).not.toContain(name);
         }
+        const trackedEnv = task.cache ? task.cache.env : [];
+        expect(trackedEnv).toContain("PSModulePath");
+        const vpWildcardIndex = trackedEnv.indexOf("VP_*");
+        expect(vpWildcardIndex).toBeGreaterThanOrEqual(0);
+        for (const excluded of [
+          "!VP_RUN",
+          "!VP_PATH_INJECTED_TOOLS",
+          "!VP_CLI_BIN",
+          "!VP_RAW_SUBCOMMAND",
+          "!VP_USER_AGENT",
+          "!VP_PACKAGE_NAME",
+          "!VP_RUN_IPC_NAME",
+          "!VP_RUN_NODE_CLIENT_PATH",
+          "!VP_RUN_CONCURRENCY_LIMIT",
+          "!VP_TOOL_RECURSION",
+          "!VP_SHIM_TOOL",
+          "!VP_EMIT_MILESTONES",
+          "!VP_RESOLVING_CONFIG_METADATA",
+        ]) {
+          expect(trackedEnv.indexOf(excluded)).toBeGreaterThan(vpWildcardIndex);
+        }
       }
-      const ci = cachedTestTasks(JSON.stringify(raw));
+      const ci = cachedTestTasks(JSON.stringify(raw), undefined, "linux");
       for (const key of keys) {
         expect(ci[key]!.dependsOn).toBeUndefined();
         expect(ci[key]!.command).not.toContain("--allow-excluded");
+        expect(ci[key]!.cache && ci[key]!.cache.untrackedEnv).toEqual(["PSModulePath"]);
       }
     } finally {
       vi.unstubAllEnvs();
@@ -419,7 +513,327 @@ describe("cachedTestTasks", () => {
   });
 
   it("does not add tasks without an explicit request", () => {
-    expect(cachedTestTasks(undefined)).toEqual({});
+    expect(cachedTestTasks(undefined, undefined, "linux")).toEqual({});
+  });
+
+  it("caps server test chains between 1 and MAX_SERVER_CHAINS by slot budget", () => {
+    expect(MAX_SERVER_CHAINS).toBe(4);
+    expect([0, 1, 2, 3, 4, 5, 6, 7, 8, 12].map(serverTestChainCount)).toEqual([
+      1, 1, 1, 1, 2, 2, 3, 3, 4, 4,
+    ]);
+  });
+
+  it("splits apps/server groups across K independent serial chains without changing commands", async () => {
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-test-chains-"));
+    try {
+      const request = NodePath.join(directory, "request.json");
+      const files = Array.from({ length: 8 }, (_, index) => `apps/server/s${index}.test.ts`);
+      const loadFor = async (serverChains: unknown, completed?: Array<string>) => {
+        await NodeFSP.writeFile(
+          request,
+          JSON.stringify({
+            files,
+            groupSize: 1,
+            ...(serverChains !== undefined ? { serverChains } : {}),
+            ...(completed ? { completed } : {}),
+          }),
+        );
+        vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", request);
+        return cachedTestTasks(undefined, undefined, "linux");
+      };
+
+      const single = await loadFor(1);
+      const keys = single["test-cache"]!.dependsOn!;
+      expect(keys).toHaveLength(8);
+
+      for (const chains of [1, 2, 3, 4]) {
+        const tasks = await loadFor(chains);
+        const taskKeys = tasks["test-cache"]!.dependsOn!;
+        expect(taskKeys).toEqual(keys);
+
+        // Commands and cache definitions stay identical across chain counts so Vite+ cache keys do not shift.
+        for (const key of taskKeys) {
+          expect(tasks[key]!.command).toBe(single[key]!.command);
+          expect(tasks[key]!.cache).toEqual(single[key]!.cache);
+        }
+
+        // Partition into independent strictly serial chains: `chains` roots, every predecessor used at most once.
+        const roots = taskKeys.filter((key) => tasks[key]!.dependsOn === undefined);
+        expect(roots).toHaveLength(chains);
+        const seenPredecessors = new Set<string>();
+        for (const key of taskKeys) {
+          const deps = tasks[key]!.dependsOn;
+          if (!deps) continue;
+          expect(deps).toHaveLength(1);
+          expect(seenPredecessors.has(deps[0]!)).toBe(false);
+          seenPredecessors.add(deps[0]!);
+        }
+        // Trace each root forward to confirm every task belongs to one serial chain of balanced length.
+        const visited = new Set<string>();
+        const lengths: Array<number> = [];
+        for (const root of roots) {
+          let current: string | undefined = root;
+          let count = 0;
+          while (current !== undefined) {
+            expect(visited.has(current)).toBe(false);
+            visited.add(current);
+            count += 1;
+            const next = taskKeys.filter((key) => tasks[key]!.dependsOn?.[0] === current);
+            expect(next.length).toBeLessThanOrEqual(1);
+            current = next[0];
+          }
+          lengths.push(count);
+        }
+        expect(visited.size).toBe(keys.length);
+        expect(Math.max(...lengths) - Math.min(...lengths)).toBeLessThanOrEqual(1);
+      }
+
+      // Completed tasks are omitted before chaining so remaining tasks never depend on a skipped task.
+      const resumed = await loadFor(2, [keys[0]!, keys[3]!]);
+      const resumedKeys = resumed["test-cache"]!.dependsOn!;
+      expect(resumedKeys).toHaveLength(6);
+      for (const key of resumedKeys) {
+        const dep = resumed[key]!.dependsOn?.[0];
+        if (dep !== undefined) expect(resumedKeys).toContain(dep);
+      }
+
+      for (const invalid of [0, -1, 1.5, "2"]) {
+        await expect(loadFor(invalid)).rejects.toThrow("Invalid server test chain count");
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("balances uneven apps/server groups and uncached server files across chains and matches countServerTestGroups", async () => {
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-test-balance-"));
+    try {
+      const request = NodePath.join(directory, "request.json");
+      const serverFiles = Array.from({ length: 24 }, (_, index) => `apps/server/b${index}.test.ts`);
+      const uncachedFile = serverFiles[5]!;
+      const files = [...serverFiles, "apps/web/w1.test.ts", "apps/web/w2.test.ts"];
+      const groupSize = 4;
+
+      const expectedCount = countServerTestGroups(
+        { files, groupSize, uncached: [uncachedFile] },
+        undefined,
+        "linux",
+      );
+      expect(expectedCount).toBeGreaterThanOrEqual(4);
+      const repoRootWithTrailingSlash =
+        NodePath.resolve(import.meta.dirname, "../..") + NodePath.sep;
+      expect(
+        countServerTestGroups(
+          { files, groupSize, uncached: [uncachedFile] },
+          repoRootWithTrailingSlash,
+          "linux",
+        ),
+      ).toBe(expectedCount);
+      expect(
+        countServerTestGroups(
+          { files: ["apps/web/w1.test.ts"], groupSize, uncached: [] },
+          repoRootWithTrailingSlash,
+          "linux",
+        ),
+      ).toBe(0);
+      expect(
+        countServerTestGroups({ files: [], groupSize, uncached: [] }, undefined, "linux"),
+      ).toBe(0);
+
+      await NodeFSP.writeFile(
+        request,
+        JSON.stringify({
+          files,
+          groupSize,
+          uncached: [uncachedFile],
+          serverChains: 3,
+        }),
+      );
+      vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", request);
+      const tasks = cachedTestTasks(undefined, undefined, "linux");
+      const allKeys = tasks["test-cache"]!.dependsOn!;
+      const serverKeys = allKeys.filter((key) => tasks[key]!.cwd === "apps/server");
+      const webKeys = allKeys.filter((key) => tasks[key]!.cwd === "apps/web");
+
+      expect(serverKeys.length).toBe(
+        countServerTestGroups({ files, groupSize, uncached: [uncachedFile] }, undefined, "linux"),
+      );
+      expect(webKeys.length).toBeGreaterThanOrEqual(1);
+      for (const key of webKeys) expect(tasks[key]!.dependsOn).toBeUndefined();
+
+      // Verify groups actually have uneven file counts and include the uncached singleton group.
+      const filesInTask = (key: string) =>
+        (tasks[key]!.command.match(/'\.\/[^']+\.test\.ts'/g) ?? []).length;
+      const groupSizes = serverKeys.map(filesInTask);
+      expect(new Set(groupSizes).size).toBeGreaterThan(1);
+      const uncachedKey = serverKeys.find((key) => tasks[key]!.cache === false);
+      expect(uncachedKey).toBeDefined();
+      expect(filesInTask(uncachedKey!)).toBe(1);
+      expect(tasks[uncachedKey!]!.command).toContain("./b5.test.ts");
+
+      // Trace the 3 serial chains and verify load balancing by file count.
+      const roots = serverKeys.filter((key) => tasks[key]!.dependsOn === undefined);
+      expect(roots).toHaveLength(3);
+      const chainFileTotals: Array<number> = [];
+      const visited = new Set<string>();
+      for (const root of roots) {
+        let current: string | undefined = root;
+        let totalFiles = 0;
+        while (current !== undefined) {
+          expect(visited.has(current)).toBe(false);
+          visited.add(current);
+          totalFiles += filesInTask(current);
+          const next = serverKeys.filter((key) => tasks[key]!.dependsOn?.[0] === current);
+          expect(next.length).toBeLessThanOrEqual(1);
+          current = next[0];
+        }
+        chainFileTotals.push(totalFiles);
+      }
+      expect(visited.size).toBe(serverKeys.length);
+      expect(chainFileTotals.reduce((a, b) => a + b, 0)).toBe(serverFiles.length);
+
+      // Trailing-slash root must omit cwd for root-level tests (never emit cwd: "").
+      await NodeFSP.writeFile(
+        request,
+        JSON.stringify({
+          files: ["root.test.ts", "apps/server/b0.test.ts"],
+          groupSize,
+        }),
+      );
+      const trailingRootTasks = cachedTestTasks(undefined, repoRootWithTrailingSlash, "linux");
+      const trailingKeys = trailingRootTasks["test-cache"]!.dependsOn!;
+      const rootTask = trailingKeys
+        .map((key) => trailingRootTasks[key]!)
+        .find((task) => task.command.includes("./root.test.ts"));
+      expect(rootTask).toBeDefined();
+      expect("cwd" in rootTask!).toBe(false);
+      const serverTask = trailingKeys
+        .map((key) => trailingRootTasks[key]!)
+        .find((task) => task.command.includes("./b0.test.ts"));
+      expect(serverTask?.cwd).toBe("apps/server");
+      expect(Math.max(...chainFileTotals) - Math.min(...chainFileTotals)).toBeLessThanOrEqual(
+        Math.max(...groupSizes),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("schedules apps/server chains by duration-weighted LPT from shardWeights.json without changing commands or cache keys", async () => {
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-test-lpt-"));
+    try {
+      const serverDir = NodePath.join(directory, "apps", "server");
+      await NodeFSP.mkdir(NodePath.join(serverDir, "src", "testUtils"), { recursive: true });
+      await NodeFSP.writeFile(
+        NodePath.join(serverDir, "package.json"),
+        JSON.stringify({ name: "server", scripts: { test: "vp test run" } }),
+      );
+      const weights: Record<string, number> = {
+        "src/a-heavy.test.ts": 25,
+        "src/b-small.test.ts": 2,
+        "src/c-heavy.test.ts": 20,
+        "src/d-small.test.ts": 2,
+        "src/e-small.test.ts": 2,
+        "src/f-small.test.ts": 2,
+        "src/g-small.test.ts": 2,
+      };
+      // Include one unrecorded file to confirm fallback weight works alongside recorded weights.
+      const files = [
+        ...Object.keys(weights).map((file) => `apps/server/${file}`),
+        "apps/server/src/h-unrecorded.test.ts",
+      ];
+      const request = NodePath.join(directory, "request.json");
+      await NodeFSP.writeFile(
+        request,
+        JSON.stringify({
+          files,
+          groupSize: 1,
+          serverChains: 2,
+        }),
+      );
+      vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", request);
+
+      // Baseline without shardWeights.json: commands, keys, and cache configs must stay identical.
+      const unweighted = cachedTestTasks(undefined, directory, "linux");
+
+      await NodeFSP.writeFile(
+        NodePath.join(serverDir, "src", "testUtils", "shardWeights.json"),
+        JSON.stringify(weights),
+      );
+      const weighted = cachedTestTasks(undefined, directory, "linux");
+
+      const keys = weighted["test-cache"]!.dependsOn!;
+      expect(keys).toEqual(unweighted["test-cache"]!.dependsOn!);
+      for (const key of keys) {
+        expect(weighted[key]!.command).toBe(unweighted[key]!.command);
+        expect(weighted[key]!.cache).toEqual(unweighted[key]!.cache);
+      }
+
+      const fileOf = (key: string) => {
+        const match = weighted[key]!.command.match(/'\.\/([^']+\.test\.ts)'/);
+        if (match?.[1] === undefined) {
+          throw new Error(`Expected test file in command: ${weighted[key]!.command}`);
+        }
+        return match[1];
+      };
+      const weightOf = (file: string) => weights[file] ?? 0.6;
+
+      // Both heavy suites must start as roots on separate chains (file-count scheduling would put
+      // indices 0 and 2 — both heavy suites — on the same chain).
+      const roots = keys.filter((key) => weighted[key]!.dependsOn === undefined);
+      expect(roots).toHaveLength(2);
+      expect(roots.map(fileOf).toSorted()).toEqual(["src/a-heavy.test.ts", "src/c-heavy.test.ts"]);
+
+      const chainWeights: Array<number> = [];
+      const visited = new Set<string>();
+      for (const root of roots) {
+        let current: string | undefined = root;
+        let total = 0;
+        while (current !== undefined) {
+          expect(visited.has(current)).toBe(false);
+          visited.add(current);
+          total += weightOf(fileOf(current));
+          const next = keys.filter((key) => weighted[key]!.dependsOn?.[0] === current);
+          expect(next.length).toBeLessThanOrEqual(1);
+          current = next[0];
+        }
+        chainWeights.push(total);
+      }
+      expect(visited.size).toBe(keys.length);
+      // Optimal 2-way LPT split of [25, 20, 2, 2, 2, 2, 2, 0.6]: 27.6s vs 28.0s (spread 0.4s vs 21s naive).
+      expect(Math.max(...chainWeights)).toBeLessThanOrEqual(29);
+      expect(Math.max(...chainWeights) - Math.min(...chainWeights)).toBeLessThanOrEqual(2);
+
+      // Corrupt weights file degrades safely to default weights without throwing.
+      await NodeFSP.writeFile(
+        NodePath.join(serverDir, "src", "testUtils", "shardWeights.json"),
+        "{not-json",
+      );
+      const fallback = cachedTestTasks(undefined, directory, "linux");
+      expect(fallback["test-cache"]!.dependsOn!).toEqual(keys);
+    } finally {
+      vi.unstubAllEnvs();
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  // Vite+ 1.4's file tracker crashed MSYS programs, so groups once ran uncached on Windows;
+  // 1.8 fixed that, and "pushes to a local repository from a test group" guards it.
+  it("caches groups on Windows as on Linux", () => {
+    const raw = JSON.stringify({ files: ["a.test.ts", "b.test.ts"], groupSize: 1 });
+    const groups = (platform: NodeJS.Platform) =>
+      Object.entries(cachedTestTasks(raw, undefined, platform)).filter(
+        ([name]) => name !== "test-cache",
+      );
+    expect(groups("win32").length).toBeGreaterThan(0);
+    for (const platform of ["win32", "linux"] as const) {
+      for (const [, task] of groups(platform)) {
+        expect(task.cache && task.cache.input).toContainEqual({ auto: true });
+      }
+    }
+    expect(groups("win32").map(([name]) => name)).toEqual(groups("linux").map(([name]) => name));
   });
 
   // Each `vp run` boots Vitest per task, so every behaviour is its own test with its own time budget.
@@ -435,12 +849,13 @@ describe("cachedTestTasks", () => {
         ...args: Array<string>
       ) => NodeChildProcess.SpawnSyncReturns<string>;
       runGroup: (cwd: string, ...args: Array<string>) => NodeChildProcess.SpawnSyncReturns<string>;
+      readLastSummary: () => Promise<string>;
       hits: () => Promise<number>;
       git: (...args: Array<string>) => string;
     }) => Promise<void>,
   ) => {
     const directory = await NodeFSP.realpath(
-      await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-tests-")),
+      await NodeFSP.mkdtemp(NodePath.join(tracedTempDir(), "cached-tests-")),
     );
     const root = NodePath.resolve(import.meta.dirname, "../..");
     const write = (file: string, content: string) =>
@@ -475,7 +890,8 @@ describe("cachedTestTasks", () => {
           VITE_CACHE_PATH: NodePath.join(directory, "cache"),
           PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
         },
-        timeout: 30_000,
+        // Cap a single hung subprocess while giving loaded hosts headroom.
+        timeout: isWindowsHost ? 120_000 : 50_000,
       });
     const packageTest = (cwd: string, ...args: Array<string>) =>
       subprocess(NodePath.join(directory, cwd), [
@@ -518,9 +934,30 @@ describe("cachedTestTasks", () => {
         child.once("error", reject);
         child.once("close", resolve);
       });
+    const readLastSummary = async () => {
+      const cacheRoot = NodePath.join(directory, "cache");
+      const entries = await NodeFSP.readdir(cacheRoot, { withFileTypes: true });
+      const candidates: Array<{ file: string; mtimeMs: number }> = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const summaryPath = NodePath.join(cacheRoot, entry.name, "last-summary.json");
+        try {
+          const stat = await NodeFSP.stat(summaryPath);
+          candidates.push({ file: summaryPath, mtimeMs: stat.mtimeMs });
+        } catch {
+          // Ignore cache subdirectories without a run summary.
+        }
+      }
+      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      const latest = candidates[0];
+      if (!latest) {
+        throw new Error(`No last-summary.json found under ${cacheRoot}`);
+      }
+      return NodeFSP.readFile(latest.file, "utf8");
+    };
     const hits = async () => {
       const value: { tasks: Array<{ result: Record<string, unknown> }> } = JSON.parse(
-        await NodeFSP.readFile(NodePath.join(directory, "cache/v18/last-summary.json"), "utf8"),
+        await readLastSummary(),
       );
       return value.tasks.filter((task) => "CacheHit" in task.result).length;
     };
@@ -563,7 +1000,18 @@ describe("cachedTestTasks", () => {
       );
       await write("fixture.txt", "hello");
       git("init", "--quiet");
-      await body({ directory, runtimeEnv, write, run, cli, packageTest, runGroup, hits, git });
+      await body({
+        directory,
+        runtimeEnv,
+        write,
+        run,
+        cli,
+        packageTest,
+        runGroup,
+        readLastSummary,
+        hits,
+        git,
+      });
     } finally {
       await NodeFSP.rm(directory, { recursive: true, force: true });
     }
@@ -582,7 +1030,7 @@ describe("cachedTestTasks", () => {
     }));
 
   it("selects a path and applies its cache exception using the filesystem's case rules", () =>
-    withFixture(async ({ directory, write, cli }) => {
+    withFixture(async ({ directory, write, cli, readLastSummary }) => {
       await write(
         "Choice.test.ts",
         'import {test} from "vite-plus/test"; test("first spelling", () => {});',
@@ -602,10 +1050,7 @@ describe("cachedTestTasks", () => {
       const result = await cli("--uncached", selected, selected);
       expect(result.error).toBeUndefined();
       expect(result.status, result.stdout + result.stderr).toBe(0);
-      const summary = await NodeFSP.readFile(
-        NodePath.join(directory, "cache/v18/last-summary.json"),
-        "utf8",
-      );
+      const summary = await readLastSummary();
       const tasks = JSON.parse(summary).tasks as Array<{
         task_name: string;
         result: Record<string, unknown>;
@@ -934,36 +1379,44 @@ describe("cachedTestTasks", () => {
       },
     ));
 
-  it("loads the package config with the same runtime environment as vp test", () =>
-    withTestPackage(
-      "vp test run",
-      async ({ directory, runtimeEnv, write, packageTest, cli, hits }) => {
-        await write(
-          "pkg/vite.config.ts",
-          `import {writeFileSync} from "node:fs";
+  const runtimeConfigSource = `import {writeFileSync} from "node:fs";
         const {JS_RUNTIME_NAME, JS_RUNTIME_VERSION, NODE_PACKAGE_MANAGER} = process.env;
         writeFileSync("runtime.json", JSON.stringify([JS_RUNTIME_NAME, JS_RUNTIME_VERSION, NODE_PACKAGE_MANAGER]));
         const ready = NODE_PACKAGE_MANAGER !== undefined && process.env.TEST === "true" && process.env.VITEST === "true" && process.env.NODE_ENV === "test";
-        export default {test:{include:ready ? ["*.test.ts"] : []}};`,
-        );
+        export default {test:{include:ready ? ["*.test.ts"] : []}};`;
+
+  it("loads the package config with the same runtime environment as vp test", () =>
+    withTestPackage("vp test run", async ({ directory, write, packageTest, cli }) => {
+      await write("pkg/vite.config.ts", runtimeConfigSource);
+      await write("pkg/Selected.test.ts", recordExecution);
+      const runtimeFile = NodePath.join(directory, "pkg/runtime.json");
+      const ordinary = packageTest("pkg", "Selected.test.ts");
+      expect(ordinary.status, ordinary.stdout + ordinary.stderr).toBe(0);
+      const runtime = JSON.parse(await NodeFSP.readFile(runtimeFile, "utf8"));
+      expect(runtime).toEqual(["node", expect.stringMatching(/^\d+\./), "vite-plus"]);
+      await NodeFSP.unlink(runtimeFile);
+      await NodeFSP.unlink(NodePath.join(directory, "pkg/Selected.test.ts.ran"));
+      const result = await cli("pkg/Selected.test.ts");
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(JSON.parse(await NodeFSP.readFile(runtimeFile, "utf8"))).toEqual(runtime);
+      expect(await executionReceipt(directory, "Selected.test.ts")).toBe("ran");
+      const shardReport = NodePath.join(directory, "shard-report.json");
+      const shard = await cli("--shard", "1/1", "pkg", "--report", shardReport);
+      expect(shard.status, shard.stdout + shard.stderr).toBe(0);
+      expect(JSON.parse(await NodeFSP.readFile(shardReport, "utf8")).files).toEqual([
+        "pkg/Selected.test.ts",
+      ]);
+    }));
+
+  it("passes overridden runtime environment variables into package config loading", () =>
+    withTestPackage(
+      "vp test run",
+      async ({ directory, runtimeEnv, write, packageTest, cli, hits }) => {
+        await write("pkg/vite.config.ts", runtimeConfigSource);
         await write("pkg/Selected.test.ts", recordExecution);
         const runtimeFile = NodePath.join(directory, "pkg/runtime.json");
-        const ordinary = packageTest("pkg", "Selected.test.ts");
-        expect(ordinary.status, ordinary.stdout + ordinary.stderr).toBe(0);
-        const runtime = JSON.parse(await NodeFSP.readFile(runtimeFile, "utf8"));
-        expect(runtime).toEqual(["node", expect.stringMatching(/^\d+\./), "vite-plus"]);
-        await NodeFSP.unlink(runtimeFile);
-        await NodeFSP.unlink(NodePath.join(directory, "pkg/Selected.test.ts.ran"));
-        const result = await cli("pkg/Selected.test.ts");
-        expect(result.status, result.stdout + result.stderr).toBe(0);
-        expect(JSON.parse(await NodeFSP.readFile(runtimeFile, "utf8"))).toEqual(runtime);
-        expect(await executionReceipt(directory, "Selected.test.ts")).toBe("ran");
-        const shardReport = NodePath.join(directory, "shard-report.json");
-        const shard = await cli("--shard", "1/1", "pkg", "--report", shardReport);
-        expect(shard.status, shard.stdout + shard.stderr).toBe(0);
-        expect(JSON.parse(await NodeFSP.readFile(shardReport, "utf8")).files).toEqual([
-          "pkg/Selected.test.ts",
-        ]);
+        const initial = await cli("pkg/Selected.test.ts");
+        expect(initial.status, initial.stdout + initial.stderr).toBe(0);
         runtimeEnv.JS_RUNTIME_NAME = "";
         runtimeEnv.JS_RUNTIME_VERSION = "custom version";
         runtimeEnv.NODE_PACKAGE_MANAGER = "custom manager";
@@ -1050,6 +1503,91 @@ describe("cachedTestTasks", () => {
       expect(await hits()).toBe(1);
     }));
 
+  it("reuses cached check:changed test groups when transient VP_* runner env vars change", () =>
+    withFixture(async ({ directory, hits }) => {
+      const root = NodePath.resolve(import.meta.dirname, "../..");
+      const request = NodePath.join(directory, "request.json");
+      await NodeFSP.writeFile(request, JSON.stringify({ files: ["b.test.ts"], groupSize: 1 }));
+      const baseEnv = changedTestRequestEnv(
+        request,
+        "runtime",
+        1,
+        NodePath.join(directory, "cache"),
+        "checkout-state",
+        "head-sha",
+        "install-fp",
+      );
+      const runWithVpEnv = (vpEnv: Record<string, string | undefined>) =>
+        new Promise<number | null>((resolve, reject) => {
+          const child = NodeChildProcess.spawn(
+            process.execPath,
+            [NodePath.join(root, "node_modules/vite-plus/dist/bin.js"), "run", "test-cache"],
+            {
+              cwd: directory,
+              env: {
+                ...process.env,
+                ...baseEnv,
+                ...vpEnv,
+                NODE_OPTIONS: "",
+                VP_REMOTE_CACHE: "off",
+                PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
+              },
+              stdio: "ignore",
+            },
+          );
+          child.once("error", reject);
+          child.once("close", resolve);
+        });
+
+      expect(
+        await runWithVpEnv({
+          VP_RUN: undefined,
+          VP_PATH_INJECTED_TOOLS: "node,npm,npx",
+          VP_CLI_BIN: "/first/bin/vp",
+          VP_RAW_SUBCOMMAND: "run",
+          VP_USER_AGENT: "vp/1.8.0",
+          VP_PACKAGE_NAME: "@t3tools/monorepo",
+          VP_RUN_IPC_NAME: undefined,
+          VP_RUN_NODE_CLIENT_PATH: undefined,
+          VP_CUSTOM_TRACKED_FLAG: "alpha",
+        }),
+      ).toBe(0);
+      expect(await hits()).toBe(0);
+
+      // Switching from direct node (VP_RUN unset) to vp run (VP_RUN="1") and changing other
+      // excluded Vite+ runner metadata must still hit the cached test group.
+      expect(
+        await runWithVpEnv({
+          VP_RUN: "1",
+          VP_PATH_INJECTED_TOOLS: "node,pnpm,pnpx",
+          VP_CLI_BIN: "/second/bin/vp",
+          VP_RAW_SUBCOMMAND: "exec",
+          VP_USER_AGENT: undefined,
+          VP_PACKAGE_NAME: undefined,
+          VP_RUN_IPC_NAME: "ipc-session-2",
+          VP_RUN_NODE_CLIENT_PATH: "/second/client.js",
+          VP_CUSTOM_TRACKED_FLAG: "alpha",
+        }),
+      ).toBe(0);
+      expect(await hits()).toBe(1);
+
+      // Non-excluded VP_* variables remain part of the cache key and must miss when changed.
+      expect(
+        await runWithVpEnv({
+          VP_RUN: "1",
+          VP_PATH_INJECTED_TOOLS: "node,pnpm,pnpx",
+          VP_CLI_BIN: "/second/bin/vp",
+          VP_RAW_SUBCOMMAND: "exec",
+          VP_USER_AGENT: undefined,
+          VP_PACKAGE_NAME: undefined,
+          VP_RUN_IPC_NAME: "ipc-session-2",
+          VP_RUN_NODE_CLIENT_PATH: "/second/client.js",
+          VP_CUSTOM_TRACKED_FLAG: "beta",
+        }),
+      ).toBe(0);
+      expect(await hits()).toBe(0);
+    }));
+
   it("never caches failures", () =>
     withFixture(async ({ write, run, hits }) => {
       expect(await run()).toBe(0);
@@ -1070,4 +1608,485 @@ describe("cachedTestTasks", () => {
       expect(await run(undefined, ["b.test.ts"])).toBe(0);
       expect(await NodeFSP.readFile(NodePath.join(directory, "report.json"), "utf8")).toBe("{}");
     }));
+
+  // Git runs `git-receive-pack` for a local remote through sh, which is an MSYS program on Windows.
+  it("pushes to a local repository from a test group", () =>
+    withFixture(async ({ write, run, readLastSummary, hits }) => {
+      await write(
+        "push.test.ts",
+        `import {test,expect} from "vite-plus/test"; import {execFileSync} from "node:child_process"; import {mkdtempSync,rmSync} from "node:fs"; import {tmpdir} from "node:os"; import {join} from "node:path";
+test("push", () => {
+  const remote = mkdtempSync(join(tmpdir(), "cached-tests-remote-"));
+  const repo = mkdtempSync(join(tmpdir(), "cached-tests-repo-"));
+  try {
+    const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], {cwd, encoding: "utf8", stdio: "pipe"});
+    git(remote, "init", "--bare", "--quiet");
+    git(repo, "init", "--quiet", "--initial-branch=main");
+    git(repo, "commit", "--allow-empty", "--quiet", "-m", "initial");
+    git(repo, "push", "--quiet", remote, "main");
+    expect(git(remote, "rev-parse", "main")).toBe(git(repo, "rev-parse", "main"));
+  } finally {
+    rmSync(remote, {recursive: true, force: true});
+    rmSync(repo, {recursive: true, force: true});
+  }
+});`,
+      );
+      expect(await run(["push.test.ts"])).toBe(0);
+      const summary: { tasks: Array<{ task_name: string; result: unknown }> } = JSON.parse(
+        await readLastSummary(),
+      );
+      expect(summary.tasks.filter((task) => task.task_name.includes("test-cache:"))).toHaveLength(
+        1,
+      );
+      // A replay shows the group ran cached, so the push ran under Vite+'s file tracker.
+      expect(await run(["push.test.ts"])).toBe(0);
+      expect(await hits()).toBe(1);
+    }));
+});
+
+// Each row is one Git process's trace2 perf events, with `checkout` this checkout and `other` a
+// folder outside it.
+describe("readsCheckoutGit", () => {
+  const quotePerf = (word: string) =>
+    /^[A-Za-z0-9+,\-./:=@^_]+$/.test(word)
+      ? word
+      : `'${word.replaceAll("'", "'\\''").replaceAll("!", "'\\!'")}'`;
+  const perf = (event: string, payload: string, full = false) =>
+    `${full ? "21:03:24.371788 common-init.c:78             | " : ""}d0 | main                     | ${event.padEnd(12)} |     |           |           |              | ${payload}`;
+  const start = (...argv: Array<string>) => perf("start", argv.map(quotePerf).join(" "));
+  const repo = (worktree: string) => perf("def_repo", `worktree:${quotePerf(worktree)}`);
+  const param = (name: string, value: string) => perf("def_param", `${name}:${value}`);
+
+  it.each<
+    [
+      string,
+      boolean,
+      (checkout: string, other: string) => Array<string>,
+      ((
+        checkout: string,
+        other: string,
+      ) => {
+        checkoutPaths?: Array<string>;
+        cwd?: string;
+        platform?: NodeJS.Platform;
+        eol?: string;
+      })?,
+    ]
+  >([
+    ["upload-pack serving the checkout", true, (checkout) => [start("git-upload-pack", checkout)]],
+    [
+      "upload-pack in a linked worktree's git dir",
+      true,
+      (checkout) => [repo(NodePath.join(checkout, ".git", "worktrees", "linked"))],
+    ],
+    [
+      "upload-pack with an unnormalized path through a deleted temp cwd",
+      true,
+      (checkout, other) => [
+        start("git-upload-pack", `${other}/deleted/../../${NodePath.basename(checkout)}/.git`),
+      ],
+    ],
+    [
+      "full (non-brief) trace2 perf lines with CRLF",
+      true,
+      (checkout) => [perf("start", `git-upload-pack ${quotePerf(checkout)}`, true)],
+      () => ({ eol: "\r\n" }),
+    ],
+    [
+      "--git-dir naming the checkout's git dir",
+      true,
+      (checkout, other) => [
+        start("git", `--git-dir=${NodePath.join(checkout, ".git")}`, "log"),
+        repo(other),
+      ],
+    ],
+    [
+      "a relative GIT_DIR from another repository",
+      true,
+      (checkout, other) => [
+        start("git", "log"),
+        param("GIT_DIR", NodePath.relative(other, NodePath.join(checkout, ".git"))),
+        repo(other),
+      ],
+    ],
+    [
+      "--bare --git-dir=.git in a linked worktree",
+      true,
+      () => [start("git", "--bare", "--git-dir=.git", "rev-parse", "HEAD")],
+      (checkout, other) => ({
+        checkoutPaths: [
+          checkout,
+          NodePath.join(other, "common.git", "worktrees", "linked"),
+          NodePath.join(other, "common.git"),
+        ],
+        cwd: checkout,
+      }),
+    ],
+    [
+      "relative path from a package subdirectory inside the checkout",
+      true,
+      () => [start("git", "ls-remote", "../..")],
+      (checkout) => ({ cwd: NodePath.join(checkout, "apps", "server") }),
+    ],
+    [
+      "relative --git-dir from a package subdirectory inside the checkout",
+      true,
+      () => [start("git", "--bare", "--git-dir=../../.git", "rev-parse", "HEAD")],
+      (checkout) => ({ cwd: NodePath.join(checkout, "apps", "server") }),
+    ],
+    [
+      "relative path from an ancestor directory between cwd and checkout",
+      true,
+      () => [start("git", "ls-remote", "..")],
+      (checkout) => ({ cwd: NodePath.join(checkout, "apps", "server") }),
+    ],
+    [
+      "non-checkout relative args from a package subdirectory",
+      false,
+      () => [start("git", "hash-object", "src/a.ts")],
+      (checkout) => ({ cwd: NodePath.join(checkout, "apps", "server") }),
+    ],
+    [
+      "C-quoted GIT_ALTERNATE_OBJECT_DIRECTORIES with embedded delimiter pointing at the checkout",
+      true,
+      (checkout, other) => [
+        start("git", "rev-parse", "--git-dir"),
+        param(
+          "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+          `"${other.replaceAll("\\", "\\\\")}/a${NodePath.delimiter}b"${NodePath.delimiter}"${NodePath.join(checkout, ".git", "objects").replaceAll("\\", "\\\\")}"`,
+        ),
+        repo(other),
+      ],
+    ],
+    [
+      "C-quoted GIT_ALTERNATE_OBJECT_DIRECTORIES pointing only outside the checkout",
+      false,
+      (_, other) => [
+        start("git", "rev-parse", "--git-dir"),
+        param(
+          "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+          `"${other.replaceAll("\\", "\\\\")}/a${NodePath.delimiter}b"${NodePath.delimiter}"${other.replaceAll("\\", "\\\\")}/c\\040d"`,
+        ),
+        repo(other),
+      ],
+    ],
+    [
+      "malformed unclosed quote in GIT_ALTERNATE_OBJECT_DIRECTORIES",
+      true,
+      (_, other) => [
+        start("git", "rev-parse", "--git-dir"),
+        param("GIT_ALTERNATE_OBJECT_DIRECTORIES", `"${other}/unclosed`),
+        repo(other),
+      ],
+    ],
+    [
+      "Windows file:///C:/... URL pointing at the checkout",
+      true,
+      () => [start("git", "clone", "file:///C:/Work/Repo")],
+      () => ({
+        checkoutPaths: ["C:\\Work\\Repo", "C:\\Work\\Repo\\.git"],
+        cwd: "C:\\Other",
+        platform: "win32",
+      }),
+    ],
+    [
+      "Windows unnormalized forward-slash path with case differences",
+      true,
+      () => [start("git-upload-pack", "c:/work/deleted/../repo/.git")],
+      () => ({
+        checkoutPaths: ["C:\\Work\\Repo", "C:\\Work\\Repo\\.git"],
+        cwd: "C:\\Other",
+        platform: "win32",
+      }),
+    ],
+    [
+      "macOS case-insensitive path matching",
+      true,
+      () => [start("git-upload-pack", "/USERS/DEV/WORK/REPO")],
+      () => ({
+        checkoutPaths: ["/Users/dev/Work/Repo", "/Users/dev/Work/Repo/.git"],
+        cwd: "/Users/dev/Work/Repo",
+        platform: "darwin",
+      }),
+    ],
+    [
+      "bare repository GIT_DIR:. without def_repo (such as git push to a temp bare remote)",
+      false,
+      () => [start("git", "unpack-objects"), param("GIT_DIR", ".")],
+    ],
+    [
+      "relative GIT_DIR:.git without def_repo from a package subdirectory",
+      true,
+      () => [start("git", "rev-parse", "--git-dir"), param("GIT_DIR", "../../.git")],
+      (checkout) => ({
+        checkoutPaths: [checkout, NodePath.join(checkout, ".git")],
+        cwd: NodePath.join(checkout, "apps", "server"),
+      }),
+    ],
+    [
+      "multiline alias and exec events in another repository",
+      false,
+      (_, other) => [
+        perf("version", "2.56.1"),
+        perf("alias", "alias:myalias argv:[\x27echo hi\necho bye\x27]"),
+        perf("exec", "argv:[\x27echo a\nb\x27]"),
+        repo(other),
+      ],
+    ],
+    [
+      "relative arguments, multiline commit message, and multiline error in another repository",
+      false,
+      (_, other) => [
+        perf("version", "2.56.1"),
+        start("git", "commit", "-m", "title\n\nbody with 'quote' and !bang"),
+        repo(other),
+        perf("error", "....first line\n\nsecond line"),
+      ],
+    ],
+    [
+      "quoted def_repo path with spaces, quotes, and bang inside the checkout",
+      true,
+      (checkout) => [repo(NodePath.join(checkout, "sub 'with' !bang"))],
+    ],
+    ["an empty start argv", true, () => [perf("start", "")]],
+    ["a start line with an unclosed quote", true, () => [perf("start", "git 'unclosed")]],
+    ["a repository without worktree prefix", true, () => [perf("def_repo", "")]],
+    [
+      "a truncated line after version",
+      true,
+      () => [perf("version", "2.56.1"), "d0 | main | def_re"],
+    ],
+  ])("tells whether %s reads the checkout: %s", (_, expected, events, configure) => {
+    const root = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "trace-")));
+    try {
+      const checkout = NodePath.join(root, "checkout");
+      const other = NodePath.join(root, "other");
+      const traces = NodePath.join(root, "traces");
+      NodeFS.mkdirSync(traces);
+      const options = configure?.(checkout, other);
+      NodeFS.writeFileSync(
+        NodePath.join(traces, "process"),
+        events(checkout, other).join(options?.eol ?? "\n"),
+      );
+      expect(
+        readsCheckoutGit(
+          traces,
+          options?.checkoutPaths ?? [checkout, NodePath.join(checkout, ".git")],
+          {
+            cwd: options?.cwd,
+            platform: options?.platform,
+          },
+        ),
+      ).toBe(expected);
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("counts an unparseable, empty, or discarded trace file as a read", () => {
+    const traces = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "trace-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(traces, "process"), '{"event":"start","argv":[');
+      expect(readsCheckoutGit(traces, [NodePath.join(traces, "checkout")])).toBe(true);
+      NodeFS.writeFileSync(NodePath.join(traces, "process"), "");
+      expect(readsCheckoutGit(traces, [NodePath.join(traces, "checkout")])).toBe(true);
+      NodeFS.rmSync(NodePath.join(traces, "process"));
+      NodeFS.writeFileSync(
+        NodePath.join(traces, "git-trace2-discard"),
+        [perf("version", "2.56.1"), repo(NodePath.join(traces, "other"))].join("\n"),
+      );
+      expect(readsCheckoutGit(traces, [NodePath.join(traces, "checkout")])).toBe(true);
+    } finally {
+      NodeFS.rmSync(traces, { recursive: true, force: true });
+    }
+  });
+
+  it("detects a real git child via GIT_TRACE2_PERF even when GIT_TRACE2_EVENT is overwritten", () => {
+    const root = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "trace-")));
+    try {
+      const checkout = NodePath.join(root, "checkout");
+      const traces = NodePath.join(root, "traces");
+      const eventFile = NodePath.join(root, "event.jsonl");
+      NodeFS.mkdirSync(checkout);
+      NodeFS.mkdirSync(traces);
+      const baseEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")),
+      );
+      NodeChildProcess.execFileSync("git", ["init", "-q"], { cwd: checkout, env: baseEnv });
+      NodeChildProcess.execFileSync("git", ["rev-parse", "--git-dir"], {
+        cwd: checkout,
+        env: {
+          ...baseEnv,
+          GIT_TRACE2_PERF: traces,
+          GIT_TRACE2_PERF_BRIEF: "1",
+          GIT_TRACE2_EVENT: eventFile,
+        },
+      });
+      expect(readsCheckoutGit(traces, [checkout, NodePath.join(checkout, ".git")])).toBe(true);
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not flag a real git push to a temp bare remote as reading the checkout", () => {
+    const root = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "trace-")));
+    try {
+      const checkout = NodePath.join(root, "checkout");
+      const remote = NodePath.join(root, "origin.git");
+      const work = NodePath.join(root, "work");
+      const traces = NodePath.join(root, "traces");
+      NodeFS.mkdirSync(checkout);
+      NodeFS.mkdirSync(work);
+      NodeFS.mkdirSync(traces);
+      const baseEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")),
+      );
+      const runGit = (args: ReadonlyArray<string>, cwd: string, extraEnv?: NodeJS.ProcessEnv) =>
+        NodeChildProcess.execFileSync("git", [...args], {
+          cwd,
+          env: {
+            ...baseEnv,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+            ...extraEnv,
+          },
+        });
+      runGit(["init", "-q"], checkout);
+      runGit(["init", "-q", "--bare", remote], root);
+      runGit(["init", "-q", "-b", "main"], work);
+      NodeFS.writeFileSync(NodePath.join(work, "a.txt"), "hello\n");
+      runGit(["add", "a.txt"], work);
+      runGit(["commit", "-q", "-m", "init"], work);
+      runGit(["push", "-q", remote, "HEAD:refs/heads/main"], work, {
+        GIT_TRACE2_PERF: traces,
+        GIT_TRACE2_PERF_BRIEF: "1",
+        GIT_TRACE2_ENV_VARS:
+          "GIT_DIR,GIT_COMMON_DIR,GIT_WORK_TREE,GIT_OBJECT_DIRECTORY,GIT_ALTERNATE_OBJECT_DIRECTORIES,GIT_INDEX_FILE",
+        GIT_TRACE2_MAX_FILES: "0",
+      });
+      expect(
+        readsCheckoutGit(traces, [checkout, NodePath.join(checkout, ".git")], { cwd: checkout }),
+      ).toBe(false);
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("repositoryCheckTasks", () => {
+  it.each([
+    ["no .git, so knip reads the .gitignore files above it", {}, true],
+    ["an exclude file of comments", { ".git/info/exclude": "# git init\n" }, false],
+    ["an exclude pattern", { ".git/info/exclude": "# git init\nsrc/local.ts\n" }, true],
+    ["a worktree's .git file", { ".git": "gitdir: ../main/.git/worktrees/x\n" }, false],
+    [
+      "an exclude pattern a worktree's .git file leads to",
+      { ".git": "gitdir: gitdir\n", "gitdir/info/exclude": "src/local.ts\n" },
+      true,
+    ],
+    ["a .git file that names no gitdir", { ".git": "not a gitdir\n" }, true],
+    ["a gitdir it cannot read", { ".git": "gitdir: a\0b\n" }, true],
+  ] as const)("knip reads untracked ignores with %s", (_name, files, expected) => {
+    const directory = NodeFS.mkdtempSync(NodePath.join(tracedTempDir(), "knip-ignores-"));
+    try {
+      for (const [file, content] of Object.entries(files)) {
+        NodeFS.mkdirSync(NodePath.dirname(NodePath.join(directory, file)), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(directory, file), content);
+      }
+      expect(knipReadsUntrackedIgnores(directory)).toBe(expected);
+    } finally {
+      NodeFS.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("replays knip after a rebase over release notes and reruns it for every input that matters", () => {
+    const root = NodePath.resolve(import.meta.dirname, "../..");
+    const directory = NodeFS.realpathSync(
+      NodeFS.mkdtempSync(NodePath.join(tracedTempDir(), "repository-checks-")),
+    );
+    try {
+      const write = (file: string, content: string) => {
+        NodeFS.mkdirSync(NodePath.dirname(NodePath.join(directory, file)), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(directory, file), content);
+      };
+      const env = Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")),
+      );
+      Object.assign(env, { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" });
+      const git = (...args: Array<string>) =>
+        NodeChildProcess.execFileSync(
+          "git",
+          ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args],
+          { cwd: directory, env, stdio: "pipe" },
+        );
+      const knip = () =>
+        NodeChildProcess.spawnSync(
+          process.execPath,
+          [NodeURL.fileURLToPath(import.meta.resolve("vite-plus/bin")), "run", "knip:check:files"],
+          {
+            cwd: directory,
+            encoding: "utf8",
+            env: {
+              ...env,
+              NODE_OPTIONS: "",
+              VP_REMOTE_CACHE: "off",
+              VITE_CACHE_PATH: NodePath.join(directory, "cache"),
+              PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
+            },
+            timeout: 60_000,
+          },
+        );
+      write(".gitignore", "node_modules/\ncache/\n");
+      write("package.json", JSON.stringify({ name: "fixture", type: "module" }));
+      write("knip.json", JSON.stringify({ entry: ["src/index.ts"], project: ["src/**/*.ts"] }));
+      write(
+        "vite.config.mjs",
+        `import { repositoryCheckTasks } from ${JSON.stringify(
+          NodeURL.pathToFileURL(NodePath.join(import.meta.dirname, "cached-tests.ts")).href,
+        )};
+          const { "knip:check:files": files } = repositoryCheckTasks(${JSON.stringify(directory)});
+          export default { run: { tasks: { "knip:check:files": files } } };`,
+      );
+      write("src/index.ts", "export default 1;\n");
+      write("docs/release-notes.md", "## First\n");
+      write("docs/release-notes.d/2026-11-01-first.md", "## First fragment\n");
+      write("node_modules/.pnpm/lock.yaml", "lockfileVersion: '9.0'\n");
+      git("init", "-q");
+      git("add", ".");
+      git("commit", "-q", "-m", "fixture");
+
+      const first = knip();
+      expect(first.status, first.stdout + first.stderr).toBe(0);
+
+      write("docs/release-notes.md", "## Second\n\n## First\n");
+      write("docs/release-notes.d/2026-11-02-second.md", "## Second fragment\n");
+      git("add", "docs");
+      git("commit", "-q", "-m", "an unrelated commit on main");
+      const rebased = knip();
+      expect(rebased.status, rebased.stdout + rebased.stderr).toBe(0);
+      expect(rebased.stdout + rebased.stderr).toContain("cache hit");
+
+      write("node_modules/.pnpm/lock.yaml", "lockfileVersion: '9.0'\n\nsettings: {}\n");
+      const relinked = knip();
+      expect(relinked.status, relinked.stdout + relinked.stderr).toBe(0);
+      expect(relinked.stdout + relinked.stderr).toContain("cache miss");
+
+      write("src/unused.ts", "export const unused = 1;\n");
+      const added = knip();
+      expect(added.status, added.stdout + added.stderr).toBe(1);
+      expect(added.stdout).toContain("src/unused.ts");
+
+      write(".git/info/exclude", "src/unused.ts\n");
+      const excluded = knip();
+      expect(excluded.status, excluded.stdout + excluded.stderr).toBe(0);
+      write(".git/info/exclude", "# no patterns\n");
+      const included = knip();
+      expect(included.status, included.stdout + included.stderr).toBe(1);
+      expect(included.stdout).toContain("src/unused.ts");
+    } finally {
+      NodeFS.rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });

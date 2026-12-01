@@ -117,6 +117,9 @@ import { ComposerBanner } from "./ComposerBanner";
 import { ComposerPlanModeChip } from "./ComposerPlanModeChip";
 import { ComposerSurface } from "./ComposerSurface";
 import { ThreadNoticeSlot, ThreadNoticeStatus, useThreadNoticeSlot } from "./ThreadNoticeSlot";
+import { withThreadIncidentNotice } from "./threadIncidentNotice";
+import { useThreadIncidentPresentation } from "../incidents/threadIncidentPresentation";
+import { useThreadIncident } from "../../state/threadIncidents";
 import type { ThreadNotice } from "./threadNoticeSlot.logic";
 import {
   attachmentsToReleaseOnUploadCapabilityLoss,
@@ -488,6 +491,7 @@ export interface ChatComposerProps {
     options?: {
       focusComposer?: boolean;
       autoAccount?: boolean;
+      quotaAwareAuto?: boolean;
       modelOptions?: ModelSelection["options"];
     },
   ) => void;
@@ -1007,6 +1011,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ...(quotaAwareAutoSelection ? { quotaAwareAuto: true } : {}),
   };
   const autoPick = autoModeTarget({
+    quotaAwareAuto: supportsQuotaAwareAuto,
     selection: selectedModelSelection,
     settings,
     accounts: providerStatuses,
@@ -1261,15 +1266,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const {
     controlsRef: restingComposerControlsRef,
     attachControls: attachRestingComposerControls,
-    hiddenBlockCount: restingControlsHiddenBlockCount,
-    iconOnlyBlockCount: restingControlsIconOnlyBlockCount,
     controlsVisible: restingControlsVisible,
   } = useRestingComposerControlsLayout(inlineRestingControlsHost);
-  const {
-    attachControls: attachExpandedComposerControls,
-    hiddenBlockCount: expandedControlsHiddenBlockCount,
-    iconOnlyBlockCount: expandedControlsIconOnlyBlockCount,
-  } = useRestingComposerControlsLayout(null, true);
   const pendingPrimaryAction = activePendingProgress
     ? {
         questionIndex: activePendingProgress.questionIndex,
@@ -2330,16 +2328,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     panelAnimationsActive,
     panelAnimationDurationMs,
   );
-  const restingHiddenBlockCount = showInlineRestingControls
-    ? restingControlsHiddenBlockCount
-    : composerControlsCollapsed
-      ? 0
-      : expandedControlsHiddenBlockCount;
-  const iconOnlyBlockCount = showInlineRestingControls
-    ? restingControlsIconOnlyBlockCount
-    : composerControlsCollapsed
-      ? 0
-      : expandedControlsIconOnlyBlockCount;
   const composerControls = (
     <ComposerControlsBar
       environmentId={environmentId}
@@ -2360,9 +2348,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       handleRuntimeModeChange={handleRuntimeModeChange}
       composerControlsCollapsed={composerControlsCollapsed}
       effortDisplay={settings.effortDisplay}
-      composerControlsHidden={composerControlsHidden}
-      restingHiddenBlockCount={restingHiddenBlockCount}
-      iconOnlyBlockCount={iconOnlyBlockCount}
       showProviderUnavailable={showProviderUnavailable}
       providerSetupInstanceId={providerSetupInstanceId}
       providerUnavailableLabel={providerUnavailableLabel}
@@ -2425,7 +2410,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           item.group === "environment" && (item.variant === "error" || item.variant === "warning"),
       )
     : bannerItems;
-  const noticeSlot = useThreadNoticeSlot(shelfItems);
+  const threadIncident = useThreadIncident(routeThreadRef);
+  const threadIncidentView = useThreadIncidentPresentation(threadIncident);
+  const noticeSlot = useThreadNoticeSlot(
+    withThreadIncidentNotice(
+      shelfItems,
+      threadIncident === null || threadIncidentView === null
+        ? null
+        : { cause: threadIncident.cause, view: threadIncidentView },
+    ),
+  );
   const focusComposerAtEnd = () => composerEditorRef.current?.focusAtEnd();
   const noticeSlotView = (
     <ThreadNoticeSlot
@@ -3570,7 +3564,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   className="flex min-w-0 flex-1 flex-nowrap items-center justify-end gap-2"
                 >
                   <div
-                    ref={attachExpandedComposerControls}
                     data-chat-composer-controls="footer"
                     data-chat-composer-footer-controls="true"
                     className="relative flex min-w-0 flex-1 items-center justify-end gap-0.5"

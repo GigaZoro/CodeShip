@@ -2406,7 +2406,6 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       phase: "stage",
       stageDir: undefined,
       signed: false,
-      wslRuntime: undefined,
       error: "StageDirRequiredError",
     },
     {
@@ -2414,7 +2413,6 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       phase: "package",
       stageDir: undefined,
       signed: false,
-      wslRuntime: undefined,
       error: "StageDirRequiredError",
     },
     {
@@ -2422,21 +2420,61 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       phase: "stage",
       stageDir: "stage",
       signed: true,
-      wslRuntime: undefined,
       error: "DesktopStagePhaseOptionError",
     },
     {
-      name: "a stage phase that would drop the WSL runtime",
+      name: "a stage phase with mock updates",
       phase: "stage",
       stageDir: "stage",
       signed: false,
-      wslRuntime: "t3-linux-x64.tar.gz",
+      mockUpdates: true,
       error: "DesktopStagePhaseOptionError",
     },
-  ] as const)("rejects $name", ({ phase, stageDir, signed, wslRuntime, error }) =>
-    Effect.gen(function* () {
-      const failure = yield* Effect.flip(
-        resolveBuildOptions({
+  ] as const)(
+    "rejects $name",
+    ({
+      phase,
+      stageDir,
+      signed,
+      mockUpdates = false,
+      error,
+    }: {
+      readonly name: string;
+      readonly phase: "stage" | "package";
+      readonly stageDir: string | undefined;
+      readonly signed: boolean;
+      readonly mockUpdates?: boolean;
+      readonly error: string;
+    }) =>
+      Effect.gen(function* () {
+        const failure = yield* Effect.flip(
+          resolveBuildOptions({
+            platform: Option.some("win"),
+            target: Option.none(),
+            arch: Option.some("x64"),
+            buildVersion: Option.none(),
+            outputDir: Option.none(),
+            skipBuild: Option.none(),
+            keepStage: Option.none(),
+            signed: Option.some(signed),
+            verbose: Option.none(),
+            mockUpdates: Option.some(mockUpdates),
+            mockUpdateServerPort: Option.none(),
+            wslRuntime: Option.none(),
+            phase: Option.some(phase),
+            stageDir: Option.fromUndefinedOr(stageDir),
+          }),
+        );
+
+        assert.equal(failure._tag, error);
+      }),
+  );
+
+  it.effect(
+    "accepts --wsl-runtime during --phase stage so the unsigned stage validates and hashes it",
+    () =>
+      Effect.gen(function* () {
+        const resolved = yield* resolveBuildOptions({
           platform: Option.some("win"),
           target: Option.none(),
           arch: Option.some("x64"),
@@ -2444,18 +2482,18 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           outputDir: Option.none(),
           skipBuild: Option.none(),
           keepStage: Option.none(),
-          signed: Option.some(signed),
+          signed: Option.some(false),
           verbose: Option.none(),
           mockUpdates: Option.none(),
           mockUpdateServerPort: Option.none(),
-          wslRuntime: Option.fromUndefinedOr(wslRuntime),
-          phase: Option.some(phase),
-          stageDir: Option.fromUndefinedOr(stageDir),
-        }),
-      );
+          wslRuntime: Option.some("t3-linux-x64.tar.gz"),
+          phase: Option.some("stage"),
+          stageDir: Option.some("stage"),
+        });
 
-      assert.equal(failure._tag, error);
-    }),
+        assert.equal(resolved.phase, "stage");
+        assert.equal(resolved.wslRuntime, "t3-linux-x64.tar.gz");
+      }),
   );
 });
 
@@ -2565,3 +2603,42 @@ it.effect.skipIf(!symlinksSupported)("preserves relative links when replacing di
     assert.equal(yield* fs.readFileString(path.join(output, app, "Current")), "rebuilt-app");
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+// The release bundles these entry points for runners that install no node_modules, so whatever
+// build-desktop-artifact.ts reaches statically (literal dynamic imports included) must bundle.
+it("bundles every verification script the release workflow builds", async () => {
+  const { build } = await import("esbuild");
+  const workflow = await import("node:fs/promises").then((fs) =>
+    fs.readFile(
+      NodePath.join(import.meta.dirname, "../.github/workflows/release-desktop.yml"),
+      "utf8",
+    ),
+  );
+  const entryPoints = [...workflow.matchAll(/"\$esbuild" (scripts\/[\w.-]+\.ts) --bundle/g)].map(
+    ([, entry]) => entry!,
+  );
+  assert.includeMembers(entryPoints, [
+    "scripts/verify-windows-desktop-artifact.ts",
+    "scripts/smoke-cli-archive.ts",
+  ]);
+  for (const entry of entryPoints) {
+    const result = await build({
+      absWorkingDir: NodePath.join(import.meta.dirname, ".."),
+      entryPoints: [entry],
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      target: "node24",
+      define: { "import.meta.main": "false" },
+      write: false,
+      logLevel: "silent",
+    }).catch((error: { readonly errors?: ReadonlyArray<{ readonly text: string }> }) => ({
+      errors: error.errors ?? [{ text: String(error) }],
+    }));
+    assert.deepEqual(
+      result.errors.map((message) => message.text),
+      [],
+      entry,
+    );
+  }
+});

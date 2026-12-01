@@ -1,14 +1,19 @@
-import type {
-  EnvironmentId,
-  ScheduledTask,
-  ScheduledTaskNoWorkSkip,
-  ScheduledTaskPlacement,
+import {
+  compareScheduledTaskSharedRevisions,
+  type EnvironmentId,
+  type ScheduledTask,
+  type ScheduledTaskNoWorkSkip,
+  type ScheduledTaskPlacement,
 } from "@t3tools/contracts";
 
 import { getFormattingLocale, msg, t, type Message } from "@t3tools/shared/i18n";
 import { noWorkSkipText, shownNoWorkSkip } from "./scheduledTaskRunCondition.ts";
 import { planPinnedReorder } from "./state/threadSort.ts";
-import { THREAD_STATUS_DISPLAY, type ThreadStatus } from "./state/threadStatus.ts";
+import {
+  THREAD_STATUS_DISPLAY,
+  type ThreadStatus,
+  type ThreadStatusTone,
+} from "./state/threadStatus.ts";
 
 export type PinnedTaskStatus =
   | "starting"
@@ -18,6 +23,8 @@ export type PinnedTaskStatus =
   | "request"
   | "failed"
   | "limited"
+  | "blocked"
+  | "check"
   | "paused"
   | "idle";
 
@@ -29,7 +36,7 @@ export interface PinnedTaskRunThread {
 
 /** What a pinned task is doing now: its dispatch first, then the thread its last run used. */
 export function resolvePinnedTaskStatus(
-  task: Pick<ScheduledTask, "enabled" | "lastRunStatus">,
+  task: Pick<ScheduledTask, "enabled" | "lastRunStatus" | "blockedByPolicy" | "failingCheck">,
   runThread: PinnedTaskRunThread | null,
 ): PinnedTaskStatus {
   if (task.lastRunStatus === "running") return "starting";
@@ -50,19 +57,76 @@ export function resolvePinnedTaskStatus(
     return threadStatus;
   }
   if (task.lastRunStatus === "failed" || threadStatus === "failed") return "failed";
-  return task.enabled ? "idle" : "paused";
+  if (!task.enabled) return "paused";
+  if (task.blockedByPolicy !== undefined) return "blocked";
+  return task.failingCheck != null ? "check" : "idle";
+}
+
+/** The most pressing first: what needs the person, then what broke, then what runs. */
+const PINNED_STATUS_SEVERITY = [
+  "approval",
+  "input",
+  "request",
+  "failed",
+  "blocked",
+  "limited",
+  "check",
+  "starting",
+  "working",
+  "paused",
+] as const satisfies ReadonlyArray<Exclude<PinnedTaskStatus, "idle">>;
+
+const PINNED_ONLY_STATUS_DISPLAY = {
+  blocked: { label: msg("Blocked"), tone: "attention" },
+  check: { label: msg("Check failing"), tone: "attention" },
+} as const satisfies Record<
+  Exclude<PinnedTaskStatus, keyof typeof THREAD_STATUS_DISPLAY | "idle">,
+  { readonly label: Message; readonly tone: ThreadStatusTone }
+>;
+
+function pinnedTaskStatusDisplay(status: Exclude<PinnedTaskStatus, "idle">) {
+  return status === "blocked" || status === "check"
+    ? PINNED_ONLY_STATUS_DISPLAY[status]
+    : THREAD_STATUS_DISPLAY[status];
+}
+
+/** The short word a pinned task row shows for a status. */
+function pinnedTaskStatusText(status: Exclude<PinnedTaskStatus, "idle">): string {
+  return t(pinnedTaskStatusDisplay(status).label);
+}
+
+/** The colour family a pinned task row paints a status in. */
+export function pinnedTaskStatusTone(status: Exclude<PinnedTaskStatus, "idle">): ThreadStatusTone {
+  return pinnedTaskStatusDisplay(status).tone;
+}
+
+/** One logical task: a shared task's copies share its id, while a local task is its machine's own. */
+export function scheduledTaskLogicalKey(
+  environmentId: EnvironmentId,
+  task: Pick<ScheduledTask, "id" | "shared">,
+): string {
+  return task.shared != null ? `shared:${task.id}` : `${environmentId}:${task.id}`;
 }
 
 /**
- * Tasks whose latest run failed, once each: a shared task's copies share its id. The next run
+ * Tasks whose latest run failed, once each however many machines hold a copy. The next run
  * that starts clears a task, and pausing it counts as dealing with it.
  */
 export function failedScheduledTaskCount(
-  lists: ReadonlyArray<ReadonlyArray<Pick<ScheduledTask, "id" | "enabled" | "lastRunStatus">>>,
+  lists: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly tasks: ReadonlyArray<
+      Pick<ScheduledTask, "id" | "shared" | "enabled" | "lastRunStatus">
+    >;
+  }>,
 ): number {
   return new Set(
-    lists.flatMap((tasks) =>
-      tasks.flatMap((task) => (task.enabled && task.lastRunStatus === "failed" ? [task.id] : [])),
+    lists.flatMap(({ environmentId, tasks }) =>
+      tasks.flatMap((task) =>
+        task.enabled && task.lastRunStatus === "failed"
+          ? [scheduledTaskLogicalKey(environmentId, task)]
+          : [],
+      ),
     ),
   ).size;
 }
@@ -193,7 +257,7 @@ export type PinnedTaskRowStatus = {
 function pinnedTaskRunPart(
   status: Exclude<PinnedTaskStatus, "idle">,
 ): NonNullable<PinnedTaskRowStatus["run"]> {
-  const text = t(THREAD_STATUS_DISPLAY[status].label);
+  const text = pinnedTaskStatusText(status);
   return { status, text, spoken: text };
 }
 
@@ -282,6 +346,14 @@ export function resolveScheduledTaskPlacement(
   return task.placement ?? (task.pinnedAt != null ? "pinned" : "chat");
 }
 
+/** The placement every copy agrees on, or null when machines differ. */
+export function sharedScheduledTaskPlacement(
+  tasks: ReadonlyArray<Pick<ScheduledTask, "placement" | "pinnedAt">>,
+): ScheduledTaskPlacement | null {
+  const placements = new Set(tasks.map(resolveScheduledTaskPlacement));
+  return placements.size === 1 ? [...placements][0]! : null;
+}
+
 export interface PinnedTaskEntry {
   readonly environmentId: EnvironmentId;
   readonly task: ScheduledTask;
@@ -294,39 +366,91 @@ export function pinnedTaskKey(entry: {
   return `${entry.environmentId}:${entry.task.id}`;
 }
 
-/**
- * Tasks moved by hand first, in their order, then the rest oldest pin first,
- * so pinning another task does not move the ones already there.
- */
-function sortPinnedTasks(entries: ReadonlyArray<PinnedTaskEntry>): PinnedTaskEntry[] {
-  return [...entries].sort((left, right) => {
-    const leftKey = left.task.pinOrderKey ?? null;
-    const rightKey = right.task.pinOrderKey ?? null;
-    if (leftKey !== rightKey) {
-      if (leftKey === null) return 1;
-      if (rightKey === null) return -1;
-      return leftKey < rightKey ? -1 : 1;
-    }
-    return (
-      (left.task.pinnedAt ?? "").localeCompare(right.task.pinnedAt ?? "") ||
-      left.task.id.localeCompare(right.task.id) ||
-      left.environmentId.localeCompare(right.environmentId)
-    );
-  });
-}
-
-/** The pinned tasks across these environments, in sidebar order. */
+/** The pinned tasks across these environments, each machine's copy separately. */
 export function collectPinnedTasks(
   environmentIds: ReadonlyArray<EnvironmentId>,
   tasksFor: (environmentId: EnvironmentId) => ReadonlyArray<ScheduledTask>,
 ): PinnedTaskEntry[] {
-  return sortPinnedTasks(
-    environmentIds.flatMap((environmentId) =>
-      tasksFor(environmentId)
-        .filter((task) => resolveScheduledTaskPlacement(task) === "pinned")
-        .map((task) => ({ environmentId, task })),
-    ),
+  return environmentIds.flatMap((environmentId) =>
+    tasksFor(environmentId)
+      .filter((task) => resolveScheduledTaskPlacement(task) === "pinned")
+      .map((task) => ({ environmentId, task })),
   );
+}
+
+/** One sidebar row: every pinned copy of one logical task, in the order the machines were listed. */
+export interface PinnedTaskGroup {
+  readonly key: string;
+  readonly copies: ReadonlyArray<PinnedTaskEntry>;
+}
+
+/**
+ * A row's place is the key its most recently moved copy has, so a machine that was offline
+ * during a move, or that this client cannot write, does not hold the row where it was.
+ */
+function pinnedTaskGroupOrderKey(group: PinnedTaskGroup): string | null {
+  let latest: ScheduledTask | null = null;
+  for (const { task } of group.copies) {
+    if (task.pinOrderKey == null) continue;
+    const at = task.pinOrderedAt ?? "";
+    const latestAt = latest?.pinOrderedAt ?? "";
+    if (
+      latest === null ||
+      at > latestAt ||
+      (at === latestAt && task.pinOrderKey < latest.pinOrderKey!)
+    ) {
+      latest = task;
+    }
+  }
+  return latest?.pinOrderKey ?? null;
+}
+
+/** The copy with the newest shared revision: a change sent there reaches every machine. */
+export function pinnedTaskGroupPrimary<T extends PinnedTaskEntry>(copies: ReadonlyArray<T>): T {
+  return copies.reduce((primary, copy) =>
+    primary.task.shared &&
+    copy.task.shared &&
+    compareScheduledTaskSharedRevisions(copy.task.shared.revision, primary.task.shared.revision) > 0
+      ? copy
+      : primary,
+  );
+}
+
+function earliestPinnedAt(group: PinnedTaskGroup): string {
+  return group.copies.reduce<string | null>((earliest, { task }) => {
+    const at = task.pinnedAt ?? "";
+    return earliest === null || at < earliest ? at : earliest;
+  }, null)!;
+}
+
+/**
+ * One row per logical task. Rows moved by hand come first, in their order, then the rest
+ * oldest pin first, so pinning another task does not move the ones already there.
+ */
+export function groupPinnedTasks(entries: ReadonlyArray<PinnedTaskEntry>): PinnedTaskGroup[] {
+  const copiesByKey = new Map<string, PinnedTaskEntry[]>();
+  for (const entry of entries) {
+    const key = scheduledTaskLogicalKey(entry.environmentId, entry.task);
+    const copies = copiesByKey.get(key);
+    if (copies === undefined) copiesByKey.set(key, [entry]);
+    else copies.push(entry);
+  }
+  return [...copiesByKey]
+    .map(([key, copies]) => {
+      const group = { key, copies };
+      return { group, orderKey: pinnedTaskGroupOrderKey(group), pinnedAt: earliestPinnedAt(group) };
+    })
+    .sort((left, right) => {
+      if (left.orderKey !== right.orderKey) {
+        if (left.orderKey === null) return 1;
+        if (right.orderKey === null) return -1;
+        return left.orderKey < right.orderKey ? -1 : 1;
+      }
+      return (
+        left.pinnedAt.localeCompare(right.pinnedAt) || left.group.key.localeCompare(right.group.key)
+      );
+    })
+    .map(({ group }) => group);
 }
 
 export interface PinnedTaskOrderAssignment {
@@ -336,31 +460,34 @@ export interface PinnedTaskOrderAssignment {
 }
 
 /**
- * The order keys that put `movedKey` where `visibleOrder` has it. Tasks a project
- * filter hides keep their keys and are never written.
+ * The order keys that put `movedKey` where `visibleOrder` (group keys) has it, for every copy
+ * of each row whose key changes. Rows a project filter hides keep their keys and are never written.
  */
-export function planPinnedTaskMove(input: {
-  readonly pinned: ReadonlyArray<PinnedTaskEntry>;
+export function planPinnedTaskGroupMove(input: {
+  readonly groups: ReadonlyArray<PinnedTaskGroup>;
   readonly visibleOrder: readonly string[];
   readonly movedKey: string;
 }): PinnedTaskOrderAssignment[] {
-  const byKey = new Map(input.pinned.map((entry) => [pinnedTaskKey(entry), entry]));
+  const byKey = new Map(input.groups.map((group) => [group.key, group]));
+  // Every copy, even one already holding the key: the write restamps when it was ordered, so a
+  // newer key a stale machine kept stops placing the row.
   return planPinnedReorder({
     orderedIds: input.visibleOrder,
-    keysById: new Map(
-      input.pinned.map((entry) => [pinnedTaskKey(entry), entry.task.pinOrderKey ?? null]),
-    ),
+    keysById: new Map(input.groups.map((group) => [group.key, pinnedTaskGroupOrderKey(group)])),
     movedId: input.movedKey,
-  }).flatMap(({ id, orderKey }) => {
-    const entry = byKey.get(id);
-    return entry === undefined
-      ? []
-      : [{ environmentId: entry.environmentId, id: entry.task.id, orderKey }];
-  });
+  }).flatMap(({ id, orderKey }) =>
+    (byKey.get(id)?.copies ?? []).map(({ environmentId, task }) => ({
+      environmentId,
+      id: task.id,
+      orderKey,
+    })),
+  );
 }
 
 interface HeldPinOrderKey {
   readonly orderKey: string;
+  /** When this client sent it, so the row sorts by it as the server's copy will. */
+  readonly orderedAt: string;
   /** Server keys this client has written over; the held key shows while the server has one. */
   readonly replaces: ReadonlyArray<string | null>;
   readonly pinnedAt: string | null | undefined;
@@ -378,6 +505,7 @@ export function holdPinOrder(
   pinned: ReadonlyArray<PinnedTaskEntry>,
   held: HeldPinOrder | null,
   assignments: ReadonlyArray<PinnedTaskOrderAssignment>,
+  orderedAt: string,
 ): HeldPinOrder {
   const byKey = new Map(pinned.map((entry) => [pinnedTaskKey(entry), entry]));
   const next = new Map<string, HeldPinOrderKey>();
@@ -395,6 +523,7 @@ export function holdPinOrder(
     const earlier = next.get(key);
     next.set(key, {
       orderKey: assignment.orderKey,
+      orderedAt,
       replaces:
         earlier === undefined
           ? [entry.task.pinOrderKey ?? null]
@@ -405,19 +534,136 @@ export function holdPinOrder(
   return next;
 }
 
-/** `pinned` from the server, with the keys this client is still waiting on, re-sorted. */
+/** `pinned` from the server, with the keys this client is still waiting on. */
 export function applyHeldPinOrder(
   pinned: ReadonlyArray<PinnedTaskEntry>,
   held: HeldPinOrder,
 ): PinnedTaskEntry[] {
-  return sortPinnedTasks(
-    pinned.map((entry) => {
-      const hold = held.get(pinnedTaskKey(entry));
-      return hold !== undefined && isHeldKeyPending(entry.task, hold)
-        ? { ...entry, task: { ...entry.task, pinOrderKey: hold.orderKey } }
-        : entry;
-    }),
+  return pinned.map((entry) => {
+    const hold = held.get(pinnedTaskKey(entry));
+    return hold !== undefined && isHeldKeyPending(entry.task, hold)
+      ? {
+          ...entry,
+          task: { ...entry.task, pinOrderKey: hold.orderKey, pinOrderedAt: hold.orderedAt },
+        }
+      : entry;
+  });
+}
+
+/** One copy of a row as its client sees it. */
+export interface PinnedTaskCopyState {
+  readonly environmentId: EnvironmentId;
+  readonly task: ScheduledTask;
+  readonly status: PinnedTaskStatus;
+  readonly machineLabel: string;
+}
+
+function latestAt<T>(items: ReadonlyArray<T>, at: (item: T) => string | null): T | null {
+  let latest: T | null = null;
+  let latestMs = Number.NEGATIVE_INFINITY;
+  for (const item of items) {
+    const ms = Date.parse(at(item) ?? "");
+    if (ms > latestMs) {
+      latest = item;
+      latestMs = ms;
+    }
+  }
+  return latest;
+}
+
+/** The copy a row opens: the most pressing one, else the one that ran last. */
+export function pinnedTaskGroupLead<T extends PinnedTaskCopyState>(copies: ReadonlyArray<T>): T {
+  for (const status of PINNED_STATUS_SEVERITY) {
+    if (status === "paused") break;
+    const copy = copies.find((candidate) => candidate.status === status);
+    if (copy !== undefined) return copy;
+  }
+  return latestAt(copies, ({ task }) => task.lastRunAt) ?? copies[0]!;
+}
+
+/** The enabled copy that runs soonest, which a row's countdown and wait bar follow. */
+export function pinnedTaskGroupNextCopy<T extends PinnedTaskEntry>(
+  copies: ReadonlyArray<T>,
+): T | null {
+  return copies.reduce<T | null>(
+    (soonest, copy) =>
+      copy.task.enabled &&
+      copy.task.nextRunAt !== null &&
+      (soonest === null || Date.parse(copy.task.nextRunAt) < Date.parse(soonest.task.nextRunAt!))
+        ? copy
+        : soonest,
+    null,
   );
+}
+
+/**
+ * A row's state across its copies. A bare word only when every copy agrees; otherwise the most
+ * pressing state with the machines it is on, so a failure on one machine never reads as healthy.
+ */
+export function pinnedTaskGroupRowStatus(
+  copies: ReadonlyArray<PinnedTaskCopyState>,
+): PinnedTaskRowStatus {
+  if (copies.length === 1) return pinnedTaskRowStatus(copies[0]!.task, copies[0]!.status);
+  const worst = PINNED_STATUS_SEVERITY.find((status) =>
+    copies.some((copy) => copy.status === status),
+  );
+  let run: PinnedTaskRowStatus["run"] = null;
+  if (worst !== undefined) {
+    const label = pinnedTaskStatusText(worst);
+    const machines = copies
+      .filter((copy) => copy.status === worst)
+      .map((copy) => copy.machineLabel);
+    run =
+      machines.length === copies.length
+        ? { status: worst, text: label, spoken: label }
+        : {
+            status: worst,
+            text:
+              machines.length === 1
+                ? t("{status} on {machine}", { status: label, machine: machines[0]! })
+                : t("{status} {count}/{total}", {
+                    status: label,
+                    count: String(machines.length),
+                    total: String(copies.length),
+                  }),
+            spoken: t("{status} on {machines}", { status: label, machines: machines.join(", ") }),
+          };
+  }
+  const next = pinnedTaskGroupNextCopy(copies)?.task.nextRunAt ?? null;
+  const lastRun = latestAt(copies, ({ task }) => task.lastRunAt);
+  const lastRunAt = lastRun?.task.lastRunAt ?? null;
+  // A run on any machine answers a skip: a one-machine task skipped here ran elsewhere.
+  const skip = latestAt(
+    copies.flatMap(({ task }) => {
+      const shown = shownNoWorkSkip(task);
+      return shown === null ? [] : [shown];
+    }),
+    (shown) => shown.at,
+  );
+  return {
+    run,
+    timing:
+      next !== null
+        ? {
+            kind: "next",
+            at: next,
+            spoken: t("Next run {when}", { when: formatScheduledTaskRunTime(next) }),
+          }
+        : lastRun !== null && lastRunAt !== null
+          ? {
+              kind: "last",
+              at: lastRunAt,
+              spoken: t("Last run {when} on {machine}", {
+                when: formatScheduledTaskRunTime(lastRunAt),
+                machine: lastRun.machineLabel,
+              }),
+            }
+          : null,
+    skipped:
+      skip === null || (lastRunAt !== null && Date.parse(lastRunAt) >= Date.parse(skip.at))
+        ? null
+        : { skip, spoken: noWorkSkipText(skip, formatScheduledTaskRunTime(skip.at)) },
+  };
 }
 
 /**

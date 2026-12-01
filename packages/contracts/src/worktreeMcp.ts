@@ -1,12 +1,12 @@
 import * as Schema from "effect/Schema";
 
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { GitRefName, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 /** Uses the managed worktree folder; handoff detaches the provider, ending this turn and resuming there next run. */
 export const WorktreeMcpHandoffInput = Schema.Struct({
-  branch: TrimmedNonEmptyString,
+  branch: GitRefName,
   baseRef: Schema.optional(
-    TrimmedNonEmptyString.pipe(
+    GitRefName.pipe(
       Schema.annotateEncoded({
         description: "Default: checked-out branch.",
       }),
@@ -69,8 +69,8 @@ export type WorktreeMcpContinuationStatus = typeof WorktreeMcpContinuationStatus
 
 export const WorktreeMcpHandoffResult = Schema.Struct({
   worktreePath: TrimmedNonEmptyString,
-  branch: TrimmedNonEmptyString,
-  baseRef: TrimmedNonEmptyString,
+  branch: GitRefName,
+  baseRef: GitRefName,
   startedFromOrigin: Schema.Boolean,
   setupScript: WorktreeMcpSetupScriptStatus,
   continuation: WorktreeMcpContinuationStatus,
@@ -81,10 +81,26 @@ export type WorktreeMcpHandoffResult = typeof WorktreeMcpHandoffResult.Type;
 export const WorktreeMcpStatusResult = Schema.Struct({
   attached: Schema.Boolean,
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
-  branch: Schema.NullOr(TrimmedNonEmptyString),
+  branch: Schema.NullOr(GitRefName),
   projectWorkspaceRoot: TrimmedNonEmptyString,
   defaultStartFromOrigin: Schema.Boolean.annotate({
     description: "`startFromOrigin` default for `t3_worktree_handoff`.",
+  }),
+  unmergedWork: Schema.NullOr(
+    Schema.Union([
+      Schema.Struct({
+        unmergedCommitCount: NonNegativeInt.annotate({
+          description: "Commits not on the default branch, as of a fresh fetch.",
+        }),
+        changedFileCount: NonNegativeInt.annotate({
+          description: "Uncommitted and untracked files.",
+        }),
+      }),
+      Schema.Struct({ checkFailed: Schema.String }),
+    ]),
+  ).annotate({
+    description:
+      "The worktree's work that is not on the default branch, the check Settle runs. Null without a worktree; `checkFailed` is not a pass. A squash still counts once the default branch has changed the same lines.",
   }),
 });
 export type WorktreeMcpStatusResult = typeof WorktreeMcpStatusResult.Type;

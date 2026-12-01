@@ -1,5 +1,6 @@
 import { pipe } from "effect/Function";
 import { t } from "~/i18n";
+import type { ThreadStatusSalience } from "@t3tools/client-runtime/state/thread-status";
 import type { EnvironmentTheme } from "@t3tools/contracts";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
@@ -17,6 +18,7 @@ import {
   T3_CODE_LIGHT_THEME_COLORS,
   T3_CODE_DARK_THEME_COLORS,
   RESERVED_THEME_IDS,
+  TERMINAL_ANSI_COLOR_COUNT,
   THEME_COLOR_ROLES,
   type ThemeAppearance,
   type ThemeColorRole,
@@ -46,6 +48,7 @@ export const CUSTOM_THEMES_STORAGE_KEY = "t3code:themes:v1";
 export const THEME_FOLLOW_SYSTEM_STORAGE_KEY = "t3code:theme-follow-system";
 export const THEME_APPEARANCE_MODE_STORAGE_KEY = "t3code:theme-appearance-mode";
 export const THEME_HALVES_STORAGE_KEY = "t3code:theme-halves:v1";
+export const THEME_SCHEDULE_STORAGE_KEY = "t3code:theme-schedule:v1";
 
 const LEGACY_T3_CHAT_DARK_THEME_ID = "t3-chat-dark";
 
@@ -55,7 +58,8 @@ export type ThemePreference = typeof ThemePreference.Type;
 const THEME_COLOR_ROLE_SET: ReadonlySet<string> = new Set(THEME_COLOR_ROLES);
 export type ThemeColorOverrides = Readonly<Partial<Record<ThemeColorRole, string>>>;
 export type ThemeVariantOverrides = Readonly<Partial<Record<ThemeAppearance, ThemeColorOverrides>>>;
-export type ThemePreferenceMode = ThemeAppearance | "system";
+/** "scheduled" switches between light (day) and dark (night) at local clock times. */
+export type ThemePreferenceMode = ThemeAppearance | "system" | "scheduled";
 export type ThemeCollection = Readonly<{ id: string; label: string }>;
 export type ThemeFile = Readonly<{
   version: typeof THEME_FILE_VERSION;
@@ -659,19 +663,33 @@ function solveOklchLightness(
 }
 
 /**
- * Moves only the lightness, so a color that is too dim on `surface` keeps its
- * hue instead of collapsing to black or white.
+ * Moves only the lightness, so a color that is too dim on its surfaces keeps its
+ * hue instead of collapsing to black or white. With several surfaces it moves
+ * toward whichever of white or black reads better on all of them.
  */
-export function readableThemeColorOn(color: string, surface: string, minContrast: number): string {
+export function readableThemeColorOn(
+  color: string,
+  surfaces: string | ReadonlyArray<string>,
+  minContrast: number,
+): string {
   const parsedColor = parseThemeColor(color);
-  const parsedSurface = parseThemeColor(surface);
-  if (!parsedColor || !parsedSurface) return color;
-  const surfaceRgb = themeOklchToRgb(parsedSurface.color);
-  if (themeContrastRatio(themeOklchToRgb(parsedColor.color), surfaceRgb) >= minContrast) {
-    return color;
+  const parsedSurfaces = (typeof surfaces === "string" ? [surfaces] : surfaces).map(
+    parseThemeColor,
+  );
+  if (!parsedColor || parsedSurfaces.length === 0) return color;
+  const surfaceRgbs: ThemeRgbColor[] = [];
+  for (const parsed of parsedSurfaces) {
+    if (!parsed) return color;
+    surfaceRgbs.push(themeOklchToRgb(parsed.color));
   }
-  const direction = themeRelativeLuminance(surfaceRgb) < 0.179 ? "lighter" : "darker";
-  const solved = solveOklchLightness(parsedColor.color, [surfaceRgb], minContrast, direction);
+  const worstContrast = (rgb: ThemeRgbColor) =>
+    Math.min(...surfaceRgbs.map((surface) => themeContrastRatio(rgb, surface)));
+  if (worstContrast(themeOklchToRgb(parsedColor.color)) >= minContrast) return color;
+  const direction =
+    worstContrast(THEME_WHITE_FOREGROUND) >= worstContrast(THEME_BLACK_FOREGROUND)
+      ? "lighter"
+      : "darker";
+  const solved = solveOklchLightness(parsedColor.color, surfaceRgbs, minContrast, direction);
   // Return the 8-bit color the solver measured: the unrounded OKLCH can round
   // to a neighbor just under the target once it is stored and read back.
   return themeRgbToHexColor(themeOklchToRgb(solved));
@@ -724,6 +742,72 @@ function applyContextChipVariables(root: HTMLElement, colors: ThemeColors): void
   root.style.removeProperty(CONTEXT_CHIP_MESSAGE_VARIABLE);
   root.style.removeProperty(CONTEXT_CHIP_INVALID_VARIABLE);
   for (const [variable, value] of Object.entries(variables)) {
+    root.style.setProperty(variable, value);
+  }
+}
+
+// AA asks 4.5:1; the margin survives surfaces painted from rounded 8-bit colors.
+const CALM_STATUS_CONTRAST = 4.6;
+
+/** The colors the Calm look paints a status salience with; index.css maps them to `calm-*` tokens. */
+export const CALM_STATUS_VARIABLES = {
+  calm: "--calm-status-quiet",
+  attention: "--calm-status-attention",
+  alarm: "--calm-status-alarm",
+} as const satisfies Record<ThreadStatusSalience, string>;
+
+/**
+ * Status text and dots sit on the sidebar and its hovered, active and selected rows, on canvas
+ * lists and their hovered rows, and on command palette rows (ui/command.tsx tints them with the
+ * text color). Themes solve their muted and status colors for the canvas alone, so each calm color
+ * is solved here for all of those surfaces, keeping its hue.
+ */
+export function calmStatusVariables(
+  colors: ThemeColors,
+): Readonly<Record<(typeof CALM_STATUS_VARIABLES)[ThreadStatusSalience], string>> {
+  const opaque = (value: string, under: ThemeRgbColor, coverage = 1) => {
+    const parsed = parseThemeColor(value);
+    return parsed
+      ? mixThemeRgbColors(under, themeOklchToRgb(parsed.color, false), parsed.alpha * coverage)
+      : under;
+  };
+  const canvas = opaque(colors.canvas, THEME_WHITE_FOREGROUND);
+  const sidebar = opaque(colors.sidebar, canvas);
+  const popover = opaque(colors.surfaceOverlay, canvas);
+  const surfaces = [
+    canvas,
+    sidebar,
+    opaque(colors.sidebarRowHover, sidebar),
+    opaque(colors.sidebarRowActive, sidebar),
+    opaque(colors.sidebarRowSelected, sidebar),
+    opaque(colors.accentSurface, canvas),
+    popover,
+    opaque(colors.text, popover, 0.06),
+    opaque(colors.text, popover, 0.09),
+    opaque(colors.accentSurface, popover),
+  ];
+  const contrastOnSurfaces = (color: ThemeRgbColor) =>
+    Math.min(...surfaces.map((surface) => themeContrastRatio(color, surface)));
+  const blackContrast = contrastOnSurfaces(THEME_BLACK_FOREGROUND);
+  const whiteContrast = contrastOnSurfaces(THEME_WHITE_FOREGROUND);
+  const direction = blackContrast >= whiteContrast ? "darker" : "lighter";
+  const minContrast = Math.min(CALM_STATUS_CONTRAST, Math.max(blackContrast, whiteContrast));
+  const solve = (value: string) => {
+    const parsed = parseThemeColor(value);
+    const base = parsed?.color ?? themeRgbToOklch(canvas);
+    const solved = solveOklchLightness(base, surfaces, minContrast, direction);
+    return themeRgbToHexColor(themeOklchToRgb(solved));
+  };
+  return {
+    [CALM_STATUS_VARIABLES.calm]: solve(colors.mutedForeground),
+    [CALM_STATUS_VARIABLES.attention]: solve(colors.warningForeground),
+    [CALM_STATUS_VARIABLES.alarm]: solve(colors.errorForeground),
+  };
+}
+
+function applyStatusVariables(root: HTMLElement, colors: ThemeColors): void {
+  applyContextChipVariables(root, colors);
+  for (const [variable, value] of Object.entries(calmStatusVariables(colors))) {
     root.style.setProperty(variable, value);
   }
 }
@@ -910,6 +994,12 @@ export function createVividThemeColors(
     terminalScrollbar: themeColor(surfaceAt(dark ? 0.22 : 0.16, tintC)),
     terminalScrollbarHover: themeColor(surfaceAt(dark ? 0.3 : 0.22, tintC)),
   };
+}
+
+/** WCAG contrast between two opaque theme colors; unparseable colors count as black. */
+export function themeColorContrast(first: string, second: string): number {
+  const black = { r: 0, g: 0, b: 0 };
+  return themeContrastRatio(parseThemeRgbColor(first, black), parseThemeRgbColor(second, black));
 }
 
 function themeContrastRatio(first: ThemeRgbColor, second: ThemeRgbColor): number {
@@ -1622,8 +1712,26 @@ export function applyThemeColorPreview(colors: ThemeColors, appearance: ThemeApp
   for (const [role, value] of Object.entries(colors) as Array<[ThemeColorRole, string]>) {
     if (isThemeColor(value)) root.style.setProperty(APP_THEME_VARIABLES[role], value);
   }
-  applyContextChipVariables(root, colors);
+  applyStatusVariables(root, colors);
+  applyTerminalPalette(root, undefined);
   setThemePreviewAppearance(appearance);
+}
+
+const TERMINAL_ANSI_VARIABLE_PREFIX = "--terminal-ansi-";
+
+export function terminalAnsiVariable(index: number): string {
+  return `${TERMINAL_ANSI_VARIABLE_PREFIX}${index}`;
+}
+
+function applyTerminalPalette(root: HTMLElement, palette: ReadonlyArray<string> | undefined): void {
+  for (let index = 0; index < TERMINAL_ANSI_COLOR_COUNT; index += 1) {
+    const color = palette?.[index];
+    if (color !== undefined && isThemeColor(color)) {
+      root.style.setProperty(terminalAnsiVariable(index), color);
+    } else {
+      root.style.removeProperty(terminalAnsiVariable(index));
+    }
+  }
 }
 
 export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppearance): void {
@@ -1642,15 +1750,17 @@ export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppe
     for (const [role, value] of Object.entries(colors) as Array<[ThemeColorRole, string]>) {
       root.style.setProperty(APP_THEME_VARIABLES[role], value);
     }
-    applyContextChipVariables(root, colors);
+    applyStatusVariables(root, colors);
+    applyTerminalPalette(root, palette.terminalPalette?.[mode]);
     return;
   }
 
   delete root.dataset.themeId;
+  applyTerminalPalette(root, undefined);
   for (const variable of Object.values(APP_THEME_VARIABLES)) {
     root.style.removeProperty(variable);
   }
-  applyContextChipVariables(root, getStandardPaintedThemeColors(appearance ?? "light"));
+  applyStatusVariables(root, getStandardPaintedThemeColors(appearance ?? "light"));
 }
 
 export function resolveThemeAppearance(
@@ -1662,7 +1772,8 @@ export function resolveThemeAppearance(
 ): "light" | "dark" {
   const systemAppearance = systemDark ? "dark" : "light";
   const mode = appearanceMode ?? ((followSystem ?? theme === "system") ? "system" : null);
-  if (mode === "system") {
+  // A scheduled caller passes the schedule's current appearance as systemDark.
+  if (mode === "system" || mode === "scheduled") {
     if (halves?.[systemAppearance]) return systemAppearance;
     const definition = getThemeDefinition(theme);
     return definition && getThemeColorsForMode(definition, systemAppearance) === null
@@ -1682,7 +1793,7 @@ export function resolveThemeAppearance(
 export function resolveDesktopTheme(
   theme: ThemePreference,
   followSystem?: boolean,
-  appearanceMode?: ThemePreferenceMode,
+  appearanceMode?: ThemeAppearance | "system",
   halves?: ThemeHalves | null,
 ): "light" | "dark" | "system" {
   const mode = appearanceMode ?? ((followSystem ?? theme === "system") ? "system" : null);
@@ -1739,4 +1850,72 @@ export function resolveThemeHalf(
   appearance: ThemeAppearance,
 ): ThemePreference {
   return halves?.[appearance] ?? theme;
+}
+
+const MINUTES_PER_DAY = 24 * 60;
+const SCHEDULE_TIME_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+/** Local clock times ("HH:MM") at which day (light) and night (dark) begin. */
+export type AppearanceSchedule = Readonly<{ dayStart: string; nightStart: string }>;
+
+export const DEFAULT_APPEARANCE_SCHEDULE: AppearanceSchedule = {
+  dayStart: "07:00",
+  nightStart: "19:00",
+};
+
+export function isScheduleTime(value: unknown): value is string {
+  return typeof value === "string" && SCHEDULE_TIME_PATTERN.test(value);
+}
+
+function scheduleMinutes(time: string): number {
+  const [, hours, minutes] = SCHEDULE_TIME_PATTERN.exec(time)!;
+  return Number(hours) * 60 + Number(minutes);
+}
+
+export function parseAppearanceSchedule(raw: string | null): AppearanceSchedule {
+  if (!raw) return DEFAULT_APPEARANCE_SCHEDULE;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!isRecord(value)) return DEFAULT_APPEARANCE_SCHEDULE;
+    return {
+      dayStart: isScheduleTime(value.dayStart)
+        ? value.dayStart
+        : DEFAULT_APPEARANCE_SCHEDULE.dayStart,
+      nightStart: isScheduleTime(value.nightStart)
+        ? value.nightStart
+        : DEFAULT_APPEARANCE_SCHEDULE.nightStart,
+    };
+  } catch {
+    return DEFAULT_APPEARANCE_SCHEDULE;
+  }
+}
+
+function minutesOfDay(now: Date): number {
+  return now.getHours() * 60 + now.getMinutes();
+}
+
+/** Day runs from dayStart up to nightStart, wrapping past midnight; equal times mean always day. */
+export function scheduledAppearanceAt(now: Date, schedule: AppearanceSchedule): ThemeAppearance {
+  const day = scheduleMinutes(schedule.dayStart);
+  const night = scheduleMinutes(schedule.nightStart);
+  if (day === night) return "light";
+  const minute = minutesOfDay(now);
+  const isDay = day < night ? minute >= day && minute < night : minute >= day || minute < night;
+  return isDay ? "light" : "dark";
+}
+
+/** Milliseconds from `now` until the next day or night start, at least 1. */
+export function msUntilNextScheduleBoundary(now: Date, schedule: AppearanceSchedule): number {
+  const minute = minutesOfDay(now);
+  const elapsedInMinute = now.getSeconds() * 1000 + now.getMilliseconds();
+  const untilBoundary = [schedule.dayStart, schedule.nightStart].map((time) => {
+    const delta = (scheduleMinutes(time) - minute + MINUTES_PER_DAY) % MINUTES_PER_DAY;
+    return (delta === 0 ? MINUTES_PER_DAY : delta) * 60_000 - elapsedInMinute;
+  });
+  return Math.max(1, Math.min(...untilBoundary));
+}
+
+/** The theme preference a standard (unthemed) selection stores for an appearance mode. */
+export function standardThemeForMode(mode: ThemePreferenceMode): ThemePreference {
+  return mode === "light" || mode === "dark" ? mode : "system";
 }

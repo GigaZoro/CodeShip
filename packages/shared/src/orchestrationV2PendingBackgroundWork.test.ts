@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import { ProviderInstanceId, ProviderThreadId } from "@t3tools/contracts";
+import { ProviderThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import {
   backgroundWorkHoldsCompletion,
@@ -381,6 +382,36 @@ describe("derivePendingBackgroundWork kinds", () => {
         kind: "command",
         awaited: true,
         startedAt: runStartedAt,
+      },
+    ]);
+  });
+
+  it("names the linked environment a delegated task runs in", () => {
+    const tasks = derivePendingBackgroundWork({
+      latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
+      providerThreads: [],
+      turnItems: [
+        {
+          id: "item-remote" as never,
+          type: "subagent",
+          status: "running",
+          title: "Build on the Mac",
+          nativeItemRef: { nativeId: "remote" },
+          childThreadId: null,
+          remoteChild: {
+            environmentId: "env-mac" as never,
+            threadId: "thread-there" as never,
+            label: "Mac mini",
+          },
+        },
+      ],
+    });
+    expect(tasks).toEqual([
+      {
+        taskId: "remote",
+        description: "Build on the Mac",
+        kind: "subagent",
+        remoteChild: { environmentId: "env-mac", threadId: "thread-there", label: "Mac mini" },
       },
     ]);
   });

@@ -1,3 +1,5 @@
+import type { ProviderSessionId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   ProviderSetupError,
   type ChatGptReconnectProfile,
@@ -6,9 +8,7 @@ import {
   type ProviderAuthRespondInput,
   type ProviderAuthStartInput,
   type ProviderAuthState,
-  type ProviderInstanceId,
-  type ProviderSessionId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerSetup";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Function from "effect/Function";
@@ -399,6 +399,10 @@ export const makeProviderAuthService = Effect.gen(function* () {
 
 export const layer = Layer.effect(ProviderAuthService, makeProviderAuthService);
 
+// Every read of an unattended vault counts against its daily request limit (1,000 a day for a
+// whole 1Password Individual or Families account), so a rotated value may take up to an hour.
+const UNATTENDED_SECRET_REFRESH_INTERVAL = "1 hour";
+
 export const layerUnattendedSecretRefresh = Layer.effectDiscard(
   Effect.gen(function* () {
     const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
@@ -419,8 +423,8 @@ export const layerUnattendedSecretRefresh = Layer.effectDiscard(
       }),
     );
     yield* refresh.pipe(
-      Effect.repeat(Schedule.spaced("5 minutes")),
-      Effect.delay("5 minutes"),
+      Effect.repeat(Schedule.spaced(UNATTENDED_SECRET_REFRESH_INTERVAL)),
+      Effect.delay(UNATTENDED_SECRET_REFRESH_INTERVAL),
       Effect.forkScoped,
     );
   }),

@@ -1,6 +1,8 @@
 import {
+  isThreadStalled,
   resolveProjectThreadState,
   resolveThreadStatus,
+  threadWaitingOnCount,
   THREAD_LIST_STATUS_LABELS,
   type ProjectThreadState,
 } from "@t3tools/client-runtime/state/thread-status";
@@ -39,6 +41,7 @@ import { isElectron } from "../../env";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { useThreadStall } from "../../hooks/useThreadStall";
 import { useProjectGroupUpdate } from "../../hooks/useProjectGroupUpdate";
 import { useClientSettings, useSidebarGrouping } from "../../hooks/useSettings";
 import { useSidebarProjectGroups } from "../../hooks/useSidebarProjectGroups";
@@ -73,7 +76,7 @@ import {
   sidebarMachineProjectFolderKey,
   sortPinnedThreadsForSidebar,
   sortWorkingThreadsBySend,
-  useSnoozeWakeClock,
+  useListDeadlineClock,
 } from "../Sidebar.logic";
 import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
 import { resolveThreadRowStatus, ThreadRowStatusContent } from "../sidebar/threadRowStatus";
@@ -190,13 +193,13 @@ export function ProjectsPage() {
   const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
   const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
   const nowMinute = useNowMinute();
-  // As in the sidebar: minute ticks alone would wake a snooze up to a minute late.
-  const snoozeWakeClock = useSnoozeWakeClock(threads);
+  // As in the sidebar: minute ticks alone would wake a snooze or show a stall up to a minute late.
+  const deadlineClock = useListDeadlineClock(threads);
   const search = useSearch({ from: "/_chat/projects" });
   const navigate = useNavigate({ from: "/projects" });
   const { handleNewThread } = useHandleNewThread();
   const [settingsProjectKey, setSettingsProjectKey] = useState<string | null>(null);
-  const { settleThread, confirmSettlingUnmergedWork } = useThreadActions();
+  const { settleThread, confirmDismissingThreads } = useThreadActions();
   const { updateProjectGroup, canOrganizeProjectGroup } = useProjectGroupUpdate();
   const operableEnvironmentIds = useEnvironmentsWithScope(
     [...new Set(projects.map((project) => project.environmentId))].map((environmentId) => ({
@@ -227,7 +230,7 @@ export function ProjectsPage() {
       resetScroll: false,
     });
 
-  const now = new Date(Math.max(snoozeWakeClock, Date.parse(`${nowMinute}:00.000Z`))).toISOString();
+  const now = new Date(Math.max(deadlineClock, Date.parse(`${nowMinute}:00.000Z`))).toISOString();
   const stateByKey = new Map<string, ProjectThreadState>();
   const wokeKeys = new Set<string>();
   const openThreads: EnvironmentThreadShell[] = [];
@@ -252,7 +255,11 @@ export function ProjectsPage() {
     if (woke) wokeKeys.add(key);
     stateByKey.set(
       key,
-      resolveProjectThreadState(thread, { woke, locallyUnread: locallyUnreadKeys.has(key) }),
+      resolveProjectThreadState(thread, {
+        woke,
+        locallyUnread: locallyUnreadKeys.has(key),
+        stalled: isThreadStalled(thread, Date.parse(now)),
+      }),
     );
     openThreads.push(thread);
   }
@@ -397,10 +404,11 @@ export function ProjectsPage() {
       );
     });
   };
-  const settle = (thread: EnvironmentThreadShell, unmergedWorkConfirmed = false) => {
+  const settle = (thread: EnvironmentThreadShell, batchConfirmed = false) => {
     void (async () => {
       const result = await settleThread(scopeThreadRef(thread.environmentId, thread.id), {
-        unmergedWorkConfirmed,
+        unmergedWorkConfirmed: batchConfirmed,
+        runningChildrenConfirmed: batchConfirmed,
       });
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
@@ -431,11 +439,11 @@ export function ProjectsPage() {
     // One question for the whole project, as for a range in the sidebar, instead of one per thread.
     onSettleFinished: (card) => {
       const threads = card.finishedThreads;
-      void confirmSettlingUnmergedWork(
-        threads.map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
-      ).then((confirmed) => {
-        if (confirmed) for (const thread of threads) settle(thread, true);
-      });
+      const threadRefs = threads.map((thread) => scopeThreadRef(thread.environmentId, thread.id));
+      void (async () => {
+        if (!(await confirmDismissingThreads(threadRefs, "settle"))) return;
+        for (const thread of threads) settle(thread, true);
+      })();
     },
     onToggleSidebarFolder: (card) =>
       setProjectExpanded(sidebarFolderKeys(card), !sidebarFolderOpen(card)),
@@ -878,7 +886,11 @@ function ProjectCardView(props: { card: ProjectCard; handlers: ProjectCardHandle
   const preview = capSidebarFolderThreads(
     card.threads,
     PROJECT_CARD_PREVIEW_COUNT,
-    (thread) => handlers.stateOf(thread) !== "quiet",
+    // An unread finished run folds like a quiet one; every scheduled run ends unread.
+    (thread) => {
+      const state = handlers.stateOf(thread);
+      return state === "attention" || state === "working";
+    },
   );
   const rows = showingAll ? card.threads : preview.visible;
   const archived = card.group.archived;
@@ -959,11 +971,14 @@ function ProjectThreadRow(props: {
   onSettle: ((thread: EnvironmentThreadShell) => void) | null;
 }) {
   const { thread, onSettle } = props;
+  const stall = useThreadStall(thread);
   const status = resolveThreadRowStatus({
     status: resolveThreadStatus(thread),
     goalActive: thread.goal?.status === "active",
     isWoke: props.woke,
     isUnread: props.state === "done",
+    waitingOn: threadWaitingOnCount(thread),
+    stalled: stall !== null,
   });
   return (
     <li className="group/project-row relative">

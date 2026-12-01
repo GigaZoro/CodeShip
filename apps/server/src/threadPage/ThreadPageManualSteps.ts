@@ -3,7 +3,7 @@ import {
   ManualStepsListError,
   type ManualStepsListFailure,
   type ManualStepsListResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/manualSteps";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -15,7 +15,6 @@ import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 
-import * as Settings from "../serverSettings.ts";
 import {
   readThreadPagePages,
   THREADPAGE_API_URL,
@@ -34,6 +33,7 @@ import {
   type ThreadPageNoteSummary,
   type ThreadPageThread,
 } from "./manualSteps.ts";
+import { retryWithNewerToken, ThreadPageToken } from "./ThreadPageToken.ts";
 
 // List cursors page 50 at a time; these caps bound a read to a few hundred requests at worst.
 const MAX_FOLDER_PAGES = 20;
@@ -142,7 +142,7 @@ export class ThreadPageManualSteps extends Context.Service<
 
 const make = Effect.gen(function* () {
   const client = yield* HttpClient.HttpClient;
-  const settingsService = yield* Settings.ServerSettingsService;
+  const tokens = yield* ThreadPageToken;
   const requestSlots = yield* Semaphore.make(MAX_CONCURRENT_REQUESTS);
 
   const get = Effect.fn("ThreadPageManualSteps.get")(function* (
@@ -199,19 +199,35 @@ const make = Effect.gen(function* () {
   // One lookup at a time, so concurrent callers share a single read of the list.
   const lookupLock = yield* Semaphore.make(1);
 
-  const readToken = settingsService.getSettings.pipe(
-    Effect.map((settings) => settings.threadPage.apiToken),
-    Effect.mapError(() => failure("unreachable", "Could not read the ThreadPage token.")),
+  const readToken = tokens.current.pipe(
+    Effect.mapError((error) =>
+      error._tag === "ThreadPageTokenUnreadableError"
+        ? failure("token-unreadable", error.message)
+        : failure("unreachable", "Could not read the ThreadPage token."),
+    ),
+    Effect.tapError((error) =>
+      Effect.logWarning("ThreadPage token read failed", {
+        reason: error.reason,
+        detail: error.detail,
+      }),
+    ),
   );
 
   const mapReadError = (error: unknown) =>
     isManualStepsListError(error) ? error : describeFailure(error);
 
+  const withToken = <A, E, R>(token: string, use: (token: string) => Effect.Effect<A, E, R>) =>
+    retryWithNewerToken(
+      tokens,
+      token,
+      (current) => use(current).pipe(Effect.mapError(mapReadError)),
+      (error) => error.reason === "token-rejected",
+    );
+
   const list = Effect.gen(function* () {
     const token = yield* readToken;
     if (token.length === 0) return { _tag: "NotConnected" } as const;
-    const steps = yield* read(token).pipe(
-      Effect.mapError(mapReadError),
+    const steps = yield* withToken(token, read).pipe(
       Effect.tapError((error) =>
         Effect.logWarning("ThreadPage manual steps read failed", {
           reason: error.reason,
@@ -263,28 +279,29 @@ const make = Effect.gen(function* () {
       if (token.length === 0) {
         return yield* failure("token-rejected", "No ThreadPage token is set.");
       }
-      return yield* Effect.gen(function* () {
-        const summaries: ReadonlyArray<ThreadPageNoteSummary> = yield* readThreadPagePages(
-          MAX_NOTE_PAGES,
-          (cursor) =>
-            get(token, `/threads/${encodeURIComponent(threadId)}/notes`, {
-              limit: THREADPAGE_PAGE_SIZE,
-              ...(cursor === null ? {} : { cursor }),
-            }).pipe(Effect.flatMap(decodeNotePage)),
-        );
-        const bodies = yield* Effect.forEach(
-          selectNotesToRead(summaries),
-          (id) =>
-            get(token, `/notes/${encodeURIComponent(id)}`, {}).pipe(Effect.flatMap(decodeNote)),
-          { concurrency: 4 },
-        );
-        return limitNotes(
-          bodies
-            .filter((note) => !note.trashed)
-            .map((note) => ({ createdAt: note.created_at, markdown: note.markdown })),
-        );
-      }).pipe(
-        Effect.mapError(mapReadError),
+      return yield* withToken(token, (token) =>
+        Effect.gen(function* () {
+          const summaries: ReadonlyArray<ThreadPageNoteSummary> = yield* readThreadPagePages(
+            MAX_NOTE_PAGES,
+            (cursor) =>
+              get(token, `/threads/${encodeURIComponent(threadId)}/notes`, {
+                limit: THREADPAGE_PAGE_SIZE,
+                ...(cursor === null ? {} : { cursor }),
+              }).pipe(Effect.flatMap(decodeNotePage)),
+          );
+          const bodies = yield* Effect.forEach(
+            selectNotesToRead(summaries),
+            (id) =>
+              get(token, `/notes/${encodeURIComponent(id)}`, {}).pipe(Effect.flatMap(decodeNote)),
+            { concurrency: 4 },
+          );
+          return limitNotes(
+            bodies
+              .filter((note) => !note.trashed)
+              .map((note) => ({ createdAt: note.created_at, markdown: note.markdown })),
+          );
+        }),
+      ).pipe(
         Effect.tapError((error) =>
           Effect.logWarning("ThreadPage notes read failed", {
             reason: error.reason,

@@ -1,12 +1,10 @@
+import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { IDLE_COMPACTION_TEXT } from "@t3tools/contracts/orchestrationV2";
 import {
-  CommandId,
-  IDLE_COMPACTION_TEXT,
-  MessageId,
+  isProviderInstanceBackgroundAllowed,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
-  type RunId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -47,7 +45,8 @@ export const make = Effect.gen(function* () {
             current,
             thread.projectId,
             thread.providerInstanceId,
-          )
+          ) ||
+          !isProviderInstanceBackgroundAllowed(current, thread.providerInstanceId)
         )
           return;
         const records = yield* projections.getThreadRecords(
@@ -70,7 +69,8 @@ export const make = Effect.gen(function* () {
             current,
             records.thread.projectId,
             records.thread.providerInstanceId,
-          )
+          ) ||
+          !isProviderInstanceBackgroundAllowed(current, records.thread.providerInstanceId)
         )
           return;
         const latestRun = records.runs.reduce<(typeof records.runs)[number] | undefined>(
@@ -97,6 +97,8 @@ export const make = Effect.gen(function* () {
           threadId,
           text: IDLE_COMPACTION_TEXT,
           attachments: [],
+          // It keeps that run's context cheap for what follows, so it serves the same demand.
+          demandSourceRunId: runId,
           createdBy: "agent",
           creationSource: "server",
           idleCompaction: "beforeCacheExpires",

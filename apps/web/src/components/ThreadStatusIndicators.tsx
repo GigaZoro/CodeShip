@@ -7,8 +7,10 @@ import {
 } from "@t3tools/client-runtime/environment";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
 import { useStableCallback } from "~/hooks/useStableCallback";
+import { useThreadStall } from "~/hooks/useThreadStall";
 
 import { pullRequestDetailToVcsStatus } from "@t3tools/client-runtime/state/pull-requests";
+import { threadWaitingLabel } from "@t3tools/client-runtime/state/thread-status";
 import {
   resolveEnvironmentMachineKind,
   type EnvironmentId,
@@ -520,10 +522,13 @@ export function terminalStatusFromRunningIds(
   }
   return {
     label: t("Terminal process running"),
-    colorClass: "text-teal-600 dark:text-teal-300/90",
+    colorClass: "text-teal-600 dark:text-teal-300/90 calm:text-calm-quiet",
     pulse: true,
   };
 }
+
+/** The Calm look keeps live statuses still; the solid dot and the timer already say "working". */
+const STATUS_PULSE_CLASS = "motion-safe:animate-status-pulse calm:animate-none";
 
 function synchronizeTerminalPulse(event: AnimationEvent<SVGSVGElement>) {
   if (event.animationName !== "status-pulse") return;
@@ -576,7 +581,7 @@ export function ThreadTerminalStatusButton({
         }
       >
         <TerminalIcon
-          className="size-3.5 motion-safe:animate-status-pulse"
+          className={`size-3.5 ${STATUS_PULSE_CLASS}`}
           onAnimationStart={synchronizeTerminalPulse}
         />
       </TooltipTrigger>
@@ -626,6 +631,8 @@ function ThreadStatusLabel({
   status: ThreadStatusPill;
   compact?: boolean;
 }) {
+  const text =
+    status.waitingOn === undefined ? t(status.label) : threadWaitingLabel(status.waitingOn);
   if (compact) {
     return (
       <Tooltip>
@@ -633,18 +640,18 @@ function ThreadStatusLabel({
           render={
             <span
               role="img"
-              aria-label={t(status.label)}
+              aria-label={text}
               className={`inline-flex size-3.5 shrink-0 items-center justify-center ${status.colorClass}`}
             />
           }
         >
           <span
             className={`size-[9px] rounded-full ${status.dotClass} ${
-              status.pulse ? "motion-safe:animate-status-pulse" : ""
+              status.pulse ? STATUS_PULSE_CLASS : ""
             }`}
           />
         </TooltipTrigger>
-        <TooltipPopup side="top">{t(status.label)}</TooltipPopup>
+        <TooltipPopup side="top">{text}</TooltipPopup>
       </Tooltip>
     );
   }
@@ -655,19 +662,23 @@ function ThreadStatusLabel({
         render={
           <span
             role="img"
-            aria-label={t(status.label)}
+            aria-label={text}
             className={`inline-flex items-center gap-1 text-3xs ${status.colorClass}`}
           />
         }
       >
         <span
           className={`h-1.5 w-1.5 rounded-full ${status.dotClass} ${
-            status.pulse ? "motion-safe:animate-status-pulse" : ""
+            status.pulse ? STATUS_PULSE_CLASS : ""
           }`}
         />
-        <span className="hidden md:inline">{t(status.label)}</span>
+        <span className="hidden md:inline">{text}</span>
+        {/* Narrow rows hide the label, so the count stays beside the dot. */}
+        {status.waitingOn ? (
+          <span className="tabular-nums md:hidden">{status.waitingOn}</span>
+        ) : null}
       </TooltipTrigger>
-      <TooltipPopup side="top">{t(status.label)}</TooltipPopup>
+      <TooltipPopup side="top">{text}</TooltipPopup>
     </Tooltip>
   );
 }
@@ -719,11 +730,13 @@ export function ThreadRowLeadingStatus({ thread }: { thread: SidebarThreadSummar
     pr,
     linkedPullRequest?.sourceControlProvider ?? resolveDisplayedThreadPrProvider(displayedPrInput),
   );
+  const stall = useThreadStall(thread);
   const threadStatus = resolveThreadStatusPill({
     thread: {
       ...thread,
       lastVisitedAt,
     },
+    stalled: stall !== null,
   });
 
   const supportsMultiplePullRequests = useSupportsMultiplePullRequests(thread.environmentId);
@@ -801,7 +814,7 @@ export function ThreadRowTrailingStatus({ thread }: { thread: SidebarThreadSumma
             }
           >
             <TerminalIcon
-              className={`size-3 ${terminalStatus.pulse ? "motion-safe:animate-status-pulse" : ""}`}
+              className={`size-3 ${terminalStatus.pulse ? STATUS_PULSE_CLASS : ""}`}
               onAnimationStart={synchronizeTerminalPulse}
             />
           </TooltipTrigger>

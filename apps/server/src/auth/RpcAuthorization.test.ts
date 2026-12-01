@@ -4,29 +4,34 @@ import {
   AuthFilesystemReadScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
-  DEFAULT_SERVER_SETTINGS,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  SecretProviderId,
-  ThreadId,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSourceControlWriteScope,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
+} from "@t3tools/contracts/auth";
+import {
+  ThreadId,
   CommandId,
   MessageId,
-  ORCHESTRATION_V2_WS_METHODS,
   RunId,
   ScheduledTaskId,
-  WS_METHODS,
-  WsRpcGroup,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { WsRpcGroup } from "@t3tools/contracts/rpc";
+import { WS_METHODS } from "@t3tools/contracts/wsMethods";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as RpcTest from "effect/rpc/RpcTest";
+import * as UpdateDrain from "../cloud/updateDrain.ts";
 
 import {
   RPC_REQUIRED_SCOPES,
@@ -529,4 +534,67 @@ it.effect("checks orchestration writes and requires provider management for /log
     yield* manager[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](message("manager", "/logout"));
     expect(handled).toEqual(["hello", "star", "manager"]);
   }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "server.drainForUpdate requires AuthEnvironmentMaintainScope, holds UpdateDrain while open, and releases on close",
+  () =>
+    Effect.gen(function* () {
+      const drainRef = yield* SubscriptionRef.make<UpdateDrain.DrainState>({
+        holders: 0,
+        peopleHolders: 0,
+        admitting: 0,
+      });
+      const tested = [WS_METHODS.serverDrainForUpdate] as const;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+            !(tested as ReadonlyArray<string>).includes(tag),
+        ),
+      );
+      const handler = group.toLayerHandler(WS_METHODS.serverDrainForUpdate, () =>
+        Stream.unwrap(
+          UpdateDrain.drainUntilClosed("everything").pipe(
+            Effect.provideService(UpdateDrain.UpdateDrain, drainRef),
+            Effect.as(
+              UpdateDrain.watchDrainingRef(drainRef).pipe(
+                Stream.map((draining) => ({
+                  work: [],
+                  runningTurns: [],
+                  commands: [],
+                  ...(draining ? { draining: true as const } : {}),
+                })),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      const reader = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthOrchestrationReadScope]))),
+      );
+      expect(
+        yield* reader[WS_METHODS.serverDrainForUpdate]({}).pipe(Stream.runHead, Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthEnvironmentMaintainScope,
+      });
+      expect((yield* SubscriptionRef.get(drainRef)).holders).toBe(0);
+
+      const maintainer = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(handler, RpcAuthorization.layer([AuthEnvironmentMaintainScope])),
+        ),
+      );
+      const seen = yield* Queue.unbounded<boolean | undefined>();
+      const streamFiber = yield* maintainer[WS_METHODS.serverDrainForUpdate]({}).pipe(
+        Stream.runForEach((hold) => Queue.offer(seen, hold.draining)),
+        Effect.forkChild,
+      );
+      expect(yield* Queue.take(seen)).toBe(true);
+      expect((yield* SubscriptionRef.get(drainRef)).holders).toBe(1);
+
+      yield* Fiber.interrupt(streamFiber);
+      expect((yield* SubscriptionRef.get(drainRef)).holders).toBe(0);
+    }).pipe(Effect.scoped),
 );

@@ -4,11 +4,12 @@ An eval runs a real model against T3.CodeShip's real text or code and scores wha
 
 Write or run an eval when a change affects what a model sees or does: agent instructions, MCP tool descriptions and schemas, tool results, generated titles, or the guidance an agent gets for a feature such as Device Manager.
 
-| Eval                            | Measures                                                                                             |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| [mcp-tool-use](mcp-tool-use/)   | Whether agents use T3's MCP tools correctly, including device routing and recovery, in fake threads. |
-| [thread-titles](thread-titles/) | Whether generated thread titles name the right subject.                                              |
-| [test-signal](test-signal/)     | Whether a cheap model running the test-signal check flags low-signal tests.                          |
+| Eval                              | Measures                                                                                             |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| [mcp-tool-use](mcp-tool-use/)     | Whether agents use T3's MCP tools correctly, including device routing and recovery, in fake threads. |
+| [thread-titles](thread-titles/)   | Whether generated thread titles name the right subject.                                              |
+| [test-signal](test-signal/)       | Whether a cheap model running the test-signal check flags low-signal tests.                          |
+| [worker-routing](worker-routing/) | Verified coding outcomes, elapsed time, and observed whole-request usage for paired worker routes.   |
 
 ## Run an eval
 
@@ -18,7 +19,7 @@ Write or run an eval when a change affects what a model sees or does: agent inst
 
 Each eval's README lists its models, flags, and cost. Start with one case and one sample to check the setup.
 
-Evals call paid models, so CI does not run them. CI typechecks this package and runs the graders' unit tests.
+Live evals use provider capacity and can incur charges. CI typechecks this package and runs the graders' unit tests. The worker-routing benchmark accepts only included ChatGPT subscription usage. Its fixture controls run without signing in.
 
 ## The shape of an eval
 

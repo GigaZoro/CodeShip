@@ -1,6 +1,9 @@
 import type {
+  ModelSelection,
   ProviderCreditGrant,
+  ProviderLimitAlternative,
   ProviderRetryUsageLimitResult,
+  ProviderThreadLimitStandResult,
   ProviderUsageHold,
   ServerProvider,
 } from "@t3tools/contracts";
@@ -30,6 +33,8 @@ export function describeUsageHold(
   hold: ProviderUsageHold,
   formatTime: (isoDate: string) => string,
 ): string {
+  if (hold.apiCredit)
+    return t("API credit spent; waits for the next billing cycle or a successful credit check");
   if (hold.appCap) return t("ChatGPT's app limit stopped it");
   if (hold.heldUntil === undefined) return t("Held until its next turn");
   const time = formatTime(hold.heldUntil);
@@ -67,6 +72,12 @@ export function describeRetryOutcome(
         : t("Send a message to try the account again.");
     return { limited: false, title: t("Account released"), description };
   }
+  if (result.limitedUntil === null)
+    return {
+      limited: true,
+      title: t("Account still limited"),
+      description: t("The account is waiting for available usage."),
+    };
   const time = formatTime(result.limitedUntil);
   const held = result.estimated
     ? t("Its usage limit still holds it until about {time}.", { time })
@@ -87,5 +98,39 @@ export function describeRetryOutcome(
     limited: true,
     title: t("Account still limited"),
     description: credits === null ? held : `${held} ${credits}`,
+  };
+}
+export const apiCreditCheckDescription = () =>
+  t(
+    "Runs a tiny billable check when API credits are next in expiry order. The account stays blocked until the next cycle or the API confirms available credit.",
+  );
+
+/** The selection a one-click switch applies: the alternative's account and model, on Auto only when the chat was. */
+export function limitAlternativeSelection(
+  alternative: ProviderLimitAlternative,
+  current: ModelSelection,
+): ModelSelection {
+  return {
+    instanceId: alternative.instanceId,
+    model: alternative.model,
+    ...(current.autoAccount === true ? { autoAccount: true } : {}),
+  };
+}
+
+/** What the composer says when every account of the chat's provider is out of usage. */
+export function describeLimitStand(
+  limited: NonNullable<ProviderThreadLimitStandResult["limited"]>,
+  providerName: string,
+  formatTime: (isoDate: string) => string,
+): { readonly title: string; readonly description: string } {
+  const time = formatTime(limited.until);
+  return {
+    title: t("Every {provider} account is out of usage", { provider: providerName }),
+    description:
+      limited.alternatives.length > 0
+        ? t("The first one has room again {time}. Another provider can run this chat now.", {
+            time,
+          })
+        : t("This chat can run again {time}.", { time }),
   };
 }

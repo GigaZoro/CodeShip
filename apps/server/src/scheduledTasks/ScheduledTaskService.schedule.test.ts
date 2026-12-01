@@ -1,24 +1,26 @@
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
-import {
-  type MemoryShortage,
-  type ModelSelection,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ScheduledTask,
-  ScheduledTaskUpsertInput,
-  type ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import type { Project } from "@t3tools/contracts/project";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ScheduledTask, ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Schema from "effect/Schema";
@@ -26,7 +28,9 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
+import { AutoQuotaRouting } from "../orchestration-v2/AutoQuotaRouting.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -40,6 +44,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import { UpdateDrain } from "../cloud/updateDrain.ts";
 
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
@@ -331,7 +336,7 @@ it.effect.each([
         Effect.provide(layer),
         Effect.provideServiceEffect(
           UpdateDrain,
-          SubscriptionRef.make({ holders: 1, admitting: 0 }),
+          SubscriptionRef.make({ holders: 1, peopleHolders: 1, admitting: 0 }),
         ),
       );
 
@@ -410,7 +415,10 @@ it.effect("runs a fixed-time run an update held once a restart cut its run condi
       return task;
     }).pipe(
       Effect.provide(layer),
-      Effect.provideServiceEffect(UpdateDrain, SubscriptionRef.make({ holders: 1, admitting: 0 })),
+      Effect.provideServiceEffect(
+        UpdateDrain,
+        SubscriptionRef.make({ holders: 1, peopleHolders: 1, admitting: 0 }),
+      ),
     );
 
     yield* Effect.gen(function* () {
@@ -447,6 +455,7 @@ const runHistoryLayer = (
     typeof layerSharedTaskDependencies
   > = layerSharedTaskDependencies(),
   threads = Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+  repoAdmission: Layer.Layer<RepoConcurrencyAdmission.RepoConcurrencyAdmission> = RepoConcurrencyAdmission.layerTest(),
 ) =>
   ScheduledTaskService.layer.pipe(
     Layer.provide(
@@ -465,6 +474,7 @@ const runHistoryLayer = (
         sharedDependencies,
         Layer.mock(SecretRequests.SecretRequests)({}),
         accountRouting,
+        repoAdmission,
       ),
     ),
   );
@@ -698,14 +708,14 @@ it.effect("keeps a run that failed before it had a thread, next to the run after
       expect(runs[1]?.error).toContain("Claude is out of usage until Friday.");
 
       // Each task keeps its latest 50 runs, and older ones from the last 90 days; the list shows
-      // the newest 90, room for 50 runs and the four quiet skip buckets.
+      // the newest 100, room for 50 runs and the five quiet skip buckets.
       const sql = yield* SqlClient.SqlClient;
       const insertRun = (runId: string, startedAt: string) =>
         sql`INSERT INTO scheduled_task_runs (run_id, task_id, trigger, started_at, outcome)
           VALUES (${runId}, ${task.id}, 'scheduled', ${startedAt}, 'succeeded')`;
       yield* insertRun("expired", "2026-08-01T00:00:00.000Z");
       yield* insertRun("in-window", "2026-08-13T00:00:00.000Z");
-      for (let index = 0; index < 90; index += 1) {
+      for (let index = 0; index < 100; index += 1) {
         yield* insertRun(
           `recent-${index}`,
           DateTime.formatIso(
@@ -716,14 +726,14 @@ it.effect("keeps a run that failed before it had a thread, next to the run after
       yield* TestClock.adjust("1 minute");
       yield* service.runNow({ id: task.id });
       const kept = (yield* service.listRuns({ id: task.id })).runs;
-      expect(kept).toHaveLength(90);
+      expect(kept).toHaveLength(100);
       expect(kept[0]?.threadId).toBe("thread-second");
       const stored = yield* sql<{ run_id: string }>`
         SELECT run_id FROM scheduled_task_runs WHERE run_id IN ('expired', 'in-window')`;
       expect(stored).toEqual([{ run_id: "in-window" }]);
       const counted = yield* sql<{ count: number }>`
         SELECT COUNT(*) AS count FROM scheduled_task_runs WHERE task_id = ${task.id}`;
-      expect(counted).toEqual([{ count: 94 }]);
+      expect(counted).toEqual([{ count: 104 }]);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -746,11 +756,12 @@ it.effect.each([
           Ref.update(launchedOn, (ids) => [...ids, input.modelSelection.instanceId]).pipe(
             Effect.as({ threadId: ThreadId.make("thread-spare"), resumed: false } as never),
           ),
-        Layer.succeed(AccountRouting.AccountRouting, {
+        Layer.mock(AccountRouting.AccountRouting)({
           accountsWithRoom: () => Effect.succeed([]),
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
-          route: (input) => Effect.succeed(input.selection),
+          threadLimitStand: () => Effect.succeed(null),
+          route: (input) => Effect.succeed({ selection: input.selection, move: null }),
           failoverLaunch: (input) =>
             Effect.succeed({
               selection: { ...input.selection, instanceId: spare },
@@ -803,16 +814,58 @@ it.effect(
       const asked = yield* Ref.make<
         ReadonlyArray<Parameters<AccountRouting.AccountRouting["Service"]["scheduledRunBlock"]>[0]>
       >([]);
+      const snapshots = yield* Queue.unbounded<ReadonlyArray<ServerProvider>>();
+      const cachedChecks = yield* Queue.unbounded<void>();
+      const snapshot = (status: ServerProvider["status"]): ReadonlyArray<ServerProvider> => [
+        {
+          instanceId: ProviderInstanceId.make("codex_main"),
+          driver: codex,
+          enabled: true,
+          installed: true,
+          version: null,
+          status,
+          auth: { status: "authenticated" },
+          checkedAt: "2026-11-10T12:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+        },
+      ];
       const layer = runHistoryLayer(
         (input) =>
           Ref.update(launched, (titles) => [...titles, input.title]).pipe(
             Effect.as({ threadId: ThreadId.make("thread-room"), resumed: false } as never),
           ),
-        Layer.mock(AccountRouting.AccountRouting)({
-          scheduledRunBlock: (input) =>
-            Ref.update(asked, (inputs) => [...inputs, input]).pipe(Effect.andThen(Ref.get(block))),
-          failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
-        }),
+        Layer.mergeAll(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([]),
+            streamChanges: Stream.fromQueue(snapshots),
+          }),
+          Layer.mock(AccountRouting.AccountRouting)({
+            scheduledRunBlock: (input) =>
+              Ref.update(asked, (inputs) => [...inputs, input]).pipe(
+                Effect.andThen(
+                  input.selection?.quotaAwareAuto ? Effect.succeed(null) : Ref.get(block),
+                ),
+              ),
+            failoverLaunch: (input) =>
+              Effect.succeed({ selection: input.selection, failover: null }),
+          }),
+          Layer.mock(AutoQuotaRouting)({
+            availability: (input) =>
+              (input.cachedOnly ? Queue.offer(cachedChecks, undefined) : Effect.void).pipe(
+                Effect.as({
+                  kind: "measured" as const,
+                  selection: {
+                    instanceId: ProviderInstanceId.make("codex_main"),
+                    model: "available-at-reset",
+                  },
+                  driver: codex,
+                  atMs: Date.parse(until),
+                }),
+              ),
+          }),
+        ),
       );
       yield* Effect.gen(function* () {
         const service = yield* ScheduledTaskService.ScheduledTaskService;
@@ -827,6 +880,7 @@ it.effect(
         const { task: once } = yield* service.upsert(
           yield* historyTask("Once", {
             schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+            modelSelection: { instanceId: "carrier", model: "placeholder", quotaAwareAuto: true },
           }),
           ScheduledTaskService.CHANGED_IN_APP,
         );
@@ -866,6 +920,28 @@ it.effect(
         const listed = (yield* service.list()).tasks;
         expect(byId(listed, task.id)).toMatchObject({ runCount: 0, lastRunAt: null });
 
+        // A provider change re-judges the waiting Auto task as its run would, from cached readings.
+        const deferred = byId(listed, once.id)!;
+        const readmitted = service.subscribeList().pipe(
+          Stream.filter(({ tasks }) => byId(tasks, once.id)?.nextRunAt !== until),
+          Stream.runHead,
+          Effect.as("readmitted" as const),
+        );
+        yield* Queue.offer(snapshots, snapshot("ready"));
+        expect(
+          yield* Effect.raceFirst(
+            Queue.take(cachedChecks).pipe(Effect.as("checked" as const)),
+            readmitted,
+          ),
+        ).toBe("checked");
+        yield* Queue.offer(snapshots, snapshot("warning"));
+        yield* Queue.take(cachedChecks);
+        expect(byId((yield* service.list()).tasks, once.id)).toMatchObject({
+          nextRunAt: until,
+          updatedAt: deferred.updatedAt,
+        });
+        expect((yield* service.listRuns({ id: once.id })).runs).toHaveLength(1);
+
         // Peers read the occurrence from the task row, which history writes may not have reached.
         const sql = yield* SqlClient.SqlClient;
         yield* sql`CREATE TRIGGER no_run_history BEFORE INSERT ON scheduled_task_runs
@@ -886,8 +962,14 @@ it.effect(
 it.effect.each([
   { scenario: "configured alternative", explicit: true, codexLimited: false },
   { scenario: "Auto model", explicit: false, codexLimited: false },
+  {
+    scenario: "fresh Auto with an exhausted placeholder",
+    explicit: false,
+    codexLimited: false,
+    fresh: true,
+  },
   { scenario: "all providers limited", explicit: true, codexLimited: true },
-])("routes a scheduled occurrence with $scenario", ({ explicit, codexLimited }) =>
+])("routes a scheduled occurrence with $scenario", ({ explicit, codexLimited, fresh }) =>
   Effect.gen(function* () {
     const start = "2026-11-10T12:00:00.000Z";
     const codexReset = "2026-11-10T14:00:00.000Z";
@@ -895,6 +977,7 @@ it.effect.each([
     yield* TestClock.setTime(Date.parse(start));
     const codex = ProviderInstanceId.make("codex_test");
     const claude = ProviderInstanceId.make("claude_primary");
+    const freshSelection = { instanceId: claude, model: "claude-opus-5-5", quotaAwareAuto: true };
     const alternative = {
       instanceId: codex,
       model: "gpt-alternative",
@@ -960,13 +1043,26 @@ it.effect.each([
         Ref.update(launches, (seen) => [...seen, input]).pipe(
           Effect.as({ threadId: ThreadId.make("thread-codex"), resumed: false } as never),
         ),
-      routing,
+      Layer.merge(
+        routing,
+        Layer.mock(AutoQuotaRouting)({
+          availability: () =>
+            Effect.succeed({
+              kind: "ready",
+              selection: alternative,
+              driver: ProviderDriverKind.make("codex"),
+              entitlement: "included-workspace",
+              onCredits: false,
+            }),
+        }),
+      ),
     );
     yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       const { task } = yield* service.upsert(
         yield* historyTask("Routed occurrence", {
           schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+          ...(fresh ? { modelSelection: freshSelection } : {}),
           ...(explicit ? { fallbackModelSelections: [alternative] } : {}),
         }),
         ScheduledTaskService.CHANGED_IN_APP,
@@ -996,6 +1092,9 @@ it.effect.each([
             usageLimit: { driver: "codex", until: codexReset },
           },
         ]);
+      } else if (fresh) {
+        expect(sent).toMatchObject([{ modelSelection: freshSelection }]);
+        expect(runs).toMatchObject([{ outcome: "succeeded" }]);
       } else {
         expect(sent).toMatchObject([
           {
@@ -1014,6 +1113,7 @@ it.effect.each([
 it.effect.each([
   { why: "returns before its next time", untilAt: [10, 12], nextAt: [10, 12] },
   { why: "returns after its next time", untilAt: [11, 9], nextAt: [11, 7] },
+  { why: "has no known reset time", untilAt: null, nextAt: [11, 7] },
 ] as const)(
   "a fixed-time run skipped for usage waits once for the room when it $why",
   ({ untilAt, nextAt }) =>
@@ -1027,7 +1127,7 @@ it.effect.each([
         DateTime.formatIso(DateTime.toUtc(at(day, hour)));
       yield* TestClock.setTime(DateTime.toEpochMillis(at(10, 6, 59)));
       const launched = yield* Ref.make<ReadonlyArray<string>>([]);
-      const until = isoAt(untilAt[0], untilAt[1]);
+      const until = untilAt === null ? null : isoAt(untilAt[0], untilAt[1]);
       const block = yield* Ref.make<AccountRouting.UsageBlock | null>({
         driver: ProviderDriverKind.make("claude"),
         until,
@@ -1063,9 +1163,16 @@ it.effect.each([
         );
 
         yield* Ref.set(block, null);
+        const ran = yield* service.subscribeList().pipe(
+          Stream.filter(({ tasks }) =>
+            tasks.some((entry) => entry.id === task.id && entry.lastRunStatus === "succeeded"),
+          ),
+          Stream.runHead,
+          Effect.forkChild,
+        );
         yield* TestClock.setTime(Date.parse(isoAt(nextAt[0], nextAt[1])) + 5_000);
         yield* TestClock.adjust("6 seconds");
-        yield* Effect.yieldNow;
+        yield* Fiber.join(ran);
         expect(yield* Ref.get(launched)).toEqual(["Daily"]);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
@@ -1268,9 +1375,18 @@ it.effect.each([
           "scheduled",
           iso(at),
         );
+      // An occurrence whose origin is lost still serves a demand: the one its launch key names.
+      const [lost] = yield* sql<{ run_id: string }>`
+        SELECT run_id FROM scheduled_task_runs WHERE task_id = ${task.id} AND outcome <> 'skipped'
+        ORDER BY started_at LIMIT 1`;
       expect(demands).toEqual([
         legacy
-          ? null
+          ? originalDemandId(
+              "scheduled-task",
+              HERE_ENVIRONMENT_ID,
+              task.id,
+              lost!.run_id.replace(/:catch_up$/, ":scheduled"),
+            )
           : demand(
               probe === "reschedule" ? retry : probe === "superseded" ? "2026-11-10T07:00Z" : first,
             ),
@@ -1316,6 +1432,239 @@ it.effect("separates bound fixed-time runs of tasks recreated in the same clock 
     }
     expect(demands).toEqual([expect.stringMatching(/^demand:/), expect.stringMatching(/^demand:/)]);
     expect(demands[0]).not.toBe(demands[1]);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each([
+  { restart: false, until: null },
+  { restart: true, until: null },
+  { restart: false, until: "2026-12-01T00:00:00.000Z" },
+  { restart: true, until: "2026-12-01T00:00:00.000Z" },
+])(
+  "readmits a once usage wait when capacity returns (restart: $restart, until: $until)",
+  ({ restart, until }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+      const snapshots = yield* Queue.unbounded<ReadonlyArray<ServerProvider>>();
+      const account = (
+        balanceState: "available" | "exhausted",
+        auth: "authenticated" | "unauthenticated" = "authenticated",
+      ): ServerProvider => ({
+        instanceId: ProviderInstanceId.make("claude_api"),
+        driver: ProviderDriverKind.make("claudeAgent"),
+        billingKind: until === null ? "plan" : "payPerUse",
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: auth },
+        checkedAt: "2026-11-10T12:00:00.000Z",
+        models: [],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: "2026-11-10T12:00:00.000Z",
+          windows: [],
+          usageAllowed: balanceState === "available",
+        },
+        payPerUse:
+          until === null
+            ? undefined
+            : {
+                linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
+                grantUsd: 50,
+                meteringStartedAt: "2026-09-01T00:00:00.000Z",
+                unpricedUsage: false,
+                cycleStart: "2026-09-01T00:00:00.000Z",
+                cycleEnd: "2026-12-01T00:00:00.000Z",
+                estimatedRemainingUsd: 48,
+                balanceState,
+                checkedAt: "2026-11-10T12:00:00.000Z",
+                spendSource: "metered",
+                spendUsd: null,
+              },
+      });
+      const provider = yield* Ref.make(account("exhausted"));
+      const launches = yield* Ref.make<ReadonlyArray<string>>([]);
+      const dependencies = Layer.mergeAll(
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Ref.get(provider).pipe(Effect.map((value) => [value])),
+          streamChanges: Stream.fromQueue(snapshots),
+        }),
+        Layer.mock(AccountRouting.AccountRouting)({
+          scheduledRunBlock: () =>
+            Ref.get(provider).pipe(
+              Effect.map((value) =>
+                value.usageLimits?.usageAllowed === true ||
+                value.payPerUse?.balanceState === "available"
+                  ? null
+                  : {
+                      driver: value.driver,
+                      until,
+                      accounts: [value.instanceId],
+                    },
+              ),
+            ),
+          failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
+        }),
+      );
+      const layer = runHistoryLayer(
+        (input) =>
+          Ref.update(launches, (titles) => [...titles, input.title]).pipe(
+            Effect.as({ threadId: ThreadId.make("thread-recredited"), resumed: false } as never),
+          ),
+        dependencies,
+      );
+      const awaitTask = (
+        service: ScheduledTaskService.ScheduledTaskService["Service"],
+        title: string,
+        done: (task: ScheduledTask) => boolean,
+      ) =>
+        service.subscribeList().pipe(
+          Stream.filter(({ tasks }) => tasks.some((task) => task.title === title && done(task))),
+          Stream.runHead,
+        );
+      const resumed = Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const ran = yield* awaitTask(
+          service,
+          "Waiting",
+          (task) => task.lastRunStatus === "succeeded",
+        ).pipe(Effect.forkChild);
+        yield* TestClock.adjust("6 seconds");
+        yield* Fiber.join(ran);
+        expect(yield* Ref.get(launches)).toEqual(["Waiting"]);
+        expect((yield* service.list()).tasks.find((task) => task.title === "Paused")?.enabled).toBe(
+          false,
+        );
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const waiting = yield* service.upsert(
+          yield* historyTask("Waiting", {
+            schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const paused = yield* service.upsert(
+          yield* historyTask("Paused", {
+            schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const skipped = yield* awaitTask(
+          service,
+          "Waiting",
+          (task) => task.nextRunAt === until,
+        ).pipe(Effect.forkChild);
+        yield* TestClock.adjust("35 seconds");
+        yield* Fiber.join(skipped);
+        yield* service.setEnabled(
+          { id: paused.task.id, enabled: false },
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        expect((yield* service.listRuns({ id: waiting.task.id })).runs[0]).toMatchObject({
+          skipReason: "usage_limited",
+          usageLimit: { until },
+        });
+        yield* Queue.offer(snapshots, [account("exhausted", "unauthenticated")]);
+        yield* Queue.offer(snapshots, [account("exhausted")]);
+        expect(yield* Ref.get(launches)).toEqual([]);
+        if (!restart) {
+          yield* Ref.set(provider, account("available"));
+          yield* Queue.offer(snapshots, [account("available")]);
+          yield* resumed;
+        }
+      }).pipe(Effect.provide(layer));
+      if (restart) {
+        yield* Ref.set(provider, account("available"));
+        yield* resumed.pipe(Effect.provide(layer));
+      }
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("gives every interval, one-time, run-now and bound occurrence a demand of its own", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+    const sent: Array<{
+      readonly title: string;
+      readonly messageId: string;
+      readonly demandId: string | null | undefined;
+    }> = [];
+    const layer = runHistoryLayer(
+      (input) =>
+        Effect.sync(() => {
+          sent.push({
+            title: input.title,
+            messageId: input.initialMessage?.messageId ?? "",
+            demandId: input.initialMessage?.demandId,
+          });
+          return { threadId: ThreadId.make("thread-demand"), resumed: false } as never;
+        }),
+      undefined,
+      undefined,
+      undefined,
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        sendToThread: (input) =>
+          Effect.sync(() => {
+            sent.push({ title: "Bound", messageId: input.messageId, demandId: input.demandId });
+            return {} as never;
+          }),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const upsert = (title: string, overrides: Record<string, unknown>) =>
+        Effect.flatMap(historyTask(title, overrides), (input) =>
+          service.upsert(input, ScheduledTaskService.CHANGED_IN_APP),
+        ).pipe(Effect.map(({ task }) => task));
+      const interval = yield* upsert("Interval", {
+        schedule: { type: "interval", everyMs: 60_000 },
+      });
+      const once = yield* upsert("Once", {
+        schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+      });
+      const bound = yield* upsert("Bound", {
+        schedule: { type: "interval", everyMs: 60_000 },
+        threadId: "bound",
+      });
+      const ran = yield* service.subscribeList().pipe(
+        Stream.filter(({ tasks }) =>
+          [interval, once, bound].every(
+            (task) => tasks.find((entry) => entry.id === task.id)?.lastRunStatus === "succeeded",
+          ),
+        ),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("65 seconds");
+      yield* Fiber.join(ran);
+      yield* service.runNow({ id: interval.id });
+
+      const ids = new Map([
+        ["Interval", interval.id],
+        ["Once", once.id],
+        ["Bound", bound.id],
+      ]);
+      expect(sent.map((entry) => entry.title).toSorted()).toEqual([
+        "Bound",
+        "Interval",
+        "Interval",
+        "Once",
+      ]);
+      // A replayed command names the same message, so it serves the same demand.
+      for (const entry of sent) {
+        expect(entry.demandId).toBe(
+          originalDemandId(
+            "scheduled-task",
+            HERE_ENVIRONMENT_ID,
+            ids.get(entry.title)!,
+            entry.messageId.replace(/^scheduled-task-message:/, ""),
+          ),
+        );
+      }
+      expect(new Set(sent.map((entry) => entry.demandId)).size).toBe(sent.length);
+    }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
@@ -1393,6 +1742,586 @@ it.effect(
         yield* TestClock.adjust("65 seconds");
         yield* Fiber.join(ran);
         expect(yield* Ref.get(launched)).toEqual(["Autopilot"]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "defers scheduled implementation runs when the repo is at cap, honors exemptions and manual runNow, and runs once a slot frees",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+      const launched = yield* Ref.make<ReadonlyArray<string>>([]);
+      const blocked = yield* Ref.make(true);
+      const layer = runHistoryLayer(
+        (input) =>
+          Ref.update(launched, (titles) => [...titles, input.title]).pipe(
+            Effect.as({
+              threadId: ThreadId.make(`thread-${input.title}`),
+              resumed: false,
+            } as never),
+          ),
+        Layer.empty,
+        MemoryAdmission.layerTest(),
+        layerSharedTaskDependencies(),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+        RepoConcurrencyAdmission.layerTest(({ requestedCount }) =>
+          Ref.get(blocked).pipe(
+            Effect.map((isBlocked) => ({
+              allowed: !isBlocked,
+              activeCount: isBlocked ? 4 : 3,
+              requestedCount: requestedCount ?? 1,
+              limit: 4,
+              repoKey: "github.com/pingdotgg/t3code",
+              breakdown: [
+                { environmentId: "local" as const, label: "local", count: isBlocked ? 4 : 3 },
+              ],
+            })),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task: autopilot } = yield* service.upsert(
+          yield* historyTask("Autopilot", { schedule: { type: "interval", everyMs: 600_000 } }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const { task: once } = yield* service.upsert(
+          yield* historyTask("Once", {
+            schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const { task: planTask } = yield* service.upsert(
+          yield* historyTask("Plan", {
+            schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+            interactionMode: "plan",
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const { task: brokenMainTask } = yield* service.upsert(
+          yield* historyTask("BrokenMain", {
+            schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+            capExemption: "broken_main",
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const { task: incidentTask } = yield* service.upsert(
+          yield* historyTask("Incident", {
+            schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+            capExemption: "incident",
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+
+        const listed = (yield* service.list()).tasks;
+        const byId = (tasks: ReadonlyArray<ScheduledTask>, id: string) =>
+          tasks.find((entry) => entry.id === id);
+        expect(byId(listed, autopilot.id)?.capExemption).toBeNull();
+        expect(byId(listed, brokenMainTask.id)?.capExemption).toBe("broken_main");
+        expect(byId(listed, incidentTask.id)?.capExemption).toBe("incident");
+
+        const settled = (done: (tasks: ReadonlyArray<ScheduledTask>) => boolean) =>
+          service.subscribeList().pipe(
+            Stream.filter(({ tasks }) => done(tasks)),
+            Stream.runHead,
+            Effect.forkChild,
+          );
+
+        const firstTick = yield* settled(
+          (tasks) =>
+            byId(tasks, once.id)?.nextRunAt !== once.nextRunAt &&
+            byId(tasks, planTask.id)?.lastRunStatus === "succeeded" &&
+            byId(tasks, brokenMainTask.id)?.lastRunStatus === "succeeded" &&
+            byId(tasks, incidentTask.id)?.lastRunStatus === "succeeded",
+        );
+        yield* TestClock.adjust("35 seconds");
+        yield* Fiber.join(firstTick);
+
+        expect(yield* Ref.get(launched)).toEqual(
+          expect.arrayContaining(["Plan", "BrokenMain", "Incident"]),
+        );
+        expect(yield* Ref.get(launched)).not.toContain("Once");
+        expect((yield* service.listRuns({ id: once.id })).runs).toEqual([
+          expect.objectContaining({
+            trigger: "scheduled",
+            outcome: "skipped",
+            skipReason: "repo_capacity",
+            threadId: null,
+          }),
+        ]);
+        const postponedOnce = byId((yield* service.list()).tasks, once.id);
+        expect(postponedOnce).toMatchObject({ enabled: true, runCount: 0 });
+        expect(Date.parse(postponedOnce!.nextRunAt!)).toBeGreaterThanOrEqual(
+          Date.parse("2026-11-10T12:02:30.000Z"),
+        );
+
+        // Manual runNow bypasses the repo concurrency cap even while at 4/4.
+        yield* service.runNow({ id: autopilot.id });
+        expect(yield* Ref.get(launched)).toContain("Autopilot");
+
+        // Free a slot and verify the postponed one-time task runs on its 2-minute retry.
+        yield* Ref.set(blocked, false);
+        const onceRan = yield* settled(
+          (tasks) => byId(tasks, once.id)?.lastRunStatus === "succeeded",
+        );
+        yield* TestClock.adjust("130 seconds");
+        yield* Fiber.join(onceRan);
+        expect(yield* Ref.get(launched)).toContain("Once");
+
+        // Clearing capExemption: null re-enables cap enforcement on a previously exempted task.
+        yield* Ref.set(blocked, true);
+        const { task: unexempted } = yield* service.upsert(
+          yield* historyTask("BrokenMain", {
+            id: brokenMainTask.id,
+            schedule: { type: "once", runAt: "2026-11-10T12:03:30.000Z" },
+            capExemption: null,
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        expect(unexempted.capExemption).toBeNull();
+        const unexemptedDeferred = yield* settled(
+          (tasks) => byId(tasks, brokenMainTask.id)?.nextRunAt !== unexempted.nextRunAt,
+        );
+        yield* TestClock.adjust("60 seconds");
+        yield* Fiber.join(unexemptedDeferred);
+        expect((yield* service.listRuns({ id: brokenMainTask.id })).runs[0]).toMatchObject({
+          trigger: "scheduled",
+          outcome: "skipped",
+          skipReason: "repo_capacity",
+          threadId: null,
+        });
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "defers in checkThenRun if repo hits cap during runCondition and reserves a repo slot across scheduled launches",
+  () =>
+    Effect.gen(function* () {
+      const start = Date.parse("2026-11-10T12:00:00.000Z");
+      yield* TestClock.setTime(start);
+
+      const projectId = ProjectId.make("project-run-history");
+      const activeCount = yield* Ref.make(3);
+      const checkEntered = yield* Deferred.make<void>();
+      const releaseCheck = yield* Deferred.make<void>();
+      const launchEntered = yield* Deferred.make<void>();
+      const releaseLaunch = yield* Deferred.make<void>();
+      const launched = yield* Ref.make<ReadonlyArray<string>>([]);
+
+      const existingThreads = new Map<ThreadId, OrchestrationV2AppThread>(
+        (["thread:sched-1", "thread:sched-2", "thread:sched-3", "thread:sched-4"] as const).map(
+          (id) => [
+            ThreadId.make(id),
+            {
+              projectId,
+              interactionMode: "default",
+              archivedAt: null,
+            } as unknown as OrchestrationV2AppThread,
+          ],
+        ),
+      );
+      const allThreadIds = [...existingThreads.keys()];
+      const admissionDeps = Layer.mergeAll(
+        Layer.succeed(HostProcess.Platform, "linux" as NodeJS.Platform),
+        MemoryAdmission.layerTest(),
+        Layer.succeed(HostResources.HostResources, {
+          read: Effect.succeed({
+            sampledAt: 1_000,
+            cpuUtilization: 0.1,
+            cpuCount: 8,
+            availableMemoryBytes: 24 * 1024 ** 3,
+            totalMemoryBytes: 32 * 1024 ** 3,
+            loadAverage: [1, 1, 1] as const,
+          }),
+        }),
+        Layer.mock(ProjectService.ProjectService)({
+          getWithRepositoryIdentity: (id) =>
+            Effect.succeed(
+              id === projectId
+                ? Option.some({
+                    id,
+                    workspaceRoot: "/work/run-history",
+                    repositoryIdentity: {
+                      canonicalKey: "github.com/pingdotgg/t3code",
+                      locator: {
+                        source: "git-remote",
+                        remoteName: "origin",
+                        remoteUrl: "https://github.com/pingdotgg/t3code.git",
+                      },
+                    },
+                  } as unknown as Project)
+                : Option.none(),
+            ),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getActiveTurnWorkspaces: () =>
+            Ref.get(activeCount).pipe(
+              Effect.map((count) =>
+                allThreadIds.slice(0, count).map((threadId) => ({
+                  threadId,
+                  projectId,
+                  worktreePath: null,
+                })),
+              ),
+            ),
+          getOpenCommandTasks: Effect.succeed([]),
+          getThread: (threadId) => {
+            const found = existingThreads.get(threadId);
+            return found === undefined
+              ? Effect.fail(new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId }))
+              : Effect.succeed(found);
+          },
+        }),
+      );
+
+      const liveAdmissionLayer = RepoConcurrencyAdmission.layerLive().pipe(
+        Layer.provide(admissionDeps),
+      );
+      const serviceLayer = runHistoryLayer(
+        (input) =>
+          Effect.gen(function* () {
+            yield* Ref.update(launched, (titles) => [...titles, input.title]);
+            yield* Deferred.succeed(launchEntered, undefined);
+            yield* Deferred.await(releaseLaunch);
+            return { threadId: ThreadId.make(`thread:${input.title}`), resumed: false } as never;
+          }),
+        Layer.empty,
+        MemoryAdmission.layerTest(),
+        layerSharedTaskDependencies(
+          [
+            {
+              id: "project-run-history",
+              title: "Run history",
+              workspaceRoot: "/work/run-history",
+              canonicalKey: null,
+            },
+          ],
+          undefined,
+          Layer.mock(RunConditionCheck.RunConditionCheck)({
+            run: () =>
+              Deferred.succeed(checkEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseCheck)),
+                Effect.as({ outcome: "run" as const, failure: null, exitCode: 0, detail: null }),
+              ),
+          }),
+        ),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+        liveAdmissionLayer,
+      );
+      const combinedLayer = Layer.merge(serviceLayer, liveAdmissionLayer);
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+
+        // 1. Task with runCondition starts checking at 3/4, repo hits 4/4 before check finishes ->
+        // checkThenRun defers with skipReason:"repo_capacity" and preserves the check answer.
+        const { task: checkedTask } = yield* service.upsert(
+          yield* historyTask("Checked", {
+            schedule: { type: "once", runAt: "2026-11-10T12:00:20.000Z" },
+            runCondition: { command: "node ~/check.mjs" },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const checkedDeferred = yield* service.subscribeList().pipe(
+          Stream.filter(({ tasks }) => {
+            const current = tasks.find((entry) => entry.id === checkedTask.id);
+            return current !== undefined && current.nextRunAt !== checkedTask.nextRunAt;
+          }),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("25 seconds");
+        yield* Deferred.await(checkEntered);
+        // Repo fills to 4/4 while runCondition is running.
+        yield* Ref.set(activeCount, 4);
+        yield* Deferred.succeed(releaseCheck, undefined);
+        yield* Fiber.join(checkedDeferred);
+
+        expect(yield* Ref.get(launched)).not.toContain("Checked");
+        expect((yield* service.listRuns({ id: checkedTask.id })).runs).toEqual([
+          expect.objectContaining({
+            trigger: "scheduled",
+            outcome: "skipped",
+            skipReason: "repo_capacity",
+            check: expect.objectContaining({ outcome: "run", exitCode: 0 }),
+            threadId: null,
+          }),
+        ]);
+
+        // 2. Drop back to 3/4 and trigger a scheduled launch: while launch is in flight,
+        // a concurrent admission on the same repo sees 4/4 and is rejected.
+        yield* Ref.set(activeCount, 3);
+        const { task: reservedTask } = yield* service.upsert(
+          yield* historyTask("Reserved", {
+            schedule: { type: "once", runAt: "2026-11-10T12:00:50.000Z" },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const tickFiber = yield* TestClock.adjust("30 seconds").pipe(Effect.forkChild);
+        yield* Deferred.await(launchEntered);
+
+        const concurrentCheck = yield* admission.withReservation({ projectId }, () =>
+          Effect.succeed("should-not-admit"),
+        );
+        expect(concurrentCheck.admitted).toBe(false);
+        expect(concurrentCheck.decision.activeCount).toBe(4);
+
+        yield* Deferred.succeed(releaseLaunch, undefined);
+        yield* Fiber.join(tickFiber);
+        expect(yield* Ref.get(launched)).toContain("Reserved");
+        expect(
+          (yield* service.list()).tasks.find((entry) => entry.id === reservedTask.id)
+            ?.lastRunStatus,
+        ).toBe("succeeded");
+      }).pipe(Effect.provide(combinedLayer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "persists routingConstraints and forwards them into Auto scheduled-task routing (tier floor, vendor exclusion, graceful degradation, and omitted backward compatibility)",
+  () =>
+    Effect.gen(function* () {
+      const start = "2026-11-10T12:00:00.000Z";
+      yield* TestClock.setTime(Date.parse(start));
+      const claude = ProviderInstanceId.make("claude_primary");
+      const codex = ProviderInstanceId.make("codex_primary");
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const codexDriver = ProviderDriverKind.make("codex");
+      const provider = (
+        instanceId: ProviderInstanceId,
+        driver: ProviderDriverKind,
+        models: ServerProvider["models"],
+      ): ServerProvider => ({
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: start,
+        models,
+        slashCommands: [],
+        skills: [],
+      });
+      const codexLimitedRef = yield* Ref.make(false);
+      const claudeLimitedRef = yield* Ref.make(false);
+      const routing = AccountRouting.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({
+              failoverLimitedThreads: false,
+              autoModeProvider: claudeDriver,
+              autoModeModels: {
+                [claudeDriver]: {
+                  model: "claude-opus-5-5",
+                  options: [{ id: "effort", value: "high" }],
+                },
+                [codexDriver]: {
+                  model: "gpt-6.2-astra",
+                  options: [{ id: "reasoningEffort", value: "high" }],
+                },
+              },
+              providerInstances: {
+                [claude]: { driver: claudeDriver, enabled: true },
+                [codex]: { driver: codexDriver, enabled: true },
+              },
+              providerInstanceFailoverOrder: [claude, codex],
+            }).pipe(Layer.orDie),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([
+                provider(claude, claudeDriver, [
+                  {
+                    slug: "claude-opus-5-5",
+                    name: "Claude Opus 5.5",
+                    aliases: [],
+                    isCustom: false,
+                    capabilities: {
+                      optionDescriptors: [
+                        {
+                          id: "effort",
+                          label: "Effort",
+                          type: "select",
+                          options: [
+                            { id: "low", label: "Low" },
+                            { id: "high", label: "High" },
+                            { id: "max", label: "Max" },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                ]),
+                provider(codex, codexDriver, [
+                  {
+                    slug: "gpt-6.2-astra",
+                    name: "GPT 6.2 Astra",
+                    aliases: [],
+                    isCustom: false,
+                    capabilities: {
+                      optionDescriptors: [
+                        {
+                          id: "reasoningEffort",
+                          label: "Reasoning",
+                          type: "select",
+                          options: [
+                            { id: "low", label: "Low" },
+                            { id: "medium", label: "Medium" },
+                            { id: "high", label: "High" },
+                            { id: "xhigh", label: "Extra High" },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                ]),
+              ]),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getUsageLimitedProviderInstances: () =>
+                Effect.gen(function* () {
+                  const entries: Array<
+                    readonly [
+                      ProviderInstanceId,
+                      ReadonlyArray<{
+                        readonly resetAt: string | null;
+                        readonly refusedAt: string;
+                      }>,
+                    ]
+                  > = [];
+                  if (yield* Ref.get(claudeLimitedRef)) {
+                    entries.push([
+                      claude,
+                      [{ resetAt: "2026-11-10T15:00:00.000Z", refusedAt: start }],
+                    ]);
+                  }
+                  if (yield* Ref.get(codexLimitedRef)) {
+                    entries.push([
+                      codex,
+                      [{ resetAt: "2026-11-10T15:00:00.000Z", refusedAt: start }],
+                    ]);
+                  }
+                  return new Map(entries);
+                }),
+            }),
+            Layer.mock(ProviderMcp.ProviderMcp)({
+              listLoaded: () => Effect.succeedNone,
+              discover: () => Effect.succeedNone,
+            }),
+          ),
+        ),
+      );
+      const launches = yield* Ref.make<ReadonlyArray<ThreadLaunchService.ThreadLaunchInput>>([]);
+      const layer = runHistoryLayer(
+        (input) =>
+          Ref.update(launches, (seen) => [...seen, input]).pipe(
+            Effect.as({
+              threadId: ThreadId.make(`thread-${input.title}`),
+              resumed: false,
+            } as never),
+          ),
+        routing,
+      );
+      const autoSelection: ModelSelection = {
+        instanceId: claude,
+        model: "claude-opus-5-5",
+        autoAccount: true,
+        options: [{ id: "effort", value: "high" }],
+      };
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+        // 1. Persistence round-trip: create with constraints, omit keeps, update replaces, null clears.
+        const initialConstraints = {
+          capabilityTier: "frontier" as const,
+          minTier: "deep" as const,
+          excludeVendorFamily: "anthropic",
+        };
+        const { task: constrained } = yield* service.upsert(
+          yield* historyTask("Constrained", {
+            schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+            modelSelection: autoSelection,
+            routingConstraints: initialConstraints,
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        expect(constrained.routingConstraints).toEqual(initialConstraints);
+
+        const { task: kept } = yield* service.upsert(
+          yield* historyTask("Constrained", {
+            id: constrained.id,
+            schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+            modelSelection: autoSelection,
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        expect(kept.routingConstraints).toEqual(initialConstraints);
+
+        // 2. Scheduled dispatch with excluded vendor limited still runs on dissimilar provider & tier floor.
+        yield* Ref.set(claudeLimitedRef, true);
+        const dissimilarRan = yield* service.subscribeList().pipe(
+          Stream.filter(({ tasks }) =>
+            tasks.some((row) => row.id === constrained.id && row.lastRunStatus === "succeeded"),
+          ),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("35 seconds");
+        yield* Fiber.join(dissimilarRan);
+
+        const firstLaunch = (yield* Ref.get(launches))[0];
+        expect(firstLaunch?.modelSelection.instanceId).toBe(codex);
+        expect(firstLaunch?.modelSelection.model).toBe("gpt-6.2-astra");
+        expect(firstLaunch?.modelSelection.options).toEqual([
+          { id: "reasoningEffort", value: "xhigh" },
+        ]);
+        expect(firstLaunch?.initialMessage?.routingConstraints).toEqual(initialConstraints);
+        expect(firstLaunch?.initialMessage?.degradedReason).toBeUndefined();
+
+        // 3. Graceful degradation when dissimilar vendor is usage-limited: launches on available vendor with degradedReason.
+        yield* Ref.set(claudeLimitedRef, false);
+        yield* Ref.set(codexLimitedRef, true);
+        yield* service.runNow({ id: constrained.id });
+        const degradedLaunch = (yield* Ref.get(launches))[1];
+        expect(degradedLaunch?.modelSelection.instanceId).toBe(claude);
+        expect(degradedLaunch?.modelSelection.model).toBe("claude-opus-5-5");
+        expect(degradedLaunch?.modelSelection.options).toEqual([{ id: "effort", value: "max" }]);
+        expect(degradedLaunch?.initialMessage?.routingConstraints).toEqual(initialConstraints);
+        expect(degradedLaunch?.initialMessage?.degradedReason).toBe(
+          "no-dissimilar-provider-available",
+        );
+
+        // 4. Clearing with null and omitting on a fresh task preserves backward compatibility.
+        const { task: cleared } = yield* service.upsert(
+          yield* historyTask("Constrained", {
+            id: constrained.id,
+            schedule: { type: "once", runAt: "2026-11-10T12:05:00.000Z" },
+            modelSelection: autoSelection,
+            routingConstraints: null,
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        expect(cleared.routingConstraints).toBeNull();
+
+        yield* Ref.set(codexLimitedRef, false);
+        const { task: plain } = yield* service.upsert(
+          yield* historyTask("PlainAuto", {
+            schedule: { type: "once", runAt: "2026-11-10T12:05:00.000Z" },
+            modelSelection: autoSelection,
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        expect(plain.routingConstraints).toBeNull();
+        yield* service.runNow({ id: plain.id });
+        const plainLaunch = (yield* Ref.get(launches))[2];
+        expect(plainLaunch?.modelSelection.instanceId).toBe(claude);
+        expect(plainLaunch?.initialMessage?.routingConstraints).toBeUndefined();
+        expect(plainLaunch?.initialMessage?.degradedReason).toBeUndefined();
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -40,6 +40,7 @@ import {
   resolveThreadListV2SnoozePresets,
   resolveThreadListV2WokeAt,
   sortThreadsForListV2,
+  threadListV2LayoutTime,
   threadListV2ListItemsAreEqual,
   threadHasUnseenCompletion,
   type ThreadListV2Folder,
@@ -287,6 +288,33 @@ describe("listedSections", () => {
     expect(listedSections(false).activeManualOrder).toBe(true);
     expect(listedSections(true).activeManualOrder).toBe(false);
   });
+
+  it("moves only the rows not nested under a parent, so a child follows its parent", () => {
+    const pinned = (id: string, pinOrderKey: string, parent?: string) =>
+      makeThread({
+        id: ThreadId.make(id),
+        title: id,
+        pinnedAt: NOW,
+        pinOrderKey,
+        ...(parent === undefined ? {} : { launchedFrom: { threadId: ThreadId.make(parent) } }),
+      });
+    const { listedSections, items } = buildThreadListV2Items({
+      threads: [pinned("a", "a"), pinned("c", "b", "a"), pinned("b", "c")],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      chatNesting: { openState: new Map([[`${environmentId}:a`, true]]) },
+    });
+
+    expect(listedSections.pinned.map((thread) => thread.id)).toEqual(["a", "b"]);
+    expect(
+      items.map((item) => [item.thread.id, item.nestDepth, item.nestedChildCount] as const),
+    ).toEqual([
+      ["a", 0, 1],
+      ["c", 1, 0],
+      ["b", 0, 0],
+    ]);
+  });
 });
 
 describe("buildThreadListV2Items", () => {
@@ -314,6 +342,46 @@ describe("buildThreadListV2Items", () => {
 
     expect(layout.items.map((item) => item.thread.id)).toEqual(["active", "woken"]);
     expect(layout.snoozedCount).toBe(1);
+  });
+
+  it("lists a stalled thread the user started in Needs you once its stall time passes", () => {
+    const runId = RunId.make("run-stalled");
+    const stalled = {
+      ...presentThreadShell(
+        environmentId,
+        makeRawThreadShell({
+          id: ThreadId.make("stalled"),
+          title: "Stalled",
+          status: "running",
+          latestRunId: runId,
+          activeRunId: runId,
+          createdBy: "user",
+          updatedAt: DateTime.makeUnsafe("2026-06-01T23:40:00.000Z"),
+        }),
+        null,
+      ),
+      stalledAfterMs: 10 * 60_000,
+    };
+    const threads = [stalled];
+    const layoutAt = (now: string) =>
+      buildThreadListV2Items({
+        threads,
+        environmentId: null,
+        searchQuery: "",
+        now: threadListV2LayoutTime({ threads, now, searchQuery: "" }),
+      });
+    expect(layoutAt("2026-06-01T23:49:59.000Z").needsYouCount).toBe(0);
+    expect(layoutAt(NOW).needsYouCount).toBe(1);
+    expect(layoutAt(NOW).items[0]?.thread.id).toBe("stalled");
+    expect(
+      buildThreadListV2Items({
+        threads,
+        environmentId: null,
+        searchQuery: "",
+        statusFilter: "attention",
+        now: NOW,
+      }).needsYouCount,
+    ).toBe(1);
   });
 
   it("moves a settled pinned thread into the settled shelf — parity with web (#7969)", () => {
@@ -1045,6 +1113,28 @@ describe("thread list folders", () => {
       [`machine:${environmentId}:${projectA}`, 1, 0],
       [`machine:${remote}`, 2, 1],
     ]);
+    const listItems = buildThreadListV2ListItems({
+      items: layout.items,
+      pendingTasks: [],
+      folderHeaders: layout.folderHeaders,
+    });
+    expect(
+      listItems.flatMap((item) =>
+        item.type === "v2-thread"
+          ? [
+              {
+                id: item.item.thread.id,
+                inMachineFolder: item.inMachineFolder,
+                inProjectFolder: item.inProjectFolder,
+              },
+            ]
+          : [],
+      ),
+    ).toEqual([
+      { id: "b", inMachineFolder: true, inProjectFolder: true },
+      { id: "a", inMachineFolder: true, inProjectFolder: true },
+      { id: "remote-open", inMachineFolder: true, inProjectFolder: false },
+    ]);
   });
 
   it("lists a working thread in its folder and again in the Working shelf, after a closed folder", () => {
@@ -1086,10 +1176,22 @@ describe("thread list folders", () => {
       "v2-working-shelf",
       `v2-thread:copy:${environmentId}:working`,
     ]);
-    expect(items.flatMap((item) => (item.type === "v2-thread" ? [item.folderKind] : []))).toEqual([
-      "project",
-      "project",
-      null,
+    expect(
+      items.flatMap((item) =>
+        item.type === "v2-thread"
+          ? [
+              {
+                folderKind: item.folderKind,
+                inMachineFolder: item.inMachineFolder,
+                inProjectFolder: item.inProjectFolder,
+              },
+            ]
+          : [],
+      ),
+    ).toEqual([
+      { folderKind: "project", inMachineFolder: false, inProjectFolder: true },
+      { folderKind: "project", inMachineFolder: false, inProjectFolder: true },
+      { folderKind: null, inMachineFolder: false, inProjectFolder: false },
     ]);
   });
 });

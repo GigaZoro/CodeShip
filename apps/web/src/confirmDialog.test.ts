@@ -3,8 +3,10 @@ import { beforeEach, describe, expect, it } from "vite-plus/test";
 import {
   completeConfirmDialogClose,
   readConfirmDialogState,
+  requestChoiceDialog,
   requestConfirmDialog,
   resetConfirmDialogForTests,
+  respondToChoiceDialog,
   respondToConfirmDialog,
   subscribeConfirmDialogHost,
 } from "./confirmDialog";
@@ -47,6 +49,29 @@ describe("confirm dialog coordinator", () => {
     await expect(second).resolves.toBe(true);
     completeConfirmDialogClose();
     expect(readConfirmDialogState()).toEqual({ status: "idle" });
+    unregister();
+  });
+
+  it("answers a choice dialog queued behind a confirmation with the chosen id", async () => {
+    const unregister = mountHost();
+    const choices = [
+      { id: "stop", label: "Stop", variant: "outline" },
+      { id: "keep", label: "Keep", variant: "default" },
+    ] as const;
+    const confirmation = requireConfirmation(requestConfirmDialog("Delete the project?"));
+    const choice = requestChoiceDialog("Settle the parent?", choices);
+
+    respondToConfirmDialog(true);
+    completeConfirmDialogClose();
+    expect(readConfirmDialogState()).toEqual({
+      status: "confirming",
+      message: "Settle the parent?",
+      variant: "default",
+      choices,
+    });
+    respondToChoiceDialog("keep");
+
+    await expect(Promise.all([confirmation, choice])).resolves.toEqual([true, "keep"]);
     unregister();
   });
 

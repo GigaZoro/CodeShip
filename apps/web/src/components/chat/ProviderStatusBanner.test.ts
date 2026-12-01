@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vite-plus/test";
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 import {
-  getProviderStatusBannerKey,
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import {
+  getProviderStatusNoticeKey,
   getProviderStatusMessage,
-  shouldShowProviderStatusBanner,
+  providerStatusNotice,
+  shouldShowProviderStatusNotice,
 } from "./ProviderStatusBanner";
 
-const provider: ServerProvider = {
+const healthy: ServerProvider = {
   instanceId: ProviderInstanceId.make("codex-work"),
   driver: ProviderDriverKind.make("codex"),
   enabled: true,
@@ -18,6 +24,10 @@ const provider: ServerProvider = {
   models: [],
   skills: [],
   slashCommands: [],
+};
+
+const provider: ServerProvider = {
+  ...healthy,
   compatibilityAdvisory: {
     status: "unsupported",
     message: "Unsupported version. Use 2.0.0.",
@@ -26,16 +36,16 @@ const provider: ServerProvider = {
   },
 };
 
-describe("compatibility banners", () => {
+describe("compatibility notices", () => {
   it("shows and dismisses a warning on a healthy provider, then clears it after policy relaxation", () => {
-    expect(shouldShowProviderStatusBanner(provider, null)).toBe(true);
-    expect(shouldShowProviderStatusBanner(provider, getProviderStatusBannerKey(provider))).toBe(
+    expect(shouldShowProviderStatusNotice(provider, null)).toBe(true);
+    expect(shouldShowProviderStatusNotice(provider, getProviderStatusNoticeKey(provider))).toBe(
       false,
     );
     expect(
-      shouldShowProviderStatusBanner(
+      shouldShowProviderStatusNotice(
         { ...provider, version: "1.0.1" },
-        getProviderStatusBannerKey(provider),
+        getProviderStatusNoticeKey(provider),
       ),
     ).toBe(true);
     const relaxed: ServerProvider = {
@@ -46,10 +56,10 @@ describe("compatibility banners", () => {
         message: null,
       },
     };
-    expect(getProviderStatusBannerKey(relaxed)).toBeNull();
-    expect(getProviderStatusBannerKey({ ...provider, status: "disabled" })).toBeNull();
+    expect(getProviderStatusNoticeKey(relaxed)).toBeNull();
+    expect(getProviderStatusNoticeKey({ ...provider, status: "disabled" })).toBeNull();
     expect(
-      getProviderStatusBannerKey({
+      getProviderStatusNoticeKey({
         ...provider,
         compatibilityAdvisory: { ...provider.compatibilityAdvisory!, status: "graceful" },
       }),
@@ -72,7 +82,7 @@ describe("compatibility banners", () => {
         recommendedRange: ">=1.14.19 <2.0.0",
       },
     };
-    expect(shouldShowProviderStatusBanner(broken, null)).toBe(true);
+    expect(shouldShowProviderStatusNotice(broken, null)).toBe(true);
     const timeoutOnly: ServerProvider = {
       ...broken,
       compatibilityAdvisory: {
@@ -81,17 +91,17 @@ describe("compatibility banners", () => {
         message: null,
       },
     };
-    expect(shouldShowProviderStatusBanner(broken, getProviderStatusBannerKey(timeoutOnly))).toBe(
+    expect(shouldShowProviderStatusNotice(broken, getProviderStatusNoticeKey(timeoutOnly))).toBe(
       true,
     );
-    expect(shouldShowProviderStatusBanner(broken, getProviderStatusBannerKey(broken))).toBe(false);
+    expect(shouldShowProviderStatusNotice(broken, getProviderStatusNoticeKey(broken))).toBe(false);
     expect(
-      shouldShowProviderStatusBanner(
+      shouldShowProviderStatusNotice(
         {
           ...broken,
           compatibilityAdvisory: { ...broken.compatibilityAdvisory!, message: "Use 1.14.20." },
         },
-        getProviderStatusBannerKey(broken),
+        getProviderStatusNoticeKey(broken),
       ),
     ).toBe(true);
     expect(getProviderStatusMessage(broken)).toBe(message);
@@ -108,5 +118,62 @@ describe("compatibility banners", () => {
     expect(getProviderStatusMessage({ ...broken, auth: { status: "unauthenticated" } })).toBe(
       broken.message,
     );
+  });
+});
+
+describe("provider status notices", () => {
+  const antigravity: ServerProvider = {
+    ...healthy,
+    instanceId: ProviderInstanceId.make("antigravity"),
+    driver: ProviderDriverKind.make("antigravity"),
+    status: "warning",
+    auth: { status: "unknown" },
+  };
+
+  it("reports in the thread exactly what settings reports as needing attention", () => {
+    expect(getProviderStatusNoticeKey(antigravity)).toBeNull();
+    expect(
+      getProviderStatusNoticeKey({
+        ...antigravity,
+        auth: { status: "unknown", type: "gemini-api-key" },
+      }),
+    ).not.toBeNull();
+    expect(getProviderStatusNoticeKey({ ...healthy, availability: "unavailable" })).not.toBeNull();
+    expect(getProviderStatusNoticeKey({ ...healthy, enabled: false })).toBeNull();
+  });
+
+  it("names an unavailable provider's reason and shows it again when the reason changes", () => {
+    const blocked: ServerProvider = {
+      ...healthy,
+      installed: false,
+      setup: { canInstall: true, canAuthenticate: false },
+      availability: "unavailable",
+      unavailableReason: "Blocked by organization policy.",
+    };
+    expect(getProviderStatusMessage(blocked)).toBe(blocked.unavailableReason);
+    expect(
+      shouldShowProviderStatusNotice(
+        { ...blocked, unavailableReason: "Removed from this build." },
+        getProviderStatusNoticeKey(blocked),
+      ),
+    ).toBe(true);
+  });
+
+  it("says a provider is signed out whatever status the probe reported", () => {
+    const notice = (status: ServerProvider) =>
+      providerStatusNotice({
+        environmentId: EnvironmentId.make("local"),
+        onDismiss: () => {},
+        status,
+      });
+    for (const probe of ["ready", "warning", "error"] as const) {
+      expect
+        .soft(
+          notice({ ...healthy, status: probe, auth: { status: "unauthenticated" } }).title,
+          probe,
+        )
+        .toBe("Codex is signed out");
+    }
+    expect(notice({ ...healthy, installed: false }).title).toBe("Codex: Not found");
   });
 });

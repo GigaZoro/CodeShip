@@ -3,17 +3,30 @@
 // LEASE_TTL_MS; under the turn it checks again only if main moved. Main moves only in the atomic push that gives back
 // the lander's lease commit. Others wait in a first-come, first-served queue; the pre-push hook (`verify`) checks too.
 const { spawn, spawnSync } = require("node:child_process");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const fs = require("node:fs");
+const { isIP } = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
+const { StringDecoder } = require("node:string_decoder");
 const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
 const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
+const { failedChecksOf, startLandingRecord } = require("./landing-record.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
-const { STOP_TREE_MS, spawnChild, spawnTree } = require("./process-tree.cjs");
-const { MERGE_DRIVER_CONFIG, notesMergeProblem } = require("./release-notes.cjs");
+const { STOP_TREE_MS, endGroup, probeGroup, spawnChild, spawnTree } = require("./process-tree.cjs");
+const {
+  dispatchWindowsCheck,
+  prePushWindowsCheckPlan,
+  resolveGitHubToken,
+  windowsCheckPassed,
+} = require("./windows-check.cjs");
 
 const LEASE_REF = "refs/heads/landing-lease/main";
+const CANDIDATE_REF = "refs/heads/landing-lease/candidate";
+// Staging refs live outside refs/heads/landing-lease/ so lease/queue scans stay strictly scoped.
+const STAGING_REF_PREFIX = "refs/heads/landing-staging/";
+// Temporary branch pushed for pre-push Windows check:changed runs; deleted as soon as the check settles.
+const WIN_CHECK_REF_PREFIX = "refs/heads/landing-win-check/";
 // .gitattributes names this driver. Only a landing's own rebase configures it; a manual one merges the file as text.
 const BUDGET_MERGE_CONFIG = [
   [
@@ -22,12 +35,31 @@ const BUDGET_MERGE_CONFIG = [
   ],
 ];
 const TURN_ENV = "T3_LANDING_TURN";
+// What a landing's relaunch after its rebase gets of the first process's record.
+const RECORD_ENV = "T3_LANDING_RECORD";
+const REMOTE_HOST_ENV = "T3_LANDING_REMOTE_HOST";
+const REMOTE_DIR_ENV = "T3_LANDING_REMOTE_DIR";
+const REMOTE_HOST_GIT_CONFIG = "t3.landingRemoteHost";
+const REMOTE_DIR_GIT_CONFIG = "t3.landingRemoteDir";
+const REMOTE_HOST_RE = /^[A-Za-z0-9._@%+\-[\]:]+$/;
+const PROBE_CONNECT_TIMEOUT_SEC = 10;
+const PROBE_TIMEOUT_MS = 15 * 1000;
+const PROBE_OUTPUT_MAX_BYTES = 1024 * 1024;
 const TEST_STEP_MAX_ENV = "CHECK_CHANGED_TEST_STEP_MAX";
+const CHECK_TIMEOUT_ENV = "CHECK_CHANGED_TIMEOUT";
+const CHECK_METRICS_FILE_ENV = "CHECK_CHANGED_METRICS_FILE";
+const WORKTREE_LOCK_FILE = "t3-landing-active.json";
+const WORKTREE_LOCK_ACQUIRE_ATTEMPTS = 5;
+const ACTIVE_TOKEN_ENV = "T3_LANDING_ACTIVE_TOKEN";
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const ZERO_OID_RE = /^0{40}(?:0{24})?$/;
 // A check:changed run took 2 hours on a busy day. A turn ends this long after its take, on the wall clock, a holder's
 // sleep included: other machines wait on it.
 const TURN_MAX_MS = 3 * 60 * 60 * 1000;
+const PRE_TURN_TEST_STEP_MAX_SECONDS = Math.floor(TURN_MAX_MS / 1000);
+// Age ceiling after which an uncleaned worktree lock is treated as stale even if PID/boot checks cannot prove it dead.
+const WORKTREE_LOCK_MAX_AGE_MS = TURN_MAX_MS * 2;
 // The holder renews its lease three times per lease, so a holder that dies frees main within LEASE_TTL_MS, and a
 // renewal origin did not answer is tried again before the lease runs out.
 const LEASE_TTL_MS = 10 * 60 * 1000;
@@ -47,6 +79,13 @@ const MAX_WAIT_MS = TURN_MAX_MS + LEASE_TTL_MS + QUEUE_STALE_MS + LEASE_CALL_MS;
 // One fetch or push of main. Renewals go on through it, so a call that hangs would otherwise hold main until the
 // turn's end.
 const MAIN_CALL_MS = 10 * 60 * 1000;
+// A check slot is the scarcest thing landers share, and a third run of code that failed check:changed twice almost
+// always fails again: the lander fixes it first.
+const CHECK_FAILURES_MAX = 2;
+// What a check:changed metrics file may name, so a mangled one cannot fill the landing record.
+const FAILED_STEPS_MAX = 20;
+const STEP_NAME_MAX = 200;
+const FAILED_OUTCOMES = new Set(["FAIL", "TIMEOUT"]);
 const BOUNDED_GIT = path.join(__dirname, "bounded-git.cjs");
 // How long past a call's limit the landing waits for bounded-git.cjs to end the call: its stop's limit, and the start
 // of its processes. A bounded-git.cjs it ends after that still has the call's processes ended.
@@ -54,21 +93,64 @@ const STOP_GRACE_MS = STOP_TREE_MS + 5 * 1000;
 // A fetch of named objects that leaves tags and FETCH_HEAD, which the checkout's other fetches use, alone.
 const FETCH_OBJECTS = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"];
 
-function gitCommand(cwd, args, { env, config = [] }) {
-  const flags = config.flatMap(([key, value]) => ["-c", `${key}=${value}`]);
-  return [
-    ["-C", cwd, ...flags, ...args],
-    { env: { ...process.env, ...REAL_HISTORY_ENV, ...env }, windowsHide: true },
-  ];
+// Active worktree landing tokens owned by this process, keyed by normalized worktree path.
+const activeWorktreeTokens = new Map();
+
+function normalizeLockKey(dir) {
+  try {
+    return fs.realpathSync.native(dir);
+  } catch {
+    return path.resolve(dir);
+  }
 }
 
-function gitResult(args, { status, stdout, stderr, timeoutMs, allowFailure }) {
+function activeTokenForCwd(cwd) {
+  if (activeWorktreeTokens.size === 0 || !cwd) return undefined;
+  return activeWorktreeTokens.get(normalizeLockKey(cwd));
+}
+
+function hasEnvKeyCaseInsensitive(env, name) {
+  if (!env) return false;
+  if (Object.hasOwn(env, name)) return true;
+  const upper = name.toUpperCase();
+  return Object.keys(env).some((key) => key.toUpperCase() === upper);
+}
+
+function withoutEnvKeys(source, names) {
+  const blocked = new Set(names.map((name) => name.toUpperCase()));
+  const cleaned = {};
+  if (!source) return cleaned;
+  for (const [key, value] of Object.entries(source)) {
+    if (!blocked.has(key.toUpperCase())) {
+      cleaned[key] = value;
+    }
+  }
+  return cleaned;
+}
+
+function gitCommand(cwd, args, { env, config = [] }) {
+  const flags = config.flatMap(([key, value]) => ["-c", `${key}=${value}`]);
+  const activeToken = activeTokenForCwd(cwd);
+  const hasCallerToken = hasEnvKeyCaseInsensitive(env, ACTIVE_TOKEN_ENV);
+  const baseEnv =
+    activeToken || hasCallerToken ? withoutEnvKeys(process.env, [ACTIVE_TOKEN_ENV]) : process.env;
+  const mergedEnv = {
+    ...baseEnv,
+    ...REAL_HISTORY_ENV,
+    ...(activeToken && !hasCallerToken ? { [ACTIVE_TOKEN_ENV]: activeToken } : {}),
+    ...env,
+  };
+  return [["-C", cwd, ...flags, ...args], { env: mergedEnv, windowsHide: true }];
+}
+
+function gitResult(args, { status, stdout, stderr, timeoutMs, allowFailure, trimOutput = true }) {
   // A call that ran out of time is a failed one; like any failed push, it may still have changed origin.
   const timedOut = timeoutMs !== undefined;
   const ok = !timedOut && status === 0;
   const message = timedOut ? `did not finish within ${timeoutMs / 1000} seconds.` : stderr.trim();
   if (!ok && !allowFailure) throw new Error(`git ${args[0]} failed: ${message}`);
-  return { ok, timedOut, status, stdout: stdout.trim(), stderr: message };
+  // NUL-separated output keeps its edges: an entry may begin with a space.
+  return { ok, timedOut, status, stdout: trimOutput ? stdout.trim() : stdout, stderr: message };
 }
 
 function git(cwd, args, { allowFailure = false, timeoutMs, ...options } = {}) {
@@ -104,11 +186,33 @@ function runAfter(ms, run) {
 async function gitAsync(
   cwd,
   args,
-  { allowFailure = false, timeoutMs, after = runAfter, ...options } = {},
+  {
+    allowFailure = false,
+    timeoutMs,
+    after = runAfter,
+    trackChild,
+    signal,
+    input,
+    trimOutput,
+    ...options
+  } = {},
 ) {
+  if (signal?.aborted) {
+    if (allowFailure) {
+      return { ok: false, timedOut: false, status: null, stdout: "", stderr: "aborted" };
+    }
+    throw new Error(`git ${args[0]} aborted`);
+  }
   const [argv, spawnOptions] = gitCommand(cwd, args, options);
   const limited = timeoutMs !== undefined;
-  const { child, stop, done } = (limited ? spawnTree : spawnChild)("git", argv, spawnOptions);
+  const { child, stop, done, group } = (limited || trackChild || signal ? spawnTree : spawnChild)(
+    "git",
+    argv,
+    spawnOptions,
+  );
+  const untrack = trackChild ? trackChild({ stop, done, group }) : () => {};
+  signal?.addEventListener("abort", stop, { once: true });
+  if (signal?.aborted) stop();
   const output = { stdout: [], stderr: [] };
   let bytes = 0;
   const collect = (chunks) => (chunk) => {
@@ -118,6 +222,9 @@ async function gitAsync(
   };
   child.stdout.on("data", collect(output.stdout));
   child.stderr.on("data", collect(output.stderr));
+  // A git that exits before reading it all closes the pipe; its exit status reports why.
+  child.stdin.on("error", () => {});
+  child.stdin.end(input);
   const cancel = limited ? after(timeoutMs, stop) : () => {};
   try {
     const { code, stopped } = await done;
@@ -127,10 +234,31 @@ async function gitAsync(
     const [stdout, stderr] = [output.stdout, output.stderr].map((chunks) =>
       Buffer.concat(chunks).toString("utf8"),
     );
+    if (stopped && signal?.aborted) {
+      if (allowFailure) {
+        return {
+          ok: false,
+          timedOut: false,
+          status: code,
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+        };
+      }
+      throw new Error(`git ${args[0]} aborted`);
+    }
     const ranOut = stopped ? timeoutMs : undefined;
-    return gitResult(args, { status: code, stdout, stderr, timeoutMs: ranOut, allowFailure });
+    return gitResult(args, {
+      status: code,
+      stdout,
+      stderr,
+      timeoutMs: ranOut,
+      allowFailure,
+      trimOutput,
+    });
   } finally {
     cancel();
+    signal?.removeEventListener("abort", stop);
+    untrack();
   }
 }
 
@@ -198,10 +326,14 @@ function turnOf(held, holder) {
   return typeof turn === "string" && OBJECT_ID.test(turn) ? turn : null;
 }
 
+/** The Git folder every worktree of this clone shares. */
+function commonGitDir(cwd) {
+  return git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout;
+}
+
 /** The landers of the turns taken from this clone, in its own Git folder, so no machine or path reaches origin. */
 function holderDir(cwd) {
-  const common = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout;
-  return path.join(common, "landing-turn");
+  return path.join(commonGitDir(cwd), "landing-turn");
 }
 
 function holderFile(cwd, turn) {
@@ -237,7 +369,7 @@ function recordHolder(cwd, turn, { pushing = false } = {}) {
   const record = { pid: process.pid, host: processHost() ?? os.hostname(), checkout: cwd, pushing };
   // Renamed into place, so a waiter never reads half a record.
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(record));
-  fs.renameSync(`${file}.tmp`, file);
+  renameReplacing(`${file}.tmp`, file);
 }
 
 /** Recursive, so whatever stands at the record's path, a folder included, cannot keep a lease from being taken. */
@@ -327,6 +459,62 @@ function moveLease(lease, from, to) {
 }
 
 /**
+ * Atomically moves origin's lease from `from` to `to` and publishes `candidateSha` to CANDIDATE_REF, guarded by
+ * `LEASE_REF:from`. Same CAS and readback semantics as `moveLease`.
+ */
+function moveLeaseAndCandidate(lease, from, to, candidateSha) {
+  const { cwd, remote, callMs = LEASE_CALL_MS } = lease;
+  const pushed = remoteGit(
+    cwd,
+    [
+      "push",
+      "--quiet",
+      "--atomic",
+      `--force-with-lease=${LEASE_REF}:${from}`,
+      remote,
+      `${to}:${LEASE_REF}`,
+      `+${candidateSha}:${CANDIDATE_REF}`,
+    ],
+    callMs,
+    { allowFailure: true },
+  );
+  if (pushed.ok) return true;
+  const after = remoteLease(lease);
+  if (after === to) return true;
+  if (after !== from) return false;
+  throw new RemoteFailure(`git push failed: ${pushed.stderr}`);
+}
+
+/**
+ * Deletes origin's lease `from` (and CANDIDATE_REF atomically when `deleteCandidate` is true). If CANDIDATE_REF is
+ * already absent on origin while `from` still stands, falls back to deleting LEASE_REF alone so the lease always frees.
+ */
+function deleteLease(lease, from, { deleteCandidate = false } = {}) {
+  if (!deleteCandidate) return moveLease(lease, from, null);
+  const { cwd, remote, callMs = LEASE_CALL_MS } = lease;
+  const pushed = remoteGit(
+    cwd,
+    [
+      "push",
+      "--quiet",
+      "--atomic",
+      `--force-with-lease=${LEASE_REF}:${from}`,
+      remote,
+      `:${LEASE_REF}`,
+      `:${CANDIDATE_REF}`,
+    ],
+    callMs,
+    { allowFailure: true },
+  );
+  if (pushed.ok) return true;
+  const after = remoteLease(lease);
+  if (after === null) return true;
+  if (after !== from) return false;
+  if (remoteRef(lease, CANDIDATE_REF) === null) return moveLease(lease, from, null);
+  throw new RemoteFailure(`git push failed: ${pushed.stderr}`);
+}
+
+/**
  * Whether a lease is live to the wait `runId` on `machine`, by the wait's own clock: one it watched unchanged for its
  * `ttl_ms` awake missed three renewals. One renewed two `ttl_ms` ago by the wall clock is dead at once, unless its
  * holder is on `machine` and slept whenever the wait did. Leases with no `ttl_ms` or `renewed_at` predate them.
@@ -346,16 +534,16 @@ function leaseLive(holder, { now, runId, machine, watched }) {
 }
 
 /**
- * Origin's lease commit (null: none), its turn, and the run id of a live one; a lease that lapsed, or whose lander
- * `localHolder` finds gone, has no live holder. `watched(sha, ttl)` answers how long the wait has been awake since it
- * first read the lease commit `sha`, and needs to be exact only from `ttl` on.
+ * Origin's lease commit (null: none), its turn, the run id and payload of a live one; a lease that lapsed, or whose
+ * lander `localHolder` finds gone, has no live holder. `watched(sha, ttl)` answers how long the wait has been awake
+ * since it first read the lease commit `sha`, and needs to be exact only from `ttl` on.
  */
 function readLease(
   { readLeaseHolder = readHolder, ...lease },
   { now, runId = null, machine = machineTag(), watched = () => 0 },
 ) {
   const held = remoteLease(lease);
-  if (!held) return { held, turn: null, liveRunId: null };
+  if (!held) return { held, turn: null, liveRunId: null, holder: null };
   const holder = readLeaseHolder(lease, held);
   const turn = turnOf(held, holder);
   // A lease nobody can read is one nobody can release, so it lapses like any other.
@@ -363,14 +551,14 @@ function readLease(
     holder !== null &&
     leaseLive(holder, { now, runId, machine, watched: (ttl) => watched(held, ttl) }) &&
     localHolder(lease.cwd, turn)?.gone !== true;
-  return { held, turn, liveRunId: live ? holder.run_id : null };
+  return { held, turn, liveRunId: live ? holder.run_id : null, holder: live ? holder : null };
 }
 
 /**
  * Takes the lease when it is free, lapsed, or held by a lander `localHolder` finds gone; returns it, or null while
  * another lander holds it. A live lease that carries the wait's `runId` is its own, as when a take reached origin
  * although its push reported a failure. `machine` names this machine as the lease does; `onHolder` hears a live lease's
- * run id, and `watched` is readLease's.
+ * run id and parsed payload, and `watched` is readLease's.
  */
 function tryAcquire({
   runId,
@@ -381,14 +569,19 @@ function tryAcquire({
   onHolder = () => {},
   ...lease
 }) {
-  const { held, turn, liveRunId } = readLease(lease, { now, runId, machine, watched });
+  const { held, turn, liveRunId, holder } = readLease(lease, { now, runId, machine, watched });
   if (liveRunId !== null) {
-    onHolder(liveRunId);
+    onHolder(liveRunId, holder);
     if (liveRunId !== runId) return null;
     recordHolder(lease.cwd, held);
     return held;
   }
-  if (!canTake() || (held && !moveLease(lease, held, null))) return null;
+  if (!canTake()) return null;
+  if (held) {
+    // Clean up any lingering candidate ref left by a crashed/lapsed holder atomically with the lapsed lease.
+    const staleCandidate = remoteRef(lease, CANDIDATE_REF);
+    if (!deleteLease(lease, held, { deleteCandidate: staleCandidate !== null })) return null;
+  }
   if (turn) forgetHolder(lease.cwd, turn);
   const acquiredAt = now();
   const expiresAt = acquiredAt + LEASE_TTL_MS;
@@ -435,14 +628,16 @@ function landingCommit(cwd, data, parent) {
 function release(
   { failingMs = FAILING_MS, pollMs = POLL_MS, sleep = sleepSync, awakeClock = awakeNow, ...lease },
   sha,
-  { pending = null, turn = sha } = {},
+  { pending = null, turn = sha, deleteCandidate = false } = {},
 ) {
   let failingSince = null;
   for (let first = true; ; first = false) {
     let failure;
     try {
       // Deleting the old lease fences a delayed renewal. If the renewal won, only its own commit may be deleted.
-      if (!moveLease(lease, sha, null) && pending !== null) moveLease(lease, pending, null);
+      if (!deleteLease(lease, sha, { deleteCandidate }) && pending !== null) {
+        deleteLease(lease, pending, { deleteCandidate });
+      }
       forgetHolder(lease.cwd, turn);
       return true;
     } catch (error) {
@@ -508,20 +703,28 @@ function awakeNow() {
   return process.platform === "darwin" ? macAwakeMs() : performance.now();
 }
 
+class WaitAbortedError extends Error {
+  constructor(result) {
+    super(`landing turn: wait aborted (${result?.status ?? "unknown"})`);
+    this.result = result;
+  }
+}
+
 /**
- * Waits for the turn on the monotonic clock, so a stepped wall clock cannot cut or stretch the wait. Failures of origin
- * count on `awakeClock`: a sleep is no time the lander tried. The wait makes its own run id, so no other wait can carry it.
- * It ends after `maxWaitMs` in which nothing moved.
+ * Shared state machine for `acquire` (sync) and `acquireAsync` (event-loop-friendly). Waits for the turn on the
+ * monotonic clock, counts origin failures on `awakeClock`, and notifies `onWaitState({ firstInQueue, holder })` after
+ * each clean poll observation while waiting.
  */
-function acquire({
+function createAcquireSession({
   maxWaitMs = MAX_WAIT_MS,
   failingMs = FAILING_MS,
   pollMs = POLL_MS,
   random = Math.random,
-  sleep = sleepSync,
   clock = () => performance.now(),
   now = Date.now,
   awakeClock = awakeNow,
+  onWaitState = () => {},
+  checkAbort = () => null,
   ...options
 }) {
   const runId = randomUUID();
@@ -569,11 +772,18 @@ function acquire({
   };
   // A take that failed partway may have reached origin, and the queue can put another entry first meanwhile.
   let tookMaybe = false;
-  try {
-    for (;;) {
+
+  return {
+    step() {
+      if (!tookMaybe) {
+        const earlyAbort = checkAbort();
+        if (earlyAbort) throw new WaitAbortedError(earlyAbort);
+      }
       let failure = null;
       let firstInQueue = false;
       let polled = false;
+      let observed = false;
+      let observedLiveHolder = null;
       try {
         // A take of its own that origin applied is its turn while it lives; one that lapsed goes back through the queue.
         if (tookMaybe) {
@@ -581,8 +791,10 @@ function acquire({
           tookMaybe = false;
           if (liveRunId === runId) {
             recordHolder(cwd, held);
-            return held;
+            return { done: true, sha: held };
           }
+          const abortAfterCheck = checkAbort();
+          if (abortAfterCheck) throw new WaitAbortedError(abortAfterCheck);
         }
         firstInQueue = queue.poll();
         polled = true;
@@ -590,21 +802,31 @@ function acquire({
         if (firstInQueue) {
           // Only the head polls the lease. It checks its place again before swapping a free or lapsed lease.
           tookMaybe = true;
+          let abortedBeforeTake = null;
           const sha = tryAcquire({
             ...lease,
             runId,
             now,
             watched,
             canTake: () => {
+              abortedBeforeTake = checkAbort();
+              if (abortedBeforeTake) return false;
               firstInQueue = queue.stillFirst();
               moved("head", queue.head());
               return firstInQueue;
             },
-            onHolder: (holder) => moved("holder", holder),
+            onHolder: (holderRunId, holder) => {
+              moved("holder", holderRunId);
+              observedLiveHolder = holder;
+            },
           });
           tookMaybe = false;
-          if (sha) return sha;
+          if (sha) return { done: true, sha };
+          if (abortedBeforeTake) throw new WaitAbortedError(abortedBeforeTake);
         }
+        const abortAfterPoll = checkAbort();
+        if (abortAfterPoll) throw new WaitAbortedError(abortAfterPoll);
+        observed = true;
       } catch (error) {
         if (!(error instanceof RemoteFailure)) throw error;
         failure = error;
@@ -646,14 +868,53 @@ function acquire({
       } else {
         failingSince = null;
       }
-      sleep(Math.round(pollMs * (0.8 + 0.4 * random())));
+      if (observed) {
+        onWaitState({ firstInQueue, holder: firstInQueue ? observedLiveHolder : null });
+      }
+      return { done: false, pauseMs: Math.round(pollMs * (0.8 + 0.4 * random())) };
+    },
+    leave() {
+      try {
+        queue.leave();
+      } catch (error) {
+        process.stderr.write(`landing turn: could not remove its queue entry: ${error.message}\n`);
+      }
+    },
+  };
+}
+
+/**
+ * Waits for the turn on the monotonic clock, so a stepped wall clock cannot cut or stretch the wait. Failures of origin
+ * count on `awakeClock`: a sleep is no time the lander tried. The wait makes its own run id, so no other wait can carry it.
+ * It ends after `maxWaitMs` in which nothing moved.
+ */
+function acquire({ sleep = sleepSync, ...options }) {
+  const session = createAcquireSession(options);
+  try {
+    for (;;) {
+      const step = session.step();
+      if (step.done) return step.sha;
+      sleep(step.pauseMs);
     }
   } finally {
-    try {
-      queue.leave();
-    } catch (error) {
-      process.stderr.write(`landing turn: could not remove its queue entry: ${error.message}\n`);
+    session.leave();
+  }
+}
+
+/**
+ * Async `acquire`: shares sync `createAcquireSession` and yields via `sleep` so speculative child processes
+ * (`stdio: "inherit"`) run concurrently; a stalled remote git poll delays speculative transitions until it returns.
+ */
+async function acquireAsync({ sleep = defaultWaitSlot, ...options }) {
+  const session = createAcquireSession(options);
+  try {
+    for (;;) {
+      const step = session.step();
+      if (step.done) return step.sha;
+      await sleep(step.pauseMs);
     }
+  } finally {
+    session.leave();
   }
 }
 
@@ -668,10 +929,9 @@ function turnEnd(data) {
 }
 
 /**
- * Holds main's landing turn while `run(turn, signal, pushMain)` runs, in this process alone. `turn` is the first lease
- * commit, renewed every LEASE_RENEW_MS for LEASE_TTL_MS more up to the turn's end. `signal` aborts once the turn is
- * lost, as when this machine slept and another lander took the lease, or at the turn's end. `pushMain(branch, commit)`
- * pushes `commit` there; `every` schedules the renewals and `after` the stops of calls to origin that ran out of time.
+ * Holds main's landing turn while `run(turn, signal, pushMain, publishCandidate)` runs, renewing every LEASE_RENEW_MS
+ * up to the turn's end. `signal` aborts on turn loss; `pushMain` moves main atomically with the lease; `publishCandidate`
+ * atomically publishes the candidate commit ref on the lease for the first waiter.
  */
 async function runWithTurn(
   { every = repeatEvery, after = runAfter, mainCallMs = MAIN_CALL_MS, ...options },
@@ -679,12 +939,17 @@ async function runWithTurn(
 ) {
   const now = options.now ?? Date.now;
   const awakeClock = options.awakeClock ?? awakeNow;
-  const turn = acquire(options);
+  const turn = await acquireAsync(options);
   const lost = new AbortController();
   // The last confirmed lease. Null once the push or the release has finished handling it.
   let current = turn;
+  // Parsed payload of the last confirmed lease (updated with `candidate` once publication confirms).
+  let data = null;
   // A renewal of `current` whose answer was lost, which origin may hold instead.
   let pending = null;
+  let pendingCandidate = null;
+  let candidatePresent = false;
+  let candidateMaybePresent = false;
   let cancel = () => {};
   let releaseConfirmed = true;
   const lose = (reason) => {
@@ -700,16 +965,35 @@ async function runWithTurn(
   /** Resends the same conditional renewal: reading the old commit alone cannot rule out a late write. */
   const settle = () => {
     if (pending === null) return true;
-    const took = moveLease(options, current, pending);
-    if (took) current = pending;
-    else forgetTurn();
+    const took =
+      pendingCandidate !== null
+        ? moveLeaseAndCandidate(options, current, pending, pendingCandidate)
+        : moveLease(options, current, pending);
+    if (took) {
+      current = pending;
+      if (pendingCandidate !== null) {
+        data = { ...data, candidate: pendingCandidate };
+        candidatePresent = true;
+      }
+    } else {
+      forgetTurn();
+    }
     pending = null;
+    pendingCandidate = null;
     return took;
   };
   const releaseTurn = () => {
     if (current === null) return true;
-    const released = release(options, current, { pending, turn });
+    const released = release(options, current, {
+      pending,
+      turn,
+      deleteCandidate: candidatePresent || candidateMaybePresent,
+    });
     current = null;
+    pending = null;
+    pendingCandidate = null;
+    candidatePresent = false;
+    candidateMaybePresent = false;
     if (!released) releaseConfirmed = false;
     return released;
   };
@@ -732,7 +1016,7 @@ async function runWithTurn(
   };
   let result;
   try {
-    const data = JSON.parse(leaseLine(options.cwd, turn));
+    data = JSON.parse(leaseLine(options.cwd, turn));
     let failing = false;
     /** Renews the lease. False when origin holds no lease of the turn any more, which its caller decides on. */
     const renew = () => {
@@ -775,6 +1059,57 @@ async function runWithTurn(
     const renewHeld = () => {
       if (!renew()) loseTaken();
     };
+    /**
+     * Publishes `candidateSha` atomically with a lease renewal carrying `candidate: candidateSha`. A transient remote
+     * failure warns and returns false without failing the holder's landing; CAS loss aborts the turn.
+     */
+    const publishCandidate = (candidateSha) => {
+      if (lost.signal.aborted || current === null) return false;
+      if (!OBJECT_ID.test(candidateSha ?? "")) {
+        throw new Error(`landing turn: invalid candidate commit "${candidateSha}"`);
+      }
+      const at = now();
+      if (at >= turnEnd(data)) {
+        lose("the turn reached its end.");
+        return false;
+      }
+      try {
+        if (!settle()) {
+          loseTaken();
+          return false;
+        }
+        const expiresAt = Math.min(at + LEASE_TTL_MS, turnEnd(data));
+        pending = landingCommit(
+          options.cwd,
+          {
+            ...data,
+            candidate: candidateSha,
+            turn,
+            renewed_at: new Date(at).toISOString(),
+            expires_at: new Date(expiresAt).toISOString(),
+          },
+          current,
+        );
+        pendingCandidate = candidateSha;
+        candidateMaybePresent = true;
+        if (!settle()) {
+          loseTaken();
+          return false;
+        }
+        failing = false;
+        return true;
+      } catch (error) {
+        if (!(error instanceof RemoteFailure)) {
+          lose(error.message);
+          return false;
+        }
+        failing = true;
+        process.stderr.write(
+          `landing turn: could not publish candidate commit: ${error.message}\nContinuing without publishing candidate.\n`,
+        );
+        return false;
+      }
+    };
     // Main moves only in the push that gives back the exact lease commit the turn holds, so origin refuses the push of a
     // holder whose lease another lander took, however late the holder would learn of it. No renewal may move the lease
     // under the push, so the push starts on a fresh lease and is stopped before that lease runs out. A call's limit counts
@@ -796,6 +1131,11 @@ async function runWithTurn(
           // A failed push can still land. Keep local waiters from taking this turn until its lease is given back.
           recordHolder(options.cwd, turn, { pushing: true });
           sent = true;
+          const refspecs = [
+            `${commit}:refs/heads/${branch}`,
+            `:${LEASE_REF}`,
+            ...(candidatePresent ? [`:${CANDIDATE_REF}`] : []),
+          ];
           const pushed = await gitAsync(
             options.cwd,
             [
@@ -804,12 +1144,13 @@ async function runWithTurn(
               "--atomic",
               `--force-with-lease=${LEASE_REF}:${current}`,
               options.remote,
-              `${commit}:refs/heads/${branch}`,
-              `:${LEASE_REF}`,
+              ...refspecs,
             ],
             { env: { [TURN_ENV]: turn }, allowFailure: true, timeoutMs: leftMs, after },
           );
           if (pushed.ok) {
+            candidatePresent = false;
+            candidateMaybePresent = false;
             forgetTurn();
             return true;
           }
@@ -818,6 +1159,11 @@ async function runWithTurn(
             // A different lease already rules out this delayed write. Only main still needs checking.
             forgetTurn();
             break;
+          }
+          if (candidatePresent && remoteRef(options, CANDIDATE_REF) === null) {
+            candidatePresent = false;
+            candidateMaybePresent = false;
+            continue;
           }
           if (!pushed.timedOut || awakeClock() - started >= leftMs) {
             failure = new Error(`git push failed: ${pushMessage}`);
@@ -851,7 +1197,7 @@ async function runWithTurn(
     // A take confirmed late, after a lost answer, has already spent part of its lease.
     if (Date.parse(data.expires_at) - now() < LEASE_TTL_MS - LEASE_RENEW_MS) renewHeld();
     cancel = every(LEASE_RENEW_MS, renewHeld);
-    result = await run(turn, lost.signal, pushMain);
+    result = await run(turn, lost.signal, pushMain, publishCandidate);
   } finally {
     cancel();
     releaseTurn();
@@ -919,6 +1265,41 @@ function verifyPush({ cwd, remote, env = process.env, updates, now = Date.now })
  */
 function checkBudgetSeconds(leftMs, elapsedMs) {
   return Math.max(1, Math.floor((leftMs - LEASE_RESERVE_MS - elapsedMs) / 1000));
+}
+
+function readEnvCaseInsensitive(env, name) {
+  if (!env) return undefined;
+  if (Object.hasOwn(env, name)) return env[name];
+  const upper = name.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upper) return value;
+  }
+  return undefined;
+}
+
+function parsePositiveIntEnv(env, name) {
+  const raw = readEnvCaseInsensitive(env, name);
+  if (typeof raw !== "string" && typeof raw !== "number") return null;
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * Resolves `CHECK_CHANGED_TEST_STEP_MAX`: pre-turn/speculative checks default to `TURN_MAX_MS / 1000` (10800s) or
+ * caller `CHECK_CHANGED_TEST_STEP_MAX` / `CHECK_CHANGED_TIMEOUT`; under-turn checks stay capped at lease `budgetSeconds`.
+ */
+function resolveTestStepMaxSeconds(budgetSeconds, env = process.env) {
+  const explicitMax = parsePositiveIntEnv(env, TEST_STEP_MAX_ENV);
+  if (typeof budgetSeconds === "number" && Number.isFinite(budgetSeconds)) {
+    const leaseBudget = Math.max(1, Math.floor(budgetSeconds));
+    return explicitMax !== null ? Math.min(explicitMax, leaseBudget) : leaseBudget;
+  }
+  if (explicitMax !== null) return explicitMax;
+  const explicitTimeout = parsePositiveIntEnv(env, CHECK_TIMEOUT_ENV);
+  if (explicitTimeout !== null) return explicitTimeout;
+  return PRE_TURN_TEST_STEP_MAX_SECONDS;
 }
 
 function stoppedRebase(cwd) {
@@ -989,22 +1370,329 @@ function keepAwake({
   holder.unref();
 }
 
+// The paths and object ids of a raw diff's `:<mode> <mode> <id> <id> <status>` lines; absent files and submodules have
+// no blob.
+function rawDiff(output) {
+  const header = /^\n*:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) [A-Z]\d*$/;
+  const fields = output.split("\0");
+  const paths = [];
+  const blobs = [];
+  for (let index = 0; index < fields.length; index += 1) {
+    const match = header.exec(fields[index]);
+    if (!match) continue;
+    index += 1;
+    paths.push(fields[index]);
+    for (const [mode, oid] of [
+      [match[1], match[3]],
+      [match[2], match[4]],
+    ]) {
+      if (mode !== "000000" && mode !== "160000") blobs.push(oid);
+    }
+  }
+  return { paths: paths.sort().join("\0"), blobs };
+}
+
+// The promisor remote `remote` names, by name or by URL, as callers pass either.
+function promisorRemote(cwd, remote) {
+  const { stdout } = git(cwd, ["config", "--get-regexp", "^remote\\..*\\.(promisor|url)$"], {
+    allowFailure: true,
+  });
+  const remotes = new Map();
+  for (const line of stdout.split("\n")) {
+    const match = /^remote\.(.+)\.(promisor|url) (.*)$/.exec(line);
+    if (!match) continue;
+    const entry = remotes.get(match[1]) ?? {};
+    entry[match[2]] = match[3];
+    remotes.set(match[1], entry);
+  }
+  for (const [name, entry] of remotes) {
+    if (
+      (name === remote || entry.url === remote) &&
+      /^(true|yes|on|1)$/i.test(entry.promisor ?? "")
+    )
+      return name;
+  }
+  return null;
+}
+
 /**
- * Rebases HEAD onto `base` unless HEAD holds it already. A conflict must not leave the worktree in the middle of the
- * rebase: the next landing would refuse it.
+ * A partial clone fetches the file versions a rebase needs while it runs, and one such fetch once asked origin for a
+ * blob the rebase had just merged and was refused (AB#7170). Fetching them first leaves the rebase none to fetch:
+ * main's version of each file the two tips differ in, both sides of every change the rebase replays, and both sides of
+ * each main change whose paths match one, which the rebase reads to drop changes main already has.
  */
-async function rebaseOnto(cwd, base) {
-  if (holds(cwd, base)) return;
+async function prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild }) {
+  const promisor = promisorRemote(cwd, remote);
+  if (!promisor) return;
+  const bounded = { signal, trackChild, timeoutMs: MAIN_CALL_MS };
+  const raw = ["--raw", "--no-abbrev", "--no-renames", "--no-relative", "-z"];
   try {
-    // Main gains release notes and tool text while a lander waits; the drivers merge them, whatever git config says.
-    await gitAsync(cwd, ["rebase", base], {
-      config: [...MERGE_DRIVER_CONFIG, ...BUDGET_MERGE_CONFIG],
+    const [tips, commits] = await Promise.all([
+      gitAsync(cwd, ["diff-tree", "-r", ...raw, "HEAD", base], bounded),
+      gitAsync(cwd, ["log", "--no-merges", "--format=%x01%m", ...raw, `${base}...HEAD`], bounded),
+    ]);
+    const changes = commits.stdout
+      .split("\x01")
+      .filter(Boolean)
+      .map((chunk) => ({ picked: chunk[0] === ">", ...rawDiff(chunk.slice(1)) }));
+    const pickedPaths = new Set(
+      changes.filter((change) => change.picked).map((change) => change.paths),
+    );
+    const wanted = new Set(rawDiff(tips.stdout).blobs);
+    for (const change of changes) {
+      if (change.picked || pickedPaths.has(change.paths))
+        for (const oid of change.blobs) wanted.add(oid);
+    }
+    if (wanted.size === 0) return;
+    const present = await gitAsync(cwd, ["cat-file", "--batch-check=%(objectname)"], {
+      ...bounded,
+      env: { GIT_NO_LAZY_FETCH: "1" },
+      input: `${[...wanted].join("\n")}\n`,
     });
+    const missing = present.stdout
+      .split("\n")
+      .filter((line) => line.endsWith(" missing"))
+      .map((line) => line.slice(0, -" missing".length));
+    if (missing.length === 0) return;
+    await gitAsync(
+      cwd,
+      [
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--recurse-submodules=no",
+        "--filter=blob:none",
+        "--stdin",
+        promisor,
+      ],
+      {
+        ...bounded,
+        config: [["fetch.negotiationAlgorithm", "noop"]],
+        input: `${missing.join("\n")}\n`,
+      },
+    );
   } catch (error) {
-    if (stoppedRebase(cwd)) await gitAsync(cwd, ["rebase", "--abort"], { allowFailure: true });
-    throw error;
+    if (signal?.aborted) throw error;
+    // The rebase still fetches what it lacks on its own, as it did before this prefetch.
+    console.error(`landing: could not fetch the rebase's file versions first: ${error.message}`);
   }
 }
+
+const MIGRATIONS_FILE = "apps/server/src/persistence/Migrations.ts";
+const MIGRATIONS_DIR = "apps/server/src/persistence/Migrations";
+// Kept apart from the template below so fixture copying does not read it as a module this script imports.
+const MIGRATION_SPECIFIER = "./Migrations";
+const MIGRATION_IMPORT = /^import Migration\d+ from "\.\/Migrations\/(\d+)_(\w+)\.ts";$/;
+const MIGRATION_ENTRY = /^ {2}\[(\d+), "(\w+)", Migration\d+\],$/;
+
+const migrationName = (id, name) => `${String(id).padStart(3, "0")}_${name}`;
+
+/**
+ * Migrations.ts's migrations, or null unless its imports and then its registry list the same ones, with rising ids and
+ * distinct names.
+ */
+function parseMigrations(text) {
+  const lines = text.split("\n");
+  const found = (pattern) =>
+    lines.flatMap((line, index) => {
+      const match = pattern.exec(line);
+      return match ? [{ index, id: Number(match[1]), name: match[2] }] : [];
+    });
+  const [imports, entries] = [found(MIGRATION_IMPORT), found(MIGRATION_ENTRY)];
+  const same =
+    entries.length > 0 &&
+    imports.length === entries.length &&
+    imports.at(-1).index < entries[0].index &&
+    entries.every(
+      ({ id, name }, i) =>
+        imports[i].id === id && imports[i].name === name && (i === 0 || id > entries[i - 1].id),
+    ) &&
+    new Set(entries.map(({ name }) => name)).size === entries.length;
+  return same ? { lines, imports, entries } : null;
+}
+
+/** `text` with `added` appended to its imports and its registry, as the server writes them. */
+function appendMigrations(text, added) {
+  const { lines, imports, entries } = parseMigrations(text);
+  const variable = (id) => `Migration${String(id).padStart(4, "0")}`;
+  lines.splice(
+    entries.at(-1).index + 1,
+    0,
+    ...added.map(({ id, name }) => `  [${id}, "${name}", ${variable(id)}],`),
+  );
+  lines.splice(
+    imports.at(-1).index + 1,
+    0,
+    ...added.map(
+      ({ id, name }) =>
+        `import ${variable(id)} from "${MIGRATION_SPECIFIER}/${migrationName(id, name)}.ts";`,
+    ),
+  );
+  return lines.join("\n");
+}
+
+/**
+ * Resolves a rebase stop where main and the picked commit only appended migrations: the commit's new ones move after
+ * main's last, with their files, and their tests' `toMigrationInclusive`. Across the rebase's picks, `state.ids` maps a
+ * branch's migration id to its new one, `state.final` each moved name to its id, and `state.tests` each rewritten test
+ * to the blob staged for it. Returns what it renumbered, or null for any other conflict.
+ */
+function renumberMigrations(cwd, state) {
+  if (git(cwd, ["diff", "--name-only", "--diff-filter=U"]).stdout !== MIGRATIONS_FILE) return null;
+  const stages = [1, 2, 3].map((stage) =>
+    git(cwd, ["show", `:${stage}:${MIGRATIONS_FILE}`], { allowFailure: true }),
+  );
+  if (!stages.every(({ ok }) => ok)) return null;
+  const [base, ours, theirs] = stages.map(({ stdout }) => parseMigrations(stdout));
+  if (!base || !ours || !theirs) return null;
+  const key = (id, name) => `${id}_${name}`;
+  const inBase = new Set(base.entries.map(({ id, name }) => key(id, name)));
+  const added = theirs.entries.filter(({ id, name }) => !inBase.has(key(id, name)));
+  if (added.length === 0 || appendMigrations(stages[0].stdout, added) !== stages[2].stdout) {
+    return null;
+  }
+  const inOurs = new Set(ours.entries.map(({ id, name }) => key(id, name)));
+  const kept = base.entries.every(({ id, name }) => inOurs.has(key(state.ids.get(id) ?? id, name)));
+  // A migration main already has under the same name, such as one a stacked branch landed, is not the branch's to move.
+  const oursNames = new Set(ours.entries.map(({ name }) => name));
+  if (!kept || added.some(({ name }) => oursNames.has(name))) return null;
+  let next = ours.entries.at(-1).id + 1;
+  const moved = added.map(({ id, name }) => {
+    const to = Math.max(id, next);
+    next = to + 1;
+    return { from: id, id: to, name };
+  });
+  // Tracked files only: an ignored or untracked file beside them is not the branch's to move.
+  const files = git(cwd, ["ls-files", "--", `${MIGRATIONS_DIR}/`])
+    .stdout.split("\n")
+    .filter((file) => path.posix.dirname(file) === MIGRATIONS_DIR)
+    .map((file) => path.posix.basename(file));
+  // A migration's files share its `NNN_Name` stem: `.ts`, `.test.ts`, and suffixed tests such as `.events.test.ts`.
+  const filesOf = (id, name) =>
+    files
+      .filter((file) => file.startsWith(`${migrationName(id, name)}.`))
+      .map((file) => file.slice(migrationName(id, name).length));
+  const renames = moved
+    .filter(({ from, id }) => from !== id)
+    .flatMap(({ from, id, name }) =>
+      filesOf(from, name).map((extension) =>
+        [from, id].map((n) => `${MIGRATIONS_DIR}/${migrationName(n, name)}${extension}`),
+      ),
+    );
+  if (renames.some(([, to]) => fs.existsSync(path.join(cwd, to)))) return null;
+  for (const { from, id, name } of moved) {
+    if (from !== id) state.ids.set(from, id);
+    state.final.set(name, id);
+  }
+  for (const [from, to] of renames) git(cwd, ["mv", from, to]);
+  const tests = moved.flatMap(({ from, id, name }) =>
+    filesOf(from, name)
+      .filter((extension) => extension.endsWith(".test.ts"))
+      .map((extension) => `${MIGRATIONS_DIR}/${migrationName(id, name)}${extension}`),
+  );
+  for (const test of tests) {
+    const text = fs.readFileSync(path.join(cwd, test), "utf8");
+    fs.writeFileSync(
+      path.join(cwd, test),
+      text.replace(
+        /toMigrationInclusive: (\d+)/g,
+        (_, id) => `toMigrationInclusive: ${state.ids.get(Number(id)) ?? id}`,
+      ),
+    );
+  }
+  fs.writeFileSync(
+    path.join(cwd, MIGRATIONS_FILE),
+    `${appendMigrations(stages[1].stdout, moved)}\n`,
+  );
+  git(cwd, ["add", "--", MIGRATIONS_FILE, ...renames.map(([, to]) => to), ...tests]);
+  for (const test of tests) state.tests.set(test, git(cwd, ["rev-parse", `:${test}`]).stdout);
+  return moved.filter(({ from, id }) => from !== id);
+}
+
+/**
+ * What a finished rebase that renumbered got wrong. Git follows a renamed migration's file by its content, so a later
+ * commit's change can land in a look-alike main file, or keep the old number: the branch then changes a path it never
+ * changed. A later commit can also change a test after its numbers were rewritten, and may name the old ones again.
+ */
+function staleMigrations(cwd, state, { forkPoint, tip, base }) {
+  const paths = (from, to) =>
+    git(cwd, ["diff", "--name-only", "--no-renames", from, to]).stdout.split("\n").filter(Boolean);
+  const renamed = (file) =>
+    file.replace(/^(.*\/)(\d+)_(\w+)(\..+)$/, (whole, dir, id, name, extension) =>
+      dir === `${MIGRATIONS_DIR}/` && state.final.has(name)
+        ? `${dir}${migrationName(state.final.get(name), name)}${extension}`
+        : whole,
+    );
+  const own = new Set(paths(forkPoint, tip).map(renamed));
+  const strays = paths(base, "HEAD").filter((file) => !own.has(file));
+  const changed = [...state.tests].filter(
+    ([test, blob]) =>
+      git(cwd, ["rev-parse", `HEAD:${test}`], { allowFailure: true }).stdout !== blob,
+  );
+  return [...strays, ...changed.map(([test]) => test)];
+}
+
+/**
+ * Rebases HEAD onto `base` unless HEAD holds it already. A conflict must not leave the worktree in the middle of the
+ * rebase: the next landing would refuse it. Two branches that each appended a migration conflict in Migrations.ts
+ * alone; the later one's migrations are renumbered after main's and the rebase goes on.
+ */
+async function rebaseOnto(
+  cwd,
+  base,
+  { remote = "origin", signal, trackChild, report = () => {} } = {},
+) {
+  throwIfAborted(signal);
+  if (holds(cwd, base)) return;
+  await prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild });
+  const tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
+  const state = { ids: new Map(), final: new Map(), tests: new Map() };
+  const moves = [];
+  let args = ["rebase", base];
+  for (;;) {
+    try {
+      // Main gains tool text while a lander waits; the driver merges it, whatever git config says.
+      await gitAsync(cwd, args, {
+        // Without autostash the rebase refuses a dirty worktree, so undoing it below cannot lose an edit.
+        config: [...BUDGET_MERGE_CONFIG, ["rebase.autoStash", "false"]],
+        env: { GIT_EDITOR: "true" },
+        signal,
+        trackChild,
+      });
+      break;
+    } catch (error) {
+      if (!stoppedRebase(cwd)) throw error;
+      let moved = null;
+      try {
+        if (!signal?.aborted) moved = renumberMigrations(cwd, state);
+      } catch (renumberError) {
+        await gitAsync(cwd, ["rebase", "--abort"], { allowFailure: true, trackChild });
+        throw renumberError;
+      }
+      if (moved) {
+        moves.push(...moved);
+        args = ["rebase", "--continue"];
+        continue;
+      }
+      if (!signal?.aborted) error.landingStatus = "conflict";
+      await gitAsync(cwd, ["rebase", "--abort"], { allowFailure: true, trackChild });
+      throw error;
+    }
+  }
+  if (state.ids.size === 0) return;
+  const forkPoint = git(cwd, ["merge-base", tip, base]).stdout;
+  const stale = staleMigrations(cwd, state, { forkPoint, tip, base });
+  if (stale.length > 0) {
+    git(cwd, ["reset", "-q", "--keep", tip]);
+    const error = new Error(
+      `git rebase stopped: renumbering migrations would leave old numbers in ${stale.join(", ")}`,
+    );
+    error.landingStatus = "conflict";
+    throw error;
+  }
+  for (const { from, id } of moves) report(`renumbered migration ${from} -> ${id}`);
+}
+
 /**
  * Other local worktrees whose branch is ahead of `base` and changes a file HEAD changes, with the shared files.
  * Agents search main before building something, so work parked on another worktree's branch stays invisible until
@@ -1029,7 +1717,7 @@ function overlappingWorktrees({ cwd, base }) {
     if (!fields.worktree || fields.bare !== undefined || fields.prunable !== undefined) continue;
     // Git for Windows lists `C:/…`: the lander reads the path as this system writes it.
     const worktree = path.resolve(fields.worktree);
-    if (worktree === self) continue;
+    if (worktree === self || landingCheckout(worktree)) continue;
     if (!fields.HEAD) continue;
     const shared = changed(fields.HEAD).filter((file) => mine.has(file));
     if (shared.length > 0) {
@@ -1056,48 +1744,1015 @@ function formatOverlaps(overlaps) {
   return lines.join("\n");
 }
 
+const GiB = 1024 ** 3;
+// Maximum warm checkouts a clone keeps between landings, so their node_modules, Vite+ task cache and Vitest module
+// cache outlive a check; bounded further by the machine's check budget so low-memory/core hosts do not thrash.
+const KEPT_CHECKOUTS = 2;
+const WARM_CHECKOUTS_ENV = "T3_LANDING_WARM_CHECKOUTS";
+const LOCAL_SLOT_POLL_MS = 250;
+const CLEANUP_GIT_TIMEOUT_MS = 15 * 1000;
+const RM_OPTIONS = { recursive: true, force: true, maxRetries: 3, retryDelay: 100 };
+const CHECKOUTS_FOLDER = "t3-landing-checkouts";
+const QUEUE_FOLDER = "queue";
+const QUEUE_TICKET = /^wait-(\d+)-[0-9a-f-]+\.lock$/;
+// Unique name for transient under-turn overflow slots so unlinked lockfiles never collide on inode reuse.
+const EXTRA_SLOT_NAME = /^extra-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// A temp-folder checkout of a landing from before the pool; a killed one stayed on disk and in `git worktree list`.
+const OLD_CHECKOUT = /^t3-landing-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SQLITE_BUSY = 5;
+const SQLITE_CANTOPEN = 14;
+// Node exits on these without running `finally`.
+const STOP_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"];
+
+function warnLanding(what, error) {
+  const [reason] = String(error?.message ?? error).split("\n");
+  process.stderr.write(`landing: could not ${what}: ${reason}\n`);
+}
+
+function isSqliteCode(error, code) {
+  return typeof error?.errcode === "number" && (error.errcode & 0xff) === code;
+}
+
+function isSqliteBusy(error) {
+  return isSqliteCode(error, SQLITE_BUSY);
+}
+
+function isTransientWin32CantOpen(
+  error,
+  file,
+  {
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests pass platform.
+    platform = process.platform,
+    existsSync = fs.existsSync,
+  } = {},
+) {
+  return (
+    platform === "win32" && isSqliteCode(error, SQLITE_CANTOPEN) && existsSync(path.dirname(file))
+  );
+}
+
+/** Matches scripts/check-changed.ts's defaultConcurrency(cores, totalMemBytes). */
+function machineBudgetSlots(cores = os.availableParallelism(), totalMemBytes = os.totalmem()) {
+  return Math.max(1, Math.min(Math.floor(cores / 2), Math.floor(totalMemBytes / (6 * GiB))));
+}
+
+function resolveWarmLimit(warmLimit) {
+  if (Number.isInteger(warmLimit) && warmLimit >= 1) return warmLimit;
+  const fromEnv = Number(process.env[WARM_CHECKOUTS_ENV]);
+  if (Number.isInteger(fromEnv) && fromEnv >= 1) return fromEnv;
+  return Math.max(1, Math.min(KEPT_CHECKOUTS, machineBudgetSlots()));
+}
+
 /**
- * Runs `run(directory)` in a private detached checkout of `commit`. The lander's own worktree stays writable by
- * editors and other agents while the checks run, and an edit made and undone in it would leave no trace; nothing
- * outside the landing knows this directory, so the checks read exactly the commit. Its git calls leave the event loop
- * free, so the lease's renewals go on meanwhile.
+ * Takes an exclusive SQLite transaction on `file` when no other process holds it, returning the open connection or
+ * null when busy. The OS releases the lock when its process exits, killed or not. Open the file only through SQLite:
+ * closing any other handle to it drops this process's lock.
  */
-async function withPrivateCheckout({ cwd, commit }, run) {
-  const directory = path.join(os.tmpdir(), `t3-landing-${randomUUID()}`);
-  await gitAsync(cwd, ["worktree", "add", "--quiet", "--detach", directory, commit]);
+const MAX_UNIQUE_LOCK_ATTEMPTS = 16;
+
+function lockFile(file, { openDatabase, platform, existsSync, tolerateCantOpen = true } = {}) {
+  const open = openDatabase ?? ((target) => new (require("node:sqlite").DatabaseSync)(target));
+  let db = null;
   try {
-    return await run(directory);
-  } finally {
-    await gitAsync(cwd, ["worktree", "remove", "--force", directory], { allowFailure: true });
-    await fs.promises.rm(directory, { recursive: true, force: true });
-    await gitAsync(cwd, ["worktree", "prune"], { allowFailure: true });
+    db = open(file);
+    db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+    return db;
+  } catch (error) {
+    if (db !== null) {
+      try {
+        db.close();
+      } catch {
+        // Already closed.
+      }
+    }
+    if (
+      isSqliteBusy(error) ||
+      (tolerateCantOpen && isTransientWin32CantOpen(error, file, { platform, existsSync }))
+    ) {
+      return null;
+    }
+    throw error;
   }
 }
 
 /**
- * Lands HEAD on main: checks before the wait, again under the turn only if main moved.
- * Optional `finalize` runs under the turn on the final candidate SHA before checks or push;
- * any candidate or base drift afterwards aborts without attempting a push.
+ * Removes a SQLite lock file whose exclusive transaction `db` holds, safely on POSIX and Windows (same pattern as
+ * scripts/check-changed.ts). Returns false on Windows when another process opened the file between close and unlink.
+ */
+function removeLockFile(file, db) {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
+  const win32 = process.platform === "win32";
+  let removed = true;
+  if (!win32) {
+    try {
+      fs.rmSync(file, { force: true });
+    } finally {
+      db.close();
+    }
+  } else {
+    db.close();
+    try {
+      fs.rmSync(file, { force: true });
+    } catch (error) {
+      if (error?.code === "EBUSY" || error?.code === "EPERM") return false;
+      throw error;
+    }
+  }
+  try {
+    fs.rmSync(`${file}-journal`, { force: true });
+  } catch {
+    // Best-effort cleanup of any leftover SQLite journal beside the removed lock.
+  }
+  return removed;
+}
+
+/** Takes checkout `slotName` when no other process holds it, returning the connection that holds it, else null. */
+function lockCheckout(folder, slotName, options) {
+  const file = path.join(folder, `${slotName}.lock`);
+  const db = lockFile(file, options);
+  if (!db) return null;
+  // A legacy numeric overflow lock may have been unlinked by a concurrent sweeper right before BEGIN EXCLUSIVE.
+  if (!fs.existsSync(file)) {
+    db.close();
+    return null;
+  }
+  return db;
+}
+
+/**
+ * Where the clone whose Git folder is `common` keeps its checkouts: the user's cache folder, outside the clone, since
+ * Node and TypeScript look for packages in every parent folder's node_modules, and the clone's own would hide a
+ * dependency the commit lacks.
+ */
+function checkoutsFolder(common) {
+  const home = os.homedir();
+  const platformCache = {
+    darwin: path.join(home, "Library", "Caches"),
+    win32: process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"),
+  };
+  const cache =
+    process.env.XDG_CACHE_HOME ||
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests set XDG_CACHE_HOME.
+    platformCache[process.platform] ||
+    path.join(home, ".cache");
+  const clone = createHash("sha256").update(common).digest("hex").slice(0, 16);
+  return path.join(cache, CHECKOUTS_FOLDER, clone);
+}
+
+// A landing writes a checkout, its node_modules and git objects; running out halfway lost a landing's status (AB#6941).
+const MIN_FREE_BYTES = 10 * 1024 ** 3;
+
+/** The first of `folders` whose volume has less than the floor free, with what it has, or null. */
+function lowDiskSpace(folders, { statfs = fs.statfsSync, minFree = MIN_FREE_BYTES } = {}) {
+  for (const folder of folders) {
+    let existing = path.resolve(folder);
+    while (!fs.existsSync(existing) && path.dirname(existing) !== existing)
+      existing = path.dirname(existing);
+    const { bavail, bsize } = statfs(existing);
+    const freeBytes = Number(bavail) * Number(bsize);
+    if (freeBytes < minFree) return { folder: existing, freeBytes, minFree };
+  }
+  return null;
+}
+
+const gib = (bytes) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+
+/** Whether `worktree` is a checkout a landing checks a commit in, not one holding work. */
+function landingCheckout(worktree) {
+  const cloneDir = path.dirname(worktree);
+  const base = path.basename(worktree);
+  const pooled =
+    path.basename(path.dirname(cloneDir)) === CHECKOUTS_FOLDER &&
+    /^[0-9a-f]{16}$/.test(path.basename(cloneDir)) &&
+    (/^\d+$/.test(base) || EXTRA_SLOT_NAME.test(base));
+  return pooled || OLD_CHECKOUT.test(base);
+}
+
+function listQueueTickets(queueDir) {
+  let entries;
+  try {
+    entries = fs.readdirSync(queueDir);
+  } catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw error;
+  }
+  return entries.filter((name) => QUEUE_TICKET.test(name)).sort();
+}
+
+/** True when `name` is still held by a live waiter; removes a dead/abandoned ticket and returns false otherwise. */
+function probeQueueTicket(queueDir, name) {
+  const file = path.join(queueDir, name);
+  if (!fs.existsSync(file)) return false;
+  const db = lockFile(file);
+  if (!db) return true;
+  return !removeLockFile(file, db);
+}
+
+function hasLiveWaiter(queueDir) {
+  for (const name of listQueueTickets(queueDir)) {
+    if (probeQueueTicket(queueDir, name)) return true;
+  }
+  return false;
+}
+
+function joinLocalQueue(queueDir) {
+  fs.mkdirSync(queueDir, { recursive: true });
+  for (let attempt = 0; attempt < MAX_UNIQUE_LOCK_ATTEMPTS; attempt += 1) {
+    let maxSeq = 0;
+    for (const name of listQueueTickets(queueDir)) {
+      const seq = Number(QUEUE_TICKET.exec(name)[1]);
+      if (seq > maxSeq) maxSeq = seq;
+    }
+    const name = `wait-${String(maxSeq + 1).padStart(12, "0")}-${randomUUID()}.lock`;
+    const file = path.join(queueDir, name);
+    const db = lockFile(file, { tolerateCantOpen: false });
+    if (!db) continue;
+    if (!fs.existsSync(file)) {
+      db.close();
+      continue;
+    }
+    let left = false;
+    return {
+      name,
+      file,
+      leave() {
+        if (left) return;
+        left = true;
+        try {
+          removeLockFile(file, db);
+        } catch (error) {
+          warnLanding(`remove local slot queue ticket ${name}`, error);
+          try {
+            db.close();
+          } catch {
+            // Already closed.
+          }
+        }
+      },
+    };
+  }
+  throw new Error(`landing: could not create local queue lock in ${queueDir}`);
+}
+
+function isFirstWaiter(queueDir, myName) {
+  for (const name of listQueueTickets(queueDir)) {
+    if (name >= myName) break;
+    if (probeQueueTicket(queueDir, name)) return false;
+  }
+  return true;
+}
+
+function throwIfAborted(signal) {
+  if (!signal?.aborted) return;
+  const error = new Error("landing: aborted");
+  error.name = "AbortError";
+  throw error;
+}
+
+function defaultWaitSlot(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function waitWithSignal(startWait, signal) {
+  if (!signal) return startWait();
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve();
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve()
+      .then(startWait)
+      .then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
+  });
+}
+
+function ownPgid() {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync("/proc/self/stat", "utf8");
+      const close = stat.lastIndexOf(")");
+      if (close >= 0) {
+        const pgid = Number(
+          stat
+            .slice(close + 1)
+            .trim()
+            .split(/\s+/)[2],
+        );
+        if (Number.isInteger(pgid) && pgid > 0) return pgid;
+      }
+    } catch {
+      // Fall back to ps below.
+    }
+  }
+  const listing = spawnSync("ps", ["-o", "pgid=", "-p", String(process.pid)], {
+    encoding: "utf8",
+    timeout: 5000,
+    windowsHide: true,
+  });
+  const pgid = Number(listing.stdout?.trim());
+  return listing.status === 0 && Number.isInteger(pgid) && pgid > 0 ? pgid : null;
+}
+
+/**
+ * Boot-scoped host identity for dirty checkout markers, or null when the OS cannot provide one.
+ * Never falls back to bare hostname so a reboot or another host never passes as this boot.
+ */
+function dirtyMarkerHost({
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests pass platform.
+  platform = process.platform,
+  hostname = os.hostname,
+  readLinuxHost = processHost,
+  spawn = spawnSync,
+} = {}) {
+  if (platform === "linux") return readLinuxHost();
+  if (platform === "darwin") {
+    const result = spawn("sysctl", ["-n", "kern.boottime"], {
+      encoding: "utf8",
+      timeout: 5000,
+      windowsHide: true,
+    });
+    if (result.error || result.status !== 0) return null;
+    const match = /\bsec\s*=\s*(\d+)/.exec(result.stdout ?? "");
+    return match ? `darwin:${hostname()}:${match[1]}` : null;
+  }
+  return null;
+}
+
+/** OS-level start-time token for `pid` (Linux /proc/<pid>/stat field 22; macOS ps lstart in UTC), or null. */
+function readProcessStarted(
+  pid,
+  {
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests pass platform.
+    platform = process.platform,
+    readFileSync = fs.readFileSync,
+    spawn = spawnSync,
+  } = {},
+) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const close = stat.lastIndexOf(")");
+      if (close < 0) return null;
+      const fields = stat
+        .slice(close + 1)
+        .trim()
+        .split(/\s+/);
+      const started = fields[19];
+      return started && /^\d+$/.test(started) ? started : null;
+    } catch (error) {
+      if (NO_PROC.has(error?.code) || error?.code === "ESRCH") return null;
+      throw error;
+    }
+  }
+  if (platform === "darwin") {
+    const result = spawn("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf8",
+      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+      timeout: 5000,
+      windowsHide: true,
+    });
+    if (result.error || result.status !== 0) return null;
+    const started = (result.stdout ?? "").trim();
+    return started.length > 0 ? started : null;
+  }
+  return null;
+}
+
+function readDirtyMarker(dirtyPath) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(dirtyPath, "utf8"));
+    return parsed !== null && typeof parsed === "object" ? parsed : { corrupt: true };
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    return { corrupt: true };
+  }
+}
+
+function writeDirtyMarker(dirtyPath, data) {
+  const tmpPath = `${dirtyPath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data));
+  renameReplacing(tmpPath, dirtyPath);
+}
+
+function removeDirtyMarker(dirtyPath) {
+  for (const file of [dirtyPath, `${dirtyPath}.tmp`]) {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch (error) {
+      warnLanding(`remove dirty marker ${file}`, error);
+    }
+  }
+}
+
+/**
+ * Checks whether `dirtyPath` was left behind by a crashed/killed holder. On POSIX, stops any lingering process group
+ * recorded in `childGroups` when on the same boot-scoped host, not our own process group, killable without EPERM, and
+ * matching the group leader's recorded start time. Returns true when a dirty marker was present, telling the caller to
+ * rebuild the checkout cleanly.
+ */
+async function stopDirtyGroup(
+  dirtyPath,
+  {
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests pass platform.
+    platform = process.platform,
+    currentHost = dirtyMarkerHost,
+    readStarted = readProcessStarted,
+    probe = probeGroup,
+    end = endGroup,
+    getOwnPgid = ownPgid,
+  } = {},
+) {
+  const marker = readDirtyMarker(dirtyPath);
+  if (marker === null) return false;
+  if (platform !== "win32") {
+    const here = currentHost();
+    if (
+      here !== null &&
+      typeof marker.host === "string" &&
+      marker.host === here &&
+      Array.isArray(marker.childGroups)
+    ) {
+      const seen = new Set();
+      let selfGroup;
+      for (const entry of marker.childGroups) {
+        if (
+          entry === null ||
+          typeof entry !== "object" ||
+          !Number.isInteger(entry.group) ||
+          entry.group <= 1 ||
+          typeof entry.started !== "string" ||
+          entry.started.length === 0 ||
+          seen.has(entry.group)
+        ) {
+          continue;
+        }
+        seen.add(entry.group);
+        if (selfGroup === undefined) selfGroup = getOwnPgid();
+        if (selfGroup === null || entry.group === selfGroup) continue;
+        if (probe(entry.group) !== "alive") continue;
+        if (readStarted(entry.group) !== entry.started) continue;
+        if (probe(entry.group) !== "alive") continue;
+        try {
+          await end(entry.group);
+        } catch (error) {
+          warnLanding(`stop lingering process group ${entry.group}`, error);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, isStopping } = {}) {
+  if (isStopping?.() || signal?.aborted) return;
+  await fs.promises.rm(directory, RM_OPTIONS);
+  if (isStopping?.() || signal?.aborted) return;
+  await gitAsync(cwd, ["worktree", "prune"], {
+    allowFailure: true,
+    timeoutMs,
+    trackChild,
+    signal,
+  });
+}
+
+/** Whether `directory` is a working checkout of the clone whose Git folder is `common`. */
+async function checkoutOf(directory, common, { trackChild, signal } = {}) {
+  if (signal?.aborted) return false;
+  if (!fs.existsSync(path.join(directory, ".git"))) return false;
+  const args = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"];
+  const shown = await gitAsync(directory, args, { allowFailure: true, trackChild, signal });
+  if (!shown.ok) return false;
+  const [top, own] = shown.stdout.split("\n").map((entry) => fs.realpathSync.native(entry));
+  return top === fs.realpathSync.native(directory) && own === common;
+}
+
+/**
+ * Moves a kept checkout to `commit` and deletes every file the commit lacks but each package's node_modules. A holder
+ * killed in a git call leaves git's lock files; holding the slot, this landing is the only one using them.
+ */
+async function resetCheckout(directory, commit, { trackChild, signal, isStopping } = {}) {
+  if (isStopping?.() || signal?.aborted) return;
+  const lockFiles = ["--git-path", "index.lock", "--git-path", "HEAD.lock"];
+  const locks = await gitAsync(directory, ["rev-parse", "--path-format=absolute", ...lockFiles], {
+    trackChild,
+    signal,
+  });
+  if (isStopping?.() || signal?.aborted) return;
+  for (const file of locks.stdout.split("\n")) await fs.promises.rm(file, { force: true });
+  if (isStopping?.() || signal?.aborted) return;
+  await gitAsync(directory, ["checkout", "--quiet", "--detach", "--force", commit], {
+    trackChild,
+    signal,
+  });
+  if (isStopping?.() || signal?.aborted) return;
+  // `git clean -x` reads every file under each node_modules, even one excluded with -e, and a pnpm install's took longer
+  // than the landing's whole budget. `ls-files --directory` names an untracked folder without entering it.
+  const listed = await gitAsync(directory, ["ls-files", "-z", "--others", "--directory"], {
+    trackChild,
+    signal,
+    trimOutput: false,
+  });
+  for (const entry of listed.stdout.split("\0").filter(Boolean)) {
+    if (isStopping?.() || signal?.aborted) return;
+    const relative = entry.replace(/\/$/, "");
+    const target = path.resolve(directory, relative);
+    const inside = path.relative(directory, target);
+    const escapes =
+      inside === ".." || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside);
+    if (!inside || escapes || inside === ".git") {
+      throw new Error(
+        `git listed ${JSON.stringify(entry)}, which is not a leftover in ${directory}.`,
+      );
+    }
+    // A package the commit removed leaves its node_modules alone in its folder; that goes too.
+    const keep =
+      entry.endsWith("/") &&
+      path.posix.basename(relative) === "node_modules" &&
+      fs.existsSync(path.join(directory, path.posix.dirname(relative), "package.json"));
+    if (!keep) await fs.promises.rm(target, RM_OPTIONS);
+  }
+}
+
+async function rebuildCheckout(cwd, directory, commit, { trackChild, signal, isStopping } = {}) {
+  if (isStopping?.() || signal?.aborted) return;
+  await removeCheckout(cwd, directory, { trackChild, signal, isStopping });
+  if (isStopping?.() || signal?.aborted) return;
+  const added = await gitAsync(cwd, ["worktree", "add", "--quiet", "--detach", directory, commit], {
+    trackChild,
+    signal,
+    allowFailure: true,
+  });
+  if (isStopping?.() || signal?.aborted) return;
+  if (!added.ok) throw new Error(`git worktree failed: ${added.stderr}`);
+}
+
+async function prepareCheckout(
+  cwd,
+  directory,
+  commit,
+  common,
+  { forceRebuild = false, trackChild, signal, isStopping } = {},
+) {
+  if (isStopping?.() || signal?.aborted) return { reused: false };
+  if (!forceRebuild && (await checkoutOf(directory, common, { trackChild, signal }))) {
+    if (isStopping?.() || signal?.aborted) return { reused: false };
+    try {
+      await resetCheckout(directory, commit, { trackChild, signal, isStopping });
+      return { reused: !isStopping?.() && !signal?.aborted };
+    } catch (error) {
+      if (isStopping?.() || signal?.aborted) return { reused: false };
+      console.error(`landing: rebuilding ${directory}, which did not reset: ${error.message}`);
+    }
+  }
+  if (isStopping?.() || signal?.aborted) return { reused: false };
+  await rebuildCheckout(cwd, directory, commit, { trackChild, signal, isStopping });
+  return { reused: false };
+}
+
+/**
+ * Best-effort sweep of extra checkouts whose landing is gone, dead local-queue tickets, and old temp-folder checkouts
+ * older than any turn. Never throws so a sweep failure cannot abort a new landing.
+ */
+async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit()) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(folder);
+  } catch (error) {
+    if (error?.code !== "ENOENT") warnLanding(`list landing checkouts in ${folder}`, error);
+    entries = [];
+  }
+  const extraSlots = new Set();
+  for (const name of entries) {
+    const extraMatch =
+      /^(extra-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.(?:lock|dirty(?:\.tmp)?))?$/.exec(
+        name,
+      );
+    if (extraMatch) {
+      extraSlots.add(extraMatch[1]);
+      continue;
+    }
+    // Also sweep any legacy numeric overflow slots (>= warmLimit) left by earlier versions.
+    const numMatch = /^(\d+)(?:\.(?:lock|dirty(?:\.tmp)?))?$/.exec(name);
+    if (numMatch && Number(numMatch[1]) >= warmLimit) extraSlots.add(numMatch[1]);
+  }
+  for (const slotName of extraSlots) {
+    try {
+      const lockPath = path.join(folder, `${slotName}.lock`);
+      const slot = lockCheckout(folder, slotName);
+      if (!slot) continue;
+      let cleaned = false;
+      try {
+        const dirtyPath = path.join(folder, `${slotName}.dirty`);
+        await stopDirtyGroup(dirtyPath);
+        await removeCheckout(cwd, path.join(folder, slotName));
+        removeDirtyMarker(dirtyPath);
+        cleaned = true;
+      } finally {
+        if (cleaned) removeLockFile(lockPath, slot);
+        else slot.close();
+      }
+    } catch (error) {
+      warnLanding(`sweep extra landing checkout ${slotName}`, error);
+    }
+  }
+  const queueDir = path.join(folder, QUEUE_FOLDER);
+  try {
+    for (const name of listQueueTickets(queueDir)) {
+      try {
+        probeQueueTicket(queueDir, name);
+      } catch (error) {
+        warnLanding(`sweep local slot queue ticket ${name}`, error);
+      }
+    }
+  } catch (error) {
+    warnLanding(`list local slot queue in ${queueDir}`, error);
+  }
+  let listed;
+  try {
+    listed = await gitAsync(cwd, ["worktree", "list", "--porcelain"], { allowFailure: true });
+  } catch (error) {
+    warnLanding("list git worktrees for sweep", error);
+    return;
+  }
+  if (!listed.ok) return;
+  for (const block of listed.stdout.split("\n\n")) {
+    const worktree = block.match(/^worktree (.+)$/m)?.[1];
+    if (!worktree || !OLD_CHECKOUT.test(path.basename(worktree))) continue;
+    try {
+      const added = fs.statSync(path.join(worktree, ".git"), { throwIfNoEntry: false });
+      if (!added || added.mtimeMs < now() - TURN_MAX_MS) {
+        await removeCheckout(cwd, worktree);
+      }
+    } catch (error) {
+      warnLanding(`sweep old temp checkout ${worktree}`, error);
+    }
+  }
+}
+
+/**
+ * Acquires a checkout slot: `preWait` sweeps and waits FIFO for `0..warmLimit - 1` (no overflow); `underTurn` skips
+ * sweeping and falls back to a unique transient `extra-<uuid>` slot so the turn holder never stalls behind pre-turn
+ * landers and unlinked overflow locks never collide on inode reuse.
+ */
+async function acquireCheckoutSlot({
+  cwd,
+  role = "preWait",
+  warmLimit,
+  now = Date.now,
+  waitSlot = defaultWaitSlot,
+  localSlotPollMs = LOCAL_SLOT_POLL_MS,
+  onWaitStart = () => {},
+  signal,
+}) {
+  if (role !== "preWait" && role !== "underTurn") {
+    throw new Error(`landing: unknown checkout slot role "${role}"`);
+  }
+  throwIfAborted(signal);
+  const common = fs.realpathSync.native(commonGitDir(cwd));
+  const folder = checkoutsFolder(common);
+  fs.mkdirSync(folder, { recursive: true });
+  const limit = resolveWarmLimit(warmLimit);
+
+  const tryLockWarm = () => {
+    for (let index = 0; index < limit; index += 1) {
+      const db = lockCheckout(folder, index);
+      if (db) return { index, db };
+    }
+    return null;
+  };
+
+  const makeSlot = (slotId, db, waited, { extra }) => {
+    const slotName = String(slotId);
+    const directory = path.join(folder, slotName);
+    const lockPath = path.join(folder, `${slotName}.lock`);
+    let released = false;
+    let stopOwned = false;
+    let removed = false;
+    return {
+      cwd,
+      common,
+      folder,
+      index: slotId,
+      directory,
+      extra,
+      waited,
+      lockPath,
+      claimStop() {
+        stopOwned = true;
+      },
+      markRemoved() {
+        removed = true;
+      },
+      release({ force = false } = {}) {
+        if (released || (stopOwned && !force)) return;
+        released = true;
+        if (extra && removed) {
+          try {
+            removeLockFile(lockPath, db);
+          } catch (error) {
+            warnLanding(`remove extra checkout lock ${lockPath}`, error);
+            try {
+              db.close();
+            } catch {
+              // Already closed.
+            }
+          }
+          return;
+        }
+        db.close();
+      },
+    };
+  };
+
+  if (role === "underTurn") {
+    const warm = tryLockWarm();
+    if (warm) return makeSlot(warm.index, warm.db, false, { extra: false });
+    for (let attempt = 0; attempt < MAX_UNIQUE_LOCK_ATTEMPTS; attempt += 1) {
+      const slotName = `extra-${randomUUID()}`;
+      const db = lockCheckout(folder, slotName, { tolerateCantOpen: false });
+      if (db) return makeSlot(slotName, db, false, { extra: true });
+    }
+    throw new Error(`landing: could not create overflow checkout lock in ${folder}`);
+  }
+
+  await sweepCheckouts(cwd, folder, now, limit);
+  throwIfAborted(signal);
+  const queueDir = path.join(folder, QUEUE_FOLDER);
+  if (!hasLiveWaiter(queueDir)) {
+    const warm = tryLockWarm();
+    if (warm) {
+      if (signal?.aborted) {
+        warm.db.close();
+        throwIfAborted(signal);
+      }
+      return makeSlot(warm.index, warm.db, false, { extra: false });
+    }
+  }
+
+  onWaitStart();
+  const ticket = joinLocalQueue(queueDir);
+  try {
+    for (;;) {
+      throwIfAborted(signal);
+      if (isFirstWaiter(queueDir, ticket.name)) {
+        const warm = tryLockWarm();
+        if (warm) {
+          if (signal?.aborted) {
+            warm.db.close();
+            throwIfAborted(signal);
+          }
+          return makeSlot(warm.index, warm.db, true, { extra: false });
+        }
+      }
+      await waitWithSignal(() => waitSlot(localSlotPollMs, signal), signal);
+    }
+  } finally {
+    ticket.leave();
+  }
+}
+
+/**
+ * Prepares `slot` at `commit`, tracks its dirty marker and active child processes, and runs `run(directory, context)`.
+ * Caller owns calling `slot.release()` in a `finally` block.
+ */
+async function runInCheckoutSlot(slot, commit, run, { signal } = {}) {
+  if (signal?.aborted) return undefined;
+  const { cwd, common, folder, index, directory, extra } = slot;
+  const dirtyPath = path.join(folder, `${index}.dirty`);
+  const host = dirtyMarkerHost();
+  const activeChildren = new Set();
+  let stopping = false;
+  let teardownPromise = null;
+  let dirtyOnExit = false;
+
+  const currentChildGroups = () => {
+    const seen = new Set();
+    const groups = [];
+    for (const child of activeChildren) {
+      if (
+        Number.isInteger(child.group) &&
+        child.group > 1 &&
+        typeof child.started === "string" &&
+        child.started.length > 0 &&
+        !seen.has(child.group)
+      ) {
+        seen.add(child.group);
+        groups.push({ group: child.group, started: child.started });
+      }
+    }
+    return groups;
+  };
+  const writeDirty = () => {
+    try {
+      writeDirtyMarker(dirtyPath, { pid: process.pid, host, childGroups: currentChildGroups() });
+    } catch (error) {
+      warnLanding(`write dirty marker ${dirtyPath}`, error);
+    }
+  };
+  const trackChild = (entry) => {
+    const started =
+      Number.isInteger(entry.group) && entry.group > 1 ? readProcessStarted(entry.group) : null;
+    const tracked = { ...entry, started };
+    activeChildren.add(tracked);
+    if (stopping) {
+      try {
+        tracked.stop();
+      } catch (error) {
+        warnLanding(`stop active child in ${directory}`, error);
+      }
+    } else {
+      writeDirty();
+    }
+    let untracked = false;
+    return () => {
+      if (untracked) return;
+      untracked = true;
+      activeChildren.delete(tracked);
+      if (!stopping) writeDirty();
+    };
+  };
+  const stopActiveChildren = async () => {
+    while (activeChildren.size > 0) {
+      const tracked = [...activeChildren];
+      for (const child of tracked) {
+        try {
+          child.stop();
+        } catch (error) {
+          warnLanding(`stop active child in ${directory}`, error);
+        }
+      }
+      await Promise.allSettled(tracked.map((child) => child.done));
+      for (const child of tracked) activeChildren.delete(child);
+    }
+  };
+  const stopListening = () => {
+    for (const stopSignal of STOP_SIGNALS) process.removeListener(stopSignal, onStop);
+  };
+  const teardownExtra = () => {
+    if (teardownPromise !== null) return teardownPromise;
+    stopListening();
+    teardownPromise = (async () => {
+      try {
+        await stopActiveChildren();
+        await removeCheckout(cwd, directory, { timeoutMs: CLEANUP_GIT_TIMEOUT_MS });
+        removeDirtyMarker(dirtyPath);
+        slot.markRemoved();
+      } catch (error) {
+        warnLanding(`remove extra landing checkout ${directory}`, error);
+      }
+    })();
+    return teardownPromise;
+  };
+  function onStop(stopSignal) {
+    if (stopping) return;
+    stopping = true;
+    slot.claimStop();
+    void (async () => {
+      try {
+        await teardownExtra();
+      } finally {
+        slot.release({ force: true });
+      }
+      try {
+        process.kill(process.pid, stopSignal);
+      } catch {
+        process.exit(stopSignal === "SIGHUP" ? 129 : stopSignal === "SIGINT" ? 130 : 143);
+      }
+    })();
+  }
+  const waitIfStopping = () => (stopping ? new Promise(() => {}) : Promise.resolve());
+  if (extra) for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, onStop);
+  try {
+    const wasDirty = await stopDirtyGroup(dirtyPath);
+    await waitIfStopping();
+    if (signal?.aborted) return undefined;
+    writeDirty();
+    await waitIfStopping();
+    const { reused } = await prepareCheckout(cwd, directory, commit, common, {
+      forceRebuild: wasDirty,
+      trackChild,
+      signal,
+      isStopping: () => stopping,
+    });
+    await waitIfStopping();
+    if (signal?.aborted) {
+      dirtyOnExit = true;
+      return undefined;
+    }
+    const rebuild = async (rebuildSignal, targetCommit = commit) => {
+      await rebuildCheckout(cwd, directory, targetCommit, {
+        trackChild,
+        signal: rebuildSignal,
+        isStopping: () => stopping,
+      });
+      if (rebuildSignal?.aborted) dirtyOnExit = true;
+    };
+    const result = await run(directory, {
+      reused,
+      rebuild,
+      trackChild,
+      isStopping: () => stopping,
+    });
+    await waitIfStopping();
+    if (signal?.aborted) dirtyOnExit = true;
+    if (!extra && !dirtyOnExit) removeDirtyMarker(dirtyPath);
+    return result;
+  } finally {
+    if (stopping) {
+      await new Promise(() => {});
+    }
+    if (extra) {
+      await teardownExtra();
+    } else {
+      stopListening();
+    }
+  }
+}
+
+/**
+ * Runs `run(directory, context)` in a private detached checkout of `commit`, so the checks read exactly the commit
+ * while editors and agents go on writing to the lander's worktree. Pre-turn runs (`role: "preWait"`) share the bounded
+ * warm pool in FIFO order; under-turn runs (`role: "underTurn"`) may use a transient overflow checkout removed after
+ * the run or on stop. Its git calls leave the event loop free, so the lease's renewals go on meanwhile.
+ */
+async function withPrivateCheckout(
+  {
+    cwd,
+    commit,
+    role = "preWait",
+    warmLimit,
+    now = Date.now,
+    waitSlot,
+    localSlotPollMs,
+    onWaitStart,
+  },
+  run,
+) {
+  const slot = await acquireCheckoutSlot({
+    cwd,
+    role,
+    warmLimit,
+    now,
+    waitSlot,
+    localSlotPollMs,
+    onWaitStart,
+  });
+  try {
+    return await runInCheckoutSlot(slot, commit, run);
+  } finally {
+    slot.release();
+  }
+}
+
+/**
+ * Lands HEAD on main: checks before the wait, again under the turn only if main moved. `finalize` runs under the turn
+ * on that candidate first, and drift afterwards aborts. Every end appends one record (landing-record.cjs) but a rebase
+ * before the wait: `onRebased` gets its state, which the relaunch takes as `carried`.
  */
 async function land({
-  cwd,
-  remote,
-  check,
-  finalize,
-  rebased,
-  branch = "main",
-  mainCallMs = MAIN_CALL_MS,
-  after = runAfter,
-  turnClock = () => performance.now(),
   now = Date.now,
-  awakeClock = awakeNow,
-  report = (text) => console.error(text),
-  ...rest
+  recordClock = () => performance.now(),
+  carried,
+  onRebased = () => {},
+  ...options
 }) {
-  const mainCall = { timeoutMs: mainCallMs, awakeClock, after };
-  // Read first, so the checks below, these on the working tree included, are for this commit.
-  let tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
-  if (rebased && tip !== rebased.head) return { status: "head-moved" };
+  const record = startLandingRecord({ now, clock: recordClock, carried });
+  let status;
+  try {
+    const result = await runLanding({ ...options, now }, record);
+    status = result.status;
+    if (status === "rebased") onRebased(record.carry());
+    return result;
+  } catch (error) {
+    status = error?.landingStatus ?? "error";
+    throw error;
+  } finally {
+    if (status !== "rebased") record.write(() => commonGitDir(options.cwd), status);
+  }
+}
+
+function checkLocalWorktree(cwd) {
   // check:changed passes for the working tree, untracked files included, but the push carries HEAD alone,
   // so the pre-push hook would refuse it only after the whole check.
   if (stoppedRebase(cwd)) return { status: "rebase-in-progress" };
@@ -1106,106 +2761,1384 @@ async function land({
   // `status` does not list edits to files marked assume-unchanged or skip-worktree, which the checks would read.
   const marked = markedFiles(cwd);
   if (marked.length > 0) return { status: "marked-files", files: marked };
-  // Found before the wait, not after a rebase that breaks the notes and checks that fail on them.
-  const problem = notesMergeProblem(cwd);
-  if (problem) throw new Error(problem);
-  // Before the wait, so a conflict stops the landing with no turn held. The CLI then lands the rebased commit again
-  // from its tree, so the wait runs that tree's copy of this script, checking against the base it rebased onto.
-  const checked = rebased?.base ?? (await fetchMain(cwd, remote, branch, randomUUID(), mainCall));
-  // Before the rebase, so a conflict still shows it; the relaunch after a rebase listed it already.
-  if (!rebased) {
-    const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: checked }));
-    if (overlap) report(overlap);
+  return null;
+}
+
+function worktreeGitDir(cwd, env = process.env) {
+  const fromEnv = readEnvCaseInsensitive(env, "GIT_DIR");
+  if (typeof fromEnv === "string" && fromEnv.trim().length > 0) {
+    return path.resolve(cwd, fromEnv.trim());
   }
-  // Another process can move the checkout at any moment; each check below covers what it is now.
-  if (git(cwd, ["rev-parse", "HEAD"]).stdout !== tip) return { status: "head-moved" };
-  if (!holds(cwd, checked)) {
-    if (rebased) return { status: "head-moved" };
-    await rebaseOnto(cwd, checked);
-    return { status: "rebased", base: checked, head: git(cwd, ["rev-parse", "HEAD"]).stdout };
+  const result = git(cwd, ["rev-parse", "--path-format=absolute", "--git-dir"], {
+    allowFailure: true,
+  });
+  return result.ok && result.stdout ? result.stdout : null;
+}
+
+function worktreeLockPath(cwd, env = process.env) {
+  const gitDir = worktreeGitDir(cwd, env);
+  return gitDir ? path.join(gitDir, WORKTREE_LOCK_FILE) : null;
+}
+
+// Windows refuses to replace a file another process holds open without delete sharing, such as a virus scan
+// of the lock just written; that ends within moments, and a landing failing on it loses its whole check.
+const RENAME_BUSY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RENAME_RETRY_MS = 2_000;
+const RENAME_PAUSE_MS = 50;
+
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
+function renameReplacing(from, to, platform = process.platform) {
+  const deadline = performance.now() + RENAME_RETRY_MS;
+  for (;;) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const busy = platform === "win32" && RENAME_BUSY_CODES.has(error?.code);
+      if (!busy || performance.now() >= deadline) throw error;
+      sleepSync(RENAME_PAUSE_MS);
+    }
   }
-  // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
-  const checkTip = (turn, base, budgetSeconds, signal) =>
-    withPrivateCheckout({ cwd, commit: tip }, (directory) =>
-      check(turn, base, budgetSeconds, directory, signal),
+}
+
+function writeJsonAtomic(filePath, data) {
+  const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`);
+    renameReplacing(tmp, filePath);
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // Ignore cleanup failure when tmp was never created or already renamed.
+    }
+    throw error;
+  }
+}
+
+const HARDLINK_UNSUPPORTED_CODES = new Set(["EPERM", "EXDEV", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
+function writeFileExclusiveAtomic(filePath, content) {
+  const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { flag: "wx" });
+    try {
+      fs.linkSync(tmp, filePath);
+    } catch (error) {
+      if (HARDLINK_UNSUPPORTED_CODES.has(error?.code)) {
+        fs.writeFileSync(filePath, content, { flag: "wx" });
+      } else {
+        throw error;
+      }
+    }
+  } finally {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // Best-effort cleanup of temp staging file.
+    }
+  }
+}
+
+function removeWorktreeLockIfTokenMatches(lockPath, token) {
+  let raw;
+  try {
+    raw = fs.readFileSync(lockPath, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    throw error;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.token !== token) return;
+  } catch {
+    return;
+  }
+  fs.rmSync(lockPath, { force: true });
+}
+
+function defaultProbePid(pid) {
+  try {
+    // oxlint-disable-next-line t3code/no-raw-process-probe -- standalone CommonJS hook script without package imports
+    process.kill(pid, 0);
+    return "alive";
+  } catch (error) {
+    if (error?.code === "ESRCH") return "gone";
+    if (error?.code === "EPERM") return "eperm";
+    throw error;
+  }
+}
+
+function formatWorktreeLockError(marker) {
+  const branchLabel = marker.branch ? `branch ${marker.branch}` : "detached HEAD";
+  const headLabel = typeof marker.head === "string" ? marker.head.slice(0, 12) : "unknown";
+  return `landing turn: refusing to modify worktree while a landing is active (pid ${marker.pid}, ${branchLabel}, head ${headLabel}, started ${marker.startedAt}). Wait for the landing to finish or stop it before committing or moving HEAD.`;
+}
+
+/**
+ * Inspects a worktree's active-landing lock marker, automatically removing stale markers left behind by crashed,
+ * killed, recycled, rebooted, or expired landers so a worktree is never permanently wedged.
+ */
+function inspectWorktreeLock({
+  cwd,
+  env = process.env,
+  now = Date.now,
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone CommonJS hook script; tests pass platform
+  platform = process.platform,
+  readHost,
+  readStarted,
+  probePid = defaultProbePid,
+}) {
+  const lockPath = worktreeLockPath(cwd, env);
+  if (!lockPath) return { locked: false, lockPath: null };
+  let raw;
+  try {
+    raw = fs.readFileSync(lockPath, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return { locked: false, lockPath };
+    throw error;
+  }
+  let marker;
+  try {
+    marker = JSON.parse(raw);
+  } catch {
+    fs.rmSync(lockPath, { force: true });
+    return { locked: false, lockPath, clearedStale: "corrupt" };
+  }
+  if (
+    !marker ||
+    typeof marker !== "object" ||
+    !Number.isInteger(marker.pid) ||
+    marker.pid <= 0 ||
+    typeof marker.token !== "string" ||
+    marker.token.length === 0
+  ) {
+    fs.rmSync(lockPath, { force: true });
+    return { locked: false, lockPath, clearedStale: "corrupt" };
+  }
+  const envToken = readEnvCaseInsensitive(env, ACTIVE_TOKEN_ENV);
+  if (typeof envToken === "string" && envToken.length > 0 && envToken === marker.token) {
+    return { locked: false, lockPath, self: true, marker };
+  }
+  const startedMs = typeof marker.startedAt === "string" ? Date.parse(marker.startedAt) : NaN;
+  if (!Number.isFinite(startedMs) || now() - startedMs > WORKTREE_LOCK_MAX_AGE_MS) {
+    removeWorktreeLockIfTokenMatches(lockPath, marker.token);
+    return { locked: false, lockPath, clearedStale: "expired" };
+  }
+  const here = (readHost ?? (() => dirtyMarkerHost({ platform })))();
+  if (
+    here !== null &&
+    marker.hostScoped === true &&
+    typeof marker.host === "string" &&
+    marker.host !== here
+  ) {
+    removeWorktreeLockIfTokenMatches(lockPath, marker.token);
+    return { locked: false, lockPath, clearedStale: "host-changed" };
+  }
+  const state = probePid(marker.pid);
+  if (state === "gone") {
+    removeWorktreeLockIfTokenMatches(lockPath, marker.token);
+    return { locked: false, lockPath, clearedStale: "dead-pid" };
+  }
+  if (
+    (platform === "linux" || platform === "darwin") &&
+    typeof marker.started === "string" &&
+    marker.started.length > 0
+  ) {
+    const currentStarted = (readStarted ?? ((pid) => readProcessStarted(pid, { platform })))(
+      marker.pid,
     );
-  if (!(await checkTip(null, checked))) return { status: "check-failed" };
-  const { result, releaseConfirmed } = await runWithTurn(
-    { cwd, remote, now, mainCallMs, after, awakeClock, ...rest },
-    async (turn, signal, pushMain) => {
-      const turnStarted = turnClock();
-      const leftMs = turnEnd(JSON.parse(leaseLine(cwd, turn))) - now();
-      const lostTurn = () => ({ status: "lost-turn", reason: signal.reason.message });
-      const base = await fetchMain(cwd, remote, branch, turn, mainCall);
-      // The checks passed for this commit, not for one checked out during the wait or this fetch.
-      const headAfterFetch = git(cwd, ["rev-parse", "HEAD"]).stdout;
-      if (headAfterFetch !== tip) {
-        return { status: "head-moved", expected: tip, actual: headAfterFetch };
+    if (currentStarted !== null && currentStarted !== marker.started) {
+      removeWorktreeLockIfTokenMatches(lockPath, marker.token);
+      return { locked: false, lockPath, clearedStale: "pid-reused" };
+    }
+  }
+  return { locked: true, lockPath, marker };
+}
+
+function isZeroOid(value) {
+  return typeof value === "string" && ZERO_OID_RE.test(value);
+}
+
+function resolveCommonGitDir(cwd, gitDir, env = process.env) {
+  const fromEnv = readEnvCaseInsensitive(env, "GIT_COMMON_DIR");
+  if (typeof fromEnv === "string" && fromEnv.trim().length > 0) {
+    return path.resolve(cwd, fromEnv.trim());
+  }
+  if (!gitDir) return null;
+  try {
+    const rel = fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim();
+    if (rel) return path.resolve(gitDir, rel);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  return gitDir;
+}
+
+function isFilesRefBackend(gitDir, commonDir) {
+  if (!gitDir) return false;
+  if (fs.existsSync(path.join(gitDir, "reftable"))) return false;
+  if (commonDir && fs.existsSync(path.join(commonDir, "reftable"))) return false;
+  return true;
+}
+
+function readPackedRef(commonDir, refName) {
+  if (!commonDir || !refName) return null;
+  let content;
+  try {
+    content = fs.readFileSync(path.join(commonDir, "packed-refs"), "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+  for (const line of content.split(/\r?\n/)) {
+    if (!line || line[0] === "#" || line[0] === "^") continue;
+    const space = line.indexOf(" ");
+    if (space <= 0) continue;
+    if (line.slice(space + 1) === refName) {
+      const oid = line.slice(0, space);
+      return OBJECT_ID.test(oid) ? oid : null;
+    }
+  }
+  return null;
+}
+
+function readRefOid(commonDir, refName) {
+  if (!commonDir || !refName) return null;
+  try {
+    const loose = fs.readFileSync(path.join(commonDir, refName), "utf8").trim();
+    if (OBJECT_ID.test(loose)) return loose;
+  } catch (error) {
+    if (error?.code !== "ENOENT" && error?.code !== "EISDIR") throw error;
+  }
+  return readPackedRef(commonDir, refName);
+}
+
+function parseRefTransactionEntries(stdin) {
+  if (typeof stdin !== "string" || stdin.trim().length === 0) return [];
+  const entries = [];
+  for (const line of stdin.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length >= 3) {
+      entries.push({ oldOid: parts[0], newOid: parts[1], ref: parts[2] });
+    } else if (parts.length > 0) {
+      entries.push({ oldOid: null, newOid: null, ref: parts.at(-1) });
+    }
+  }
+  return entries;
+}
+
+// An older git, such as 2.43, never passes a symbolic HEAD change to this hook, so `git checkout -b` gets through;
+// runLanding compares the branch as well as the commit, so it stops with head-moved instead of rebasing the new branch.
+function refTransactionTargetsLockedWorktree(entries, marker, context = {}) {
+  const { gitDir = null, commonDir = null } = context;
+  const filesBackend = isFilesRefBackend(gitDir, commonDir);
+  const lockedBranchRef =
+    typeof marker?.branch === "string" && marker.branch.length > 0
+      ? `refs/heads/${marker.branch}`
+      : null;
+  const lockedHead =
+    typeof marker?.head === "string" && OBJECT_ID.test(marker.head) ? marker.head : null;
+
+  for (const rawEntry of entries) {
+    const entry =
+      typeof rawEntry === "string" ? { oldOid: null, newOid: null, ref: rawEntry } : rawEntry;
+    if (!entry || !entry.ref) continue;
+    if (entry.ref === "HEAD") {
+      // `git worktree add` from a locked checkout fires `reference-transaction prepared` with the
+      // invoking checkout's GIT_DIR and `0000... <target> HEAD`, locking only the new worktree's
+      // HEAD.lock. On the `files` backend, any real mutation to the locked worktree's own HEAD
+      // holds `<gitDir>/HEAD.lock` during `prepared`.
+      if (
+        filesBackend &&
+        isZeroOid(entry.oldOid) &&
+        !fs.existsSync(path.join(gitDir, "HEAD.lock"))
+      ) {
+        continue;
       }
-      const rebasedUnderTurn = base !== checked;
-      if (rebasedUnderTurn) {
-        await rebaseOnto(cwd, base);
-        tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
-      }
-      if (signal.aborted) return lostTurn();
-      const verifyUnchanged = async (expectedTip, expectedBase) => {
-        const currentHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
-        if (currentHead !== expectedTip) {
-          return { status: "head-moved", expected: expectedTip, actual: currentHead };
+      return true;
+    }
+    if (lockedBranchRef && entry.ref === lockedBranchRef) {
+      // Allow no-op `git pack-refs --all` / `git gc` packing and loose-ref pruning for the locked
+      // branch while still rejecting real branch deletions or moves.
+      if (filesBackend && commonDir && lockedHead) {
+        const packedRefsLockExists = fs.existsSync(path.join(commonDir, "packed-refs.lock"));
+        if (
+          isZeroOid(entry.oldOid) &&
+          entry.newOid === lockedHead &&
+          (packedRefsLockExists || readRefOid(commonDir, lockedBranchRef) === lockedHead)
+        ) {
+          continue;
         }
-        const currentBase = await remoteBranchSha(cwd, remote, branch, mainCall);
-        if (signal.aborted) return lostTurn();
-        if (currentBase !== expectedBase) {
-          return { status: "base-moved", expected: expectedBase, actual: currentBase };
+        if (
+          entry.oldOid === lockedHead &&
+          isZeroOid(entry.newOid) &&
+          !packedRefsLockExists &&
+          readPackedRef(commonDir, lockedBranchRef) === lockedHead
+        ) {
+          continue;
         }
-        return null;
-      };
-      if (finalize) {
-        const finalizedTip = tip;
-        const finalizedBase = base;
-        const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
-        const approved = await withPrivateCheckout({ cwd, commit: finalizedTip }, (directory) =>
-          finalize({
-            turn,
-            commit: finalizedTip,
-            base: finalizedBase,
-            rebased: rebasedUnderTurn,
-            budgetSeconds: budget,
-            directory,
-            signal,
-          }),
-        );
-        if (signal.aborted) return lostTurn();
-        if (!approved) {
-          return { status: "finalize-failed", commit: finalizedTip, base: finalizedBase };
-        }
-        const drift = await verifyUnchanged(finalizedTip, finalizedBase);
-        if (drift) return drift;
       }
-      if (rebasedUnderTurn) {
-        const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
-        const passed = await checkTip(turn, base, budget, signal);
-        if (signal.aborted) return lostTurn();
-        if (!passed) return { status: "check-failed" };
-        const drift = await verifyUnchanged(tip, base);
-        if (drift) return drift;
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkWorktreeLock({
+  cwd,
+  env = process.env,
+  refTransaction = false,
+  stdin = "",
+  ...rest
+}) {
+  const state = inspectWorktreeLock({ cwd, env, ...rest });
+  if (!state.locked) return { ok: true, ...state };
+  if (refTransaction) {
+    const entries = parseRefTransactionEntries(stdin);
+    const gitDir = state.lockPath ? path.dirname(state.lockPath) : null;
+    const commonDir = resolveCommonGitDir(cwd, gitDir, env);
+    if (!refTransactionTargetsLockedWorktree(entries, state.marker, { gitDir, commonDir })) {
+      return { ok: true, ...state, ignoredRefs: entries.map((entry) => entry.ref) };
+    }
+  }
+  throw new Error(formatWorktreeLockError(state.marker));
+}
+
+function acquireWorktreeLock({
+  cwd,
+  branch = null,
+  head,
+  now = Date.now,
+  env = process.env,
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone CommonJS script; tests pass platform
+  platform = process.platform,
+  readHost,
+  readStarted,
+  probePid,
+}) {
+  const lockPath = worktreeLockPath(cwd, env);
+  if (!lockPath) {
+    return { token: null, lockPath: null, marker: null, updateHead() {}, release() {} };
+  }
+  const bootHost = (readHost ?? (() => dirtyMarkerHost({ platform })))();
+  const marker = {
+    pid: process.pid,
+    host: bootHost ?? os.hostname(),
+    hostScoped: bootHost !== null,
+    started: (readStarted ?? ((pid) => readProcessStarted(pid, { platform })))(process.pid),
+    token: randomUUID(),
+    branch: branch || null,
+    head,
+    startedAt: new Date(now()).toISOString(),
+    owner: `pid:${process.pid}`,
+  };
+  const payload = `${JSON.stringify(marker, null, 2)}\n`;
+  const inspectEnv = withoutEnvKeys(env, [ACTIVE_TOKEN_ENV]);
+  let acquired = false;
+  for (let attempt = 0; attempt < WORKTREE_LOCK_ACQUIRE_ATTEMPTS; attempt += 1) {
+    try {
+      writeFileExclusiveAtomic(lockPath, payload);
+      acquired = true;
+      break;
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      const existing = inspectWorktreeLock({
+        cwd,
+        env: inspectEnv,
+        now,
+        platform,
+        readHost,
+        readStarted,
+        probePid,
+      });
+      if (existing.locked || existing.self) {
+        throw new Error(formatWorktreeLockError(existing.marker));
       }
-      if (!(await pushMain(branch, tip))) return lostTurn();
-      return { status: "landed", commit: tip };
+    }
+  }
+  if (!acquired) {
+    const existing = inspectWorktreeLock({
+      cwd,
+      env: inspectEnv,
+      now,
+      platform,
+      readHost,
+      readStarted,
+      probePid,
+    });
+    if (existing.locked || existing.self) {
+      throw new Error(formatWorktreeLockError(existing.marker));
+    }
+    throw new Error(
+      `landing turn: could not acquire worktree lock at ${lockPath} after ${WORKTREE_LOCK_ACQUIRE_ATTEMPTS} attempts.`,
+    );
+  }
+  const key = normalizeLockKey(cwd);
+  const prevToken = activeWorktreeTokens.get(key);
+  activeWorktreeTokens.set(key, marker.token);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (prevToken === undefined) activeWorktreeTokens.delete(key);
+    else activeWorktreeTokens.set(key, prevToken);
+    for (const stopSignal of STOP_SIGNALS) process.removeListener(stopSignal, onStopSignal);
+    process.removeListener("exit", release);
+    try {
+      removeWorktreeLockIfTokenMatches(lockPath, marker.token);
+    } catch {
+      // Best-effort cleanup during exit or teardown.
+    }
+  };
+  function onStopSignal(stopSignal) {
+    release();
+    if (process.listenerCount(stopSignal) === 0) {
+      try {
+        process.kill(process.pid, stopSignal);
+      } catch {
+        process.exit(stopSignal === "SIGHUP" ? 129 : stopSignal === "SIGINT" ? 130 : 143);
+      }
+    }
+  }
+  for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, onStopSignal);
+  process.once("exit", release);
+  return {
+    token: marker.token,
+    lockPath,
+    marker,
+    updateHead(nextHead) {
+      if (released || !nextHead || marker.head === nextHead) return;
+      marker.head = nextHead;
+      writeJsonAtomic(lockPath, marker);
     },
+    release,
+  };
+}
+
+const WIN_REF_PUSH_ATTEMPTS = 3;
+const WIN_REF_PUSH_PAUSE_MS = 2_000;
+
+function reportWindowsCheckFailure(report, result) {
+  const parts = [`landing turn: Windows check:changed did not pass (${result.status})`];
+  if (result.url) parts.push(`run: ${result.url}`);
+  if (result.reason) parts.push(result.reason);
+  if (Array.isArray(result.failures) && result.failures.length > 0) {
+    parts.push(`failures:\n  - ${result.failures.join("\n  - ")}`);
+  }
+  report(parts.join(" | "));
+}
+
+/**
+ * Runs the pre-push Windows check for `commit` against `base`: pushes `commit` to a temporary ref under
+ * WIN_CHECK_REF_PREFIX, dispatches windows-check-fork.yml (or invokes an injected `windowsCheck` seam in tests),
+ * waits for completion, and deletes the temporary ref before returning.
+ */
+function planManagedWindowsCheck({
+  cwd,
+  remote,
+  commit,
+  base,
+  windowsCheck,
+  platform = os.platform(),
+}) {
+  if (windowsCheck === false) {
+    return {
+      run: false,
+      custom: false,
+      repository: null,
+      result: { status: "none", url: null, reason: "Windows check disabled." },
+    };
+  }
+  if (typeof windowsCheck === "function") {
+    return { run: true, custom: true, repository: null, result: null };
+  }
+  const plan = prePushWindowsCheckPlan({ cwd, remote, commit, base, platform });
+  return { ...plan, custom: false };
+}
+
+async function runManagedWindowsCheck({
+  cwd,
+  remote,
+  commit,
+  base,
+  signal,
+  mainCallMs = MAIN_CALL_MS,
+  after = runAfter,
+  windowsCheck,
+  platform = os.platform(),
+  plan: givenPlan,
+}) {
+  const plan =
+    givenPlan ?? planManagedWindowsCheck({ cwd, remote, commit, base, windowsCheck, platform });
+  if (!plan.run) return plan.result;
+  const { custom } = plan;
+  const repository = plan.repository ?? null;
+  let token = null;
+  if (!custom) {
+    token = resolveGitHubToken();
+    if (!token) {
+      return {
+        status: "unreadable",
+        url: `https://github.com/${repository}/actions/workflows/windows-check-fork.yml`,
+        reason: `Cannot dispatch windows-check-fork.yml for ${repository}: no GitHub token (GH_TOKEN, GITHUB_TOKEN, or \`gh auth login\`).`,
+      };
+    }
+  }
+  if (signal?.aborted) {
+    return { status: "aborted", url: null, reason: "Windows check aborted." };
+  }
+  const ref = `${WIN_CHECK_REF_PREFIX}${randomUUID()}`;
+  let pushed = false;
+  try {
+    let pushResult;
+    for (let attempt = 1; ; attempt += 1) {
+      pushResult = await gitAsync(cwd, ["push", "--quiet", remote, `${commit}:${ref}`], {
+        allowFailure: true,
+        timeoutMs: mainCallMs,
+        after,
+      });
+      // A push that timed out may have created the ref, and another would wait as long again.
+      pushed = pushResult.ok || pushResult.timedOut;
+      if (pushed || attempt >= WIN_REF_PUSH_ATTEMPTS || signal?.aborted) break;
+      // GitHub now and then refuses a new ref with a bare "(failed)" and takes the same push moments later.
+      await new Promise((resolve) => {
+        let cancel = () => {};
+        const done = () => {
+          signal?.removeEventListener("abort", done);
+          cancel();
+          resolve();
+        };
+        signal?.addEventListener("abort", done, { once: true });
+        cancel = after(WIN_REF_PUSH_PAUSE_MS * attempt, done);
+      });
+      if (signal?.aborted) break;
+    }
+    if (signal?.aborted) {
+      return { status: "aborted", url: null, reason: "Windows check aborted." };
+    }
+    if (!pushResult.ok) {
+      return {
+        status: "unreadable",
+        url: repository
+          ? `https://github.com/${repository}/actions/workflows/windows-check-fork.yml`
+          : null,
+        reason: `could not push temporary ref ${ref} for Windows check: ${pushResult.stderr || "push failed"}`,
+      };
+    }
+    if (custom) {
+      return await windowsCheck({ commit, base, ref, signal });
+    }
+    return await dispatchWindowsCheck({
+      repository,
+      ref,
+      commit,
+      base,
+      token,
+      signal,
+    });
+  } finally {
+    if (pushed) {
+      await cleanupStagingRef({ cwd, remote, stagingRef: ref, after });
+    }
+  }
+}
+
+/** The steps a check:changed metrics file names as failed or timed out, as `{ name, outcome }`. */
+function parseFailedSteps(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      (step) =>
+        typeof step?.name === "string" &&
+        step.name.length > 0 &&
+        step.name.length <= STEP_NAME_MAX &&
+        FAILED_OUTCOMES.has(step.outcome),
+    )
+    .slice(0, FAILED_STEPS_MAX)
+    .map(({ name, outcome }) => ({ name, outcome }));
+}
+
+/** Why `land` does not check `head` again: the failed runs, each with its steps, and the way on. */
+function formatCheckBackoff(head, failures) {
+  const lines = [
+    `landing turn: check:changed failed ${failures.length} times on the code of ${head.slice(0, 12)}, so this landing does not run it again:`,
+  ];
+  for (const { startedAt, stage, failedSteps } of failures) {
+    const steps = failedSteps.map(({ name, outcome }) => `${outcome} ${name}`).join(", ");
+    lines.push(`- ${startedAt} (${stage}): ${steps}`);
+  }
+  lines.push(
+    "Reproduce with `vp test run <files>` or `vp run check:changed`, fix the cause and commit: a change to the code, or a move of main, resets this.",
   );
-  return releaseConfirmed ? result : { ...result, releaseConfirmed };
+  return lines.join("\n");
+}
+
+async function runLanding(
+  {
+    cwd,
+    remote,
+    check,
+    finalize,
+    windowsCheck,
+    platform = os.platform(),
+    rebased,
+    branch = "main",
+    mainCallMs = MAIN_CALL_MS,
+    after = runAfter,
+    turnClock = () => performance.now(),
+    now,
+    awakeClock = awakeNow,
+    report = (text) => console.error(text),
+    warmLimit,
+    waitSlot,
+    localSlotPollMs,
+    onSpeculativeSettled = () => {},
+    ...rest
+  },
+  record,
+) {
+  const mainCall = { timeoutMs: mainCallMs, awakeClock, after };
+  // Read first, so the checks below, these on the working tree included, are for this commit.
+  let tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
+  const { stdout: topic } = git(cwd, ["branch", "--show-current"], { allowFailure: true });
+  let tipTree;
+  const noteHead = () => {
+    tipTree = git(cwd, ["rev-parse", `${tip}^{tree}`]).stdout;
+    record.note({ head: tip, tree: tipTree });
+  };
+  record.note({ branch: topic || null });
+  noteHead();
+  // The commit alone misses a `git checkout -b` onto it, which git 2.43 lets past the hooks; a rebase then moves that branch.
+  const movedFrom = (expected) => {
+    const head = git(cwd, ["rev-parse", "HEAD"], { allowFailure: true });
+    const current = git(cwd, ["branch", "--show-current"], { allowFailure: true });
+    if (head.ok && head.stdout === expected && current.ok && current.stdout === topic) return null;
+    const moved = { status: "head-moved", expected, actual: head.ok ? head.stdout : null };
+    return current.stdout === topic
+      ? moved
+      : { ...moved, expectedBranch: topic, actualBranch: current.stdout };
+  };
+  if (rebased && tip !== rebased.head) return { status: "head-moved" };
+  const preflightIssue = checkLocalWorktree(cwd);
+  if (preflightIssue) return preflightIssue;
+  // Lock this worktree's git dir so foreign commits / HEAD moves are refused while this landing is active.
+  // Always uses real wall-clock Date.now() for `startedAt` so hook processes agree on lock age even when tests
+  // inject a simulated `now` clock for lease expiry.
+  const worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
+  try {
+    // Before the wait, so a conflict stops the landing with no turn held. The CLI then lands the rebased commit again
+    // from its tree, so the wait runs that tree's copy of this script, checking against the base it rebased onto.
+    let checked = rebased?.base ?? (await fetchMain(cwd, remote, branch, randomUUID(), mainCall));
+    record.note({ base: checked });
+    // Before the rebase, so a conflict still shows it; the relaunch after a rebase listed it already.
+    if (!rebased) {
+      const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: checked }));
+      if (overlap) report(overlap);
+    }
+    // Another process can move the checkout at any moment; each check below covers what it is now.
+    if (movedFrom(tip)) return { status: "head-moved" };
+    if (!holds(cwd, checked)) {
+      if (rebased) return { status: "head-moved" };
+      await record.time("rebase", () => rebaseOnto(cwd, checked, { remote, report }));
+      const rebasedHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
+      worktreeLock.updateHead(rebasedHead);
+      return { status: "rebased", base: checked, head: rebasedHead };
+    }
+    const failures = failedChecksOf(commonGitDir(cwd), tipTree, checked);
+    if (failures.length >= CHECK_FAILURES_MAX) {
+      const named = failures.map(({ startedAt, stage, failedSteps }) => ({
+        startedAt,
+        stage,
+        failedSteps: parseFailedSteps(failedSteps),
+      }));
+      report(formatCheckBackoff(tip, named));
+      return { status: "check-backoff", head: tip, failures: named };
+    }
+    // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
+    let endSlotWait = null;
+    let preSlot;
+    try {
+      preSlot = await acquireCheckoutSlot({
+        cwd,
+        role: "preWait",
+        warmLimit,
+        now,
+        waitSlot,
+        localSlotPollMs,
+        onWaitStart: () => {
+          endSlotWait = record.begin("localSlotWait");
+        },
+      });
+    } finally {
+      endSlotWait?.();
+    }
+    let preTurnWindowsChecked = null;
+    const recordSlotWait = (ms) => record.add("checkSlotWait", ms);
+    const recordFailedSteps = (failedSteps) => record.note({ failedSteps });
+    try {
+      if (preSlot.waited) {
+        if (movedFrom(tip)) return { status: "head-moved" };
+        if (stoppedRebase(cwd)) return { status: "rebase-in-progress" };
+        const uncommittedAfterWait = git(cwd, ["status", "--porcelain"]).stdout;
+        if (uncommittedAfterWait) {
+          return { status: "uncommitted", files: uncommittedAfterWait.split("\n") };
+        }
+        const markedAfterWait = markedFiles(cwd);
+        if (markedAfterWait.length > 0) return { status: "marked-files", files: markedAfterWait };
+        const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
+        if (movedFrom(tip)) return { status: "head-moved" };
+        if (latestBase !== checked) {
+          record.note({ base: latestBase });
+          if (!holds(cwd, latestBase)) {
+            await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
+            tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
+            worktreeLock.updateHead(tip);
+            noteHead();
+            const scriptsChanged = git(cwd, [
+              "diff",
+              "--name-only",
+              `${checked}..${latestBase}`,
+              "--",
+              ".github/scripts/",
+            ]).stdout;
+            if (scriptsChanged) {
+              return { status: "rebased", base: latestBase, head: tip };
+            }
+          }
+          checked = latestBase;
+        }
+      }
+      const preWinPlan = planManagedWindowsCheck({
+        cwd,
+        remote,
+        commit: tip,
+        base: checked,
+        windowsCheck,
+        platform,
+      });
+      const preWinController = preWinPlan.run ? new AbortController() : null;
+      let preWinPromise = null;
+      let preWinResult = preWinPlan.run ? null : preWinPlan.result;
+      try {
+        if (preWinPlan.run) {
+          preWinPromise = runManagedWindowsCheck({
+            cwd,
+            remote,
+            commit: tip,
+            base: checked,
+            signal: preWinController.signal,
+            mainCallMs,
+            after,
+            windowsCheck,
+            platform,
+            plan: preWinPlan,
+          });
+        }
+        let preWaitPassed;
+        try {
+          preWaitPassed = await record.time("preWaitCheck", () =>
+            runInCheckoutSlot(preSlot, tip, (directory, checkoutContext) =>
+              check(null, checked, undefined, directory, undefined, {
+                ...checkoutContext,
+                recordSlotWait,
+                recordFailedSteps,
+              }),
+            ),
+          );
+        } finally {
+          // Nothing after the local check reads the checkout, so other landers on this machine can use it while this
+          // one waits on Windows or stops it.
+          preSlot.release();
+        }
+        if (!preWaitPassed) {
+          if (preWinController) preWinController.abort();
+          return { status: "check-failed" };
+        }
+        if (preWinPromise) {
+          report("landing: local check passed; waiting for the Windows check");
+          preWinResult = await record.time("preWaitWindowsCheck", () => preWinPromise);
+          preWinPromise = null;
+        }
+      } finally {
+        if (preWinController) preWinController.abort();
+        if (preWinPromise) await preWinPromise.catch(() => {});
+      }
+      if (!windowsCheckPassed(preWinResult)) {
+        reportWindowsCheckFailure(report, preWinResult);
+        return {
+          status: "windows-check-failed",
+          commit: tip,
+          base: checked,
+          windowsCheck: preWinResult,
+        };
+      }
+      preTurnWindowsChecked = { commit: tip, base: checked };
+    } finally {
+      preSlot.release();
+    }
+    const checkHeadDrift = () => movedFrom(tip);
+    const checkUnderTurn = (turn, base, budgetSeconds, signal) =>
+      withPrivateCheckout(
+        { cwd, commit: tip, role: "underTurn", warmLimit, now },
+        (directory, checkoutContext) =>
+          check(turn, base, budgetSeconds, directory, signal, {
+            ...checkoutContext,
+            recordSlotWait,
+            recordFailedSteps,
+          }),
+      );
+    let specTask = null;
+    let lastSpecPromise = Promise.resolve();
+    const stopSpeculative = async (reason) => {
+      const active = specTask;
+      specTask = null;
+      if (active && !active.controller.signal.aborted) {
+        active.controller.abort(new Error(reason));
+      }
+      await lastSpecPromise;
+    };
+    // Dispatched from the lander's checkout, whose object store the slot worktree shares, so `specTip` is pushable.
+    const startSpeculativeWindowsCheck = (specTip, candidate, specSignal) => {
+      const plan = planManagedWindowsCheck({
+        cwd,
+        remote,
+        commit: specTip,
+        base: candidate,
+        windowsCheck,
+        platform,
+      });
+      if (!plan.run) return Promise.resolve(plan.result);
+      return record
+        .time("speculativeWindowsCheck", () =>
+          runManagedWindowsCheck({
+            cwd,
+            remote,
+            commit: specTip,
+            base: candidate,
+            signal: specSignal,
+            mainCallMs,
+            after,
+            windowsCheck,
+            platform,
+            plan,
+          }),
+        )
+        .catch((error) => ({
+          status: "unreadable",
+          url: null,
+          reason: String(error?.message ?? error),
+        }));
+    };
+    const startSpeculative = (candidate) => {
+      const prevPromise = lastSpecPromise;
+      const controller = new AbortController();
+      const specSignal = controller.signal;
+      const task = {
+        candidate,
+        controller,
+        specTree: null,
+        checkingStarted: false,
+        passed: false,
+        windows: null,
+        windowsResult: null,
+        settled: false,
+        promise: null,
+      };
+      const runPromise = (async () => {
+        try {
+          await prevPromise;
+          if (specSignal.aborted || checkHeadDrift()) return;
+          const specRef = `refs/worktree/landing-turn/spec-${randomUUID()}`;
+          let fetchedSha = null;
+          try {
+            const fetched = await gitAsync(
+              cwd,
+              [...FETCH_OBJECTS, "--refmap=", remote, `+${CANDIDATE_REF}:${specRef}`],
+              { allowFailure: true, signal: specSignal, timeoutMs: mainCallMs, after },
+            );
+            if (!fetched.ok || specSignal.aborted || checkHeadDrift()) return;
+            const parsed = git(cwd, ["rev-parse", "--verify", `${specRef}^{commit}`], {
+              allowFailure: true,
+            });
+            if (parsed.ok) fetchedSha = parsed.stdout;
+          } finally {
+            git(cwd, ["update-ref", "-d", specRef], { allowFailure: true });
+          }
+          if (specSignal.aborted || fetchedSha !== candidate || checkHeadDrift()) return;
+          if (
+            git(cwd, ["merge-base", "--is-ancestor", candidate, tip], { allowFailure: true }).ok
+          ) {
+            return;
+          }
+          const scriptsChanged = git(
+            cwd,
+            ["diff", "--name-only", `${checked}..${candidate}`, "--", ".github/scripts/"],
+            { allowFailure: true },
+          );
+          if (!scriptsChanged.ok || scriptsChanged.stdout) return;
+          record.note({ speculativeReused: false });
+          await record.time("speculativeCheck", async () => {
+            const specSlot = await acquireCheckoutSlot({
+              cwd,
+              role: "preWait",
+              warmLimit,
+              now,
+              waitSlot,
+              localSlotPollMs,
+              signal: specSignal,
+            });
+            try {
+              if (specSignal.aborted || checkHeadDrift()) return;
+              const ok = await runInCheckoutSlot(
+                specSlot,
+                tip,
+                async (directory, checkoutContext) => {
+                  if (specSignal.aborted || checkHeadDrift()) return false;
+                  await rebaseOnto(directory, candidate, {
+                    remote,
+                    signal: specSignal,
+                    trackChild: checkoutContext.trackChild,
+                  });
+                  if (specSignal.aborted || checkHeadDrift()) return false;
+                  const specTip = git(directory, ["rev-parse", "HEAD"]).stdout;
+                  task.specTree = git(directory, ["rev-parse", "HEAD^{tree}"]).stdout;
+                  if (specSignal.aborted || checkHeadDrift()) return false;
+                  task.windows = startSpeculativeWindowsCheck(specTip, candidate, specSignal);
+                  task.checkingStarted = true;
+                  const specCheckoutContext = {
+                    ...checkoutContext,
+                    rebuild: (rebuildSignal) => checkoutContext.rebuild(rebuildSignal, specTip),
+                    recordSlotWait,
+                  };
+                  return await check(
+                    null,
+                    candidate,
+                    undefined,
+                    directory,
+                    specSignal,
+                    specCheckoutContext,
+                  );
+                },
+                { signal: specSignal },
+              );
+              if (ok && !specSignal.aborted) task.passed = true;
+            } finally {
+              specSlot.release();
+            }
+          });
+        } catch {
+          // Speculative pre-check is best-effort; failures fall back to the normal under-turn check.
+        } finally {
+          if (!task.passed && !specSignal.aborted) {
+            controller.abort(new Error("speculative check did not pass"));
+          }
+          if (task.windows) task.windowsResult = await task.windows;
+          task.settled = true;
+          onSpeculativeSettled({
+            candidate,
+            passed: task.passed,
+            checkingStarted: task.checkingStarted,
+            specTree: task.specTree,
+          });
+        }
+      })();
+      task.promise = runPromise;
+      lastSpecPromise = runPromise;
+      return task;
+    };
+    const onWaitState = ({ firstInQueue, holder }) => {
+      const candidate =
+        firstInQueue && typeof holder?.candidate === "string" && OBJECT_ID.test(holder.candidate)
+          ? holder.candidate
+          : null;
+      if (!candidate || candidate === checked) {
+        if (specTask && !specTask.controller.signal.aborted) {
+          specTask.controller.abort(
+            new Error(firstInQueue ? "candidate cleared" : "no longer first in queue"),
+          );
+        }
+        specTask = null;
+        return;
+      }
+      if (specTask?.candidate === candidate) return;
+      if (specTask && !specTask.controller.signal.aborted) {
+        specTask.controller.abort(new Error("candidate changed"));
+      }
+      specTask = startSpeculative(candidate);
+    };
+    record.note({ stage: "waiting" });
+    const waited = record.begin("waitForTurn");
+    let result;
+    let releaseConfirmed;
+    try {
+      ({ result, releaseConfirmed } = await runWithTurn(
+        {
+          cwd,
+          remote,
+          now,
+          mainCallMs,
+          after,
+          awakeClock,
+          onWaitState,
+          checkAbort: checkHeadDrift,
+          ...rest,
+        },
+        async (turn, signal, pushMain, publishCandidate) => {
+          waited();
+          const held = record.begin("leaseHold");
+          try {
+            record.note({ stage: "under-turn" });
+            const turnStarted = turnClock();
+            const leftMs = turnEnd(JSON.parse(leaseLine(cwd, turn))) - now();
+            const lostTurn = () => ({ status: "lost-turn", reason: signal.reason.message });
+            const base = await fetchMain(cwd, remote, branch, turn, mainCall);
+            record.note({ base });
+            // The checks passed for this commit, not for one checked out during the wait or this fetch.
+            const headDrift = checkHeadDrift();
+            if (headDrift) {
+              await stopSpeculative("head moved");
+              return headDrift;
+            }
+            const rebasedUnderTurn = base !== checked;
+            if (!rebasedUnderTurn || !specTask || specTask.candidate !== base) {
+              await stopSpeculative("base does not match speculative candidate");
+            }
+            if (rebasedUnderTurn) {
+              await record.time("rebase", () => rebaseOnto(cwd, base, { remote, report }));
+              tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
+              worktreeLock.updateHead(tip);
+              noteHead();
+            }
+            if (signal.aborted) {
+              await stopSpeculative("turn lost");
+              return lostTurn();
+            }
+            let turnWinController = null;
+            let onTurnAbortForWin = null;
+            let turnWinPromise = null;
+            let turnWinResult = null;
+            try {
+              let speculativeReused = false;
+              let speculativeWindows = null;
+              let candidatePublished = false;
+              if (rebasedUnderTurn && specTask && specTask.candidate === base) {
+                const activeSpec = specTask;
+                if (activeSpec.passed && activeSpec.settled && activeSpec.specTree === tipTree) {
+                  specTask = null;
+                  await activeSpec.promise;
+                  if (signal.aborted) return lostTurn();
+                  speculativeReused = true;
+                  speculativeWindows = activeSpec.windowsResult;
+                  record.note({ speculativeReused: true });
+                } else if (
+                  !activeSpec.settled &&
+                  activeSpec.checkingStarted &&
+                  activeSpec.specTree === tipTree
+                ) {
+                  // Still checking locally or on Windows: publish this tip so the next waiter speculates meanwhile.
+                  if (!signal.aborted) {
+                    publishCandidate(tip);
+                    candidatePublished = true;
+                    if (signal.aborted) return lostTurn();
+                  }
+                  const onTurnLost = () => {
+                    if (!activeSpec.controller.signal.aborted) {
+                      activeSpec.controller.abort(new Error("turn lost"));
+                    }
+                  };
+                  signal.addEventListener("abort", onTurnLost, { once: true });
+                  if (signal.aborted) onTurnLost();
+                  try {
+                    await activeSpec.promise;
+                  } finally {
+                    signal.removeEventListener("abort", onTurnLost);
+                  }
+                  specTask = null;
+                  if (signal.aborted) return lostTurn();
+                  speculativeReused =
+                    activeSpec.passed &&
+                    activeSpec.candidate === base &&
+                    activeSpec.specTree === tipTree;
+                  if (speculativeReused) {
+                    speculativeWindows = activeSpec.windowsResult;
+                    record.note({ speculativeReused: true });
+                  }
+                } else {
+                  await stopSpeculative(
+                    activeSpec.settled
+                      ? "speculative check did not pass"
+                      : activeSpec.checkingStarted
+                        ? "speculative tree mismatch"
+                        : "speculative check not started before turn",
+                  );
+                  if (signal.aborted) return lostTurn();
+                }
+              }
+              // A Windows pass recorded before the wait or during speculation covers this tree on this base.
+              const windowsCovered =
+                (preTurnWindowsChecked?.commit === tip && preTurnWindowsChecked.base === base) ||
+                (speculativeWindows !== null && windowsCheckPassed(speculativeWindows));
+              const turnWinPlan = windowsCovered
+                ? { run: false }
+                : planManagedWindowsCheck({
+                    cwd,
+                    remote,
+                    commit: tip,
+                    base,
+                    windowsCheck,
+                    platform,
+                  });
+              if (turnWinPlan.run) {
+                const controller = new AbortController();
+                turnWinController = controller;
+                onTurnAbortForWin = () => controller.abort();
+                signal.addEventListener("abort", onTurnAbortForWin, { once: true });
+                if (signal.aborted) controller.abort();
+                turnWinPromise = runManagedWindowsCheck({
+                  cwd,
+                  remote,
+                  commit: tip,
+                  base,
+                  signal: controller.signal,
+                  mainCallMs,
+                  after,
+                  windowsCheck,
+                  platform,
+                  plan: turnWinPlan,
+                });
+              } else if (!windowsCovered) {
+                // A plan that cannot run carries its verdict, so one that cannot read the tip fails closed.
+                turnWinResult = turnWinPlan.result;
+              }
+              if (
+                !candidatePublished &&
+                ((rebasedUnderTurn && !speculativeReused) ||
+                  Boolean(finalize) ||
+                  Boolean(turnWinPromise)) &&
+                !signal.aborted
+              ) {
+                publishCandidate(tip);
+                candidatePublished = true;
+                if (signal.aborted) return lostTurn();
+              }
+              const verifyUnchanged = async (expectedTip, expectedBase) => {
+                const moved = movedFrom(expectedTip);
+                if (moved) return moved;
+                const currentBase = await remoteBranchSha(cwd, remote, branch, mainCall);
+                if (signal.aborted) return lostTurn();
+                if (currentBase !== expectedBase) {
+                  return { status: "base-moved", expected: expectedBase, actual: currentBase };
+                }
+                return null;
+              };
+              if (finalize) {
+                const finalizedTip = tip;
+                const finalizedBase = base;
+                const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
+                const approved = await record.time("finalize", () =>
+                  withPrivateCheckout(
+                    { cwd, commit: finalizedTip, role: "underTurn", warmLimit, now },
+                    (directory, checkoutContext) =>
+                      finalize({
+                        turn,
+                        commit: finalizedTip,
+                        base: finalizedBase,
+                        rebased: rebasedUnderTurn,
+                        budgetSeconds: budget,
+                        directory,
+                        signal,
+                        trackChild: checkoutContext.trackChild,
+                        isStopping: checkoutContext.isStopping,
+                      }),
+                  ),
+                );
+                if (signal.aborted) return lostTurn();
+                if (!approved) {
+                  return { status: "finalize-failed", commit: finalizedTip, base: finalizedBase };
+                }
+                const drift = await verifyUnchanged(finalizedTip, finalizedBase);
+                if (drift) return drift;
+              }
+              if (rebasedUnderTurn && !speculativeReused) {
+                const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
+                const passed = await record.time("underTurnCheck", () =>
+                  checkUnderTurn(turn, base, budget, signal),
+                );
+                if (signal.aborted) return lostTurn();
+                if (!passed) return { status: "check-failed" };
+                const drift = await verifyUnchanged(tip, base);
+                if (drift) return drift;
+              } else if (rebasedUnderTurn && speculativeReused && !finalize) {
+                const drift = await verifyUnchanged(tip, base);
+                if (drift) return drift;
+              }
+              if (turnWinPromise) {
+                turnWinResult = await record.time("windowsCheck", () => turnWinPromise);
+                turnWinPromise = null;
+                if (signal.aborted) return lostTurn();
+              }
+              if (turnWinResult && !windowsCheckPassed(turnWinResult)) {
+                reportWindowsCheckFailure(report, turnWinResult);
+                return {
+                  status: "windows-check-failed",
+                  commit: tip,
+                  base,
+                  windowsCheck: turnWinResult,
+                };
+              }
+              if (!(await record.time("push", () => pushMain(branch, tip)))) return lostTurn();
+              return { status: "landed", commit: tip };
+            } finally {
+              if (onTurnAbortForWin) signal.removeEventListener("abort", onTurnAbortForWin);
+              if (turnWinController) turnWinController.abort();
+              if (turnWinPromise) await turnWinPromise.catch(() => {});
+            }
+          } finally {
+            try {
+              await stopSpeculative("turn ended");
+            } finally {
+              held();
+            }
+          }
+        },
+      ));
+    } catch (error) {
+      if (error instanceof WaitAbortedError) {
+        waited();
+        return error.result;
+      }
+      throw error;
+    } finally {
+      await stopSpeculative("landing finished");
+    }
+    record.note({ releaseConfirmed });
+    return releaseConfirmed ? result : { ...result, releaseConfirmed };
+  } finally {
+    worktreeLock.release();
+  }
 }
 
 const FINAL_COMMIT_ENV = "T3_LANDING_FINAL_COMMIT";
 const FINAL_BASE_ENV = "T3_LANDING_FINAL_BASE";
 const FINAL_REBASED_ENV = "T3_LANDING_REBASED";
+const INSTALL_COMMAND = "vp i --frozen-lockfile --prefer-offline";
+const LOCKFILE = "pnpm-lock.yaml";
+const REFRESH_INSTALL_TIMEOUT_MS = 20 * 60_000;
+
+function lockfileBlob(cwd) {
+  const { ok, stdout } = git(cwd, ["rev-parse", `HEAD:${LOCKFILE}`], { allowFailure: true });
+  return ok ? stdout : null;
+}
+
+function installedVitePlus(cwd) {
+  try {
+    return JSON.parse(
+      fs.readFileSync(path.join(cwd, "node_modules/vite-plus/package.json"), "utf8"),
+    ).version;
+  } catch {
+    return null;
+  }
+}
+
+function lockedVitePlus(cwd) {
+  const locked = git(cwd, ["show", `HEAD:${LOCKFILE}`], { allowFailure: true }).stdout;
+  // Under `packages:`, not `overrides:`, whose keys are ranges.
+  const at = locked.search(/^packages:$/m);
+  const packages = at < 0 ? "" : locked.slice(at);
+  return /^ {2}'?vite-plus@([^:(']+)/m.exec(packages)?.[1] ?? null;
+}
+
+/**
+ * A landing that stops after rebasing leaves the worktree on main's lockfile with the old dependencies installed, so
+ * its own `vp fmt` and hooks no longer match the gate, which installs fresh. Brings them up to the rebased lockfile.
+ * A worktree with nothing installed has nothing stale, as a remote landing's throwaway one.
+ */
+async function refreshRebasedDependencies(
+  cwd,
+  lockBefore,
+  { installCommand = INSTALL_COMMAND, timeoutMs = REFRESH_INSTALL_TIMEOUT_MS, report },
+) {
+  const lockAfter = lockfileBlob(cwd);
+  if (!lockAfter || lockAfter === lockBefore || !fs.existsSync(path.join(cwd, "node_modules"))) {
+    return { refreshed: false };
+  }
+  const before = installedVitePlus(cwd);
+  report(
+    `landing: the rebase changed ${LOCKFILE}; installing it here so local format and hooks match the gate`,
+  );
+  const timeout = new AbortController();
+  const cancelTimer = runAfter(timeoutMs, () => timeout.abort());
+  let install;
+  try {
+    // stderr, so the CLI's last stdout line stays its JSON result.
+    install = await runTreeCommand(installCommand, {
+      cwd,
+      stdio: ["ignore", 2, 2],
+      signal: timeout.signal,
+      onSpawn: () => {},
+    });
+  } finally {
+    cancelTimer();
+  }
+  const after = installedVitePlus(cwd);
+  const versions = `vite-plus here ${after ?? "missing"}${before === after ? "" : ` (was ${before ?? "missing"})`}, gate ${lockedVitePlus(cwd) ?? "unknown"}`;
+  if (!install.ok) {
+    const how = install.stopped ? `timed out after ${timeoutMs / 60_000} minutes` : "failed";
+    report(
+      `landing: \`${installCommand}\` ${how} here (${versions}); run it before formatting or committing`,
+    );
+    return { refreshed: false, failed: true };
+  }
+  report(`landing: dependencies match the rebased ${LOCKFILE} (${versions})`);
+  return { refreshed: true };
+}
+
+async function runTreeCommand(
+  command,
+  { cwd, stdio, env, signal, onSpawn, trackChild, isStopping },
+) {
+  if (signal?.aborted || isStopping?.()) return { ok: false, stopped: true };
+  const { child, stop, done, group } = spawnTree(command, [], {
+    cwd,
+    shell: true,
+    stdio,
+    env,
+  });
+  const untrack = trackChild ? trackChild({ stop, done, group }) : () => {};
+  onSpawn(child);
+  signal?.addEventListener("abort", stop, { once: true });
+  if (signal?.aborted) stop();
+  try {
+    const { code, stopped } = await done;
+    return { ok: !stopped && code === 0, stopped };
+  } finally {
+    signal?.removeEventListener("abort", stop);
+    untrack();
+  }
+}
+
+/**
+ * Shallow copy of `source` omitting managed check env vars (`CHECK_CHANGED_METRICS_FILE`, `CHECK_CHANGED_TEST_STEP_MAX`,
+ * `T3_LANDING_TURN`, `T3_LANDING_ACTIVE_TOKEN`) under any case variant so outer values never leak or collide on
+ * case-insensitive Windows envs.
+ */
+function withoutManagedCheckEnv(source = process.env) {
+  return withoutEnvKeys(source, [
+    CHECK_METRICS_FILE_ENV,
+    TEST_STEP_MAX_ENV,
+    TURN_ENV,
+    ACTIVE_TOKEN_ENV,
+  ]);
+}
 
 /**
  * Installs and runs `vp run check:changed` against `base` in the private checkout `directory`, under the turn when
- * `turn` is one. A lost turn stops them and every process they started, since their pass could no longer be pushed,
- * and resolves to false once those are gone; a lander that dies ends them too. `command`, `stdio` and `onSpawn` are
- * for tests.
+ * `turn` is one. If install fails in a reused warm checkout, rebuilds cleanly once and retries install so a poisoned
+ * `node_modules` auto-recovers. A lost turn stops them and every process they started, since their pass could no
+ * longer be pushed, and resolves to false once those are gone; a lander that dies ends them too.
  */
 async function runCheck(
   directory,
@@ -1214,32 +4147,97 @@ async function runCheck(
   budgetSeconds,
   signal,
   {
-    // The private checkout has no node_modules; the store's hardlinks make this install cheap.
-    command = `vp i --frozen-lockfile --offline && vp run check:changed ${base}`,
+    command,
+    // A kept checkout's node_modules needs only what the commit changed, and the store's hardlinks make a new one
+    // cheap. A package the store lacks, as after a rebase across a lockfile change, is fetched.
+    installCommand = INSTALL_COMMAND,
+    checkCommand = `vp run check:changed ${base}`,
     stdio = "inherit",
     onSpawn = () => {},
+    // What check:changed's metrics file reports goes to the landing record: the time it waited for a test slot, and
+    // the steps that failed or timed out.
+    recordSlotWait,
+    recordFailedSteps,
+    reused = false,
+    rebuild,
+    trackChild,
+    isStopping,
+    env: sourceEnv = process.env,
   } = {},
 ) {
-  const { child, stop, done } = spawnTree(command, [], {
-    cwd: directory,
-    shell: true,
-    stdio,
-    env: {
-      ...process.env,
-      // Unset before the wait: only the holder's checks take slots ahead of other runs.
-      [TURN_ENV]: turn ?? undefined,
-      [TEST_STEP_MAX_ENV]: budgetSeconds === undefined ? undefined : String(budgetSeconds),
-    },
-  });
-  onSpawn(child);
-  signal?.addEventListener("abort", stop, { once: true });
-  if (signal?.aborted) stop();
-  try {
-    const { code, stopped } = await done;
-    return !stopped && code === 0;
-  } finally {
-    signal?.removeEventListener("abort", stop);
+  const testStepMaxSeconds = resolveTestStepMaxSeconds(budgetSeconds, sourceEnv);
+  const env = {
+    ...withoutManagedCheckEnv(sourceEnv),
+    // Unset before the wait: only the holder's checks take slots ahead of other runs.
+    [TURN_ENV]: turn ?? undefined,
+    [TEST_STEP_MAX_ENV]: String(testStepMaxSeconds),
+  };
+  const runStep = (step, stepEnv = env) =>
+    runTreeCommand(step, {
+      cwd: directory,
+      stdio,
+      env: stepEnv,
+      signal,
+      onSpawn,
+      trackChild,
+      isStopping,
+    });
+  const runMeasuredCheck = async (step) => {
+    const metricsDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-check-metrics-"));
+    const metricsFile = path.join(metricsDir, "metrics.json");
+    try {
+      return (await runStep(step, { ...env, [CHECK_METRICS_FILE_ENV]: metricsFile })).ok;
+    } finally {
+      let slotWaitMs = 0;
+      let failedSteps = [];
+      try {
+        const parsed = JSON.parse(fs.readFileSync(metricsFile, "utf8"));
+        if (
+          typeof parsed?.slotWaitMs === "number" &&
+          Number.isFinite(parsed.slotWaitMs) &&
+          parsed.slotWaitMs > 0
+        ) {
+          slotWaitMs = parsed.slotWaitMs;
+        }
+        failedSteps = parseFailedSteps(parsed?.failedSteps);
+      } catch {
+        // Best-effort: ENOENT, unreadable, or malformed JSON never changes check outcome.
+      }
+      try {
+        fs.rmSync(metricsDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort temp directory cleanup (sweeps both metrics.json and any leftover *.tmp).
+      }
+      try {
+        if (slotWaitMs > 0) recordSlotWait?.(slotWaitMs);
+        if (failedSteps.length > 0) recordFailedSteps?.(failedSteps);
+      } catch {
+        // Best-effort: metrics callback errors must never mask the check result.
+      }
+    }
+  };
+  const measured = recordSlotWait !== undefined || recordFailedSteps !== undefined;
+  if (command !== undefined) {
+    return measured ? await runMeasuredCheck(command) : (await runStep(command)).ok;
   }
+  let installed = await runStep(installCommand);
+  if (
+    !installed.ok &&
+    !installed.stopped &&
+    !signal?.aborted &&
+    !isStopping?.() &&
+    reused &&
+    rebuild
+  ) {
+    process.stderr.write(
+      `landing: install failed in reused checkout ${directory}; rebuilding cleanly and retrying.\n`,
+    );
+    await rebuild(signal);
+    if (signal?.aborted || isStopping?.()) return false;
+    installed = await runStep(installCommand);
+  }
+  if (!installed.ok || signal?.aborted || isStopping?.()) return false;
+  return measured ? await runMeasuredCheck(checkCommand) : (await runStep(checkCommand)).ok;
 }
 
 /**
@@ -1249,45 +4247,1096 @@ async function runCheck(
 async function runFinalize(
   directory,
   { turn, commit, base, rebased, budgetSeconds, signal },
-  { command, stdio = "inherit", onSpawn = () => {} },
+  {
+    command,
+    stdio = "inherit",
+    onSpawn = () => {},
+    trackChild,
+    isStopping,
+    env: sourceEnv = process.env,
+  },
 ) {
-  const { child, stop, done } = spawnTree(command, [], {
-    cwd: directory,
-    shell: true,
-    stdio,
-    env: {
-      ...process.env,
-      [TURN_ENV]: turn,
-      [TEST_STEP_MAX_ENV]: budgetSeconds === undefined ? undefined : String(budgetSeconds),
-      [FINAL_COMMIT_ENV]: commit,
-      [FINAL_BASE_ENV]: base,
-      [FINAL_REBASED_ENV]: rebased ? "1" : "0",
-    },
-  });
-  onSpawn(child);
-  signal?.addEventListener("abort", stop, { once: true });
-  if (signal?.aborted) stop();
+  const testStepMaxSeconds = resolveTestStepMaxSeconds(budgetSeconds, sourceEnv);
+  const env = {
+    ...withoutManagedCheckEnv(sourceEnv),
+    [TURN_ENV]: turn,
+    [TEST_STEP_MAX_ENV]: String(testStepMaxSeconds),
+    [FINAL_COMMIT_ENV]: commit,
+    [FINAL_BASE_ENV]: base,
+    [FINAL_REBASED_ENV]: rebased ? "1" : "0",
+  };
+  return (
+    await runTreeCommand(command, {
+      cwd: directory,
+      stdio,
+      env,
+      signal,
+      onSpawn,
+      trackChild,
+      isStopping,
+    })
+  ).ok;
+}
+
+class RemoteConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "RemoteConfigError";
+    this.exitCode = 2;
+  }
+}
+
+function hasControlChar(value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function validateRemoteHost(host) {
+  if (
+    typeof host !== "string" ||
+    host.length === 0 ||
+    host.startsWith("-") ||
+    !REMOTE_HOST_RE.test(host)
+  ) {
+    throw new RemoteConfigError(`landing turn: invalid remote host ${JSON.stringify(host)}`);
+  }
+  return host;
+}
+
+function parseRemoteHosts(raw) {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new RemoteConfigError("landing turn: remote host list must not be empty");
+  }
+  const hosts = [];
+  const seen = new Set();
+  for (const segment of raw.split(",")) {
+    const host = validateRemoteHost(segment.trim());
+    if (!seen.has(host)) {
+      seen.add(host);
+      hosts.push(host);
+    }
+  }
+  return hosts;
+}
+
+function validateRemoteDir(dir) {
+  if (dir === undefined || dir === null) return undefined;
+  if (typeof dir !== "string" || dir.trim().length === 0) {
+    throw new RemoteConfigError("landing turn: remote directory must not be empty");
+  }
+  if (hasControlChar(dir)) {
+    throw new RemoteConfigError("landing turn: remote directory contains control characters");
+  }
+  return dir;
+}
+
+function isSelfRemoteTarget(target, localHostname = os.hostname()) {
+  if (typeof target !== "string") return false;
+  const trimmed = target.trim();
+  if (trimmed.length === 0) return false;
+  const atIndex = trimmed.lastIndexOf("@");
+  let host = atIndex >= 0 ? trimmed.slice(atIndex + 1) : trimmed;
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  host = host.toLowerCase().replace(/\.+$/, "");
+  if (host.length === 0) return false;
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+  if (typeof localHostname !== "string") return false;
+  const normalizedLocal = localHostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (normalizedLocal.length === 0) return false;
+  if (host === normalizedLocal) return true;
+  if (isIP(normalizedLocal) === 0) {
+    const dotIndex = normalizedLocal.indexOf(".");
+    if (dotIndex > 0 && host === normalizedLocal.slice(0, dotIndex)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function readGitConfigValue(cwd, key, { env } = {}) {
+  const result = git(cwd, ["config", "--get", key], { allowFailure: true, env });
+  if (!result.ok) return undefined;
+  const trimmed = result.stdout.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function resolveRemoteConfig({ cwd, env = process.env, remoteSpec, remoteDir, local = false }) {
+  if (local) return null;
+  const envRemote = typeof env[REMOTE_HOST_ENV] === "string" ? env[REMOTE_HOST_ENV].trim() : "";
+  const effectiveRemoteSpec =
+    remoteSpec ??
+    (envRemote.length > 0 ? envRemote : readGitConfigValue(cwd, REMOTE_HOST_GIT_CONFIG, { env }));
+  if (effectiveRemoteSpec === undefined) return null;
+  const envDir = typeof env[REMOTE_DIR_ENV] === "string" ? env[REMOTE_DIR_ENV].trim() : "";
+  const effectiveRemoteDir =
+    remoteDir ??
+    (envDir.length > 0 ? envDir : readGitConfigValue(cwd, REMOTE_DIR_GIT_CONFIG, { env }));
+  return {
+    hosts: parseRemoteHosts(effectiveRemoteSpec),
+    remoteDir: validateRemoteDir(effectiveRemoteDir),
+  };
+}
+
+/** Strict POSIX single-quoting helper: safe for every dynamic value passed in a remote shell snippet. */
+function shellQuote(value) {
+  const text = String(value);
+  if (text.includes("\0")) {
+    throw new RemoteConfigError("landing turn: shell argument contains NUL byte");
+  }
+  return `'${text.replaceAll("'", "'\\''")}'`;
+}
+
+function buildSshArgs(host, remoteCommand, { connectTimeoutSec = PROBE_CONNECT_TIMEOUT_SEC } = {}) {
+  validateRemoteHost(host);
+  return [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    `ConnectTimeout=${connectTimeoutSec}`,
+    "-o",
+    "ServerAliveInterval=30",
+    "-o",
+    "ServerAliveCountMax=3",
+    "--",
+    host,
+    remoteCommand,
+  ];
+}
+
+function normalizeOriginUrl(url) {
+  const trimmed = String(url ?? "").trim();
+  if (!trimmed) return "";
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    if (/^file:\/\//i.test(trimmed)) {
+      const local = trimmed.slice(7);
+      if (!local) return "";
+      try {
+        return fs.realpathSync.native(local);
+      } catch {
+        return path.resolve(local);
+      }
+    }
+    if (/^(?:https?|ssh|git|git\+https?|git\+ssh):\/\//i.test(trimmed)) {
+      try {
+        const parsed = new URL(trimmed);
+        parsed.username = "";
+        parsed.password = "";
+        const repo = parsed.pathname
+          .replace(/^\/+/, "")
+          .replace(/\/+$/, "")
+          .replace(/\.git$/i, "")
+          .replace(/\/+$/, "");
+        if (!parsed.hostname || !repo) return "";
+        return `${parsed.hostname}/${repo}`.toLowerCase();
+      } catch {
+        // Never propagate malformed URLs that may contain embedded credentials.
+        return "";
+      }
+    }
+    // Fail closed on any unsupported URI scheme (e.g. ftp://, ftps://, custom+scheme://).
+    return "";
+  }
+  const scp = /^(?:[^@/\s]+@)?([^:/\s]{2,}):(.+)$/.exec(trimmed);
+  if (scp) {
+    const repo = scp[2]
+      .replace(/^\/+/, "")
+      .replace(/\/+$/, "")
+      .replace(/\.git$/i, "")
+      .replace(/\/+$/, "");
+    if (!repo) return "";
+    return `${scp[1]}/${repo}`.toLowerCase();
+  }
+  // Already-normalized remote origin (e.g. "github.com/org/repo") stays idempotent instead of resolving as a relative path.
+  if (
+    !path.isAbsolute(trimmed) &&
+    !trimmed.startsWith(".") &&
+    !trimmed.startsWith("~") &&
+    !fs.existsSync(trimmed) &&
+    /^[^@:/\s]+\/[^:\s]+$/.test(trimmed)
+  ) {
+    return trimmed
+      .replace(/\/+$/, "")
+      .replace(/\.git$/i, "")
+      .replace(/\/+$/, "")
+      .toLowerCase();
+  }
   try {
-    const { code, stopped } = await done;
-    return !stopped && code === 0;
+    return fs.realpathSync.native(trimmed);
+  } catch {
+    return path.resolve(trimmed);
+  }
+}
+
+// Inline Node probe executed on candidate SSH hosts (no single quotes or double backslashes so quoting stays portable across POSIX/csh/fish shells).
+const REMOTE_PROBE_SCRIPT = [
+  'const fs = require("node:fs");',
+  'const os = require("node:os");',
+  'const path = require("node:path");',
+  'const { execFileSync } = require("node:child_process");',
+  'const [rawDir = "", expectedOrigin = ""] = process.argv.slice(1);',
+  "const home = os.homedir();",
+  'const expand = (p) => (p === "~" ? home : p.startsWith("~/") ? path.join(home, p.slice(2)) : p);',
+  "const norm = (u) => {",
+  '  const t = String(u || "").trim();',
+  '  if (!t) return "";',
+  "  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\\/\\//.test(t)) {",
+  "    if (/^file:\\/\\//i.test(t)) {",
+  "      const local = t.slice(7);",
+  '      if (!local) return "";',
+  "      try { return fs.realpathSync.native(local); } catch { return path.resolve(local); }",
+  "    }",
+  "    if (/^(?:https?|ssh|git|git\\+https?|git\\+ssh):\\/\\//i.test(t)) {",
+  "      try {",
+  "        const parsed = new URL(t);",
+  '        parsed.username = "";',
+  '        parsed.password = "";',
+  '        const repo = parsed.pathname.replace(/^\\/+/, "").replace(/\\/+$/, "").replace(/\\.git$/i, "").replace(/\\/+$/, "");',
+  '        if (!parsed.hostname || !repo) return "";',
+  '        return (parsed.hostname + "/" + repo).toLowerCase();',
+  '      } catch { return ""; }',
+  "    }",
+  '    return "";',
+  "  }",
+  "  const scp = /^(?:[^@/\\s]+@)?([^:/\\s]{2,}):(.+)$/.exec(t);",
+  "  if (scp) {",
+  '    const repo = scp[2].replace(/^\\/+/, "").replace(/\\/+$/, "").replace(/\\.git$/i, "").replace(/\\/+$/, "");',
+  '    if (!repo) return "";',
+  '    return (scp[1] + "/" + repo).toLowerCase();',
+  "  }",
+  "  try { return fs.realpathSync.native(t); } catch { return path.resolve(t); }",
+  "};",
+  "const candidates = rawDir",
+  "  ? [path.resolve(expand(rawDir))]",
+  "  : [",
+  '      path.join(home, "CodeShip"),',
+  '      path.join(home, "code", "CodeShip"),',
+  '      path.join(home, "dev", "CodeShip"),',
+  '      path.join(home, "repos", "CodeShip"),',
+  '      path.join(home, "src", "CodeShip"),',
+  '      path.join(home, "projects", "CodeShip"),',
+  '      path.join(home, "Projects", "CodeShip"),',
+  "    ];",
+  "let found = null;",
+  'let reason = "remote checkout not found";',
+  "for (const dir of candidates) {",
+  '  if (!fs.existsSync(path.join(dir, ".github", "scripts", "landing-turn.cjs"))) continue;',
+  "  try {",
+  '    execFileSync("git", ["-C", dir, "rev-parse", "--git-dir"], { stdio: "pipe" });',
+  "  } catch {",
+  '    reason = "not a git repository";',
+  "    continue;",
+  "  }",
+  '  let remoteOrigin = "";',
+  "  try {",
+  '    remoteOrigin = execFileSync("git", ["-C", dir, "remote", "get-url", "origin"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();',
+  "  } catch {",
+  '    reason = "missing origin remote";',
+  "    continue;",
+  "  }",
+  "  if (expectedOrigin && norm(remoteOrigin) !== expectedOrigin) {",
+  '    reason = "origin remote mismatch";',
+  "    continue;",
+  "  }",
+  "  found = dir;",
+  "  break;",
+  "}",
+  "if (!found) {",
+  "  console.log(JSON.stringify({ ok: false, reason }));",
+  "  process.exit(0);",
+  "}",
+  'const cpus = typeof os.availableParallelism === "function" ? os.availableParallelism() : (os.cpus().length || null);',
+  'const load = process.platform === "win32" ? null : os.loadavg()[0];',
+  'const load1 = typeof load === "number" && Number.isFinite(load) ? load : null;',
+  "console.log(JSON.stringify({ ok: true, dir: found, load1, cpus }));",
+].join(" ");
+
+const REMOTE_PROBE_SHELL =
+  'if [ -f "$HOME/.config/vite-plus/env" ]; then . "$HOME/.config/vite-plus/env"; fi; PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; export PATH; exec node -e "$1" -- "$2" "$3"';
+
+function buildRemoteProbeCommand(remoteDir, expectedOriginUrl = "") {
+  const rawOrigin = String(expectedOriginUrl ?? "").trim();
+  const normalizedOrigin = normalizeOriginUrl(rawOrigin);
+  if (rawOrigin.length > 0 && normalizedOrigin === "") {
+    throw new Error("landing turn: invalid expected origin URL");
+  }
+  return `exec sh -c ${shellQuote(REMOTE_PROBE_SHELL)} sh ${shellQuote(REMOTE_PROBE_SCRIPT)} ${shellQuote(remoteDir ?? "")} ${shellQuote(normalizedOrigin)}`;
+}
+
+function validateStagingRef(stagingRef) {
+  if (
+    typeof stagingRef !== "string" ||
+    !stagingRef.startsWith(STAGING_REF_PREFIX) ||
+    stagingRef.length <= STAGING_REF_PREFIX.length ||
+    /\s/.test(stagingRef) ||
+    hasControlChar(stagingRef)
+  ) {
+    throw new Error(`landing turn: invalid staging ref ${JSON.stringify(stagingRef)}`);
+  }
+  return stagingRef;
+}
+
+const REMOTE_LAND_SHELL = [
+  'if [ -f "$HOME/.config/vite-plus/env" ]; then . "$HOME/.config/vite-plus/env"; fi',
+  'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"',
+  "export PATH",
+  "REMOTE_DIR=$1",
+  "STAGING_REF=$2",
+  "TIP=$3",
+  "TMP_BRANCH=$4",
+  "TMP_REF=$5",
+  "FINALIZE_CMD=${6-}",
+  'TMP_BASE="${TMPDIR:-/tmp}"',
+  'TMP_PARENT=$(mktemp -d "${TMP_BASE%/}/t3-remote-land-XXXXXX") || exit 1',
+  'TMP_WT="$TMP_PARENT/worktree"',
+  'CHILD_PID=""',
+  "CLEANED=0",
+  'cleanup() { [ "$CLEANED" -eq 1 ] && return; CLEANED=1; if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" >/dev/null 2>&1 || true; wait "$CHILD_PID" >/dev/null 2>&1 || true; fi; cd / >/dev/null 2>&1 || true; if [ -n "$TMP_WT" ]; then git -C "$REMOTE_DIR" worktree remove --force "$TMP_WT" >/dev/null 2>&1 || true; fi; if [ -n "$TMP_PARENT" ]; then rm -rf "$TMP_PARENT" >/dev/null 2>&1 || true; fi; git -C "$REMOTE_DIR" worktree prune >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" branch -D "$TMP_BRANCH" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" update-ref -d "$TMP_REF" >/dev/null 2>&1 || true; }',
+  "trap cleanup EXIT",
+  'trap "cleanup; exit 130" INT',
+  'trap "cleanup; exit 143" TERM',
+  'trap "cleanup; exit 129" HUP',
+  'git -C "$REMOTE_DIR" fetch --quiet --no-tags --no-write-fetch-head origin "+$STAGING_REF:$TMP_REF" || exit 1',
+  'FETCHED=$(git -C "$REMOTE_DIR" rev-parse --verify "${TMP_REF}^{commit}") || exit 1',
+  'if [ "$FETCHED" != "$TIP" ]; then printf "%s\\n" "landing turn: remote fetched commit $FETCHED does not match expected $TIP" >&2; exit 1; fi',
+  'git -C "$REMOTE_DIR" worktree add --quiet -B "$TMP_BRANCH" "$TMP_WT" "$TIP" || exit 1',
+  'if [ -n "$FINALIZE_CMD" ]; then set -- land --local --finalize "$FINALIZE_CMD"; else set -- land --local; fi',
+  '( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!',
+  "RC=0",
+  'wait "$CHILD_PID" || RC=$?',
+  'CHILD_PID=""',
+  'exit "$RC"',
+].join("; ");
+
+function buildRemoteLandCommand({ remoteDir, stagingRef, tip, runId, finalizeCommand }) {
+  validateRemoteDir(remoteDir);
+  if (!remoteDir) {
+    throw new RemoteConfigError("landing turn: remote directory must not be empty");
+  }
+  validateStagingRef(stagingRef);
+  if (!OBJECT_ID.test(tip)) throw new Error(`landing turn: invalid commit "${tip}"`);
+  const safeId = String(runId).replace(/[^A-Za-z0-9-]/g, "");
+  if (!safeId) throw new Error("landing turn: invalid remote landing run id");
+  const tmpBranch = `remote-land-${safeId}`;
+  const tmpRef = `refs/tmp/remote-land-${safeId}`;
+  const args = [
+    remoteDir,
+    stagingRef,
+    tip,
+    tmpBranch,
+    tmpRef,
+    ...(finalizeCommand ? [finalizeCommand] : []),
+  ];
+  return `exec sh -c ${shellQuote(REMOTE_LAND_SHELL)} sh ${args.map(shellQuote).join(" ")}`;
+}
+
+const REMOTE_TERMINAL_STATUSES = new Set([
+  "landed",
+  "check-failed",
+  "conflict",
+  "finalize-failed",
+  "lost-turn",
+  "head-moved",
+  "base-moved",
+  "uncommitted",
+  "marked-files",
+  "rebase-in-progress",
+  "windows-check-failed",
+  "low-disk",
+  "check-backoff",
+]);
+
+function isValidRemoteLandingResult(parsed) {
+  if (
+    parsed === null ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    typeof parsed.status !== "string" ||
+    !REMOTE_TERMINAL_STATUSES.has(parsed.status)
+  ) {
+    return false;
+  }
+  if (parsed.releaseConfirmed !== undefined && typeof parsed.releaseConfirmed !== "boolean") {
+    return false;
+  }
+  if (parsed.status === "landed" && !OBJECT_ID.test(parsed.commit ?? "")) {
+    return false;
+  }
+  return true;
+}
+
+function parseLandingResultLine(line) {
+  const trimmed = String(line ?? "").trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (isValidRemoteLandingResult(parsed)) return parsed;
+  } catch {
+    // Not a landing JSON result line.
+  }
+  return null;
+}
+
+function parseLastLandingResult(stdout) {
+  const lines = String(stdout ?? "").split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (lines[index].trim().length === 0) continue;
+    return parseLandingResultLine(lines[index]);
+  }
+  return null;
+}
+
+function parseProbeOutput(stdout) {
+  const lines = String(stdout ?? "").split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const trimmed = lines[index].trim();
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object" && typeof parsed.ok === "boolean") {
+        return parsed;
+      }
+    } catch {
+      // Ignore non-JSON lines (such as remote login banners).
+    }
+  }
+  return null;
+}
+
+async function runSshCommand({
+  host,
+  remoteCommand,
+  timeoutMs,
+  connectTimeoutSec = PROBE_CONNECT_TIMEOUT_SEC,
+  after = runAfter,
+  streamStdout = false,
+  trackChild,
+}) {
+  const sshArgs = buildSshArgs(host, remoteCommand, { connectTimeoutSec });
+  const { child, stop, done, group } = spawnTree("ssh", sshArgs, {
+    stdio: ["ignore", "pipe", streamStdout ? "inherit" : "pipe"],
+    windowsHide: true,
+  });
+  const untrack = trackChild ? trackChild({ stop, done, group }) : () => {};
+  const cancel = timeoutMs === undefined ? () => {} : after(timeoutMs, stop);
+  const stdoutChunks = [];
+  const stderrChunks = [];
+  const decoder = streamStdout ? new StringDecoder("utf8") : null;
+  let capturedBytes = 0;
+  let remainder = "";
+  let pendingResultLine = null;
+  let lastResult = null;
+
+  const pushStdoutLine = (line) => {
+    const parsed = parseLandingResultLine(line);
+    if (parsed) {
+      if (pendingResultLine !== null) process.stderr.write(`${pendingResultLine}\n`);
+      pendingResultLine = line;
+      lastResult = parsed;
+      return;
+    }
+    if (line.trim().length > 0 && pendingResultLine !== null) {
+      process.stderr.write(`${pendingResultLine}\n`);
+      pendingResultLine = null;
+      lastResult = null;
+    }
+    process.stderr.write(`${line}\n`);
+  };
+
+  if (streamStdout) {
+    child.stdout.on("data", (chunk) => {
+      remainder += decoder.write(chunk);
+      let newlineIndex = remainder.indexOf("\n");
+      while (newlineIndex >= 0) {
+        const line = remainder.slice(0, newlineIndex).replace(/\r$/, "");
+        remainder = remainder.slice(newlineIndex + 1);
+        pushStdoutLine(line);
+        newlineIndex = remainder.indexOf("\n");
+      }
+    });
+  } else {
+    const collect = (chunks) => (chunk) => {
+      if (capturedBytes >= PROBE_OUTPUT_MAX_BYTES) return;
+      const room = PROBE_OUTPUT_MAX_BYTES - capturedBytes;
+      const slice = chunk.length <= room ? chunk : chunk.subarray(0, room);
+      chunks.push(slice);
+      capturedBytes += slice.length;
+    };
+    child.stdout.on("data", collect(stdoutChunks));
+    child.stderr.on("data", collect(stderrChunks));
+  }
+
+  try {
+    const { code, signal, stopped } = await done;
+    if (streamStdout) {
+      remainder += decoder.end();
+      let newlineIndex = remainder.indexOf("\n");
+      while (newlineIndex >= 0) {
+        const line = remainder.slice(0, newlineIndex).replace(/\r$/, "");
+        remainder = remainder.slice(newlineIndex + 1);
+        pushStdoutLine(line);
+        newlineIndex = remainder.indexOf("\n");
+      }
+      if (remainder.length > 0) {
+        const line = remainder.replace(/\r$/, "");
+        const parsed = parseLandingResultLine(line);
+        if (parsed) {
+          if (pendingResultLine !== null) process.stderr.write(`${pendingResultLine}\n`);
+          pendingResultLine = line;
+          lastResult = parsed;
+        } else {
+          if (line.trim().length > 0 && pendingResultLine !== null) {
+            process.stderr.write(`${pendingResultLine}\n`);
+            pendingResultLine = null;
+            lastResult = null;
+          }
+          process.stderr.write(line);
+        }
+      }
+    }
+    return {
+      code,
+      signal,
+      stopped,
+      stdout: streamStdout ? "" : Buffer.concat(stdoutChunks).toString("utf8"),
+      stderr: streamStdout ? "" : Buffer.concat(stderrChunks).toString("utf8"),
+      lastResult,
+    };
   } finally {
-    signal?.removeEventListener("abort", stop);
+    cancel();
+    untrack();
+  }
+}
+
+async function probeRemoteHost({
+  host,
+  remoteDir,
+  expectedOriginUrl = "",
+  probeTimeoutMs = PROBE_TIMEOUT_MS,
+  after = runAfter,
+  execSsh = runSshCommand,
+}) {
+  const remoteCommand = buildRemoteProbeCommand(remoteDir, expectedOriginUrl);
+  let result;
+  try {
+    result = await execSsh({
+      host,
+      remoteCommand,
+      timeoutMs: probeTimeoutMs,
+      after,
+      streamStdout: false,
+    });
+  } catch (error) {
+    return { host, ok: false, reason: error?.message || "ssh failed" };
+  }
+  if (result.stopped) return { host, ok: false, reason: "probe timed out" };
+  if (result.code !== 0) {
+    const firstStderrLine = String(result.stderr ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean);
+    const detail =
+      firstStderrLine ||
+      (result.signal ? `signal ${result.signal}` : `ssh exit ${result.code ?? "unknown"}`);
+    return { host, ok: false, reason: detail };
+  }
+  const parsed = parseProbeOutput(result.stdout);
+  if (!parsed) return { host, ok: false, reason: "invalid probe output" };
+  if (!parsed.ok || typeof parsed.dir !== "string" || parsed.dir.length === 0) {
+    return {
+      host,
+      ok: false,
+      reason:
+        typeof parsed.reason === "string" && parsed.reason.length > 0
+          ? parsed.reason
+          : "remote checkout not ready",
+    };
+  }
+  let validatedDir;
+  try {
+    validatedDir = validateRemoteDir(parsed.dir);
+  } catch (error) {
+    return {
+      host,
+      ok: false,
+      reason: error?.message || "invalid remote checkout directory",
+    };
+  }
+  return {
+    host,
+    ok: true,
+    dir: validatedDir,
+    load1:
+      typeof parsed.load1 === "number" && Number.isFinite(parsed.load1) && parsed.load1 >= 0
+        ? parsed.load1
+        : null,
+    cpus:
+      typeof parsed.cpus === "number" && Number.isFinite(parsed.cpus) && parsed.cpus > 0
+        ? parsed.cpus
+        : null,
+  };
+}
+
+function normalizedLoad(probe) {
+  if (
+    typeof probe?.load1 === "number" &&
+    Number.isFinite(probe.load1) &&
+    probe.load1 >= 0 &&
+    typeof probe?.cpus === "number" &&
+    Number.isFinite(probe.cpus) &&
+    probe.cpus > 0
+  ) {
+    return probe.load1 / probe.cpus;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+async function selectRemoteHost({ hosts, remoteDir, expectedOriginUrl, probeHost }) {
+  const settled = await Promise.allSettled(
+    hosts.map((host) =>
+      Promise.resolve().then(() => probeHost({ host, remoteDir, expectedOriginUrl })),
+    ),
+  );
+  const probes = settled.map((entry, index) => {
+    if (entry.status === "fulfilled") return entry.value;
+    return {
+      host: hosts[index],
+      ok: false,
+      reason: entry.reason?.message || String(entry.reason || "probe failed"),
+    };
+  });
+  let best = null;
+  let bestLoad = Number.POSITIVE_INFINITY;
+  for (const probe of probes) {
+    if (!probe?.ok || typeof probe.dir !== "string" || probe.dir.length === 0) continue;
+    const load = normalizedLoad(probe);
+    if (best === null || load < bestLoad) {
+      best = probe;
+      bestLoad = load;
+    }
+  }
+  if (best !== null) return { selected: best, probes, reason: null };
+  const reason = probes
+    .map((probe) => `${probe?.host ?? "unknown"}: ${probe?.reason || "unreachable"}`)
+    .join("; ");
+  return { selected: null, probes, reason };
+}
+
+async function cleanupStagingRef({ cwd, remote, stagingRef, after = runAfter }) {
+  try {
+    const deleted = await gitAsync(cwd, ["push", "--quiet", remote, `:${stagingRef}`], {
+      allowFailure: true,
+      timeoutMs: CLEANUP_GIT_TIMEOUT_MS,
+      after,
+    });
+    if (deleted.ok) return;
+    const remaining = await gitAsync(cwd, ["ls-remote", "--refs", remote, stagingRef], {
+      allowFailure: true,
+      timeoutMs: CLEANUP_GIT_TIMEOUT_MS,
+      after,
+    });
+    if (remaining.ok && remaining.stdout === "") return;
+    warnLanding(`delete staging ref ${stagingRef}`, new Error(deleted.stderr || "push failed"));
+  } catch (error) {
+    warnLanding(`delete staging ref ${stagingRef}`, error);
+  }
+}
+
+async function syncLocalAfterRemoteLand({
+  cwd,
+  remote,
+  branch,
+  tip,
+  topic,
+  landedCommit,
+  mainCallMs = MAIN_CALL_MS,
+  after = runAfter,
+  trackChild,
+}) {
+  const syncRef = `refs/worktree/landing-turn/sync-${randomUUID()}`;
+  try {
+    const fetched = await gitAsync(
+      cwd,
+      [...FETCH_OBJECTS, remote, `+refs/heads/${branch}:${syncRef}`],
+      {
+        allowFailure: true,
+        timeoutMs: mainCallMs,
+        after,
+        trackChild,
+      },
+    );
+    if (!fetched.ok) {
+      warnLanding(`fetch ${remote}/${branch} after remote landing`, new Error(fetched.stderr));
+      return;
+    }
+    const isAncestor = git(cwd, ["merge-base", "--is-ancestor", landedCommit, syncRef], {
+      allowFailure: true,
+    }).ok;
+    if (!isAncestor) return;
+    const headResult = git(cwd, ["rev-parse", "HEAD"], { allowFailure: true });
+    const topicResult = git(cwd, ["branch", "--show-current"], { allowFailure: true });
+    const statusResult = git(cwd, ["status", "--porcelain", "--untracked-files=all"], {
+      allowFailure: true,
+    });
+    const clean =
+      headResult.ok &&
+      topicResult.ok &&
+      statusResult.ok &&
+      !stoppedRebase(cwd) &&
+      statusResult.stdout === "" &&
+      markedFiles(cwd).length === 0;
+    if (!clean || headResult.stdout !== tip || topicResult.stdout !== topic) {
+      process.stderr.write(
+        `landing turn: landed remotely at ${landedCommit}, but left local worktree untouched because it changed while remote landing ran.\n`,
+      );
+      return;
+    }
+    if (tip !== landedCommit) {
+      const reset = git(cwd, ["reset", "--keep", "--quiet", landedCommit], { allowFailure: true });
+      if (!reset.ok) {
+        warnLanding("sync local branch to remotely landed commit", new Error(reset.stderr));
+      }
+    }
+  } catch (error) {
+    warnLanding("sync local worktree after remote landing", error);
+  } finally {
+    git(cwd, ["update-ref", "-d", syncRef], { allowFailure: true });
+  }
+}
+
+/**
+ * Offloads `land` to the least-loaded reachable SSH host via a staging ref and temporary remote worktree.
+ * Returns `{ status: "remote-unavailable", reason }` only before remote execution starts, preventing duplicate landers.
+ */
+async function landRemote({
+  cwd,
+  remote = "origin",
+  branch = "main",
+  hosts: rawHosts,
+  remoteDir: rawRemoteDir,
+  finalizeCommand,
+  localHostname = os.hostname(),
+  now = Date.now,
+  recordClock = () => performance.now(),
+  mainCallMs = MAIN_CALL_MS,
+  probeTimeoutMs = PROBE_TIMEOUT_MS,
+  after = runAfter,
+  execSsh = runSshCommand,
+  probeHost,
+  runRemote,
+}) {
+  const hosts = Array.isArray(rawHosts)
+    ? [
+        ...new Set(
+          rawHosts.map((host) => validateRemoteHost(typeof host === "string" ? host.trim() : "")),
+        ),
+      ]
+    : parseRemoteHosts(rawHosts);
+  if (hosts.length === 0) {
+    throw new RemoteConfigError("landing turn: remote host list must not be empty");
+  }
+  const remoteDir = validateRemoteDir(rawRemoteDir);
+  const remoteHosts = hosts.filter((host) => !isSelfRemoteTarget(host, localHostname));
+  if (remoteHosts.length === 0) {
+    const matched = hosts.join(", ");
+    const reason = `remote host matches this machine (${matched})`;
+    process.stderr.write(`landing turn: ${reason}; landing locally.\n`);
+    return { status: "remote-unavailable", reason };
+  }
+
+  const record = startLandingRecord({ now, clock: recordClock });
+  let status;
+  let shouldRecord = true;
+  try {
+    const tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
+    const { stdout: topic } = git(cwd, ["branch", "--show-current"], { allowFailure: true });
+    record.note({ branch: topic || null, head: tip });
+    const preflightIssue = checkLocalWorktree(cwd);
+    if (preflightIssue) {
+      status = preflightIssue.status;
+      return preflightIssue;
+    }
+    const worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
+    try {
+      const rawOriginUrl = git(cwd, ["remote", "get-url", remote], {
+        allowFailure: true,
+      }).stdout;
+      const expectedOriginUrl = normalizeOriginUrl(rawOriginUrl);
+      if (!expectedOriginUrl) {
+        const originReason = rawOriginUrl
+          ? "could not normalize local origin URL"
+          : "missing local origin remote";
+        shouldRecord = false;
+        process.stderr.write(
+          `landing turn: remote landing unavailable (${originReason}); falling back to local landing.\n`,
+        );
+        return { status: "remote-unavailable", reason: originReason };
+      }
+      const effectiveProbe =
+        probeHost ??
+        (({ host, remoteDir: targetDir, expectedOriginUrl: originUrl }) =>
+          probeRemoteHost({
+            host,
+            remoteDir: targetDir,
+            expectedOriginUrl: originUrl,
+            probeTimeoutMs,
+            after,
+            execSsh,
+          }));
+      const { selected, reason } = await record.time("remoteProbe", () =>
+        selectRemoteHost({
+          hosts: remoteHosts,
+          remoteDir,
+          expectedOriginUrl,
+          probeHost: effectiveProbe,
+        }),
+      );
+      if (!selected) {
+        shouldRecord = false;
+        process.stderr.write(
+          `landing turn: remote landing unavailable (${reason}); falling back to local landing.\n`,
+        );
+        return { status: "remote-unavailable", reason };
+      }
+      record.note({ remote: true, stage: "remote" });
+      const runId = randomUUID();
+      const stagingRef = `${STAGING_REF_PREFIX}${runId}`;
+
+      const activeChildren = new Set();
+      let stopping = false;
+      let cleanupPromise = null;
+      let stagingPushedOrStarted = false;
+
+      const trackChild = (entry) => {
+        activeChildren.add(entry);
+        if (stopping) {
+          try {
+            entry.stop();
+          } catch (error) {
+            warnLanding("stop active remote landing child", error);
+          }
+        }
+        let untracked = false;
+        return () => {
+          if (untracked) return;
+          untracked = true;
+          activeChildren.delete(entry);
+        };
+      };
+
+      const stopActiveChildren = async () => {
+        while (activeChildren.size > 0) {
+          const tracked = [...activeChildren];
+          for (const child of tracked) {
+            try {
+              child.stop();
+            } catch (error) {
+              warnLanding("stop active remote landing child", error);
+            }
+          }
+          await Promise.allSettled(tracked.map((child) => child.done));
+          for (const child of tracked) activeChildren.delete(child);
+        }
+      };
+
+      const stopListening = () => {
+        for (const stopSignal of STOP_SIGNALS) process.removeListener(stopSignal, onStop);
+      };
+
+      const cleanupOnce = () => {
+        if (cleanupPromise !== null) return cleanupPromise;
+        cleanupPromise = (async () => {
+          if (!stagingPushedOrStarted) return;
+          await cleanupStagingRef({ cwd, remote, stagingRef, after });
+        })();
+        return cleanupPromise;
+      };
+
+      function onStop(stopSignal) {
+        if (stopping) return;
+        stopping = true;
+        shouldRecord = false;
+        stopListening();
+        void (async () => {
+          try {
+            await stopActiveChildren();
+            await cleanupOnce();
+          } finally {
+            worktreeLock.release();
+            try {
+              process.kill(process.pid, stopSignal);
+            } catch {
+              process.exit(stopSignal === "SIGHUP" ? 129 : stopSignal === "SIGINT" ? 130 : 143);
+            }
+          }
+        })();
+      }
+
+      const waitIfStopping = () => (stopping ? new Promise(() => {}) : Promise.resolve());
+      for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, onStop);
+
+      try {
+        stagingPushedOrStarted = true;
+        await record.time("stagingPush", () =>
+          gitAsync(cwd, ["push", "--quiet", remote, `${tip}:${stagingRef}`], {
+            timeoutMs: mainCallMs,
+            after,
+            trackChild,
+          }),
+        );
+        await waitIfStopping();
+        const remoteCommand = buildRemoteLandCommand({
+          remoteDir: selected.dir,
+          stagingRef,
+          tip,
+          runId,
+          finalizeCommand,
+        });
+        const remoteExec = await record.time("remoteLand", () =>
+          runRemote
+            ? runRemote({
+                host: selected.host,
+                dir: selected.dir,
+                stagingRef,
+                tip,
+                runId,
+                finalizeCommand,
+                remoteCommand,
+                trackChild,
+              })
+            : execSsh({
+                host: selected.host,
+                remoteCommand,
+                streamStdout: true,
+                trackChild,
+              }),
+        );
+        await waitIfStopping();
+        const exitCode = remoteExec?.code ?? null;
+        const rawParsed =
+          remoteExec?.result ??
+          remoteExec?.lastResult ??
+          (typeof remoteExec?.stdout === "string"
+            ? parseLastLandingResult(remoteExec.stdout)
+            : null);
+        let parsed = isValidRemoteLandingResult(rawParsed) ? rawParsed : null;
+        if (exitCode === 255 || exitCode === null) {
+          parsed = null;
+        }
+        if (
+          parsed &&
+          parsed.status === "landed" &&
+          parsed.releaseConfirmed !== false &&
+          exitCode !== 0
+        ) {
+          parsed = null;
+        }
+        if (parsed) {
+          const finalResult = { ...parsed, remote: selected.host };
+          status = finalResult.status;
+          if (finalResult.status === "landed") {
+            record.note({ head: finalResult.commit });
+            record.note({ releaseConfirmed: finalResult.releaseConfirmed ?? true });
+            if (finalResult.releaseConfirmed !== false) {
+              await syncLocalAfterRemoteLand({
+                cwd,
+                remote,
+                branch,
+                tip,
+                topic,
+                landedCommit: finalResult.commit,
+                mainCallMs,
+                after,
+                trackChild,
+              });
+              await waitIfStopping();
+            }
+          }
+          return finalResult;
+        }
+        if (exitCode === 255 || exitCode === null) {
+          process.stderr.write(
+            `landing turn: SSH session to ${selected.host} disconnected after remote landing started; not falling back to local landing. Inspect ${remote}/${branch} before retrying.\n`,
+          );
+          const disconnected = {
+            status: "remote-disconnected",
+            remote: selected.host,
+            exitCode,
+          };
+          status = disconnected.status;
+          return disconnected;
+        }
+        const failed = {
+          status: "remote-failed",
+          remote: selected.host,
+          exitCode,
+        };
+        status = failed.status;
+        return failed;
+      } finally {
+        if (stopping) {
+          await new Promise(() => {});
+        }
+        try {
+          await cleanupOnce();
+        } finally {
+          stopListening();
+        }
+      }
+    } finally {
+      worktreeLock.release();
+    }
+  } catch (error) {
+    status = error?.landingStatus ?? "error";
+    throw error;
+  } finally {
+    if (shouldRecord) record.write(() => commonGitDir(cwd), status);
   }
 }
 
 // How many arguments each command takes: an argument `land` does not take, such as a mistyped flag, must not start
 // a real landing.
 const USAGE =
-  "usage: landing-turn.cjs land | land-rebased --base <sha> --head <sha> | push <commit> | holder | verify <remote> | merge-budget <base> <ours> <theirs> | land --finalize <command>";
+  "usage: landing-turn.cjs land | land-rebased --base <sha> --head <sha> | push <commit> | holder | verify <remote> | check-worktree-lock [--ref-transaction] | merge-budget <base> <ours> <theirs> | land [--remote <host[,...]>] [--remote-dir <path>] [--local] [--finalize <command>]";
 const ARGUMENTS = { push: 1, holder: 0, verify: 1, "merge-budget": 3 };
 
 function parseLandArgs(command, rest) {
   if (command === "land") {
-    if (rest.length === 0) return { rebased: undefined, finalizeCommand: undefined };
-    if (rest.length === 2 && rest[0] === "--finalize" && rest[1].trim().length > 0) {
-      return { rebased: undefined, finalizeCommand: rest[1] };
+    let finalizeCommand;
+    let remoteSpec;
+    let remoteDir;
+    let local = false;
+    for (let index = 0; index < rest.length; index += 1) {
+      const arg = rest[index];
+      if (arg === "--local") {
+        if (local) return null;
+        local = true;
+        continue;
+      }
+      if (arg === "--finalize" || arg === "--remote" || arg === "--remote-dir") {
+        const value = rest[index + 1];
+        if (value === undefined || value.trim().length === 0) return null;
+        index += 1;
+        if (arg === "--finalize") {
+          if (finalizeCommand !== undefined) return null;
+          finalizeCommand = value;
+        } else if (arg === "--remote") {
+          if (remoteSpec !== undefined) return null;
+          remoteSpec = value;
+        } else {
+          if (remoteDir !== undefined) return null;
+          remoteDir = value;
+        }
+        continue;
+      }
+      return null;
     }
-    return null;
+    if (local && remoteSpec !== undefined) return null;
+    return { rebased: undefined, finalizeCommand, remoteSpec, remoteDir, local };
   }
   if (command === "land-rebased") {
     if (rest.length !== 4 && rest.length !== 6) return null;
@@ -1302,14 +5351,42 @@ function parseLandArgs(command, rest) {
     }
     if (rest.length === 6) {
       if (finalizeFlag !== "--finalize" || finalizeCommand.trim().length === 0) return null;
-      return { rebased: { base, head }, finalizeCommand };
+      return {
+        rebased: { base, head },
+        finalizeCommand,
+        remoteSpec: undefined,
+        remoteDir: undefined,
+        local: false,
+      };
     }
-    return { rebased: { base, head }, finalizeCommand: undefined };
+    return {
+      rebased: { base, head },
+      finalizeCommand: undefined,
+      remoteSpec: undefined,
+      remoteDir: undefined,
+      local: false,
+    };
   }
   return null;
 }
 
-async function main(argv, { cwd = process.cwd(), failingMs, check, finalize } = {}) {
+async function main(
+  argv,
+  {
+    cwd = process.cwd(),
+    env = process.env,
+    localHostname,
+    failingMs,
+    check,
+    finalize,
+    execSsh,
+    probeHost,
+    runRemote,
+    probeTimeoutMs,
+    stdin,
+    statfs,
+  } = {},
+) {
   const [command, ...rest] = argv;
   if (command === "land" || command === "land-rebased") {
     const parsed = parseLandArgs(command, rest);
@@ -1317,26 +5394,92 @@ async function main(argv, { cwd = process.cwd(), failingMs, check, finalize } = 
       console.error(USAGE);
       return 2;
     }
+    const { rebased, finalizeCommand, remoteSpec, remoteDir, local } = parsed;
+    let remoteConfig = null;
+    if (command === "land") {
+      try {
+        remoteConfig = resolveRemoteConfig({ cwd, env, remoteSpec, remoteDir, local });
+      } catch (error) {
+        if (error instanceof RemoteConfigError) {
+          console.error(error.message);
+          return 2;
+        }
+        throw error;
+      }
+    }
     keepAwake();
-    const { rebased, finalizeCommand } = parsed;
-    const result = await land({
-      cwd,
-      remote: "origin",
-      ...(failingMs === undefined ? {} : { failingMs }),
-      rebased,
-      finalize:
-        finalize ??
-        (finalizeCommand
-          ? (details) => runFinalize(details.directory, details, { command: finalizeCommand })
-          : undefined),
-      check:
-        check ??
-        ((turn, base, budgetSeconds, directory, signal) =>
-          runCheck(directory, turn, base, budgetSeconds, signal)),
-    });
-    if (result.status === "rebased") {
-      return (
-        spawnSync(
+    if (remoteConfig !== null) {
+      const remoteResult = await landRemote({
+        cwd,
+        remote: "origin",
+        hosts: remoteConfig.hosts,
+        remoteDir: remoteConfig.remoteDir,
+        finalizeCommand,
+        ...(localHostname === undefined ? {} : { localHostname }),
+        ...(probeTimeoutMs === undefined ? {} : { probeTimeoutMs }),
+        ...(execSsh === undefined ? {} : { execSsh }),
+        ...(probeHost === undefined ? {} : { probeHost }),
+        ...(runRemote === undefined ? {} : { runRemote }),
+      });
+      if (remoteResult.status !== "remote-unavailable") {
+        console.log(JSON.stringify(remoteResult));
+        return remoteResult.status === "landed" && remoteResult.releaseConfirmed !== false ? 0 : 1;
+      }
+    }
+    if (command === "land") {
+      // Git writes objects, FETCH_HEAD and rebase state in the clone's Git folder, and checks install in the warm
+      // checkouts; the worktree takes little, and a remote landing's lives in a temporary folder that may be small.
+      const common = fs.realpathSync.native(commonGitDir(cwd));
+      const low = lowDiskSpace([common, checkoutsFolder(common)], statfs ? { statfs } : {});
+      if (low) {
+        console.error(
+          `landing: only ${gib(low.freeBytes)} free on the volume of ${low.folder}, below the ${gib(low.minFree)} a landing needs; free space first (remove finished worktrees with /cleanup) and land again`,
+        );
+        console.log(
+          JSON.stringify({ status: "low-disk", folder: low.folder, freeBytes: low.freeBytes }),
+        );
+        return 1;
+      }
+    }
+    // Only the first process: a relaunch after a rebase starts on the rebased lockfile.
+    const firstProcess = command === "land";
+    const lockBefore = firstProcess ? lockfileBlob(cwd) : null;
+    // Taken out of the environment, so no child process inherits it.
+    const carried = rebased ? process.env[RECORD_ENV] : undefined;
+    delete process.env[RECORD_ENV];
+    let carry;
+    // A landed worktree is retired, and a relaunch stopped by a signal is being cancelled; any other stays for the
+    // next fix to be formatted and committed in, a landing that threw included.
+    let staysForWork = true;
+    try {
+      const result = await land({
+        cwd,
+        remote: "origin",
+        ...(failingMs === undefined ? {} : { failingMs }),
+        rebased,
+        carried,
+        onRebased: (state) => (carry = state),
+        finalize:
+          finalize ??
+          (finalizeCommand
+            ? (details) =>
+                runFinalize(details.directory, details, {
+                  command: finalizeCommand,
+                  trackChild: details.trackChild,
+                  isStopping: details.isStopping,
+                  env,
+                })
+            : undefined),
+        check:
+          check ??
+          ((turn, base, budgetSeconds, directory, signal, checkoutContext) =>
+            runCheck(directory, turn, base, budgetSeconds, signal, {
+              ...checkoutContext,
+              env,
+            })),
+      });
+      if (result.status === "rebased") {
+        const relaunch = spawnSync(
           process.execPath,
           [
             __filename,
@@ -1350,12 +5493,43 @@ async function main(argv, { cwd = process.cwd(), failingMs, check, finalize } = 
           {
             cwd,
             stdio: "inherit",
+            env: { ...process.env, [RECORD_ENV]: carry },
           },
-        ).status ?? 1
-      );
+        );
+        if (relaunch.status === 0 || relaunch.signal) staysForWork = false;
+        return relaunch.status ?? 1;
+      }
+      console.log(JSON.stringify(result));
+      if (result.status === "landed") staysForWork = false;
+      return result.status === "landed" && result.releaseConfirmed !== false ? 0 : 1;
+    } finally {
+      if (firstProcess && staysForWork) {
+        try {
+          await refreshRebasedDependencies(cwd, lockBefore, {
+            report: (line) => console.error(line),
+          });
+        } catch (error) {
+          console.error(
+            `landing: could not refresh this worktree's dependencies: ${error?.message ?? error}`,
+          );
+        }
+      }
     }
-    console.log(JSON.stringify(result));
-    return result.status === "landed" && result.releaseConfirmed !== false ? 0 : 1;
+  }
+  if (command === "check-worktree-lock") {
+    if (rest.length > 1 || (rest.length === 1 && rest[0] !== "--ref-transaction")) {
+      console.error(USAGE);
+      return 2;
+    }
+    const refTransaction = rest[0] === "--ref-transaction";
+    const refInput = stdin !== undefined ? stdin : refTransaction ? fs.readFileSync(0, "utf8") : "";
+    try {
+      checkWorktreeLock({ cwd, env, refTransaction, stdin: refInput });
+      return 0;
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
   }
   if (!Object.hasOwn(ARGUMENTS, command) || rest.length !== ARGUMENTS[command]) {
     console.error(USAGE);
@@ -1423,7 +5597,22 @@ if (require.main === module) {
 module.exports = {
   BOOT_ID,
   LEASE_REF,
+  CANDIDATE_REF,
+  STAGING_REF_PREFIX,
+  WIN_CHECK_REF_PREFIX,
   TURN_ENV,
+  RECORD_ENV,
+  TEST_STEP_MAX_ENV,
+  CHECK_TIMEOUT_ENV,
+  CHECK_METRICS_FILE_ENV,
+  WORKTREE_LOCK_FILE,
+  ACTIVE_TOKEN_ENV,
+  WORKTREE_LOCK_MAX_AGE_MS,
+  PRE_TURN_TEST_STEP_MAX_SECONDS,
+  REMOTE_HOST_ENV,
+  REMOTE_DIR_ENV,
+  REMOTE_HOST_GIT_CONFIG,
+  REMOTE_DIR_GIT_CONFIG,
   FINAL_COMMIT_ENV,
   FINAL_BASE_ENV,
   FINAL_REBASED_ENV,
@@ -1433,15 +5622,72 @@ module.exports = {
   LEASE_RESERVE_MS,
   MAX_WAIT_MS,
   checkBudgetSeconds,
+  resolveTestStepMaxSeconds,
   keepAwake,
   macAwakeMs,
   withTurn,
   pushChecked,
   verifyPush,
   land,
+  landRemote,
   overlappingWorktrees,
   main,
   processHost,
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
-  testing: { tryAcquire, acquire, release, runCheck, runFinalize },
+  testing: {
+    rebaseOnto,
+    refreshRebasedDependencies,
+    tryAcquire,
+    runManagedWindowsCheck,
+    acquire,
+    acquireAsync,
+    deleteLease,
+    release,
+    runCheck,
+    runFinalize,
+    worktreeGitDir,
+    worktreeLockPath,
+    writeJsonAtomic,
+    inspectWorktreeLock,
+    checkWorktreeLock,
+    acquireWorktreeLock,
+    gitCommand,
+    parseRefTransactionEntries,
+    refTransactionTargetsLockedWorktree,
+    withoutManagedCheckEnv,
+    withPrivateCheckout,
+    acquireCheckoutSlot,
+    sweepCheckouts,
+    checkoutsFolder,
+    dirtyMarkerHost,
+    landingCheckout,
+    lockFile,
+    isSqliteBusy,
+    machineBudgetSlots,
+    readProcessStarted,
+    resolveWarmLimit,
+    stopDirtyGroup,
+    KEPT_CHECKOUTS,
+    WARM_CHECKOUTS_ENV,
+    RemoteConfigError,
+    parseLandArgs,
+    parseRemoteHosts,
+    validateRemoteHost,
+    validateRemoteDir,
+    isSelfRemoteTarget,
+    readGitConfigValue,
+    resolveRemoteConfig,
+    shellQuote,
+    buildSshArgs,
+    normalizeOriginUrl,
+    buildRemoteProbeCommand,
+    buildRemoteLandCommand,
+    parseLandingResultLine,
+    probeRemoteHost,
+    normalizedLoad,
+    selectRemoteHost,
+    cleanupStagingRef,
+    syncLocalAfterRemoteLand,
+    runSshCommand,
+  },
 };

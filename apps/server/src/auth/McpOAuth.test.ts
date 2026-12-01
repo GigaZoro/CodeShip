@@ -3,9 +3,10 @@ import {
   AuthMcpClientAccess,
   AuthStandardClientScopes,
   type AuthCreatePairingCredentialInput,
-  EnvironmentHttpApi,
   mcpClientScopes,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -21,6 +22,7 @@ import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as Schema from "effect/Schema";
 import * as Redacted from "effect/Redacted";
+import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
@@ -33,6 +35,7 @@ import * as McpOAuthHttp from "./mcpOAuthHttp.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as AuthHttp from "./http.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 
 class AuthTestApi extends HttpApi.make("environment")
   .add(EnvironmentHttpApi.groups.auth)
@@ -55,7 +58,7 @@ const makeLayerRoutes = (capture: (auth: EnvironmentAuth.EnvironmentAuth["Servic
       Layer.provide(AuthHttp.layer),
       Layer.provide(
         McpOAuthHttp.layer.pipe(
-          Layer.provide(McpOAuth.layer),
+          Layer.provide(McpOAuth.layer.pipe(Layer.provide(layerNoPeerLinks))),
           Layer.provide(ServerSettings.layerTest()),
         ),
       ),
@@ -79,59 +82,74 @@ const REDIRECT = "http://localhost/callback";
 const verifier = "a".repeat(43) + "-verifier-for-tests";
 const challenge = "DeB41nTVkPwpbbYecrnqtVq7VXLezustdHAK4SWt13c";
 
-const layerRenewal = McpOAuth.layer.pipe(
-  Layer.provideMerge(layerEnvironmentAuth),
-  Layer.provideMerge(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })),
-  Layer.provide(NodeServices.layer),
-);
+const layerNoPeerLinks = Layer.mock(PeerLinks.PeerLinks)({ renewOnContact: () => Effect.void });
+
+const layerRenewal = (renewOnContact: PeerLinks.PeerLinks["Service"]["renewOnContact"]) =>
+  McpOAuth.layer.pipe(
+    Layer.provide(Layer.mock(PeerLinks.PeerLinks)({ renewOnContact })),
+    Layer.provideMerge(layerEnvironmentAuth),
+    Layer.provideMerge(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })),
+    Layer.provide(NodeServices.layer),
+  );
 
 it.effect("renews peer sessions without changing their access, metadata or old token", () =>
   Effect.gen(function* () {
-    const auth = yield* EnvironmentAuth.EnvironmentAuth;
-    const oauth = yield* McpOAuth.McpOAuth;
-    for (const access of AuthMcpClientAccess.literals) {
-      const original = yield* auth.issueMcpClientSession({
-        label: "T3.CodeShip · Laptop",
-        access,
-        peerLink: true,
-        client: { userAgent: "original-client", deviceType: "bot" },
-      });
-      yield* TestClock.adjust(Duration.days(1));
-      const renewed = yield* oauth.exchangeCode({
-        request: HttpServerRequest.fromWeb(new Request(`${ORIGIN}/oauth/mcp/token`)),
-        urls: { issuer: ORIGIN, resource: `${ORIGIN}/mcp` },
-        token: {
-          grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-          subject_token: Redacted.make(original.token),
-          subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
-          resource: `${ORIGIN}/mcp`,
-        },
-      });
-      expect(renewed.scope.split(" ")).toEqual([...mcpClientScopes(access)]);
-      expect(renewed.expires_in).toBe(30 * 24 * 60 * 60);
-      for (const token of [original.token, renewed.access_token]) {
-        expect(
-          yield* auth.authenticateMcpClient(
-            HttpServerRequest.fromWeb(
-              new Request(`${ORIGIN}/mcp`, {
-                headers: { authorization: `Bearer ${token}` },
-              }),
+    const contacts = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
+    const laptop = EnvironmentId.make("environment-laptop");
+    yield* Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const oauth = yield* McpOAuth.McpOAuth;
+      for (const access of AuthMcpClientAccess.literals) {
+        const original = yield* auth.issueMcpClientSession({
+          label: "T3.CodeShip · Laptop",
+          access,
+          peerLink: true,
+          peerEnvironmentId: laptop,
+          client: { userAgent: "original-client", deviceType: "bot" },
+        });
+        yield* TestClock.adjust(Duration.days(1));
+        const renewed = yield* oauth.exchangeCode({
+          request: HttpServerRequest.fromWeb(new Request(`${ORIGIN}/oauth/mcp/token`)),
+          urls: { issuer: ORIGIN, resource: `${ORIGIN}/mcp` },
+          token: {
+            grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+            subject_token: Redacted.make(original.token),
+            subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
+            resource: `${ORIGIN}/mcp`,
+          },
+        });
+        expect(renewed.scope.split(" ")).toEqual([...mcpClientScopes(access)]);
+        expect(renewed.expires_in).toBe(30 * 24 * 60 * 60);
+        for (const token of [original.token, renewed.access_token]) {
+          expect(
+            yield* auth.authenticateMcpClient(
+              HttpServerRequest.fromWeb(
+                new Request(`${ORIGIN}/mcp`, {
+                  headers: { authorization: `Bearer ${token}` },
+                }),
+              ),
             ),
-          ),
-        ).toMatchObject({ label: "T3.CodeShip · Laptop", access, peerLink: true });
+          ).toMatchObject({ label: "T3.CodeShip · Laptop", access, peerLink: true });
+        }
+        const sessions = yield* auth.listSessions();
+        const oldSession = sessions.find((session) => session.sessionId === original.sessionId)!;
+        const newSession = sessions.find(
+          (session) =>
+            session.sessionId !== original.sessionId &&
+            session.client.userAgent === "original-client" &&
+            DateTime.isGreaterThan(session.expiresAt!, original.expiresAt),
+        )!;
+        expect(newSession.client).toEqual(oldSession.client);
+        expect(newSession.scopes).toEqual(oldSession.scopes);
       }
-      const sessions = yield* auth.listSessions();
-      const oldSession = sessions.find((session) => session.sessionId === original.sessionId)!;
-      const newSession = sessions.find(
-        (session) =>
-          session.sessionId !== original.sessionId &&
-          session.client.userAgent === "original-client" &&
-          DateTime.isGreaterThan(session.expiresAt!, original.expiresAt),
-      )!;
-      expect(newSession.client).toEqual(oldSession.client);
-      expect(newSession.scopes).toEqual(oldSession.scopes);
-    }
-  }).pipe(Effect.provide(layerRenewal)),
+    }).pipe(
+      Effect.provide(
+        layerRenewal((environmentId) => Ref.update(contacts, (seen) => [...seen, environmentId])),
+      ),
+    );
+    // A peer renewing here is up, so the link back to it is asked to renew too.
+    expect(yield* Ref.get(contacts)).toEqual(AuthMcpClientAccess.literals.map(() => laptop));
+  }),
 );
 
 it.effect("refuses expired, revoked, non-peer, wrong-resource and disabled peer renewal", () =>
@@ -180,7 +198,7 @@ it.effect("refuses expired, revoked, non-peer, wrong-resource and disabled peer 
     expect(yield* exchange("not-a-token")).toMatchObject({ error: "invalid_grant" });
     yield* settings.updateSettings({ linkedEnvironmentsEnabled: false });
     expect(yield* exchange(valid.token)).toMatchObject({ error: "invalid_grant" });
-  }).pipe(Effect.provide(layerRenewal)),
+  }).pipe(Effect.provide(layerRenewal(() => Effect.void))),
 );
 
 const at = (path: string, init?: RequestInit) =>

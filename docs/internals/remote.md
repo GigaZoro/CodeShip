@@ -97,6 +97,12 @@ Unlinking on the linking side only forgets the token.
   `T3-Mode-Limit`, which the receiving `/mcp` only ever narrows the client's
   approved access with. A plan-mode agent therefore cannot start full-access
   work through a full-access link.
+- **A forwarded call also carries the calling agent's demand** in `T3-Demand`,
+  so a thread it launches or messages there, and the usage that work incurs,
+  count toward the work that asked for it. The receiving `/mcp` takes the
+  header only from a link client and only as a well-formed demand id; without
+  one (an older peer, or a call made outside any thread) the receiving side
+  starts a demand of its own.
 - **A call refuses arguments the peer's version does not take**, because the
   receiving `/mcp` decodes parameters with unknown keys ignored and would run
   the call without them. [`PeerMcpClient`](../../apps/server/src/peer/PeerMcpClient.ts)
@@ -275,7 +281,11 @@ can't settle who has it, none runs it. Its project's machine order is a synced
 record of its own. A machine missing from it stores the order with itself and
 its linked machines appended, sorted by id (`defaultScheduledTaskMachineOrder`),
 and the change syncs like any order edit, so every machine counts the same
-members: the stored order minus the machines the task leaves out. Interval
+members: the stored order minus the machines the task leaves out, plus the
+order's witness (`witnessEnvironmentId`) when it names one in the order. A
+witness the task leaves out keeps no copy and never runs it, but still answers
+claims; other left-out machines are no members, since they may be job machines
+that are often off and would make a quorum harder to reach. Interval
 occurrences count from the task's creation, not each machine's last run, so
 every machine agrees on when one is due.
 
@@ -285,13 +295,33 @@ reaches a fixed time at its own local hour, so a fixed time's claims name its
 wall-clock time without an offset, which each copy reads in its own zone. A
 machine claims on its own copy, then on each member's through the link-only
 `t3_claim_scheduled_task_occurrence` tool, and runs only while it holds a
-majority of the members' copies, or exactly half including the first member's,
-so of two machines the first runs alone. Two groups that can't reach each other
-can't both hold that, so the occurrence runs once while a majority reach each
-other and on no machine otherwise: with every link down among three or more
-members, or with two members and the first down, each machine records it
-skipped, `unconfirmed`. The tool writes, so a read-only link can't record a
-claim.
+quorum of the members' copies (`holdsQuorum`): more than half the votes, or
+exactly half including the tie-breaker's copy. Each member has one vote; the
+witness has two and is the tie-breaker, otherwise the first member is. Two
+groups that can't reach each other can't both hold a quorum, so the occurrence
+runs once while a quorum reach each other and on no machine otherwise: with
+every link down among three or more members and no witness, or with two members
+and the first down, each machine records it skipped, `unconfirmed`. With an
+always-on witness and two others, the witness alone, or either other with it,
+holds a quorum, and the two others without it never do. The tool writes, so a
+read-only link can't record a claim.
+
+The claim rule is `SCHEDULED_TASK_CLAIM_PROTOCOL`. A machine that answers on
+another protocol is left the occurrence (`other_version`), but one it can't
+reach can't be seen, and a machine that predates the witness counts votes
+without it, so across a split the two sides could both run. An order therefore
+carries a witness only when every other machine in it answered, for that write,
+with a protocol that counts the witness (`unconfirmedWitnessSupport`). A save
+asks the machines that are new to the witness and refuses on any it can't
+confirm, and checks again in its transaction, so a machine that joined the order
+meanwhile is refused too. A machine that adds itself to an order keeps the witness,
+but one that also adds machines linked to it, and a carried order that gains
+machines, can't wait on the network, so they drop the witness.
+Save-time checks can't see a later downgrade: a machine confirmed at write time
+that later runs an older version and is cut off from every newer machine can
+still run the task alongside them. An older machine still passes the order on
+without the witness at the same revision, so a machine that applied such a copy
+fills the witness in from one that has it, and clients prefer that copy.
 
 A claim is a compare-and-set. A machine takes a free copy for itself, or one
 held by the machine it names in `replaces`: a third machine's copy once the

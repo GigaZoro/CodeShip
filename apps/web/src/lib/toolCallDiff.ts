@@ -1,4 +1,5 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import { TRANSPORT_TRUNCATION_MARKER } from "@t3tools/shared/diffPreview";
 import { t } from "~/i18n";
 import { getRenderablePatch, resolveFileDiffPath } from "./diffRendering";
 
@@ -52,9 +53,11 @@ function toolCallPatch(item: Pick<FileChange, "diffStr" | "fileName" | "changes"
 }
 
 function recordedText(value: string | undefined) {
-  const suffix = "\n… output truncated for transport";
-  const truncated = value !== undefined && value.endsWith(suffix);
-  return { text: truncated ? value.slice(0, -suffix.length) : value, truncated };
+  const truncated = value !== undefined && value.endsWith(TRANSPORT_TRUNCATION_MARKER);
+  return {
+    text: truncated ? value.slice(0, -TRANSPORT_TRUNCATION_MARKER.length) : value,
+    truncated,
+  };
 }
 
 export function toolCallDiff(

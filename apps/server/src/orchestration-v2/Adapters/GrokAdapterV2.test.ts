@@ -5,13 +5,15 @@ import {
   NodeId,
   RunAttemptId,
   RunId,
-  type OrchestrationV2UserInputQuestion,
-  type OrchestrationV2RuntimeRequest,
-  ProviderInstanceId,
   ProviderSessionId,
-  type RuntimeMode,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2UserInputQuestion,
+  OrchestrationV2RuntimeRequest,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { GrokSettings } from "@t3tools/provider-grok/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
@@ -110,11 +112,11 @@ describe("GrokAdapterV2 capabilities", () => {
           code: -32603,
           errorMessage: "Internal error",
         }),
-      ).class,
+      )?.class,
       "provider_error",
     );
     assert.equal(
-      flavor.promptFailure?.(new Error("Rate limit mentioned in an ordinary error")).class,
+      flavor.promptFailure?.(new Error("Rate limit mentioned in an ordinary error"))?.class,
       "provider_error",
     );
     assert.equal(
@@ -123,7 +125,7 @@ describe("GrokAdapterV2 capabilities", () => {
           code: -32603,
           errorMessage: "error sending request for url (https://api.x.ai/v1/responses)",
         }),
-      ).class,
+      )?.class,
       "transport_error",
     );
   });

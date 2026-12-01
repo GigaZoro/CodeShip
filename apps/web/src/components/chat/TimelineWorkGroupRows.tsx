@@ -376,9 +376,7 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
   if (isPreparingWorktree || isCompacting) return <WorkLogRow label="" />;
   // A failed group keeps this disclosure while an approval waits, but nothing is thinking then.
   const live = ctx.pendingApprovals.size === 0;
-  const activity = (
-    <LiveActivityRow label={t("Thinking")} iconName="brain" active={live} shimmer={live} />
-  );
+  const activity = <LiveActivityRow label={t("Thinking")} iconName="brain" active={live} />;
   const { groupId } = row;
   if (groupId === undefined) return activity;
   return (
@@ -399,17 +397,14 @@ function LiveActivityRow({
   toolIcon,
   failed = false,
   active = false,
-  shimmer = false,
 }: {
   label: ReactNode;
   iconName?: WorkEntryIconName;
   toolIcon?: ToolActivityIcon | undefined;
   failed?: boolean;
   active?: boolean;
-  shimmer?: boolean;
 }) {
   const animated = active && !failed;
-  const showShimmer = animated && shimmer;
   return (
     <div
       ref={animated ? observeVisibleAnimation : undefined}
@@ -421,9 +416,9 @@ function LiveActivityRow({
         toolIcon={toolIcon}
         failed={failed}
         announceFailure={failed}
-        active={animated && !shimmer}
+        live={animated}
       />
-      {showShimmer ? (
+      {animated ? (
         <ActivityShimmerOverlay>
           <LiveActivityContent label={label} iconName={iconName} toolIcon={toolIcon} highlighted />
         </ActivityShimmerOverlay>
@@ -438,7 +433,7 @@ function LiveActivityContent({
   toolIcon,
   failed = false,
   announceFailure = false,
-  active = false,
+  live = false,
   highlighted = false,
 }: {
   label: ReactNode;
@@ -446,7 +441,8 @@ function LiveActivityContent({
   toolIcon?: ToolActivityIcon | undefined;
   failed?: boolean;
   announceFailure?: boolean;
-  active?: boolean;
+  /** Calm hides the shimmer, so a live label keeps full contrast there instead. */
+  live?: boolean;
   highlighted?: boolean;
 }) {
   const showTrailingFailureMark =
@@ -481,8 +477,8 @@ function LiveActivityContent({
         <span
           className={cn(
             "block truncate",
+            live && "calm:text-foreground",
             highlighted && "text-foreground",
-            active && "live-tool-shine",
           )}
         >
           {label}

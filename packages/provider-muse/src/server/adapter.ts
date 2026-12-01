@@ -1,28 +1,24 @@
 import { MspError, type ProcessExit, type SendUserTurnOptions } from "@muse-code/sdk";
-import {
-  MUSE_DEFAULT_MODEL,
-  ProviderDriverKind,
-  type ModelSelection,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2ExecutionNode,
-  type OrchestrationV2ProviderCapabilities,
-  type OrchestrationV2ProviderSession,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurn,
-  type OrchestrationV2RuntimeRequest,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2TurnItemStatus,
-  type NodeId,
-  type OrchestrationV2TurnItem,
-  type ProviderInstanceId,
-  type PlanId,
-  type OrchestrationV2PlanStep,
-  type ProviderApprovalDecision,
-  type RuntimeRequestId,
-  type ServerProviderModel,
-  type ThreadId,
-} from "@t3tools/contracts";
+import type { NodeId, PlanId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { MUSE_DEFAULT_MODEL } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2ExecutionNode,
+  OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ProviderSession,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurn,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2Subagent,
+  OrchestrationV2TurnItemStatus,
+  OrchestrationV2TurnItem,
+  OrchestrationV2PlanStep,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ServerProviderModel } from "@t3tools/contracts/provider";
+import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
 import type { MuseSettings } from "../settings.ts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { timeoutAwakeOrElse } from "@t3tools/shared/AwakeTime";
@@ -42,14 +38,21 @@ import { ChildProcessSpawner } from "effect/process";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { activeAutoCoordinatorBlock } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
-import { museModelCapabilities, resolveMuseReasoningEffort } from "./modelCatalog.ts";
+import {
+  hasMuseApiKey,
+  museModelCapabilities,
+  probeMuseSubscription,
+  resolveMuseReasoningEffort,
+} from "./modelCatalog.ts";
 import {
   MuseApproval,
   MuseCompactResult,
   MuseContextUsage,
   MuseDelta,
   MuseItemEvent,
+  MuseAcceptedCommand,
   MuseSessionResult,
   MuseSubscriptionUsage,
   MuseTokenUsageEvent,
@@ -338,6 +341,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       let host: MuseSdkHost;
       let hostLogin: MuseLoginReport | undefined;
       let hostEpoch = 0;
+      let hostStartedAt = 0;
       let closed = false;
       let broken = false;
       // Only idle host failures can be retried on this runtime.
@@ -1737,6 +1741,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       );
       const launchHost = Effect.fnUntraced(function* () {
         const epoch = ++hostEpoch;
+        hostStartedAt = DateTime.toEpochMillis(yield* DateTime.now);
         finishedBackground.length = 0;
         const mcpSession = yield* mcpSessions.read(input.threadId);
         const environment = McpProviderSession.withAgentDeviceEnvironment(
@@ -2054,9 +2059,20 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           turnInput.message.createdBy === "agent" &&
           turnInput.message.creationSource === "provider" &&
           (wake !== undefined || dispatchedWakes > 0);
+        turnInput = yield* ProviderAdapter.resolveBufferedTurnInput(turnInput, continuation);
         const adopted = continuation ? wake : undefined;
         const effort = continuation ? undefined : yield* selectionEffort(turnInput.modelSelection);
         const parts = compact || continuation ? [] : yield* prompt(turnInput.message);
+        const coordinator =
+          turnInput.autoModeInstructions === undefined
+            ? undefined
+            : activeAutoCoordinatorBlock(
+                turnInput.autoModeInstructions,
+                host.initializeResult.grantedCapabilities.includes("sessionMcp") &&
+                  (yield* mcpSessions.read(turnInput.threadId))?.capabilities?.has(
+                    "orchestration",
+                  ) === true,
+              );
         const targetModel = continuation
           ? undefined
           : yield* resolveModel(turnInput.modelSelection);
@@ -2065,6 +2081,52 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             model: { modelId: targetModel, providerId: "meta" },
           });
           session = { ...session, model: targetModel };
+        }
+        const expected = turnInput.expectedExecutionProfile;
+        if (expected !== undefined) {
+          const refusal = (cause: unknown) =>
+            ProviderAdapter.executionProfileRefusal(MUSE_PROVIDER, turnInput, cause);
+          if (
+            hasMuseApiKey(options.environment) ||
+            !(yield* probeMuseSubscription(host, hostStartedAt)).included
+          )
+            return yield* refusal("Muse could not confirm subscription funding on this host.");
+          const { session: actual } = yield* request(
+            "session/read",
+            { excludeItems: true },
+            false,
+          ).pipe(
+            Effect.flatMap((value) => decode(MuseSessionResult, value)),
+            Effect.mapError(refusal),
+          );
+          if (
+            actual.sessionId !== nativeSessionId ||
+            actual.providerId !== "meta" ||
+            actual.modelId !== expected.model
+          )
+            return yield* refusal("Muse did not acknowledge the selected model on this session.");
+          if (expected.options.length) {
+            if (
+              !effort ||
+              !ProviderAdapter.executionProfileMatches(expected, actual.modelId, [
+                { id: "reasoningEffort", value: effort },
+              ])
+            )
+              return yield* refusal("Muse cannot confirm the requested options on this session.");
+            // MSP makes the session default durable on this acknowledgement; turn/start repeats the same effort.
+            const commandId = host.connection.mintCommandId();
+            const accepted = yield* request(
+              "session/setReasoningEffort",
+              { reasoningEffort: effort },
+              true,
+              commandId,
+            ).pipe(
+              Effect.flatMap((value) => decode(MuseAcceptedCommand, value)),
+              Effect.mapError(refusal),
+            );
+            if (accepted.commandId !== commandId)
+              return yield* refusal("Muse did not acknowledge this effort change.");
+          }
         }
         const nativeId = adopted?.nativeId ?? host.connection.mintCommandId();
         const startedAt = yield* DateTime.now;
@@ -2151,6 +2213,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       reasoningEffort: effort,
                     }),
                   },
+                  ...(coordinator === undefined
+                    ? []
+                    : [{ type: "text" as const, text: coordinator }]),
                   ...parts,
                 ],
                 displayText: turnInput.message.text || "Image attachment",
@@ -2227,6 +2292,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         };
       });
       const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+        resolvesBufferedTurns: true,
+        confirmsExecutionProfile: true,
         instanceId: options.instanceId,
         driver: MUSE_PROVIDER,
         providerSessionId: input.providerSessionId,
@@ -2270,15 +2337,16 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         startTurn: (args) =>
           start(args).pipe(
             commands.withPermits(1),
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapter.ProviderAdapterTurnStartError({
-                  driver: MUSE_PROVIDER,
-                  threadId: args.threadId,
-                  providerThreadId: args.providerThread.id,
-                  runId: args.runId,
-                  cause,
-                }),
+            Effect.mapError((cause) =>
+              ProviderAdapter.isTurnStartError(cause)
+                ? cause
+                : new ProviderAdapter.ProviderAdapterTurnStartError({
+                    driver: MUSE_PROVIDER,
+                    threadId: args.threadId,
+                    providerThreadId: args.providerThread.id,
+                    runId: args.runId,
+                    cause,
+                  }),
             ),
           ),
         compactThread: (args) => start(args, true).pipe(commands.withPermits(1)),

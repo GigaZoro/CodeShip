@@ -2,7 +2,7 @@ import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
 import * as NodeURL from "node:url";
 import { remoteCacheUrl } from "./infra/task-cache/src/remoteCache.ts";
-import { cachedTestTasks } from "./scripts/lib/cached-tests.ts";
+import { cachedTestTasks, repositoryCheckTasks } from "./scripts/lib/cached-tests.ts";
 import { TEST_MAX_WORKERS } from "./scripts/lib/test-workers.ts";
 
 const TEST_EXCLUDE = [
@@ -93,12 +93,21 @@ const SERVER_RESTRICTED_IMPORT_PATTERNS = [
   },
 ];
 
+const RESTRICTED_CONTRACTS_ROOT_IMPORT = {
+  name: "@t3tools/contracts",
+  message:
+    "Import from '@t3tools/contracts/<module>' instead of the root '@t3tools/contracts' barrel so Vite+ cache invalidation stays scoped.",
+};
+
 const RESTRICTED_CLAUDE_SETTINGS_RESOLVER = {
   name: "@anthropic-ai/claude-agent-sdk",
   importNames: ["resolveSettings"],
   message:
     "Read Claude's settings through apps/server/src/provider/Drivers/ClaudeSettingsCascade.ts: by itself, resolveSettings reads this process's account and organization cache.",
 };
+
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Vite+ loads this config without an Effect runtime or the workspace packages.
+const hostPlatform = process.platform;
 
 // Vite+ supports remote configuration before its published types include it.
 const cacheUrl = remoteCacheUrl(import.meta.dirname);
@@ -110,7 +119,10 @@ const taskCacheConfig = {
 export default defineConfig({
   run: {
     cache: taskCacheConfig,
-    tasks: cachedTestTasks(process.env.T3_CACHED_TESTS),
+    tasks: {
+      ...cachedTestTasks(process.env.T3_CACHED_TESTS),
+      ...repositoryCheckTasks(),
+    },
   },
   resolve: {
     alias: {
@@ -124,7 +136,9 @@ export default defineConfig({
     env: { VP_REMOTE_CACHE: "off", VP_REMOTE_CACHE_URL: "" },
     exclude: TEST_EXCLUDE,
     hookTimeout: 60_000,
-    testTimeout: 60_000,
+    // Windows starts processes several times slower; a check-changed.test.ts fixture that runs
+    // whole checks took up to 85 s there on an idle machine with every group uncached.
+    testTimeout: hostPlatform === "win32" ? 180_000 : 60_000,
     allowOnly: !process.env.CI,
     // Flaky tests are fixed, not retried.
     retry: 0,
@@ -151,6 +165,7 @@ export default defineConfig({
       NodeURL.fileURLToPath(
         new URL("./packages/shared/src/testing/providerEnv.ts", import.meta.url),
       ),
+      NodeURL.fileURLToPath(new URL("./packages/shared/src/testing/gitEnv.ts", import.meta.url)),
     ],
     ...(isRepoRootTestRun
       ? {
@@ -313,6 +328,7 @@ export default defineConfig({
       "t3code/no-platform-early-return-in-tests": "error",
       "t3code/no-polling-loop-in-tests": "error",
       "t3code/no-raw-mcp-registration": "error",
+      "t3code/no-raw-process-group-signal": "error",
       "t3code/no-raw-process-probe": "error",
       "t3code/no-raw-taskkill": "error",
       "t3code/no-retired-event-table": "error",
@@ -352,8 +368,21 @@ export default defineConfig({
         rules: { "t3code/no-frame-waits-in-browser-tests": "error" },
       },
       {
+        files: ["apps/web/src/**"],
+        rules: { "t3code/require-toast-source": "error" },
+      },
+      {
+        files: ["apps/web/src/**/*.{test,spec}.{ts,tsx}", "apps/web/src/**/test/**"],
+        rules: { "t3code/require-toast-source": "off" },
+      },
+      {
         files: ["apps/**/src/**", "packages/**/src/**"],
         rules: { "t3code/no-dom-test-environment": "error" },
+      },
+      {
+        // The rule skips provider code and tests itself; see its PROVIDER_CODE_PATH.
+        files: ["apps/{server,web,mobile,desktop}/src/**", "packages/**/src/**"],
+        rules: { "t3code/no-provider-driver-branching": "error" },
       },
       {
         files: ["packages/client-runtime/src/state/**", "apps/{web,mobile,desktop}/src/**"],
@@ -421,6 +450,10 @@ export default defineConfig({
         rules: { "t3code/no-raw-process-probe": "off" },
       },
       {
+        files: ["packages/shared/src/processGroup.ts", "packages/shared/src/processGroup.test.ts"],
+        rules: { "t3code/no-raw-process-group-signal": "off" },
+      },
+      {
         files: ["apps/web/src/**"],
         excludeFiles: ["apps/web/src/components/ui/**"],
         rules: {
@@ -438,6 +471,31 @@ export default defineConfig({
         rules: { "eslint/no-restricted-imports": ["error", { paths: RESTRICTED_IMPORT_PATHS }] },
       },
       {
+        files: [
+          "apps/server/**/*.{ts,tsx,mts,cts}",
+          "packages/shared/**/*.{ts,tsx,mts,cts}",
+          "packages/ssh/**/*.{ts,tsx,mts,cts}",
+          "packages/tailscale/**/*.{ts,tsx,mts,cts}",
+          "packages/provider-*/**/*.{ts,tsx,mts,cts}",
+          "packages/source-control-*/**/*.{ts,tsx,mts,cts}",
+          "packages/secret-provider-*/**/*.{ts,tsx,mts,cts}",
+          "infra/relay/**/*.{ts,tsx,mts,cts}",
+          "scripts/mobile-behavior/**/*.{ts,tsx,mts,cts}",
+        ],
+        rules: {
+          "eslint/no-restricted-imports": [
+            "error",
+            {
+              paths: [
+                ...RESTRICTED_IMPORT_PATHS,
+                RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS,
+                RESTRICTED_CONTRACTS_ROOT_IMPORT,
+              ],
+            },
+          ],
+        },
+      },
+      {
         // The server and every client load a forge's shared definition, so a UI runtime
         // imported there would break the server; client-only forge code goes in `src/client/`.
         files: ["packages/source-control-*/src/shared/**"],
@@ -445,7 +503,11 @@ export default defineConfig({
           "eslint/no-restricted-imports": [
             "error",
             {
-              paths: [...RESTRICTED_IMPORT_PATHS, RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS],
+              paths: [
+                ...RESTRICTED_IMPORT_PATHS,
+                RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS,
+                RESTRICTED_CONTRACTS_ROOT_IMPORT,
+              ],
               patterns: [
                 {
                   group: [
@@ -483,6 +545,7 @@ export default defineConfig({
               paths: [
                 ...RESTRICTED_IMPORT_PATHS,
                 RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS,
+                RESTRICTED_CONTRACTS_ROOT_IMPORT,
                 RESTRICTED_CLAUDE_SETTINGS_RESOLVER,
               ],
               patterns: SERVER_RESTRICTED_IMPORT_PATTERNS,
@@ -501,7 +564,11 @@ export default defineConfig({
           "eslint/no-restricted-imports": [
             "error",
             {
-              paths: [...RESTRICTED_IMPORT_PATHS, RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS],
+              paths: [
+                ...RESTRICTED_IMPORT_PATHS,
+                RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS,
+                RESTRICTED_CONTRACTS_ROOT_IMPORT,
+              ],
               patterns: SERVER_RESTRICTED_IMPORT_PATTERNS,
             },
           ],
@@ -712,6 +779,12 @@ export default defineConfig({
         rules: {
           "t3code/no-mobile-uniwind-theme-escape-hatches": ["error", { allowUniwindTheme: true }],
         },
+      },
+      {
+        // node --test runs a file's tests one at a time, so one big file sets check:changed's pace.
+        // Split it by area and move what the files share into a testkit.
+        files: [".github/scripts/**/*.test.cjs"],
+        rules: { "eslint/max-lines": ["error", { max: 1500 }] },
       },
     ],
     options: {

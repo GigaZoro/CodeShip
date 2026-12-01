@@ -11,18 +11,17 @@ const INERT = [
   /^\.(agents|cursor|vscode|devcontainer|macroscope|repos)\//,
   /^[^/]+\.md$/,
   /^LICENSE$/,
+  /^project\.agent\.yaml$/,
 ];
 
 // Shared test setup, the modules it imports, and vendored mobile dependencies affect every package.
 const RUNS_EVERYTHING = [
-  /^packages\/shared\/src\/(HostProcess|i18n|testing\/(locale|longTempDir|providerEnv))\.ts$/,
+  /^packages\/shared\/src\/(HostProcess|i18n|testing\/(locale|longTempDir|providerEnv|gitEnv))\.ts$/,
   /^apps\/mobile\/deps\//,
 ];
 
 // Includes cross-package reads absent from package.json dependencies.
 const EXTRA_OWNERS = [
-  // The client bundles the release history into its header dialog.
-  [/^docs\/release-notes\.md$/, ["@t3tools/web"]],
   // Vite configs and tsconfigs of these apps import scripts/lib directly.
   [/^scripts\/lib\//, ["@t3tools/desktop", "@t3tools/mobile", "@t3tools/web", "t3"]],
   // scripts/build-desktop-artifact.ts reads the GNOME extension manifest.
@@ -32,6 +31,8 @@ const EXTRA_OWNERS = [
   [/^native\/libghostty-vt\//, ["@t3tools/web"]],
   // apps/server/src/cloud/ConnectReachability.test.ts checks the guide's headings.
   [/^docs\/user\/t3-connect-troubleshooting\.md$/, ["t3"]],
+  // Test Web runs the render budget that scripts/render-metrics.ts gates.
+  [/^scripts\/render-metrics\.ts$/, ["@t3tools/web"]],
 ];
 const RUST = /^native\/(resource-monitor|kde-snap-shot|hyprland-snap-shot)\//;
 

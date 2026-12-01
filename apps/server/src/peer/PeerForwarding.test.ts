@@ -2,17 +2,14 @@ import * as DocumentText from "../provider/DocumentText.ts";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  EnvironmentId,
-  type OrchestrationV2Run,
-  type OrchestrationV2ThreadShell,
-  PEER_LINK_AGENTS_ONLY_NOTE,
-  type SourceControlCloneRepositoryInput,
-  ProjectId,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import { PEER_LINK_AGENTS_ONLY_NOTE } from "@t3tools/contracts/peerLink";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { SourceControlCloneRepositoryInput } from "@t3tools/contracts/sourceControl";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -23,6 +20,7 @@ import { McpSchema, McpServer } from "effect/ai";
 import * as ServerConfig from "../config.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
@@ -53,6 +51,8 @@ const box = descriptorOf("environment-box", "Box");
 const boxProject = ProjectId.make("project:box");
 const boxThread = ThreadId.make("thread:box-auto");
 const boxRun = RunId.make("run:box-auto");
+/** What the laptop's full-access agent's running turn serves; its plan-mode agent serves none. */
+const laptopDemand = originalDemandId("message", "thread:laptop-full", "message:laptop-full");
 
 /** What B's thread service was asked to do. */
 interface Seen {
@@ -317,12 +317,26 @@ const makeLaptop = Effect.gen(function* () {
                   threadId,
                   threadId === ThreadId.make("thread:laptop-plan")
                     ? { runtimeMode: "full-access", interactionMode: "plan" }
-                    : { runtimeMode: "full-access" },
+                    : { runtimeMode: "full-access", activeRunId: RunId.make("run:laptop-full") },
                 ),
           ),
         getProjectThreadRecords: ({ threadId }) =>
           Effect.succeed({
             thread: liveThreadShell(threadId, { runtimeMode: "full-access" }),
+          } as never),
+        getThreadRecords: (threadId, _fields, filter) =>
+          Effect.succeed({
+            runs: (threadId === ThreadId.make("thread:laptop-full")
+              ? [
+                  {
+                    id: RunId.make("run:laptop-full"),
+                    ordinal: 1,
+                    status: "running",
+                    demandId: laptopDemand,
+                  },
+                ]
+              : []
+            ).filter((run) => filter?.runIds?.includes(run.id) ?? true),
           } as never),
       }),
     ),
@@ -425,6 +439,8 @@ it.effect("an agent here works on a linked environment's threads within its own 
       });
       expect(sent.isError).toBe(false);
       expect(sent.structuredContent).toMatchObject({ threadId: boxThread, delivery: "started" });
+      // The message there serves the work the agent's own turn here serves.
+      expect((yield* Ref.get(seen)).sends[0]?.demandId).toBe(laptopDemand);
 
       // A plan-mode agent here may not steer that thread there: the box
       // refuses it, because the call carries the agent's own modes.
@@ -600,6 +616,19 @@ it.effect("launches in a linked environment with the caller's modes, retry-safe"
       expect(failureOf(withUpload)).toMatchObject({ code: "invalid_request" });
       expect(yield* Ref.get(b.bearers)).toEqual([]);
       expect((yield* Ref.get(seen)).launches).toHaveLength(2);
+
+      // The thread there serves the demand of the turn that launched it here; a caller whose turn
+      // names none still starts one demand there, the same on a retry.
+      expect(launched?.initialMessage?.demandId).toBe(
+        originalDemandId(
+          "thread-launch",
+          launched!.threadId!,
+          launched!.initialMessage!.messageId!,
+        ),
+      );
+      expect(relaunched?.initialMessage?.demandId).toBe(launched?.initialMessage?.demandId);
+      yield* launch("thread:laptop-full", { clientRequestId: "launch-3" });
+      expect((yield* Ref.get(seen)).launches[2]?.initialMessage?.demandId).toBe(laptopDemand);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

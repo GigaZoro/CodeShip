@@ -29,6 +29,8 @@ export function useThreadHeaderOptions(props: {
   readonly gitControls: ThreadGitControlsProps;
   readonly onReturnToThread?: () => void;
   readonly onOpenStarred?: () => void;
+  /** Opens the chat this one was launched or forked from. */
+  readonly onOpenParent?: () => void;
   readonly draft?: boolean;
   readonly pin?: ThreadPinAction | null;
 }) {
@@ -142,6 +144,17 @@ export function useThreadHeaderOptions(props: {
         }),
       ]
     : [];
+  const parentHeaderItems = props.onOpenParent
+    ? [
+        withNativeGlassHeaderItem({
+          accessibilityLabel: t("Go to parent chat"),
+          icon: { name: "arrow.turn.left.up", type: "sfSymbol" as const },
+          identifier: "thread-go-to-parent",
+          onPress: props.onOpenParent,
+          type: "button" as const,
+        }),
+      ]
+    : [];
   const options: AppNativeStackNavigationOptions = {
     ...threadHeaderAppearance(props.usesNativeHeaderGlass),
     headerTitle: props.title,
@@ -154,6 +167,7 @@ export function useThreadHeaderOptions(props: {
         : () => compactHomeHeaderItems,
     // The workspace navigator adds compose to the Duo detail column's bar.
     unstable_headerRightItems: () => [
+      ...parentHeaderItems,
       ...starredHeaderItems,
       ...rightHeaderItems,
       ...(preferenceMenu ? [preferenceMenu] : []),
@@ -172,6 +186,7 @@ export function useThreadHeaderOptions(props: {
       compactRightHeaderItems,
       preferenceMenu,
       starredHeaderItems,
+      parentHeaderItems,
       usesDuoHeader,
       environmentId,
       threadId,

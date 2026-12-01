@@ -5,17 +5,15 @@ import { expect, it } from "@effect/vitest";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
-  DeviceId,
-  DeviceOperationError,
   EnvironmentId,
   OrchestratorMcpEnvironmentTarget,
-  OrchestratorMcpFailure,
-  PreviewTabId,
-  ProviderInstanceId,
-  ProviderInteractionMode,
-  RuntimeMode,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { DeviceId, DeviceOperationError } from "@t3tools/contracts/device";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { PreviewTabId } from "@t3tools/contracts/preview";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -35,6 +33,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 
 import * as DeviceService from "../device/DeviceService.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
@@ -995,7 +994,11 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
       });
       yield* HttpRouter.serve(
         McpHttpServer.layerMcpTransport.pipe(
-          Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+          Layer.provide(
+            McpOAuth.layerMcpClientAuthenticator.pipe(
+              Layer.provide(Layer.mock(PeerLinks.PeerLinks)({ renewOnContact: () => Effect.void })),
+            ),
+          ),
           Layer.provide(ServerSettings.layerTest()),
         ),
         { disableListenLog: true, disableLogger: true },
@@ -1470,8 +1473,10 @@ it.effect(
       Effect.gen(function* () {
         const credentials = yield* McpSessionRegistry.McpSessionRegistry;
         const assignments = yield* ReviewAssignmentRegistry.ReviewAssignmentRegistry;
+        const owner = ThreadId.make("thread-review-route-owner");
         yield* assignments.register({
           handle,
+          owner,
           allowedReads: [pin],
           read: async () => new TextEncoder().encode("const answer = 42;\n"),
           record: async () => undefined,
@@ -1481,6 +1486,7 @@ it.effect(
             const session = yield* assignments.openSession({
               threadId: thread,
               handle,
+              owner,
               providerInstanceId: claude,
             });
             const issued = yield* credentials.issue({

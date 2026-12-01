@@ -1,12 +1,12 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
-import { describe, expect, it } from "@effect/vitest";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import { projectCloneProgressSummary } from "@t3tools/contracts/projectClone";
 import {
-  OrchestrationDispatchCommandError,
-  ProjectId,
-  projectCloneProgressSummary,
+  SourceControlProviderKind,
   type SourceControlCloneProtocol,
   SourceControlRepositoryError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/sourceControl";
+import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -73,7 +73,7 @@ describe("ProjectCloneTracker", () => {
         Effect.gen(function* () {
           yield* (
             options?.onProgress?.({ stage: "receiving", percent: 40, detail: "1 MiB" }) ??
-              Effect.void
+            Effect.void
           );
           yield* Deferred.await(release);
           return { cwd: input.destinationPath, remoteUrl: input.remoteUrl ?? "", repository: null };

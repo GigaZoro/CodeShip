@@ -1,23 +1,25 @@
 # Settings and project overrides
 
-On web and desktop, the "Applying settings for …" sentence at the top of Settings pages picks
-the project and environment a change applies to. Pages that only hold device preferences, such as
-Appearance, don't show it. They start at **All projects** and **All environments**
-and stay selected as you move between categories or search for a setting.
+On web and desktop, a setting whose value can differ between machines or projects has a scope
+button on its own row. The button names where the value applies, such as **All environments**, one
+machine or a project, and opens a menu that picks another for that row only. Rows start at **All
+environments**, or at the primary machine for settings that hold one machine's value, and keep
+the choice until you leave the page. Settings search marks these results **Per machine**, **One
+machine** or **Per project**.
 
-Preferences saved on this device, such as appearance, confirmations and browser profiles, always
-show and ignore the selection. Everything else is stored on a server. Choose one environment to
+Preferences saved on this device, such as appearance, confirmations and browser profiles, have
+no scope button. Everything else is stored on a server. Choose one environment to
 edit its settings, or leave **All environments** to edit every connected environment at once.
 Offline environments keep their current values. When a connected machine follows
 [shared settings](remote-access.md#shared-settings), a shared setting saved for all environments
 goes only to the machines that follow, including offline ones when they are back.
 
-Choose a project to override settings for it on the selected environments. A layers icon beside
+On a **Per project** row, choose a project to override the setting for it on the selected
+environments. A layers icon beside
 a server row's title appears when the value comes from somewhere other than the built-in default:
 the environment, a project override, the repository's `t3.json`, or an administrator's policy.
 Click it to see that chain on every selected environment. An override can
-be reset to inherit again. Settings that cannot be overridden by a project are shown read-only
-while a project is selected.
+be reset to inherit again.
 
 When the selected environments disagree, the control shows **Mixed** in place of a value and the
 layers icon turns amber. Picking a value applies it to every selected environment.
@@ -27,8 +29,10 @@ setting you are editing, the layers icon counts them and the chain lists each on
 click a project to jump to it, or **Reset all** to make those projects follow the environment
 again.
 
-Providers and diagnostics are per machine: they show one environment at a time, the primary
-one until you pick another. Every other setting fans out to the selection.
+Pages that list one machine's things, such as provider instances, keybindings, diagnostics and
+secrets, pick their machine in the line at the top of the page instead, starting at the primary
+one. A setting that needs a newer server shows where the selected machine lacks it, so you can
+pick one that has it from the row's scope button.
 
 With a project selected, a provider's switch in **Settings → Providers & models** turns it on or off for
 that project only, in either direction: a provider off on the machine can be used in one project,
@@ -60,21 +64,19 @@ row shows its role, the model and effort it runs, and an editor right there:
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | **Default for new threads**         | The model new threads start on, with **Use the last picked model** and a **Fallback model** under it. |
 | **Scheduled tasks**                 | The model scheduled tasks use by default.                                                             |
-| **Auto mode**                       | Auto's primary provider and the coordinator model each provider runs.                                 |
+| **Auto mode**                       | How this machine chooses providers from their available allowance and reset times.                    |
 | **Titles and background text**      | Thread titles and other generated text.                                                               |
 | **Commit and pull request writing** | Commit messages, pull request text, and branch or bookmark names.                                     |
 | **Review guides**                   | The model that reads a pull request to write its review guide.                                        |
-| **Final review**                    | Whether new threads are reviewed, the reviewers' models, and their instructions.                      |
 | **Delegated tasks**                 | The model each role runs when an agent hands off work without naming one.                             |
 
 A role you have not set shows the role it follows instead of a duplicate model: **Same as default**
 for scheduled tasks, **Same as titles** for commit and pull request writing, and **Same as writing**
 (or **Same as titles**, while writing is also unset) for review guides. Delegated tasks show **Same
 as the thread**. Reset a row to return it to following. Titles and background text always has a model;
-its reset restores the built-in one. Auto mode, Final review and Delegated tasks belong to one
-machine's providers and accounts, so select a machine to edit them. The other rows follow the settings
+its reset restores the built-in one. Select a machine to see its Auto mode and edit Delegated tasks. Machines using the earlier Auto mode also let you configure its primary provider and coordinator models. The other rows follow the settings
 scope picker: select a project to give it its own default model, titles, commit and pull request
-writing, and review guide models. Scheduled tasks, Auto mode, Final review and Delegated tasks apply to
+writing, and review guide models. Scheduled tasks, Auto mode and Delegated tasks apply to
 the whole machine.
 
 Choose a provider and model for new threads in **Default for new threads** on web or desktop,
@@ -181,9 +183,9 @@ which releases are due. **Run history** in a task's menu lists each time it
 fired: runs that started a thread, runs that failed before one existed, and
 missed or skipped times, with the reason. Select a task's **Last run** to open
 that run's thread. In the mobile Tasks tab, tapping a task opens its last run;
-edit it from its menu. The **Scheduled tasks** item in the side rail shows a
-red dot while any task's latest run failed; it clears when the next run starts,
-or when you pause the task.
+edit it from its menu. On web and desktop, a task whose latest run failed
+shows under the **Problems** icon in the side rail; it clears when the next run
+starts, or when you pause the task.
 
 You can edit, duplicate, pause, resume, run immediately, change where it shows,
 or delete a task from the list. See [Choose where scheduled tasks show](thread-sidebar.md#choose-where-scheduled-tasks-show).
@@ -301,9 +303,9 @@ Other answers:
   64 KiB, or a thread change without a thread id, `expected_revision`, or a
   description or status.
 - 401 `unauthorized`: the token is missing, wrong, or its check has ended.
-- 503 `not_connected`: this machine has no ThreadPage token. Save one in
-  **Settings → Threads → ThreadPage**; adding notes needs **Can add notes**
-  access.
+- 503 `not_connected`: this machine has no ThreadPage token, or cannot read it
+  from its secret provider. Save one in **Settings → Threads → ThreadPage**;
+  adding notes needs **Can add notes** access.
 - 502 `threadpage_failed`: ThreadPage refused or did not answer, or the folder
   has more than 500 active threads, more than a check can list. `status` is
   ThreadPage's HTTP status, `code` its error code, such as `write_not_allowed`,
@@ -464,8 +466,8 @@ A task's **Runs** choice keeps a copy of it on each of your machines:
   itself and its linked machines, sorted by their ids. Until a change to the
   order has reached every machine, which takes a few minutes, two machines may
   both run one time, so change it away from a run's time. Agents read the order
-  from `list_scheduled_tasks` (`machineOrder`) and set it with `schedule_task`
-  (`machineOrder`).
+  from `list_scheduled_tasks` (`machineOrder`, `machineWitness`) and set it
+  with `schedule_task` (`machineOrder`, `machineWitness`).
 
 For **One machine**, link each machine to every other machine in the order, in
 **Settings → Machines & access → Linked environments** on that machine (see
@@ -476,6 +478,19 @@ When too few machines answer, the time runs nowhere rather than twice, and
 reach each other; with two, the first runs alone and the second runs nothing
 while the first is off. Remove a machine you no longer use from the order, or
 it still counts.
+
+When one machine is always on, such as a server, and the others can be off at
+the same time, choose it as the **Always-on witness** under the order. Its
+vote counts twice and breaks ties, so with three machines it runs each time
+while the other two are off, and either of them runs it while the other is
+off, as long as it reaches the witness. Without the witness, the two others
+run nothing. The witness also votes for tasks that leave it out, without
+running them, so keep it linked to every machine in the order. Saving a
+witness, or adding a machine to an order that has one, is refused until each
+machine new to it answers over its link with a version of T3.CodeShip that has
+this setting, since an older machine counts votes without it and could run a
+time a second time. A machine that joins the order and brings in other
+machines linked to it clears the witness, so set it again once they are linked.
 
 Copies sync while T3.CodeShip on web, desktop, or mobile is connected to both
 machines. A machine that links to another also fetches newer copies from it
@@ -624,6 +639,9 @@ to **Uncommitted changes**, which protects tracked edits and untracked files but
 files such as `.env` and build output. **Any local files** also protects ignored files other than
 `node_modules`. **Edited tracked files** protects only tracked edits and allows untracked and
 ignored files to be deleted. Branches and thread history stay; starting another turn recreates the checkout.
+On macOS and Linux, cleanup keeps a checkout when a tracked file or directory has metadata
+that Git cannot restore, such as a resource fork, a custom extended attribute or an access
+control list. This also applies to tracked files inside populated submodules.
 Merge cleanup requires a merged pull request whose commits are included in the remote default
 branch. A squash or rebase merge on GitHub also counts when the pull request targeted the default
 branch and the worktree is still at the pull request's last commit.
@@ -643,23 +661,77 @@ the delivered commits.
 t3 thread release-worktree "$thread_id" --run "$run_id" --worktree "$checkout" --durable-ref refs/remotes/origin/main
 ```
 
+When a root chat shares the exact checkout and branch with its subagents or side chats, pass
+the root chat's IDs. The command records each member and its current run. The root must
+settle after the work finishes. A parent must receive each delegate's result in a
+completed run. An unfinished run or an outstanding delivery keeps the checkout.
+For an older acknowledgement, CodeShip can verify the full result in the original
+`delegate_task` response. If the available records cannot establish which result the
+parent received, read the delegate's final result again from an active parent run and
+let that run finish.
+If membership or a run changes, issue a new request once the family finishes. A member,
+or a new fork or side chat that inherits its checkout, can start the first follow-up.
+
 For a local no-change handoff, use the primary checkout's branch, such as `refs/heads/main`.
 If earlier commits are preserved elsewhere, repeat `--also-durable-ref <full-ref>` for each
 additional local branch, remote-tracking branch or archive ref that covers them.
 
-Ignored files, including `.env` and installed dependencies, normally keep the checkout.
-Add `--save-ignored` to preserve them in a private folder on the server before queuing release.
-The command prints its location. This requires hard-link support and a T3 home on the
-checkout's filesystem. The saved files retain their disk space and stay available until the
-checkout owner removes them. Newly created or replaced files without a matching saved file
-keep the checkout. Tracked changes and ordinary untracked files also keep it.
+For a checkout with verified CodeShip setup, the release command can recreate the verified
+dependencies and environment links. It keeps additional ignored files in a private backup
+and prints the location and retained file allocation. A checkout whose installed files
+cannot be verified is kept. On macOS and Linux this includes installed files with
+custom extended attributes or access control lists, and checkouts set up before
+CodeShip recorded that metadata. Add `--save-ignored` to preserve every ignored file.
+
+Backups require hard-link support and a T3 home on the checkout's filesystem. Run
+`t3 thread backups <thread-id>` on the server machine to find the original paths and
+retained file allocation for each release. For a shared checkout, use the root thread ID that
+queued the release. Use `--json` for scripting or omit the thread ID to list all backups,
+including older folders whose release receipt is missing.
+Retained allocation measures file data in the backup. It does not measure disk space freed.
+
+Copy the files you need from the listed directory to a separate location. A follow-up uses
+a fresh checkout and does not restore files from the backup. Backups have no automatic
+expiry. Once the release finishes and you have verified your copies, you can remove the
+listed backup directory and its sibling `saved-….json` receipt, if present. Newly created
+or replaced files without a matching saved file keep the checkout. Tracked changes and
+ordinary untracked files also keep it.
 
 The server checks the request at startup and every minute and waits for delivery and
 process teardown. To withdraw a pending request, remove the printed request file.
 Once it has moved to `.releasing`, wait for the result before reusing the checkout.
-**Storage & cleanup** shows the reason a checkout was kept. A follow-up recreates a released
-checkout from the project's current base. If the owner moved the task branch in the meantime,
-the follow-up uses the new branch tip.
+**Storage & cleanup** shows the reason a checkout was kept. After an interrupted family
+removal, a follow-up can resume the original checkout once CodeShip verifies its identity,
+branch, commit, tracked files and any saved ignored files. A partially removed original stays available for inspection.
+If rollback finds a checkout awaiting recovery, send a follow-up in the owning chat before retrying rollback.
+If a file replaces the checkout's parent directory or Git still lists the missing checkout,
+the release stays pending. Run `git worktree list --porcelain` in the project to inspect the
+registration. If Git lists the branch under another path, check for a moved worktree or an
+alternate spelling such as a Windows short path before repairing the registration.
+
+A follow-up starts from the project's current base when that base contains the delivered
+commit or a recorded durable ref still preserves it. If no recorded durable ref still
+preserves a diverged commit, an existing task branch keeps its tip with a warning and a
+deleted task branch refuses to recreate. When Git has deleted the task branch, CodeShip
+restores the pull request base and local or remote ref recorded in the release receipt.
+Existing branches keep their current settings. If the owner moved the task branch in the
+meantime, the follow-up uses the new branch tip.
+
+When a recovered checkout's setup action fails, open **Worktree setup** in the thread to see the
+command and its output. Fix the action in **Settings → Projects → Actions** or turn off its
+worktree trigger if setup is no longer needed. If the checkout changed branches, save your local
+changes and switch it back to the expected branch shown in the error. Send a follow-up in an
+owning chat to retry setup in this checkout. Keep the setup receipt and saved-file directory
+through recovery. Rollback becomes available after setup finishes.
+
+Read-only turns can use an intact checkout, including a replacement at a former checkout's
+path once CodeShip verifies its Git registration, branch, and hook state. If the checkout
+needs recovery, an owner must start a turn with write access. If Git's post-checkout hook exited with an error, check the
+hook's changes before retrying it. After correcting the cause, send a new message yourself
+in an owning chat. If the hook's exit could not
+be confirmed, CodeShip shows the path of its running record. Inspect the process and checkout on
+the server host before making any change to that record. A running or interrupted hook may have
+already performed some of its actions.
 
 Choose **Delete now** to run the enabled rules immediately. The latest results show which
 worktrees were removed or kept and why, plus any failures.

@@ -1,3 +1,5 @@
+import { ProviderWorkflowParticipation } from "./providerWorkflow.ts";
+import { DelegatedTaskRole } from "./delegatedTaskRole.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import * as DateTime from "effect/DateTime";
@@ -24,6 +26,7 @@ import {
   NodeId,
   ForwardCompatibleUnion,
   ForwardCompatibleUnionArray,
+  GitRefName,
   hasUnknownUnionTag,
   isUnknownUnionMember,
   NonNegativeInt,
@@ -47,6 +50,7 @@ import { ChatAttachment } from "./chatAttachment.ts";
 import { GuestShareAccess, ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadFolder, ThreadFolder, threadFolderKeyOf } from "./threadFolders.ts";
 import { ThreadColor, ThreadNotificationLevel } from "./threadPreferences.ts";
+import { RepoCapBypass } from "./repoCap.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import {
   OrchestrationSearchThreadsInput,
@@ -58,7 +62,13 @@ import {
   OrchestrationGetTurnDiffInput,
   OrchestrationGetTurnDiffResult,
 } from "./checkpointDiff.ts";
-import { ModelSelection } from "./modelSelection.ts";
+import {
+  AutoRoutingConstraints,
+  AutoRoutingDegradationReason,
+  ModelSelection,
+  QuotaProfileBinding,
+} from "./modelSelection.ts";
+import { ProviderOptionSelection } from "./model.ts";
 import {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
@@ -141,6 +151,27 @@ export const OrchestrationV2DelegatedFrom = Schema.Struct({
   title: Schema.String,
 });
 export type OrchestrationV2DelegatedFrom = typeof OrchestrationV2DelegatedFrom.Type;
+
+/** The chat on this server whose agent launched this one as a separate top-level chat. */
+export const OrchestrationV2LaunchedFrom = Schema.Struct({ threadId: ThreadId });
+
+/** Why the server settled a thread on its own. */
+export const ThreadAutoSettledReason = Schema.Literals([
+  "inactivity",
+  "pull_request",
+  "delivered",
+  "agent_started_complete",
+]);
+export type ThreadAutoSettledReason = typeof ThreadAutoSettledReason.Type;
+
+/** Why a thread settled: the person, its agent, or one of the automatic rules. */
+export const ThreadSettledReason = Schema.Literals([
+  "user",
+  "agent",
+  ...ThreadAutoSettledReason.literals,
+]);
+export type ThreadSettledReason = typeof ThreadSettledReason.Type;
+export type OrchestrationV2LaunchedFrom = typeof OrchestrationV2LaunchedFrom.Type;
 
 export const ReviewAssignmentHandle = Schema.String.check(
   Schema.isMaxLength(256),
@@ -376,11 +407,10 @@ export type OrchestrationV2CheckpointCapabilities =
 
 export const OrchestrationV2RuntimePolicyCapabilities = Schema.Struct({
   enforcement: Schema.Literals(["native", "client-boundary"]),
-  /**
-   * The adapter refuses every change under approvalPolicy "never" with a read-only sandbox,
-   * instead of asking or writing. Read-only guest links need it.
-   */
+  /** The adapter can enforce its read-only filesystem policy without asking for approval. */
   readOnlySandbox: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Guest turns also require isolation from external tools that could modify files. */
+  readOnlyGuestAnalysis: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2RuntimePolicyCapabilities =
   typeof OrchestrationV2RuntimePolicyCapabilities.Type;
@@ -496,9 +526,10 @@ export const OrchestrationV2AppThread = Schema.Struct({
   title: TrimmedNonEmptyString,
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
+  autoRouteOwnerRunId: Schema.optional(RunId),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
-  branch: Schema.NullOr(TrimmedNonEmptyString),
+  branch: Schema.NullOr(GitRefName),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
@@ -507,6 +538,9 @@ export const OrchestrationV2AppThread = Schema.Struct({
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
+  /** Why its launch skipped the repository cap; set at creation, never changed. */
+  repoCapBypass: Schema.optional(RepoCapBypass),
   reviewAssignment: Schema.optional(OrchestrationV2ReviewAssignment),
   lineage: OrchestrationV2AppThreadLineage,
   forkedFrom: Schema.NullOr(
@@ -529,6 +563,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   settledAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  /** Absent on threads settled before reasons were recorded. */
+  settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -539,8 +575,6 @@ export const OrchestrationV2AppThread = Schema.Struct({
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   /** When the user chose "Decide later"; a wait that starts afterwards needs them again. */
   laterAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-  /** Absent follows the `finalReviewByDefault` setting. */
-  finalReview: Schema.optional(Schema.Boolean),
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   activeOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   /** Absent on threads written before tags existed; read as empty. */
@@ -693,6 +727,8 @@ export type OrchestrationV2DelegatedCompletionTaskDeliveryState =
 export const OrchestrationV2DelegatedCompletionTaskDelivery = Schema.Struct({
   state: OrchestrationV2DelegatedCompletionTaskDeliveryState,
   observedByRunId: Schema.NullOr(RunId),
+  observedAt: Schema.optional(IsoDateTime),
+  resultFingerprint: Schema.optional(Schema.String),
 });
 export type OrchestrationV2DelegatedCompletionTaskDelivery =
   typeof OrchestrationV2DelegatedCompletionTaskDelivery.Type;
@@ -769,6 +805,8 @@ export const OrchestrationV2RestartHold = Schema.Struct({
   runningTurns: Schema.optional(Schema.Array(OrchestrationV2RestartHoldTurn)),
   /** Absent from servers that predate `t3_command_run`. */
   commands: Schema.optional(Schema.Array(OrchestrationV2RestartHoldCommand)),
+  /** True while the server is draining for an update and holding new turn/wake/schedule starts. */
+  draining: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2RestartHold = typeof OrchestrationV2RestartHold.Type;
 
@@ -798,17 +836,17 @@ export type OrchestrationV2RunDelegatedCompletionUpdated =
 export const OrchestrationV2ThreadLaunchWorkspaceStrategy = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("root"),
-    branch: Schema.optional(TrimmedNonEmptyString),
+    branch: Schema.optional(GitRefName),
   }),
   Schema.Struct({
     type: Schema.Literal("existing_worktree"),
     worktreePath: TrimmedNonEmptyString,
-    branch: Schema.optional(TrimmedNonEmptyString),
+    branch: Schema.optional(GitRefName),
   }),
   Schema.Struct({
     type: Schema.Literal("worktree"),
-    baseRef: TrimmedNonEmptyString,
-    branch: Schema.optional(TrimmedNonEmptyString),
+    baseRef: GitRefName,
+    branch: Schema.optional(GitRefName),
     startFromOrigin: Schema.optional(Schema.Boolean),
     preferredRemote: Schema.optional(TrimmedNonEmptyString),
   }),
@@ -832,16 +870,60 @@ export const ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE = "prompt_not_sent";
 /** The provider refused the turn because the account's login no longer works; signing in again clears it. */
 export const AUTHENTICATION_FAILED_FAILURE_CODE = "authentication_failed";
 
+/** The original demand a piece of work serves, shared by everything done for it. */
+export const DemandId = Schema.String.check(Schema.isPattern(/^demand:[0-9a-f]{64}$/));
+
+export const AutoRouteDecision = Schema.Struct({
+  version: Schema.Literal(1),
+  linkedBinding: Schema.optional(QuotaProfileBinding),
+  driver: ProviderDriverKind,
+  selection: ModelSelection,
+  entitlement: Schema.NullOr(Schema.String),
+  /** Private execution identity. Earlier decisions omitted it; anonymous routes explicitly store null. */
+  accountBinding: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  decidedAt: IsoDateTime,
+  workClass: Schema.Literals(["interactive", "scheduled", "delegated", "text"]),
+  requiredOptions: Schema.optional(Schema.Array(ProviderOptionSelection)),
+  reviewOfInstanceId: Schema.optional(ProviderInstanceId),
+  runtimeMode: Schema.optional(RuntimeMode),
+  routingConstraints: Schema.optional(AutoRoutingConstraints),
+  role: Schema.optional(DelegatedTaskRole),
+  pool: Schema.optional(Schema.String),
+  poolScope: Schema.optional(Schema.Literals(["account", "model", "shared"])),
+  comparisonUnavailable: Schema.optional(Schema.Literal(true)),
+  poolMinutes: Schema.optional(PositiveInt),
+  effort: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
+  onCredits: Schema.optional(Schema.Boolean),
+  protectedTurns: Schema.optional(Schema.Finite),
+  reason: Schema.Literals([
+    "only_available",
+    "ordinary_allowance",
+    "tools_available",
+    "workflow_required",
+    "independent_review",
+    "workflow_headroom",
+    "available_capacity",
+    "upcoming_reset",
+    "depletion_balance",
+    "provider_rotation",
+  ]),
+  alternative: Schema.NullOr(ProviderDriverKind),
+  resetsAt: Schema.NullOr(IsoDateTime),
+  observedAt: Schema.NullOr(IsoDateTime),
+  inventory: Schema.Literals(["measured", "partial", "unknown"]),
+});
+export type AutoRouteDecision = typeof AutoRouteDecision.Type;
+
 export const OrchestrationV2Run = Schema.Struct({
   /** The original demand for this work. Historical runs can omit it. */
-  demandId: Schema.optional(
-    Schema.NullOr(Schema.String.check(Schema.isPattern(/^demand:[0-9a-f]{64}$/))),
-  ),
+  demandId: Schema.optional(Schema.NullOr(DemandId)),
   id: RunId,
   threadId: ThreadId,
   ordinal: PositiveInt,
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
+  autoRoute: Schema.optional(AutoRouteDecision),
+  autoRouteRefusals: Schema.optional(Schema.Array(AutoRouteDecision)),
   crossProviderFailoverFrom: Schema.optional(ProviderInstanceId),
   providerThreadId: Schema.NullOr(ProviderThreadId),
   userMessageId: MessageId,
@@ -852,6 +934,8 @@ export const OrchestrationV2Run = Schema.Struct({
   queueHeld: Schema.optional(Schema.Boolean),
   /** Held by a restart, not a person: the thread's next completed run releases it. */
   queueHeldByRestart: Schema.optional(Schema.Boolean),
+  /** Held by an update drain, not a person: released when drain clears or right after restart. */
+  queueHeldByUpdateDrain: Schema.optional(Schema.Boolean),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -1158,6 +1242,8 @@ export const OrchestrationV2SubagentReview = Schema.Struct({
 export type OrchestrationV2SubagentReview = typeof OrchestrationV2SubagentReview.Type;
 
 export const OrchestrationV2Subagent = Schema.Struct({
+  workflowParticipation: Schema.optional(ProviderWorkflowParticipation),
+  workflowRole: Schema.optional(DelegatedTaskRole),
   /** Accounting owner: the parent run's demand when the task was accepted. */
   demandId: OrchestrationV2Run.fields.demandId,
   id: NodeId,
@@ -1177,10 +1263,17 @@ export const OrchestrationV2Subagent = Schema.Struct({
   title: Schema.NullOr(Schema.String),
   model: Schema.NullOr(Schema.String),
   modelSelection: Schema.optional(ModelSelection),
+  degradedReason: Schema.optional(AutoRoutingDegradationReason),
   completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   terminalResultObservation: Schema.optional(
-    Schema.Struct({ runId: RunId, at: Schema.DateTimeUtc }),
+    Schema.Struct({
+      runId: RunId,
+      at: Schema.DateTimeUtc,
+      resultFingerprint: Schema.optional(Schema.String),
+      sourceChildRunId: Schema.optional(RunId),
+      proofVersion: Schema.optional(Schema.Literal(2)),
+    }),
   ),
   review: Schema.optional(OrchestrationV2SubagentReview),
   status: Schema.Literals([
@@ -1306,6 +1399,10 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
       /** The owning provider thread's instance, populated in derived pending work. */
       providerInstanceId: Schema.optional(ProviderInstanceId),
       childThreadId: Schema.optional(ThreadId),
+      /** A delegated task running in a linked environment: where, for offline cues. */
+      remoteChild: Schema.optional(
+        Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId, label: Schema.String }),
+      ),
     }),
     Schema.Struct({ ...PendingBackgroundTaskFields, kind: Schema.Literal("command") }),
     Schema.Struct({ ...PendingBackgroundTaskFields, kind: Schema.Literal("monitor") }),
@@ -1330,6 +1427,9 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   claudeAttachmentBudget: Schema.optional(
     Schema.Struct({ bytesUsed: NonNegativeInt, pagesUsed: NonNegativeInt }),
   ),
+  claudeReadOnlyGuestShare: Schema.optional(Schema.Boolean),
+  /** The instance whose account produced thinking in this native history. */
+  claudeThinkingInstanceId: Schema.optional(ProviderInstanceId),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;
@@ -1354,6 +1454,21 @@ export const OrchestrationV2ProviderGoal = Schema.Struct({
   lastCheck: Schema.optional(Schema.String),
 });
 export type OrchestrationV2ProviderGoal = typeof OrchestrationV2ProviderGoal.Type;
+
+/** `key` hashes the inputs that legitimately change `text`; a different key means rebuild. */
+export const OrchestrationV2PinnedSystemInstructions = Schema.Struct({
+  key: Schema.String,
+  text: Schema.String,
+});
+export type OrchestrationV2PinnedSystemInstructions =
+  typeof OrchestrationV2PinnedSystemInstructions.Type;
+
+export const OrchestrationV2ProviderThreadPinnedInstructionsSet = Schema.Struct({
+  providerThreadId: ProviderThreadId,
+  ...OrchestrationV2PinnedSystemInstructions.fields,
+});
+export type OrchestrationV2ProviderThreadPinnedInstructionsSet =
+  typeof OrchestrationV2ProviderThreadPinnedInstructionsSet.Type;
 
 export const OrchestrationV2ProviderThread = Schema.Struct({
   id: ProviderThreadId,
@@ -1387,6 +1502,10 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
   goal: Schema.optional(Schema.NullOr(OrchestrationV2ProviderGoal)).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  // Hydrated from its own columns on server reads; provider-thread.updated events never carry it.
+  pinnedSystemInstructions: Schema.optional(
+    Schema.NullOr(OrchestrationV2PinnedSystemInstructions),
+  ).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   createdAt: Schema.DateTimeUtc,
   updatedAt: Schema.DateTimeUtc,
 });
@@ -1511,8 +1630,16 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   decision: Schema.optional(ProviderApprovalDecision),
   feedback: Schema.optional(Schema.String),
   answers: Schema.optional(ProviderUserInputAnswers),
+  /** An agent, not the person, gave the answers. */
+  answeredByAgent: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2RuntimeRequest = typeof OrchestrationV2RuntimeRequest.Type;
+
+/** An answered or ended request stays so when its question is asked again. */
+export const orchestrationV2RuntimeRequestUpdateApplies = (
+  current: Pick<OrchestrationV2RuntimeRequest, "status"> | undefined,
+  next: Pick<OrchestrationV2RuntimeRequest, "status">,
+): boolean => current === undefined || current.status === "pending" || next.status !== "pending";
 
 const SubagentNotificationSource = Schema.Struct({
   kind: Schema.Literal("subagent"),
@@ -1795,6 +1922,8 @@ const OrchestrationV2TurnItemBaseFields = {
   toolSurface: Schema.optional(ToolActivitySurface),
   toolIcon: Schema.optional(ToolActivityIcon),
   toolSource: Schema.optional(ToolActivitySource),
+  /** Provider model step that emitted this tool call; calls issued in parallel share it. */
+  providerStepId: Schema.optional(TrimmedNonEmptyString),
   id: TurnItemId,
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
@@ -1963,6 +2092,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     oldStr: Schema.optional(Schema.String),
     newStr: Schema.optional(Schema.String),
     changes: Schema.optional(Schema.Array(OrchestrationV2FileChangeDetail)),
+    /** Rows of diffStr's first-hunk preview, sent even when diffStr is withheld so an expanding row reserves them. */
+    diffPreviewRows: Schema.optional(NonNegativeInt),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -2272,6 +2403,11 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("provider-thread.pinned-instructions-set"),
+    payload: OrchestrationV2ProviderThreadPinnedInstructionsSet,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
     type: Schema.Literal("provider-turn.updated"),
     payload: OrchestrationV2ProviderTurn,
   }),
@@ -2396,9 +2532,10 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   title: Schema.String,
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
+  autoRouteOwnerRunId: Schema.optional(RunId),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
-  branch: Schema.NullOr(TrimmedNonEmptyString),
+  branch: Schema.NullOr(GitRefName),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
@@ -2409,6 +2546,9 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
+  /** The scheduled task whose prompt opened this chat; absent for a chat a person or another chat started. */
+  scheduledTaskId: Schema.optional(ScheduledTaskId),
   latestRunId: Schema.NullOr(RunId),
   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2434,7 +2574,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   pendingRuntimeRequest: Schema.NullOr(OrchestrationV2PendingRuntimeRequestSummary),
   /** Guest messages waiting for the owner to send or dismiss. Absent from older servers. */
   pendingGuestMessageCount: Schema.optional(NonNegativeInt),
-  /** Set only while a read-only guest link keeps the thread from changing the environment. */
+  /** The share or the last executed run restricts the thread's provider tools. */
   readOnlyGuestShare: Schema.optional(Schema.Literal(true)),
   latestVisibleMessage: Schema.NullOr(OrchestrationV2LatestVisibleMessageSummary),
   latestUserMessageAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -2455,6 +2595,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   archivedAt: Schema.NullOr(Schema.DateTimeUtc),
   settledOverride: Schema.NullOr(Schema.Literals(["settled", "active"])),
   settledAt: Schema.NullOr(Schema.DateTimeUtc),
+  settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2463,8 +2604,6 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   /** When the user chose "Decide later"; a wait that starts afterwards needs them again. */
   laterAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-  /** Absent follows the `finalReviewByDefault` setting. */
-  finalReview: Schema.optional(Schema.Boolean),
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   activeOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   /** Absent on threads written before tags existed; read as empty. */
@@ -2703,7 +2842,13 @@ export type OrchestrationV2ExecutionNodeJson = typeof OrchestrationV2ExecutionNo
 export const OrchestrationV2SubagentJson = OrchestrationV2Subagent.mapFields((fields) => ({
   ...fields,
   terminalResultObservation: Schema.optional(
-    Schema.Struct({ runId: RunId, at: Schema.DateTimeUtcFromString }),
+    Schema.Struct({
+      runId: RunId,
+      at: Schema.DateTimeUtcFromString,
+      resultFingerprint: Schema.optional(Schema.String),
+      sourceChildRunId: Schema.optional(RunId),
+      proofVersion: Schema.optional(Schema.Literal(2)),
+    }),
   ),
   startedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   completedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
@@ -2876,6 +3021,8 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     oldStr: Schema.optional(Schema.String),
     newStr: Schema.optional(Schema.String),
     changes: Schema.optional(Schema.Array(OrchestrationV2FileChangeDetail)),
+    /** Rows of diffStr's first-hunk preview, sent even when diffStr is withheld so an expanding row reserves them. */
+    diffPreviewRows: Schema.optional(NonNegativeInt),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
@@ -3239,6 +3386,11 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("provider-thread.pinned-instructions-set"),
+    payload: OrchestrationV2ProviderThreadPinnedInstructionsSet,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("provider-turn.updated"),
     payload: OrchestrationV2ProviderTurnJson,
   }),
@@ -3317,13 +3469,18 @@ export const OrchestrationV2Command = Schema.Union([
     modelSelection: ModelSelection,
     runtimeMode: RuntimeMode,
     interactionMode: ProviderInteractionMode,
-    branch: Schema.NullOr(TrimmedNonEmptyString),
+    branch: Schema.NullOr(GitRefName),
     worktreePath: Schema.NullOr(TrimmedNonEmptyString),
     folder: Schema.optional(ThreadFolder),
+    tags: Schema.optional(Schema.Array(ThreadTag)),
     /** Only the server sets this; a client's thread.create never carries one. */
     linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
     /** Only the server sets this, with `linkOrigin`, for a linked environment's delegated task. */
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+    /** Only the server sets this, for a chat another chat's agent launched. */
+    launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
+    /** Only the server sets this, when its admission let the launch past the repository cap. */
+    repoCapBypass: Schema.optional(RepoCapBypass),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({
@@ -3370,6 +3527,8 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     settledAt: Schema.optional(Schema.DateTimeUtc),
+    /** Absent from clients, where the person settles; the server names its own settles. */
+    settledReason: Schema.optional(Schema.Literals(["user", "agent"])),
   }),
   /** Rejects changes since snapshotAt or any explicit settled override to preserve user actions. */
   Schema.Struct({
@@ -3380,6 +3539,8 @@ export const OrchestrationV2Command = Schema.Union([
     settledAt: Schema.optional(Schema.DateTimeUtc),
     /** A delegated child's settle also rejects once its parent's latest task holds another result. */
     parentResultKey: Schema.optional(Schema.String),
+    /** `agent_started_complete` also rejects once the chat an agent started no longer finished cleanly. */
+    settledReason: ThreadAutoSettledReason,
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unsettle"),
@@ -3501,16 +3662,15 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     title: Schema.optional(TrimmedNonEmptyString),
     regenerateTitle: Schema.optional(Schema.Boolean),
-    branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+    branch: Schema.optional(Schema.NullOr(GitRefName)),
     worktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     expectedWorktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-    expectedBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+    expectedBranch: Schema.optional(Schema.NullOr(GitRefName)),
     /** Reject unless no message or run has landed on this thread. */
     expectedEmpty: Schema.optional(Schema.Boolean),
     limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecoveryUpdate)),
     /** Link (object) or unlink (null) a pull request; absent leaves it unchanged. */
     linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
-    finalReview: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.pull-request.link"),
@@ -3557,7 +3717,7 @@ export const OrchestrationV2Command = Schema.Union([
     snapshotSequence: NonNegativeInt,
     expected: Schema.Struct({
       workspaceRoot: TrimmedNonEmptyString,
-      branch: Schema.NullOr(TrimmedNonEmptyString),
+      branch: Schema.NullOr(GitRefName),
       worktreePath: Schema.NullOr(TrimmedNonEmptyString),
       linkedPullRequest: Schema.NullOr(ThreadLinkedPullRequest),
       branchPullRequest: Schema.NullOr(ThreadLinkedPullRequest),
@@ -3779,6 +3939,8 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.request"),
+    workflowParticipation: Schema.optional(ProviderWorkflowParticipation),
+    role: Schema.optional(DelegatedTaskRole),
     ...OrchestrationV2CreationFields,
     commandId: CommandId,
     parentThreadId: ThreadId,
@@ -3796,6 +3958,7 @@ export const OrchestrationV2Command = Schema.Union([
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
     // A review task: the parent counts its review rounds and refuses one past the limit.
     review: Schema.optional(OrchestrationV2DelegatedReviewRequest),
+    tags: Schema.optional(Schema.Array(ThreadTag)),
     createdAt: Schema.optional(Schema.DateTimeUtc),
   }),
   Schema.Struct({
@@ -3811,6 +3974,8 @@ export const OrchestrationV2Command = Schema.Union([
     parentThreadId: ThreadId,
     taskId: NodeId,
     observedByRunId: Schema.NullOr(RunId),
+    providerInstanceId: Schema.optional(ProviderInstanceId),
+    resultFingerprint: Schema.optional(Schema.String),
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.completion-delivery.dispose"),
@@ -3833,12 +3998,34 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     modelSelection: ModelSelection,
+    /** Continue queued messages that used this pick when the person switched away from it. */
+    continueQueuedFrom: Schema.optional(ModelSelection),
   }),
 ]);
 export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("delegated_task.completion-delivery.observe"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    taskId: NodeId,
+    observedByRunId: RunId,
+    observedByAttemptId: Schema.NullOr(RunAttemptId),
+    providerInstanceId: ProviderInstanceId,
+    resultFingerprint: Schema.String,
+    source: Schema.Literals(["implicit", "explicit"]),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("delegated_task.completion-delivery.observe-disposed"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    taskId: NodeId,
+    observedByRunId: RunId,
+    providerInstanceId: ProviderInstanceId,
+    resultFingerprint: Schema.String,
+  }),
   // Guest share commands the server issues after checking T3 Connect and the guest token.
   Schema.Struct({
     type: Schema.Literal("thread.guest-share.open"),
@@ -3913,6 +4100,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
    */
   Schema.Struct({
     type: Schema.Literal("delegated_task.remote.request"),
+    workflowParticipation: Schema.optional(ProviderWorkflowParticipation),
+    role: Schema.optional(DelegatedTaskRole),
     commandId: CommandId,
     parentThreadId: ThreadId,
     parentRunId: RunId,
@@ -3964,16 +4153,16 @@ const OrchestrationV2InternalCommand = Schema.Union([
     stopKey: Schema.optional(Schema.String),
   }),
   /**
-   * Records the run there that carries a remote task, once its launch returned it. The task is
-   * recorded before the launch, so this is the only way its follower learns which run is its
-   * own. A task that has its result, or already names a run, keeps it.
+   * Records the destination's selected model and the run carrying a remote task when known.
+   * The task is recorded before launch. A task that has its result or already names a run keeps it.
    */
   Schema.Struct({
     type: Schema.Literal("delegated_task.remote.attach-run"),
     commandId: CommandId,
     parentThreadId: ThreadId,
     taskId: NodeId,
-    runId: RunId,
+    runId: Schema.optional(RunId),
+    modelSelection: Schema.optional(ModelSelection),
   }),
   /**
    * Records a `t3_command_run` command on the thread that runs it: the task, its node and its
@@ -4154,16 +4343,47 @@ type LaunchCommand =
       readonly sendToProjectId?: ProjectId;
       readonly demandId?: string | null;
       readonly demandSourceRunId?: RunId;
+      readonly expectedHeldAttemptId?: RunAttemptId;
     })
   | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
+type QueuedRunEditCommand = Extract<OrchestrationV2Command, { readonly type: "queued-run.edit" }>;
+type RuntimeRequestRespondCommand = Extract<
+  OrchestrationV2Command,
+  { readonly type: "runtime-request.respond" }
+>;
 export type OrchestrationV2ServerCommand =
-  | Exclude<OrchestrationV2Command, LaunchCommand>
+  | Exclude<
+      OrchestrationV2Command,
+      LaunchCommand | QueuedRunEditCommand | RuntimeRequestRespondCommand
+    >
+  | (QueuedRunEditCommand & {
+      /** Server-only: who wrote the new words, which the message then records as its own. */
+      readonly editedBy?: {
+        readonly createdBy: OrchestrationV2Actor;
+        readonly creationSource: OrchestrationV2CreationSource;
+      };
+    })
+  | (RuntimeRequestRespondCommand & {
+      /** Server-only: an agent, not the person, answered. */
+      readonly answeredByAgent?: true;
+    })
   | (LaunchCommand & {
       readonly crossProviderFailoverFrom?: ProviderInstanceId;
+      /** A thread that already ran moved to another provider because every account of its own was out of usage. */
+      readonly usageLimitMove?: {
+        readonly expectedSourceSelection: ModelSelection;
+        readonly from: ProviderInstanceId;
+        readonly notice: string;
+      };
       readonly requestedModelSelection?: ModelSelection;
+      readonly autoRoute?: AutoRouteDecision;
       readonly launchAlreadyRouted?: true;
       /** Server-only: the delegate tool validated it, so a client cannot start a restricted child. */
       readonly reviewAssignment?: OrchestrationV2ReviewAssignment;
+      /** Server-only: why the delegated task's admission let it past the repository cap. */
+      readonly repoCapBypass?: RepoCapBypass;
+      readonly routingConstraints?: AutoRoutingConstraints;
+      readonly degradedReason?: AutoRoutingDegradationReason;
     })
   | OrchestrationV2InternalCommand;
 

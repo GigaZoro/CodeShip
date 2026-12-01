@@ -1,3 +1,4 @@
+import { SettingScope, supportsCapabilities } from "../settings/SettingScope";
 import { ThreadPageTokenSettings } from "./ThreadPageTokenSettings";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -26,6 +27,8 @@ import {
   DEFAULT_UNIFIED_SETTINGS,
   MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
+  MAX_STALLED_THREAD_AFTER_MINUTES,
+  MIN_STALLED_THREAD_AFTER_MINUTES,
   type ResponseStreamingMode,
   type QuitConfirmationMode,
   offersSidebarMachineGrouping,
@@ -53,15 +56,16 @@ import { isElectron } from "../../env";
 import { buildHostedChannelSelectionUrl, type HostedAppChannel } from "../../hostedPairing";
 import {
   readAppearanceModePreference,
+  readAppearanceSchedule,
   readThemeHalves,
   readThemePreference,
   useTheme,
 } from "../../hooks/useTheme";
+import { DEFAULT_APPEARANCE_SCHEDULE, type AppearanceSchedule } from "../../themePalette";
 import {
   useScopedSettings,
   useRunScopedSettingsPlan,
   useScopedSettingsMixed,
-  useSharedScopeNotice,
   useUpdateScopedSettings,
 } from "./useScopedSettings";
 import {
@@ -69,11 +73,7 @@ import {
   mergeEnvironmentSettings,
   useClientSettings,
 } from "../../hooks/useSettings";
-import {
-  EveryMachineSettingsScope,
-  useOptionalSettingsScope,
-  useSettingsScope,
-} from "./SettingsScopeContext";
+import { useSettingsScope } from "./SettingsScopeContext";
 import {
   planPerEnvironmentSettingsPatch,
   planScopedSettingsClear,
@@ -141,9 +141,15 @@ import { awaitsTrackSwitch, channelSwitchLabel } from "../sidebar/updateEverythi
 import { isHostedByThisApp } from "../sidebar/useUpdateEverything";
 import { SafeUpdateDialog, useThisAppRunningThreads } from "../sidebar/SafeUpdateDialog";
 import { installLocalUpdate, installLocalUpdateWhenIdle } from "../sidebar/SidebarUpdatePill";
-import { usePendingLocalInstall, usePendingLocalInstallWork } from "../sidebar/localInstallWait";
+import {
+  usePendingLocalInstall,
+  usePendingLocalInstallTurns,
+  usePendingLocalInstallWork,
+} from "../sidebar/localInstallWait";
 import { PendingLocalInstallDialog } from "../sidebar/PendingLocalInstallDialog";
 import { restartHoldTooltip, waitingOnWorkLabel } from "../restartHold.logic";
+
+const UNMERGED_WORK = ["vcsUnmergedWork"] as const;
 
 const RESPONSE_STREAMING_MODE_LABELS: Record<ResponseStreamingMode, Message> = {
   turn: msg("Wait for the full response"),
@@ -177,6 +183,7 @@ function AboutVersionSection() {
   const [isShowingPendingInstall, setIsShowingPendingInstall] = useState(false);
   const pendingInstall = usePendingLocalInstall();
   const pendingWork = usePendingLocalInstallWork();
+  const pendingTurns = usePendingLocalInstallTurns();
   const thisAppThreads = useThisAppRunningThreads(
     resolveDesktopUpdatePendingAction(updateState) === "install",
   );
@@ -295,7 +302,7 @@ function AboutVersionSection() {
   const showUpdateButton = pendingAction !== "none" || isDownloading;
   const buttonTooltip =
     pendingInstall !== null
-      ? restartHoldTooltip(pendingWork)
+      ? restartHoldTooltip(pendingWork, pendingTurns)
       : updateState
         ? getDesktopUpdateButtonTooltip(updateState)
         : null;
@@ -304,7 +311,7 @@ function AboutVersionSection() {
     updateState?.status === "checking" || isDesktopUpdateButtonDisabled(updateState);
   const buttonLabel =
     pendingInstall !== null
-      ? waitingOnWorkLabel(pendingWork.length)
+      ? waitingOnWorkLabel(pendingWork.length, pendingTurns.length)
       : isDownloading
         ? t("Downloading…")
         : pendingAction === "install"
@@ -468,12 +475,21 @@ function AboutVersionSection() {
   );
 }
 
+function isDefaultAppearanceSchedule(schedule: AppearanceSchedule): boolean {
+  return (
+    schedule.dayStart === DEFAULT_APPEARANCE_SCHEDULE.dayStart &&
+    schedule.nightStart === DEFAULT_APPEARANCE_SCHEDULE.nightStart
+  );
+}
+
 /** Restores one page's settings, or every page's when `page` is null, on every machine in scope. */
 export function useSettingsRestore(page: string | null, onRestored?: () => void) {
   const {
     theme,
     setTheme,
     setAppearanceMode,
+    appearanceSchedule,
+    setAppearanceSchedule,
     followSystem,
     setFollowSystem,
     setThemeHalf,
@@ -511,13 +527,16 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
         page,
       );
   const includesTheme = page === null || page === "/settings/appearance";
+  const scheduleChanged = !isDefaultAppearanceSchedule(appearanceSchedule);
   const themeChanged =
-    includesTheme && (theme !== "system" || !followSystem || themeHalves !== null);
+    includesTheme &&
+    (theme !== "system" || !followSystem || themeHalves !== null || scheduleChanged);
 
   const changedSettingLabels = [
     ...(includesTheme && theme !== "system" ? [t("Theme")] : []),
     ...(includesTheme && !followSystem ? [t("Follow system")] : []),
     ...(includesTheme && themeHalves !== null ? [t("Theme mix")] : []),
+    ...(includesTheme && scheduleChanged ? [t("Day and night times")] : []),
     ...(projectPlan ? projectPlan.labels : (machinePlan?.labels ?? [])),
   ];
 
@@ -575,6 +594,8 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
       const needsThemeReset = previousTheme !== "system";
       const needsMixReset = liveHalves !== null;
       const needsFollowSystemReset = previousAppearanceMode !== "system";
+      const previousSchedule = readAppearanceSchedule();
+      const needsScheduleReset = !isDefaultAppearanceSchedule(previousSchedule);
       const notifyThemeRestoreFailure = () => {
         toastManager.add(
           stackedThreadToast({
@@ -605,9 +626,16 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
         notifyThemeRestoreFailure();
         return;
       }
-      if (needsThemeReset || needsMixReset || needsFollowSystemReset) {
+      if (needsScheduleReset && !setAppearanceSchedule(DEFAULT_APPEARANCE_SCHEDULE)) {
+        rollbackThemeState();
+        if (needsFollowSystemReset) setAppearanceMode(previousAppearanceMode);
+        notifyThemeRestoreFailure();
+        return;
+      }
+      if (needsThemeReset || needsMixReset || needsFollowSystemReset || needsScheduleReset) {
         undoTheme = () => {
           rollbackThemeState();
+          if (needsScheduleReset) setAppearanceSchedule(previousSchedule);
           if (needsFollowSystemReset) setAppearanceMode(previousAppearanceMode);
         };
       }
@@ -644,12 +672,20 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
 
 const AUTO_SETTLE_DEFAULT_DAYS = DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays ?? 3;
 
-function AutoSettleDaysInput({
+const STALLED_THREAD_DEFAULT_MINUTES = DEFAULT_UNIFIED_SETTINGS.stalledThreadAfterMinutes ?? 10;
+
+function WholeNumberInput({
   value,
+  min,
+  max,
+  label,
   onCommit,
 }: {
   value: number;
-  onCommit: (days: number) => void;
+  min: number;
+  max: number;
+  label: string;
+  onCommit: (value: number) => void;
 }) {
   const [draft, setDraft] = useState(String(value));
   const [draftSource, setDraftSource] = useState(value);
@@ -662,23 +698,19 @@ function AutoSettleDaysInput({
     <Input
       size="sm"
       type="number"
-      min={MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS}
-      max={MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS}
+      min={min}
+      max={max}
       className="w-full sm:w-24"
       value={draft}
       onChange={(event) => {
         setDraft(event.target.value);
         const parsed = Number(event.target.value);
-        if (
-          Number.isInteger(parsed) &&
-          parsed >= MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS &&
-          parsed <= MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS
-        ) {
+        if (Number.isInteger(parsed) && parsed >= min && parsed <= max) {
           onCommit(parsed);
         }
       }}
       onBlur={() => setDraft(String(value))}
-      aria-label={t("Days of inactivity before auto-settle")}
+      aria-label={label}
     />
   );
 }
@@ -699,9 +731,9 @@ export function GeneralSettingsPanel() {
       </SettingsSection>
 
       <SettingsSection id="sidebar" title={t("Sidebar")}>
-        <EveryMachineSettingsScope>
+        <SettingScope setting="scheduled-task-default-placement">
           <ScheduledTaskPlacementRow />
-        </EveryMachineSettingsScope>
+        </SettingScope>
         <SettingsRow
           {...searchableSetting("sidebar-grouping")}
           description={t(
@@ -820,6 +852,33 @@ export function GeneralSettingsPanel() {
                 updateSettings({ sidebarWorkingShelfEnabled: Boolean(checked) })
               }
               aria-label={t("Working section")}
+            />
+          }
+        />
+        <SettingsRow
+          {...searchableSetting("nest-child-chats")}
+          description={t(
+            "List forks and launched chats under the chat they came from. Children start folded.",
+          )}
+          resetAction={
+            settings.sidebarNestChildChats !== DEFAULT_UNIFIED_SETTINGS.sidebarNestChildChats ? (
+              <SettingResetButton
+                label={t("child chat nesting")}
+                onClick={() =>
+                  updateSettings({
+                    sidebarNestChildChats: DEFAULT_UNIFIED_SETTINGS.sidebarNestChildChats,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.sidebarNestChildChats}
+              onCheckedChange={(checked) =>
+                updateSettings({ sidebarNestChildChats: Boolean(checked) })
+              }
+              aria-label={t("Nest child chats")}
             />
           }
         />
@@ -1150,50 +1209,56 @@ export function ChatSettingsPanel() {
             />
           }
         />
-        <SettingsRow
-          {...searchableSetting("skill-availability")}
-          serverScoped
-          settingKeys={["skillAvailability"]}
-          description={t(
-            "Share skills from enabled providers on this environment. Skills requiring tools the selected model cannot use may not work.",
+        <SettingScope setting="skill-availability">
+          {({ settings, updateSettings }) => (
+            <SettingsRow
+              {...searchableSetting("skill-availability")}
+              serverScoped
+              settingKeys={["skillAvailability"]}
+              description={t(
+                "Share skills from enabled providers on this environment. Skills requiring tools the selected model cannot use may not work.",
+              )}
+              resetAction={
+                settings.skillAvailability !== DEFAULT_UNIFIED_SETTINGS.skillAvailability ? (
+                  <SettingResetButton
+                    label={t("skill availability")}
+                    onClick={() =>
+                      updateSettings({
+                        skillAvailability: DEFAULT_UNIFIED_SETTINGS.skillAvailability,
+                      })
+                    }
+                  />
+                ) : null
+              }
+              control={
+                <Select
+                  value={settings.skillAvailability}
+                  onValueChange={(value) => {
+                    if (value === "provider" || value === "shared") {
+                      updateSettings({ skillAvailability: value });
+                    }
+                  }}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    className="w-full sm:w-48"
+                    aria-label={t("Skill availability")}
+                  >
+                    <SelectValue>
+                      {settings.skillAvailability === "shared"
+                        ? t("Shared across models")
+                        : t("By provider")}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup align="end" alignItemWithTrigger={false}>
+                    <SelectItem value="provider">{t("By provider")}</SelectItem>
+                    <SelectItem value="shared">{t("Shared across models")}</SelectItem>
+                  </SelectPopup>
+                </Select>
+              }
+            />
           )}
-          resetAction={
-            settings.skillAvailability !== DEFAULT_UNIFIED_SETTINGS.skillAvailability ? (
-              <SettingResetButton
-                label={t("skill availability")}
-                onClick={() =>
-                  updateSettings({ skillAvailability: DEFAULT_UNIFIED_SETTINGS.skillAvailability })
-                }
-              />
-            ) : null
-          }
-          control={
-            <Select
-              value={settings.skillAvailability}
-              onValueChange={(value) => {
-                if (value === "provider" || value === "shared") {
-                  updateSettings({ skillAvailability: value });
-                }
-              }}
-            >
-              <SelectTrigger
-                size="sm"
-                className="w-full sm:w-48"
-                aria-label={t("Skill availability")}
-              >
-                <SelectValue>
-                  {settings.skillAvailability === "shared"
-                    ? t("Shared across models")
-                    : t("By provider")}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectPopup align="end" alignItemWithTrigger={false}>
-                <SelectItem value="provider">{t("By provider")}</SelectItem>
-                <SelectItem value="shared">{t("Shared across models")}</SelectItem>
-              </SelectPopup>
-            </Select>
-          }
-        />
+        </SettingScope>
         <AdvancedSettings targetIds={[searchableSetting("skills-in-slash-menu").id]}>
           <SettingsRow
             {...searchableSetting("skills-in-slash-menu")}
@@ -1544,9 +1609,12 @@ function DiffsSettingsSections() {
   );
 }
 
-/** The Providers panel can render without a settings scope, as its tests do; this row needs one. */
 function CompactIdleThreadsRow() {
-  return useOptionalSettingsScope() === null ? null : <ScopedCompactIdleThreadsRow />;
+  return (
+    <SettingScope setting="compact-idle-threads">
+      <ScopedCompactIdleThreadsRow />
+    </SettingScope>
+  );
 }
 
 function ScopedCompactIdleThreadsRow() {
@@ -1614,22 +1682,15 @@ function ScopedCompactIdleThreadsRow() {
   );
 }
 
-/** General has no scope picker, so this server setting always writes to every machine. */
 function ScheduledTaskPlacementRow() {
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
-  const sharedNotice = useSharedScopeNotice();
   return (
     <SettingsRow
       {...searchableSetting("scheduled-task-default-placement")}
       serverScoped
       settingKeys={["scheduledTaskDefaultPlacement"]}
-      description={[
-        t(
-          "Where new scheduled tasks appear on every machine. Change a task's place from its menu.",
-        ),
-        ...(sharedNotice ? [sharedNotice] : []),
-      ].join(" ")}
+      description={t("Where new scheduled tasks appear. Change a task's place from its menu.")}
       resetAction={
         settings.scheduledTaskDefaultPlacement !==
         DEFAULT_UNIFIED_SETTINGS.scheduledTaskDefaultPlacement ? (
@@ -1688,19 +1749,9 @@ function ScheduledTaskPlacementSelect() {
 }
 
 export function ThreadsSettingsPanel() {
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
   const { connectedEnvironments, scope } = useSettingsScope();
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
   const hasServerTargets = connectedEnvironments.length > 0;
-  const mixedResponseStreamingMode = useScopedSettingsMixed(["responseStreamingMode"]);
-  const supportsAutoSettlementScope = connectedEnvironments.every(
-    (target) => target.serverConfig?.environment.capabilities.threadAutoSettlementScope === true,
-  );
-  // Servers that check worktrees for unmerged work are the ones that read this setting.
-  const supportsUnmergedWorkPullRequests = connectedEnvironments.every(
-    (target) => target.serverConfig?.environment.capabilities.vcsUnmergedWork === true,
-  );
 
   return (
     <SettingsPageContainer>
@@ -1714,277 +1765,383 @@ export function ThreadsSettingsPanel() {
       <SettingsSection id="recovery" title={t("Recovery")}>
         <UsageLimitRecoverySettings />
         <UsageResetRedeemerSettings />
-        <SettingsRow
-          {...searchableSetting("retry-threads-after-network-errors")}
-          serverScoped
-          settingKeys={["retryThreadsAfterNetworkErrors"]}
-          description={t(
-            "Automatically resume threads stopped by a lost internet connection once the connection is back.",
-          )}
-          control={
-            <ScopedSwitch
+        <SettingScope setting="retry-threads-after-network-errors">
+          {({ settings, updateSettings }) => (
+            <SettingsRow
+              {...searchableSetting("retry-threads-after-network-errors")}
+              serverScoped
               settingKeys={["retryThreadsAfterNetworkErrors"]}
-              checked={settings.retryThreadsAfterNetworkErrors}
-              onCheckedChange={(checked) =>
-                updateSettings({ retryThreadsAfterNetworkErrors: Boolean(checked) })
+              description={t(
+                "Automatically resume threads stopped by a lost internet connection once the connection is back.",
+              )}
+              control={
+                <ScopedSwitch
+                  settingKeys={["retryThreadsAfterNetworkErrors"]}
+                  checked={settings.retryThreadsAfterNetworkErrors}
+                  onCheckedChange={(checked) =>
+                    updateSettings({ retryThreadsAfterNetworkErrors: Boolean(checked) })
+                  }
+                  aria-label={t("Retry threads after network errors")}
+                />
               }
-              aria-label={t("Retry threads after network errors")}
             />
-          }
-        />
-        <SettingsRow
-          {...searchableSetting("continue-threads-after-server-update")}
-          serverScoped
-          settingKeys={["continueThreadsAfterServerUpdate"]}
-          description={t(
-            "Automatically resume interrupted threads after an update, crash, or machine restart on the selected environments.",
           )}
-          status={
-            !hasServerTargets
-              ? t("All selected connected environments must support restart continuation.")
-              : undefined
-          }
-          resetAction={
-            hasServerTargets &&
-            settings.continueThreadsAfterServerUpdate !==
-              DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate ? (
-              <SettingResetButton
-                label={t("continue threads after restarts")}
-                onClick={() =>
-                  updateSettings({
-                    continueThreadsAfterServerUpdate:
-                      DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate,
-                  })
-                }
-              />
-            ) : null
-          }
-          control={
-            <ScopedSwitch
+        </SettingScope>
+        <SettingScope setting="continue-threads-after-server-update">
+          {({ settings, updateSettings, connectedEnvironments }) => (
+            <SettingsRow
+              {...searchableSetting("continue-threads-after-server-update")}
+              serverScoped
               settingKeys={["continueThreadsAfterServerUpdate"]}
-              checked={settings.continueThreadsAfterServerUpdate}
-              disabled={!hasServerTargets}
-              onCheckedChange={(checked) =>
-                updateSettings({ continueThreadsAfterServerUpdate: Boolean(checked) })
+              description={t(
+                "Automatically resume interrupted threads after an update, crash, or machine restart on the selected environments.",
+              )}
+              status={
+                connectedEnvironments.length === 0
+                  ? t("All selected connected environments must support restart continuation.")
+                  : undefined
               }
-              aria-label={t("Continue threads after restarts")}
+              resetAction={
+                connectedEnvironments.length > 0 &&
+                settings.continueThreadsAfterServerUpdate !==
+                  DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate ? (
+                  <SettingResetButton
+                    label={t("continue threads after restarts")}
+                    onClick={() =>
+                      updateSettings({
+                        continueThreadsAfterServerUpdate:
+                          DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate,
+                      })
+                    }
+                  />
+                ) : null
+              }
+              control={
+                <ScopedSwitch
+                  settingKeys={["continueThreadsAfterServerUpdate"]}
+                  checked={settings.continueThreadsAfterServerUpdate}
+                  disabled={connectedEnvironments.length === 0}
+                  onCheckedChange={(checked) =>
+                    updateSettings({ continueThreadsAfterServerUpdate: Boolean(checked) })
+                  }
+                  aria-label={t("Continue threads after restarts")}
+                />
+              }
             />
-          }
-        />
+          )}
+        </SettingScope>
       </SettingsSection>
 
       {hasServerTargets ? (
         <SettingsSection id="auto-settle" title={t("Auto-settle")}>
-          <SettingsRow
-            serverScoped
-            settingKeys={["sidebarAutoSettleScheduledThreads"]}
-            {...searchableSetting("auto-settle-scheduled-threads")}
-            description={t(
-              "Settle threads started by a scheduled task when they finish and have no pending work.",
-            )}
-            resetAction={
-              settings.sidebarAutoSettleScheduledThreads !==
-              DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleScheduledThreads ? (
-                <SettingResetButton
-                  label={t("Auto-settle completed scheduled threads")}
-                  onClick={() =>
-                    updateSettings({
-                      sidebarAutoSettleScheduledThreads:
-                        DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleScheduledThreads,
-                    })
-                  }
-                />
-              ) : null
-            }
-            control={
-              <ScopedSwitch
+          <SettingScope setting="auto-settle-scheduled-threads">
+            {({ settings, updateSettings }) => (
+              <SettingsRow
+                serverScoped
                 settingKeys={["sidebarAutoSettleScheduledThreads"]}
-                checked={settings.sidebarAutoSettleScheduledThreads}
-                onCheckedChange={(checked) =>
-                  updateSettings({ sidebarAutoSettleScheduledThreads: Boolean(checked) })
+                {...searchableSetting("auto-settle-scheduled-threads")}
+                description={t(
+                  "Settle threads a scheduled task or another chat started once they finish cleanly with nothing pending. Writing in one keeps it active.",
+                )}
+                resetAction={
+                  settings.sidebarAutoSettleScheduledThreads !==
+                  DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleScheduledThreads ? (
+                    <SettingResetButton
+                      label={t("Auto-settle finished threads an agent started")}
+                      onClick={() =>
+                        updateSettings({
+                          sidebarAutoSettleScheduledThreads:
+                            DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleScheduledThreads,
+                        })
+                      }
+                    />
+                  ) : null
                 }
-                aria-label={t("Auto-settle completed scheduled threads")}
+                control={
+                  <ScopedSwitch
+                    settingKeys={["sidebarAutoSettleScheduledThreads"]}
+                    checked={settings.sidebarAutoSettleScheduledThreads}
+                    onCheckedChange={(checked) =>
+                      updateSettings({ sidebarAutoSettleScheduledThreads: Boolean(checked) })
+                    }
+                    aria-label={t("Auto-settle finished threads an agent started")}
+                  />
+                }
               />
-            }
-          />
-          <SettingsRow
-            serverScoped
-            settingKeys={["sidebarAutoSettleOnMerge"]}
-            {...searchableSetting("auto-settle-merged-threads")}
-            description={t(
-              "Settle a thread when its pull request merges. Closed pull requests still settle automatically.",
             )}
-            resetAction={
-              settings.sidebarAutoSettleOnMerge !==
-              DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge ? (
-                <SettingResetButton
-                  label={t("auto-settle on merge")}
-                  onClick={() =>
-                    updateSettings({
-                      sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
-                    })
-                  }
-                />
-              ) : null
-            }
-            control={
-              <ScopedSwitch
+          </SettingScope>
+          <SettingScope setting="auto-settle-merged-threads">
+            {({ settings, updateSettings }) => (
+              <SettingsRow
+                serverScoped
                 settingKeys={["sidebarAutoSettleOnMerge"]}
-                checked={settings.sidebarAutoSettleOnMerge}
-                onCheckedChange={(checked) =>
-                  updateSettings({ sidebarAutoSettleOnMerge: Boolean(checked) })
+                {...searchableSetting("auto-settle-merged-threads")}
+                description={t(
+                  "Settle a thread when its pull request merges. Closed pull requests still settle automatically.",
+                )}
+                resetAction={
+                  settings.sidebarAutoSettleOnMerge !==
+                  DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge ? (
+                    <SettingResetButton
+                      label={t("auto-settle on merge")}
+                      onClick={() =>
+                        updateSettings({
+                          sidebarAutoSettleOnMerge:
+                            DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
+                        })
+                      }
+                    />
+                  ) : null
                 }
-                aria-label={t("Auto-settle merged threads")}
+                control={
+                  <ScopedSwitch
+                    settingKeys={["sidebarAutoSettleOnMerge"]}
+                    checked={settings.sidebarAutoSettleOnMerge}
+                    onCheckedChange={(checked) =>
+                      updateSettings({ sidebarAutoSettleOnMerge: Boolean(checked) })
+                    }
+                    aria-label={t("Auto-settle merged threads")}
+                  />
+                }
               />
-            }
-          />
+            )}
+          </SettingScope>
 
-          <SettingsRow
-            serverScoped
-            settingKeys={["sidebarAutoSettleAfterDays"]}
-            {...searchableSetting("auto-settle-inactive-threads")}
-            description={t("Sidebar threads with no activity for this long settle automatically.")}
-            resetAction={
-              settings.sidebarAutoSettleAfterDays !==
-              DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays ? (
-                <SettingResetButton
-                  label={t("auto-settle")}
-                  onClick={() =>
-                    updateSettings({
-                      sidebarAutoSettleAfterDays:
-                        DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays,
-                    })
+          <SettingScope setting="auto-settle-inactive-threads">
+            {({ settings, updateSettings, connectedEnvironments }) => (
+              <>
+                <SettingsRow
+                  serverScoped
+                  settingKeys={["sidebarAutoSettleAfterDays"]}
+                  {...searchableSetting("auto-settle-inactive-threads")}
+                  description={t(
+                    "Sidebar threads with no activity for this long settle automatically.",
+                  )}
+                  resetAction={
+                    settings.sidebarAutoSettleAfterDays !==
+                    DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays ? (
+                      <SettingResetButton
+                        label={t("auto-settle")}
+                        onClick={() =>
+                          updateSettings({
+                            sidebarAutoSettleAfterDays:
+                              DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays,
+                          })
+                        }
+                      />
+                    ) : null
+                  }
+                  control={
+                    <ScopedSwitch
+                      settingKeys={["sidebarAutoSettleAfterDays"]}
+                      checked={settings.sidebarAutoSettleAfterDays !== null}
+                      onCheckedChange={(checked) =>
+                        updateSettings({
+                          sidebarAutoSettleAfterDays: checked ? AUTO_SETTLE_DEFAULT_DAYS : null,
+                        })
+                      }
+                      aria-label={t("Auto-settle inactive threads")}
+                    />
+                  }
+                />
+                {settings.sidebarAutoSettleAfterDays !== null ? (
+                  <SettingsRow
+                    serverScoped
+                    settingKeys={["sidebarAutoSettleAfterDays"]}
+                    title={searchableSetting("days-before-auto-settle").title}
+                    description={t("Any new activity un-settles a thread automatically.")}
+                    control={
+                      <WholeNumberInput
+                        value={settings.sidebarAutoSettleAfterDays}
+                        min={MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS}
+                        max={MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS}
+                        label={t("Days of inactivity before auto-settle")}
+                        onCommit={(days) => updateSettings({ sidebarAutoSettleAfterDays: days })}
+                      />
+                    }
+                  />
+                ) : null}
+                {settings.sidebarAutoSettleAfterDays !== null &&
+                connectedEnvironments.every(
+                  (target) =>
+                    target.serverConfig?.environment.capabilities.threadAutoSettlementScope ===
+                    true,
+                ) ? (
+                  <SettingsRow
+                    serverScoped
+                    settingKeys={["sidebarAutoSettleKeepPullRequests"]}
+                    title={t("Keep threads with a PR")}
+                    description={t(
+                      "Inactivity does not settle threads with a pull request. Merge and close still do.",
+                    )}
+                    control={
+                      <ScopedSwitch
+                        settingKeys={["sidebarAutoSettleKeepPullRequests"]}
+                        checked={settings.sidebarAutoSettleKeepPullRequests}
+                        onCheckedChange={(checked) =>
+                          updateSettings({ sidebarAutoSettleKeepPullRequests: checked })
+                        }
+                        aria-label={t("Keep threads with a PR")}
+                      />
+                    }
+                  />
+                ) : null}
+              </>
+            )}
+          </SettingScope>
+          {/* Servers that check worktrees for unmerged work are the ones that read this setting. */}
+          <SettingScope setting="auto-settle-opens-pull-requests" requires={UNMERGED_WORK}>
+            {({ settings, updateSettings, connectedEnvironments }) =>
+              connectedEnvironments.length > 0 &&
+              connectedEnvironments.every((target) =>
+                supportsCapabilities(target, UNMERGED_WORK),
+              ) ? (
+                <SettingsRow
+                  serverScoped
+                  settingKeys={["sidebarAutoSettleOpensPullRequests"]}
+                  {...searchableSetting("auto-settle-opens-pull-requests")}
+                  description={t(
+                    "Before a thread you wrote in settles on its own, commit its worktree's unmerged changes and open a pull request. A thread you never wrote in, such as a scheduled run or a subagent, stays active instead. Off keeps every such thread active.",
+                  )}
+                  control={
+                    <ScopedSwitch
+                      settingKeys={["sidebarAutoSettleOpensPullRequests"]}
+                      // Nothing settles on its own here, so there is nothing to open a PR before.
+                      disabled={
+                        settings.sidebarAutoSettleAfterDays === null &&
+                        !settings.sidebarAutoSettleOnMerge &&
+                        !settings.sidebarAutoSettleScheduledThreads
+                      }
+                      checked={settings.sidebarAutoSettleOpensPullRequests}
+                      onCheckedChange={(checked) =>
+                        updateSettings({ sidebarAutoSettleOpensPullRequests: checked })
+                      }
+                      aria-label={t("Open a PR for unmerged work")}
+                    />
                   }
                 />
               ) : null
             }
-            control={
-              <ScopedSwitch
-                settingKeys={["sidebarAutoSettleAfterDays"]}
-                checked={settings.sidebarAutoSettleAfterDays !== null}
-                onCheckedChange={(checked) =>
-                  updateSettings({
-                    sidebarAutoSettleAfterDays: checked ? AUTO_SETTLE_DEFAULT_DAYS : null,
-                  })
-                }
-                aria-label={t("Auto-settle inactive threads")}
-              />
-            }
-          />
-          {settings.sidebarAutoSettleAfterDays !== null ? (
-            <SettingsRow
-              serverScoped
-              settingKeys={["sidebarAutoSettleAfterDays"]}
-              title={searchableSetting("days-before-auto-settle").title}
-              description={t("Any new activity un-settles a thread automatically.")}
-              control={
-                <AutoSettleDaysInput
-                  value={settings.sidebarAutoSettleAfterDays}
-                  onCommit={(days) => updateSettings({ sidebarAutoSettleAfterDays: days })}
-                />
-              }
-            />
-          ) : null}
-          {settings.sidebarAutoSettleAfterDays !== null && supportsAutoSettlementScope ? (
-            <SettingsRow
-              serverScoped
-              settingKeys={["sidebarAutoSettleKeepPullRequests"]}
-              title={t("Keep threads with a PR")}
-              description={t(
-                "Inactivity does not settle threads with a pull request. Merge and close still do.",
-              )}
-              control={
-                <ScopedSwitch
-                  settingKeys={["sidebarAutoSettleKeepPullRequests"]}
-                  checked={settings.sidebarAutoSettleKeepPullRequests}
-                  onCheckedChange={(checked) =>
-                    updateSettings({ sidebarAutoSettleKeepPullRequests: checked })
-                  }
-                  aria-label={t("Keep threads with a PR")}
-                />
-              }
-            />
-          ) : null}
-          {(settings.sidebarAutoSettleAfterDays !== null ||
-            settings.sidebarAutoSettleOnMerge ||
-            settings.sidebarAutoSettleScheduledThreads) &&
-          supportsUnmergedWorkPullRequests ? (
-            <SettingsRow
-              serverScoped
-              settingKeys={["sidebarAutoSettleOpensPullRequests"]}
-              {...searchableSetting("auto-settle-opens-pull-requests")}
-              description={t(
-                "Before a thread you wrote in settles on its own, commit its worktree's unmerged changes and open a pull request. A thread you never wrote in, such as a scheduled run or a subagent, stays active instead. Off keeps every such thread active.",
-              )}
-              control={
-                <ScopedSwitch
-                  settingKeys={["sidebarAutoSettleOpensPullRequests"]}
-                  checked={settings.sidebarAutoSettleOpensPullRequests}
-                  onCheckedChange={(checked) =>
-                    updateSettings({ sidebarAutoSettleOpensPullRequests: checked })
-                  }
-                  aria-label={t("Open a PR for unmerged work")}
-                />
-              }
-            />
-          ) : null}
+          </SettingScope>
         </SettingsSection>
       ) : null}
 
       <SettingsSection id="thread-behavior" title={t("Behavior")}>
         <CompactIdleThreadsRow />
-        <SettingsRow
-          serverScoped
-          settingKeys={["responseStreamingMode"]}
-          {...searchableSetting("response-streaming")}
-          description={
-            mixedResponseStreamingMode
-              ? t("The selected targets use different streaming modes.")
-              : t(RESPONSE_STREAMING_MODE_DESCRIPTIONS[settings.responseStreamingMode])
-          }
-          resetAction={
-            settings.responseStreamingMode !== DEFAULT_UNIFIED_SETTINGS.responseStreamingMode ? (
-              <SettingResetButton
-                label={t("response streaming")}
-                onClick={() =>
-                  updateSettings({
-                    responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
-                  })
+        <SettingScope setting="stalled-threads">
+          {({ settings, updateSettings }) => (
+            <>
+              <SettingsRow
+                serverScoped
+                settingKeys={["stalledThreadAfterMinutes"]}
+                {...searchableSetting("stalled-threads")}
+                description={t(
+                  "Mark a working thread Stalled when its agent sends nothing for this long. Stalled threads you started appear in Needs you.",
+                )}
+                resetAction={
+                  settings.stalledThreadAfterMinutes !==
+                  DEFAULT_UNIFIED_SETTINGS.stalledThreadAfterMinutes ? (
+                    <SettingResetButton
+                      label={t("stalled threads")}
+                      onClick={() =>
+                        updateSettings({
+                          stalledThreadAfterMinutes:
+                            DEFAULT_UNIFIED_SETTINGS.stalledThreadAfterMinutes,
+                        })
+                      }
+                    />
+                  ) : null
+                }
+                control={
+                  <ScopedSwitch
+                    settingKeys={["stalledThreadAfterMinutes"]}
+                    checked={settings.stalledThreadAfterMinutes !== null}
+                    onCheckedChange={(checked) =>
+                      updateSettings({
+                        stalledThreadAfterMinutes: checked ? STALLED_THREAD_DEFAULT_MINUTES : null,
+                      })
+                    }
+                    aria-label={t("Mark stalled threads")}
+                  />
                 }
               />
-            ) : null
-          }
-          control={
-            <Select
-              value={mixedResponseStreamingMode ? null : settings.responseStreamingMode}
-              onValueChange={(value) => {
-                if (value === "turn" || value === "paragraph") {
-                  updateSettings({ responseStreamingMode: value });
-                }
-              }}
-            >
-              <SelectTrigger
-                size="sm"
-                className="w-full sm:w-56"
-                aria-label={t("Response streaming")}
-              >
-                <SelectValue>
-                  {(value: ResponseStreamingMode | null) =>
-                    value === null ? t("Mixed") : t(RESPONSE_STREAMING_MODE_LABELS[value])
+              {settings.stalledThreadAfterMinutes !== null ? (
+                <SettingsRow
+                  serverScoped
+                  settingKeys={["stalledThreadAfterMinutes"]}
+                  title={searchableSetting("minutes-before-stalled").title}
+                  description={t("The next event from the agent clears the Stalled state.")}
+                  control={
+                    <WholeNumberInput
+                      value={settings.stalledThreadAfterMinutes}
+                      min={MIN_STALLED_THREAD_AFTER_MINUTES}
+                      max={MAX_STALLED_THREAD_AFTER_MINUTES}
+                      label={t("Minutes without events before Stalled")}
+                      onCommit={(minutes) => updateSettings({ stalledThreadAfterMinutes: minutes })}
+                    />
                   }
-                </SelectValue>
-              </SelectTrigger>
-              <SelectPopup align="end" alignItemWithTrigger={false}>
-                <SelectItem hideIndicator value="turn">
-                  {t(RESPONSE_STREAMING_MODE_LABELS.turn)}
-                </SelectItem>
-                <SelectItem hideIndicator value="paragraph">
-                  {t(RESPONSE_STREAMING_MODE_LABELS.paragraph)}
-                </SelectItem>
-              </SelectPopup>
-            </Select>
-          }
-        />
+                />
+              ) : null}
+            </>
+          )}
+        </SettingScope>
+        <SettingScope setting="response-streaming">
+          {({ settings, updateSettings, mixed }) => (
+            <SettingsRow
+              serverScoped
+              settingKeys={["responseStreamingMode"]}
+              {...searchableSetting("response-streaming")}
+              description={
+                mixed(["responseStreamingMode"])
+                  ? t("The selected targets use different streaming modes.")
+                  : t(RESPONSE_STREAMING_MODE_DESCRIPTIONS[settings.responseStreamingMode])
+              }
+              resetAction={
+                settings.responseStreamingMode !==
+                DEFAULT_UNIFIED_SETTINGS.responseStreamingMode ? (
+                  <SettingResetButton
+                    label={t("response streaming")}
+                    onClick={() =>
+                      updateSettings({
+                        responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
+                      })
+                    }
+                  />
+                ) : null
+              }
+              control={
+                <Select
+                  value={mixed(["responseStreamingMode"]) ? null : settings.responseStreamingMode}
+                  onValueChange={(value) => {
+                    if (value === "turn" || value === "paragraph") {
+                      updateSettings({ responseStreamingMode: value });
+                    }
+                  }}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    className="w-full sm:w-56"
+                    aria-label={t("Response streaming")}
+                  >
+                    <SelectValue>
+                      {(value: ResponseStreamingMode | null) =>
+                        value === null ? t("Mixed") : t(RESPONSE_STREAMING_MODE_LABELS[value])
+                      }
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup align="end" alignItemWithTrigger={false}>
+                    <SelectItem hideIndicator value="turn">
+                      {t(RESPONSE_STREAMING_MODE_LABELS.turn)}
+                    </SelectItem>
+                    <SelectItem hideIndicator value="paragraph">
+                      {t(RESPONSE_STREAMING_MODE_LABELS.paragraph)}
+                    </SelectItem>
+                  </SelectPopup>
+                </Select>
+              }
+            />
+          )}
+        </SettingScope>
         <SettingsRow
           {...searchableSetting("archive")}
           description={t("Threads you archived, with restore and delete.")}
@@ -2002,6 +2159,14 @@ export function ThreadsSettingsPanel() {
 
 /** Where Add Project starts and how clones are laid out, at the top of the Projects page. */
 export function NewProjectsSettingsSection() {
+  return (
+    <SettingScope setting="add-project-starts-in">
+      <NewProjectsSettings />
+    </SettingScope>
+  );
+}
+
+function NewProjectsSettings() {
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
   const mixedAddProjectBaseDirectory = useScopedSettingsMixed(["addProjectBaseDirectory"]);

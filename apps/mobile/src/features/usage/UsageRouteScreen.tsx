@@ -13,6 +13,7 @@ import {
   type UsageProviderRow,
   type UsageViewEnvironment,
 } from "@t3tools/client-runtime/state/usage-view";
+import { ApiCredits } from "./ApiCredits";
 import { Button } from "../../components/ui/Button";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { ChatGptUsageSummary } from "./ChatGptUsageSummary";
@@ -134,6 +135,8 @@ function UsageScreen(props: {
   const foreground = useAppForeground();
   const advanceWindow = isFocused && foreground && !showingLimits;
   const now = useUsageNow(advanceWindow);
+  // Credit expiry countdowns tick on every tab, unlike the usage window.
+  const creditsNow = useUsageNow(isFocused && foreground);
   const window = makeWindow(windowDays, new Date(now), resolution);
   const [selectedEnvironmentIds, setSelectedEnvironmentIds] =
     useState<ReadonlySet<EnvironmentId> | null>(null);
@@ -371,6 +374,16 @@ function UsageScreen(props: {
               role="tab"
             />
           )}
+          {selectedEnvironments
+            .filter((environment) => environment.canReadDiagnostics && environment.isConnected)
+            .map((environment) => (
+              <ApiCredits
+                key={environment.environmentId}
+                environmentId={environment.environmentId}
+                label={environment.label}
+                now={creditsNow}
+              />
+            ))}
           <Animated.View
             key={showingLimits ? "limits" : "usage"}
             entering={FadeIn.duration(160).reduceMotion(ReduceMotion.System)}

@@ -1,27 +1,27 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { activeAutoCoordinatorBlock } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import * as Predicate from "effect/Predicate";
-import {
-  ProviderDriverKind,
-  type ChatAttachment,
-  type ModelSelection,
-  type OrchestrationV2ExecutionNode,
-  type OrchestrationV2ProviderCapabilities,
-  type OrchestrationV2ProviderFailure,
-  type OrchestrationV2ProviderRef,
-  type OrchestrationV2ProviderRetry,
-  type OrchestrationV2ProviderSession,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurn,
-  type OrchestrationV2RuntimeRequest,
-  type OrchestrationV2TurnItem,
-  type OrchestrationV2UserInputQuestion,
-  type ProviderApprovalDecision,
-  type ProviderInstanceId,
-  type OrchestrationV2ProviderTurnTokenUsage,
-} from "@t3tools/contracts";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2ExecutionNode,
+  OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ProviderFailure,
+  OrchestrationV2ProviderRef,
+  OrchestrationV2ProviderRetry,
+  OrchestrationV2ProviderSession,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurn,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2TurnItem,
+  OrchestrationV2UserInputQuestion,
+  OrchestrationV2ProviderTurnTokenUsage,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
 import { PiSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -2397,6 +2397,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       });
 
       const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+        resolvesBufferedTurns: true,
+        confirmsExecutionProfile: true,
         instanceId: options.instanceId,
         driver: PI_PROVIDER,
         providerSessionId: input.providerSessionId,
@@ -2480,7 +2482,32 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               turnInput.message.createdBy === "agent" &&
               turnInput.message.creationSource === "provider" &&
               (pendingWake?.state === state || state.dispatchedWakes > 0);
+            turnInput = yield* ProviderAdapter.resolveBufferedTurnInput(turnInput, continuation);
             if (!continuation) yield* applySelection(turnInput.modelSelection);
+            const expected = turnInput.expectedExecutionProfile;
+            if (expected !== undefined) {
+              const state = yield* request({ type: "get_state" }).pipe(
+                Effect.mapError((cause) =>
+                  ProviderAdapter.executionProfileRefusal(PI_PROVIDER, turnInput, cause),
+                ),
+              );
+              const model = recordField(state, "model");
+              const provider = recordString(model, "provider");
+              const id = recordString(model, "id");
+              const slug =
+                provider !== undefined && id !== undefined ? `${provider}/${id}` : undefined;
+              if (
+                !ProviderAdapter.executionProfileMatches(expected, slug, [
+                  { id: "thinking", value: recordString(state, "thinkingLevel") },
+                ])
+              ) {
+                return yield* ProviderAdapter.executionProfileRefusal(
+                  PI_PROVIDER,
+                  turnInput,
+                  "Pi did not acknowledge the selected model and options.",
+                );
+              }
+            }
             if (turnInput.appThread.title !== appliedSessionName) {
               yield* request({
                 type: "set_session_name",
@@ -2499,7 +2526,19 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               : parsePiCompactCommand(turnInput.message.text);
             const payload =
               !continuation && compactCommand === null
-                ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
+                ? yield* resolvePromptPayload(
+                    [
+                      activeAutoCoordinatorBlock(
+                        turnInput.autoModeInstructions,
+                        mcpSession?.capabilities?.has("orchestration") === true &&
+                          !turnInput.message.text.trimStart().startsWith("/"),
+                      ),
+                      turnInput.message.text,
+                    ]
+                      .filter((part) => part !== undefined)
+                      .join("\n\n"),
+                    turnInput.message.attachments,
+                  )
                 : null;
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
@@ -2626,15 +2665,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           },
           (effect, turnInput) =>
             effect.pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver: PI_PROVIDER,
-                    threadId: turnInput.threadId,
-                    providerThreadId: turnInput.providerThread.id,
-                    runId: turnInput.runId,
-                    cause,
-                  }),
+              Effect.mapError((cause) =>
+                ProviderAdapter.isTurnStartError(cause)
+                  ? cause
+                  : new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver: PI_PROVIDER,
+                      threadId: turnInput.threadId,
+                      providerThreadId: turnInput.providerThread.id,
+                      runId: turnInput.runId,
+                      cause,
+                    }),
               ),
             ),
         ),

@@ -20,11 +20,10 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
+import { secretSetting, SettingsSecretValue } from "./settingsSecretValue.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
-import { UsageModelFilter } from "./usage.ts";
 import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
 import { EnvironmentMachineKind, ThreadEnvMode, WorktreeSubmodules } from "./environment.ts";
-import { KeybindingShortcut } from "./keybindings.ts";
 import {
   CustomModelSetting,
   DEFAULT_TEXT_GENERATION_MODEL,
@@ -37,6 +36,7 @@ import {
   MemoryGuardCompressorShare,
   MemoryGuardReserveGiB,
 } from "./hostMemory.ts";
+import { RunLoopGuardSettings, RunLoopGuardSettingsPatch } from "./runLoopGuard.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { ProjectScript, type ProjectMutation } from "./project.ts";
 import { DEFAULT_RUNTIME_MODE, RuntimeMode } from "./providerPolicy.ts";
@@ -55,14 +55,16 @@ import {
   PreviewAppearancePreference,
   PreviewViewportSetting,
   PreviewZoomFactor,
-} from "./preview.ts";
+  PullRequestMergeMethod,
+  ScheduledTaskPlacement,
+  SnapShotShortcut,
+  UsageModelFilter,
+} from "./settingsPrimitives.ts";
 import {
   ProviderInstanceConfig,
   ProviderInstanceId,
   ProviderDriverKind,
 } from "./providerInstance.ts";
-import { PullRequestMergeMethod } from "./pullRequest.ts";
-import { ScheduledTaskPlacement } from "./scheduledTask.ts";
 import { StoredSavedThreadFolders } from "./threadFolders.ts";
 
 export const AutomaticUpdateTime = Schema.String.check(
@@ -104,6 +106,19 @@ export const SidebarAutoSettleAfterDays = Schema.Number.check(
 );
 export type SidebarAutoSettleAfterDays = typeof SidebarAutoSettleAfterDays.Type;
 const DEFAULT_SIDEBAR_AUTO_SETTLE_AFTER_DAYS: SidebarAutoSettleAfterDays = 3;
+
+// Clients read a streaming thread's last event to the minute, so a 1-minute limit would flash Stalled.
+export const MIN_STALLED_THREAD_AFTER_MINUTES = 2;
+export const MAX_STALLED_THREAD_AFTER_MINUTES = 240;
+/** Minutes a working thread may go without an event before it reads as Stalled. */
+export const StalledThreadAfterMinutes = Schema.Int.check(
+  Schema.isBetween({
+    minimum: MIN_STALLED_THREAD_AFTER_MINUTES,
+    maximum: MAX_STALLED_THREAD_AFTER_MINUTES,
+  }),
+);
+export type StalledThreadAfterMinutes = typeof StalledThreadAfterMinutes.Type;
+const DEFAULT_STALLED_THREAD_AFTER_MINUTES: StalledThreadAfterMinutes = 10;
 
 export const MAX_PLAN_RESET_WAIT_HOURS = 168;
 const DEFAULT_MAX_PLAN_RESET_WAIT_HOURS = 48;
@@ -236,62 +251,10 @@ export const EnvironmentIdentificationMode = Schema.Literals([
 export type EnvironmentIdentificationMode = typeof EnvironmentIdentificationMode.Type;
 export const DEFAULT_ENVIRONMENT_IDENTIFICATION_MODE: EnvironmentIdentificationMode = "artwork";
 
-export const SnapShotKeyChord = KeybindingShortcut.check(
-  Schema.makeFilter(
-    (shortcut) =>
-      shortcut.metaKey ||
-      shortcut.ctrlKey ||
-      shortcut.shiftKey ||
-      shortcut.altKey ||
-      shortcut.modKey ||
-      "Snapshot shortcut requires a modifier.",
-  ),
-);
-export type SnapShotKeyChord = typeof SnapShotKeyChord.Type;
-export const SNAP_SHOT_MODIFIERS = ["shift", "meta", "control", "alt"] as const;
-export const SnapShotModifier = Schema.Literals(SNAP_SHOT_MODIFIERS);
-export type SnapShotModifier = typeof SnapShotModifier.Type;
-export const SnapShotShortcut = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("both-shift-keys") }),
-  Schema.Struct({ kind: Schema.Literal("modifier-pair"), modifier: SnapShotModifier }),
-  SnapShotKeyChord,
-]);
-export type SnapShotShortcut = typeof SnapShotShortcut.Type;
 export const SnapShotSound = Schema.Literals(["soft-pop", "camera-shutter"]);
 export type SnapShotSound = typeof SnapShotSound.Type;
 const DEFAULT_SNAP_SHOT_SOUND: SnapShotSound = "soft-pop";
 
-export type SnapShotModifierPairShortcut = Extract<SnapShotShortcut, { readonly kind: string }>;
-
-export function isModifierPairShortcut(
-  shortcut: SnapShotShortcut,
-): shortcut is SnapShotModifierPairShortcut {
-  return "kind" in shortcut;
-}
-
-export function snapShotShortcutModifierPair(
-  shortcut: SnapShotModifierPairShortcut,
-): SnapShotModifier {
-  return shortcut.kind === "both-shift-keys" ? "shift" : shortcut.modifier;
-}
-
-const APPLE_MODIFIER_LABELS: Record<SnapShotModifier, string> = {
-  shift: "Shift",
-  meta: "Command",
-  control: "Control",
-  alt: "Option",
-};
-const OTHER_MODIFIER_LABELS: Record<SnapShotModifier, string> = {
-  shift: "Shift",
-  meta: "Super",
-  control: "Ctrl",
-  alt: "Alt",
-};
-
-export function snapShotModifierPairLabel(modifier: SnapShotModifier, apple: boolean): string {
-  const label = (apple ? APPLE_MODIFIER_LABELS : OTHER_MODIFIER_LABELS)[modifier];
-  return `${label} + ${label}`;
-}
 const DEFAULT_SNAP_SHOT_SHORTCUT: SnapShotShortcut = {
   kind: "both-shift-keys",
 };
@@ -330,11 +293,6 @@ export type DefaultThemePreference = typeof DefaultThemePreference.Type;
 
 export const DEFAULT_BROWSER_VIEWPORT: PreviewViewportSetting = FILL_PREVIEW_VIEWPORT;
 export const DEFAULT_BROWSER_AUTO_SHOW_FLOATING_PREVIEW = true;
-export {
-  BROWSER_RECORDING_FRAME_RATES,
-  BrowserRecordingFrameRate,
-  DEFAULT_BROWSER_RECORDING_FRAME_RATE,
-} from "./preview.ts";
 /** What agents may do in their threads' terminal panels; "read-write" also lets them type commands. */
 export const AgentTerminalAccess = Schema.Literals(["none", "read", "read-write"]);
 export type AgentTerminalAccess = typeof AgentTerminalAccess.Type;
@@ -397,6 +355,10 @@ export type AccentColorHue = (typeof ACCENT_COLOR_HUES)[number];
 export const AccentColor = Schema.Literals(["theme", ...ACCENT_COLOR_HUES]);
 export type AccentColor = typeof AccentColor.Type;
 
+/** Calm paints healthy statuses gray and colors only what needs the user; Vivid colors every status. */
+export const StatusColors = Schema.Literals(["calm", "vivid"]);
+export type StatusColors = typeof StatusColors.Type;
+
 /** How the composer shows reasoning effort: the level's name, or rising bars. */
 export const EffortDisplay = Schema.Literals(["label", "bars"]);
 export type EffortDisplay = typeof EffortDisplay.Type;
@@ -450,6 +412,7 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   accentColor: AccentColor.pipe(Schema.withDecodingDefault(Effect.succeed("theme" as const))),
   effortDisplay: EffortDisplay.pipe(Schema.withDecodingDefault(Effect.succeed("label" as const))),
+  statusColors: StatusColors.pipe(Schema.withDecodingDefault(Effect.succeed("calm" as const))),
   loadBalancingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   loadBalancingWeights: LoadBalancingWeights.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   appearanceContrast: AppearanceContrast.pipe(
@@ -585,6 +548,8 @@ export const ClientSettingsSchema = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
   sidebarWorkingShelfEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  // Opt-in: lists forks and launched chats under the chat they came from.
+  sidebarNestChildChats: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   // Shown after the built-in Ask the agent requests.
   customAgentActions: CustomAgentActions.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   sidebarProjectGroupingMode: SidebarProjectGroupingMode.pipe(
@@ -742,7 +707,13 @@ export const makeBinaryPathSetting = (fallback: string) =>
     Schema.withDecodingDefault(Effect.succeed(fallback)),
   );
 
-export type ProviderSettingsFormControl = "text" | "password" | "textarea" | "switch" | "select";
+export type ProviderSettingsFormControl =
+  | "text"
+  | "password"
+  | "textarea"
+  | "switch"
+  | "select"
+  | "number";
 
 export interface ProviderSettingsFormOption {
   readonly value: string;
@@ -758,14 +729,6 @@ export interface ProviderSettingsFormAnnotation {
   readonly options?: ReadonlyArray<ProviderSettingsFormOption> | undefined;
 }
 
-export function secretSettingsFields(schema: {
-  readonly fields: Readonly<Record<string, Schema.Top>>;
-}): ReadonlyArray<string> {
-  return Object.entries(schema.fields).flatMap(([field, fieldSchema]) => {
-    return isSecretSetting(fieldSchema) ? [field] : [];
-  });
-}
-
 export interface ProviderSettingsFormSchemaAnnotation {
   readonly order?: readonly string[] | undefined;
 }
@@ -773,27 +736,10 @@ export interface ProviderSettingsFormSchemaAnnotation {
 declare module "effect/Schema" {
   namespace Annotations {
     interface Annotations {
-      /** Store this credential separately and expose only whether it is configured to clients. */
-      readonly settingsSecret?: boolean | undefined;
-      /** Set by `SettingsSecretValue`: the credential may name a secret provider reference. */
-      readonly settingsSecretReference?: boolean | undefined;
       readonly providerSettingsForm?: ProviderSettingsFormAnnotation | undefined;
       readonly providerSettingsFormSchema?: ProviderSettingsFormSchemaAnnotation | undefined;
     }
   }
-}
-
-export function secretSetting<S extends Schema.Top>(schema: S): S["Rebuild"] {
-  return schema.annotateKey({ settingsSecret: true });
-}
-
-/** A masked form field is a credential too, so none is saved or sent to clients as plain text. */
-export function isSecretSetting(schema: Schema.Top): boolean {
-  const annotations = Schema.resolveAnnotationsKey(schema) ?? Schema.resolveAnnotations(schema);
-  return (
-    annotations?.settingsSecret === true ||
-    annotations?.providerSettingsForm?.control === "password"
-  );
 }
 
 export type ProviderSettingsOrder<Fields extends Schema.Struct.Fields> = readonly Extract<
@@ -924,6 +870,60 @@ const InstanceIdleCompaction = Schema.Literals(
 export const ClaudeSettings = makeProviderSettingsSchema(
   {
     loginGeneration: LoginGeneration,
+    billingKind: Schema.Literals(["plan", "payPerUse"]).pipe(
+      Schema.withDecodingDefault(Effect.succeed("plan" as const)),
+      Schema.annotateKey({
+        title: "Billing",
+        description:
+          "Use plan windows and monthly API credits in expiry order, then banked resets and extra usage. API credits cover Agent SDK usage and expire each cycle without rollover. Keep automatic reload off in Anthropic Console; CodeShip does not impose a spending cap.",
+        providerSettingsForm: {
+          control: "select",
+          options: [
+            { value: "plan", label: "Subscription plan" },
+            { value: "payPerUse", label: "Pay per use" },
+          ],
+        },
+      }),
+    ),
+    apiKey: SettingsSecretValue.pipe(
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "API key",
+        description:
+          "Required Anthropic API key for Agent SDK pay-per-use usage. Stored in the secret store.",
+        providerSettingsForm: { control: "password", clearWhenEmpty: "omit" },
+      }),
+    ),
+
+    linkedPlanInstanceId: Schema.String.pipe(
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "Linked plan account",
+        description:
+          "Instance ID of this organization's Claude subscription account. Each organization links to one plan account.",
+        providerSettingsForm: { control: "text" },
+      }),
+    ),
+    apiCreditGrantUsd: Schema.Number.pipe(
+      Schema.check(Schema.isGreaterThanOrEqualTo(0)),
+      Schema.withDecodingDefault(Effect.succeed(0)),
+      Schema.annotateKey({
+        title: "Monthly API credit grant (USD)",
+        description:
+          "Positive monthly credit grant for Agent SDK usage. Unused credit does not roll over; this is not a spending cap.",
+        providerSettingsForm: { control: "number" },
+      }),
+    ),
+    apiCreditCycleEnd: Schema.String.pipe(
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "API credit cycle end",
+        description:
+          "Monthly grant expiry as an ISO timestamp, for example 2026-12-01T00:00:00Z. The grant renews monthly from this cycle boundary without rollover.",
+        providerSettingsForm: { control: "text" },
+      }),
+    ),
+
     oauthToken: Schema.optionalKey(
       Schema.Struct({
         issuedAt: Schema.String,
@@ -995,7 +995,18 @@ export const ClaudeSettings = makeProviderSettingsSchema(
     ),
   },
   {
-    order: ["binaryPath", "homePath", "autoCompactWindow", "idleCompaction", "launchArgs"],
+    order: [
+      "billingKind",
+      "apiKey",
+      "linkedPlanInstanceId",
+      "apiCreditGrantUsd",
+      "apiCreditCycleEnd",
+      "binaryPath",
+      "homePath",
+      "autoCompactWindow",
+      "idleCompaction",
+      "launchArgs",
+    ],
   },
 );
 export type ClaudeSettings = typeof ClaudeSettings.Type;
@@ -1089,7 +1100,7 @@ export type UsageLimitSourceConfig = typeof UsageLimitSourceConfig.Type;
 /** ThreadPage, which agents keep each machine's pending list in. */
 export const ThreadPageSettings = Schema.Struct({
   /** A ThreadPage Integration API token for the Machine inbox list and scheduled-task checks. */
-  apiToken: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed("")), secretSetting),
+  apiToken: SettingsSecretValue.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
 });
 export type ThreadPageSettings = typeof ThreadPageSettings.Type;
 
@@ -1450,6 +1461,7 @@ export const ServerSettings = Schema.Struct({
   automatedStartMemoryGuard: AutomatedStartMemoryGuard.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  runLoopGuard: RunLoopGuardSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
 
   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** Server-maintained history keeps old worktrees eligible for cleanup and review diffs. */
@@ -1531,6 +1543,10 @@ export const ServerSettings = Schema.Struct({
   sidebarAutoSettleAfterDays: Schema.NullOr(SidebarAutoSettleAfterDays).pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_AUTO_SETTLE_AFTER_DAYS)),
   ),
+  /** Null turns the Stalled state off. */
+  stalledThreadAfterMinutes: Schema.NullOr(StalledThreadAfterMinutes).pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_STALLED_THREAD_AFTER_MINUTES)),
+  ),
   scheduledTaskDefaultPlacement: ScheduledTaskPlacement.pipe(
     Schema.withDecodingDefault(Effect.succeed("pinned" as const)),
   ),
@@ -1570,13 +1586,6 @@ export const ServerSettings = Schema.Struct({
   autoModeModels: Schema.Record(ProviderDriverKind, AutoModeModel).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
-  /** Threads without their own Final review choice follow this. */
-  finalReviewByDefault: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  /** Each reviews a finished request's changes as its own read-only task. */
-  finalReviewModelSelections: Schema.Array(ModelSelection).pipe(
-    Schema.withDecodingDefault(Effect.succeed([])),
-  ),
-  finalReviewInstructions: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** Model for a task an agent delegates without naming one. Unlisted roles run on the parent's model. */
   delegatedTaskModelSelections: Schema.Record(
     DelegatedTaskRole,
@@ -1775,6 +1784,20 @@ export const resolveProviderInstanceEnabled = (
     return false;
   }
   return instance.enabled ?? configEnabled ?? defaultEnabledForDriver(instance.driver);
+};
+
+export const resolveProviderInstanceAllowBackground = (
+  instance: Pick<ProviderInstanceConfig, "allowBackground"> | undefined,
+): boolean => instance?.allowBackground !== false;
+
+export const isProviderInstanceBackgroundAllowed = (
+  settings: Pick<ServerSettings, "providerInstances">,
+  instanceId: ProviderInstanceId,
+): boolean => {
+  const instanceConfig = Object.hasOwn(settings.providerInstances, instanceId)
+    ? settings.providerInstances[instanceId]
+    : undefined;
+  return resolveProviderInstanceAllowBackground(instanceConfig);
 };
 
 export const resolveProjectProviderInstanceEnabled = (
@@ -1982,6 +2005,7 @@ export const ServerSettingsPatch = Schema.Struct({
       reserveGiB: Schema.optionalKey(MemoryGuardReserveGiB),
     }),
   ),
+  runLoopGuard: Schema.optionalKey(RunLoopGuardSettingsPatch),
   worktreesDirectory: Schema.optionalKey(TrimmedString),
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
@@ -2030,8 +2054,11 @@ export const ServerSettingsPatch = Schema.Struct({
   simlockDeviceHosts: Schema.optionalKey(SimlockDeviceHostConfigs),
   simlockDeviceHostsEnabled: Schema.optionalKey(Schema.Boolean),
   /** A redaction marker keeps the saved token; an empty token removes it. */
-  threadPage: Schema.optionalKey(Schema.Struct({ apiToken: Schema.optionalKey(TrimmedString) })),
+  threadPage: Schema.optionalKey(
+    Schema.Struct({ apiToken: Schema.optionalKey(SettingsSecretValue) }),
+  ),
   sidebarAutoSettleAfterDays: Schema.optionalKey(Schema.NullOr(SidebarAutoSettleAfterDays)),
+  stalledThreadAfterMinutes: Schema.optionalKey(Schema.NullOr(StalledThreadAfterMinutes)),
   compactIdleThreads: Schema.optionalKey(LegacyCompactIdleThreads),
   scheduledTaskDefaultPlacement: Schema.optionalKey(ScheduledTaskPlacement),
   idleCompaction: Schema.optionalKey(IdleCompactionMode),
@@ -2051,9 +2078,6 @@ export const ServerSettingsPatch = Schema.Struct({
   autoModeModels: Schema.optionalKey(
     Schema.Record(ProviderDriverKind, Schema.NullOr(AutoModeModel)),
   ),
-  finalReviewByDefault: Schema.optionalKey(Schema.Boolean),
-  finalReviewModelSelections: Schema.optionalKey(Schema.Array(ModelSelection)),
-  finalReviewInstructions: Schema.optionalKey(TrimmedString),
   /** Per role; null clears a role back to the parent's model. */
   delegatedTaskModelSelections: Schema.optionalKey(
     Schema.Record(DelegatedTaskRole, Schema.optionalKey(Schema.NullOr(ModelSelection))),
@@ -2219,6 +2243,7 @@ export const ClientSettingsPatch = Schema.Struct({
   interfaceDensity: Schema.optionalKey(InterfaceDensity),
   accentColor: Schema.optionalKey(AccentColor),
   effortDisplay: Schema.optionalKey(EffortDisplay),
+  statusColors: Schema.optionalKey(StatusColors),
   loadBalancingEnabled: Schema.optionalKey(Schema.Boolean),
   loadBalancingWeights: Schema.optionalKey(LoadBalancingWeights),
   appearanceContrast: Schema.optionalKey(AppearanceContrast),
@@ -2272,6 +2297,7 @@ export const ClientSettingsPatch = Schema.Struct({
   boringSidebarMultilineRows: Schema.optionalKey(Schema.Boolean),
   threadDetailsItems: Schema.optionalKey(Schema.Record(Schema.String, Schema.Boolean)),
   sidebarWorkingShelfEnabled: Schema.optionalKey(Schema.Boolean),
+  sidebarNestChildChats: Schema.optionalKey(Schema.Boolean),
   customAgentActions: Schema.optionalKey(CustomAgentActions),
   sidebarProjectGroupingMode: Schema.optionalKey(SidebarProjectGroupingMode),
   sidebarProjectGroupingOverrides: Schema.optionalKey(

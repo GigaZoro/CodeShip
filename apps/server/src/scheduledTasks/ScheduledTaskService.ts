@@ -2,8 +2,22 @@ import {
   CommandId,
   EnvironmentId,
   MessageId,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProjectId,
+  ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
+import { repositoryGroupingKeyOf, repositoryMatchRank } from "@t3tools/contracts/environment";
+import { MemoryShortage } from "@t3tools/contracts/hostMemory";
+import {
+  managedPolicyDeniedMessage,
+  managedRuntimeModeDenial,
+} from "@t3tools/contracts/managedPolicy";
+import { AutoRoutingConstraints, type ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestratorMcpSharedScheduledTasksResult } from "@t3tools/contracts/orchestratorMcp";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { RepoCapExemption } from "@t3tools/contracts/repoCap";
+import {
   ScheduledTask,
   ScheduledTaskChangedBy,
   ScheduledTaskDescription,
@@ -13,23 +27,18 @@ import {
   ScheduledTaskProjectMachineOrder,
   compareScheduledTaskSharedRevisions,
   defaultScheduledTaskMachineOrder,
-  repositoryGroupingKeyOf,
-  repositoryMatchRank,
+  scheduledTaskMachineOrderWitness,
   scheduledTaskSharedProjectKey,
-  type OrchestratorMcpSharedScheduledTasksResult,
   type ScheduledTaskApplySharedInput,
   type ScheduledTaskApplySharedResult,
   type ScheduledTaskSharedRevision,
   ScheduledTaskError,
-  ScheduledTaskId,
-  ThreadId,
   ScheduledTaskWebhookDeliveryId,
   DEFAULT_RUN_CONDITION_TIMEOUT_SECONDS,
   DEFAULT_SCHEDULED_TASK_MAX_LIVE_RUNS,
   RUN_CONDITION_FAILING_STREAK,
   MAX_SCHEDULED_TASK_MAX_LIVE_RUNS,
   defaultCatchUpMissedRun,
-  type ModelSelection,
   type ScheduledTaskListRunsInput,
   type ScheduledTaskListRunsResult,
   ScheduledTaskDelegateProviders,
@@ -42,7 +51,6 @@ import {
   type ScheduledTaskRunSkipReason,
   ScheduledTaskRunFailover,
   ScheduledTaskRunUsageLimit,
-  MemoryShortage,
   type ScheduledTaskRunTrigger,
   type ScheduledTaskDeleteInput,
   type ScheduledTaskDeleteResult,
@@ -62,7 +70,6 @@ import {
   type ScheduledTaskSetEnabledInput,
   type ScheduledTaskSetFollowsDefaultModelInput,
   type ScheduledTaskSetFollowsDefaultModelResult,
-  type ScheduledTaskPlacement,
   type ScheduledTaskReorderPinnedInput,
   type ScheduledTaskReorderPinnedResult,
   type ScheduledTaskSetPlacementInput,
@@ -70,14 +77,15 @@ import {
   type ScheduledTaskSetGroupInput,
   type ScheduledTaskSetGroupPausedInput,
   type ScheduledTaskSetGroupPausedResult,
-  type ServerSettings as ServerSettingsValue,
   type ScheduledTaskUpsertInput,
-  type ProviderDriverKind,
-  managedPolicyDeniedMessage,
+} from "@t3tools/contracts/scheduledTask";
+import {
+  type ServerSettings as ServerSettingsValue,
+  isProviderInstanceBackgroundAllowed,
   resolveProjectProviderInstanceEnabled,
-  managedRuntimeModeDenial,
-  sameThreadFolder,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
+import type { ScheduledTaskPlacement } from "@t3tools/contracts/settingsPrimitives";
+import { sameThreadFolder } from "@t3tools/contracts/threadFolders";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -93,6 +101,7 @@ import * as Metric from "effect/Metric";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import type * as Scope from "effect/Scope";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -102,12 +111,14 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
+import { AutoQuotaRouting } from "../orchestration-v2/AutoQuotaRouting.ts";
 import * as NetworkRecoveryWorker from "../orchestration-v2/NetworkRecoveryWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
 import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as PromptFileReader from "./PromptFileReader.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -123,6 +134,7 @@ import { isDraining as isUpdateDraining, tryAdmitStart } from "../cloud/updateDr
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as LaunchJournal from "./LaunchJournal.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import {
   isMissedFixedTimeRun,
@@ -161,6 +173,18 @@ const isLostPromptFileRead = (
 ): error is PromptFileReader.PromptFileReadError =>
   error._tag === "PromptFileReadError" && error.lostConnection;
 const PROMPT_TOO_LONG = "The filled-in prompt is too long.";
+const witnessNotInOrder = (taskId: ScheduledTaskId) =>
+  new ScheduledTaskError({
+    message: "The witness must be a machine in the project's machine order.",
+    taskId,
+    reason: "witness_not_in_order",
+  });
+const witnessUnconfirmed = (taskId: ScheduledTaskId, machines: ReadonlyArray<string>) =>
+  new ScheduledTaskError({
+    message: `Every machine in the order must run a version that supports the witness: ${machines.join(", ")} could not be confirmed.`,
+    taskId,
+    reason: "witness_unconfirmed",
+  });
 // Recorded in scheduled_task_upgrades once shares stored before origin keys have moved there.
 const ORIGIN_KEYED_SHARES_UPGRADE = "origin-keyed-shares";
 const INTERRUPTED_BY_RESTART = "Run was interrupted by a server restart.";
@@ -189,6 +213,7 @@ const QUIET_SKIP_REASONS = [
   "usage_limited",
   "live_run_limit",
   "memory",
+  "repo_capacity",
 ] as const satisfies ReadonlyArray<ScheduledTaskRunSkipReason>;
 const QUIET_SKIP_RETENTION = 10;
 // The newest run chats a live-run count reads: room for a full limit plus as many Run now runs.
@@ -359,6 +384,7 @@ const decodeMachineOrderRow = Schema.decodeUnknownEffect(
   Schema.Struct({
     project: Schema.fromJsonString(ScheduledTaskProjectMachineOrder.fields.project),
     order: Schema.fromJsonString(ScheduledTaskProjectMachineOrder.fields.order),
+    witnessEnvironmentId: ScheduledTaskProjectMachineOrder.fields.witnessEnvironmentId,
     revision: ScheduledTaskProjectMachineOrder.fields.revision,
   }),
 );
@@ -386,6 +412,18 @@ const decodeRunMemoryJson = Schema.decodeUnknownOption(RunMemoryJson);
 const encodeRunMemoryJson = Schema.encodeSync(RunMemoryJson);
 // A one-time task keeps its only occurrence and tries again this much later.
 const ONCE_MEMORY_RETRY = Duration.minutes(5);
+// An automated scheduled occurrence deferred by the per-repo cap retries once a slot can open.
+const REPO_CAPACITY_RETRY = Duration.minutes(2);
+const decodeCapExemption = Schema.decodeUnknownOption(RepoCapExemption);
+const RoutingConstraintsJson = Schema.fromJsonString(AutoRoutingConstraints);
+const decodeRoutingConstraintsJson = Schema.decodeUnknownOption(RoutingConstraintsJson);
+const encodeRoutingConstraintsJson = Schema.encodeSync(RoutingConstraintsJson);
+const hasRoutingConstraints = (constraints: AutoRoutingConstraints): boolean =>
+  constraints.capabilityTier !== undefined ||
+  constraints.minTier !== undefined ||
+  (constraints.excludeVendorFamily !== undefined &&
+    (typeof constraints.excludeVendorFamily === "string" ||
+      constraints.excludeVendorFamily.length > 0));
 const DelegateProvidersJson = Schema.fromJsonString(ScheduledTaskDelegateProviders);
 const decodeDelegateProvidersJson = Schema.decodeUnknownEffect(DelegateProvidersJson);
 const encodeDelegateProvidersSchema = Schema.encodeSync(DelegateProvidersJson);
@@ -479,6 +517,7 @@ interface ScheduledTaskRow {
   /** From scheduled_task_sidebar; absent where a query does not join it. */
   readonly pinned_at?: string | null;
   readonly pin_order_key?: string | null;
+  readonly pin_ordered_at?: string | null;
   readonly placement?: ScheduledTaskPlacement;
   readonly last_run_thread_id?: string | null;
   readonly follows_default_model?: number;
@@ -512,6 +551,10 @@ interface ScheduledTaskRow {
   readonly delegate_providers_json?: string | null;
   /** From scheduled_task_live_run_limit: null for the default. */
   readonly max_live_runs?: number | null;
+  /** From scheduled_task_cap_exemption: null when not exempt from the per-repo cap. */
+  readonly cap_exemption?: string | null;
+  /** From scheduled_task_routing_constraints: null when the task declares no Auto routing constraints. */
+  readonly routing_constraints_json?: string | null;
   /** From scheduled_task_changed_by: null when who made the latest change is unknown. */
   readonly changed_by_json?: string | null;
 }
@@ -547,6 +590,8 @@ interface ScheduledFire {
   readonly catchUp: boolean;
   /** What the task's run condition answered for this occurrence. */
   readonly check?: ScheduledTaskRunCheck;
+  /** How the machines sharing a one-machine task name this occurrence (`occurrenceSlot`). */
+  readonly oneMachineSlot?: string;
 }
 
 interface RunCheckInProgress {
@@ -557,7 +602,16 @@ interface RunCheckInProgress {
 interface MachineOrderRow extends SharedRevisionRow {
   readonly project_json: string;
   readonly order_json: string;
+  readonly witness_environment_id: string | null;
 }
+
+const machineOrderFields = (row: MachineOrderRow) => ({
+  project: row.project_json,
+  order: row.order_json,
+  // Null, not absent, so a cleared witness differs from a copy written before witnesses.
+  witnessEnvironmentId: row.witness_environment_id,
+  revision: { at: row.revision_at, environmentId: row.revision_environment_id },
+});
 
 interface SharedRevisionRow {
   readonly revision_at: string;
@@ -595,6 +649,8 @@ export class ScheduledTaskService extends Context.Service<
       readonly resolveModels?: boolean;
     }) => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
     readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
+    /** Signals that a task may have changed, without reading the list. Subscribes in the scope. */
+    readonly subscribeChanges: Effect.Effect<Stream.Stream<void>, never, Scope.Scope>;
     readonly upsert: (
       input: ScheduledTaskUpsertInput,
       by: ScheduledTaskChanger,
@@ -754,18 +810,35 @@ interface OneMachineWatch {
 interface OneMachinePlan {
   /** Every machine with a copy this one knows of: the stored order, then the rest. */
   readonly order: ReadonlyArray<EnvironmentId>;
-  /** The stored order's machines that keep a copy, alike on every machine; they hold the claims. */
+  /**
+   * The stored order's machines that keep a copy, and its witness whether or not it does, alike on
+   * every machine; they hold the claims.
+   */
   readonly members: ReadonlyArray<EnvironmentId>;
+  /** A member whose copy counts twice and breaks ties; null: none. */
+  readonly witness: EnvironmentId | null;
   readonly rank: number;
 }
 
 /**
- * Whether the claim copies `held` are a quorum of the members. Any two quorums share a member,
- * and each copy names one holder, so no two machines both hold an occurrence.
+ * Whether the claim copies `held` are a quorum of the members: more than half the votes, or half
+ * with the tie-breaker. The witness has two votes and breaks ties; without one, every member has
+ * one and the first breaks ties. Two disjoint sets can't both reach it, and each copy names one
+ * holder, so no two machines both hold an occurrence.
  */
-const holdsQuorum = (members: ReadonlyArray<EnvironmentId>, held: ReadonlySet<EnvironmentId>) => {
-  const count = members.filter((id) => held.has(id)).length;
-  return count * 2 > members.length || (count * 2 === members.length && held.has(members[0]!));
+export const holdsQuorum = (
+  members: ReadonlyArray<EnvironmentId>,
+  witness: EnvironmentId | null,
+  held: ReadonlySet<EnvironmentId>,
+) => {
+  // An order an older version stored may repeat a machine; each machine votes once.
+  const unique = [...new Set(members)];
+  if (unique.length === 0) return false;
+  const counted = witness !== null && unique.includes(witness) ? witness : null;
+  const votes = (id: EnvironmentId) => (id === counted ? 2 : 1);
+  const total = unique.reduce((sum, id) => sum + votes(id), 0);
+  const count = unique.reduce((sum, id) => sum + (held.has(id) ? votes(id) : 0), 0);
+  return count * 2 > total || (count * 2 === total && held.has(counted ?? unique[0]!));
 };
 
 type NextRunTask = Pick<ScheduledTask, "enabled" | "schedule"> &
@@ -937,6 +1010,7 @@ const decodeRow = Effect.fnUntraced(
       ...(row.placement === undefined ? {} : { placement: row.placement }),
       ...(row.pinned_at === undefined ? {} : { pinnedAt: row.pinned_at }),
       ...(row.pin_order_key === undefined ? {} : { pinOrderKey: row.pin_order_key }),
+      ...(row.pin_ordered_at === undefined ? {} : { pinOrderedAt: row.pin_ordered_at }),
       ...(row.last_run_thread_id === undefined ? {} : { lastRunThreadId: row.last_run_thread_id }),
       ...(row.follows_default_model === undefined
         ? {}
@@ -1007,6 +1081,22 @@ const decodeRow = Effect.fnUntraced(
       ...(row.max_live_runs === undefined
         ? {}
         : { maxLiveRuns: row.max_live_runs ?? DEFAULT_SCHEDULED_TASK_MAX_LIVE_RUNS }),
+      ...(row.cap_exemption === undefined
+        ? {}
+        : {
+            capExemption:
+              row.cap_exemption === null
+                ? null
+                : Option.getOrNull(decodeCapExemption(row.cap_exemption)),
+          }),
+      ...(row.routing_constraints_json === undefined
+        ? {}
+        : {
+            routingConstraints:
+              row.routing_constraints_json === null
+                ? null
+                : Option.getOrNull(decodeRoutingConstraintsJson(row.routing_constraints_json)),
+          }),
       ...(row.changed_by_json === undefined
         ? {}
         : {
@@ -1086,6 +1176,10 @@ export const layer = Layer.effect(
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     // Optional so tests without accounts run every launch on the task's own account.
     const accountRouting = yield* Effect.serviceOption(AccountRouting.AccountRouting);
+    const repoConcurrencyAdmission = yield* Effect.serviceOption(
+      RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+    );
+    const quotaRouting = Option.getOrUndefined(yield* Effect.serviceOption(AutoQuotaRouting));
     const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
     const journal = yield* LaunchJournal.LaunchJournal;
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
@@ -1170,6 +1264,9 @@ export const layer = Layer.effect(
     if (!sidebarColumns.some((column) => column.name === "placement")) {
       yield* sql`ALTER TABLE scheduled_task_sidebar ADD COLUMN placement TEXT`;
     }
+    if (!sidebarColumns.some((column) => column.name === "pin_ordered_at")) {
+      yield* sql`ALTER TABLE scheduled_task_sidebar ADD COLUMN pin_ordered_at TEXT`;
+    }
     yield* sql`
       UPDATE scheduled_task_sidebar SET placement = 'pinned'
       WHERE placement IS NULL AND pinned_at IS NOT NULL
@@ -1202,6 +1299,12 @@ export const layer = Layer.effect(
         revision_environment_id TEXT NOT NULL
       )
     `;
+    const machineOrderColumns = (yield* sql<{
+      name: string;
+    }>`PRAGMA table_info(scheduled_task_project_machine_orders)`).map((column) => column.name);
+    if (!machineOrderColumns.includes("witness_environment_id")) {
+      yield* sql`ALTER TABLE scheduled_task_project_machine_orders ADD COLUMN witness_environment_id TEXT`;
+    }
     yield* sql`
       CREATE TABLE IF NOT EXISTS scheduled_task_one_machine_decision (
         task_id TEXT PRIMARY KEY,
@@ -1328,6 +1431,20 @@ export const layer = Layer.effect(
       CREATE TABLE IF NOT EXISTS scheduled_task_live_run_limit (
         task_id TEXT PRIMARY KEY,
         max_live_runs INTEGER NOT NULL
+      )
+    `;
+    // A row marks a task exempt from the per-repository concurrent implementation thread cap.
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS scheduled_task_cap_exemption (
+        task_id TEXT PRIMARY KEY,
+        exemption TEXT NOT NULL
+      )
+    `;
+    // A row stores declarative Auto routing constraints (tier floor, vendor exclusion) for a task.
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS scheduled_task_routing_constraints (
+        task_id TEXT PRIMARY KEY,
+        constraints_json TEXT NOT NULL
       )
     `;
     // Who made a task's latest change. Tasks changed before this table existed have no row, so
@@ -1474,16 +1591,17 @@ export const layer = Layer.effect(
                 task.modelSelection,
             }
           : task.shared != null &&
-              !resolveProjectProviderInstanceEnabled(
+              (!resolveProjectProviderInstanceEnabled(
                 settings,
                 task.projectId,
                 task.modelSelection.instanceId,
-              )
-            ? // Another machine's account: the task keeps its own model, runs use the default here.
+              ) ||
+                !isProviderInstanceBackgroundAllowed(settings, task.modelSelection.instanceId))
+            ? // Another machine's or interactive-only account: the task keeps its own model, runs use the default here.
               { ...task, modelUnavailableHere: true }
             : task;
     const launchModelSelection = (settings: ServerSettingsValue, task: ScheduledTask) =>
-      task.modelUnavailableHere === true
+      task.modelSelection.quotaAwareAuto !== true && task.modelUnavailableHere === true
         ? (resolveScheduledTaskDefaultModelSelection(settings, task.projectId) ??
           task.modelSelection)
         : task.modelSelection;
@@ -1543,6 +1661,8 @@ export const layer = Layer.effect(
           WHERE s.task_id = scheduled_tasks.task_id) AS pinned_at,
         (SELECT pin_order_key FROM scheduled_task_sidebar s
           WHERE s.task_id = scheduled_tasks.task_id) AS pin_order_key,
+        (SELECT pin_ordered_at FROM scheduled_task_sidebar s
+          WHERE s.task_id = scheduled_tasks.task_id) AS pin_ordered_at,
         (SELECT last_run_thread_id FROM scheduled_task_sidebar s
           WHERE s.task_id = scheduled_tasks.task_id) AS last_run_thread_id,
         EXISTS (SELECT 1 FROM scheduled_task_default_model d
@@ -1594,6 +1714,10 @@ export const layer = Layer.effect(
           WHERE dp.task_id = scheduled_tasks.task_id) AS delegate_providers_json,
         (SELECT max_live_runs FROM scheduled_task_live_run_limit lr
           WHERE lr.task_id = scheduled_tasks.task_id) AS max_live_runs,
+        (SELECT exemption FROM scheduled_task_cap_exemption ce
+          WHERE ce.task_id = scheduled_tasks.task_id) AS cap_exemption,
+        (SELECT constraints_json FROM scheduled_task_routing_constraints rcon
+          WHERE rcon.task_id = scheduled_tasks.task_id) AS routing_constraints_json,
         (SELECT changed_by_json FROM scheduled_task_changed_by cb
           WHERE cb.task_id = scheduled_tasks.task_id) AS changed_by_json
       FROM scheduled_tasks
@@ -1654,6 +1778,8 @@ export const layer = Layer.effect(
           WHERE s.task_id = scheduled_tasks.task_id) AS pinned_at,
         (SELECT pin_order_key FROM scheduled_task_sidebar s
           WHERE s.task_id = scheduled_tasks.task_id) AS pin_order_key,
+        (SELECT pin_ordered_at FROM scheduled_task_sidebar s
+          WHERE s.task_id = scheduled_tasks.task_id) AS pin_ordered_at,
         (SELECT last_run_thread_id FROM scheduled_task_sidebar s
           WHERE s.task_id = scheduled_tasks.task_id) AS last_run_thread_id,
         EXISTS (SELECT 1 FROM scheduled_task_default_model d
@@ -1705,6 +1831,10 @@ export const layer = Layer.effect(
           WHERE dp.task_id = scheduled_tasks.task_id) AS delegate_providers_json,
         (SELECT max_live_runs FROM scheduled_task_live_run_limit lr
           WHERE lr.task_id = scheduled_tasks.task_id) AS max_live_runs,
+        (SELECT exemption FROM scheduled_task_cap_exemption ce
+          WHERE ce.task_id = scheduled_tasks.task_id) AS cap_exemption,
+        (SELECT constraints_json FROM scheduled_task_routing_constraints rcon
+          WHERE rcon.task_id = scheduled_tasks.task_id) AS routing_constraints_json,
         (SELECT changed_by_json FROM scheduled_task_changed_by cb
           WHERE cb.task_id = scheduled_tasks.task_id) AS changed_by_json
       FROM scheduled_tasks
@@ -1993,16 +2123,19 @@ export const layer = Layer.effect(
     const writeMachineOrder = (order: ScheduledTaskProjectMachineOrder) =>
       sql`
         INSERT INTO scheduled_task_project_machine_orders (
-          project_key, project_json, order_json, revision_at, revision_environment_id
+          project_key, project_json, order_json, witness_environment_id,
+          revision_at, revision_environment_id
         ) VALUES (
           ${scheduledTaskSharedProjectKey(order.project)},
           ${JSON.stringify(order.project)},
-          ${JSON.stringify(order.order)},
+          ${JSON.stringify([...new Set(order.order)])},
+          ${scheduledTaskMachineOrderWitness(order)},
           ${order.revision.at},
           ${order.revision.environmentId}
         )
         ON CONFLICT (project_key) DO UPDATE SET
           order_json = excluded.order_json,
+          witness_environment_id = excluded.witness_environment_id,
           revision_at = excluded.revision_at,
           revision_environment_id = excluded.revision_environment_id
       `;
@@ -2011,16 +2144,43 @@ export const layer = Layer.effect(
       projectKey: string,
     ) {
       const [row] = yield* sql<MachineOrderRow>`
-        SELECT project_json, order_json, revision_at, revision_environment_id
+        SELECT project_json, order_json, witness_environment_id, revision_at, revision_environment_id
         FROM scheduled_task_project_machine_orders WHERE project_key = ${projectKey}`;
-      return row === undefined
-        ? undefined
-        : yield* decodeMachineOrderRow({
-            project: row.project_json,
-            order: row.order_json,
-            revision: { at: row.revision_at, environmentId: row.revision_environment_id },
-          });
+      return row === undefined ? undefined : yield* decodeMachineOrderRow(machineOrderFields(row));
     });
+
+    // The newer order first (the held one on a tie), then the machines only the others rank. Its
+    // witness was confirmed for its own machines only.
+    const combineMachineOrders = (
+      orders: ReadonlyArray<ScheduledTaskProjectMachineOrder | undefined>,
+    ) => {
+      const [first, ...rest] = orders
+        .filter((order) => order !== undefined)
+        .toSorted((a, b) => compareScheduledTaskSharedRevisions(b.revision, a.revision));
+      return {
+        order: [...new Set([...(first?.order ?? []), ...rest.flatMap((order) => order.order)])],
+        witness: scheduledTaskMachineOrderWitness(first),
+        witnessed: first?.order ?? [],
+      };
+    };
+
+    // The machines other than this one that must confirm the witness before an order carries it:
+    // all of them for a new witness, else those not under it in the stored order.
+    const machinesToConfirm = (
+      order: ReadonlyArray<EnvironmentId>,
+      witness: EnvironmentId | null,
+      stored: {
+        readonly witness: EnvironmentId | null;
+        readonly witnessed: ReadonlyArray<EnvironmentId>;
+      },
+    ) =>
+      witness === null
+        ? []
+        : order.filter(
+            (id) =>
+              id !== hereEnvironmentId &&
+              (witness !== stored.witness || !stored.witnessed.includes(id)),
+          );
 
     // A share whose project key changes takes its machine order along. A key that has an order
     // already keeps the newer of the two first, then the machines only the other one ranks.
@@ -2033,14 +2193,24 @@ export const layer = Layer.effect(
       const carried = yield* readMachineOrder(scheduledTaskSharedProjectKey(from));
       if (carried === undefined) return;
       const held = yield* readMachineOrder(toKey);
-      const [first, second] =
-        held === undefined ||
-        compareScheduledTaskSharedRevisions(carried.revision, held.revision) > 0
-          ? [carried.order, held?.order ?? []]
-          : [held.order, carried.order];
-      const order = [...first, ...second.filter((id) => !first.includes(id))];
-      if (held !== undefined && order.every((id, index) => held.order[index] === id)) return;
-      yield* writeMachineOrder({ project: to, order, revision: yield* stampOrderRevision(toKey) });
+      const combined = combineMachineOrders([held, carried]);
+      const { order } = combined;
+      // Nothing confirmed the witness to the machines only the older order ranks.
+      const witness =
+        machinesToConfirm(order, combined.witness, combined).length > 0 ? null : combined.witness;
+      if (
+        held !== undefined &&
+        order.every((id, index) => held.order[index] === id) &&
+        witness === scheduledTaskMachineOrderWitness(held)
+      ) {
+        return;
+      }
+      yield* writeMachineOrder({
+        project: to,
+        order,
+        witnessEnvironmentId: witness,
+        revision: yield* stampOrderRevision(toKey),
+      });
     });
 
     // Shares this machine keyed by a fork's upstream move once to its origin, with a new revision.
@@ -2104,6 +2274,8 @@ export const layer = Layer.effect(
         Effect.andThen(sql`DELETE FROM scheduled_task_group WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_delegate_providers WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_live_run_limit WHERE task_id = ${id}`),
+        Effect.andThen(sql`DELETE FROM scheduled_task_cap_exemption WHERE task_id = ${id}`),
+        Effect.andThen(sql`DELETE FROM scheduled_task_routing_constraints WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_changed_by WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_runs WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_threads WHERE task_id = ${id}`),
@@ -2394,7 +2566,7 @@ export const layer = Layer.effect(
       task: ScheduledTask,
     ) {
       const own: ModelSelection = launchModelSelection(yield* readSettings, task);
-      const route = Option.isNone(accountRouting)
+      const route: AccountRouting.LaunchRoute = Option.isNone(accountRouting)
         ? { selection: own, failover: null }
         : yield* accountRouting.value.failoverLaunch({
             selection: own,
@@ -2403,11 +2575,16 @@ export const layer = Layer.effect(
             ...(task.fallbackModelSelections === undefined
               ? {}
               : { fallbackModelSelections: task.fallbackModelSelections }),
+            ...(task.routingConstraints == null
+              ? {}
+              : { routingConstraints: task.routingConstraints }),
           });
       return {
         selection: route.selection,
+        requestedModelSelection: route.failover && own.autoAccount === true ? own : undefined,
         crossProviderFailoverFrom:
           route.failover?.reason === "usageLimit" ? route.failover.crossProviderFrom : undefined,
+        ...(route.degradedReason === undefined ? {} : { degradedReason: route.degradedReason }),
         failover:
           route.failover === null
             ? null
@@ -2737,7 +2914,6 @@ export const layer = Layer.effect(
                           }),
                     ),
                   );
-        const demand: { readonly demandId?: string | null } = begun.demand;
         // Set only once the mark committed, so a rolled-back attempt's error path cannot finish a
         // delivered run it never took over.
         runRecordId = begun.runId;
@@ -2768,6 +2944,16 @@ export const layer = Layer.effect(
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = promptMessageId(fireKey);
+        // Every occurrence serves a demand: a retry or replay of it keeps the same one, and the
+        // machines sharing a one-machine task name it by its slot, so a takeover keeps it too.
+        const identity: { readonly demandId?: string | null } = begun.demand;
+        const demand = {
+          demandId:
+            identity.demandId ??
+            (fire?.oneMachineSlot === undefined
+              ? originalDemandId("scheduled-task", hereEnvironmentId, active.id, fireKey)
+              : originalDemandId("scheduled-task", active.id, "one", fire.oneMachineSlot)),
+        };
         const read = prefetched ?? (yield* readPrompt);
         // A scheduled read can wait minutes for the network, so check memory again afterwards.
         const shortAfterRead =
@@ -2804,6 +2990,9 @@ export const layer = Layer.effect(
               messageId,
               scheduledTaskId: active.id,
               ...demand,
+              ...(active.routingConstraints == null
+                ? {}
+                : { routingConstraints: active.routingConstraints }),
               text,
               attachments: [],
               mode: "queue",
@@ -2853,8 +3042,17 @@ export const layer = Layer.effect(
                     yield* nameRunChat(task.id, runRecordId, threadId, active.group ?? null);
                   }
                   yield* milestone("launching", threadId);
+                  if (target.degradedReason !== undefined) {
+                    yield* Effect.logInfo("Scheduled task Auto routing degraded gracefully", {
+                      taskId: active.id,
+                      degradedReason: target.degradedReason,
+                      instanceId: target.selection.instanceId,
+                      model: target.selection.model,
+                    });
+                  }
                   const launched = yield* threadLaunch.launch({
                     commandId,
+                    requestedAtMs: DateTime.toEpochMillis(startedAt),
                     onMilestone: (name, threadId) =>
                       journal.record({
                         taskId: active.id,
@@ -2873,9 +3071,18 @@ export const layer = Layer.effect(
                       messageId,
                       scheduledTaskId: active.id,
                       ...demand,
+                      ...(target.requestedModelSelection === undefined
+                        ? {}
+                        : { requestedModelSelection: target.requestedModelSelection }),
                       ...(target.crossProviderFailoverFrom === undefined
                         ? {}
                         : { crossProviderFailoverFrom: target.crossProviderFailoverFrom }),
+                      ...(active.routingConstraints == null
+                        ? {}
+                        : { routingConstraints: active.routingConstraints }),
+                      ...(target.degradedReason === undefined
+                        ? {}
+                        : { degradedReason: target.degradedReason }),
                       text: prompt.success,
                       attachments: [],
                     },
@@ -3254,6 +3461,228 @@ export const layer = Layer.effect(
       return true;
     });
 
+    const capExemptionOf = (taskId: ScheduledTaskId) =>
+      sql<{ readonly exemption: string }>`
+        SELECT exemption FROM scheduled_task_cap_exemption WHERE task_id = ${taskId}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.map((rows) => Option.getOrNull(decodeCapExemption(rows[0]?.exemption))),
+      );
+
+    const routingConstraintsJsonOf = (taskId: ScheduledTaskId) =>
+      sql<{ readonly constraints_json: string }>`
+        SELECT constraints_json FROM scheduled_task_routing_constraints WHERE task_id = ${taskId}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.map((rows) => rows[0]?.constraints_json ?? null),
+      );
+
+    const isRepoCapacityExempt = Effect.fnUntraced(function* (task: ScheduledTask) {
+      if (task.interactionMode === "plan") return true;
+      const exemption = yield* capExemptionOf(task.id).pipe(Effect.orElseSucceed(() => null));
+      return exemption !== null;
+    });
+
+    const recordRepoCapacityDeferral = Effect.fn("ScheduledTaskService.recordRepoCapacityDeferral")(
+      function* (
+        task: ScheduledTask,
+        fire: ScheduledFire,
+        decision: RepoConcurrencyAdmission.RepoConcurrencyDecision,
+        checked?: {
+          readonly condition: RunConditionRow;
+          readonly check: ScheduledTaskRunCheck;
+          readonly startedAt: DateTime.DateTime;
+        },
+      ) {
+        const now = yield* localNow;
+        const retryAt = iso(DateTime.addDuration(now, REPO_CAPACITY_RETRY));
+        const following = nextRunAt(task, now);
+        const next =
+          task.schedule.type === "once" ||
+          following === null ||
+          Date.parse(retryAt) < Date.parse(following)
+            ? retryAt
+            : following;
+        const unmoved =
+          checked === undefined
+            ? occurrenceUnmoved(task)
+            : occurrenceAsChecked(task, checked.condition);
+        const skipped = yield* recordQuietSkip(task, fire, unmoved, {
+          reason: "repo_capacity",
+          next,
+          now,
+          ...(checked === undefined ? {} : { startedAt: checked.startedAt, check: checked.check }),
+        });
+        if (skipped) {
+          yield* Effect.logInfo(
+            "Deferring a schedule task run: repository concurrency cap reached",
+            {
+              taskId: task.id,
+              projectId: task.projectId,
+              scheduledFor: fire.scheduledFor ?? task.nextRunAt,
+              activeCount: decision.activeCount,
+              limit: decision.limit,
+              repoKey: decision.repoKey,
+              retryAt: next,
+            },
+          );
+          yield* notifyChanged;
+        }
+        return true;
+      },
+    );
+
+    /**
+     * Defers an automated scheduled occurrence while the task's repository is at or above its
+     * concurrent implementation thread cap across linked machines. Nothing ran, so the run columns
+     * stay and the occurrence retries shortly once a slot frees.
+     */
+    const skippedForRepoCapacity = Effect.fn("ScheduledTaskService.skippedForRepoCapacity")(
+      function* (
+        task: ScheduledTask,
+        fire: ScheduledFire,
+        /** The task's check that ran first; its answer goes into the record. */
+        checked?: {
+          readonly condition: RunConditionRow;
+          readonly check: ScheduledTaskRunCheck;
+          readonly startedAt: DateTime.DateTime;
+        },
+      ) {
+        if (Option.isNone(repoConcurrencyAdmission)) return false;
+        if (yield* isRepoCapacityExempt(task)) return false;
+        const decision = yield* repoConcurrencyAdmission.value.check({
+          projectId: task.projectId,
+        });
+        if (decision.allowed) return false;
+        return yield* recordRepoCapacityDeferral(task, fire, decision, checked);
+      },
+      (effect, task) =>
+        effect.pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning(
+                "Could not check repository concurrency cap for schedule task run",
+                {
+                  taskId: task.id,
+                  cause,
+                },
+              ).pipe(Effect.as(false)),
+          ),
+        ),
+    );
+
+    /**
+     * Serializes an automated scheduled launch against concurrent admissions on the same
+     * repository via `withReservation`. When capacity is full, records a quiet `repo_capacity`
+     * deferral without running `run`. Non-interrupt admission failures fail open so the task
+     * still runs; failures from `run` propagate unchanged.
+     */
+    const runWithRepoCapacitySlot = Effect.fn("ScheduledTaskService.runWithRepoCapacitySlot")(
+      function* <A, E, R>(
+        task: ScheduledTask,
+        fire: ScheduledFire,
+        run: () => Effect.Effect<A, E, R>,
+        checked?: {
+          readonly condition: RunConditionRow;
+          readonly check: ScheduledTaskRunCheck;
+          readonly startedAt: DateTime.DateTime;
+        },
+      ) {
+        if (Option.isNone(repoConcurrencyAdmission) || (yield* isRepoCapacityExempt(task))) {
+          yield* run();
+          return "ran" as const;
+        }
+        const admission = repoConcurrencyAdmission.value;
+        const outcome = yield* admission
+          .withReservation({ projectId: task.projectId }, () => Effect.exit(run()))
+          .pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.logWarning(
+                  "Could not check repository concurrency cap for schedule task run",
+                  {
+                    taskId: task.id,
+                    cause,
+                  },
+                ).pipe(Effect.as(null)),
+            ),
+          );
+        if (outcome === null) {
+          yield* run();
+          return "ran" as const;
+        }
+        if (!outcome.admitted) {
+          yield* recordRepoCapacityDeferral(task, fire, outcome.decision, checked).pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.logWarning(
+                  "Could not record repository concurrency deferral for schedule task run",
+                  {
+                    taskId: task.id,
+                    cause,
+                  },
+                ),
+            ),
+          );
+          return "skipped" as const;
+        }
+        if (outcome.value._tag === "Failure") {
+          return yield* Effect.failCause(outcome.value.cause);
+        }
+        return "ran" as const;
+      },
+    );
+
+    /**
+     * Why a run of `task` must wait for usage, or null when it can start. A due run and a waiting
+     * one are judged alike; `cachedOnly` judges without probing providers.
+     */
+    const usageBlockFor = Effect.fn("ScheduledTaskService.usageBlockFor")(function* (
+      task: ScheduledTask,
+      options: { readonly cachedOnly: boolean },
+    ) {
+      if (Option.isNone(accountRouting)) return null;
+      const delegates = task.delegateProviders ?? [];
+      if (task.threadId !== null && delegates.length === 0) return null;
+      const selection =
+        task.threadId === null ? launchModelSelection(yield* readSettings, task) : null;
+      const block = yield* accountRouting.value.scheduledRunBlock({
+        selection,
+        projectId: task.projectId,
+        delegates,
+        ...(task.fallbackModelSelections === undefined
+          ? {}
+          : { fallbackModelSelections: task.fallbackModelSelections }),
+        ...(task.routingConstraints == null ? {} : { routingConstraints: task.routingConstraints }),
+      });
+      if (!selection?.quotaAwareAuto || !quotaRouting) return block;
+      const recovery = yield* quotaRouting.availability({
+        projectId: task.projectId,
+        workClass: "scheduled",
+        ...(task.routingConstraints == null ? {} : { routingConstraints: task.routingConstraints }),
+        ...(task.workspaceStrategy.type === "existing_worktree"
+          ? { cwd: task.workspaceStrategy.worktreePath }
+          : {}),
+        requiredOptions: selection.options,
+        accepts: (provider) =>
+          !provider.supportedRuntimeModes?.length ||
+          provider.supportedRuntimeModes.includes(task.runtimeMode),
+        cachedOnly: options.cachedOnly,
+      });
+      return (recovery.kind === "measured" || recovery.kind === "estimated") &&
+        // An unknown end outlasts any measured recovery.
+        (!block || (block.until !== null && Date.parse(block.until) < recovery.atMs))
+        ? {
+            driver: recovery.driver,
+            until: DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs)),
+            accounts: [recovery.selection.instanceId],
+          }
+        : block;
+    });
+
     /**
      * Skips an occurrence while every account it could start on, or every account of a delegate
      * provider it needs, is out of usage. Like a no-work skip, nothing ran, so the run columns
@@ -3262,21 +3691,10 @@ export const layer = Layer.effect(
      */
     const skippedForUsage = Effect.fn("ScheduledTaskService.skippedForUsage")(
       function* (task: ScheduledTask, fire: ScheduledFire) {
-        if (Option.isNone(accountRouting)) return false;
         // Due rows come without the default model or delegate providers, so read the task afresh.
         const current = yield* findTask(task.id);
         if (current === null) return false;
-        const delegates = current.delegateProviders ?? [];
-        if (current.threadId !== null && delegates.length === 0) return false;
-        const block = yield* accountRouting.value.scheduledRunBlock({
-          selection:
-            current.threadId === null ? launchModelSelection(yield* readSettings, current) : null,
-          projectId: current.projectId,
-          delegates,
-          ...(current.fallbackModelSelections === undefined
-            ? {}
-            : { fallbackModelSelections: current.fallbackModelSelections }),
-        });
+        const block = yield* usageBlockFor(current, { cachedOnly: false });
         if (block === null) return false;
         const now = yield* localNow;
         const following = nextRunAt(current, now);
@@ -3285,6 +3703,7 @@ export const layer = Layer.effect(
         const waitsForRoom =
           current.schedule.type === "once" ||
           (current.schedule.type === "fixed_time" &&
+            block.until !== null &&
             (current.catchUpMissedRun ?? defaultCatchUpMissedRun(current.schedule)) &&
             (following === null || Date.parse(block.until) < Date.parse(following)));
         const unmoved = fire.localFixedTime
@@ -3294,7 +3713,9 @@ export const layer = Layer.effect(
           : occurrenceUnmoved(task);
         const skipped = yield* recordQuietSkip(task, fire, unmoved, {
           reason: "usage_limited",
-          ...(fire.localFixedTime && (waitsForRoom || following === block.until)
+          ...(fire.localFixedTime &&
+          block.until !== null &&
+          (waitsForRoom || following === block.until)
             ? {
                 usageHold: encodeUsageHold({
                   until: block.until,
@@ -3570,14 +3991,18 @@ export const layer = Layer.effect(
           ),
         );
         if (unchanged.length > 0) {
-          // A check can take minutes, so memory is judged again right before the chat starts.
+          // A check can take minutes, so memory and repo capacity are judged again right before the chat starts.
           if (
             yield* skippedForMemory(task, fire, { condition, check, startedAt: checkStartedAt })
           ) {
             return "skipped" as const;
           }
-          yield* runTask(task, "scheduled", undefined, { ...fire, check });
-          return "ran" as const;
+          return yield* runWithRepoCapacitySlot(
+            task,
+            fire,
+            () => runTask(task, "scheduled", undefined, { ...fire, check }),
+            { condition, check, startedAt: checkStartedAt },
+          );
         }
       }
       // Once the check is off the list, the next poll judges the occurrence due then afresh.
@@ -3597,6 +4022,7 @@ export const layer = Layer.effect(
     const startScheduledRun = Effect.fn("ScheduledTaskService.startScheduledRun")(function* (
       task: ScheduledTask,
       fire: ScheduledFire,
+      options?: { readonly repoCapacityPrechecked?: boolean },
     ) {
       // Due rows come without either, so look both up.
       const [condition] = yield* sql<RunConditionRow>`
@@ -3608,7 +4034,9 @@ export const layer = Layer.effect(
         ),
       );
       if (condition === undefined) {
-        const run = runTask(task, "scheduled", undefined, fire).pipe(Effect.asVoid);
+        const run = runWithRepoCapacitySlot(task, fire, () =>
+          runTask(task, "scheduled", undefined, fire),
+        ).pipe(Effect.asVoid);
         const readsFile = yield* sql`
           SELECT 1 FROM scheduled_task_prompt_files WHERE task_id = ${task.id}
         `.pipe(
@@ -3640,6 +4068,7 @@ export const layer = Layer.effect(
         );
         return;
       }
+      if (!options?.repoCapacityPrechecked && (yield* skippedForRepoCapacity(task, fire))) return;
       const checkStartedAt = yield* localNow;
       const claimed = yield* Ref.modify(runChecks, (checks) =>
         checks.has(task.id)
@@ -3688,17 +4117,30 @@ export const layer = Layer.effect(
         hereEnvironmentId,
         ...(yield* peerCheck.linkedEnvironmentIds),
       ]);
-      const { stored, order } = yield* sql.withTransaction(
+      const { stored, order, witness } = yield* sql.withTransaction(
         Effect.gen(function* () {
-          const storedOrder = (yield* readMachineOrder(key))?.order ?? [];
+          const storedRow = yield* readMachineOrder(key);
+          const storedOrder = storedRow?.order ?? [];
+          const storedWitness = scheduledTaskMachineOrderWitness(storedRow);
           const order = [...storedOrder, ...known.filter((id) => !storedOrder.includes(id))];
-          if (storedOrder.includes(hereEnvironmentId)) return { stored: storedOrder, order };
+          if (storedOrder.includes(hereEnvironmentId)) {
+            return { stored: storedOrder, order, witness: storedWitness };
+          }
+          // Machines appended unasked have not confirmed the witness, and this path can't wait on them.
+          const witness =
+            machinesToConfirm(order, storedWitness, {
+              witness: storedWitness,
+              witnessed: storedOrder,
+            }).length > 0
+              ? null
+              : storedWitness;
           yield* writeMachineOrder({
             project: sharing.project,
             order,
+            witnessEnvironmentId: witness,
             revision: yield* stampOrderRevision(key),
           });
-          return { stored: order, order };
+          return { stored: order, order, witness };
         }),
       );
       const excluded = new Set<string>(sharing.excludedEnvironmentIds);
@@ -3706,7 +4148,9 @@ export const layer = Layer.effect(
       const index = effective.indexOf(hereEnvironmentId);
       return {
         order: effective,
-        members: stored.filter((id) => !excluded.has(id)),
+        // A witness the task excludes keeps no copy and never runs it, but still answers claims.
+        members: stored.filter((id) => !excluded.has(id) || id === witness),
+        witness,
         rank: index === -1 ? effective.length : index,
       } satisfies OneMachinePlan;
     });
@@ -3759,6 +4203,34 @@ export const layer = Layer.effect(
               INSERT INTO scheduled_task_live_run_limit (task_id, max_live_runs)
               VALUES (${id}, ${limit})
               ON CONFLICT (task_id) DO UPDATE SET max_live_runs = excluded.max_live_runs
+            `;
+
+    const writeCapExemption = (
+      id: ScheduledTaskId,
+      exemption: RepoCapExemption | null | undefined,
+    ) =>
+      exemption === undefined
+        ? Effect.void
+        : exemption === null
+          ? sql`DELETE FROM scheduled_task_cap_exemption WHERE task_id = ${id}`
+          : sql`
+              INSERT INTO scheduled_task_cap_exemption (task_id, exemption)
+              VALUES (${id}, ${exemption})
+              ON CONFLICT (task_id) DO UPDATE SET exemption = excluded.exemption
+            `;
+
+    const writeRoutingConstraints = (
+      id: ScheduledTaskId,
+      constraints: AutoRoutingConstraints | null | undefined,
+    ) =>
+      constraints === undefined
+        ? Effect.void
+        : constraints === null || !hasRoutingConstraints(constraints)
+          ? sql`DELETE FROM scheduled_task_routing_constraints WHERE task_id = ${id}`
+          : sql`
+              INSERT INTO scheduled_task_routing_constraints (task_id, constraints_json)
+              VALUES (${id}, ${encodeRoutingConstraintsJson(constraints)})
+              ON CONFLICT (task_id) DO UPDATE SET constraints_json = excluded.constraints_json
             `;
 
     /** "keep" keeps the last read while the path stays the same; null drops it. */
@@ -4073,7 +4545,7 @@ export const layer = Layer.effect(
           if (peer.holder === here) held.add(peer.environmentId);
           else others.push(peer.holder);
         }
-        if (holdsQuorum(plan.members, held)) return { holder: here, unchecked };
+        if (holdsQuorum(plan.members, plan.witness, held)) return { holder: here, unchecked };
         const placeOf = (id: EnvironmentId) => {
           const index = plan.order.indexOf(id);
           return index === -1 ? plan.order.length : index;
@@ -4272,13 +4744,15 @@ export const layer = Layer.effect(
           replaces: EnvironmentId | null,
           liveRunsElsewhere: SharedTaskPeerCheck.PeerCheckResult["liveRunsElsewhere"],
         ) {
-          const fire = { scheduledFor: occurrence, catchUp: catchingUp };
+          const fire = { scheduledFor: occurrence, catchUp: catchingUp, oneMachineSlot: slot };
           // The limit counts the task's runs that still work on every machine.
           // With its sharing, so the skip lands on the slot every copy runs.
           if (yield* skippedAtLiveRunLimit(shared, fire, liveRunsElsewhere)) return;
           // A machine that could not start it claims nothing, so the next machine may run it.
           if (yield* skippedForMemory(task, fire)) return;
           if (yield* skippedForUsage(task, fire)) return;
+          // With its sharing, so a deferral lands on the aligned slot every copy runs.
+          if (yield* skippedForRepoCapacity(shared, fire)) return;
           const claim = yield* claimOneMachineOccurrence(task.id, slot, plan, replaces);
           yield* logUnchecked(claim.unchecked);
           if (claim.holder !== null && claim.holder !== hereEnvironmentId) {
@@ -4304,7 +4778,7 @@ export const layer = Layer.effect(
               }),
             ),
           );
-          return yield* startScheduledRun(task, fire);
+          return yield* startScheduledRun(shared, fire, { repoCapacityPrechecked: true });
         });
         // Every machine, also while watching one, since any of them may hold a run outside the
         // claims, such as one on an older version.
@@ -4816,18 +5290,12 @@ export const layer = Layer.effect(
     );
 
     const readMachineOrders = sql<MachineOrderRow>`
-      SELECT project_json, order_json, revision_at, revision_environment_id
+      SELECT project_json, order_json, witness_environment_id, revision_at, revision_environment_id
       FROM scheduled_task_project_machine_orders ORDER BY project_key ASC
     `.pipe(
       NodeSqliteClient.readOnly,
       Effect.flatMap((rows) =>
-        Effect.forEach(rows, (row) =>
-          decodeMachineOrderRow({
-            project: row.project_json,
-            order: row.order_json,
-            revision: { at: row.revision_at, environmentId: row.revision_environment_id },
-          }),
-        ),
+        Effect.forEach(rows, (row) => decodeMachineOrderRow(machineOrderFields(row))),
       ),
     );
 
@@ -4890,6 +5358,10 @@ export const layer = Layer.effect(
                     ? {}
                     : { delegateProviders: task.delegateProviders }),
                   ...(task.maxLiveRuns === undefined ? {} : { maxLiveRuns: task.maxLiveRuns }),
+                  ...(task.capExemption === undefined ? {} : { capExemption: task.capExemption }),
+                  ...(task.routingConstraints === undefined
+                    ? {}
+                    : { routingConstraints: task.routingConstraints }),
                   runtimeMode: task.runtimeMode,
                   interactionMode: task.interactionMode,
                   createdBy: task.createdBy,
@@ -4899,6 +5371,7 @@ export const layer = Layer.effect(
                   group: task.group ?? null,
                   pausedWithGroup: task.pausedWithGroup === true,
                   changedBy: task.changedBy ?? null,
+                  ...(task.placement === undefined ? {} : { placement: task.placement }),
                 },
               ],
         );
@@ -5080,7 +5553,8 @@ export const layer = Layer.effect(
         ON CONFLICT (task_id) DO UPDATE SET
           placement = excluded.placement,
           pinned_at = excluded.pinned_at,
-          pin_order_key = NULL
+          pin_order_key = NULL,
+          pin_ordered_at = NULL
         RETURNING task_id
       `;
 
@@ -5192,7 +5666,58 @@ export const layer = Layer.effect(
             );
       // Omitted keeps the stored choice.
       const sharedRunOn = input.shared?.runOn ?? existingTask?.shared?.runOn;
-      const machineOrder = input.shared?.machineOrder;
+      const machineOrder =
+        input.shared?.machineOrder === undefined
+          ? undefined
+          : [...new Set(input.shared.machineOrder)];
+      // Omitted keeps the stored witness; null clears it.
+      const witnessInput = input.shared?.witnessEnvironmentId;
+      // The project a re-keyed share carries its machine order from.
+      const carriedFrom =
+        sharedProject !== null &&
+        existingTask?.shared != null &&
+        existingTask.projectId === input.projectId
+          ? existingTask.shared.project
+          : null;
+      const savesMachineOrder =
+        sharedProject !== null && (machineOrder !== undefined || witnessInput !== undefined);
+      // The order and witness this save stores, and the machines that must confirm that witness.
+      const resolveMachineOrder = Effect.fn("ScheduledTaskService.resolveMachineOrder")(function* (
+        project: ScheduledTaskSharing["project"],
+      ) {
+        const stored = combineMachineOrders(
+          yield* Effect.forEach([project, ...(carriedFrom === null ? [] : [carriedFrom])], (from) =>
+            readMachineOrder(scheduledTaskSharedProjectKey(from)),
+          ),
+        );
+        const order = machineOrder ?? stored.order;
+        // A kept witness the new order leaves out goes with it.
+        const witness =
+          witnessInput === undefined
+            ? scheduledTaskMachineOrderWitness({ order, witnessEnvironmentId: stored.witness })
+            : witnessInput;
+        if (witness !== null && !order.includes(witness)) return yield* witnessNotInOrder(id);
+        return { order, witness, toConfirm: machinesToConfirm(order, witness, stored) };
+      });
+      // Asked before the transaction, which can't wait on the network, and checked again in it.
+      const confirmedForWitness = new Set<EnvironmentId>();
+      if (savesMachineOrder && sharedProject !== null) {
+        const { toConfirm } = yield* resolveMachineOrder(sharedProject).pipe(
+          Effect.mapError((cause) =>
+            isScheduledTaskError(cause)
+              ? cause
+              : taskError("Could not read the machine order.", { taskId: id, cause }),
+          ),
+        );
+        if (toConfirm.length > 0) {
+          const unconfirmed = yield* peerCheck.unconfirmedWitnessSupport({
+            taskId: id,
+            peers: toConfirm,
+          });
+          if (unconfirmed.length > 0) return yield* witnessUnconfirmed(id, unconfirmed);
+          for (const machine of toConfirm) confirmedForWitness.add(machine);
+        }
+      }
       // Omitted keeps the stored file, so a client that predates prompt files can re-save a task.
       const promptFilePath =
         input.promptFile === undefined
@@ -5383,6 +5908,8 @@ export const layer = Layer.effect(
             yield* writeCatchUp(id, input.catchUpMissedRun);
             yield* writeDelegateProviders(id, input.delegateProviders);
             yield* writeMaxLiveRuns(id, input.maxLiveRuns);
+            yield* writeCapExemption(id, input.capExemption);
+            yield* writeRoutingConstraints(id, input.routingConstraints);
             yield* writeRunCondition(id, runCondition);
             yield* writePromptFile(
               id,
@@ -5399,18 +5926,26 @@ export const layer = Layer.effect(
                 excludedEnvironmentIds: sharedExclusions,
                 ...(sharedRunOn === undefined ? {} : { runOn: sharedRunOn }),
               });
-              if (machineOrder !== undefined) {
+              if (savesMachineOrder) {
+                const { order, witness, toConfirm } = yield* resolveMachineOrder(sharedProject);
+                // An order that changed since the machines were asked names the ones it gained.
+                const unconfirmed = toConfirm.filter(
+                  (machine) => !confirmedForWitness.has(machine),
+                );
+                if (unconfirmed.length > 0) return yield* witnessUnconfirmed(id, unconfirmed);
                 const key = scheduledTaskSharedProjectKey(sharedProject);
-                yield* writeMachineOrder({
-                  project: sharedProject,
-                  order: machineOrder,
-                  revision: yield* stampOrderRevision(key),
-                });
-              } else if (
-                existingTask?.shared != null &&
-                existingTask.projectId === input.projectId
-              ) {
-                yield* carryMachineOrder(existingTask.shared.project, sharedProject);
+                // Clearing a witness where no order is stored yet would sync out an empty order
+                // newer than one a peer holds.
+                if (order.length > 0 || machineOrder !== undefined) {
+                  yield* writeMachineOrder({
+                    project: sharedProject,
+                    order,
+                    witnessEnvironmentId: witness,
+                    revision: yield* stampOrderRevision(key),
+                  });
+                }
+              } else if (carriedFrom !== null) {
+                yield* carryMachineOrder(carriedFrom, sharedProject);
               }
             } else if ((yield* storedRevisions(id)).shared !== null) {
               yield* writeDeletion(id, yield* stampRevision(id));
@@ -5437,16 +5972,29 @@ export const layer = Layer.effect(
         return yield* sql
           .withTransaction(
             Effect.gen(function* () {
+              const key = scheduledTaskSharedProjectKey(order.project);
               const [stored] = yield* sql<SharedRevisionRow>`
                 SELECT revision_at, revision_environment_id
                 FROM scheduled_task_project_machine_orders
-                WHERE project_key = ${scheduledTaskSharedProjectKey(order.project)}`;
-              if (
-                stored !== undefined &&
-                compareScheduledTaskSharedRevisions(order.revision, toRevision(stored)!) <= 0
-              ) {
-                return { outcome: "stale" as const };
+                WHERE project_key = ${key}`;
+              const compare =
+                stored === undefined
+                  ? 1
+                  : compareScheduledTaskSharedRevisions(order.revision, toRevision(stored)!);
+              // A machine before witnesses passes the order on without one, so a copy at the same
+              // revision fills in the witness the stored one was applied without.
+              const witness = scheduledTaskMachineOrderWitness(order);
+              if (compare === 0 && witness !== null) {
+                const filled = yield* sql`
+                  UPDATE scheduled_task_project_machine_orders
+                  SET witness_environment_id = ${witness}
+                  WHERE project_key = ${key} AND witness_environment_id IS NULL
+                    AND EXISTS (SELECT 1 FROM json_each(order_json) WHERE value = ${witness})
+                  RETURNING project_key
+                `;
+                return { outcome: filled.length > 0 ? ("applied" as const) : ("stale" as const) };
               }
+              if (compare <= 0) return { outcome: "stale" as const };
               yield* writeMachineOrder(order);
               return { outcome: "applied" as const };
             }),
@@ -5533,6 +6081,15 @@ export const layer = Layer.effect(
             const liveRunLimitDiffers =
               task.maxLiveRuns !== undefined &&
               task.maxLiveRuns !== (yield* liveRunLimitOf(taskId));
+            const capExemptionDiffers =
+              task.capExemption !== undefined &&
+              task.capExemption !== (yield* capExemptionOf(taskId));
+            const routingConstraintsDiffers =
+              task.routingConstraints !== undefined &&
+              (task.routingConstraints === null || !hasRoutingConstraints(task.routingConstraints)
+                ? null
+                : encodeRoutingConstraintsJson(task.routingConstraints)) !==
+                (yield* routingConstraintsJsonOf(taskId));
             const [changedBy] = yield* sql<{ readonly changed_by_json: string }>`
               SELECT changed_by_json FROM scheduled_task_changed_by WHERE task_id = ${taskId}`;
             // One revision has one author, so only a copy that lacked it can be filled in.
@@ -5563,6 +6120,8 @@ export const layer = Layer.effect(
               !promptFileDiffers &&
               !delegatesDiffer &&
               !liveRunLimitDiffers &&
+              !capExemptionDiffers &&
+              !routingConstraintsDiffers &&
               !changedByMissing &&
               filledDescription.length === 0 &&
               filledFallbacks.length === 0
@@ -5574,6 +6133,10 @@ export const layer = Layer.effect(
             if (promptFileDiffers) yield* writePromptFile(taskId, task.promptFile ?? null, null);
             if (delegatesDiffer) yield* writeDelegateProviders(taskId, task.delegateProviders);
             if (liveRunLimitDiffers) yield* writeMaxLiveRuns(taskId, task.maxLiveRuns);
+            if (capExemptionDiffers) yield* writeCapExemption(taskId, task.capExemption);
+            if (routingConstraintsDiffers) {
+              yield* writeRoutingConstraints(taskId, task.routingConstraints);
+            }
             if (changedByMissing) yield* writeChangedBy(taskId, task.changedBy ?? null);
             return { outcome: "applied" as const };
           }),
@@ -5696,13 +6259,14 @@ export const layer = Layer.effect(
         runCount: existingTask?.runCount ?? 0,
       };
       const placement =
-        existingTask === null
-          ? (yield* serverSettings.getSettings.pipe(
+        existingTask !== null
+          ? undefined
+          : (task.placement ??
+            (yield* serverSettings.getSettings.pipe(
               Effect.mapError((cause) =>
                 taskError("Could not read schedule task settings.", { taskId: id, cause }),
               ),
-            )).scheduledTaskDefaultPlacement
-          : undefined;
+            )).scheduledTaskDefaultPlacement);
       const applied = yield* commit(
         Effect.gen(function* () {
           const created = existingTask === null && !(yield* hasTask(id));
@@ -5727,6 +6291,8 @@ export const layer = Layer.effect(
             : writeGroup(id, task.group, task.pausedWithGroup === true && !task.enabled);
           yield* writeDelegateProviders(id, task.delegateProviders);
           yield* writeMaxLiveRuns(id, task.maxLiveRuns);
+          yield* writeCapExemption(id, task.capExemption);
+          yield* writeRoutingConstraints(id, task.routingConstraints);
           // A copy that does not say who made its revision leaves the author unknown here, not
           // the author of the revision it replaces.
           yield* writeChangedBy(id, task.changedBy ?? null);
@@ -5938,13 +6504,15 @@ export const layer = Layer.effect(
     const reorderPinned: ScheduledTaskService["Service"]["reorderPinned"] = Effect.fn(
       "ScheduledTaskService.reorderPinned",
     )(function* (input) {
+      const orderedAt = iso(yield* localNow);
       const changed = yield* sql
         .withTransaction(
           Effect.forEach(
             input.assignments,
             ({ id, orderKey }) =>
               sql<{ task_id: ScheduledTaskId }>`
-              UPDATE scheduled_task_sidebar SET pin_order_key = ${orderKey}
+              UPDATE scheduled_task_sidebar
+              SET pin_order_key = ${orderKey}, pin_ordered_at = ${orderedAt}
               WHERE task_id = ${id} AND pinned_at IS NOT NULL
                 AND EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${id})
               RETURNING task_id
@@ -7159,6 +7727,84 @@ export const layer = Layer.effect(
     });
     yield* scheduler.register("webhook-coalescing", dispatchPending());
 
+    const readmitUsageWaits = Effect.fn("ScheduledTaskService.readmitUsageWaits")(function* () {
+      if (Option.isNone(accountRouting)) return;
+      let cursor = "";
+      while (true) {
+        const rows = yield* sql<{
+          task_id: ScheduledTaskId;
+          updated_at: string;
+          next_run_at: string | null;
+        }>`
+          SELECT t.task_id, t.updated_at, t.next_run_at FROM scheduled_tasks t
+          WHERE t.task_id > ${cursor} AND t.enabled = 1
+            AND t.last_run_at IS NULL AND t.last_run_status <> 'running'
+            AND json_extract(t.schedule_json, '$.type') = 'once'
+            AND EXISTS (
+              SELECT 1 FROM scheduled_task_runs r WHERE r.task_id = t.task_id
+                AND r.skip_reason = 'usage_limited' AND r.completed_at = t.updated_at
+                AND json_extract(r.usage_limit_json, '$.until') IS t.next_run_at
+            )
+          ORDER BY t.task_id LIMIT 100
+        `;
+        for (const row of rows) {
+          const task = yield* findTask(row.task_id);
+          if (task === null || task.updatedAt !== row.updated_at) continue;
+          if ((yield* usageBlockFor(task, { cachedOnly: true })) !== null) continue;
+          const now = iso(yield* localNow);
+          const moved = yield* sql`
+            UPDATE scheduled_tasks SET next_run_at = ${now}, updated_at = ${now}
+            WHERE task_id = ${task.id} AND updated_at = ${row.updated_at}
+              AND enabled = 1 AND next_run_at IS ${row.next_run_at} AND last_run_at IS NULL
+              AND last_run_status <> 'running'
+            RETURNING task_id
+          `;
+          if (moved.length > 0) yield* notifyChanged;
+        }
+        if (rows.length < 100) return;
+        cursor = rows[rows.length - 1]!.task_id;
+      }
+    });
+    const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    if (Option.isSome(registry)) {
+      yield* Stream.merge(
+        Stream.fromEffect(registry.value.getProviders),
+        registry.value.streamChanges,
+      ).pipe(
+        Stream.map((providers) =>
+          JSON.stringify(
+            providers.map((provider) => [
+              provider.instanceId,
+              provider.enabled,
+              provider.installed,
+              provider.auth.status,
+              provider.status,
+              provider.availability,
+              provider.billingKind,
+              provider.models,
+              provider.usageLimits?.credits,
+              provider.payPerUse?.balanceState,
+              provider.usageLimits?.usageAllowed,
+              provider.usageLimits?.windows.map((window) => [
+                window.id,
+                window.usedPercent,
+                window.resetsAt,
+              ]),
+            ]),
+          ),
+        ),
+        Stream.changes,
+        Stream.runForEach(() =>
+          readmitUsageWaits().pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not readmit schedule tasks waiting for usage", { cause }),
+            ),
+          ),
+        ),
+        Effect.forkIn(serviceScope),
+      );
+    }
+
     // Following tasks list the model settings resolve for them, so default changes re-send it.
     yield* serverSettings.streamChanges.pipe(
       Stream.map((settings) =>
@@ -7179,6 +7825,7 @@ export const layer = Layer.effect(
     return ScheduledTaskService.of({
       list,
       subscribeList,
+      subscribeChanges: PubSub.subscribe(changesPubSub).pipe(Effect.map(Stream.fromSubscription)),
       upsert,
       setEnabled,
       setPlacement,

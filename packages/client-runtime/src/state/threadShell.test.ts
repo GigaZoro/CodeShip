@@ -31,6 +31,8 @@ function makeHarness(
   const snapshotAtom = Atom.family((_environmentId: EnvironmentId) =>
     Atom.make<OrchestrationV2ShellSnapshot | null>(v2ShellSnapshot),
   );
+  const stalledAfterMsAtom = Atom.make<number | null>(null);
+  const showsLastKnownStateAtom = Atom.family((_environmentId: EnvironmentId) => Atom.make(false));
   const catalogValueAtom = Atom.make({
     isReady: true,
     entries: new Map(
@@ -53,10 +55,14 @@ function makeHarness(
     registry,
     snapshotAtom,
     catalogValueAtom,
+    stalledAfterMsAtom,
+    showsLastKnownStateAtom,
     threads: createEnvironmentThreadShellAtoms({
       catalogValueAtom,
       snapshotAtom,
       hiddenThreadTagsAtom: () => Atom.make(null),
+      stalledAfterMsAtom: () => stalledAfterMsAtom,
+      showsLastKnownStateAtom,
     }),
   };
 }
@@ -297,6 +303,7 @@ describe("v2 thread shell lists", () => {
       catalogValueAtom,
       snapshotAtom: () => snapshot,
       hiddenThreadTagsAtom: () => Atom.make(null),
+      stalledAfterMsAtom: () => Atom.make(null),
     });
     const inputs = threads.childThreadInputsAtom({ environmentId, threadId: v2ThreadShell.id });
     const other = threads.childThreadInputsAtom({
@@ -825,6 +832,34 @@ describe("v2 thread shell lists", () => {
     registry.dispose();
   });
 
+  it("drops a delegated child's run from its parent while the child's machine is unreachable", () => {
+    const { registry, threads, snapshotAtom, showsLastKnownStateAtom } = makeHarness([
+      environmentId,
+      remoteEnvironmentId,
+    ]);
+    const parent = { ...v2ThreadShell, status: "idle" as const };
+    const task = {
+      ...v2ThreadShell,
+      id: ThreadId.make("remote-task"),
+      status: "running" as const,
+      activityRunStatus: "running" as const,
+      delegatedFrom: { environmentId, threadId: parent.id, title: parent.title },
+    };
+    registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [parent] });
+    registry.set(snapshotAtom(remoteEnvironmentId), { ...v2ShellSnapshot, threads: [task] });
+    const children = threads.runningChildThreadsAtom({ environmentId, threadId: parent.id });
+    const dispose = registry.mount(children);
+    expect(registry.get(children).map((child) => child.threadId)).toEqual([task.id]);
+
+    registry.set(showsLastKnownStateAtom(remoteEnvironmentId), true);
+    expect(registry.get(children)).toEqual([]);
+
+    registry.set(showsLastKnownStateAtom(remoteEnvironmentId), false);
+    expect(registry.get(children).map((child) => child.threadId)).toEqual([task.id]);
+    dispose();
+    registry.dispose();
+  });
+
   it("brings an approval up a chain of tasks across three environments to its root", () => {
     const thirdEnvironmentId = EnvironmentId.make("third-environment-v2");
     const { registry, threads, snapshotAtom } = makeHarness([
@@ -1092,6 +1127,28 @@ describe("v2 thread shell lists", () => {
     } finally {
       disposeOrder();
       disposeListed();
+      dispose();
+      harness.registry.dispose();
+    }
+  });
+
+  it("gives streaming threads a changed stall limit at once", () => {
+    const harness = makeHarness();
+    const runId = RunId.make("stall-limit-run");
+    harness.registry.set(harness.snapshotAtom(environmentId), {
+      ...v2ShellSnapshot,
+      threads: [{ ...v2ThreadShell, latestRunId: runId, activeRunId: runId, status: "running" }],
+    });
+    const listAtom = harness.threads.quietThreadShellsAtom;
+    const dispose = harness.registry.mount(listAtom);
+    const limit = () => harness.registry.get(listAtom)[0]?.stalledAfterMs;
+    try {
+      expect(limit()).toBeUndefined();
+      harness.registry.set(harness.stalledAfterMsAtom, 600_000);
+      expect(limit()).toBe(600_000);
+      harness.registry.set(harness.stalledAfterMsAtom, null);
+      expect(limit()).toBeUndefined();
+    } finally {
       dispose();
       harness.registry.dispose();
     }

@@ -1,11 +1,16 @@
-import {
-  type OrchestratorMcpLastRedemption,
-  type OrchestratorMcpRedemptionOutcome,
-  type ProviderConsumeResetCreditOutcome,
-  type ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderResetKind,
-} from "@t3tools/contracts";
+import type {
+  OrchestratorMcpLastRedemption,
+  OrchestratorMcpRedemptionOutcome,
+} from "@t3tools/contracts/orchestratorMcp";
+import { isProviderAvailable } from "@t3tools/contracts/provider";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type {
+  ProviderConsumeResetCreditOutcome,
+  ServerProviderResetKind,
+} from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { resolveSelectableModel } from "@t3tools/shared/model";
+import { accountUsageTier, usageScopeCoversModel } from "@t3tools/shared/usageLimits";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -18,7 +23,11 @@ import * as ResetCreditRedemption from "../orchestration-v2/ResetCreditRedemptio
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { decideUsageReset } from "./usageResetRule.ts";
+import {
+  providerResetDecisions,
+  type UsageResetClaim,
+  type UsageResetDecision,
+} from "./usageResetRule.ts";
 
 // A claim that used nothing is tried again no sooner than this, so a provider that keeps refusing
 // is not asked, and the account not read uncached, every tick.
@@ -30,19 +39,6 @@ const OUTCOMES = {
   nothingToReset: "not_limited",
   noCredit: "no_reset",
 } as const satisfies Record<ProviderConsumeResetCreditOutcome, OrchestratorMcpRedemptionOutcome>;
-
-/** The unscoped meters of an account share its driver's limit id; a scoped meter has its own. */
-const ACCOUNT_LIMIT_IDS: Readonly<Record<string, string>> = {
-  claudeAgent: "claude",
-  codex: "codex",
-};
-
-interface Claim {
-  readonly kind: ServerProviderResetKind;
-  readonly limitId: string;
-  readonly boundaryMs: number;
-  readonly reason: "reset-too-far" | "reset-expiring";
-}
 
 /** The last claim tried on an account, and whether another try of the same one is pointless. */
 interface Attempt {
@@ -71,26 +67,63 @@ export class UsageResetRedeemer extends Context.Service<
 
 const isRedeemable = (provider: ServerProvider) =>
   provider.enabled &&
+  provider.billingKind !== "payPerUse" &&
   provider.auth.status === "authenticated" &&
   // An account another instance already uses is that instance's to redeem.
   provider.availability !== "unavailable" &&
-  provider.usageLimits?.accountKey !== undefined &&
-  ACCOUNT_LIMIT_IDS[provider.driver] !== undefined;
+  provider.usageLimits?.accountKey !== undefined;
 
-/** The claim the rule calls for on this reading, or null when the account runs, waits or has nothing to claim. */
-function claimFor(provider: ServerProvider, nowMs: number, maxWaitHours: number): Claim | null {
-  const limits = provider.usageLimits;
-  const accountLimitId = ACCOUNT_LIMIT_IDS[provider.driver];
-  if (limits === undefined || accountLimitId === undefined) return null;
-  const decision = decideUsageReset(limits, { nowMs, maxWaitHours, accountLimitId });
-  return decision.action === "claim" ? decision : null;
+const isClaim = (decision: UsageResetDecision): decision is UsageResetClaim =>
+  decision.action === "claim";
+
+/** The first claim the rule calls for on this reading, or null when no limit calls for one. */
+function claimFor(
+  provider: ServerProvider,
+  nowMs: number,
+  maxWaitHours: number,
+): UsageResetClaim | null {
+  return providerResetDecisions(provider, { nowMs, maxWaitHours }).find(isClaim) ?? null;
+}
+
+function hasRoomBeforeReset(
+  provider: ServerProvider,
+  claim: UsageResetClaim,
+  providers: ReadonlyArray<ServerProvider>,
+  nowMs: number,
+): boolean {
+  const scope = claim.limitId.split("_scoped:")[1];
+  const models = provider.models.filter(
+    (model) => scope === undefined || usageScopeCoversModel(scope, model.slug),
+  );
+  return providers.some((candidate) => {
+    if (
+      candidate.driver !== provider.driver ||
+      !candidate.enabled ||
+      !candidate.installed ||
+      candidate.status === "error" ||
+      candidate.auth.status !== "authenticated" ||
+      !isProviderAvailable(candidate)
+    )
+      return false;
+    const hasRoom = (model?: string) => {
+      const tier = accountUsageTier(candidate, nowMs, model);
+      return tier === 0;
+    };
+    return (
+      models.some((model) => {
+        const resolved = resolveSelectableModel(candidate.driver, model.slug, candidate.models);
+        return resolved !== null && hasRoom(resolved);
+      }) ||
+      (models.length === 0 && scope === undefined && hasRoom())
+    );
+  });
 }
 
 /** The same shape for both drivers, so one boundary of one limit is claimed once. */
-const attemptKey = (accountKey: string, claim: Claim) =>
+const attemptKey = (accountKey: string, claim: UsageResetClaim) =>
   `banked-reset:${accountKey}:${claim.limitId}:${Math.floor(claim.boundaryMs / 1000)}`;
 
-const sameClaim = (left: Claim, right: Claim | null) =>
+const sameClaim = (left: UsageResetClaim, right: UsageResetClaim | null) =>
   right !== null &&
   left.kind === right.kind &&
   left.limitId === right.limitId &&
@@ -115,11 +148,13 @@ export const layer = Layer.effect(
     const redeemOn = Effect.fn("UsageResetRedeemer.redeemOn")(function* (
       provider: ServerProvider,
       maxWaitHours: number,
+      providers: ReadonlyArray<ServerProvider>,
     ) {
       const { instanceId } = provider;
       const accountKey = provider.usageLimits?.accountKey;
       const first = claimFor(provider, yield* nowMs, maxWaitHours);
       if (first === null || accountKey === undefined) return;
+      if (hasRoomBeforeReset(provider, first, providers, yield* nowMs)) return;
       const key = attemptKey(accountKey, first);
       const previous = (yield* Ref.get(attempts)).get(instanceId);
       if (previous?.key === key && previous.kind === first.kind) {
@@ -137,7 +172,11 @@ export const layer = Layer.effect(
               current.redeemUsageResets && fresh.usageLimits?.accountKey === accountKey
                 ? claimFor(fresh, yield* nowMs, current.maxPlanResetWaitHours)
                 : null;
-            return sameClaim(first, claim) ? request : null;
+            if (!sameClaim(first, claim)) return null;
+            const peers = (yield* providerRegistry.getProviders).map((candidate) =>
+              candidate.instanceId === fresh.instanceId ? fresh : candidate,
+            );
+            return hasRoomBeforeReset(fresh, first, peers, yield* nowMs) ? null : request;
           }),
         )
         .pipe(
@@ -175,7 +214,7 @@ export const layer = Layer.effect(
       const providers = yield* providerRegistry.getProviders;
       // One claim per account per tick: the next reading shows what the claim cleared.
       for (const provider of providers.filter(isRedeemable)) {
-        yield* redeemOn(provider, current.maxPlanResetWaitHours).pipe(
+        yield* redeemOn(provider, current.maxPlanResetWaitHours, providers).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("usage-reset-redeemer.sweep-failed", {
               instanceId: provider.instanceId,

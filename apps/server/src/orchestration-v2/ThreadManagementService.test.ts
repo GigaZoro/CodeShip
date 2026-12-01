@@ -1,25 +1,27 @@
-import { expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
   MessageId,
   NodeId,
-  type OrchestrationV2Command,
-  type OrchestrationV2Run,
-  type OrchestrationV2ServerCommand,
   ProviderThreadId,
   ProviderSessionId,
-  type OrchestrationV2StoredEvent,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2ThreadShell,
-  DEFAULT_SERVER_SETTINGS,
-  ProviderDriverKind,
   ProjectId,
-  ProviderInstanceId,
   RunId,
   ScheduledTaskId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2Run,
+  OrchestrationV2ServerCommand,
+  OrchestrationV2StoredEvent,
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -35,6 +37,7 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as AccountRouting from "./AccountRouting.ts";
+import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -57,13 +60,15 @@ it("stamps authoritative provenance on commands that create threads or messages"
     interactionMode: "default",
     branch: null,
     worktreePath: null,
-    // A client cannot claim a linked environment's origin, or a parent there.
+    // A client cannot claim a linked environment's origin, a parent there, a launching chat or a cap bypass.
+    repoCapBypass: "user_requested",
     linkOrigin: { sessionId: "forged", label: "Somewhere else" },
     delegatedFrom: {
       environmentId: EnvironmentId.make("environment:elsewhere"),
       threadId: ThreadId.make("thread:elsewhere"),
       title: "Somewhere else",
     },
+    launchedFrom: { threadId: ThreadId.make("thread:forged-launcher") },
   };
 
   const stamped = ThreadManagementService.withCreationProvenance(command, {
@@ -76,6 +81,20 @@ it("stamps authoritative provenance on commands that create threads or messages"
   });
   expect(stamped).not.toHaveProperty("linkOrigin");
   expect(stamped).not.toHaveProperty("delegatedFrom");
+  expect(stamped).not.toHaveProperty("launchedFrom");
+  expect(stamped).not.toHaveProperty("repoCapBypass");
+
+  const edit = ThreadManagementService.withCreationProvenance(
+    {
+      type: "queued-run.edit",
+      commandId: CommandId.make("command:thread-management:edit"),
+      threadId: ThreadId.make("thread:thread-management:create"),
+      runId: RunId.make("run:thread-management:edit"),
+      text: "Mine again",
+    },
+    { createdBy: "user", creationSource: "mobile" },
+  );
+  expect(edit).toMatchObject({ editedBy: { createdBy: "user", creationSource: "mobile" } });
 });
 
 const layerReceiptsTest = CommandReceiptStore.layer.pipe(
@@ -87,23 +106,38 @@ const layerDispatchChokepointTest =
     settingsLayer: ReturnType<typeof ServerSettings.layerTest>,
     options: {
       readonly autoAccount?: boolean;
+      /** The thread already ran, so Auto routing keeps it on its provider unless every account is out. */
+      readonly started?: boolean;
+      readonly latestRunModelSelection?: OrchestrationV2ThreadShell["modelSelection"];
+      readonly quotaRouting?: Layer.Layer<AutoQuotaRouting.AutoQuotaRouting>;
       readonly accountRouting?: Layer.Layer<AccountRouting.AccountRouting>;
       readonly runs?: (threadId: ThreadId) => ReadonlyArray<Partial<OrchestrationV2Run>>;
+      readonly providerThreads?: ReadonlyArray<unknown>;
+      /** The thread's own pick, when it is not `codex_work`'s "test" model. */
+      readonly modelSelection?: ModelSelection;
     } = {},
   ) =>
   (dispatched: Array<OrchestrationV2ServerCommand>) => {
+    const modelSelection = options.modelSelection ?? {
+      instanceId: ProviderInstanceId.make("codex_work"),
+      model: "test",
+      ...(options.autoAccount ? { autoAccount: true } : {}),
+    };
     const thread = {
       id: ThreadId.make("thread:thread-management:chokepoint"),
       projectId: ProjectId.make("project:thread-management:chokepoint"),
-      providerInstanceId: ProviderInstanceId.make("codex_work"),
-      activeProviderThreadId: null,
-      latestRunId: null,
+      providerInstanceId: modelSelection.instanceId,
+      activeProviderThreadId: options.started
+        ? ProviderThreadId.make("provider-thread:started")
+        : null,
+      latestRunId: options.started
+        ? RunId.make("run:thread-management:started")
+        : options.latestRunModelSelection
+          ? RunId.make("last-auto-run")
+          : null,
+      latestRunModelSelection: options.latestRunModelSelection,
       deletedAt: null,
-      modelSelection: {
-        instanceId: ProviderInstanceId.make("codex_work"),
-        model: "test",
-        ...(options.autoAccount ? { autoAccount: true } : {}),
-      },
+      modelSelection,
     };
     return ThreadManagementService.layer.pipe(
       Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
@@ -113,6 +147,7 @@ const layerDispatchChokepointTest =
             Effect.succeed({
               thread,
               runs: options.runs?.(threadId) ?? [],
+              providerThreads: options.providerThreads ?? [],
               providerTurns: [],
               messages: [],
               turnItems: [],
@@ -126,6 +161,7 @@ const layerDispatchChokepointTest =
         }),
       ),
       Layer.provide(options.accountRouting ?? Layer.empty),
+      Layer.provide(options.quotaRouting ?? Layer.empty),
       Layer.provide(settingsLayer),
       Layer.provideMerge(layerReceiptsTest),
     );
@@ -173,6 +209,91 @@ it.effect(
   },
 );
 
+it.effect(
+  "the dispatch chokepoint allows interactive user turns on allowBackground: false while refusing background dispatches",
+  () => {
+    const projectId = ProjectId.make("project:thread-management:chokepoint");
+    const threadId = ThreadId.make("thread:thread-management:chokepoint");
+    const instanceId = ProviderInstanceId.make("codex_work");
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const layerTest = layerDispatchChokepointTest(
+      ServerSettings.layerTest({
+        providerInstances: {
+          [instanceId]: { driver: "codex", enabled: true, allowBackground: false },
+        },
+      }),
+    )(dispatched);
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+
+      // Interactive web user dispatch is allowed normally on the reserved account.
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:thread-management:interactive-reserved"),
+        threadId,
+        messageId: MessageId.make("message:thread-management:interactive-reserved"),
+        text: "Run my interactive prompt.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      expect(dispatched).toHaveLength(1);
+
+      // Scheduled, agent/MCP, and delegated background dispatches on the reserved account fail cleanly.
+      const scheduledError = yield* Effect.flip(
+        threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("command:thread-management:scheduled-reserved"),
+          threadId,
+          messageId: MessageId.make("message:thread-management:scheduled-reserved"),
+          text: "Scheduled background run.",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "server",
+          scheduledTaskId: ScheduledTaskId.make("task:reserved"),
+        }),
+      );
+      expect(scheduledError).toBeInstanceOf(
+        ThreadManagementService.ThreadManagementProviderInstanceDisabledError,
+      );
+      expect(scheduledError).toMatchObject({
+        projectId,
+        instanceId,
+        reason: "background_disallowed",
+      });
+
+      const delegatedError = yield* Effect.flip(
+        threads.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: CommandId.make("command:thread-management:delegated-reserved"),
+          parentThreadId: threadId,
+          parentRunId: RunId.make("run:thread-management:chokepoint"),
+          parentNodeId: NodeId.make("node:thread-management:chokepoint"),
+          task: "Background delegation.",
+          modelSelection: { instanceId, model: "test" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          projectId,
+        }),
+      );
+      expect(delegatedError).toBeInstanceOf(
+        ThreadManagementService.ThreadManagementProviderInstanceDisabledError,
+      );
+      expect(delegatedError).toMatchObject({
+        projectId,
+        instanceId,
+        reason: "background_disallowed",
+      });
+      expect(dispatched).toHaveLength(1);
+    }).pipe(Effect.provide(layerTest));
+  },
+);
+
 it.effect.each([
   { account: "the destination project enables", offIn: "parent", refused: false },
   { account: "the destination project turns off", offIn: "destination", refused: true },
@@ -194,14 +315,15 @@ it.effect.each([
         },
       }),
       {
-        accountRouting: Layer.succeed(AccountRouting.AccountRouting, {
+        accountRouting: Layer.mock(AccountRouting.AccountRouting)({
           accountsWithRoom: () => Effect.succeed([]),
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
+          threadLimitStand: () => Effect.succeed(null),
           route: (input) =>
             Effect.sync(() => {
               routedIn.push(input.projectId);
-              return input.selection;
+              return { selection: input.selection, move: null };
             }),
           limits: () =>
             Effect.succeed({
@@ -362,6 +484,8 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
     const dispatched: Array<OrchestrationV2ServerCommand> = [];
     const routeInputs: Array<unknown> = [];
     const firstLaunchChecks: Array<unknown> = [];
+    const destinationRequests: AutoQuotaRouting.QuotaDestinationRequest[] = [];
+    const shadowRoutes: Array<{ workClass: string; model: string }> = [];
     const layerTest = layerDispatchChokepointTest(
       ServerSettings.layerTest({
         providerInstances: {
@@ -375,14 +499,39 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
       }),
       {
         autoAccount: true,
-        accountRouting: Layer.succeed(AccountRouting.AccountRouting, {
+        quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+          withAdmission: (effect) => effect,
+          shadow: (request, actual) =>
+            Effect.sync(() => {
+              shadowRoutes.push({ workClass: request.workClass, model: actual.model });
+            }),
+          select: (request) =>
+            Effect.sync(() => {
+              destinationRequests.push(request);
+              return {
+                version: 1 as const,
+                driver: ProviderDriverKind.make("codex"),
+                selection: { instanceId: routed, model: "funded-model" },
+                decidedAt: "2026-11-26T00:00:00.000Z",
+                workClass: request.workClass,
+                reason: "only_available" as const,
+                entitlement: "verified-workspace",
+                alternative: null,
+                resetsAt: null,
+                observedAt: null,
+                inventory: "unknown" as const,
+              };
+            }),
+        }),
+        accountRouting: Layer.mock(AccountRouting.AccountRouting)({
           accountsWithRoom: () => Effect.succeed([]),
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
+          threadLimitStand: () => Effect.succeed(null),
           route: (input) =>
             Effect.sync(() => {
               routeInputs.push(input);
-              return { ...input.selection, instanceId: routed };
+              return { selection: { ...input.selection, instanceId: routed }, move: null };
             }),
           limits: () =>
             Effect.succeed({
@@ -449,6 +598,31 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
       expect(dispatched).toMatchObject([
         { type: "message.dispatch", modelSelection: { instanceId: routed, autoAccount: true } },
       ]);
+      const workClass = scheduled ? "scheduled" : "interactive";
+      expect(shadowRoutes).toEqual([{ workClass, model: "test" }]);
+      for (const autoAccount of [true, false]) {
+        yield* threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("legacy-failover:" + autoAccount),
+          threadId,
+          messageId: MessageId.make("legacy-failover:" + autoAccount),
+          text: "First message after failover",
+          attachments: [],
+          ...(scheduled
+            ? { scheduledTaskId: ScheduledTaskId.make("scheduled-task:failover") }
+            : {}),
+          modelSelection: { instanceId: routed, model: "fallback" },
+          requestedModelSelection: { instanceId: limited, model: "test", autoAccount },
+          crossProviderFailoverFrom: limited,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+      }
+      expect(shadowRoutes).toEqual([
+        { workClass, model: "test" },
+        { workClass, model: "fallback" },
+      ]);
       const unresolved = { instanceId: routed, model: "placeholder", quotaAwareAuto: true };
       yield* threads.dispatch({
         type: "message.dispatch",
@@ -465,11 +639,230 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
         createdBy: "user",
         creationSource: "web",
       });
-      expect(dispatched.at(-1)).toMatchObject({ modelSelection: unresolved });
+      expect(dispatched.at(-1)).toMatchObject({
+        modelSelection: { instanceId: routed, model: "funded-model" },
+        autoRoute: { selection: { instanceId: routed, model: "funded-model" } },
+      });
+      expect(destinationRequests).toMatchObject([
+        { projectId, workClass: scheduled ? "scheduled" : "interactive" },
+      ]);
       expect(firstLaunchChecks).toHaveLength(scheduled ? 0 : 1);
+      const before = dispatched.length;
+      const profile = { instanceId: routed, model: "funded-model", quotaAwareAuto: true };
+      const proof = AutoQuotaRouting.linkedQuotaProof(projectId, threadId, {
+        entitlement: "verified-workspace",
+        onCredits: false,
+      });
+      const bound = (model: string, stamp: string, key: string) =>
+        threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("linked:" + key),
+          threadId,
+          messageId: MessageId.make("message:" + key),
+          text: "Linked",
+          attachments: [],
+          modelSelection: {
+            ...profile,
+            model,
+            quotaBinding: { driver: ProviderDriverKind.make("codex"), proof: stamp },
+          },
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+      const previousPayer = AutoQuotaRouting.linkedQuotaProof(projectId, threadId, {
+        entitlement: "previous-workspace",
+        onCredits: false,
+      });
+      for (const effect of [
+        bound("funded-model", previousPayer, "switched-payer"),
+        bound("different-profile", proof, "switched-profile"),
+      ]) {
+        const refused = yield* effect.pipe(Effect.flip);
+        expect(refused._tag).toBe("OrchestratorAutoRouteUnavailableError");
+      }
+      expect(dispatched.length).toBe(before);
+      yield* bound("funded-model", proof, "confirmed");
+      expect(dispatched.at(-1)).toMatchObject({
+        autoRoute: {
+          linkedBinding: { proof },
+          selection: { instanceId: routed, model: "funded-model" },
+        },
+      });
+      yield* threads.dispatch({
+        type: "delegated_task.request",
+        createdBy: "agent",
+        creationSource: "mcp",
+        commandId: CommandId.make("command:thread-management:restricted-review"),
+        parentThreadId: threadId,
+        parentRunId: RunId.make("run:thread-management:chokepoint"),
+        parentNodeId: NodeId.make("node:thread-management:chokepoint"),
+        task: "Review the diff.",
+        role: "review",
+        reviewAssignment: { handle: "assignment-1" },
+        modelSelection: unresolved,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        projectId,
+      } as OrchestrationV2ServerCommand);
+      // A restricted review may only open on a driver whose session enforces its tool limits.
+      const review = destinationRequests.at(-1)!;
+      const offer = (driver: string) =>
+        review.accepts({ driver: ProviderDriverKind.make(driver) } as never, {
+          instanceId: routed,
+          model: "funded-model",
+        });
+      expect([offer("codex"), offer("claudeAgent")]).toEqual([false, true]);
     }).pipe(Effect.provide(layerTest));
   },
 );
+
+it.effect("a started Auto thread that routing moves to another provider carries the reason", () => {
+  const threadId = ThreadId.make("thread:thread-management:chokepoint");
+  const from = ProviderInstanceId.make("codex_work");
+  const to = ProviderInstanceId.make("claude_spare");
+  const moved = { instanceId: to, model: "claude-opus-5-5", autoAccount: true } as const;
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const layerTest = layerDispatchChokepointTest(
+    ServerSettings.layerTest({
+      providerInstances: {
+        [from]: { driver: "codex", enabled: true },
+        [to]: { driver: "claudeAgent", enabled: true },
+      },
+    }),
+    {
+      autoAccount: true,
+      started: true,
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        route: () =>
+          Effect.succeed({
+            selection: moved,
+            move: { from, until: "2026-11-28T08:59:00.000Z", notice: "Codex is out." },
+          }),
+      }),
+    },
+  )(dispatched);
+
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("command:thread-management:usage-move"),
+      threadId,
+      messageId: MessageId.make("message:thread-management:usage-move"),
+      text: "Carry on",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+
+    expect(dispatched).toMatchObject([
+      {
+        type: "message.dispatch",
+        modelSelection: moved,
+        usageLimitMove: { from, notice: "Codex is out." },
+      },
+    ]);
+  }).pipe(Effect.provide(layerTest));
+});
+
+it.effect.each([
+  { history: "thinking this account produced", recorded: true },
+  { history: "no saved thinking", recorded: false },
+])("tells routing whether a thread holds $history", ({ recorded }) => {
+  const current = ProviderInstanceId.make("codex_work");
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const held: Array<boolean | undefined> = [];
+  const layerTest = layerDispatchChokepointTest(
+    ServerSettings.layerTest({
+      providerInstances: { [current]: { driver: "claudeAgent", enabled: true } },
+    }),
+    {
+      autoAccount: true,
+      started: true,
+      providerThreads: [
+        {
+          id: ProviderThreadId.make("provider-thread:started"),
+          providerInstanceId: current,
+          ...(recorded ? { nativeMetadata: { claudeThinkingInstanceId: current } } : {}),
+        },
+      ],
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        route: (input) =>
+          Effect.sync(() => {
+            held.push(input.currentHoldsThinking);
+            return { selection: input.selection, move: null };
+          }),
+      }),
+    },
+  )(dispatched);
+
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("command:thread-management:saved-thinking"),
+      threadId: ThreadId.make("thread:thread-management:chokepoint"),
+      messageId: MessageId.make("message:thread-management:saved-thinking"),
+      text: "Carry on",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+
+    expect(held).toEqual([recorded ? true : undefined]);
+  }).pipe(Effect.provide(layerTest));
+});
+
+it.effect("a composer's older Auto pick does not pull a moved Auto thread back", () => {
+  const threadId = ThreadId.make("thread:thread-management:chokepoint");
+  const left = ProviderInstanceId.make("codex_work");
+  const movedTo = ProviderInstanceId.make("claude_spare");
+  const threadPick = { instanceId: movedTo, model: "claude-opus-5-5", autoAccount: true } as const;
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const routed: Array<ModelSelection> = [];
+  const layerTest = layerDispatchChokepointTest(
+    ServerSettings.layerTest({
+      providerInstances: {
+        [left]: { driver: "codex", enabled: true },
+        [movedTo]: { driver: "claudeAgent", enabled: true },
+      },
+    }),
+    {
+      started: true,
+      modelSelection: threadPick,
+      // The left provider has room again, so routing keeps whatever pick it is given.
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        route: (input) =>
+          Effect.sync(() => {
+            routed.push(input.selection);
+            return { selection: input.selection, move: null };
+          }),
+      }),
+    },
+  )(dispatched);
+
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("command:thread-management:stale-auto"),
+      threadId,
+      messageId: MessageId.make("message:thread-management:stale-auto"),
+      text: "Carry on",
+      attachments: [],
+      modelSelection: { instanceId: left, model: "test", autoAccount: true },
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+
+    expect(routed).toEqual([threadPick]);
+    expect(dispatched).toMatchObject([{ type: "message.dispatch", modelSelection: threadPick }]);
+  }).pipe(Effect.provide(layerTest));
+});
 
 it.effect("a buffered provider wake-up stays on its account when routing would move it", () => {
   const threadId = ThreadId.make("thread:thread-management:chokepoint");
@@ -486,14 +879,15 @@ it.effect("a buffered provider wake-up stays on its account when routing would m
     }),
     {
       autoAccount: true,
-      accountRouting: Layer.succeed(AccountRouting.AccountRouting, {
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
         accountsWithRoom: () => Effect.succeed([]),
         scheduledRunBlock: () => Effect.succeed(null),
         releaseAllowedHolds: Effect.succeed(false),
+        threadLimitStand: () => Effect.succeed(null),
         route: (input) =>
           Effect.sync(() => {
             routeInputs.push(input);
-            return { ...input.selection, instanceId: routed };
+            return { selection: { ...input.selection, instanceId: routed }, move: null };
           }),
         limits: () =>
           Effect.succeed({
@@ -1162,9 +1556,12 @@ it.effect("Force stop refuses once a newer run has started, before killing anyth
   }),
 );
 
-it.effect(
-  "routes web follow-ups, continuations, and server wakes through real routeAutoAccount without losing Sonnet or effort",
-  () => {
+it.effect.each([
+  { firstRun: "running", activeProviderThreadId: "provider-thread:sonnet" },
+  { firstRun: "still starting", activeProviderThreadId: null },
+])(
+  "routes web follow-ups, continuations, and server wakes through real routeAutoAccount without losing Sonnet or effort, the first run $firstRun",
+  ({ activeProviderThreadId }) => {
     const claude = ProviderDriverKind.make("claudeAgent");
     const claudeMain = ProviderInstanceId.make("claude_main");
     const projectId = ProjectId.make("project:thread-management:chokepoint");
@@ -1239,7 +1636,7 @@ it.effect(
       id: ThreadId;
       projectId: ProjectId;
       providerInstanceId: ProviderInstanceId;
-      activeProviderThreadId: string;
+      activeProviderThreadId: string | null;
       latestRunId: RunId;
       activeRunId: RunId | null;
       queueHeld?: boolean;
@@ -1249,7 +1646,7 @@ it.effect(
       id: threadId,
       projectId,
       providerInstanceId: claudeMain,
-      activeProviderThreadId: "provider-thread:sonnet",
+      activeProviderThreadId,
       latestRunId: RunId.make("run:initial-sonnet"),
       activeRunId: RunId.make("run:initial-sonnet"),
       deletedAt: null,
@@ -1284,13 +1681,13 @@ it.effect(
         }),
       ),
       Layer.provide(
-        Layer.succeed(AccountRouting.AccountRouting, {
+        Layer.mock(AccountRouting.AccountRouting)({
           accountsWithRoom: () => Effect.succeed([]),
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
           route: (input) =>
             Effect.succeed(
-              AccountRouting.routeAutoAccount({
+              AccountRouting.autoRoute({
                 ...input,
                 settings: routingSettings,
                 providers,
@@ -1314,6 +1711,7 @@ it.effect(
           holds: Effect.succeed([]),
           launchLimit: () => Effect.succeed(null),
           failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
+          threadLimitStand: () => Effect.succeed(null),
         }),
       ),
       Layer.provide(ServerSettings.layerTest(routingSettings)),
@@ -1503,3 +1901,244 @@ it.effect(
     }).pipe(Effect.provide(layerTest));
   },
 );
+
+describe("organizing a parent with running child chats", () => {
+  const projectId = ProjectId.make("project:thread-management:organize");
+  const parentId = ThreadId.make("thread:organize:parent");
+  const instanceId = ProviderInstanceId.make("codex_work");
+  const shell = (
+    id: string,
+    fields: Partial<Record<keyof OrchestrationV2ThreadShell, unknown>> = {},
+  ) =>
+    ({
+      id: ThreadId.make(id),
+      projectId,
+      title: id,
+      status: "idle",
+      activityRunStatus: null,
+      activeRunId: null,
+      archivedAt: null,
+      deletedAt: null,
+      pendingRuntimeRequest: null,
+      pendingBackgroundTasks: [],
+      forkedFrom: null,
+      lineage: { rootThreadId: ThreadId.make(id), parentThreadId: null },
+      ...fields,
+    }) as unknown as OrchestrationV2ThreadShell;
+  const subagentOf = { rootThreadId: parentId, parentThreadId: parentId };
+  const request = (fields: Record<string, unknown>) => ({ kind: "approval", ...fields });
+  const parentShell = (activeRunId: string | null) =>
+    shell("thread:organize:parent", {
+      activeRunId,
+      pendingBackgroundTasks: [
+        { taskId: "task:held", kind: "subagent", childThreadId: "thread:organize:held" },
+      ],
+    });
+  // The index names each chat's local parent; a delegated chat's parent lives elsewhere.
+  const children = [
+    shell("thread:organize:launched", {
+      status: "running",
+      launchedFrom: { threadId: parentId },
+    }),
+    shell("thread:organize:asks", {
+      lineage: subagentOf,
+      pendingRuntimeRequest: request({}),
+    }),
+    // Not running: a question that does not block, an auth refresh, and a failed run's request.
+    shell("thread:organize:async-question", {
+      lineage: subagentOf,
+      pendingRuntimeRequest: request({ blocking: false }),
+    }),
+    shell("thread:organize:auth", {
+      lineage: subagentOf,
+      pendingRuntimeRequest: request({ kind: "auth_refresh" }),
+    }),
+    shell("thread:organize:failed", {
+      lineage: subagentOf,
+      status: "failed",
+      pendingRuntimeRequest: request({}),
+    }),
+    // Running, but not shown: the parent's run waits on it.
+    shell("thread:organize:held", { status: "running", lineage: subagentOf }),
+  ];
+  const others = [
+    shell("thread:organize:delegated", {
+      status: "running",
+      lineage: subagentOf,
+      delegatedFrom: { environmentId: "environment:elsewhere", threadId: parentId, title: "x" },
+    }),
+    shell("thread:organize:unrelated", { status: "running" }),
+  ];
+
+  const organizeLayer = (input: {
+    readonly parent: OrchestrationV2ThreadShell;
+    readonly children: ReadonlyArray<OrchestrationV2ThreadShell>;
+    readonly dispatched: Array<OrchestrationV2ServerCommand>;
+    readonly snapshots: Array<ReadonlyArray<ThreadId> | undefined>;
+  }) => {
+    const shells = [input.parent, ...input.children, ...others];
+    const childIds = new Set(input.children.map((child) => child.id));
+    return ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          listThreadsOrganizingAfterRun: () => Effect.succeed([]),
+          listActiveShellIndex: () =>
+            Effect.succeed(
+              shells.map((entry) => ({
+                ...entry,
+                mayBeLive: true,
+                localParentThreadId: childIds.has(entry.id) ? parentId : null,
+              })) as never,
+            ),
+          getShellSnapshot: (options) =>
+            Effect.sync(() => {
+              input.snapshots.push(options?.threadIds);
+              return {
+                schemaVersion: 1,
+                snapshotSequence: 1,
+                threads: shells.filter((entry) => options?.threadIds?.includes(entry.id) ?? true),
+                archivedThreads: [],
+              } as never;
+            }),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              input.dispatched.push(command);
+              return { sequence: 7, storedEvents: [] } as never;
+            }),
+        }),
+      ),
+      Layer.provide(
+        ServerSettings.layerTest({
+          providerInstances: { [instanceId]: { driver: "codex", enabled: true } },
+        }),
+      ),
+      Layer.provideMerge(layerReceiptsTest),
+    );
+  };
+
+  it.effect.each([
+    {
+      action: "settle",
+      byOwnAgent: false,
+      result: { sequence: 7 },
+      dispatchedTypes: ["thread.settle"],
+      message: "Settled, but 2 child chats are",
+    },
+    {
+      action: "archive",
+      byOwnAgent: false,
+      result: { sequence: 7 },
+      dispatchedTypes: ["thread.archive"],
+      message: "Archived, but 2 child chats are",
+    },
+    {
+      action: "settle",
+      byOwnAgent: true,
+      result: { settlesWhenTurnEnds: true },
+      dispatchedTypes: ["thread.organize-after-run.set"],
+      message: "Will settle when this turn ends, but 2 child chats are",
+    },
+    {
+      action: "archive",
+      byOwnAgent: true,
+      result: { archivesWhenTurnEnds: true },
+      dispatchedTypes: ["thread.organize-after-run.set"],
+      message: "Will archive when this turn ends, but 2 child chats are",
+    },
+  ] as const)(
+    "$action by own agent $byOwnAgent goes ahead and lists the children it leaves running",
+    ({ action, byOwnAgent, result: expected, dispatchedTypes, message }) => {
+      const dispatched: Array<OrchestrationV2ServerCommand> = [];
+      const snapshots: Array<ReadonlyArray<ThreadId> | undefined> = [];
+      return Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const result = yield* threads.organizeThread({
+          threadId: parentId,
+          commandId: CommandId.make(`command:organize:${action}`),
+          action,
+          byOwnAgent,
+        });
+
+        expect(dispatched.map((command) => command.type)).toEqual(dispatchedTypes);
+        expect(result).toMatchObject({
+          ...expected,
+          runningChildren: {
+            count: 2,
+            children: [
+              { threadId: "thread:organize:launched", title: "thread:organize:launched" },
+              { threadId: "thread:organize:asks", title: "thread:organize:asks" },
+            ],
+          },
+        });
+        expect(result.runningChildren?.message.startsWith(message)).toBe(true);
+        // Only the parent and the chats the index names as its children are read.
+        expect(snapshots).toEqual([[parentId, ...children.map((child) => child.id)]]);
+      }).pipe(
+        Effect.provide(
+          organizeLayer({
+            parent: parentShell(byOwnAgent ? "run:organize:own" : null),
+            children,
+            dispatched,
+            snapshots,
+          }),
+        ),
+      );
+    },
+  );
+
+  it.effect("a parent with no children on the index settles without reading any shells", () => {
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const snapshots: Array<ReadonlyArray<ThreadId> | undefined> = [];
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const result = yield* threads.organizeThread({
+        threadId: parentId,
+        commandId: CommandId.make("command:organize:no-children"),
+        action: "settle",
+        byOwnAgent: false,
+      });
+
+      expect(result).toEqual({ sequence: 7 });
+      expect(dispatched.map((command) => command.type)).toEqual(["thread.settle"]);
+      expect(snapshots).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        organizeLayer({ parent: parentShell(null), children: [], dispatched, snapshots }),
+      ),
+    );
+  });
+});
+
+it.effect("resolves a later Auto message to a manual pin made after the last run", () => {
+  const dispatched: OrchestrationV2ServerCommand[] = [];
+  const instanceId = ProviderInstanceId.make("codex_work");
+  const layer = layerDispatchChokepointTest(
+    ServerSettings.layerTest({
+      providerInstances: { [instanceId]: { driver: "codex", enabled: true } },
+    }),
+    {
+      latestRunModelSelection: { instanceId, model: "previous-auto" },
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({}),
+      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+        withAdmission: (effect) => effect,
+      }),
+    },
+  )(dispatched);
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("after-pin"),
+      threadId: ThreadId.make("thread:thread-management:chokepoint"),
+      messageId: MessageId.make("after-pin"),
+      modelSelection: { instanceId, model: "placeholder", quotaAwareAuto: true },
+      text: "Continue",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    expect(dispatched.at(-1)).toMatchObject({ modelSelection: { instanceId, model: "test" } });
+  }).pipe(Effect.provide(layer));
+});

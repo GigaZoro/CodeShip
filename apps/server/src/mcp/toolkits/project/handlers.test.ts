@@ -1,25 +1,31 @@
 import * as ProviderMcp from "../../../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { expect, it } from "@effect/vitest";
-import {
-  EnvironmentId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-  type Project as ProjectRecord,
-  type ModelSelection,
-  type RuntimeMode,
-  type OrchestrationV2ThreadShell,
-  type ChatAttachment,
-  ChatAttachmentId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ChatAttachment, ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ServerCommand,
+  OrchestrationV2Run,
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import type { OrchestratorMcpMachineCapacity } from "@t3tools/contracts/orchestratorMcp";
+import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
+import type { Project as ProjectRecord } from "@t3tools/contracts/project";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
@@ -30,15 +36,20 @@ import * as DocumentText from "../../../provider/DocumentText.ts";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
 import * as AccountRouting from "../../../orchestration-v2/AccountRouting.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import { originalDemandId } from "../../../orchestration-v2/demandId.ts";
 import * as ServerConfig from "../../../config.ts";
+import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../../../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
+import * as PeerLinks from "../../../peer/PeerLinks.ts";
+import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -80,7 +91,11 @@ const clientLaunchHarness = (input: {
   /** Where Settings saves a project's model; the legacy project field stays null. */
   readonly overrideModel?: ModelSelection;
   readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
-  readonly client?: Pick<McpInvocationContext.McpClientCaller, "linked" | "narrowedTo">;
+  readonly onLaunch?: (launch: ThreadLaunch.ThreadLaunchInput) => Effect.Effect<void>;
+  readonly client?: Pick<
+    McpInvocationContext.McpClientCaller,
+    "linked" | "narrowedTo" | "demandId"
+  >;
   readonly launchShell?: (
     shell: OrchestrationV2ThreadShell,
     read: "lookup" | "result",
@@ -99,11 +114,27 @@ const clientLaunchHarness = (input: {
     ReadonlyArray<ProjectionStore.RecordedUsageLimit>
   >;
   readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
+  /** Linked machines this one reaches, for automatic placement. */
+  readonly peers?: {
+    readonly links: ReadonlyArray<PeerLinkSummary>;
+    readonly forwarding: Partial<PeerForwarding.PeerForwarding["Service"]>;
+    readonly repositoryIdentity: RepositoryIdentity;
+    /** Open landing turns here, each taking a check slot. */
+    readonly localLandingCommands: () => number;
+  };
   /** A thread calls instead of a client: the first shell, whose parents follow it. */
   readonly callerThreads?: ReadonlyArray<{
     readonly shell: OrchestrationV2ThreadShell;
     readonly attachments: ReadonlyArray<ChatAttachment>;
   }>;
+  /** The caller's runs, and the commands the launch dispatched on it. */
+  readonly callerRuns?: ReadonlyArray<
+    Pick<OrchestrationV2Run, "id" | "ordinal" | "status" | "rootNodeId">
+  >;
+  readonly dispatched?: Array<OrchestrationV2ServerCommand>;
+  /** Projection reads beyond usage limits, such as the ones the user exemption makes. */
+  readonly projections?: Partial<ProjectionStore.ProjectionStoreV2["Service"]>;
+  readonly previewQuotaRoute?: ThreadManagement.ThreadManagementServiceShape["previewQuotaRoute"];
 }) => {
   const callerThread = input.callerThreads?.[0]?.shell;
   const projectId = ProjectId.make("project:client-target");
@@ -125,10 +156,12 @@ const clientLaunchHarness = (input: {
       modelSelection: launch.modelSelection,
       title: launch.title,
       ...(launch.linkOrigin === undefined ? {} : { linkOrigin: launch.linkOrigin }),
+      ...(launch.launchedFrom === undefined ? {} : { launchedFrom: launch.launchedFrom }),
     };
     return input.launchShell?.(shell, read) ?? shell;
   };
   const layerDependencies = Layer.mergeAll(
+    ProviderAdapterRegistry.layerFromAdapters([]),
     ServerSettings.layerTest({
       fallbackModelSelection: input.fallbackModel ?? null,
       ...(input.autoModeProvider === undefined
@@ -177,6 +210,16 @@ const clientLaunchHarness = (input: {
       capabilities: new Set(["orchestration" as const]),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      previewQuotaRoute:
+        input.previewQuotaRoute ??
+        (() =>
+          Effect.succeed({
+            kind: "ready" as const,
+            selection: modelSelection,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            entitlement: null,
+            onCredits: false,
+          })),
       // A thread exists once a launch started it.
       getThreadShell: (threadId) => {
         const caller = input.callerThreads?.find(({ shell }) => shell.id === threadId);
@@ -192,15 +235,24 @@ const clientLaunchHarness = (input: {
                 input.callerThreads?.find(({ shell }) => shell.id === threadId)?.attachments ?? [],
             },
           ],
+          runs: input.callerRuns ?? [],
         } as never),
+      dispatch: (command) =>
+        Effect.sync(() => {
+          input.dispatched?.push(command);
+          return {} as never;
+        }),
     }),
     Layer.mock(ThreadLaunch.ThreadLaunchService)({
       checkWorktreeBase: input.checkWorktreeBase ?? (() => Effect.void),
-      launch: (launch) => {
-        input.launched.push(launch);
-        if (input.refusedByCeiling) {
-          return Effect.fail(
-            new ThreadLaunch.ThreadLaunchError({
+      launch: (launch) =>
+        Effect.gen(function* () {
+          input.launched.push(launch);
+          if (input.onLaunch !== undefined) {
+            yield* input.onLaunch(launch);
+          }
+          if (input.refusedByCeiling) {
+            return yield* new ThreadLaunch.ThreadLaunchError({
               operation: "create-thread",
               commandId: launch.commandId,
               projectId: launch.projectId,
@@ -212,24 +264,33 @@ const clientLaunchHarness = (input: {
                 maxRuntimeMode: "approval-required",
                 organization: "Example Corp",
               }),
-            }),
-          );
-        }
-        return Effect.succeed({
-          threadId: launch.threadId,
-          projection: {
-            thread: launchShell(launch, "result"),
-            runs: [],
-            messages:
-              launch.initialMessage === undefined
-                ? []
-                : [{ attachments: launch.initialMessage.attachments }],
-          },
-          resumed: false,
-        } as unknown as ThreadLaunch.ThreadLaunchResult);
-      },
+            });
+          }
+          return {
+            threadId: launch.threadId,
+            projection: {
+              thread: launchShell(launch, "result"),
+              runs: [],
+              messages:
+                launch.initialMessage === undefined
+                  ? []
+                  : [{ attachments: launch.initialMessage.attachments }],
+            },
+            resumed: false,
+          } as unknown as ThreadLaunch.ThreadLaunchResult;
+        }),
     }),
     Layer.mock(Project.ProjectService)({
+      getWithRepositoryIdentity: (id) =>
+        Effect.succeed(
+          id === projectId && input.peers !== undefined
+            ? Option.some({
+                id,
+                workspaceRoot: input.workspaceRoot ?? "/projects/client-target",
+                repositoryIdentity: input.peers.repositoryIdentity,
+              } as unknown as ProjectRecord)
+            : Option.none(),
+        ),
       getById: (id) =>
         Effect.succeed(
           id === projectId
@@ -260,9 +321,33 @@ const clientLaunchHarness = (input: {
         ],
       ),
     }),
-    Layer.mock(PeerForwarding.PeerForwarding)({}),
+    Layer.mock(PeerForwarding.PeerForwarding)(input.peers?.forwarding ?? {}),
+    input.peers === undefined
+      ? Layer.empty
+      : Layer.mergeAll(
+          Layer.mock(PeerLinks.PeerLinks)({ list: Effect.succeed(input.peers.links) }),
+          Layer.succeed(HostResources.HostResources, {
+            read: Effect.succeed({
+              sampledAt: 1_000,
+              cpuUtilization: 0.1,
+              cpuCount: 2,
+              availableMemoryBytes: 24 * 1024 ** 3,
+              totalMemoryBytes: 32 * 1024 ** 3,
+              loadAverage: [0.1, 0.1, 0.1] as const,
+            }),
+          }),
+        ),
     Layer.mock(ProjectionStore.ProjectionStoreV2)({
       getUsageLimitedProviderInstances: () => Effect.succeed(input.limited ?? new Map()),
+      getActiveTurnWorkspaces: () => Effect.succeed([]),
+      getOpenCommandTasks: Effect.sync(() =>
+        Array.from({ length: input.peers?.localLandingCommands() ?? 0 }, () => ({
+          threadClosed: null,
+          command: "node .github/scripts/landing-turn.cjs land",
+          parentThreadId: ThreadId.make("thread:landing"),
+        })),
+      ) as never,
+      ...input.projections,
     }),
     Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
       namedProjectsRoot: "/projects",
@@ -344,6 +429,16 @@ it.effect(
       });
       expect(belowCeiling.launched[0]?.runtimeMode).toBe("approval-required");
       expect(belowCeiling.launched[0]?.initialMessage?.senderThreadId).toBeUndefined();
+      // Only a chat's agent launches a chat from it; `t3 thread start` has no caller.
+      expect(belowCeiling.launched[0]?.launchedFrom).toBeUndefined();
+      // A client outside any thread serves no earlier work, so its launch starts a demand.
+      expect(belowCeiling.launched[0]?.initialMessage?.demandId).toBe(
+        originalDemandId(
+          "thread-launch",
+          belowCeiling.launched[0]!.threadId!,
+          belowCeiling.launched[0]!.initialMessage!.messageId!,
+        ),
+      );
 
       const aboveCeiling = yield* launchWith("auto-accept-edits", "full-access", {
         title: "Fix",
@@ -586,14 +681,53 @@ it.effect("a launch with a model or option its provider does not advertise creat
   }),
 );
 
+it.effect("a linked route preview runs in the mode the confirmed thread starts in", () =>
+  Effect.gen(function* () {
+    const previewed: Array<RuntimeMode | undefined> = [];
+    const { projectId, dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "full-access",
+      defaultRuntimeMode: "approval-required",
+      client: { linked: true },
+      launched: [],
+      previewQuotaRoute: (request) =>
+        Effect.sync(() => {
+          previewed.push(request.runtimeMode);
+          return { kind: "unknown" as const };
+        }),
+    });
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+      ),
+    );
+    const preview = yield* toolkit
+      .handle("t3_thread_launch", {
+        title: "Review",
+        projectId,
+        launchId: `remote-delegate:${"a".repeat(64)}`,
+        delegatedFrom: laptopParent,
+        auto: JSON.stringify({ quotaAware: "preview" }),
+      })
+      .pipe(
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.provide(dependencies),
+        Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+      );
+    expect(preview.at(-1)?.result).toMatchObject({ code: "provider_unavailable" });
+    expect(previewed).toEqual(["approval-required"]);
+  }),
+);
+
 it.effect(
   "a linked environment's delegated task drops inherited options the model does not offer, also on a retry",
   () =>
     Effect.gen(function* () {
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const laptopDemand = originalDemandId("message", "thread:laptop", "message:laptop");
       const { projectId, dependencies } = clientLaunchHarness({
         runtimeModeCeiling: "full-access",
-        client: { linked: true },
+        client: { linked: true, demandId: laptopDemand },
         launched,
         providers: [codexWithEffort],
       });
@@ -652,6 +786,13 @@ it.effect(
       yield* launchWith("delegate:inherited", ["reasoningEffort", "serviceTier"]);
       expect(launched).toHaveLength(2);
       expect(launched[1]?.modelSelection).toEqual(launched[0]?.modelSelection);
+      // A delegated task names its parent there, not a launching chat here.
+      expect(launched.map((launch) => launch.launchedFrom)).toEqual([undefined, undefined]);
+      // The delegated task serves the demand its parent's turn on the laptop serves.
+      expect(launched.map((launch) => launch.initialMessage?.demandId)).toEqual([
+        laptopDemand,
+        laptopDemand,
+      ]);
 
       // A link from before options were marked names none, so each counts as inherited.
       expect(yield* launchWith("delegate:older")).toMatchObject({
@@ -683,18 +824,24 @@ it.effect(
       const launchWith = Effect.fn("test.launchWith")(function* (
         autoModeProvider: ProviderDriverKind | undefined,
         params: {
-          readonly auto?: boolean;
+          readonly auto?:
+            | boolean
+            | { readonly quotaAware: true; readonly options?: ModelSelection["options"] };
           readonly modelSelection?: ModelSelection;
           readonly overrideModel?: ModelSelection;
+          readonly previewQuotaRoute?: ThreadManagement.ThreadManagementServiceShape["previewQuotaRoute"];
+          readonly defaultRuntimeMode?: RuntimeMode;
         },
       ) {
-        const { overrideModel, ...input } = params;
+        const { overrideModel, previewQuotaRoute, defaultRuntimeMode, ...input } = params;
         const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
         const { projectId, dependencies } = clientLaunchHarness({
           runtimeModeCeiling: "full-access",
           launched,
           ...(autoModeProvider === undefined ? {} : { autoModeProvider }),
           ...(overrideModel === undefined ? {} : { overrideModel }),
+          ...(previewQuotaRoute === undefined ? {} : { previewQuotaRoute }),
+          ...(defaultRuntimeMode === undefined ? {} : { defaultRuntimeMode }),
         });
         const toolkit = yield* ProjectToolkit.pipe(
           Effect.provide(
@@ -716,9 +863,42 @@ it.effect(
       expect((yield* launchWith(claude, { auto: true })).selections).toEqual([
         { instanceId: "claudeAgent", model: "claude-sonnet", autoAccount: true },
       ]);
+      const canary = yield* launchWith(undefined, { auto: true }).pipe(
+        Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+      );
+      expect(canary.selections).toMatchObject([{ quotaAwareAuto: true }]);
+      const options = [{ id: "effort", value: "xhigh" }];
+      const remote = yield* launchWith(undefined, { auto: { quotaAware: true, options } }).pipe(
+        Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+      );
+      expect(remote.selections).toMatchObject([{ quotaAwareAuto: true, options }]);
+      // The thread commits before its first message routes, so a launch with no route stops first.
+      const previewed: Array<RuntimeMode | undefined> = [];
+      const launchWithoutRoute = (defaultRuntimeMode?: RuntimeMode) =>
+        launchWith(undefined, {
+          auto: true,
+          ...(defaultRuntimeMode === undefined ? {} : { defaultRuntimeMode }),
+          previewQuotaRoute: (request) =>
+            Effect.sync(() => {
+              previewed.push(request.runtimeMode);
+              return { kind: "unknown" as const };
+            }),
+        }).pipe(
+          Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+        );
+      const noRoute = yield* launchWithoutRoute();
+      expect(noRoute.result).toMatchObject({
+        code: "auto_mode_unavailable",
+        message: expect.stringContaining("The thread was not created."),
+      });
+      expect(noRoute.selections).toEqual([]);
+      // A caller-less launch previews the project default mode it would start in.
+      yield* launchWithoutRoute("approval-required");
+      expect(previewed).toEqual(["full-access", "approval-required"]);
 
       for (const [refused, code] of [
         [yield* launchWith(undefined, { auto: true }), "auto_mode_unavailable"],
+        [yield* launchWith(claude, { auto: { quotaAware: true } }), "auto_mode_unavailable"],
         [
           yield* launchWith(claude, {
             auto: true,
@@ -1039,6 +1219,9 @@ it.effect(
         .pipe(Stream.unwrap, Stream.runCollect);
 
       const [launch] = launched;
+      // The thread service gives it the demand the caller's own turn serves.
+      expect(launch?.initialMessage).toMatchObject({ senderThreadId: callerThreads[0]!.shell.id });
+      expect(launch?.initialMessage?.demandId).toBeUndefined();
       const sent = launch?.initialMessage?.attachments ?? [];
       const segment = toSafeThreadAttachmentSegment(launch?.threadId ?? "");
       expect(sent.map(({ name }) => name)).toEqual(["screenshot.png", "spec.pdf", "upload.png"]);
@@ -1061,6 +1244,50 @@ it.effect(
     }).pipe(Effect.provide(dependencies));
   },
 );
+
+it.effect("a launch from a chat names that chat and shows the launch in its active run", () => {
+  const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const projectId = ProjectId.make("project:client-target");
+  const caller = {
+    ...McpToolAccessTestkit.liveThreadShell(ThreadId.make("thread-launcher")),
+    projectId,
+  };
+  const { dependencies } = clientLaunchHarness({
+    runtimeModeCeiling: "full-access",
+    launched,
+    dispatched,
+    callerThreads: [{ shell: caller, attachments: [] }],
+    callerRuns: [
+      {
+        id: RunId.make("run:launcher"),
+        ordinal: 1,
+        status: "running",
+        rootNodeId: NodeId.make("node:launcher"),
+      },
+    ],
+  });
+  return Effect.gen(function* () {
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+    );
+    yield* toolkit
+      .handle("t3_thread_launch", { title: "Fix", projectId, message: "Fix the bug" })
+      .pipe(Stream.unwrap, Stream.runCollect);
+
+    const [launch] = launched;
+    expect(launch?.launchedFrom).toEqual({ threadId: caller.id });
+    expect(dispatched).toEqual([
+      expect.objectContaining({
+        type: "thread.created.record",
+        parentThreadId: caller.id,
+        parentRunId: RunId.make("run:launcher"),
+        parentNodeId: NodeId.make("node:launcher"),
+        targetThreadId: launch?.threadId,
+      }),
+    ]);
+  }).pipe(Effect.provide(dependencies));
+});
 
 it.effect("a launch refuses an attachment from a thread the caller cannot see", () => {
   const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
@@ -1282,7 +1509,7 @@ it.effect(
         ["init", "-b", "main"],
         ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
         ["remote", "add", "origin", origin],
-        ["push", "origin", "main"],
+        ["update-ref", "refs/remotes/origin/main", "HEAD"],
       ]) {
         yield* git.execute({ operation: "test.setupRepo", cwd: repo, args });
       }
@@ -1304,6 +1531,199 @@ it.effect(
         { type: "worktree", baseRef: "refs/remotes/origin/HEAD", startFromOrigin: true },
         { type: "worktree", baseRef: "main", startFromOrigin: false },
       ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "a worktree launch that names no environment goes to a linked machine with a free check slot when this one has none",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-launch-placement-" });
+      const repo = path.join(root, "repo");
+      const origin = path.join(root, "origin.git");
+      yield* fileSystem.makeDirectory(repo);
+
+      const peerId = EnvironmentId.make("env:vps");
+      const peerProjectId = ProjectId.make("project:vps-t3code");
+      const repositoryIdentity = {
+        canonicalKey: "github.com/pingdotgg/t3code",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://github.com/pingdotgg/t3code.git",
+        },
+      } as unknown as RepositoryIdentity;
+      const peerCapacity: OrchestratorMcpMachineCapacity = {
+        loadAverage1m: 1,
+        cpuCores: 16,
+        loadPerCore: 0.06,
+        activeThreads: 1,
+        activeLandingCommands: 0,
+        checkSlots: 5,
+        freeCheckSlots: 5,
+        availableMemoryBytes: 40 * 1024 ** 3,
+        totalMemoryBytes: 64 * 1024 ** 3,
+        memoryShort: false,
+      };
+      const local = { landingCommands: 1 };
+      const forwardedLaunches: Array<Record<string, unknown>> = [];
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const { projectId, dependencies } = clientLaunchHarness({
+        runtimeModeCeiling: "auto",
+        launched,
+        workspaceRoot: repo,
+        peers: {
+          repositoryIdentity,
+          localLandingCommands: () => local.landingCommands,
+          links: [
+            {
+              environmentId: peerId,
+              label: "VPS",
+              access: "full-access",
+              status: "reachable",
+            } as unknown as PeerLinkSummary,
+          ],
+          forwarding: {
+            readCapabilities: () =>
+              Effect.succeed({
+                capacity: peerCapacity,
+                providers: [
+                  {
+                    providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                    driverKind: ProviderDriverKind.make("claudeAgent"),
+                    displayName: null,
+                    models: [{ id: "claude-opus" }],
+                    canRunChildTask: true,
+                    canRunCrossProviderChildTask: true,
+                    constraints: [],
+                  },
+                ],
+              } as never),
+            call: ((
+              _scope: unknown,
+              tool: { readonly name: string },
+              environmentId: EnvironmentId,
+              params: Record<string, unknown>,
+            ) => {
+              if (tool.name === "t3_project_list")
+                return Effect.succeed({
+                  projects: [{ id: peerProjectId, title: "t3code", repositoryIdentity }],
+                  nextCursor: null,
+                });
+              forwardedLaunches.push({ environmentId, ...params });
+              return Effect.succeed({
+                threadId: ThreadId.make("thread:on-vps"),
+                projectId: peerProjectId,
+                modelSelection: params.modelSelection,
+                runId: null,
+                status: null,
+              });
+            }) as never,
+          },
+        },
+      });
+      const git = yield* GitVcsDriver.GitVcsDriver.pipe(Effect.provide(dependencies));
+      yield* git.execute({
+        operation: "test.setupOrigin",
+        cwd: root,
+        args: ["init", "--bare", "--initial-branch=main", origin],
+      });
+      for (const args of [
+        ["init", "-b", "main"],
+        ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
+        ["remote", "add", "origin", origin],
+        ["update-ref", "refs/remotes/origin/main", "HEAD"],
+      ]) {
+        yield* git.execute({ operation: "test.setupRepo", cwd: repo, args });
+      }
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      const launch = (params: Record<string, unknown>) =>
+        toolkit
+          .handle("t3_thread_launch", {
+            title: "Fix",
+            message: "Fix the bug",
+            projectId,
+            workspaceStrategy: { type: "worktree" },
+            ...params,
+          } as never)
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((result) => result.at(-1)?.result),
+            Effect.provide(dependencies),
+          );
+
+      // No free check slot here, five there: the thread starts there, in that machine's project.
+      expect(yield* launch({})).toMatchObject({
+        threadId: "thread:on-vps",
+        projectId: peerProjectId,
+        environmentId: peerId,
+      });
+      expect(launched).toHaveLength(0);
+      expect(forwardedLaunches).toMatchObject([
+        {
+          environmentId: peerId,
+          projectId: peerProjectId,
+          title: "Fix",
+          message: "Fix the bug",
+          workspaceStrategy: { type: "worktree" },
+          modelSelection: { instanceId: "claudeAgent", model: "claude-opus" },
+        },
+      ]);
+
+      // Naming this machine keeps the launch here.
+      yield* launch({ environmentId: EnvironmentId.make("environment") });
+      expect(launched).toHaveLength(1);
+      expect(forwardedLaunches).toHaveLength(1);
+
+      // A named base goes there as its commit, fetched there, since the name can mean another.
+      const head = yield* git.execute({
+        operation: "test.readHead",
+        cwd: repo,
+        args: ["rev-parse", "HEAD"],
+      });
+      yield* launch({ workspaceStrategy: { type: "worktree", baseRef: "main" } });
+      expect(forwardedLaunches.at(-1)).toMatchObject({
+        workspaceStrategy: { type: "worktree", baseRef: head.stdout.trim(), startFromOrigin: true },
+      });
+      // One started from origin keeps its name, so the other machine fetches it fresh.
+      yield* launch({
+        workspaceStrategy: { type: "worktree", baseRef: "main", startFromOrigin: true },
+      });
+      expect(forwardedLaunches.at(-1)).toMatchObject({
+        workspaceStrategy: { type: "worktree", baseRef: "main", startFromOrigin: true },
+      });
+
+      // A launch that shares this checkout, or names a local-only start, stays here.
+      yield* launch({ workspaceStrategy: { type: "root" } });
+      yield* launch({ workspaceStrategy: { type: "worktree", startFromOrigin: false } });
+      expect(launched).toHaveLength(3);
+      expect(forwardedLaunches).toHaveLength(3);
+
+      // A retry after a lost reply goes back to the same machine, even once this one is free.
+      yield* launch({ clientRequestId: "placed-once" });
+      local.landingCommands = 0;
+      yield* launch({ clientRequestId: "placed-once" });
+      expect(forwardedLaunches.map((forwarded) => forwarded.environmentId)).toEqual([
+        peerId,
+        peerId,
+        peerId,
+        peerId,
+        peerId,
+      ]);
+
+      // With a free check slot here, the least-loaded tie-break keeps it here.
+      expect(yield* launch({})).toMatchObject({ projectId });
+      expect(launched).toHaveLength(4);
+      expect(forwardedLaunches).toHaveLength(5);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1443,4 +1863,383 @@ it.effect("deleting a project through MCP also discards its clone record", () =>
 
     expect(discarded).toEqual([harness.projectId]);
   }),
+);
+
+it.effect(
+  "t3_thread_launch passes a full repo cap only for a person's turn, never a scheduled task's thread or its descendants",
+  () =>
+    Effect.gen(function* () {
+      const admissionLayer = RepoConcurrencyAdmission.layerTest(({ requestedCount }) =>
+        Effect.succeed({
+          allowed: false,
+          activeCount: 4,
+          requestedCount: requestedCount ?? 1,
+          limit: 4,
+          repoKey: "github.com/pingdotgg/t3code",
+          breakdown: [{ environmentId: "local" as const, label: "local", count: 4 }],
+        }),
+      );
+      const human = { createdBy: "user", creationSource: "web", role: "user" } as const;
+      const scheduledRoot = McpToolAccessTestkit.liveThreadShell(ThreadId.make("thread:scheduled"));
+      const personRoot = McpToolAccessTestkit.liveThreadShell(ThreadId.make("thread:person"));
+      const delegateOfScheduled = {
+        ...McpToolAccessTestkit.liveThreadShell(ThreadId.make("thread:delegate")),
+        lineage: {
+          rootThreadId: scheduledRoot.id,
+          parentThreadId: scheduledRoot.id,
+          relationshipToParent: "subagent" as const,
+        },
+      };
+      const launchedByScheduled = {
+        ...McpToolAccessTestkit.liveThreadShell(ThreadId.make("thread:launched")),
+        createdBy: "agent" as const,
+        creationSource: "mcp" as const,
+      };
+      const shells = [scheduledRoot, personRoot, delegateOfScheduled, launchedByScheduled];
+      const launchedBy = new Map<ThreadId, ThreadId>([[launchedByScheduled.id, scheduledRoot.id]]);
+
+      const launchFrom = (
+        caller: OrchestrationV2ThreadShell,
+        message: Partial<OrchestrationV2ConversationMessage>,
+        steered: ReadonlyArray<Partial<OrchestrationV2ConversationMessage>> = [],
+        agentAnswered = false,
+      ) =>
+        Effect.gen(function* () {
+          const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+          const harness = clientLaunchHarness({
+            runtimeModeCeiling: "full-access",
+            launched,
+            callerThreads: [caller, ...shells.filter((shell) => shell.id !== caller.id)].map(
+              (shell) => ({ shell, attachments: [] }),
+            ),
+            projections: {
+              getRunUserMessages: (threadId, runId) =>
+                Effect.succeed(
+                  threadId === caller.id && runId === caller.activeRunId
+                    ? ([message, ...steered].map((entry, index) => ({
+                        id: `message:turn-${index}`,
+                        threadId,
+                        ...entry,
+                      })) as never)
+                    : [],
+                ),
+              runHasAgentAnswer: () => Effect.succeed(agentAnswered),
+              getThreadShell: (threadId) =>
+                Effect.succeed(shells.find((shell) => shell.id === threadId) ?? null),
+              getThreadOrigin: (threadId) =>
+                Effect.succeed({
+                  startedByScheduledTask: threadId === scheduledRoot.id,
+                  launchedByThreadId: launchedBy.get(threadId) ?? null,
+                }),
+            },
+          });
+          const dependencies = Layer.mergeAll(harness.dependencies, admissionLayer);
+          const toolkit = yield* ProjectToolkit.pipe(
+            Effect.provide(
+              McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+                Layer.provide(dependencies),
+              ),
+            ),
+          );
+          const chunks = yield* toolkit
+            .handle("t3_thread_launch", { projectId: harness.projectId, title: "Asked" })
+            .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+          return { result: chunks.at(-1)?.result, launched };
+        });
+
+      const asked = yield* launchFrom(personRoot, human);
+      expect(asked.result).not.toMatchObject({ code: "repo_capacity_full" });
+      expect(asked.launched.map((launch) => launch.repoCapBypass)).toEqual(["user_requested"]);
+
+      for (const [caller, message] of [
+        // An agent's message in a person's thread, and a scheduled prompt dressed as a person's.
+        [personRoot, { ...human, createdBy: "agent", creationSource: "mcp" }],
+        [personRoot, { ...human, scheduledTaskId: "task:nightly" }],
+        [personRoot, { ...human, senderThreadId: scheduledRoot.id }],
+        // A person typing in a scheduled task's thread, its delegate, or a thread it launched.
+        [scheduledRoot, human],
+        [delegateOfScheduled, human],
+        [launchedByScheduled, human],
+      ] as const) {
+        const refused = yield* launchFrom(caller, message as never);
+        expect(refused.result).toMatchObject({ code: "repo_capacity_full" });
+        expect(refused.launched).toHaveLength(0);
+      }
+
+      // A person's turn with another thread's, a delegate's, or an agent-edited message steered in.
+      for (const [message, steered] of [
+        [
+          human,
+          [
+            {
+              ...human,
+              createdBy: "agent",
+              creationSource: "mcp",
+              senderThreadId: scheduledRoot.id,
+            },
+          ],
+        ],
+        [human, [{ ...human, delegatedCompletion: {} }]],
+        [human, [{ ...human, createdBy: "agent", creationSource: "mcp" }]],
+      ] as const) {
+        const refused = yield* launchFrom(personRoot, message as never, steered as never);
+        expect(refused.result).toMatchObject({ code: "repo_capacity_full" });
+        expect(refused.launched).toHaveLength(0);
+      }
+      // An agent answered the question the person's turn asked.
+      const answered = yield* launchFrom(personRoot, human, [], true);
+      expect(answered.result).toMatchObject({ code: "repo_capacity_full" });
+      expect(answered.launched).toHaveLength(0);
+    }),
+);
+
+it.effect(
+  "t3_thread_launch enforces the repo concurrency cap while honoring exemptions, replays, and linked read-only delegates",
+  () =>
+    Effect.gen(function* () {
+      let activeCount = 3;
+      const limit = 4;
+      const checkCalls: Array<ProjectId> = [];
+      const admissionLayer = RepoConcurrencyAdmission.layerTest(({ projectId, requestedCount }) =>
+        Effect.sync(() => {
+          checkCalls.push(projectId);
+          const req = requestedCount ?? 1;
+          return {
+            allowed: activeCount + req <= limit,
+            activeCount,
+            requestedCount: req,
+            limit,
+            repoKey: "github.com/pingdotgg/t3code",
+            breakdown: [{ environmentId: "local" as const, label: "local", count: activeCount }],
+          };
+        }),
+      );
+
+      const runLaunch = (
+        params: Parameters<Effect.Success<typeof ProjectToolkit>["handle"]>[1],
+        options: {
+          readonly launched?: Array<ThreadLaunch.ThreadLaunchInput>;
+          readonly linked?: boolean;
+        } = {},
+      ) =>
+        Effect.gen(function* () {
+          const launched = options.launched ?? [];
+          const harness = clientLaunchHarness({
+            runtimeModeCeiling: "full-access",
+            launched,
+            ...(options.linked ? { client: { linked: true } } : {}),
+          });
+          const dependencies = Layer.mergeAll(
+            harness.dependencies,
+            admissionLayer,
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              ensureScratchProject: Effect.succeed({
+                projectId: harness.projectId,
+                workspaceRoot: "/projects/scratch",
+              }),
+            }),
+          );
+          const toolkit = yield* ProjectToolkit.pipe(
+            Effect.provide(
+              McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+                Layer.provide(dependencies),
+              ),
+            ),
+          );
+          const chunks = yield* toolkit
+            .handle("t3_thread_launch", {
+              ...("scratch" in params && params.scratch === true
+                ? {}
+                : { projectId: harness.projectId }),
+              ...params,
+            } as never)
+            .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+          return { result: chunks.at(-1)?.result, launched, projectId: harness.projectId };
+        });
+
+      // 3/4 active -> 4th implementation launch succeeds without non-implementation tags.
+      const launchedShared: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const fourth = yield* runLaunch(
+        { title: "Fourth", clientRequestId: "launch-4" },
+        { launched: launchedShared },
+      );
+      expect(fourth.result).toMatchObject({ projectId: fourth.projectId });
+      expect(launchedShared).toHaveLength(1);
+      expect(launchedShared[0]?.tags).toBeUndefined();
+
+      // 4/4 active -> 5th ordinary implementation launch is blocked.
+      activeCount = 4;
+      const fifth = yield* runLaunch({ title: "Fifth" });
+      expect(fifth.result).toMatchObject({ code: "repo_capacity_full" });
+      expect(fifth.launched).toHaveLength(0);
+
+      // Idempotent replay of the already-launched 4th thread still succeeds at 4/4.
+      const replay = yield* runLaunch(
+        { title: "Fourth", clientRequestId: "launch-4" },
+        { launched: launchedShared },
+      );
+      expect(replay.result).toMatchObject({ projectId: replay.projectId });
+
+      // Plan mode, scratch, broken_main, and incident exemptions bypass the cap at 4/4.
+      const plan = yield* runLaunch({ title: "Plan", interactionMode: "plan" });
+      expect(plan.result).toMatchObject({ projectId: plan.projectId });
+      expect(plan.launched).toHaveLength(1);
+
+      const scratch = yield* runLaunch({ title: "Scratch", scratch: true });
+      expect(scratch.result).toMatchObject({ projectId: scratch.projectId });
+      expect(scratch.launched).toHaveLength(1);
+
+      const brokenMain = yield* runLaunch({ title: "Fix main", capExemption: "broken_main" });
+      expect(brokenMain.result).toMatchObject({ projectId: brokenMain.projectId });
+      expect(brokenMain.launched).toHaveLength(1);
+
+      const incident = yield* runLaunch({ title: "Prod incident", capExemption: "incident" });
+      expect(incident.result).toMatchObject({ projectId: incident.projectId });
+      expect(incident.launched).toHaveLength(1);
+      expect(incident.launched[0]?.repoCapBypass).toBe("incident");
+
+      // A passive intent holds no slot: admitted at 4/4 and tagged so it cannot land.
+      const brainstorm = yield* runLaunch({ title: "Ideas", intent: "brainstorm" });
+      expect(brainstorm.result).toMatchObject({ projectId: brainstorm.projectId });
+      expect(brainstorm.launched[0]?.tags).toEqual(["brainstorm"]);
+      expect(brainstorm.launched[0]?.repoCapBypass).toBeUndefined();
+
+      // Linked remote delegation with non-implementation role bypasses the cap AND tags the thread...
+      for (const role of ["review", "research", "design"] as const) {
+        const linkedRole = yield* runLaunch(
+          {
+            title: `Remote ${role}`,
+            delegatedRole: role,
+            delegatedFrom: {
+              environmentId: EnvironmentId.make("env:peer"),
+              threadId: ThreadId.make("thread:parent"),
+              title: "Parent",
+            },
+          },
+          { linked: true },
+        );
+        expect(linkedRole.result).toMatchObject({ projectId: linkedRole.projectId });
+        expect(linkedRole.launched).toHaveLength(1);
+        expect(linkedRole.launched[0]?.tags).toEqual([role]);
+      }
+
+      // ...while an unlinked caller passing delegatedRole:"review" cannot spoof the exemption.
+      const spoofedReview = yield* runLaunch({
+        title: "Spoofed review",
+        delegatedRole: "review",
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("env:peer"),
+          threadId: ThreadId.make("thread:parent"),
+          title: "Parent",
+        },
+      });
+      expect(spoofedReview.result).toMatchObject({ code: "repo_capacity_full" });
+      expect(spoofedReview.launched).toHaveLength(0);
+      expect(checkCalls.length).toBeGreaterThanOrEqual(2);
+
+      // Two concurrent t3_thread_launch calls racing at 3/4 against live RepoConcurrencyAdmission:
+      // exactly 1 launches while the 2nd fails with repo_capacity_full.
+      const raceLaunched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const firstEntered = yield* Deferred.make<void>();
+      const releaseFirst = yield* Deferred.make<void>();
+      const raceHarness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched: raceLaunched,
+        onLaunch: () =>
+          raceLaunched.length === 1
+            ? Deferred.succeed(firstEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseFirst)),
+              )
+            : Effect.void,
+      });
+      const existingThreads = new Map<ThreadId, OrchestrationV2AppThread>(
+        (["thread:race-1", "thread:race-2", "thread:race-3"] as const).map((id) => [
+          ThreadId.make(id),
+          {
+            projectId: raceHarness.projectId,
+            interactionMode: "default",
+            archivedAt: null,
+          } as unknown as OrchestrationV2AppThread,
+        ]),
+      );
+      const raceAdmissionDeps = Layer.mergeAll(
+        Layer.succeed(HostProcess.Platform, "linux" as NodeJS.Platform),
+        MemoryAdmission.layerTest(),
+        Layer.succeed(HostResources.HostResources, {
+          read: Effect.succeed({
+            sampledAt: 1_000,
+            cpuUtilization: 0.1,
+            cpuCount: 8,
+            availableMemoryBytes: 24 * 1024 ** 3,
+            totalMemoryBytes: 32 * 1024 ** 3,
+            loadAverage: [1, 1, 1] as const,
+          }),
+        }),
+        Layer.mock(Project.ProjectService)({
+          getWithRepositoryIdentity: (id) =>
+            Effect.succeed(
+              id === raceHarness.projectId
+                ? Option.some({
+                    id,
+                    workspaceRoot: "/projects/client-target",
+                    repositoryIdentity: {
+                      canonicalKey: "github.com/pingdotgg/t3code",
+                      locator: {
+                        source: "git-remote",
+                        remoteName: "origin",
+                        remoteUrl: "https://github.com/pingdotgg/t3code.git",
+                      },
+                    },
+                  } as unknown as ProjectRecord)
+                : Option.none(),
+            ),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getActiveTurnWorkspaces: () =>
+            Effect.succeed(
+              [...existingThreads.keys()].map((threadId) => ({
+                threadId,
+                projectId: raceHarness.projectId,
+                worktreePath: null,
+              })),
+            ),
+          getOpenCommandTasks: Effect.succeed([]),
+          getThread: (threadId) => {
+            const found = existingThreads.get(threadId);
+            return found === undefined
+              ? Effect.fail(new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId }))
+              : Effect.succeed(found);
+          },
+        }),
+      );
+      const raceDependencies = Layer.mergeAll(
+        raceHarness.dependencies,
+        RepoConcurrencyAdmission.layerLive().pipe(Layer.provide(raceAdmissionDeps)),
+      );
+      const raceLayer = McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(raceDependencies),
+      );
+      yield* Effect.gen(function* () {
+        const raceToolkit = yield* ProjectToolkit;
+        const invokeRace = (title: string) =>
+          raceToolkit
+            .handle("t3_thread_launch", { projectId: raceHarness.projectId, title } as never)
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.map((chunks) => chunks.at(-1)?.result),
+            );
+
+        const firstFiber = yield* invokeRace("Concurrent 1").pipe(Effect.forkChild);
+        yield* Deferred.await(firstEntered);
+        const secondResult = yield* invokeRace("Concurrent 2");
+        expect(secondResult).toMatchObject({ code: "repo_capacity_full" });
+
+        yield* Deferred.succeed(releaseFirst, undefined);
+        const firstResult = yield* Fiber.join(firstFiber);
+        expect(firstResult).toMatchObject({ projectId: raceHarness.projectId });
+        expect(raceLaunched).toHaveLength(1);
+      }).pipe(Effect.provide(raceLayer));
+    }),
 );

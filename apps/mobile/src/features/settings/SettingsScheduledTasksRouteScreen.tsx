@@ -26,6 +26,7 @@ import {
   pinnedTaskRunThreadId,
   resolveScheduledTaskPlacement,
   scheduledTaskPlacementOptions,
+  sharedScheduledTaskPlacement,
 } from "@t3tools/client-runtime/scheduled-task-pins";
 import {
   liveRunLimitHelpText,
@@ -40,6 +41,7 @@ import { mergeSavedThreadFolders } from "@t3tools/client-runtime/thread-folders"
 import { providerDriverDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
   MAX_SCHEDULED_TASK_DESCRIPTION_LENGTH,
+  scheduledTaskMachineOrderWitness,
   MAX_THREAD_FOLDER_LENGTH,
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
   MAX_WEBHOOK_FILTERS,
@@ -1161,6 +1163,7 @@ function TaskForm({
     seedMachineOrder(storedMachineOrder, sharingTargetIds, environmentId),
     sharingTargetIds,
   );
+  const machineWitness = scheduledTaskMachineOrderWitness(storedMachineOrder);
   const [openedAt] = useState(Date.now);
   const targetLabel = (id: EnvironmentId) =>
     availableTargets.find((target) => target.environmentId === id)?.label ?? id;
@@ -1168,6 +1171,7 @@ function TaskForm({
     sharedSnapshots,
     effectiveOneMachineOrder(machineOrder, draft.sharedExcludedEnvironmentIds, sharingTargetIds),
     openedAt,
+    machineWitness,
   ).map((warning) => describeOneMachineLinkWarning(warning, targetLabel));
   const offersDefaultModel =
     config?.environment.capabilities.scheduledTaskDefaultModel === true &&
@@ -1548,7 +1552,12 @@ function TaskForm({
                   </Text>
                   {machineOrder.map((id, index) => (
                     <Text key={id} className="text-sm text-foreground">
-                      {`${index + 1}. ${targetLabel(id)}`}
+                      {id === machineWitness
+                        ? t("{position}. {machine} (always-on witness)", {
+                            position: index + 1,
+                            machine: targetLabel(id),
+                          })
+                        : `${index + 1}. ${targetLabel(id)}`}
                     </Text>
                   ))}
                   {linkWarnings.map((warning) => (
@@ -1760,13 +1769,15 @@ function TaskForm({
             label={t("Model")}
             borderTop
             value={
-              modelLabel === undefined
-                ? modelOptions.length
-                  ? t("Choose model")
-                  : t("No models available")
-                : autoOn
-                  ? t("Auto · {model}", { model: modelLabel })
-                  : modelLabel
+              taskModel?.quotaAwareAuto && config?.environment.capabilities.quotaAwareAuto
+                ? t("Auto")
+                : modelLabel === undefined
+                  ? modelOptions.length
+                    ? t("Choose model")
+                    : t("No models available")
+                  : autoOn
+                    ? t("Auto · {model}", { model: modelLabel })
+                    : modelLabel
             }
             onPress={() => navigation.navigate("SettingsScheduledTaskModel")}
             disabled={saving || dictationPending || environmentUnavailable || followsDefaultModel}
@@ -2649,6 +2660,7 @@ function SharedTaskRow({
   const runnable = group.copies;
   const openable = group.copies.filter((copy) => lastRunThreadId(copy.task) !== null);
   const placeable = group.copies.filter((copy) => copy.task.placement !== undefined);
+  const sharedPlacement = sharedScheduledTaskPlacement(placeable.map((copy) => copy.task));
   const holders = [
     ...new Set([
       ...group.copies.map((copy) => copy.environmentId),
@@ -2790,14 +2802,15 @@ function SharedTaskRow({
                 {
                   id: "show-in",
                   title: t("Show in"),
-                  attributes: { disabled: !canOperate },
+                  ...(sharedPlacement === null ? { subtitle: t("Machines differ") } : {}),
+                  // Placement is per machine, so any copy this device can change keeps it open.
+                  attributes: {
+                    disabled: !placeable.some((copy) => operate(copy.environmentId)),
+                  },
                   subactions: scheduledTaskPlacementOptions().map((option) => ({
                     id: `placement:${option.value}`,
                     title: option.label,
-                    state:
-                      option.value === resolveScheduledTaskPlacement(placeable[0]!.task)
-                        ? ("on" as const)
-                        : ("off" as const),
+                    state: option.value === sharedPlacement ? ("on" as const) : ("off" as const),
                   })),
                 },
               ]),

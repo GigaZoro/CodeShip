@@ -1,7 +1,6 @@
 import { MODEL_NOT_SUPPORTED_FAILURE_CODE } from "@t3tools/provider-core/server/failure";
 import { assert, it, vi } from "@effect/vitest";
 import {
-  ChatAttachmentId,
   EnvironmentId,
   EventId,
   CommandId,
@@ -9,19 +8,9 @@ import {
   CheckpointRef,
   CheckpointScopeId,
   MessageId,
-  type ModelSelection,
-  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
-  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2RunStatus,
-  type OrchestrationV2TurnItem,
-  type OrchestrationV2ThreadHistoryPage,
-  type OrchestrationV2ThreadShellSnapshot,
   NodeId,
   PlanId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -31,10 +20,24 @@ import {
   ScheduledTaskId,
   ThreadId,
   TurnItemId,
-  type ThreadPullRequestLink,
+} from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2RunStatus,
+  type OrchestrationV2TurnItem,
+  type OrchestrationV2ThreadHistoryPage,
+  type OrchestrationV2ThreadShellSnapshot,
   isLiveSubagentShell,
-  threadFolderKey,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { threadFolderKey } from "@t3tools/contracts/threadFolders";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -234,12 +237,12 @@ const addRolledBackRecoveryCandidate = Effect.fn("addRolledBackRecoveryCandidate
 });
 
 it.effect(
-  "settlement distinguishes a scheduled opening prompt from a later scheduled message",
+  "settlement and thread origin distinguish a scheduled or launched opening prompt from a later scheduled message",
   () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
       const now = yield* DateTime.now;
-      for (const opening of ["scheduled", "legacy", "manual"] as const) {
+      for (const opening of ["scheduled", "legacy", "manual", "launched"] as const) {
         const threadId = yield* addRolledBackRecoveryCandidate(`settle-${opening}`);
         for (const [index, source] of [opening, "scheduled"].entries()) {
           const createdAt = DateTime.add(now, { seconds: index });
@@ -259,7 +262,8 @@ it.effect(
               runId: null,
               nodeId: null,
               createdBy: source === "manual" ? "user" : "agent",
-              creationSource: source === "manual" ? "web" : "server",
+              creationSource:
+                source === "manual" ? "web" : source === "launched" ? "mcp" : "server",
               role: "user",
               text: "Prompt",
               attachments: [],
@@ -267,13 +271,69 @@ it.effect(
               createdAt,
               updatedAt: createdAt,
               ...(source === "scheduled" ? { scheduledTaskId: ScheduledTaskId.make("task") } : {}),
+              ...(source === "launched" ? { senderThreadId: ThreadId.make("launcher") } : {}),
             },
           });
         }
+        const scheduled = opening === "scheduled" || opening === "legacy";
         const [candidate] = yield* store.getSettlementCandidates(threadId);
-        assert.equal(candidate?.startedByScheduledTask, opening !== "manual");
+        assert.equal(candidate?.startedByScheduledTask, scheduled);
+        const shell = yield* store.getThreadShell(threadId);
+        assert.equal(shell?.scheduledTaskId, opening === "scheduled" ? "task" : undefined);
+        assert.deepEqual(yield* store.getThreadOrigin(threadId), {
+          startedByScheduledTask: scheduled,
+          launchedByThreadId: opening === "launched" ? ThreadId.make("launcher") : null,
+        });
       }
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a runtime request that reached a final status never returns to pending", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const threadId = yield* addRolledBackRecoveryCandidate("request-final-status");
+    const requestId = RuntimeRequestId.make("runtime-request:final-status");
+    const request = {
+      id: requestId,
+      nodeId: NodeId.make("node:runtime-request:final-status"),
+      providerTurnId: null,
+      nativeRequestRef: null,
+      kind: "user_input",
+      status: "pending",
+      responseCapability: { type: "message" },
+      createdAt: now,
+      resolvedAt: null,
+    } satisfies OrchestrationV2RuntimeRequest;
+    const event = (index: number, payload: OrchestrationV2RuntimeRequest) =>
+      ({
+        id: EventId.make(`event:runtime-request:final-status:${index}`),
+        type: "runtime-request.updated",
+        threadId,
+        nodeId: request.nodeId,
+        occurredAt: now,
+        payload,
+      }) satisfies OrchestrationV2DomainEvent;
+    const update = (index: number, payload: OrchestrationV2RuntimeRequest) =>
+      store.apply(event(index, payload));
+    yield* update(0, request);
+    const resolved = {
+      ...request,
+      status: "resolved",
+      resolvedAt: now,
+      answers: { answer: "yes" },
+    } satisfies OrchestrationV2RuntimeRequest;
+    yield* update(1, resolved);
+    // A process that replays the question it was already answered on.
+    const askedAgain = event(2, request);
+    const answered = yield* store.getThreadProjection(threadId);
+    assert.deepEqual(
+      ProjectionStore.applyToProjection(answered, askedAgain).runtimeRequests,
+      answered.runtimeRequests,
+    );
+    yield* store.apply(askedAgain);
+    assert.deepEqual(yield* store.getRuntimeRequest(threadId, requestId), resolved);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("record reads filter notification sources without dropping matching message bodies", () =>
@@ -896,7 +956,15 @@ const restartCancelledWorkSurvivesStaleRunUpdate = Effect.gen(function* () {
 const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   const store = yield* ProjectionStore.ProjectionStoreV2;
   const now = yield* DateTime.now;
-  const create = (id: string, input: { worktreePath: string | null; archived?: boolean }) => {
+  const create = (
+    id: string,
+    input: {
+      worktreePath: string | null;
+      archived?: boolean;
+      settledOverride?: "settled";
+      settled?: boolean;
+    },
+  ) => {
     const threadId = ThreadId.make(id);
     const thread = {
       createdBy: "user" as const,
@@ -916,8 +984,8 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       createdAt: now,
       updatedAt: now,
       archivedAt: input.archived === true ? now : null,
-      settledOverride: null,
-      settledAt: null,
+      settledOverride: input.settledOverride ?? null,
+      settledAt: input.settled === true ? now : null,
       lastVisitedAt: null,
       deletedAt: null,
     };
@@ -956,6 +1024,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     ordinal: number,
     status: OrchestrationV2RunStatus,
     account = providerInstanceId,
+    queueHeld = false,
   ) => {
     const threadId = ThreadId.make(id);
     const runId = RunId.make(`run:${id}:${ordinal}`);
@@ -985,6 +1054,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
         completedAt: status === "completed" ? now : null,
         checkpointId: null,
         contextHandoffId: null,
+        ...(queueHeld ? { queueHeld } : {}),
       },
     });
   };
@@ -1012,6 +1082,171 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       },
       { threadId: ThreadId.make("thread:local"), projectId, worktreePath: null },
     ],
+  );
+
+  // Idle between turns, each thread below has one reason to start again by itself, or none.
+  yield* addRun("thread:archived", 2, "queued");
+  yield* addRun("thread:local", 4, "queued");
+  yield* create("wake:held", { worktreePath: "/worktrees/held" });
+  yield* addRun("wake:held", 1, "queued", providerInstanceId, true);
+  yield* create("wake:override-settled", {
+    worktreePath: "/worktrees/override-settled",
+    settledOverride: "settled",
+  });
+  yield* addRun("wake:override-settled", 1, "queued");
+  yield* create("wake:settled-at", { worktreePath: "/worktrees/settled-at", settled: true });
+  yield* addRun("wake:settled-at", 1, "queued");
+  yield* create("wake:idle", { worktreePath: "/worktrees/idle" });
+
+  const addTask = (
+    id: string,
+    origin: "app_owned" | "provider_native",
+    status: "running" | "completed",
+  ) => {
+    const threadId = ThreadId.make(id);
+    const nodeId = NodeId.make(`node:${id}:task`);
+    return store.apply({
+      id: EventId.make(`event:${id}:task`),
+      type: "subagent.updated",
+      threadId,
+      nodeId,
+      driver,
+      providerInstanceId,
+      occurredAt: now,
+      payload: {
+        id: nodeId,
+        threadId,
+        runId: null,
+        parentNodeId: NodeId.make(`node:${id}:parent`),
+        origin,
+        createdBy: "agent",
+        driver,
+        providerInstanceId,
+        providerThreadId: null,
+        childThreadId: ThreadId.make(`${id}:child`),
+        nativeTaskRef: null,
+        prompt: "Do the work",
+        title: id,
+        model: null,
+        status,
+        result: status === "completed" ? "done" : null,
+        startedAt: now,
+        completedAt: status === "completed" ? now : null,
+        updatedAt: now,
+      },
+    });
+  };
+  for (const [id, origin, status] of [
+    ["wake:task-open", "app_owned", "running"],
+    ["wake:task-done", "app_owned", "completed"],
+    ["wake:task-native", "provider_native", "running"],
+  ] as const) {
+    yield* create(id, { worktreePath: `/worktrees/${id}` });
+    yield* addTask(id, origin, status);
+  }
+
+  const addProviderThread = (id: string, providerThreadId: ProviderThreadId, working: boolean) =>
+    store.apply({
+      id: EventId.make(`event:${id}:${providerThreadId}`),
+      type: "provider-thread.updated",
+      threadId: ThreadId.make(id),
+      driver,
+      occurredAt: now,
+      payload: {
+        id: providerThreadId,
+        driver,
+        providerInstanceId,
+        providerSessionId: null,
+        appThreadId: ThreadId.make(id),
+        ownerNodeId: null,
+        nativeThreadRef: { driver, nativeId: `native:${id}`, strength: "strong" },
+        nativeConversationHeadRef: null,
+        status: "active",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        pendingBackgroundTasks: working
+          ? [{ kind: "background_task", taskId: `task:${id}`, description: "CI wait" }]
+          : [],
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+  yield* create("wake:background", { worktreePath: "/worktrees/background" });
+  yield* addProviderThread(
+    "wake:background",
+    ProviderThreadId.make("provider-thread:background"),
+    true,
+  );
+  // Work left on a provider thread the chat moved off does not wake it.
+  yield* create("wake:background-replaced", { worktreePath: "/worktrees/background-replaced" });
+  yield* addProviderThread(
+    "wake:background-replaced",
+    ProviderThreadId.make("provider-thread:replaced"),
+    true,
+  );
+  yield* addProviderThread(
+    "wake:background-replaced",
+    ProviderThreadId.make("provider-thread:current"),
+    false,
+  );
+
+  const at = DateTime.formatIso(now);
+  const watch = {
+    startedAt: at,
+    headSha: null,
+    failedChecks: [],
+    passed: false,
+    passedChecks: [],
+    remarksThrough: at,
+    remarkIds: [],
+    conflicting: false,
+    wakes: 0,
+  };
+  const link = (number: number) => ({
+    host: "github.com",
+    repository: "owner/repository",
+    number,
+    url: `https://github.com/owner/repository/pull/${number}`,
+    source: "agent" as const,
+    linkedAt: at,
+    snapshot: null,
+    stack: null,
+  });
+  const merged = {
+    state: "merged" as const,
+    title: "Ship it",
+    headBranch: "feature",
+    baseBranch: "main",
+    isDraft: false,
+    updatedAt: at,
+    syncedAt: at,
+  };
+  for (const [id, pullRequest] of [
+    ["wake:pr-watched", { ...link(1), watch }],
+    ["wake:pr-unwatched", link(2)],
+    ["wake:pr-merged", { ...link(3), watch, snapshot: merged }],
+    ["wake:pr-dismissed", { ...link(4), watch, source: "stack-dismissed" as const }],
+  ] as const) {
+    const thread = yield* create(id, { worktreePath: `/worktrees/${id}` });
+    yield* store.apply({
+      id: EventId.make(`event:${id}:pull-requests`),
+      type: "thread.pull-request-synced",
+      threadId: thread.id,
+      occurredAt: now,
+      payload: { ...thread, pullRequests: [pullRequest] },
+    });
+  }
+
+  assert.deepEqual(
+    (yield* store.getWorktreeThreadsAwaitingWake())
+      .map((thread) => {
+        assert.equal(thread.projectId, projectId);
+        return thread.threadId;
+      })
+      .toSorted(),
+    ["thread:active", "wake:background", "wake:pr-watched", "wake:task-open"],
   );
 });
 
@@ -1734,6 +1969,78 @@ it.effect("SQL shells read a subagent family and a worktree's threads", () =>
       payload: { ...payloadOf({ name: "root", worktreePath }), deletedAt: now },
     });
     assert.sameMembers([...(yield* family(id("root")))], [id("child"), id("grandchild")]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("the shell index names each chat's parent on this server", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const id = (name: string) => ThreadId.make(`thread:origin:${name}`);
+    const createThread = (name: string, origin: Record<string, unknown> = {}) =>
+      store.apply({
+        id: EventId.make(`event:origin:${name}`),
+        type: "thread.created",
+        threadId: id(name),
+        occurredAt: now,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: id(name),
+          projectId: ProjectId.make("project:origin"),
+          title: name,
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: id(name) },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          snoozedUntil: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+          ...origin,
+        },
+      });
+    yield* createThread("parent");
+    yield* createThread("launched", { launchedFrom: { threadId: id("parent") } });
+    yield* createThread("forked", {
+      forkedFrom: { type: "run", threadId: id("parent"), runId: RunId.make("run:origin") },
+    });
+    yield* createThread("subagent", {
+      lineage: {
+        parentThreadId: id("parent"),
+        relationshipToParent: "subagent",
+        rootThreadId: id("parent"),
+      },
+    });
+    // Its parent lives on the linked environment that delegated it.
+    yield* createThread("delegated", {
+      delegatedFrom: {
+        environmentId: EnvironmentId.make("environment:origin-elsewhere"),
+        threadId: id("parent"),
+        title: "parent",
+      },
+    });
+
+    const index = yield* store.listActiveShellIndex();
+    assert.deepEqual(
+      Object.fromEntries(index.map((entry) => [entry.id, entry.localParentThreadId])),
+      {
+        [id("parent")]: null,
+        [id("launched")]: id("parent"),
+        [id("forked")]: id("parent"),
+        [id("subagent")]: id("parent"),
+        [id("delegated")]: null,
+      },
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -2601,6 +2908,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.isNull(
         yield* projectionStore.getTurnItem({ threadId: ThreadId.make("thread:other"), itemId }),
       );
+
+      const autoOwner = RunId.make("run:bounded-sql-history:1");
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json =
+        json_set(payload_json, '$.autoRouteOwnerRunId', ${autoOwner}) WHERE thread_id = ${threadId}`;
+      const withOwner = yield* projectionStore.getThreadSnapshotWindow(threadId, { rowLimit: 2 });
+      assert.deepEqual(
+        withOwner.projection.runs.map((run) => run.ordinal),
+        [1, 999, 1000],
+      );
+      assert.deepEqual(
+        withOwner.projection.turnItems.map((item) => item.ordinal),
+        [999, 1000],
+      );
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json =
+        json_remove(payload_json, '$.autoRouteOwnerRunId') WHERE thread_id = ${threadId}`;
 
       const sqlPageLimit = THREAD_HISTORY_PAGE_POLICY.maxItems + 2;
       const initialSnapshot = yield* projectionStore.getThreadSnapshotWindow(threadId, {
@@ -4519,6 +4841,170 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         [],
       );
     }),
+  );
+
+  it.effect(
+    "replaces an unversioned sourceChildRunId terminalResultObservation while preserving proofVersion 2",
+    () =>
+      Effect.gen(function* () {
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make("thread:projection-unversioned-observation");
+        const projectId = ProjectId.make("project:projection-unversioned-observation");
+        const runId = RunId.make("run:projection-unversioned-observation");
+        const childRunId = RunId.make("run:projection-unversioned-child");
+        const rootNodeId = NodeId.make("node:projection-unversioned-root");
+        const taskId = NodeId.make("node:projection-unversioned-task");
+        const now = DateTime.makeUnsafe("2026-04-06T00:00:00.000Z");
+        const later = DateTime.makeUnsafe("2026-04-06T00:01:00.000Z");
+        const evenLater = DateTime.makeUnsafe("2026-04-06T00:02:00.000Z");
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
+
+        yield* projectionStore.apply({
+          id: EventId.make("event:projection-unversioned-observation:thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            id: threadId,
+            projectId,
+            title: "Unversioned observation",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: threadId,
+            },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+
+        const baseTask = {
+          id: taskId,
+          threadId,
+          runId,
+          parentNodeId: rootNodeId,
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Inspect child output.",
+          title: null,
+          model: null,
+          completionWake: "always" as const,
+          status: "completed" as const,
+          result: "child answer",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        };
+
+        // Pre-fix cached observation with sourceChildRunId and no proofVersion.
+        const legacy = { runId, at: now, sourceChildRunId: childRunId };
+        yield* projectionStore.apply({
+          id: EventId.make("event:projection-unversioned-observation:legacy"),
+          type: "subagent.updated",
+          threadId,
+          runId,
+          nodeId: taskId,
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            ...baseTask,
+            terminalResultObservation: legacy,
+          },
+        });
+
+        // An unrelated update omitting terminalResultObservation must still preserve the legacy record.
+        yield* projectionStore.apply({
+          id: EventId.make("event:projection-unversioned-observation:unrelated"),
+          type: "subagent.updated",
+          threadId,
+          runId,
+          nodeId: taskId,
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            ...baseTask,
+            title: "Updated title",
+          },
+        });
+        assert.deepEqual(
+          (yield* projectionStore.getThreadProjection(threadId)).subagents[0]
+            ?.terminalResultObservation,
+          legacy,
+        );
+
+        // A newly proven observation must overwrite the unversioned legacy one.
+        const proven = {
+          runId,
+          at: later,
+          sourceChildRunId: childRunId,
+          proofVersion: 2 as const,
+        };
+        yield* projectionStore.apply({
+          id: EventId.make("event:projection-unversioned-observation:proven"),
+          type: "subagent.updated",
+          threadId,
+          runId,
+          nodeId: taskId,
+          driver,
+          providerInstanceId,
+          occurredAt: later,
+          payload: {
+            ...baseTask,
+            updatedAt: later,
+            terminalResultObservation: proven,
+          },
+        });
+        assert.deepEqual(
+          (yield* projectionStore.getThreadProjection(threadId)).subagents[0]
+            ?.terminalResultObservation,
+          proven,
+        );
+
+        // A later update omitting terminalResultObservation must preserve the proofVersion: 2 record.
+        yield* projectionStore.apply({
+          id: EventId.make("event:projection-unversioned-observation:preserve"),
+          type: "subagent.updated",
+          threadId,
+          runId,
+          nodeId: taskId,
+          driver,
+          providerInstanceId,
+          occurredAt: evenLater,
+          payload: {
+            ...baseTask,
+            updatedAt: evenLater,
+          },
+        });
+        assert.deepEqual(
+          (yield* projectionStore.getThreadProjection(threadId)).subagents[0]
+            ?.terminalResultObservation,
+          proven,
+        );
+      }),
   );
 
   it.effect.each([
@@ -9275,5 +9761,150 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           )).has(primary),
         );
       }),
+  );
+
+  it.effect("writes the pin only from its own event and hydrates it on adapter-facing reads", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = DateTime.makeUnsafe("2026-11-27T00:00:00.000Z");
+      const later = DateTime.makeUnsafe("2026-11-27T00:05:00.000Z");
+      const threadId = ThreadId.make("thread:pinned-instructions");
+      const providerThreadId = ProviderThreadId.make("provider-thread:pinned-instructions");
+      const pinned = {
+        key: "pin-key-v1",
+        text: "<runtime_info>Pinned system instructions v1</runtime_info>",
+      };
+
+      yield* store.apply({
+        id: EventId.make("event:pinned-instructions:thread"),
+        type: "thread.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId: ProjectId.make("project:pinned-instructions"),
+          title: "Pinned instructions thread",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          lineage: {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: threadId,
+          },
+          forkedFrom: null,
+          activeProviderThreadId: providerThreadId,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+
+      const providerThread: OrchestrationV2ProviderThread = {
+        id: providerThreadId,
+        driver,
+        providerInstanceId,
+        providerSessionId: null,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        nativeThreadRef: {
+          driver,
+          nativeId: "native-pinned-1",
+          strength: "strong",
+        },
+        nativeConversationHeadRef: null,
+        // An updated snapshot never sets the pin, even when it carries one.
+        pinnedSystemInstructions: { key: "ignored-key", text: "IGNORED_SNAPSHOT_PIN" },
+        status: "active",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      yield* store.apply({
+        id: EventId.make("event:pinned-instructions:pt-pin"),
+        type: "provider-thread.updated",
+        threadId,
+        driver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: providerThread,
+      });
+
+      const readRawRow = sql<{
+        readonly payload_json: string;
+        readonly pinned_system_instructions: string | null;
+        readonly pinned_system_instructions_key: string | null;
+      }>`
+        SELECT payload_json, pinned_system_instructions, pinned_system_instructions_key
+        FROM orchestration_v2_projection_provider_threads
+        WHERE provider_thread_id = ${providerThreadId}
+      `;
+      const unpinned = yield* readRawRow;
+      assert.equal(unpinned.length, 1);
+      assert.isNull(unpinned[0]!.pinned_system_instructions);
+      assert.notInclude(unpinned[0]!.payload_json, "IGNORED_SNAPSHOT_PIN");
+      assert.notInclude(unpinned[0]!.payload_json, "pinnedSystemInstructions");
+
+      yield* store.apply({
+        id: EventId.make("event:pinned-instructions:pin-set"),
+        type: "provider-thread.pinned-instructions-set",
+        threadId,
+        driver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: { providerThreadId, ...pinned },
+      });
+      const rawRows = yield* readRawRow;
+      assert.equal(rawRows[0]!.pinned_system_instructions, pinned.text);
+      assert.equal(rawRows[0]!.pinned_system_instructions_key, pinned.key);
+      assert.notInclude(rawRows[0]!.payload_json, pinned.text);
+
+      const projection = yield* store.getThreadProjection(threadId);
+      assert.deepEqual(projection.providerThreads[0]?.pinnedSystemInstructions, pinned);
+
+      const providerContext = yield* store.getThreadProviderContext(threadId, providerInstanceId);
+      assert.deepEqual(providerContext.providerThreads[0]?.pinnedSystemInstructions, pinned);
+
+      const recovery = yield* store.getRuntimeRecoveryProjection(threadId);
+      assert.deepEqual(recovery.providerThreads[0]?.pinnedSystemInstructions, pinned);
+
+      yield* store.apply({
+        id: EventId.make("event:pinned-instructions:pt-later"),
+        type: "provider-thread.updated",
+        threadId,
+        driver,
+        providerInstanceId,
+        occurredAt: later,
+        payload: { ...providerThread, pinnedSystemInstructions: null, updatedAt: later },
+      });
+
+      const kept = yield* store.getThreadProjection(threadId);
+      assert.deepEqual(kept.providerThreads[0]?.pinnedSystemInstructions, pinned);
+      assert.deepEqual(
+        ProjectionStore.applyToProjection(kept, {
+          id: EventId.make("event:pinned-instructions:pt-in-memory"),
+          type: "provider-thread.updated",
+          threadId,
+          driver,
+          providerInstanceId,
+          occurredAt: later,
+          payload: { ...providerThread, pinnedSystemInstructions: null, updatedAt: later },
+        }).providerThreads[0]?.pinnedSystemInstructions,
+        pinned,
+      );
+    }),
   );
 });

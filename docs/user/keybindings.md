@@ -164,6 +164,8 @@ a shortcut.
 archived thread on any connected machine and opens it; the command palette has the same action as
 "Reopen last archived thread". Pin, settle, rename and the other thread actions are in the command palette too.
 
+`thread.goToParent` (`mod+alt+p`) opens the chat the open one was launched or forked from, when that chat is loaded.
+
 `thread.stop` (`mod+.` by default) stops the running turn in the focused thread.
 
 `approval.approve` (`mod+alt+y`), `approval.alwaysAllow` (`mod+alt+shift+y`), and

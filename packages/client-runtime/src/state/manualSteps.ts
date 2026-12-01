@@ -10,6 +10,8 @@ import {
   type EnvironmentId,
   type ManualStep,
   type ManualStepDecision,
+  type ManualStepKind,
+  type ManualStepReason,
   type ManualStepReview,
   type ManualStepReviewFailure,
   type ManualStepReviewInput,
@@ -21,7 +23,7 @@ import {
   type ScopedThreadRef,
   type ServerConfig,
 } from "@t3tools/contracts";
-import { getActiveLanguage, msg, t, type Message } from "@t3tools/shared/i18n";
+import { getActiveLanguage, msg, t, tn, type Message } from "@t3tools/shared/i18n";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -175,6 +177,20 @@ export interface ManualStepGroup {
   readonly detected: ReadonlyArray<DetectedManualStepEntry>;
 }
 
+/** Waiting steps that share a root cause, from any machine, shown as one item. */
+export interface ManualStepClass {
+  readonly classKey: string;
+  /** `needs-you` when any of its steps is a money decision. */
+  readonly kind: ManualStepKind;
+  readonly reason?: ManualStepReason;
+  readonly probe?: string;
+  readonly blockedBy?: string;
+  /** Most urgent first. */
+  readonly steps: ReadonlyArray<ManualStep>;
+  /** By name. */
+  readonly machines: ReadonlyArray<string>;
+}
+
 export type ManualStepsView =
   | { readonly status: "loading" }
   /** No machine has a ThreadPage token. */
@@ -183,6 +199,9 @@ export type ManualStepsView =
   | {
       readonly status: "listed";
       readonly groups: ReadonlyArray<ManualStepGroup>;
+      /** Classes with two or more steps; their steps are not in `groups`. */
+      readonly classes: ReadonlyArray<ManualStepClass>;
+      /** Items to do: each class once, every other step and detected sign-in. */
       readonly count: number;
       /** Why no ThreadPage steps are shown while detected ones are; absent when ThreadPage listed. */
       readonly threadPageIssue?: ManualStepsListFailure | "offline";
@@ -196,6 +215,39 @@ export type ManualStepsView =
       readonly chatHosts: ReadonlyArray<ManualStepChatHost>;
     };
 
+/** Every ThreadPage step a listed view holds, in classes or with their machine. */
+export const listedManualSteps = (
+  view: Extract<ManualStepsView, { status: "listed" }>,
+): ReadonlyArray<ManualStep> => [
+  ...view.classes.flatMap((entry) => entry.steps),
+  ...view.groups.flatMap((group) => group.steps),
+];
+
+const REASON_LABELS: Record<ManualStepReason, Message> = {
+  money: msg("Money"),
+  "bot-check": msg("Bot check"),
+  legal: msg("Legal requirement"),
+  hardware: msg("Hardware"),
+  "break-glass": msg("Break-glass"),
+};
+
+/** A class key is data the filer writes, such as `host-admin`; it reads as "Host admin". */
+export function manualStepClassName(classKey: string): string {
+  const words = classKey.replace(/[-_]+/g, " ").trim();
+  return words.charAt(0).toLocaleUpperCase() + words.slice(1);
+}
+
+/** The line under a class's name: why it needs a person, its steps and machines, and its root cause. */
+export function manualStepClassDetails(entry: ManualStepClass): ReadonlyArray<string> {
+  return [
+    ...(entry.reason === undefined ? [] : [t(REASON_LABELS[entry.reason])]),
+    tn(entry.steps.length, "{count} step", "{count} steps"),
+    entry.machines.join(", "),
+    ...(entry.blockedBy === undefined ? [] : [t("Blocked by {item}", { item: entry.blockedBy })]),
+    ...(entry.probe === undefined ? [] : [t("Closes when {probe} passes", { probe: entry.probe })]),
+  ];
+}
+
 export interface ManualStepsState {
   readonly view: ManualStepsView;
   /** A machine is reading ThreadPage now, on open, on a timer or on Refresh. */
@@ -204,6 +256,9 @@ export interface ManualStepsState {
 
 const FAILURE_MESSAGES: Record<ManualStepsListFailure | "offline", Message> = {
   "token-rejected": msg("ThreadPage refused the token. Save a new one in Settings."),
+  "token-unreadable": msg(
+    "Could not read the ThreadPage token from its secret provider. Check it in Settings.",
+  ),
   "access-denied": msg(
     "The ThreadPage token cannot read threads. Give its connection Read access.",
   ),
@@ -298,8 +353,66 @@ export const byDetectedUrgency = (left: DetectedManualStepEntry, right: Detected
   left.step.instanceId.localeCompare(right.step.instanceId) ||
   (left.step.serverName ?? "").localeCompare(right.step.serverName ?? "");
 
+/** Every machine reads the same ThreadPage lists, so a step can arrive from several; it shows once. */
+function latestByThread(steps: ReadonlyArray<ManualStep>): ReadonlyArray<ManualStep> {
+  const byThread = new Map<string, ManualStep>();
+  for (const step of steps) {
+    const known = byThread.get(step.threadId);
+    if (known === undefined || step.updatedAt > known.updatedAt) byThread.set(step.threadId, step);
+  }
+  return [...byThread.values()];
+}
+
 /**
- * Every machine reads the same ThreadPage lists, so a step can arrive from several; it shows once.
+ * Steps of one class share a root cause, so two or more of them, from any machine, collapse into
+ * one item. A class of one stays with its machine.
+ */
+function classifyManualSteps(steps: ReadonlyArray<ManualStep>): {
+  readonly classes: ReadonlyArray<ManualStepClass>;
+  readonly unclassed: ReadonlyArray<ManualStep>;
+} {
+  const byClass = new Map<string, ManualStep[]>();
+  for (const step of steps) {
+    const key = step.classKey;
+    if (key === undefined) continue;
+    byClass.set(key, [...(byClass.get(key) ?? []), step]);
+  }
+  const classes: ManualStepClass[] = [];
+  for (const [classKey, members] of byClass) {
+    if (members.length < 2) continue;
+    const ordered = [...members].sort(byUrgency);
+    // The newest step that names a reason, probe or root cause speaks for the class.
+    const newestFirst = [...members].sort((left, right) =>
+      right.updatedAt.localeCompare(left.updatedAt),
+    );
+    const reason = newestFirst.find((step) => step.reason !== undefined)?.reason;
+    const probe = newestFirst.find((step) => step.probe !== undefined)?.probe;
+    const blockedBy = newestFirst.find((step) => step.blockedBy !== undefined)?.blockedBy;
+    classes.push({
+      classKey,
+      kind: ordered.some((step) => step.kind === "needs-you") ? "needs-you" : "hands-on",
+      ...(reason === undefined ? {} : { reason }),
+      ...(probe === undefined ? {} : { probe }),
+      ...(blockedBy === undefined ? {} : { blockedBy }),
+      steps: ordered,
+      machines: [...new Set(ordered.map((step) => step.machine))].sort((left, right) =>
+        left.localeCompare(right),
+      ),
+    });
+  }
+  const collapsed = new Set(classes.map((entry) => entry.classKey));
+  return {
+    classes: classes.sort(
+      (left, right) =>
+        Number(right.kind === "needs-you") - Number(left.kind === "needs-you") ||
+        right.steps.length - left.steps.length ||
+        left.classKey.localeCompare(right.classKey),
+    ),
+    unclassed: steps.filter((step) => !collapsed.has(step.classKey ?? "")),
+  };
+}
+
+/**
  * Machines are grouped with money decisions first, then by name; inside a group money decisions
  * come first, then the most recently updated.
  */
@@ -307,11 +420,6 @@ function groupManualSteps(
   steps: ReadonlyArray<ManualStep>,
   detected: ReadonlyArray<DetectedManualStepEntry>,
 ): ReadonlyArray<ManualStepGroup> {
-  const byThread = new Map<string, ManualStep>();
-  for (const step of steps) {
-    const known = byThread.get(step.threadId);
-    if (known === undefined || step.updatedAt > known.updatedAt) byThread.set(step.threadId, step);
-  }
   // A ThreadPage folder and a server label can spell one machine differently; see machineKey.
   // ThreadPage steps come first, so the folder's spelling names the group.
   const byMachine = new Map<
@@ -326,7 +434,7 @@ function groupManualSteps(
     byMachine.set(key, created);
     return created;
   };
-  for (const step of byThread.values()) machineOf(step.machine).steps.push(step);
+  for (const step of steps) machineOf(step.machine).steps.push(step);
   for (const entry of detected) machineOf(entry.step.machine).detected.push(entry);
   const groups = [...byMachine.values()].map(({ machine, ...found }) => ({
     machine,
@@ -391,11 +499,16 @@ export function combineManualSteps(
   const failures = sources.flatMap((source) => (source.status === "failed" ? [source] : []));
   const failure = failures.find((source) => source.reason !== "offline") ?? failures[0];
   if (listed.length > 0 || detected.length > 0) {
-    const groups = groupManualSteps(listed.flat(), detected);
+    const { classes, unclassed } = classifyManualSteps(latestByThread(listed.flat()));
+    const groups = groupManualSteps(unclassed, detected);
     return {
       status: "listed",
       groups,
-      count: groups.reduce((total, group) => total + group.steps.length + group.detected.length, 0),
+      classes,
+      count: groups.reduce(
+        (total, group) => total + group.steps.length + group.detected.length,
+        classes.length,
+      ),
       ...(listed.length === 0 && failure !== undefined ? { threadPageIssue: failure.reason } : {}),
       reviewEnvironmentId: lowestReviewEnvironmentId(sources),
       chatHosts: [...chatHosts].sort((left, right) =>

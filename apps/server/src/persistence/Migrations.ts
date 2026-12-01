@@ -1,4 +1,4 @@
-import type { EnvironmentStartup } from "@t3tools/contracts";
+import type { EnvironmentStartup } from "@t3tools/contracts/environment";
 import * as Migrator from "effect/sql/Migrator";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -130,6 +130,17 @@ import Migration0120 from "./Migrations/120_CommandWindowsIdentity.ts";
 import Migration0121 from "./Migrations/121_CommandExitStatusError.ts";
 import Migration0122 from "./Migrations/122_CommandStopLeftovers.ts";
 import Migration0123 from "./Migrations/123_TextGenerationUsage.ts";
+import Migration0124 from "./Migrations/124_ProviderThreadPinnedSystemInstructions.ts";
+import Migration0125 from "./Migrations/125_DetachedSessionHosts.ts";
+import Migration0126 from "./Migrations/126_ApiCreditBalances.ts";
+import Migration0127 from "./Migrations/127_LaunchedThreadIndex.ts";
+import Migration0128 from "./Migrations/128_SubagentsDropLaunchedFrom.ts";
+import Migration0129 from "./Migrations/129_OpeningUserMessageIndex.ts";
+import Migration0130 from "./Migrations/130_ActiveLaunchedThreadIndex.ts";
+import Migration0131 from "./Migrations/131_AutoQuotaObservations.ts";
+import Migration0132 from "./Migrations/132_WorkflowParticipantIndex.ts";
+import Migration0133 from "./Migrations/133_AutoQuotaShadow.ts";
+import Migration0134 from "./Migrations/134_AutoQuotaRequestTime.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -256,6 +267,17 @@ const migrationEntries = [
   [121, "CommandExitStatusError", Migration0121],
   [122, "CommandStopLeftovers", Migration0122],
   [123, "TextGenerationUsage", Migration0123],
+  [124, "ProviderThreadPinnedSystemInstructions", Migration0124],
+  [125, "DetachedSessionHosts", Migration0125],
+  [126, "ApiCreditBalances", Migration0126],
+  [127, "LaunchedThreadIndex", Migration0127],
+  [128, "SubagentsDropLaunchedFrom", Migration0128],
+  [129, "OpeningUserMessageIndex", Migration0129],
+  [130, "ActiveLaunchedThreadIndex", Migration0130],
+  [131, "AutoQuotaObservations", Migration0131],
+  [132, "WorkflowParticipantIndex", Migration0132],
+  [133, "AutoQuotaShadow", Migration0133],
+  [134, "AutoQuotaRequestTime", Migration0134],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

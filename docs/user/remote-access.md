@@ -253,6 +253,16 @@ Agent tabs have separate storage and share a Chromium process. Take control befo
 typing into an agent's tab, then release control when you want the agent to
 continue. Read-only connections can watch without changing the page.
 
+On a host running the desktop app, an agent's tab opens in the desktop app,
+with the sign-ins of its browser profile. When no desktop window is open to
+show it, or the host has no desktop app, the tab runs in the host's headless
+browser, which does not have those sign-ins, and the agent's results say
+`headless`. If the desktop app is open but does not show the tab within a
+minute, opening the tab fails instead of running it without those sign-ins. A
+tab the desktop app stops showing stays listed so it can come back. When an
+agent acts on it or someone opens its live view, the tab closes if the desktop
+app does not show it again within a minute.
+
 While you have control, the tab works with your device: text the page copies or
 cuts goes to your clipboard, a file picker on the page opens your device's
 picker, and a finished download is offered for you to save. Popups such as
@@ -394,18 +404,18 @@ machine** option as the dialog, and the agent is told whether the link back was 
   told to link this machine from there. The two links are separate: **Forget** and revoke each
   one on the machine that holds it.
 - Link credentials last 30 days and renew automatically while both machines run
-  a version that supports renewal and can reach each other in the last 10 days
-  before expiry. Renewal keeps the same access. Revoking the session on the
-  other machine still ends the link. If it expires, link again with a new
-  pairing code.
+  a version that supports renewal. A link renews whenever the other machine
+  answers or calls in during the last 20 days before expiry, so a machine that
+  is on for a few minutes once in that time keeps its link. Renewal keeps the
+  same access. Revoking the session on the other machine still ends the link.
+  If it expires, link again with a new pairing code.
 
 An agent can also hand a task to a linked machine with `delegate_task`: it runs
 there as an ordinary thread, in the project with the same repository (a fork's
 own remote counts before its upstream), or the one `target.projectId` names, and
 this thread wakes with its result when it
 ends, as for any delegated task. A task from an Auto chat that names no model
-stays Auto there, on that machine's Auto settings, and runs on this chat's model
-while Auto mode is off there. Once the result is here, a thread there that
+stays Auto there. The destination chooses from its own eligible accounts and available allowance. Older machines use their configured Auto model or this chat's model when Auto is off. Once the result is here, a thread there that
 completed with no question or queued message settles; a new message there makes
 it active again. It keeps following the task across restarts.
 If the other machine revokes the link, or the link is removed here, the task

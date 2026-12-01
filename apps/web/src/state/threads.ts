@@ -21,6 +21,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
+import { environmentPresentations } from "./presentation";
 import { environmentShell } from "./shell";
 
 export const hiddenScheduledTaskThreadKeysAtom = Atom.family((environmentIdsKey: string) => {
@@ -61,6 +62,8 @@ export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   snapshotAtom: threadEnvironment.snapshotAtom,
   hiddenThreadTagsAtom: serverEnvironment.hiddenThreadTagsAtom,
+  stalledAfterMsAtom: serverEnvironment.stalledAfterMsAtom,
+  showsLastKnownStateAtom: environmentPresentations.showsLastKnownStateAtom,
 });
 export const olderSettledThreads = createOlderSettledThreadAtoms(
   connectionAtomRuntime,

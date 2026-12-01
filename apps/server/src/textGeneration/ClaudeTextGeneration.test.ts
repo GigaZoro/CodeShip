@@ -1,6 +1,10 @@
+import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { TokenPricing } from "../usage/TokenPricing.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import { ClaudeSettings, ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelSelection } from "@t3tools/shared/model";
 import * as Cause from "effect/Cause";
@@ -24,6 +28,7 @@ import {
 } from "../provider/ClaudeModelCatalog.testFixtures.ts";
 import * as TextGeneration from "./TextGeneration.ts";
 import { sanitizeThreadTitle } from "@t3tools/provider-core/server/textGenerationUtils";
+import { layerChildProcessSpawner } from "../process/childProcessSpawner.ts";
 import { makeClaudeTextGeneration } from "./ClaudeTextGeneration.ts";
 import { type TextGenerationCallUsage, TextGenerationUsageSink } from "./TextGenerationUsage.ts";
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
@@ -31,7 +36,7 @@ const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 const layerClaudeTextGenerationTest = ServerConfig.ServerConfig.layerTest(process.cwd(), {
   prefix: "t3code-claude-text-generation-test-",
-}).pipe(Layer.provideMerge(NodeServices.layer));
+}).pipe(Layer.provideMerge(layerChildProcessSpawner.pipe(Layer.provideMerge(NodeServices.layer))));
 
 // The stub behaviour lives in Node so the same implementation runs on Windows,
 // where a shebang file is not executable and would fall through to the real
@@ -110,6 +115,62 @@ function withFakeClaudeEnv<A, E, R>(
 }
 
 it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
+  it.effect("meters auxiliary tokens using configured rates rather than CLI reported dollars", () =>
+    Effect.gen(function* () {
+      const balance = yield* ApiCreditBalance.make;
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      yield* balance.configure(instanceId, {
+        linkedPlanInstanceId: ProviderInstanceId.make("plan"),
+        grantUsd: 100,
+        cycleEnd: "2026-12-01T00:00:00.000Z",
+      });
+      yield* withFakeClaudeEnv(
+        {
+          claudeConfig: { billingKind: "payPerUse", apiKey: "test-only-key" },
+          output: JSON.stringify({
+            is_error: false,
+            total_cost_usd: 999,
+            modelUsage: {
+              "priced-model": {
+                inputTokens: 10,
+                outputTokens: 3,
+                cacheReadInputTokens: 2,
+                cacheCreationInputTokens: 1,
+              },
+            },
+            structured_output: { title: "Meter tokens" },
+          }),
+        },
+        (service) =>
+          service.generateThreadTitle({
+            cwd: process.cwd(),
+            message: "Meter tokens",
+            modelSelection: { instanceId, model: SYNTHETIC_CLAUDE_STANDARD_MODEL },
+          }),
+      ).pipe(
+        Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance),
+        Effect.provideService(TokenPricing, {
+          priceTokens: (items) => {
+            expect(items).toEqual([
+              {
+                model: "priced-model",
+                totals: {
+                  uncachedInputTokens: 10,
+                  outputTokens: 3,
+                  cachedInputTokens: 2,
+                  cacheCreationTokens: 1,
+                  reasoningTokens: 0,
+                },
+              },
+            ]);
+            return Effect.succeed([0.25]);
+          },
+        }),
+      );
+      expect((yield* balance.snapshot(instanceId))?.spendUsd).toBe(0.25);
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
   it.effect(
     "keeps canonical built-in capabilities when a custom model collides with its alias",
     () =>

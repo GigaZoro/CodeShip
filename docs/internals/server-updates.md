@@ -88,6 +88,18 @@ schema, and little else written, because the trial accepts no commands and runs 
 background work before commit. Attachments and other files outside SQLite are outside this
 rollback boundary.
 
+Going back to the previous release without a snapshot needs that release to read the
+database the new one migrated, so migrations expand, then contract: a release only adds
+tables, nullable columns, and NOT NULL columns with a default. To drop or rename a table or
+column, first ship a release that no longer reads it and lists it in
+`apps/server/src/persistence/retiredSchema.json`; a later release may then drop it. Primary
+keys and unique keys stay as they are, since the previous release's upserts name them.
+`Migrations.previousRelease.test.ts` enforces this against the newest `vYYYY.MMDD.N` release
+tag HEAD descends from, so only that release is guaranteed to run on HEAD's database; an
+older one needs a snapshot. The test sees only the schema migrations create. A new unique key
+that the previous release's writes could violate, a table created at runtime, and a migration
+that rewrites data the previous release reads need the same care by hand.
+
 ## Client acknowledgement
 
 An accepted update is still pending. Clients correlate the launcher's update ID
@@ -180,6 +192,48 @@ and whether the settings changed), or "Automatic update check failed." when the 
 fails. A check can stop with no other line, when the
 schedule changes or the release is no longer due, so without that line its log would read as an
 install still under way.
+
+## Update drain barrier, pre-staging, and manual turn-boundary updates
+
+While [`UpdateDrain`](../../apps/server/src/cloud/updateDrain.ts) has one or more active holders,
+the orchestrator also enforces the drain barrier alongside scheduled starts:
+
+- Idle-thread background completion wakes (`t3_command_run` and delegated child deliveries),
+  agents' messages, automatic retries, and `mode: "async"` delegations wait for drain to clear (new
+  runs queue with `queueHeldByUpdateDrain: true` rather than `queueHeld`).
+- Each drain names what it holds (`DrainHolds`), and the desktop's drain links to its other
+  backends carry it. The automatic update's patience drain holds only those automatic starts: it
+  lasts up to three hours, and holding a person for that long reads as a stuck chat. A message a
+  person types in a client and their Retry still start, and a queued run whose head message a
+  person typed starts when the queue moves. A manual update's drain, the automatic update's
+  handoff and the lease after it hold those too, since the server stops within minutes. When a
+  drain holding everything ends inside an automatic one, the held people's messages start then.
+  Who sent a start is read from the message (`typedByPersonInClient`); commands that carry no
+  author, such as queue commands and answers to a question, count as automatic.
+- Running turns, tool approvals, and `mode: "wait"` child delegations spawned by an active turn are
+  never blocked, so in-flight turns can finish cleanly without deadlocking.
+- If a drain clears without restarting, the orchestrator's reactive `watchDraining` watcher releases
+  held delegated deliveries and queued runs automatically; after a clean drained restart where no
+  active run was cut, startup reconciliation leaves `queueHeldByUpdateDrain` runs unheld so they
+  start immediately.
+- `OrchestrationV2RestartHold` reports `draining: true` while `UpdateDrain` is held, and
+  `watchRestartHold` reacts to drain state changes immediately.
+
+For launcher-managed (`boot-service`) automatic updates, [`ServerSelfUpdate.prepare`](../../apps/server/src/cloud/selfUpdate.ts)
+downloads, verifies, and preflights the release outside `UpdateDrain` (caching the prepared runtime
+in memory by version and database migration head), and `activatePrepared` hands it off inside the
+drain barrier so download time does not hold back chats or scheduled starts.
+
+Manual updates ("Update when it finishes" and remote server updates) use the same barrier when the
+server advertises the `updateDrain` capability: clients open the streaming `server.drainForUpdate`
+RPC, which calls `UpdateDrain.drainUntilClosed` and streams `OrchestrationV2RestartHold` with
+`draining: true`. Clients wait with `untilRestartHoldIsEmpty` (waiting for both background work and
+running turns) and keep the stream open across the restart handoff; once the server accepts a
+boot-service or desktop handoff, it acquires a bounded server-side `UpdateDrain` lease until
+shutdown so closing the client stream after `complete` cannot release held work into a dying
+process. Cancelling or disconnecting before handoff closes the stream and releases the holder
+immediately. Older servers
+without `updateDrain` fall back to `server.watchRestartHold` and `untilListedRestartHoldWorkEnds`.
 
 ## Recovering interrupted threads
 
@@ -427,11 +481,15 @@ own `ps` identity before taking the launch gate; legacy PID-only records require
 within the recorded launch and PID-file bounds. Persisted PID replacement or reboot evidence
 forbids further PID or process-group signals.
 A systemd unit owns its cleanup even after the leader exits; a failed scope with no processes left
-counts as stopped. Without a unit, as on macOS,
-cleanup may signal the surviving group only when no replacement has been observed. One window
-remains unobservable: the whole original group ends, a replacement leader reuses its PID, and
-that leader exits while its children live, all between two probes. Neither platform treats
-an I/O failure as a missing status file or a delay as proof that a launch cannot execute.
+counts as stopped. On POSIX hosts that can hold a group (with bash, and a first process that is an
+init known to reap orphans), a holder outside that group, reading a FIFO in the command's state
+folder, keeps the group's number from launch until the end is delivered, across restarts too. Before
+each signal the runner checks that the holder runs, or the wrapper under the identity recorded for
+it; once neither does it signals no group, since the number may be another's, and what the command
+started runs on unless it ran in an agent scope unit, whose stop ends it without a group signal. A
+running holder also proves the machine did not restart since launch, whatever step the wall clock
+took. Neither platform treats an I/O failure as a missing status file or a delay as proof that a
+launch cannot execute.
 
 Output goes to a capped log and exit status is published by atomic rename. The Windows
 command has a separate console so its Ctrl+C or console close cannot end the wrapper first.
@@ -463,3 +521,198 @@ listener ignores reconciliation's cancellations. A cancelled child whose restart
 continuation is still pending in the outbox is not a result yet; the continuation's run
 settles it, or the handler settles it when it declines to continue. Schedulers wait for
 activation so they cannot start runs that reconciliation would then cancel.
+
+## Pinning thread system instructions
+
+Resuming a native provider conversation after a server update would invalidate the
+provider's prompt cache if the newer binary sent reworded runtime, orchestration, or
+PR-linking instructions in the system prompt prefix. Each provider thread therefore
+stores the instruction block it started with as `pinnedSystemInstructions: { key, text }`.
+
+- **Key.** `pinnedSystemInstructionsKey` (provider-core) hashes the inputs that
+  legitimately change the block, plus `PINNED_INSTRUCTIONS_EPOCH`. A resumed thread reuses
+  the stored text only when the stored key equals the key the running binary computes;
+  otherwise it rebuilds the text and stores the new pin. A wording-only release keeps the
+  key, so it keeps the pin and the cache.
+- **Epoch.** Bump `PINNED_INSTRUCTIONS_EPOCH` when an instruction change must reach running
+  threads (a security fix, say). Every key changes, so every thread rebuilds on its next turn.
+- **Claude** pins the static `systemPrompt.append` block (`buildRuntimeInstructions`,
+  `T3_CODE_ORCHESTRATION_INSTRUCTIONS`, and the device-tool instructions). Its key holds the
+  harness, whether T3 MCP servers are attached, and whether the MCP session has the
+  `device` capability, so a first turn without MCP, or a device toggle, rebuilds the block.
+  Browser availability does not change this text, so it is not part of the key. Dynamic
+  inputs (`permissionMode`, CLI `--append-system-prompt`, `SubagentStart` hooks,
+  post-compaction state) are computed per turn.
+- **Antigravity (ACP)** pins the session-level `_meta.antigravity.systemPrompt.append`
+  string (`PULL_REQUEST_LINKING_INSTRUCTIONS` on Antigravity >= 1.4.5) under the
+  `ANTIGRAVITY_PINNED_SYSTEM_INSTRUCTIONS` key, and replays it on `session/load`,
+  `session/resume`, and `session/fork`.
+- **Codex is not pinned.** T3 sends its context as `additionalContext` on every Codex
+  `turn/start`, rebuilt with the current model, effort and tool availability. Codex appends
+  it as a developer message after the existing history, and only when it changed, so the
+  cached prefix survives an update without a pin.
+
+**Storage.** The pin is never part of a `provider-thread.updated` payload: `EventSink`
+strips it from every write, and adapters report a changed pin through a side field on
+their `provider_thread.updated` event. An adapter keeps the pin a native session runs with
+apart from the stored one: the provider threads it returns from ensure (a forced replacement
+too), resume, snapshot, rollback and fork carry the stored pin unchanged (none for a new
+provider thread), and `startTurn` reports the session's pin when it differs. A returned
+thread that carried the session's pin would make `startTurn` compare the pin with itself and
+never store it. The ingestor turns that field into a dedicated
+`provider-thread.pinned-instructions-set` event `{ providerThreadId, key, text }`, emitted
+only when the key or text changed, so the text is stored once per change instead of on
+every thread update. The projection writes the `pinned_system_instructions` and
+`pinned_system_instructions_key` columns of `orchestration_v2_projection_provider_threads`
+only from that event, and adapter-facing reads hydrate the pin from those columns.
+Cold-history compaction keeps the latest pin event per provider thread. WebSocket wire
+projections drop the pin, and wire pin events carry an empty `text`. A database that has
+not run migration 124 reads every pin as `null`.
+
+Pinned instructions survive server restarts, upgrades, native forks, and same-conversation
+account switches (`canResumeAcrossInstances`). A new native session (new thread, provider
+switch, resume-failure fallback, forced replacement, or rollback to `thread_start`) builds
+the running binary's current instructions. A provider thread created before pinning reads
+`pinnedSystemInstructions: null` and stores the current binary's instructions on its next
+turn.
+
+## Detached provider session hosts
+
+Codex app-server processes run inside a detached [`__session-host`](../../apps/server/src/sessionHost/broker.ts) broker
+outside `t3-server`'s process tree and cgroup so live agent sessions survive planned
+updates without dying or injecting a continuation prompt. The broker uses the same
+isolation mechanisms as `CommandRunner` (`AgentScope` with `survivesRestart` on Linux,
+`detached: true` with `stdio: "ignore"` on macOS, and `Win32_Process.Create` on Windows)
+and records its PID and start identity ([`processIdentity.ts`](../../apps/server/src/commandRunner/processIdentity.ts))
+in SQLite (`session_hosts`).
+
+Each broker owns one provider child process and serves a per-session local IPC socket
+(`<stateDir>/session-hosts/<hash>.sock` mode `0600` on POSIX, with a short `/tmp` fallback
+if `stateDir` would exceed `sun_path`, and `\\.\pipe\t3-session-host-<hash>` on Windows).
+The startup config file carrying the random `authToken` is written mode `0600` and
+unlinked immediately on broker startup; the token never appears in argv. While attached,
+the broker forwards stdin and tags every stdout, stderr, and exit event with a strictly
+increasing sequence number (`seq`) in a bounded ring buffer.
+
+On planned-update shutdown (detected via [`isPlannedUpdateShutdown`](../../apps/server/src/cloud/updateHandoff.ts),
+which checks both the launcher update handoff and the desktop restart marker),
+[`ProviderRuntimeRecoveryService.detachForUpdate`](../../apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts)
+runs before the effect worker stops. It first restricts the worker to the effects a kept
+process must get (`runtime-request.respond`, `provider-turn.interrupt` and
+`provider-turn.steer`, `DELIVERED_BEFORE_DETACH_EFFECT_TYPES`), so an answer the user gave
+just before the update is still written to the process and nothing new starts. Then
+[`SessionHostService.detachAllForUpdate`](../../apps/server/src/sessionHost/SessionHostService.ts)
+keeps a broker only once everything its server read is persisted, so the next server
+replays exactly the rest, with no overlap and no gap. For each live broker it:
+
+1. Stops a broker that never attached: it keeps its child only for a detach it got while
+   attached.
+2. Asks `ProviderSessionManagerV2.prepareDetachForUpdate` for the threads the process
+   serves, and waits within `DETACH_DELIVER_TIMEOUT` (1 s) until every effect of those
+   types queued for those threads has settled.
+3. Holds the output that has not reached the reader yet (`holdForDetach`) and takes the
+   seq of the last frame the reader got. That seq becomes the row's `last_acked_seq`.
+4. Drains within `DETACH_DRAIN_TIMEOUT` (2 s). Codex's drain waits until every server
+   request handler has reached its waitpoint (registered its pending request), flushes
+   what the client still has to write, and writes a `t3/outputBarrier` line past the held
+   output (`injectOutputLine`). The app-server reader handles lines in order, so the
+   barrier arrives after every line it already got. The drain then flushes the buffered
+   text deltas and returns how many events the adapter sent. The session manager waits
+   until its event pump has handled that many events. Each run subscriber then flushes its
+   assistant streaming filter in both modes, so the whole text up to the replay point is
+   stored, and reads past a barrier signal or stops reading.
+5. Asks which threads the next server takes over. A process is kept only when every
+   nonterminal run of every thread on it is `running` with a running native turn on this
+   provider session, and nothing is still queued for it. It sends `{ type: "detach" }`,
+   marks the row `detached_for_update` with those threads, and leaves the broker and
+   provider child running.
+
+The process is stopped instead (fail closed) when no session uses it, when a queued answer
+is not delivered in time, when its runtime cannot drain, when the drain fails, dies or
+times out, or when any run on it cannot be taken over. Its threads then continue as after
+any restart. Only the threads of a kept process are preserved; reconciling any other thread
+never stops or releases a kept shared session.
+
+The desktop restart sends `SIGTERM` before the shutdown finalizer runs. A broker's child
+is outside the server's process group, so the signal does not reach it, and during a
+planned update the event pump keeps handling that session's events until the detach.
+After an ordinary `SIGTERM`, or for a normal child, which dies with the server, events
+after the signal are dropped. The stream end a detach causes is not a provider failure:
+the session manager leaves that session and its runs to the shutdown.
+
+Each kept session costs one extra process: its `__session-host` broker, the server
+binary in broker mode, beside the provider child. Normal shutdowns, explicit stops,
+thread closes, and session evictions send `{ type: "terminate" }`. The broker signals the
+child process group, escalates to `SIGKILL` after `DEFAULT_TERMINATE_GRACE_MS`, and sends
+the exit frame before it closes the connection; `terminate` waits for that frame, so a
+replacement never starts while the old process still runs.
+
+On startup, [`ProviderRuntimeRecoveryService`](../../apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts)
+calls `reattachAllDetachedForUpdate()`. Each `detached_for_update` row is verified against
+its stored process identity before reconnecting with `{ type: "attach", afterSeq, authToken }`.
+The broker first sends each request the child asked at or before `afterSeq` that is still
+unanswered (`pending_request`, with its original JSON-RPC id), then every buffered frame
+after `afterSeq` in order, then `replay_complete`, then live output. The reattached handle
+holds that output until a taker releases it. If the broker's ring buffer dropped frames
+the old server never read, the host is ended: a turn cannot be rebuilt from part of its
+output.
+
+Recovery gives a reattached host up when any thread on it has a nonterminal run it cannot
+take over. Otherwise it hands the host to `ProviderTurnStartService.adopt` for each
+running run on the threads its process serves, each under its thread's lock. The adapter
+takes the stdio handle over (`SessionHostService.takeAdoptable`). Codex then:
+
+- skips `initialize` and `thread/start` or `thread/resume`;
+- uses prefixed request ids, so replies to the old server's requests are ignored;
+- rebuilds each turn's state from the projection, seeding active assistant, plan and
+  command items with their persisted text, so replayed deltas extend it;
+- numbers new items after the highest stored ordinal of the turn (`nextItemOrdinal`), so
+  several stored items that share one native id never collide with a new one;
+- gives a request the broker asks again the id and item of the stored pending request,
+  so the answer given after the update reaches the request the user saw.
+
+Once every run is registered, the held output is released into the normal event
+ingestor. Replayed and live notifications finish the same runs, and an approval Codex
+asked while no server was attached becomes a pending runtime request that can be
+answered. The effect worker starts only once each taken-over process finished its replay
+(`replay_complete` plus an output barrier, within 10 s), so a queued answer never reaches
+the adapter before its request is registered. A replayed request never moves a stored
+request back to `pending`: the projection keeps a terminal status. The adopted process
+finishes only the turns it was running; the next turn starts a fresh session with this
+server's MCP credential and instructions.
+
+If any adoption fails, recovery releases the session the way a server shutdown does: it
+interrupts the session's subscribers without writing `run.failed`, terminates the host
+and waits for its exit. Every thread on that process, including those already adopted,
+then recovers through `RestartContinuation`, as they do when a broker exited or failed
+identity verification while the server was down (its row is marked `dead`). Any detached
+broker that is never reattached self-terminates its child process group and removes its
+socket after `orphanTtlMs` (default 15 minutes).
+
+MCP credential hashes (`mcp_session_credentials`) are saved with the MCP endpoint they
+were issued for. After the reattach outcome is known, startup keeps only the credentials
+of threads whose process was taken over and deletes the rest from SQLite and memory. A
+restored credential is refused when the new server's MCP endpoint (host and port) differs
+from the saved one, and an unreadable saved credential counts as unusable. A restricted
+review's credential is never saved: a restore does not rebuild its assignment, and a
+restricted review runs on Claude, which never runs in a session host.
+
+### Which drivers run in a session host
+
+Only a driver whose running turn a new server can adopt runs in a session host, and only
+once a test proves the adoption (`SessionHostDriver` in
+[`protocol.ts`](../../apps/server/src/sessionHost/protocol.ts)). Every other driver is a
+normal child of `t3-server`, dies with it, and resumes through `RestartContinuation`.
+
+- **Claude stays a normal child.** The Claude Agent SDK keeps the turn's control state in
+  the server process: `can_use_tool` permission callbacks, hooks and SDK MCP servers are
+  closures registered by `query()`, and the CLI sends each `control_request` to the process
+  that started the turn. A probe on 2026-11-27 with `claude` 2.1.332 (isolated
+  `CLAUDE_CONFIG_DIR` and `HOME`, no paid turn) showed an idle CLI answers a second
+  `initialize`, but nothing shows that a new `query()` takes over a turn in flight or
+  receives the requests the old process left unanswered. Proving that needs a paid
+  mid-turn run, so Claude is not detached.
+- **ACP stays a normal child.** The `session/prompt` response is the turn's terminal message,
+  and it answers a request id owned by the old server's client, so a new client cannot finish
+  the run. Each ACP agent also keeps its own adapter state, which a new server would have to
+  rebuild per agent.

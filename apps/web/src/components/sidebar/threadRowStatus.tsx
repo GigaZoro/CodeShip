@@ -5,6 +5,7 @@ import {
   CircleDotDashedIcon,
   MessageCircleQuestionIcon,
   ShieldQuestionIcon,
+  TimerOffIcon,
   UserRoundIcon,
   WifiOffIcon,
 } from "lucide-react";
@@ -17,14 +18,18 @@ import {
 import { cn } from "~/lib/utils";
 import {
   THREAD_STATUS_DISPLAY,
+  THREAD_STATUS_TONE_SALIENCE,
+  threadWaitingLabel,
   type ThreadStatus,
   type ThreadStatusDisplayKey,
+  type ThreadStatusSalience,
   type ThreadStatusTone,
 } from "@t3tools/client-runtime/state/thread-status";
 
 import { t } from "~/i18n";
 export const THREAD_ROW_STATUS_ICONS = {
   working: CircleDashedIcon,
+  stalled: TimerOffIcon,
   waiting: CircleDotDashedIcon,
   input: MessageCircleQuestionIcon,
   request: UserRoundIcon,
@@ -54,8 +59,7 @@ export type ThreadRowStatus =
       readonly lastKnown?: undefined;
     };
 
-/** Row text colour for each status tone; the pill and mobile keep their own palettes. */
-export const THREAD_ROW_TONE_CLASS: Record<ThreadStatusTone, string> = {
+const VIVID_ROW_TONE_CLASS: Record<ThreadStatusTone, string> = {
   attention: "text-warning-foreground",
   question: "text-indigo-600 dark:text-indigo-300",
   guest: "text-guest-foreground",
@@ -66,9 +70,20 @@ export const THREAD_ROW_TONE_CLASS: Record<ThreadStatusTone, string> = {
   plan: "text-violet-600 dark:text-violet-300",
 };
 
+const CALM_ROW_SALIENCE_CLASS: Record<ThreadStatusSalience, string> = {
+  calm: "calm:text-calm-quiet",
+  attention: "calm:text-calm-attention",
+  alarm: "calm:text-calm-alarm",
+};
+
+/** Row text colour of a status tone, Vivid and Calm; the pill and mobile keep their own palettes. */
+export function threadRowToneClass(tone: ThreadStatusTone): string {
+  return cn(VIVID_ROW_TONE_CLASS[tone], CALM_ROW_SALIENCE_CLASS[THREAD_STATUS_TONE_SALIENCE[tone]]);
+}
+
 function rowStatus(key: ThreadStatusDisplayKey, icon: ThreadRowStatusIconName): ThreadRowStatus {
   const display = THREAD_STATUS_DISPLAY[key];
-  return { label: t(display.label), icon, className: THREAD_ROW_TONE_CLASS[display.tone] };
+  return { label: t(display.label), icon, className: threadRowToneClass(display.tone) };
 }
 
 /** The short status a thread row shows in place of its age, or null when it has none. */
@@ -77,8 +92,14 @@ export function resolveThreadRowStatus(input: {
   readonly goalActive: boolean;
   readonly isWoke: boolean;
   readonly isUnread: boolean;
+  /** `threadWaitingOnCount`: the child threads and tasks a waiting thread's run waits on. */
+  readonly waitingOn: number;
+  /** A working thread quiet past its stall limit (`useThreadStall`). */
+  readonly stalled?: boolean | undefined;
   /** The thread's machine; while it is unreachable, a live status shows as last known. */
   readonly machine?: MachineAvailability | undefined;
+  /** An incident row already names the unreachable machine, so the row does not repeat it. */
+  readonly machineNamedByIncident?: boolean | undefined;
 }): ThreadRowStatus | null {
   const status = resolveLiveThreadRowStatus(input);
   if (
@@ -91,7 +112,9 @@ export function resolveThreadRowStatus(input: {
   }
   const machineLabel = machineAvailabilityLabel(input.machine);
   return {
-    label: t("{machine} · {status}", { machine: machineLabel, status: status.label }),
+    label: input.machineNamedByIncident
+      ? status.label
+      : t("{machine} · {status}", { machine: machineLabel, status: status.label }),
     icon: "offline",
     className: "text-muted-foreground",
     lastKnown: {
@@ -106,6 +129,7 @@ export function resolveThreadRowStatus(input: {
 // Statuses that change while the machine runs; an unreachable machine can only report the last one.
 const LIVE_ICONS: ReadonlySet<ThreadRowStatusIconName> = new Set([
   "working",
+  "stalled",
   "waiting",
   "input",
   "request",
@@ -117,12 +141,15 @@ function resolveLiveThreadRowStatus(input: {
   readonly goalActive: boolean;
   readonly isWoke: boolean;
   readonly isUnread: boolean;
+  readonly waitingOn: number;
+  readonly stalled?: boolean | undefined;
 }): ThreadRowStatus | null {
   switch (input.status) {
     case "working":
+      if (input.stalled === true) return rowStatus("stalled", "stalled");
       return rowStatus(input.goalActive ? "goal" : "working", "working");
     case "waiting":
-      return rowStatus("waiting", "waiting");
+      return { ...rowStatus("waiting", "waiting"), label: threadWaitingLabel(input.waitingOn) };
     case "approval":
       return rowStatus("approval", "approval");
     case "input":
@@ -138,7 +165,7 @@ function resolveLiveThreadRowStatus(input: {
   if (input.isUnread) {
     return {
       label: t("Finished, not yet opened"),
-      className: THREAD_ROW_TONE_CLASS[THREAD_STATUS_DISPLAY.done.tone],
+      className: threadRowToneClass(THREAD_STATUS_DISPLAY.done.tone),
       unseen: true,
     };
   }

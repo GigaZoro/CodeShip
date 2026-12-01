@@ -1,14 +1,13 @@
 import { Schema } from "effect";
 
 import { EnvironmentId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { PreviewRenderedViewportSize, PreviewTabId } from "./preview.ts";
 import {
   PREVIEW_VIEWPORT_MAX_AREA,
-  PreviewRenderedViewportSize,
-  PreviewTabId,
   PreviewViewportPresetId,
   PreviewViewportSetting,
   PreviewViewportSize,
-} from "./preview.ts";
+} from "./settingsPrimitives.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 import { BrowserProfileId } from "./browserProfile.ts";
 
@@ -71,6 +70,15 @@ export const PreviewAutomationProfile = Schema.Struct({
 });
 export type PreviewAutomationProfile = typeof PreviewAutomationProfile.Type;
 
+export const PREVIEW_HEADLESS_NOTE =
+  "This tab runs in the server's headless browser, whose profiles are separate from the desktop app's, so sign-ins made in the desktop app are not available here.";
+
+/** Server hosts: present when the tab runs in the server's headless browser. */
+export const PreviewHeadlessFields = {
+  headless: Schema.optional(Schema.Literal(true)),
+  headlessNote: Schema.optional(Schema.String),
+};
+
 export const PreviewAutomationStatus = Schema.Struct({
   available: Schema.Boolean,
   visible: Schema.Boolean,
@@ -128,6 +136,7 @@ export const PreviewAutomationStatus = Schema.Struct({
   ),
   profiles: Schema.optional(Schema.Array(PreviewAutomationProfile)),
   defaultProfileId: Schema.optional(BrowserProfileId),
+  ...PreviewHeadlessFields,
 });
 export type PreviewAutomationStatus = typeof PreviewAutomationStatus.Type;
 
@@ -642,6 +651,8 @@ export const PreviewAutomationResponse = Schema.Struct({
   requestId: TrimmedNonEmptyString,
   ok: Schema.Boolean,
   result: Schema.optional(Schema.Unknown),
+  /** Server hosts: the operation ran on a tab in the server's headless browser. */
+  headless: Schema.optional(Schema.Literal(true)),
   error: Schema.optional(
     Schema.Struct({
       _tag: TrimmedNonEmptyString,

@@ -9,7 +9,7 @@ if [ "$1" = "tool" ] && [ "$2" = "dir" ] && [ "$3" = "--bin" ]; then
 fi
 if [ "$1" = "tool" ] && [ "$2" = "list" ]; then
   if [ -x "$executable" ]; then
-    printf 'fast-agent-acp v0.10.1\n- fast-agent\n'
+    printf '%s v0.10.1\n- fast-agent\n' "${FAKE_UV_LIST_NAME:-fast-agent-acp}"
   fi
   exit 0
 fi

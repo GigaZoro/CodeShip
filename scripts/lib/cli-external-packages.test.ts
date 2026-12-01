@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off - Scans pnpm store and server sources with Dirent types and bounded concurrency.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeURL from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -53,41 +55,100 @@ describe("shouldBundleCliDependency", () => {
 
 it.layer(NodeServices.layer)("external package dependency closure", (it) => {
   // Read the pnpm store directly: isolation hides transitive names and exports maps can block package.json.
+  // Discover every package name deterministically, but decode manifests lazily so tests only read packages in the external closure.
   const readInstalledPackages = Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const storeDir = path.resolve(
       path.dirname(NodeURL.fileURLToPath(import.meta.url)),
       "../../node_modules/.pnpm",
     );
 
-    // Paths under store files such as lock.yaml raise ENOTDIR, not absence.
-    const isPresent = (candidate: string) =>
-      fileSystem.exists(candidate).pipe(Effect.orElseSucceed(() => false));
+    const isAbsentOrNotDir = (error: unknown) => {
+      const code = (error as NodeJS.ErrnoException).code;
+      return code === "ENOENT" || code === "ENOTDIR";
+    };
 
-    const installed = new Map<string, PackageManifest>();
-    if (!(yield* isPresent(storeDir))) return installed;
+    const storeEntries = yield* Effect.promise(async () => {
+      try {
+        return await NodeFSP.readdir(storeDir, { withFileTypes: true });
+      } catch (error) {
+        if (isAbsentOrNotDir(error)) return [];
+        throw error;
+      }
+    });
+    const storeDirs = storeEntries
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
 
-    for (const entry of yield* fileSystem.readDirectory(storeDir)) {
-      const modulesDir = path.join(storeDir, entry, "node_modules");
-      if (!(yield* isPresent(modulesDir))) continue;
+    // Collect candidate manifest paths concurrently, then pick the first path per package deterministically.
+    const discovered = yield* Effect.forEach(
+      storeDirs,
+      (entry) =>
+        Effect.promise(async () => {
+          const modulesDir = path.join(storeDir, entry, "node_modules");
+          let owners: ReadonlyArray<string>;
+          try {
+            owners = await NodeFSP.readdir(modulesDir);
+          } catch (error) {
+            if (isAbsentOrNotDir(error)) return [] as Array<readonly [string, string]>;
+            throw error;
+          }
+          const found: Array<readonly [string, string]> = [];
+          for (const owner of owners) {
+            if (owner.startsWith("@")) {
+              let scoped: ReadonlyArray<string>;
+              try {
+                scoped = await NodeFSP.readdir(path.join(modulesDir, owner));
+              } catch (error) {
+                if (isAbsentOrNotDir(error)) continue;
+                throw error;
+              }
+              for (const pkg of scoped) {
+                const name = `${owner}/${pkg}`;
+                found.push([name, path.join(modulesDir, name, "package.json")]);
+              }
+            } else {
+              found.push([owner, path.join(modulesDir, owner, "package.json")]);
+            }
+          }
+          return found;
+        }),
+      { concurrency: 32 },
+    );
 
-      for (const owner of yield* fileSystem.readDirectory(modulesDir)) {
-        const names = owner.startsWith("@")
-          ? (yield* fileSystem.readDirectory(path.join(modulesDir, owner))).map(
-              (scoped) => `${owner}/${scoped}`,
-            )
-          : [owner];
-
-        for (const name of names) {
-          if (installed.has(name)) continue;
-          const manifestPath = path.join(modulesDir, name, "package.json");
-          if (!(yield* isPresent(manifestPath))) continue;
-          installed.set(name, decodeManifest(yield* fileSystem.readFileString(manifestPath)));
-        }
+    const manifestPaths = new Map<string, Array<string>>();
+    for (const batch of discovered) {
+      for (const [name, manifestPath] of batch) {
+        const existing = manifestPaths.get(name);
+        if (existing) existing.push(manifestPath);
+        else manifestPaths.set(name, [manifestPath]);
       }
     }
-    return installed;
+
+    const decoded = new Map<string, PackageManifest | undefined>();
+    const readManifest = async (name: string): Promise<PackageManifest | undefined> => {
+      if (decoded.has(name)) return decoded.get(name);
+      for (const manifestPath of manifestPaths.get(name) ?? []) {
+        let raw: string;
+        try {
+          raw = await NodeFSP.readFile(manifestPath, "utf8");
+        } catch (error) {
+          if (isAbsentOrNotDir(error)) continue;
+          throw error;
+        }
+        const manifest = decodeManifest(raw);
+        decoded.set(name, manifest);
+        return manifest;
+      }
+      decoded.set(name, undefined);
+      return undefined;
+    };
+
+    return {
+      names: [...manifestPaths.keys()],
+      readManifest: (name: string) => Effect.promise(() => readManifest(name)),
+    };
   }).pipe(Effect.cached, Effect.runSync);
 
   const isRuntimeExternal = isRuntimeExternalCliDependency;
@@ -97,13 +158,13 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
       const installed = yield* readInstalledPackages;
       const violations: string[] = [];
       const seen = new Set<string>();
-      const queue = [...installed.keys()].filter(isRuntimeExternal);
+      const queue = installed.names.filter(isRuntimeExternal);
 
       for (const name of queue) {
         if (seen.has(name)) continue;
         seen.add(name);
 
-        const manifest = installed.get(name);
+        const manifest = yield* installed.readManifest(name);
         if (!manifest) continue;
 
         const declared = {
@@ -143,18 +204,20 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
       );
 
       const staged = new Set<string>();
+      const stagedManifests = new Map<string, PackageManifest | undefined>();
       const queue = Object.keys(selectCliRuntimeExternalDependencies(server.dependencies ?? {}));
       for (const name of queue) {
         if (staged.has(name)) continue;
         staged.add(name);
-        const manifest = installed.get(name);
+        const manifest = yield* installed.readManifest(name);
+        stagedManifests.set(name, manifest);
         queue.push(
           ...Object.keys({ ...manifest?.dependencies, ...manifest?.optionalDependencies }),
         );
       }
 
       const missing = [...staged].flatMap((name) => {
-        const manifest = installed.get(name);
+        const manifest = stagedManifests.get(name);
         return Object.keys(manifest?.peerDependencies ?? {})
           .filter((peer) => !manifest?.peerDependenciesMeta?.[peer]?.optional && !staged.has(peer))
           .map((peer) => `${name} -> ${peer}`);
@@ -171,7 +234,6 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
   // Node SEA rejects non-builtin ESM imports; external packages must be loaded via createRequire.
   it.effect("loads every external CLI dependency in apps/server/src without ESM imports", () =>
     Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const serverSrc = path.resolve(
         path.dirname(NodeURL.fileURLToPath(import.meta.url)),
@@ -197,44 +259,63 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
         return clause.elements.some((element) => !element.isTypeOnly);
       };
 
-      const dirs = [serverSrc];
-      while (dirs.length > 0) {
-        const dir = dirs.pop()!;
-        for (const entry of yield* fileSystem.readDirectory(dir)) {
-          if (entry === "testUtils") continue;
-          const fullPath = path.join(dir, entry);
-          const info = yield* fileSystem.stat(fullPath);
-          if (info.type === "Directory") {
-            dirs.push(fullPath);
-            continue;
+      const sourceFiles: string[] = [];
+      const collectFiles = async (dir: string): Promise<void> => {
+        const entries = await NodeFSP.readdir(dir, { withFileTypes: true });
+        await Promise.all(
+          entries.map(async (entry) => {
+            if (entry.name === "testUtils") return;
+            const fullPath = path.join(dir, entry.name);
+            const isDir = entry.isDirectory()
+              ? true
+              : entry.isSymbolicLink()
+                ? (await NodeFSP.stat(fullPath)).isDirectory()
+                : false;
+            if (isDir) {
+              await collectFiles(fullPath);
+              return;
+            }
+            if (entry.name.endsWith(".ts") && !/\.(?:test|testkit)\.ts$/.test(entry.name)) {
+              sourceFiles.push(fullPath);
+            }
+          }),
+        );
+      };
+      yield* Effect.promise(() => collectFiles(serverSrc));
+      sourceFiles.sort();
+
+      const loaded = yield* Effect.forEach(
+        sourceFiles,
+        (fullPath) =>
+          Effect.promise(async () => [fullPath, await NodeFSP.readFile(fullPath, "utf8")] as const),
+        { concurrency: 32 },
+      );
+
+      for (const [fullPath, source] of loaded) {
+        const file = ts.createSourceFile(fullPath, source, ts.ScriptTarget.Latest, false);
+        const relative = path.relative(serverSrc, fullPath);
+        const visit = (node: ts.Node): void => {
+          let specifierNode: ts.Expression | undefined;
+          if (ts.isImportDeclaration(node) && isRuntimeImport(node)) {
+            specifierNode = node.moduleSpecifier;
+          } else if (ts.isExportDeclaration(node) && isRuntimeExport(node)) {
+            specifierNode = node.moduleSpecifier;
+          } else if (
+            ts.isCallExpression(node) &&
+            node.expression.kind === ts.SyntaxKind.ImportKeyword
+          ) {
+            specifierNode = node.arguments[0];
           }
-          if (!entry.endsWith(".ts") || /\.(?:test|testkit)\.ts$/.test(entry)) continue;
-          const source = yield* fileSystem.readFileString(fullPath);
-          const file = ts.createSourceFile(fullPath, source, ts.ScriptTarget.Latest, false);
-          const relative = path.relative(serverSrc, fullPath);
-          const visit = (node: ts.Node): void => {
-            let specifierNode: ts.Expression | undefined;
-            if (ts.isImportDeclaration(node) && isRuntimeImport(node)) {
-              specifierNode = node.moduleSpecifier;
-            } else if (ts.isExportDeclaration(node) && isRuntimeExport(node)) {
-              specifierNode = node.moduleSpecifier;
-            } else if (
-              ts.isCallExpression(node) &&
-              node.expression.kind === ts.SyntaxKind.ImportKeyword
-            ) {
-              specifierNode = node.arguments[0];
-            }
-            if (
-              specifierNode &&
-              ts.isStringLiteralLike(specifierNode) &&
-              isExternalCliDependency(specifierNode.text)
-            ) {
-              violations.push(`${relative}: ${specifierNode.text}`);
-            }
-            ts.forEachChild(node, visit);
-          };
-          visit(file);
-        }
+          if (
+            specifierNode &&
+            ts.isStringLiteralLike(specifierNode) &&
+            isExternalCliDependency(specifierNode.text)
+          ) {
+            violations.push(`${relative}: ${specifierNode.text}`);
+          }
+          ts.forEachChild(node, visit);
+        };
+        visit(file);
       }
       assert.deepStrictEqual(
         violations,

@@ -1,22 +1,21 @@
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { ANTIGRAVITY_DEFAULT_MODEL, REASONING_EFFORT_OPTION_IDS } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { isProviderAvailable } from "@t3tools/contracts/provider";
+import type { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type {
+  UsageLimitsReport,
+  ProviderConsumeResetCreditInput,
+  ServerProviderUsageLimits,
+  ServerProviderUsageScope,
+  ServerProviderUsageWindow,
+  UsageLimitSourceSnapshots,
+} from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProviderSlashCommand, ServerProvider } from "@t3tools/contracts/server";
 import {
-  type EnvironmentId,
-  ANTIGRAVITY_DEFAULT_MODEL,
-  type ModelSelection,
   type ServerSettings,
-  type ProjectId,
-  type UsageLimitsReport,
-  type ProviderInstanceId,
-  REASONING_EFFORT_OPTION_IDS,
-  type ProviderConsumeResetCreditInput,
-  type ProviderDriverKind,
-  type ServerProviderSlashCommand,
-  isProviderAvailable,
-  type ServerProvider,
-  type ServerProviderUsageLimits,
-  type ServerProviderUsageScope,
-  type ServerProviderUsageWindow,
-  type UsageLimitSourceSnapshots,
-} from "@t3tools/contracts";
+  isProviderInstanceBackgroundAllowed,
+} from "@t3tools/contracts/settings";
 
 import * as DateTime from "effect/DateTime";
 
@@ -116,6 +115,39 @@ function antigravityQuotaFamily(models: ServerProvider["models"], model: string)
     : model;
 }
 
+const ANTIGRAVITY_QUOTA_METERS = ["gemini-default", "gemini-argon", "third-party"] as const;
+export type AntigravityQuotaMeter = (typeof ANTIGRAVITY_QUOTA_METERS)[number];
+
+/** The Antigravity quota `model` draws on; undefined for a model of no known family. */
+export function antigravityQuotaMeter(
+  models: ServerProvider["models"],
+  model: string,
+): AntigravityQuotaMeter | undefined {
+  const family = antigravityQuotaFamily(models, model);
+  if (family === ANTIGRAVITY_DEFAULT_MODEL) return "gemini-default";
+  if (/^(claude|gpt)(?:-|$)/.test(family)) return "third-party";
+  if (!/^gemini(?:-|$)/.test(family)) return undefined;
+  return usageScopeCoversModel("argon", family) ? "gemini-argon" : "gemini-default";
+}
+
+const isAntigravityQuotaMeter = (scope: string): scope is AntigravityQuotaMeter =>
+  (ANTIGRAVITY_QUOTA_METERS as ReadonlyArray<string>).includes(scope);
+
+/**
+ * Whether a usage-limit refusal scoped to `scope` holds `model`, or work on `model` lifts it. An
+ * Antigravity refusal names its quota meter, which a model's words cannot show.
+ */
+export function refusalScopeCoversModel(
+  provider: Pick<ServerProvider, "driver" | "models"> | undefined,
+  scope: string,
+  model: string | null | undefined,
+): boolean {
+  if (provider?.driver === "antigravity" && isAntigravityQuotaMeter(scope)) {
+    return model != null && antigravityQuotaMeter(provider.models, model) === scope;
+  }
+  return usageScopeCoversModel(scope, model);
+}
+
 /** Whether a rate window covers a canonical model slug. Pass null for account-wide windows. */
 export function usageWindowAppliesToModel(
   provider: Pick<ServerProvider, "driver" | "models">,
@@ -132,19 +164,10 @@ export function usageWindowAppliesToModel(
         provider.driver === "claudeAgent" ? claudeUsageWindowScope(window.id) : undefined;
       return family === undefined ? window.model === model : usageScopeCoversModel(family, model);
     }
-    case "gemini-default": {
-      const family = antigravityQuotaFamily(provider.models, model);
-      return (
-        family === ANTIGRAVITY_DEFAULT_MODEL ||
-        (/^gemini(?:-|$)/.test(family) && !usageScopeCoversModel("argon", family))
-      );
-    }
-    case "gemini-argon": {
-      const family = antigravityQuotaFamily(provider.models, model);
-      return family.startsWith("gemini-") && usageScopeCoversModel("argon", family);
-    }
+    case "gemini-default":
+    case "gemini-argon":
     case "third-party":
-      return /^(claude|gpt)(?:-|$)/.test(antigravityQuotaFamily(provider.models, model));
+      return antigravityQuotaMeter(provider.models, model) === scope;
     case "opencode-go":
       return model.startsWith("opencode-go/");
     case "cursor-auto":
@@ -489,6 +512,7 @@ export function resolveNewThreadModelSelection(input: {
   readonly now: number;
   readonly settings?: ServerSettings;
   readonly projectId?: ProjectId | null;
+  readonly background?: boolean | undefined;
 }) {
   const selection = input.explicitSelection ?? input.defaultSelection;
   const unchanged = { selection, fallback: null };
@@ -496,12 +520,24 @@ export function resolveNewThreadModelSelection(input: {
     return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
   const window = exhaustedUsageWindow(provider, input.now, selection.model);
+  const disallowedForBackground =
+    input.background === true &&
+    input.settings !== undefined &&
+    !isProviderInstanceBackgroundAllowed(input.settings, selection.instanceId);
+  const apiSpent =
+    provider !== undefined &&
+    isPayPerUseAccount(provider) &&
+    accountUsageTier(provider, input.now, selection.model) === null;
   const usable = (entry: ServerProvider | undefined, model: string): entry is ServerProvider =>
     entry !== undefined &&
     (input.settings
-      ? canAccountRun(entry, input.settings, input.projectId ?? null)
+      ? canAccountRun(entry, input.settings, input.projectId ?? null, {
+          background: input.background,
+        })
       : isAccountReady(entry)) &&
-    !exhaustedUsageWindow(entry, input.now, model);
+    (entry.driver === "claudeAgent"
+      ? accountUsageTier(entry, input.now, model) !== null
+      : !exhaustedUsageWindow(entry, input.now, model));
   // As account switching does, an account takes an Auto thread only when it lists the model.
   const anyAccountUsable = (driver: ServerProvider["driver"], model: string) =>
     input.providers.some((entry) => {
@@ -511,11 +547,17 @@ export function resolveNewThreadModelSelection(input: {
     });
   if (
     !provider ||
-    !window ||
-    (selection.autoAccount === true && anyAccountUsable(provider.driver, selection.model))
+    (!window && !apiSpent && !disallowedForBackground) ||
+    (!disallowedForBackground &&
+      (selection.autoAccount === true ||
+        input.settings?.failoverLimitedThreads === true ||
+        input.providers.some(
+          (entry) => entry.driver === provider.driver && isPayPerUseAccount(entry),
+        )) &&
+      anyAccountUsable(provider.driver, selection.model))
   )
     return unchanged;
-  const fallbackReason = { provider, resetsAt: window.resetsAt ?? null };
+  const fallbackReason = { provider, resetsAt: window?.resetsAt ?? null };
   if (input.fallbackSelection.quotaAwareAuto) {
     return { selection: input.fallbackSelection, fallback: fallbackReason };
   }
@@ -526,6 +568,7 @@ export function resolveNewThreadModelSelection(input: {
         accounts: input.providers,
         projectId: input.projectId ?? null,
         started: false,
+        background: input.background,
       })
     : input.fallbackSelection;
   const autoFallback = fallbackSelection.autoAccount === true;
@@ -1322,6 +1365,24 @@ export function remainingPercent(window: ServerProviderUsageWindow): number {
   return Math.round(100 - Math.max(0, Math.min(100, window.usedPercent)));
 }
 
+const USAGE_LIMIT_ERROR_PERCENT = 10;
+const USAGE_LIMIT_WARNING_PERCENT = 25;
+
+export type UsageLimitTone = "error" | "warning" | null;
+
+/** How urgently a window's remaining quota reads, the same on every surface that shows it. */
+export function usageLimitTone(remainingPercent: number): UsageLimitTone {
+  if (remainingPercent <= USAGE_LIMIT_ERROR_PERCENT) return "error";
+  if (remainingPercent <= USAGE_LIMIT_WARNING_PERCENT) return "warning";
+  return null;
+}
+
+/** The tightest window, only once it is near its limit: quota meters stay hidden until then. */
+export function nearLimitWindow(pools: readonly LimitPool[], now = -Infinity) {
+  const tightest = tightestLimitWindow(pools, now);
+  return tightest && usageLimitTone(tightest.window.remainingPercent) ? tightest : null;
+}
+
 export function limitResetTimes(presentations: LimitPresentations): number[] {
   const resets: number[] = [];
   for (const { serverConfig } of presentations.values()) {
@@ -1641,17 +1702,75 @@ export function collectProviderUsageLimits(
   return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
 }
 
-// Pay-per-token accounts bill every turn instead of drawing on a subscription, so failover skips them.
 const METERED_AUTH_TYPES: ReadonlySet<string> = new Set(["apiKey", "api-key", "bedrock"]);
 
 export const isCodexCloudAccount = (provider: Pick<ServerProvider, "driver" | "auth">): boolean =>
   provider.driver === "codex" &&
   (provider.auth.type === "amazonBedrock" || provider.auth.type === "gcp");
 
+export const isPayPerUseAccount = (provider: ServerProvider): boolean =>
+  provider.driver === "claudeAgent" && provider.billingKind === "payPerUse";
+
 export const isSubscriptionAccount = (provider: ServerProvider): boolean =>
+  !isPayPerUseAccount(provider) &&
   provider.auth.funding !== "metered" &&
   !isCodexCloudAccount(provider) &&
   (provider.auth.type === undefined || !METERED_AUTH_TYPES.has(provider.auth.type));
+
+/** Expiring plan windows and API grants precede extra usage; null means no usable allowance. */
+export function accountUsageTier(
+  provider: ServerProvider,
+  now: number,
+  model?: string | null,
+): 0 | 2 | null {
+  if (isPayPerUseAccount(provider)) {
+    return provider.payPerUse?.balanceState === "available" &&
+      Date.parse(provider.payPerUse.cycleEnd) > now
+      ? 0
+      : null;
+  }
+  if (!isSubscriptionAccount(provider)) return null;
+  if (
+    provider.usageLimits?.usageAllowed !== false &&
+    exhaustedUsageWindow(provider, now, model) === undefined
+  )
+    return 0;
+  if (provider.driver !== "claudeAgent") return null;
+  const credits = provider.usageLimits?.credits;
+  return credits?.unlimited === true || Number(credits?.balance) > 0 ? 2 : null;
+}
+
+/** Unknown plan reset times stay ahead of API credit rather than guessing its expiry priority. */
+export function accountCapacityExpiresAt(
+  provider: ServerProvider,
+  now: number,
+  model?: string | null,
+): number {
+  if (isPayPerUseAccount(provider))
+    return Date.parse(provider.payPerUse?.cycleEnd ?? "") || Infinity;
+  const ends = (provider.usageLimits?.windows ?? []).flatMap((window) => {
+    if (!usageWindowAppliesToModel(provider, window, model ?? null)) return [];
+    const end = window.resetsAt === undefined ? NaN : Date.parse(window.resetsAt);
+    return end > now ? [end] : [];
+  });
+  return ends.length === 0 ? -Infinity : Math.min(...ends);
+}
+
+export function compareAccountUsagePriority(
+  a: ServerProvider,
+  b: ServerProvider,
+  now: number,
+  model?: string | null,
+): number {
+  const tier = (accountUsageTier(a, now, model) ?? 3) - (accountUsageTier(b, now, model) ?? 3);
+  if (tier !== 0) return tier;
+  const aEnd = accountCapacityExpiresAt(a, now, model);
+  const bEnd = accountCapacityExpiresAt(b, now, model);
+  return (
+    (aEnd === bEnd ? 0 : aEnd < bEnd ? -1 : 1) ||
+    Number(isPayPerUseAccount(a)) - Number(isPayPerUseAccount(b))
+  );
+}
 
 export type AccountFailoverStatus =
   | { readonly kind: "off" }
@@ -1668,15 +1787,39 @@ export type AccountFailoverStatus =
   | { readonly kind: "exhausted"; readonly until: string | null };
 
 /** When a limited account has room again: its last exhausted window's end, as routing counts it. */
-function limitedUntil(provider: ServerProvider, now: number): string | undefined {
+function limitedUntil(provider: ServerProvider, now: number): string | null | undefined {
+  if (isPayPerUseAccount(provider))
+    return accountUsageTier(provider, now) !== null
+      ? undefined
+      : (provider.payPerUse?.cycleEnd ?? null);
+  if (provider.driver === "claudeAgent" && accountUsageTier(provider, now, null) === 2)
+    return undefined;
   const limits = provider.usageLimits;
   let latest: number | undefined;
+  let earliestPoolEnd: number | undefined;
+  let hasLivePoolWindow = false;
+  let allPoolWindowsExhausted = true;
   for (const window of limits?.windows ?? []) {
-    if (window.usedPercent < 100 || !usageWindowAppliesToModel(provider, window, null)) continue;
     const end = usageWindowLimitEnd(limits!, window);
-    if (end > now) latest = Math.max(latest ?? end, end);
+    if (end <= now) continue;
+    if (usageWindowAppliesToModel(provider, window, null)) {
+      if (window.usedPercent >= 100) latest = Math.max(latest ?? end, end);
+      continue;
+    }
+    if (provider.driver === "antigravity") {
+      const scope = usageWindowScope(provider.driver, window);
+      if (scope === "spending-cap" || scope === "unknown") continue;
+      hasLivePoolWindow = true;
+      if (window.usedPercent < 100) {
+        allPoolWindowsExhausted = false;
+      } else {
+        earliestPoolEnd = Math.min(earliestPoolEnd ?? end, end);
+      }
+    }
   }
-  return latest === undefined ? undefined : DateTime.formatIso(DateTime.makeUnsafe(latest));
+  const until =
+    latest ?? (hasLivePoolWindow && allPoolWindowsExhausted ? earliestPoolEnd : undefined);
+  return until === undefined ? undefined : DateTime.formatIso(DateTime.makeUnsafe(until));
 }
 
 function earliest(times: ReadonlyArray<string | null>): string | null {
@@ -1701,15 +1844,22 @@ export function accountFailoverStatus(input: {
   readonly now: number;
 }): AccountFailoverStatus | null {
   if (!supportsAccountFailover(input.driver)) return null;
-  const accounts = orderProviderInstancesForFailover(
-    input.settings.providerInstanceFailoverOrder,
-    input.providers.filter(
-      (provider) =>
-        provider.driver === input.driver && provider.enabled && isSubscriptionAccount(provider),
+  const accounts = [
+    ...orderProviderInstancesForFailover(
+      input.settings.providerInstanceFailoverOrder,
+      input.providers.filter(
+        (provider) =>
+          provider.driver === input.driver &&
+          provider.enabled &&
+          (isSubscriptionAccount(provider) || isPayPerUseAccount(provider)),
+      ),
     ),
-  );
+  ];
+  if (accounts.some(isPayPerUseAccount))
+    accounts.sort((a, b) => compareAccountUsagePriority(a, b, input.now));
   if (accounts.length < 2) return null;
-  if (!input.settings.failoverLimitedThreads) return { kind: "off" };
+  if (!input.settings.failoverLimitedThreads && !accounts.some(isPayPerUseAccount))
+    return { kind: "off" };
   const limited: ServerProvider[] = [];
   const returns: Array<string | null> = [];
   for (const account of accounts) {

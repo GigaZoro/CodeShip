@@ -1,24 +1,23 @@
-import type {
-  OrchestrationV2SearchThreadInput,
-  OrchestrationV2SearchThreadResult,
-} from "@t3tools/contracts";
-import type {
-  ProjectionRecordField,
-  ProjectionRecordFilter,
-  ProjectionRecords,
-  ShellSnapshotOptions,
-} from "./ProjectionStore.ts";
 import {
-  type ChatAttachment,
   CommandId,
-  isListedThreadLineage,
   MessageId,
+  ProjectId,
+  type ProviderSessionId,
+  RunId,
+  type ScheduledTaskId,
+  ThreadId,
+  type TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
+import {
+  type OrchestrationV2SearchThreadInput,
+  type OrchestrationV2SearchThreadResult,
+  isListedThreadLineage,
   OrchestrationV2StopWorkflowError,
   type OrchestrationV2StopWorkflowInput,
   OrchestrationV2ForceStopThreadError,
   type OrchestrationV2ForceStopThreadInput,
   type OrchestrationV2ForceStopThreadResult,
-  type ModelSelection,
   type OrchestrationV2Actor,
   type OrchestrationV2Command,
   type OrchestrationV2GetTurnItemResult,
@@ -32,24 +31,36 @@ import {
   type OrchestrationV2ThreadTranscript,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
-  ProjectId,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-  ProviderInstanceId,
-  type ProviderSessionId,
-  resolveProjectProviderInstanceEnabled,
-  RunId,
-  type ScheduledTaskId,
-  ThreadId,
-  type TurnItemId,
   isOrchestrationV2TerminalRunStatus,
   type OrchestrationV2TerminalRunStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type {
+  ProjectionRecordField,
+  ProjectionRecordFilter,
+  ProjectionRecords,
+  ShellSnapshotOptions,
+} from "./ProjectionStore.ts";
+import {
+  type ChatAttachment,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+} from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  isProviderInstanceBackgroundAllowed,
+  resolveProjectProviderInstanceEnabled,
+} from "@t3tools/contracts/settings";
 import {
   delegatedTaskProgress,
   delegatedWorkPending,
 } from "@t3tools/provider-core/server/subagentProjection";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundTaskHoldsCompletion,
+  backgroundWorkHoldsCompletion,
+  isRunningChildThread,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
+import { quietPastLimit } from "@t3tools/shared/orchestrationTiming";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -66,11 +77,15 @@ import * as Stream from "effect/Stream";
 
 import { boundedCandidates, type DispatchRecorder, evidenceKey } from "./StopDecisionEvidence.ts";
 import * as AccountRouting from "./AccountRouting.ts";
+import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
+import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { RESTRICTED_REVIEW_DRIVERS } from "../mcp/ReviewAssignmentRegistry.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { turnItemDetailResult } from "./WireProjection.ts";
@@ -88,11 +103,17 @@ export interface ThreadManagementProvenance {
 export function withCreationProvenance(
   command: OrchestrationV2Command,
   provenance: ThreadManagementProvenance,
-): OrchestrationV2Command {
+): OrchestrationV2ServerCommand {
   switch (command.type) {
     case "thread.create": {
-      // Only the server stamps a link's origin, so a client cannot set one.
-      const { linkOrigin: _linkOrigin, delegatedFrom: _delegatedFrom, ...rest } = command;
+      // Only the server stamps a link's origin, a launching chat or a cap bypass, so a client cannot set one.
+      const {
+        linkOrigin: _linkOrigin,
+        delegatedFrom: _delegatedFrom,
+        launchedFrom: _launchedFrom,
+        repoCapBypass: _repoCapBypass,
+        ...rest
+      } = command;
       return { ...rest, ...provenance };
     }
     case "message.dispatch":
@@ -100,6 +121,9 @@ export function withCreationProvenance(
     case "thread.merge_back":
     case "delegated_task.request":
       return { ...command, ...provenance };
+    // A person's rewrite makes the words theirs again, after an agent's edit too.
+    case "queued-run.edit":
+      return { ...command, editedBy: provenance };
     default:
       return command;
   }
@@ -147,6 +171,8 @@ function existingThreadIdsForCommand(
 
 export interface ThreadManagementSendInput {
   readonly demandId?: string | null;
+  /** Serves this run's demand, resolved when the message is accepted (see the Orchestrator). */
+  readonly demandSourceRunId?: RunId;
   readonly projectId: ProjectId;
   readonly commandId: CommandId;
   readonly threadId: ThreadId;
@@ -156,6 +182,7 @@ export interface ThreadManagementSendInput {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
+  readonly routingConstraints?: AccountRouting.AutoRoutingConstraints;
   readonly mode: ThreadManagementSendMode;
   /** Starts only while this stopped run is still the thread's latest (see the Orchestrator). */
   readonly manualContinuationOfRunId?: RunId;
@@ -202,6 +229,56 @@ export interface ThreadManagementOrganizeInput {
   readonly commandId: CommandId;
   readonly action: "settle" | "archive";
   readonly byOwnAgent: boolean;
+}
+
+/** Child chats that still work after their parent was settled or archived. */
+export interface ThreadManagementRunningChildren {
+  readonly count: number;
+  readonly children: ReadonlyArray<{ readonly threadId: ThreadId; readonly title: string }>;
+  readonly message: string;
+}
+
+export type ThreadManagementOrganizeResult = (
+  | { readonly sequence: number }
+  | { readonly settlesWhenTurnEnds: true }
+  | { readonly archivesWhenTurnEnds: true }
+) & { readonly runningChildren?: ThreadManagementRunningChildren };
+
+/**
+ * The parent's running children, minus those its own run waits on ("Waiting on N" covers them),
+ * as the client's running-children index lists them.
+ */
+function runningChildrenOfParent(
+  parent: OrchestrationV2ThreadShell | undefined,
+  children: ReadonlyArray<OrchestrationV2ThreadShell>,
+): ReadonlyArray<OrchestrationV2ThreadShell> {
+  const held = new Set<ThreadId>();
+  for (const task of parent?.pendingBackgroundTasks ?? []) {
+    if (task.kind === "subagent" && task.childThreadId !== undefined) {
+      if (backgroundTaskHoldsCompletion(task)) held.add(task.childThreadId);
+    }
+  }
+  return children.filter((thread) => !held.has(thread.id) && isRunningChildThread(thread));
+}
+
+function runningChildrenWarning(
+  action: "settle" | "archive",
+  deferred: boolean,
+  children: ReadonlyArray<OrchestrationV2ThreadShell>,
+): ThreadManagementRunningChildren | undefined {
+  if (children.length === 0) return undefined;
+  const count = children.length;
+  const chats = count === 1 ? "1 child chat is" : `${count} child chats are`;
+  const outcome = deferred
+    ? `Will ${action} when this turn ends`
+    : action === "settle"
+      ? "Settled"
+      : "Archived";
+  return {
+    count,
+    children: children.map((child) => ({ threadId: child.id, title: child.title })),
+    message: `${outcome}, but ${chats} still running and will keep running. If their work is no longer wanted, stop each with t3_thread_interrupt (its threadId, stop: true), or task_cancel for a delegate whose taskId you hold.`,
+  };
 }
 
 export interface ThreadManagementInterruptInput {
@@ -336,10 +413,13 @@ export class ThreadManagementProviderInstanceDisabledError extends Schema.Tagged
   {
     projectId: ProjectId,
     instanceId: ProviderInstanceId,
+    reason: Schema.optionalKey(Schema.Literals(["disabled", "background_disallowed"])),
   },
 ) {
   override get message(): string {
-    return `Provider instance "${this.instanceId}" is disabled for project ${this.projectId}.`;
+    return this.reason === "background_disallowed"
+      ? `Provider instance "${this.instanceId}" is reserved for interactive chats only (background runs disabled).`
+      : `Provider instance "${this.instanceId}" is disabled for project ${this.projectId}.`;
   }
 }
 
@@ -371,6 +451,7 @@ export interface ThreadManagementServiceShape {
   readonly dispatch: (
     command: OrchestrationV2ServerCommand,
     recorder?: DispatchRecorder,
+    requestedAtMs?: number,
   ) => Effect.Effect<
     Orchestrator.OrchestratorV2DispatchResult,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -431,10 +512,12 @@ export interface ThreadManagementServiceShape {
   readonly sendToThread: (
     input: ThreadManagementSendInput,
   ) => Effect.Effect<ThreadManagementSendResult, ThreadManagementFailure>;
+  readonly previewQuotaRoute?: AutoQuotaRouting.AutoQuotaRouting["Service"]["availability"];
   readonly assertProviderInstanceEnabled: (input: {
     readonly projectId: ProjectId;
     readonly commandId: CommandId;
     readonly instanceId: ProviderInstanceId;
+    readonly background?: boolean | undefined;
   }) => Effect.Effect<void, ThreadManagementProviderInstanceDisabledError>;
   readonly isProviderInstanceEnabledForProject: (input: {
     readonly projectId: ProjectId;
@@ -458,12 +541,11 @@ export interface ThreadManagementServiceShape {
     readonly action: "settle" | "archive";
     readonly waitingOnRunId?: RunId | undefined;
   }) => Effect.Effect<void, ThreadManagementFailure>;
+  /** Settles or archives at once, or at its own agent's turn end; reports children still running. */
   readonly organizeThread: (
     input: ThreadManagementOrganizeInput,
   ) => Effect.Effect<
-    | { readonly sequence: number }
-    | { readonly settlesWhenTurnEnds: true }
-    | { readonly archivesWhenTurnEnds: true },
+    ThreadManagementOrganizeResult,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
   readonly interruptThread: (
@@ -602,8 +684,12 @@ export const stalledWork = Effect.fnUntraced(function* (
       open.push(...openTasks(child));
     }
   }
-  const quietMs = DateTime.toEpochMillis(now) - DateTime.toEpochMillis(lastActivity);
-  return quietMs >= limitMs ? { quietMs, since: lastActivity, stoppable } : undefined;
+  const quietMs = quietPastLimit({
+    lastEventAt: DateTime.toEpochMillis(lastActivity),
+    now: DateTime.toEpochMillis(now),
+    limitMs,
+  });
+  return quietMs === null ? undefined : { quietMs, since: lastActivity, stoppable };
 });
 
 function latestRestartContinuation(
@@ -658,6 +744,9 @@ const make = Effect.gen(function* () {
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   // Optional so test runtimes without provider state keep every selection as sent.
   const accountRouting = yield* Effect.serviceOption(AccountRouting.AccountRouting);
+  const quotaRouting = Option.getOrUndefined(
+    yield* Effect.serviceOption(AutoQuotaRouting.AutoQuotaRouting),
+  );
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -668,14 +757,31 @@ const make = Effect.gen(function* () {
             ? Effect.void
             : serverSettings.getSettings.pipe(
                 Effect.orDie,
-                Effect.flatMap((current) =>
-                  resolveProjectProviderInstanceEnabled(current, input.projectId, input.instanceId)
-                    ? Effect.void
-                    : new ThreadManagementProviderInstanceDisabledError({
-                        projectId: input.projectId,
-                        instanceId: input.instanceId,
-                      }),
-                ),
+                Effect.flatMap((current) => {
+                  if (
+                    !resolveProjectProviderInstanceEnabled(
+                      current,
+                      input.projectId,
+                      input.instanceId,
+                    )
+                  ) {
+                    return new ThreadManagementProviderInstanceDisabledError({
+                      projectId: input.projectId,
+                      instanceId: input.instanceId,
+                    });
+                  }
+                  if (
+                    input.background === true &&
+                    !isProviderInstanceBackgroundAllowed(current, input.instanceId)
+                  ) {
+                    return new ThreadManagementProviderInstanceDisabledError({
+                      projectId: input.projectId,
+                      instanceId: input.instanceId,
+                      reason: "background_disallowed",
+                    });
+                  }
+                  return Effect.void;
+                }),
               ),
         ),
       );
@@ -809,6 +915,16 @@ const make = Effect.gen(function* () {
       Effect.andThen(orchestrator.getThreadSnapshotWindow(threadId, options)),
     );
 
+  const isBackgroundMessageDispatch = (
+    command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
+    thread: Pick<OrchestrationV2ThreadShell, "delegatedFrom" | "lineage">,
+  ): boolean =>
+    command.scheduledTaskId !== undefined ||
+    thread.delegatedFrom !== undefined ||
+    thread.lineage?.relationshipToParent === "subagent" ||
+    command.demandSourceRunId !== undefined ||
+    (command.createdBy === "agent" && command.creationSource !== "provider");
+
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
     switch (command.type) {
       case "message.dispatch":
@@ -818,6 +934,7 @@ const make = Effect.gen(function* () {
               projectId: projection.thread.projectId,
               commandId: command.commandId,
               instanceId: (command.modelSelection ?? projection.thread.modelSelection).instanceId,
+              background: isBackgroundMessageDispatch(command, projection.thread),
             }),
           ),
         );
@@ -829,23 +946,33 @@ const make = Effect.gen(function* () {
               projectId: command.projectId ?? parent.thread.projectId,
               commandId: command.commandId,
               instanceId: command.modelSelection.instanceId,
+              background: true,
             }),
           ),
         );
       case "prepared-run.release":
       case "prepared-run.retry":
         return orchestrator
-          .getThreadRecords(command.threadId, ["runs"], { runIds: [command.runId] })
+          .getThreadRecords(command.threadId, ["runs", "messages"], { runIds: [command.runId] })
           .pipe(
             Effect.flatMap((projection) => {
               const run = projection.runs.find((candidate) => candidate.id === command.runId);
-              return run === undefined
-                ? Effect.void
-                : assertProviderInstanceEnabled({
-                    projectId: projection.thread.projectId,
-                    commandId: command.commandId,
-                    instanceId: run.providerInstanceId,
-                  });
+              if (run === undefined) return Effect.void;
+              const message = projection.messages.find(
+                (candidate) => candidate.id === run.userMessageId,
+              );
+              const background =
+                projection.thread.delegatedFrom !== undefined ||
+                projection.thread.lineage?.relationshipToParent === "subagent" ||
+                run.delegatedTaskId !== undefined ||
+                message?.scheduledTaskId !== undefined ||
+                (message?.createdBy === "agent" && message.creationSource !== "provider");
+              return assertProviderInstanceEnabled({
+                projectId: projection.thread.projectId,
+                commandId: command.commandId,
+                instanceId: run.providerInstanceId,
+                background,
+              });
             }),
           );
       default:
@@ -856,12 +983,15 @@ const make = Effect.gen(function* () {
   /** Routes the first turn or an Auto turn before anything checks its target. */
   const routeDispatchAccount = (
     command: OrchestrationV2ServerCommand,
+    requestedAtMs: number,
     observe?: AccountRouting.ObserveAccount,
   ): Effect.Effect<OrchestrationV2ServerCommand, Orchestrator.OrchestratorV2Error> => {
     if (
       Option.isNone(accountRouting) ||
       (command.type !== "message.dispatch" && command.type !== "delegated_task.request") ||
-      command.crossProviderFailoverFrom !== undefined
+      (command.crossProviderFailoverFrom !== undefined &&
+        command.requestedModelSelection?.autoAccount !== true) ||
+      command.usageLimitMove !== undefined
     ) {
       return Effect.succeed(command);
     }
@@ -874,45 +1004,183 @@ const make = Effect.gen(function* () {
       /** Where the turn runs when not in `threadId`'s project: a task in another project's worktree. */
       readonly projectId?: ProjectId | undefined;
       readonly scheduled: boolean;
+      readonly background: boolean;
       readonly requestPrompt?: AccountRouting.AutoRequestPrompt | undefined;
+      readonly routingConstraints?: AccountRouting.AutoRoutingConstraints | undefined;
       readonly preservePreviousSelection?: boolean | undefined;
       readonly steersActiveRun?: boolean | undefined;
     }) {
-      if (input.newThread && input.selection?.autoAccount !== true) return command;
       const thread = yield* orchestrator.getThreadShell(input.threadId);
       if (thread === null) return command;
-      const selection = input.selection ?? thread.modelSelection;
-      if (selection.quotaAwareAuto === true) return command;
+      const started = !input.newThread && thread.latestRunId !== null;
+      // Auto is one pick, so a started Auto thread runs where its own Auto routing settled. An
+      // older Auto pick from a composer cannot pull it back to a provider it left for usage.
+      const selection =
+        input.selection === undefined ||
+        (started &&
+          input.selection.autoAccount === true &&
+          thread.modelSelection.autoAccount === true)
+          ? thread.modelSelection
+          : input.selection;
+      const background =
+        input.background ||
+        thread.delegatedFrom !== undefined ||
+        thread.lineage?.relationshipToParent === "subagent";
+      const requested = command.requestedModelSelection ?? selection;
+      const projectId = input.projectId ?? thread.projectId;
+      const strategy =
+        command.type === "delegated_task.request" ? command.workspaceStrategy : undefined;
+      const cwd =
+        strategy?.type === "existing_worktree"
+          ? strategy.worktreePath
+          : projectId === thread.projectId && !strategy
+            ? thread.worktreePath
+            : null;
+      const runtimeMode =
+        command.type === "delegated_task.request" ? command.runtimeMode : thread.runtimeMode;
+      const binding = selection.quotaAwareAuto ? selection.quotaBinding : undefined;
+      const destination: AutoQuotaRouting.QuotaDestinationRequest = {
+        requestId: command.commandId,
+        requestedAtMs,
+        projectId,
+        requesterThreadId: input.threadId,
+        runtimeMode,
+        ...(background ? { background: true } : {}),
+        ...(requested.options === undefined ? {} : { requiredOptions: requested.options }),
+        ...(input.routingConstraints === undefined
+          ? {}
+          : { routingConstraints: input.routingConstraints }),
+        ...(cwd === null ? {} : { cwd }),
+        ...(command.type !== "delegated_task.request"
+          ? {}
+          : {
+              ...(command.role === undefined ? {} : { role: command.role }),
+              ...(command.role === "review"
+                ? {
+                    reviewOfInstanceId: (thread.latestRunModelSelection ?? thread.modelSelection)
+                      .instanceId,
+                  }
+                : {}),
+              ...(command.workflowParticipation === undefined
+                ? {}
+                : {
+                    workflow: command.workflowParticipation,
+                    declarationTaskId:
+                      command.workflowParticipation.declaredBy ??
+                      derive.delegatedTaskNode({ commandId: command.commandId }),
+                  }),
+            }),
+        ...(binding
+          ? {
+              linkedSeat: AutoQuotaRouting.acceptedLinkedSeat(binding, selection),
+              ...(binding.role ? { role: binding.role } : {}),
+            }
+          : {}),
+        workClass:
+          binding || input.newThread ? "delegated" : input.scheduled ? "scheduled" : "interactive",
+        accepts: (provider, profile) =>
+          (!binding ||
+            (provider.driver === binding.driver && modelSelectionsEqual(selection, profile))) &&
+          (command.type !== "delegated_task.request" ||
+            command.reviewAssignment === undefined ||
+            RESTRICTED_REVIEW_DRIVERS.has(provider.driver)) &&
+          (!provider.supportedRuntimeModes?.length ||
+            provider.supportedRuntimeModes.includes(runtimeMode)),
+      };
+      if (selection.quotaAwareAuto === true) {
+        if (!quotaRouting || (yield* hasReceipt(command.commandId))) return command;
+        if (
+          !input.newThread &&
+          (thread.activeProviderThreadId !== null || thread.latestRunId !== null)
+        ) {
+          const owner = thread.modelSelection.quotaAwareAuto
+            ? (thread.latestRunModelSelection ?? thread.modelSelection)
+            : thread.modelSelection;
+          return owner.quotaAwareAuto === true ? command : { ...command, modelSelection: owner };
+        }
+        const autoRoute = yield* quotaRouting.select(destination).pipe(
+          Effect.tapError((cause) =>
+            cause instanceof AutoQuotaRouting.QuotaRouteUnavailable
+              ? Effect.void
+              : Effect.logWarning("Auto routing could not read the destination state", cause),
+          ),
+          Effect.mapError(
+            (cause) =>
+              new Orchestrator.OrchestratorAutoRouteUnavailableError({
+                commandId: command.commandId,
+                detail:
+                  cause instanceof AutoQuotaRouting.QuotaRouteUnavailable
+                    ? cause.message
+                    : "Auto could not verify the destination state. Try again.",
+              }),
+          ),
+        );
+        if (
+          binding &&
+          (autoRoute.entitlement === null ||
+            binding.driver !== autoRoute.driver ||
+            !modelSelectionsEqual(selection, autoRoute.selection) ||
+            AutoQuotaRouting.linkedQuotaProof(projectId, input.threadId, autoRoute) !==
+              binding.proof)
+        )
+          return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
+            commandId: command.commandId,
+            detail: "The accepted linked Auto profile no longer has the same verified allowance.",
+          });
+        return {
+          ...command,
+          modelSelection: autoRoute.selection,
+          ...(excludesQuotaVendor(
+            input.routingConstraints,
+            autoRoute.driver,
+            autoRoute.selection.model,
+          )
+            ? { degradedReason: "no-dissimilar-provider-available" as const }
+            : {}),
+          autoRoute: binding ? { ...autoRoute, linkedBinding: binding } : autoRoute,
+        };
+      }
       const fresh =
         !input.newThread &&
-        command.launchAlreadyRouted !== true &&
         thread.delegatedFrom === undefined &&
         thread.latestRunId === null &&
         thread.activeProviderThreadId === null;
-      if (!fresh && selection.autoAccount !== true) return command;
-      const projectId = input.projectId ?? thread.projectId;
+      const shadow = (chosen: ModelSelection) =>
+        quotaRouting && requested.autoAccount === true && (fresh || input.newThread)
+          ? quotaRouting.shadow(destination, chosen)
+          : Effect.void;
+      const checkLaunch = fresh && command.launchAlreadyRouted !== true;
       // A retried command keeps the account its first attempt chose.
-      const receipt = yield* receipts
-        .getByCommandId(command.commandId)
-        .pipe(Effect.orElseSucceed(Option.none));
-      if (Option.isSome(receipt)) return command;
-      if (fresh) {
+      if (yield* hasReceipt(command.commandId)) return command;
+      if (command.crossProviderFailoverFrom !== undefined) {
+        yield* shadow(selection);
+        return command;
+      }
+      if (checkLaunch) {
         const launch = yield* routing.failoverLaunch({
           selection,
           projectId,
           scheduled: input.scheduled,
+          ...(background && !input.scheduled ? { background: true } : {}),
           discoverMcpSignIns: false,
           // The thread itself, or the parent a delegated task is for.
           requesterThreadId: input.threadId,
           ...(selection.autoAccount === true && input.requestPrompt !== undefined
             ? { requestPrompt: input.requestPrompt }
             : {}),
+          ...(selection.autoAccount === true && input.routingConstraints !== undefined
+            ? { routingConstraints: input.routingConstraints }
+            : {}),
         });
         if (launch.failover?.reason === "usageLimit") {
+          yield* shadow(launch.selection);
           const from = launch.failover.crossProviderFrom;
           return {
             ...command,
             modelSelection: launch.selection,
+            ...(launch.degradedReason === undefined
+              ? {}
+              : { degradedReason: launch.degradedReason }),
             ...(from === undefined
               ? {}
               : {
@@ -924,17 +1192,24 @@ const make = Effect.gen(function* () {
           };
         }
       }
-      if (selection.autoAccount !== true) return command;
-      const started = !input.newThread && thread.latestRunId !== null;
       let previousSelection = started ? thread.modelSelection : undefined;
-      if (
+      const readsQueue =
         started &&
         input.steersActiveRun !== true &&
-        (thread.activeRunId != null || thread.queueHeld === true)
-      ) {
-        const records = yield* orchestrator
-          .getThreadRecords(input.threadId, ["runs"])
-          .pipe(Effect.orElseSucceed(() => null));
+        (thread.activeRunId != null || thread.queueHeld === true);
+      const records =
+        readsQueue || (!input.newThread && thread.activeProviderThreadId !== null)
+          ? yield* orchestrator
+              .getThreadRecords(
+                input.threadId,
+                readsQueue ? ["providerThreads", "runs"] : ["providerThreads"],
+              )
+              .pipe(Effect.orElseSucceed(() => null))
+          : null;
+      const activeProviderThread = records?.providerThreads?.find(
+        (candidate) => candidate.id === thread.activeProviderThreadId,
+      );
+      if (readsQueue) {
         const latestQueued = records?.runs
           ?.filter((run) => run.status === "queued")
           .toSorted(
@@ -947,7 +1222,7 @@ const make = Effect.gen(function* () {
           previousSelection = latestQueued.modelSelection;
         }
       }
-      const routed = yield* routing.route({
+      const routeInput = {
         ...(observe && { observe }),
         selection,
         projectId,
@@ -957,16 +1232,52 @@ const make = Effect.gen(function* () {
             ? null
             : thread.providerInstanceId,
         started,
+        ...(activeProviderThread?.nativeMetadata?.claudeThinkingInstanceId !== undefined &&
+        activeProviderThread.providerInstanceId === thread.providerInstanceId
+          ? { currentHoldsThinking: true }
+          : {}),
         scheduled: input.scheduled,
+        ...(background && !input.scheduled ? { background: true } : {}),
         requesterThreadId: input.threadId,
         ...(previousSelection !== undefined ? { previousSelection } : {}),
         ...(input.preservePreviousSelection === true ? { preservePreviousSelection: true } : {}),
         ...(input.requestPrompt !== undefined ? { requestPrompt: input.requestPrompt } : {}),
-      });
+        ...(input.routingConstraints !== undefined
+          ? { routingConstraints: input.routingConstraints }
+          : {}),
+      };
+      const routeResult =
+        input.routingConstraints !== undefined && routing.routeWithDetails
+          ? yield* routing.routeWithDetails(routeInput)
+          : yield* routing.route(routeInput);
+      const routed = routeResult.selection;
+      const degradedReason = routeResult.degradedReason ?? command.degradedReason;
+      yield* shadow(routed);
+      if (routeResult.move !== null) {
+        return {
+          ...command,
+          modelSelection: routed,
+          ...(degradedReason === undefined ? {} : { degradedReason }),
+          usageLimitMove: {
+            from: routeResult.move.from,
+            expectedSourceSelection: thread.modelSelection,
+            notice: routeResult.move.notice,
+          },
+        };
+      }
       // A recorded continuation pins the account it was routed to, so the evidence names where it ran.
-      return routed === selection && !(observe && input.selection === undefined)
-        ? command
-        : { ...command, modelSelection: routed };
+      if (
+        routed === (input.selection ?? selection) &&
+        !(observe && input.selection === undefined) &&
+        degradedReason === command.degradedReason
+      ) {
+        return command;
+      }
+      return {
+        ...command,
+        modelSelection: routed,
+        ...(degradedReason === undefined ? {} : { degradedReason }),
+      };
     });
     switch (command.type) {
       case "message.dispatch": {
@@ -985,11 +1296,18 @@ const make = Effect.gen(function* () {
           selection: command.modelSelection,
           newThread: false,
           scheduled: command.scheduledTaskId !== undefined,
+          background:
+            command.scheduledTaskId !== undefined ||
+            command.demandSourceRunId !== undefined ||
+            command.createdBy === "agent",
           steersActiveRun:
             command.dispatchMode.type === "steer_active" ||
             command.dispatchMode.type === "restart_active" ||
             (command.dispatchMode.type === "start_immediately" &&
               (command.deliveryIntent === "steer" || command.deliveryIntent === "restart")),
+          ...(command.routingConstraints === undefined
+            ? {}
+            : { routingConstraints: command.routingConstraints }),
           ...(isServerContinuationOrWake
             ? { preservePreviousSelection: true }
             : {
@@ -1007,6 +1325,10 @@ const make = Effect.gen(function* () {
           newThread: true,
           projectId: command.projectId,
           scheduled: false,
+          background: true,
+          ...(command.routingConstraints === undefined
+            ? {}
+            : { routingConstraints: command.routingConstraints }),
           ...(command.modelSelection.autoAccount === true
             ? {
                 requestPrompt: {
@@ -1045,15 +1367,18 @@ const make = Effect.gen(function* () {
           ),
         );
 
-  const dispatch: ThreadManagementServiceShape["dispatch"] = Effect.fn(
-    "ThreadManagementService.dispatch",
-  )(function* (sent, recorder) {
+  const dispatchRouted = Effect.fn("ThreadManagementService.dispatchRouted")(function* (
+    sent: Parameters<ThreadManagementServiceShape["dispatch"]>[0],
+    recorder: Parameters<ThreadManagementServiceShape["dispatch"]>[1],
+    requestedAtMs: number,
+  ) {
     const observations: Parameters<typeof boundedCandidates>[0] = [];
     const observe: AccountRouting.ObserveAccount = (instance, reason) => {
       observations.push({ id: evidenceKey(instance), reason });
     };
     const command = yield* routeDispatchAccount(
       yield* withSenderDemand(sent),
+      requestedAtMs,
       recorder ? observe : undefined,
     );
     if (recorder) {
@@ -1062,11 +1387,35 @@ const make = Effect.gen(function* () {
       const selected = instance ? evidenceKey(instance) : null;
       yield* recorder.route(selected, boundedCandidates(observations, selected));
     }
+    if (
+      (command.type === "message.dispatch" || command.type === "delegated_task.request") &&
+      command.modelSelection?.quotaAwareAuto &&
+      (yield* hasReceipt(command.commandId))
+    ) {
+      return yield* orchestrator.dispatch(command);
+    }
     yield* ensureCommandTranscripts(command);
     yield* assertDispatchTargetEnabled(command);
     const result = yield* orchestrator.dispatch(command);
     if (recorder && result.replayed !== true) yield* recorder.committed(result.storedEvents);
     return result;
+  });
+
+  const dispatch: ThreadManagementServiceShape["dispatch"] = Effect.fn(
+    "ThreadManagementService.dispatch",
+  )(function* (sent, recorder, arrivedAtMs) {
+    const requestedAtMs = arrivedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+    const run = dispatchRouted(sent, recorder, requestedAtMs);
+    if (!quotaRouting) return yield* run;
+    if (sent.type !== "message.dispatch" && sent.type !== "delegated_task.request")
+      return yield* run;
+    if (sent.creationSource === "provider" && sent.createdBy === "agent") return yield* run;
+    const selection =
+      sent.modelSelection ??
+      (sent.type === "message.dispatch"
+        ? (yield* orchestrator.getThreadShell(sent.threadId))?.modelSelection
+        : undefined);
+    return yield* selection?.quotaAwareAuto === true ? quotaRouting.withAdmission(run) : run;
   });
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
@@ -1127,6 +1476,7 @@ const make = Effect.gen(function* () {
   const sendToThread: ThreadManagementServiceShape["sendToThread"] = Effect.fn(
     "ThreadManagementService.sendToThread",
   )(function* (input) {
+    const requestedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
     const target = yield* getProjectThreadRecords(input, ["runs", "providerTurns"]);
     const receipt = Option.getOrUndefined(
       yield* receipts.getByCommandId(input.commandId).pipe(
@@ -1195,25 +1545,37 @@ const make = Effect.gen(function* () {
         };
       }
 
-      return yield* dispatch({
-        type: "message.dispatch",
-        commandId: input.commandId,
-        threadId: input.threadId,
-        sendToProjectId: input.projectId,
-        messageId: input.messageId,
-        ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
-        ...(input.demandId === undefined ? {} : { demandId: input.demandId }),
-        ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
-        text: input.text,
-        attachments: input.attachments,
-        ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
-        ...(input.manualContinuationOfRunId === undefined
-          ? {}
-          : { manualContinuationOfRunId: input.manualContinuationOfRunId }),
-        dispatchMode,
-        createdBy: input.createdBy,
-        creationSource: input.creationSource,
-      }).pipe(
+      return yield* dispatch(
+        {
+          type: "message.dispatch",
+          commandId: input.commandId,
+          threadId: input.threadId,
+          sendToProjectId: input.projectId,
+          messageId: input.messageId,
+          ...(input.scheduledTaskId === undefined
+            ? {}
+            : { scheduledTaskId: input.scheduledTaskId }),
+          ...(input.demandId === undefined ? {} : { demandId: input.demandId }),
+          ...(input.demandSourceRunId === undefined
+            ? {}
+            : { demandSourceRunId: input.demandSourceRunId }),
+          ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
+          text: input.text,
+          attachments: input.attachments,
+          ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+          ...(input.routingConstraints === undefined
+            ? {}
+            : { routingConstraints: input.routingConstraints }),
+          ...(input.manualContinuationOfRunId === undefined
+            ? {}
+            : { manualContinuationOfRunId: input.manualContinuationOfRunId }),
+          dispatchMode,
+          createdBy: input.createdBy,
+          creationSource: input.creationSource,
+        },
+        undefined,
+        requestedAtMs,
+      ).pipe(
         Effect.mapError((error) => {
           if (error._tag !== "OrchestratorSendTargetUnavailableError") return error;
           return error.reason === "archived"
@@ -1509,6 +1871,7 @@ const make = Effect.gen(function* () {
               type: "thread.settle",
               commandId: CommandId.make(`server:settle-after-run:${run.id}`),
               threadId: input.threadId,
+              settledReason: "agent",
               // Like auto-settles, stamp the completion: clients only silence settles stamped after it.
               ...(run.completedAt === null ? {} : { settledAt: run.completedAt }),
             }
@@ -1532,6 +1895,24 @@ const make = Effect.gen(function* () {
       if (next === undefined) return;
       yield* follow(next.id);
     }
+  });
+
+  /** The parent's shell when its own agent asks or it has candidate children, and those running. */
+  const readParentAndRunningChildren = Effect.fn(
+    "orchestrationV2.threadManagement.readParentAndRunningChildren",
+  )(function* (parentId: ThreadId, needsParent: boolean) {
+    const index = yield* orchestrator.listActiveShellIndex();
+    const candidates = index
+      .filter((entry) => entry.mayBeLive && entry.localParentThreadId === parentId)
+      .map((entry) => entry.id);
+    if (candidates.length === 0 && !needsParent) return { parent: undefined, children: [] };
+    const snapshot = yield* orchestrator.getShellSnapshot({
+      location: "active",
+      threadIds: [parentId, ...candidates],
+    });
+    const parent = snapshot.threads.find((thread) => thread.id === parentId);
+    const children = snapshot.threads.filter((thread) => thread.id !== parentId);
+    return { parent, children: runningChildrenOfParent(parent, children) };
   });
 
   const organizeAfterRunWaiters = new Set<string>();
@@ -1578,31 +1959,43 @@ const make = Effect.gen(function* () {
   const organizeThread: ThreadManagementServiceShape["organizeThread"] = Effect.fn(
     "orchestrationV2.threadManagement.organizeThread",
   )(function* (input) {
+    const { parent, children } = yield* readParentAndRunningChildren(
+      input.threadId,
+      input.byOwnAgent,
+    );
     // Applying it now would stop the session serving the agent's own turn.
-    const shell = input.byOwnAgent ? yield* orchestrator.getThreadShell(input.threadId) : null;
-    if (shell != null && shell.activeRunId !== null) {
+    const ownRunId = input.byOwnAgent ? (parent?.activeRunId ?? null) : null;
+    // Children keep running: settling and archiving are reversible, so the warning rides on the result.
+    const runningChildren = runningChildrenWarning(input.action, ownRunId !== null, children);
+    const warning = runningChildren === undefined ? {} : { runningChildren };
+    if (parent !== undefined && ownRunId !== null) {
       yield* orchestrator.dispatch({
         type: "thread.organize-after-run.set",
         commandId: input.commandId,
-        threadId: shell.id,
-        organizeAfterRun: { runId: shell.activeRunId, action: input.action },
+        threadId: parent.id,
+        organizeAfterRun: { runId: ownRunId, action: input.action },
       });
       yield* organizeAfterRun({
-        projectId: shell.projectId,
-        threadId: shell.id,
-        runId: shell.activeRunId,
+        projectId: parent.projectId,
+        threadId: parent.id,
+        runId: ownRunId,
         action: input.action,
       }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(layerScope));
       return input.action === "settle"
-        ? ({ settlesWhenTurnEnds: true } as const)
-        : ({ archivesWhenTurnEnds: true } as const);
+        ? ({ settlesWhenTurnEnds: true, ...warning } as const)
+        : ({ archivesWhenTurnEnds: true, ...warning } as const);
     }
-    const result = yield* dispatch({
-      type: `thread.${input.action}`,
-      commandId: input.commandId,
-      threadId: input.threadId,
-    });
-    return { sequence: result.sequence };
+    const result = yield* dispatch(
+      input.action === "settle"
+        ? {
+            type: "thread.settle",
+            commandId: input.commandId,
+            threadId: input.threadId,
+            settledReason: "agent",
+          }
+        : { type: "thread.archive", commandId: input.commandId, threadId: input.threadId },
+    );
+    return { sequence: result.sequence, ...warning };
   });
 
   const interruptThread: ThreadManagementServiceShape["interruptThread"] = Effect.fn(
@@ -2050,6 +2443,7 @@ const make = Effect.gen(function* () {
     getThreadShell: orchestrator.getThreadShell,
     listProjectThreads,
     sendToThread,
+    ...(quotaRouting ? { previewQuotaRoute: quotaRouting.availability } : {}),
     assertProviderInstanceEnabled,
     isProviderInstanceEnabledForProject,
     hasReceipt,

@@ -21,11 +21,22 @@ import {
 import { checkMuseProviderStatus } from "./status.ts";
 
 const settings = Schema.decodeSync(MuseSettings);
-const makeHost = (catalog: Record<string, unknown>, usage?: Record<string, unknown>) => {
+const makeHost = (
+  catalog: Record<string, unknown>,
+  usage?: Record<string, unknown>,
+  subscriptionActive?: boolean,
+) => {
   const host: MuseSdkHost = {
     initializeResult: { grantedCapabilities: [] },
     connection: {
-      request: vi.fn(async (method) => (method === "usage/read" ? { usage } : catalog)),
+      request: vi.fn(async (method) =>
+        method === "usage/refresh"
+          ? {
+              ...(usage ? { usage } : {}),
+              ...(subscriptionActive !== undefined ? { subscriptionActive } : {}),
+            }
+          : catalog,
+      ),
       command: vi.fn(async () => ({})),
       mintCommandId: () => "test-command",
       onNotification: () => {},
@@ -176,11 +187,13 @@ it.layer(NodeServices.layer)("Muse status", (it) => {
   it.effect.each([
     { source: "providerCatalog", live: true, age: 0, included: true },
     { source: "providerCatalog", live: true, age: 1, included: false },
+    { source: "providerCatalog", live: true, age: 1, subscriptionActive: true, included: true },
+    { source: "providerCatalog", live: true, age: 0, subscriptionActive: false, included: false },
     { source: "bundledCatalog", live: false, age: 0, included: false },
     { source: undefined, live: false, age: 0, included: false },
   ])(
     "reads a working login only from a model list the server sent (source $source)",
-    ({ source, live, age, included }) =>
+    ({ source, live, age, included, subscriptionActive }) =>
       Effect.scoped(
         Effect.gen(function* () {
           const binaryPath = yield* fakeCli();
@@ -198,19 +211,23 @@ it.layer(NodeServices.layer)("Muse status", (it) => {
             undefined,
             undefined,
             async () =>
-              makeHost(source === undefined ? metaCatalog : { ...metaCatalog, source }, usage),
+              makeHost(
+                source === undefined ? metaCatalog : { ...metaCatalog, source },
+                usage,
+                subscriptionActive,
+              ),
             Effect.sync(() => {
               reportedLive = true;
             }),
           );
           expect(reportedLive).toBe(live);
-          expect(snapshot.usageLimits?.plan).toBe(included ? "pro" : undefined);
+          expect(snapshot.usageLimits?.plan).toBe(included && age === 0 ? "pro" : undefined);
           expect(snapshot.usageLimits?.windows[0]?.windowDurationMins).toBe(
-            included ? 240 : undefined,
+            included && age === 0 ? 240 : undefined,
           );
           expect(snapshot.auth.funding).toBe(included ? "included" : undefined);
           expect(snapshot.usageLimits?.windows.map((window) => window.usedPercent)).toEqual(
-            included ? [100, 80] : undefined,
+            included && age === 0 ? [100, 80] : undefined,
           );
         }),
       ),

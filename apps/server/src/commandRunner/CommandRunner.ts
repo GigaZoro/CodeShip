@@ -2,26 +2,26 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
-import * as NodeURL from "node:url";
 import { flow } from "effect/Function";
 import { admitWorkspaceProcess } from "../workspace/workspaceLease.ts";
 
+import { CommandId, NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
-  CommandId,
-  type ModelSelection,
-  NodeId,
   ORCHESTRATOR_MCP_COMMAND_DEFAULT_TIMEOUT_MINUTES,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   type OrchestratorMcpCommandCleanup,
   OrchestratorMcpFailure,
   type OrchestratorMcpRunCommandInput,
   type OrchestratorMcpRunCommandResult,
-  ProviderDriverKind,
-  type ProviderInstanceId,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
-import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
+} from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  holdProcessGroup,
+  isFifoHolderHeld,
+  releaseFifoHolder,
+  signalProcessGroup,
+} from "@t3tools/shared/processGroup";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
@@ -56,15 +56,16 @@ import * as ServerConfig from "../config.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { isLandingOrCheckCommand, isNonImplementationThread } from "../peer/ThreadIntent.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import { escapePowerShellStringLiteral } from "../process/externalLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as MachinePlacement from "../peer/MachinePlacement.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as CpuAdmission from "../resourceTelemetry/CpuAdmission.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import { forkParked } from "../serverActivation.ts";
-import { LOG_KEEP_BYTES, LOG_TRIM_AT_BYTES, TRIMMED_MARKER } from "./posixLogWriter.ts";
 import {
   readProcessStartedAt,
   readWindowsProcessIdentity,
@@ -101,6 +102,10 @@ const LAUNCH_STARTED = "launch-started";
 const LAUNCH_CANCELLED = "launch-cancelled";
 // PowerShell startup and WMI can each be slow on a loaded Windows host.
 const WINDOWS_LAUNCH_TIMEOUT = Duration.minutes(2);
+const HOLDER_FILE = "group-holder";
+const LOG_TRIM_AT_BYTES = 8 * 1024 * 1024;
+const LOG_KEEP_BYTES = 4 * 1024 * 1024;
+const TRIMMED_MARKER = "[CodeShip removed earlier output to keep this log small]\n";
 const LOG_COPY_CHUNK_BYTES = 1024 * 1024;
 // Read double the diagnostic tail so dense ANSI sequences do not crowd out final lines.
 const RESULT_TAIL_READ_BYTES = 8 * 1024;
@@ -109,7 +114,11 @@ export const RESULT_FAILURE_TAIL_CHARS = 4 * 1024;
 const KILL_GRACE = Duration.seconds(5);
 /** How long a cancel waits for its command to stop before it reports that cleanup is pending. */
 const CANCEL_REPORT_WAIT = Duration.seconds(15);
-const RETENTION = Duration.days(14);
+const RETENTION = Duration.days(7);
+/** Delivered logs past this total go, oldest first, even before RETENTION; tests set their own. */
+export const RetainedLogBytes = Context.Reference<number>("t3/commandRunner/RetainedLogBytes", {
+  defaultValue: () => 2 * 1024 * 1024 * 1024,
+});
 const RETENTION_INTERVAL = Duration.hours(1);
 /**
  * More than half the commands that ran within this window lost is a wave. It goes on while each
@@ -174,10 +183,9 @@ const windowsWrapper = (cwd: string) =>
     "",
   ].join("\r\n");
 
-// The registered wrapper stays the command's parent. It names itself and takes the start gate,
-// then hands output to a detached reader that owns the log across server restarts and acknowledges
-// completion even when descendants inherit the output pipe. Arguments: log, status file, pid file,
-// runtime, cliEntry, then the command's argv.
+// The wrapper outlives the command to write its status; the command appends to the log itself,
+// so no reader outlives what it starts. On Linux `>/dev/stderr` reopens and truncates that log.
+// Arguments: log, status file, pid file, then the command's argv.
 const POSIX_WRAPPER = [
   // Linux publishes kernel start ticks; macOS publishes ps's own rounded creation time.
   "if [ -r /proc/$$/stat ]; then",
@@ -196,25 +204,9 @@ const POSIX_WRAPPER = [
   '  printf "1\\n" >"$2.tmp" && mv -f "$2.tmp" "$2"',
   "  exit 0",
   "fi",
-  'fail() { printf "%s\\n" "CodeShip could not capture command output." >>"$1"; printf "1\\n" >"$2.tmp" && mv -f "$2.tmp" "$2"; exit 1; }',
-  'mkfifo -m 600 "$1.pipe" "$1.ack" || fail "$1" "$2"',
-  "writer() {",
-  '  if [ -n "$5" ]; then set -- "$4" "$5" __command-log "$1" "$2";',
-  '  else set -- "$4" __command-log "$1" "$2"; fi',
-  '  exec /usr/bin/env -i ELECTRON_RUN_AS_NODE=1 "$@"',
-  "}",
-  'writer "$@" <"$1.pipe" >"$1.ack" &',
-  'exec 4>"$1.pipe" 3<"$1.ack"',
-  'rm -f "$1.pipe" "$1.ack"',
-  'set -- "$(IFS= read -r token <&3 && printf %s "$token")" "$@"',
-  '[ -n "$1" ] || fail "$2" "$3"',
-  'run() { shift 6; "$@"; }',
-  'run "$@" </dev/null >&4 2>&1 3<&- 4>&-',
-  'printf "%s\\n" "$?" >"$3.tmp" || exit 1',
-  "trap '' PIPE",
-  'printf "\\000%s\\000" "$1" >&4 || fail "$2" "$3"',
-  "exec 4>&-",
-  'IFS= read -r ack <&3 || fail "$2" "$3"',
+  'run() { shift 3; "$@"; }',
+  'run "$@" </dev/null >>"$1" 2>&1',
+  'printf "%s\\n" "$?" >"$2.tmp" && mv -f "$2.tmp" "$2"',
 ].join("\n");
 
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
@@ -697,15 +689,10 @@ const make = Effect.gen(function* () {
   const { logsDir } = yield* ServerConfig.ServerConfig;
   const platform = yield* HostProcess.Platform;
   const windowsJobHost = yield* WindowsJobHost;
-  const runtime = yield* HostProcess.ExecutablePath;
-  const cliEntry = (yield* HostProcess.IsExecutable)
-    ? ""
-    : NodeURL.fileURLToPath(
-        new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "./bin.mjs", import.meta.url),
-      );
   const windows = platform === "win32";
   const hostEnv = yield* HostProcess.Environment;
   const watchInterval = yield* WatchInterval;
+  const retainedLogBytes = yield* RetainedLogBytes;
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
   const cpuAdmission = yield* CpuAdmission.CpuAdmission;
   const heldShortage = MemoryAdmission.holdShortage(
@@ -728,7 +715,6 @@ const make = Effect.gen(function* () {
   const watched = new Map<string, CommandRunRow>();
   const launching = new Set<string>();
   const checking = new Set<string>();
-  const identityObservations = new Map<string, number>();
   const stopping = new Set<string>();
   const pendingStops = new Set<string>();
   const verified = new Map<string, { readonly key: string; readonly at: number }>();
@@ -751,7 +737,7 @@ const make = Effect.gen(function* () {
   const queue: Array<CommandRunRow> = [];
   /** Every change to a watched command, so its process is stopped or delivered once. */
   const lock = yield* Semaphore.make(1);
-  /** Serializes direct-log trims and tail reads per task; never acquires `lock`. */
+  /** Serializes log trims and tail reads per task; never acquires `lock`. */
   const logLocks = new Map<string, { readonly lock: Semaphore.Semaphore; refs: number }>();
   const withLogLock = <A, E, R>(taskId: string, effect: Effect.Effect<A, E, R>) =>
     Effect.acquireUseRelease(
@@ -790,10 +776,19 @@ const make = Effect.gen(function* () {
         Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
         Effect.provideService(HostProcess.Platform, platform),
         Effect.provideService(WindowsJobHost, windowsJobHost),
+        Effect.provideService(FileSystem.FileSystem, fs),
       ),
     );
-  const identityOf = Effect.fn("CommandRunner.identityOf")(function* (pid: number) {
-    if (platform === "linux") {
+  /**
+   * Linux reads the start in ticks since boot, which a step of the wall clock cannot move. A
+   * `recorded` identity that holds a wall-clock start, as records from before boot identities do,
+   * is read on that clock.
+   */
+  const identityOf = Effect.fn("CommandRunner.identityOf")(function* (
+    pid: number,
+    recorded: string | null = null,
+  ) {
+    if (platform === "linux" && identityTime(recorded) === undefined) {
       const read = yield* Effect.all([
         fs.readFileString(`/proc/${pid}/stat`),
         fs.readFileString("/proc/sys/kernel/random/boot_id"),
@@ -820,6 +815,8 @@ const make = Effect.gen(function* () {
   const logPathOf = (row: Pick<CommandRunRow, "directory">) => path.join(row.directory, LOG_FILE);
   const statusPathOf = (row: Pick<CommandRunRow, "directory">) =>
     path.join(row.directory, STATUS_FILE);
+  const holderPathOf = (row: Pick<CommandRunRow, "directory">) =>
+    path.join(row.directory, HOLDER_FILE);
 
   /** A file the wrapper wrote, with when it wrote it. */
   const readWrapperFile = (file: string) =>
@@ -869,11 +866,28 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  /**
-   * Nothing a command started outlives a reboot, after which its pid can name anything. An exact
-   * identity answers this without the wall clock, which can step after the command started.
-   */
-  const rebootedSince = Effect.fn("CommandRunner.rebootedSince")(function* (
+  /** Whether its holder runs, which keeps the wrapper's pid from changing hands too. */
+  const isHeld = (row: Pick<CommandRunRow, "task_id" | "directory">) =>
+    windows
+      ? Effect.succeed(false)
+      : Effect.try(() => isFifoHolderHeld(holderPathOf(row))).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("command-runner.holder-check-failed", {
+              taskId: row.task_id,
+              cause,
+            }).pipe(Effect.as(false)),
+          ),
+        );
+
+  /** Lets the group's number go once nothing will signal the group again. */
+  const releaseHolder = (directory: string) =>
+    windows
+      ? Effect.void
+      : Effect.try(() => releaseFifoHolder(path.join(directory, HOLDER_FILE))).pipe(
+          Effect.ignore({ log: true }),
+        );
+
+  const rebootedWithoutHolder = Effect.fn("CommandRunner.rebootedWithoutHolder")(function* (
     row: Pick<CommandRunRow, "process_identity" | "windows_created_at" | "started_at">,
   ) {
     if (row.process_identity?.startsWith("boot:")) {
@@ -884,6 +898,21 @@ const make = Effect.gen(function* () {
     if (row.windows_created_at !== null) return false;
     const now = yield* DateTime.now;
     return DateTime.toEpochMillis(now) - NodeOS.uptime() * 1_000 > Date.parse(row.started_at);
+  });
+
+  /**
+   * Nothing a command started outlives a reboot, after which its pid can name anything. A holder
+   * that still runs proves there was none, whatever step the wall clock took since; otherwise an
+   * exact identity answers this without the wall clock.
+   */
+  const rebootedSince = Effect.fn("CommandRunner.rebootedSince")(function* (
+    row: Pick<
+      CommandRunRow,
+      "task_id" | "directory" | "process_identity" | "windows_created_at" | "started_at"
+    >,
+  ) {
+    if (yield* isHeld(row)) return false;
+    return yield* rebootedWithoutHolder(row);
   });
 
   /** An older Windows row whose live process matched its recorded millisecond keeps its FILETIME. */
@@ -919,10 +948,22 @@ const make = Effect.gen(function* () {
     const probe_error = row.probe_error;
     if (row.pid === null) return { lost_reason: row.lost_reason ?? "no-pid", probe_error };
     if (row.process_identity === ENDED_IDENTITY) return { lost_reason: "pid-reused", probe_error };
-    if (yield* rebootedSince(row)) return { lost_reason: "rebooted", probe_error };
+    const held = yield* isHeld(row);
+    if (!held && (yield* rebootedWithoutHolder(row)))
+      return { lost_reason: "rebooted", probe_error };
     const probe = probeProcess(row.pid);
     if (probe.state === "gone") return { lost_reason: "gone", probe_error: probe.code };
     if (probe.state === "unknown") return "unknown";
+    if (held) {
+      // No process can take the pid while the holder keeps its group, whatever a start read says.
+      if (row.process_identity !== null) return row.process_identity;
+      const named = yield* readWrapperFile(path.join(row.directory, PID_FILE));
+      return (
+        (named?.value === row.pid ? named.processIdentity : undefined) ??
+        (yield* identityOf(row.pid)) ??
+        "unknown"
+      );
+    }
     if (windows) {
       const observed = yield* windowsIdentityOf(row.pid);
       if (observed === undefined) return "unknown";
@@ -1047,29 +1088,40 @@ const make = Effect.gen(function* () {
   );
 
   const isSameProcess = Effect.fn("CommandRunner.isSameProcess")(function* (row: CommandRunRow) {
-    identityObservations.set(row.task_id, (identityObservations.get(row.task_id) ?? 0) + 1);
     return yield* readIdentity(row).pipe(
       Effect.tap((identity) =>
         typeof identity !== "string" && (forbidsSignals(identity) || isUnproven(identity))
           ? retainOwnershipLoss(row, identity)
           : Effect.void,
       ),
-      Effect.ensuring(
-        Effect.sync(() => {
-          const remaining = identityObservations.get(row.task_id)! - 1;
-          if (remaining === 0) identityObservations.delete(row.task_id);
-          else identityObservations.set(row.task_id, remaining);
-        }),
-      ),
     );
   });
 
-  /** SIGTERM to the whole group; escalation needs a fresh ownership check and confirmed absence. */
+  /**
+   * Whether the POSIX group's number is still the command's: while its holder or its verified
+   * wrapper runs. Once neither does, an unrelated group can take the number, which `kill(-pid, 0)`
+   * would count too.
+   */
+  const ownsGroup = Effect.fn("CommandRunner.ownsGroup")(function* (row: CommandRunRow) {
+    if (forbidsSignals(row)) return "not-ours" as const;
+    if (yield* isHeld(row)) return "owned" as const;
+    const identity = yield* isSameProcess(row);
+    if (identity === "unknown") return "unknown" as const;
+    if (typeof identity !== "string") return "not-ours" as const;
+    if (forbidsSignals(watched.get(row.task_id) ?? row)) return "not-ours" as const;
+    return "owned" as const;
+  });
+
+  /**
+   * SIGTERM to the whole group, then SIGKILL to what is left of it after the grace period, each
+   * only while the group is still the command's.
+   */
   const killGroup = Effect.fn("CommandRunner.killGroup")(function* (row: CommandRunRow) {
     const signal = (name: NodeJS.Signals | 0) =>
       Effect.try({
         try: () => {
           try {
+            // oxlint-disable-next-line t3code/no-raw-process-group-signal -- ownsGroup just found its holder or wrapper keeping the number
             signalProcessGroup(row.pid!, name);
             return true;
           } catch (cause) {
@@ -1091,26 +1143,42 @@ const make = Effect.gen(function* () {
       });
     const current = watched.get(row.task_id);
     if (current === undefined || identityKey(current) !== identityKey(row)) return false;
-    if (forbidsSignals(current)) return true;
+    const initial = yield* ownsGroup(current);
+    if (initial === "unknown") return false;
+    if (initial === "not-ours") {
+      // Another program's group may have its number by now, so what the command left runs on.
+      yield* Effect.logWarning("command-runner.group-not-ours", {
+        taskId: row.task_id,
+        pid: row.pid,
+      });
+      return true;
+    }
     if (!(yield* signal("SIGTERM"))) return true;
-    const gone = yield* signal(0).pipe(
-      Effect.repeat({ while: (alive) => alive, schedule: Schedule.spaced(Duration.millis(200)) }),
+    const poll = Effect.gen(function* () {
+      const latest = watched.get(row.task_id);
+      if (latest === undefined || identityKey(latest) !== identityKey(row)) return "retry" as const;
+      const ownership = yield* ownsGroup(latest);
+      if (ownership === "unknown") return "retry" as const;
+      if (ownership === "not-ours") return "done" as const;
+      return (yield* signal(0)) ? ("alive" as const) : ("done" as const);
+    });
+    const settled = yield* poll.pipe(
+      Effect.repeat({
+        while: (state) => state === "alive",
+        schedule: Schedule.spaced(Duration.millis(200)),
+      }),
       Effect.timeoutOption(KILL_GRACE),
     );
-    if (Option.isSome(gone)) return true;
+    if (Option.isSome(settled)) return settled.value === "done";
     const latest = watched.get(row.task_id);
     if (latest === undefined || identityKey(latest) !== identityKey(row)) return false;
-    if (forbidsSignals(latest)) return true;
-    const identity = yield* isSameProcess(latest);
-    if (identity === "unknown") return false;
-    if (typeof identity !== "string" && forbidsSignals(identity)) return true;
-    if (
-      typeof identity !== "string" &&
-      (row.unit !== null || identityObservations.has(row.task_id))
-    )
-      return false;
-    if (forbidsSignals(watched.get(row.task_id) ?? latest)) return true;
+    const ownership = yield* ownsGroup(latest);
+    if (ownership === "unknown") return false;
+    if (ownership === "not-ours") return true;
     if (!(yield* signal("SIGKILL"))) return true;
+    const afterKill = yield* ownsGroup(latest);
+    if (afterKill === "unknown") return false;
+    if (afterKill === "not-ours") return true;
     return !(yield* signal(0));
   });
 
@@ -1166,21 +1234,7 @@ const make = Effect.gen(function* () {
     const pid = row.pid;
     if (pid !== null) {
       if (!windows) {
-        const same = yield* isSameProcess(row);
-        if (same === "unknown") return false;
-        if (
-          typeof same !== "string" &&
-          (same.lost_reason === "pid-reused" || same.lost_reason === "rebooted")
-        ) {
-          return !hasScope;
-        }
-        // An in-flight observation may still prove that this absent leader was a replacement.
-        if (typeof same !== "string" && identityObservations.has(row.task_id)) return false;
-        // Without a unit, a group can outlive its leader. Reuse followed by another leader's exit
-        // between probes remains unobservable; a recorded replacement must never reach this signal.
-        if (typeof same === "string" || (!hasScope && same.lost_reason === "gone")) {
-          if (!(yield* killGroup(row))) return false;
-        }
+        if (!(yield* killGroup(row))) return false;
       } else {
         // A legacy row has no job. A stop that left processes starts from them: their parents,
         // the root among them, may have ended, and the host cannot trace an orphan.
@@ -1245,10 +1299,11 @@ const make = Effect.gen(function* () {
     }
   };
 
-  /** Records a watched command's new state. */
+  /** Records a watched command's new state. Its group is never signalled once its end is delivered. */
   const settle = Effect.fn("CommandRunner.settle")(function* (row: CommandRunRow) {
     yield* writeRow(row);
     remember(row);
+    if (row.delivered_at !== null) yield* releaseHolder(row.directory);
   });
 
   const readTail = (row: CommandRunRow, maxChars: number = RESULT_FAILURE_TAIL_CHARS) =>
@@ -1419,9 +1474,12 @@ const make = Effect.gen(function* () {
     }
   });
 
-  // Pre-upgrade POSIX wrappers and Windows redirect directly to this inode. The new writer
-  // rotates before the limit, so its log never enters this compatibility path.
-  const trimDirectLog = Effect.fn("CommandRunner.trimLog")(function* (row: CommandRunRow) {
+  // Commands append to their log themselves, so its last part moves to the front in place,
+  // following what lands meanwhile. Output landing between the last copy and the cut is lost,
+  // never reordered. Nothing cuts a log while no server runs; the next check or prune does.
+  const trimLog = Effect.fn("CommandRunner.trimLog")(function* (
+    row: Pick<CommandRunRow, "task_id" | "directory">,
+  ) {
     yield* withLogLock(
       row.task_id,
       Effect.gen(function* () {
@@ -1930,7 +1988,7 @@ const make = Effect.gen(function* () {
           return;
         }
       }
-      yield* trimDirectLog(next);
+      yield* trimLog(next);
       yield* lock.withPermits(1)(
         Effect.gen(function* () {
           if (watched.get(next.task_id) !== next) return;
@@ -1961,7 +2019,7 @@ const make = Effect.gen(function* () {
         windows || !active
           ? Effect.void
           : Effect.suspend(() =>
-              watched.get(taskId)?.status === "running" ? trimDirectLog(row) : Effect.void,
+              watched.get(taskId)?.status === "running" ? trimLog(row) : Effect.void,
             ),
       ),
       Effect.tap(() => Effect.sync(() => checkFailures.delete(taskId))),
@@ -2234,7 +2292,7 @@ const make = Effect.gen(function* () {
     }
     if (!windows) {
       const { env, prefix } = posixLaunchEnvironment(hostCommandEnv, commandEnv);
-      const scoped = yield* agentScope.wrap({
+      const wrapper = {
         command: "/bin/sh",
         args: [
           "-c",
@@ -2243,13 +2301,20 @@ const make = Effect.gen(function* () {
           logPath,
           statusPath,
           path.join(directory, PID_FILE),
-          runtime,
-          cliEntry,
           ...prefix,
           resolveCommandShell(platform, env, shell ?? undefined).path,
           "-c",
           command,
         ],
+      };
+      // Its holder keeps the group's number, across restarts too, until the end is delivered.
+      const held =
+        holdProcessGroup(
+          { ...wrapper, cwd, env },
+          { fd: 3, fifo: path.join(directory, HOLDER_FILE) },
+        ) ?? wrapper;
+      const scoped = yield* agentScope.wrap({
+        ...held,
         name: "command",
         env,
         survivesRestart: true,
@@ -2687,6 +2752,22 @@ const make = Effect.gen(function* () {
           "Commands require an active run owned by this MCP provider session.",
         );
       }
+      const landingRefusal = yield* MachinePlacement.landingTurnRefusal(
+        parent.thread,
+        input.command,
+        (threadId) =>
+          threads.getThreadRecords(threadId, []).pipe(
+            Effect.map((projection) => projection.thread),
+            Effect.orElseSucceed(() => null),
+          ),
+      );
+      if (landingRefusal !== undefined)
+        return yield* failure("landing_not_allowed", landingRefusal);
+      if (isNonImplementationThread(parent.thread) && isLandingOrCheckCommand(input.command))
+        return yield* failure(
+          "passive_intent_cannot_land",
+          'This thread\'s intent holds no repository slot, so it cannot land or run check:changed. Hand the change to an implementation thread, or switch this one with t3_thread_configure intent: "implementation".',
+        );
       const parentNodeId = parentRun.rootNodeId;
       const project = yield* projects.getById(parent.thread.projectId).pipe(
         Effect.map(Option.getOrUndefined),
@@ -2991,7 +3072,7 @@ const make = Effect.gen(function* () {
         return { outcome: "unresolved" };
       }
       const pid = namedPid;
-      let identity = named.processIdentity;
+      let identity: string | null | undefined = named.processIdentity;
       if (identity === undefined) {
         if ((yield* readExitStatus(row)) !== undefined)
           return { outcome: "started", row: { ...row, pid, process_identity: null } };
@@ -3000,23 +3081,31 @@ const make = Effect.gen(function* () {
         const probe = probeProcess(pid);
         if (probe.state === "unknown") return { outcome: "unresolved" };
         if (probe.state === "alive") {
-          const startedAt = yield* startedAtOf(pid);
-          if (startedAt === undefined) return { outcome: "unresolved" };
-          const precision = windows ? 0 : 1_000;
-          if (
-            startedAt < Date.parse(row.started_at) - precision ||
-            startedAt > writtenAt + precision
-          )
-            return ended("pid-reused", pid);
-          // Its identity check then proves the process from the recorded millisecond or reports
-          // that nothing it holds can.
-          if (windows)
-            return {
-              outcome: "started",
-              row: { ...row, pid, process_identity: pid === row.pid ? row.process_identity : null },
-            };
-          identity = platform === "linux" ? yield* identityOf(pid) : timeIdentity(startedAt);
-          if (identity === undefined) return { outcome: "unresolved" };
+          if (!windows && (yield* isHeld(row))) {
+            identity = (yield* identityOf(pid)) ?? null;
+          } else {
+            const startedAt = yield* startedAtOf(pid);
+            if (startedAt === undefined) return { outcome: "unresolved" };
+            const precision = windows ? 0 : 1_000;
+            if (
+              startedAt < Date.parse(row.started_at) - precision ||
+              startedAt > writtenAt + precision
+            )
+              return ended("pid-reused", pid);
+            // Its identity check then proves the process from the recorded millisecond or reports
+            // that nothing it holds can.
+            if (windows)
+              return {
+                outcome: "started",
+                row: {
+                  ...row,
+                  pid,
+                  process_identity: pid === row.pid ? row.process_identity : null,
+                },
+              };
+            identity = platform === "linux" ? yield* identityOf(pid) : timeIdentity(startedAt);
+            if (identity === undefined) return { outcome: "unresolved" };
+          }
         } else return ended("gone", pid, probe.code);
       }
       return {
@@ -3114,22 +3203,50 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * Removes delivered commands, the waves left without one, and folders left without a record,
-   * after RETENTION.
+   * Removes delivered commands after RETENTION or once their logs pass RetainedLogBytes, the
+   * waves left without one, and folders left without a record after RETENTION.
    */
   const prune = Effect.gen(function* () {
     const cutoff = DateTime.formatIso(DateTime.subtractDuration(yield* DateTime.now, RETENTION));
-    const old = yield* sql<{ readonly task_id: string; readonly directory: string }>`
-      SELECT task_id, directory FROM command_runs
-      WHERE delivered_at IS NOT NULL AND delivered_at < ${cutoff}
+    const delivered = yield* sql<{
+      readonly task_id: string;
+      readonly directory: string;
+      readonly delivered_at: string;
+      readonly loss_wave_id: string | null;
+    }>`
+      SELECT task_id, directory, delivered_at, loss_wave_id FROM command_runs
+      WHERE delivered_at IS NOT NULL ORDER BY delivered_at DESC, task_id
     `;
-    yield* Effect.forEach(old, (row) =>
+    // Processes a finished command left running still append to its log, so kept logs are cut too.
+    const logSize = (row: (typeof delivered)[number]) =>
+      fs.stat(logPathOf(row)).pipe(Effect.map((info) => Number(info.size)));
+    let retainedBytes = 0;
+    const old = yield* Effect.filter(delivered, (row) =>
+      row.delivered_at < cutoff
+        ? Effect.succeed(true)
+        : Effect.gen(function* () {
+            // A lost command's small record is the evidence its loss wave keeps for RETENTION.
+            if (row.loss_wave_id === null && retainedBytes > retainedLogBytes) return true;
+            let size = yield* logSize(row);
+            if (size > LOG_TRIM_AT_BYTES) {
+              yield* trimLog(row);
+              size = yield* logSize(row);
+            }
+            retainedBytes += size;
+            return row.loss_wave_id === null && retainedBytes > retainedLogBytes;
+          }).pipe(Effect.orElseSucceed(() => false)),
+    );
+    // Truncated first, so a process still appending to a removed log frees its space.
+    const removeFolder = (folder: string) =>
       fs
-        .remove(row.directory, { recursive: true, force: true })
-        .pipe(
-          Effect.andThen(sql`DELETE FROM command_runs WHERE task_id = ${row.task_id}`),
-          Effect.ignore({ log: true }),
-        ),
+        .truncate(path.join(folder, LOG_FILE), 0)
+        .pipe(Effect.ignore, Effect.andThen(fs.remove(folder, { recursive: true, force: true })));
+    yield* Effect.forEach(old, (row) =>
+      releaseHolder(row.directory).pipe(
+        Effect.andThen(removeFolder(row.directory)),
+        Effect.andThen(sql`DELETE FROM command_runs WHERE task_id = ${row.task_id}`),
+        Effect.ignore({ log: true }),
+      ),
     );
     if (old.length > 0) {
       // Under the lock, so a log write that read the removed records is followed by another.
@@ -3159,7 +3276,8 @@ const make = Effect.gen(function* () {
           const info = yield* fs.stat(folder);
           const modified = Option.getOrUndefined(info.mtime)?.getTime();
           if (modified !== undefined && modified < cutoffMs) {
-            yield* fs.remove(folder, { recursive: true, force: true });
+            yield* releaseHolder(folder);
+            yield* removeFolder(folder);
           }
         }).pipe(Effect.ignore({ log: true })),
     );

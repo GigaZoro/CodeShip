@@ -46,9 +46,11 @@ export type ThreadActionMenuId =
   | "tags"
   | ThreadTagMenuAction
   | "find"
+  | "go-to-parent"
   | "open-in-side-panel"
   | "new-thread-on-branch"
   | "filter-by-project"
+  | "filter-by-family"
   | "turn-into-project"
   | "project-settings"
   | "pin"
@@ -58,9 +60,6 @@ export type ThreadActionMenuId =
   | "auto-settle"
   | "auto-settle:enabled"
   | "auto-settle:disabled"
-  | "final-review"
-  | "final-review:on"
-  | "final-review:off"
   | "snooze"
   | `snooze:${string}`
   | "unsnooze"
@@ -125,17 +124,19 @@ export function buildDraftActionMenuItems(options: {
 export interface ThreadActionMenuState {
   readonly canOperate: boolean;
   readonly canFind?: boolean;
+  /** The chat this one was launched or forked from is loaded here. */
+  readonly canGoToParent?: boolean;
   readonly canOpenInSidePanel?: boolean;
   readonly branch: string | null;
   readonly projectFilter: {
     readonly label: string;
     readonly isActive: boolean;
   } | null;
+  /** Set for a chat with a parent or children: lists only its family in the sidebar. */
+  readonly familyFilter?: { readonly isActive: boolean } | null;
   readonly isPinned: boolean;
   readonly isSettled: boolean;
   readonly autoSettleEnabled: boolean;
-  /** The thread's own choice, else the environment default. */
-  readonly finalReviewEnabled: boolean;
   readonly isSnoozed: boolean;
   readonly canSnoozeNow: boolean;
   /** Whether the thread waits on the user now, was put off with "Decide later", or neither. */
@@ -146,7 +147,6 @@ export interface ThreadActionMenuState {
   readonly supports: {
     readonly settlement: boolean;
     readonly autoSettleOptOut: boolean;
-    readonly finalReview: boolean;
     readonly snooze: boolean;
     readonly later?: boolean;
     readonly pinning: boolean;
@@ -210,8 +210,10 @@ export function buildThreadFolderMenuItem(
 export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
   return ![
     "find",
+    "go-to-parent",
     "open-in-side-panel",
     "new-thread-on-branch",
+    "filter-by-family",
     "project-settings",
     "mark-unread",
     "share-guest",
@@ -232,6 +234,9 @@ export function buildThreadActionMenuItems(
   const items: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
     ...(state.canFind
       ? [{ id: "find" as const, label: t("Find in thread"), icon: "text-search" }]
+      : []),
+    ...(state.canGoToParent
+      ? [{ id: "go-to-parent" as const, label: t("Go to parent chat") }]
       : []),
     ...(state.canOpenInSidePanel
       ? [{ id: "open-in-side-panel" as const, label: t("Open in side panel") }]
@@ -318,6 +323,17 @@ export function buildThreadActionMenuItems(
           },
         ]
       : []),
+    ...(state.familyFilter
+      ? [
+          {
+            id: "filter-by-family" as const,
+            label: state.familyFilter.isActive
+              ? t("Show all chats")
+              : t("Show only this chat's family"),
+            icon: "git-branch",
+          },
+        ]
+      : []),
     ...(state.canTurnIntoProject
       ? [
           {
@@ -344,23 +360,6 @@ export function buildThreadActionMenuItems(
                 id: "auto-settle:disabled" as const,
                 label: t("Disabled"),
                 checked: !state.autoSettleEnabled,
-              },
-            ],
-          },
-        ]
-      : []),
-    ...(state.supports.finalReview
-      ? [
-          {
-            id: "final-review" as const,
-            label: t("Final review"),
-            icon: "circle-check",
-            children: [
-              { id: "final-review:on" as const, label: t("On"), checked: state.finalReviewEnabled },
-              {
-                id: "final-review:off" as const,
-                label: t("Off"),
-                checked: !state.finalReviewEnabled,
               },
             ],
           },

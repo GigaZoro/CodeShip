@@ -1,4 +1,4 @@
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -37,6 +37,7 @@ const layerNoPeersRan = Layer.mock(SharedTaskPeerCheck.SharedTaskPeerCheck)({
       otherVersion: [],
     }),
   claim: () => Effect.succeed({ answered: [], unchecked: [] }),
+  unconfirmedWitnessSupport: () => Effect.succeed([]),
 });
 
 /** A run condition that always finds work, so a task with one runs as it would without. */

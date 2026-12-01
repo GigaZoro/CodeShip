@@ -1,10 +1,13 @@
-import type { ModelSelection } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderOptionSelectionError } from "@t3tools/provider-core/server/failure";
 import {
+  CLAUDE_CODE_EFFORT_LEVELS,
   getModelSelectionBooleanOptionValue,
   getModelSelectionStringOptionValue,
   getProviderOptionDescriptors,
   resolvePromptInjectedEffort,
 } from "@t3tools/shared/model";
+import * as Effect from "effect/Effect";
 
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
@@ -12,6 +15,7 @@ import {
   normalizeClaudeCatalogEffort,
   resolveClaudeCatalogApiModelId,
   resolveClaudeCatalogEffort,
+  resolveClaudeCatalogModel,
   type ClaudeModelCatalog,
 } from "./provider/ClaudeModelCatalog.ts";
 
@@ -21,6 +25,58 @@ export interface CompiledClaudeModelSelection {
   readonly promptEffort: string | undefined;
   readonly settings: Readonly<Record<string, boolean>>;
   readonly queryIdentity: string;
+}
+
+/**
+ * Verifies that an explicitly requested effort option is actually supported by the target Claude
+ * model before a query is opened or a prompt is sent. Selections without an explicit effort remain
+ * eligible without restriction.
+ */
+export function verifyClaudeModelSelection(
+  selection: ModelSelection,
+  catalog: ClaudeModelCatalog = BUNDLED_CLAUDE_MODEL_CATALOG,
+): Effect.Effect<CompiledClaudeModelSelection, ProviderOptionSelectionError> {
+  const rawEffort = getModelSelectionStringOptionValue(selection, "effort")?.trim();
+  if (rawEffort && rawEffort.length > 0) {
+    const catalogModel = resolveClaudeCatalogModel(catalog, selection.model);
+    const capabilities = getClaudeCatalogModelCapabilities(catalog, selection.model);
+    const descriptors = getProviderOptionDescriptors({ caps: capabilities });
+    const effortDescriptor = descriptors.find(
+      (candidate) => candidate.id === "effort" && candidate.type === "select",
+    );
+    const allowedValues =
+      effortDescriptor?.type === "select"
+        ? effortDescriptor.options.map((option) => option.id)
+        : [];
+    const effortMap = catalogModel?.runtime.effortMap;
+    const mappedInCatalog =
+      effortMap !== undefined && Object.prototype.hasOwnProperty.call(effortMap, rawEffort);
+    const promptInjected = resolvePromptInjectedEffort(capabilities, rawEffort) !== null;
+    const allowedOnUncatalogued =
+      catalogModel === undefined && CLAUDE_CODE_EFFORT_LEVELS.includes(rawEffort);
+    const legacyCarriedUltrathinkOnEffortlessModel =
+      rawEffort === "ultrathink" &&
+      effortDescriptor === undefined &&
+      selection.autoAccount !== true &&
+      selection.quotaAwareAuto !== true;
+    if (
+      !allowedValues.includes(rawEffort) &&
+      !mappedInCatalog &&
+      !promptInjected &&
+      !allowedOnUncatalogued &&
+      !legacyCarriedUltrathinkOnEffortlessModel
+    ) {
+      return Effect.fail(
+        new ProviderOptionSelectionError({
+          model: selection.model,
+          optionId: "effort",
+          value: rawEffort,
+          reason: "unsupported_value",
+        }),
+      );
+    }
+  }
+  return Effect.succeed(compileClaudeModelSelection(selection, catalog));
 }
 
 export function compileClaudeModelSelection(

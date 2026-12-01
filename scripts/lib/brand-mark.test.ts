@@ -1,0 +1,45 @@
+// @effect-diagnostics nodeBuiltinImport:off - A synchronous repository scan keeps this guard a plain assertion.
+// @test-input ../../assets/*/app-icon.icon/Assets/text.svg
+// @test-input ../../assets/prod/logo.svg
+// @test-input ../../apps/mobile/assets/widget/T3Mark.svg
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import { BRAND_MARK_CUTS } from "@t3tools/shared/brandMark";
+import { describe, expect, it } from "vite-plus/test";
+
+import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
+import { brandMarkSvgOutputs } from "./brand-mark.ts";
+
+const repositoryRoot = NodePath.resolve(import.meta.dirname, "../..");
+
+describe("brand mark sources", () => {
+  it("keeps every generated mark SVG current", () => {
+    for (const [relativePath, svg] of brandMarkSvgOutputs()) {
+      expect(
+        NodeFS.readFileSync(NodePath.join(repositoryRoot, relativePath), "utf8"),
+        relativePath,
+      ).toBe(svg);
+    }
+  });
+
+  it("keeps the mark geometry in one module", () => {
+    const owners = new Set<string>();
+    for (const path of Object.values(BRAND_MARK_CUTS)) {
+      const files = NodeChildProcess.execFileSync(
+        "git",
+        ["grep", "--untracked", "-l", "-F", path, "--", ":!docs/release-notes.md"],
+        {
+          cwd: repositoryRoot,
+          encoding: "utf8",
+          maxBuffer: GIT_OUTPUT_MAX_BYTES,
+        },
+      );
+      for (const file of files.split("\n").filter(Boolean)) {
+        if (!brandMarkSvgOutputs().has(file)) owners.add(file);
+      }
+    }
+    expect([...owners]).toEqual(["packages/shared/src/brandMark.ts"]);
+  });
+});

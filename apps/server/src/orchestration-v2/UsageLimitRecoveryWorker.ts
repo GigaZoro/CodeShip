@@ -1,16 +1,15 @@
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ServerCommand,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
-  CommandId,
-  MessageId,
-  type ModelSelection,
-  type OrchestrationV2Command,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2ServerCommand,
-  type ProviderInstanceId,
-  type RunId,
+  isProviderInstanceBackgroundAllowed,
   type ServerSettings as ServerSettingsValue,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { limitRecoveryDeclined, snoozeHoldsStop } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 import { canAccountRun } from "@t3tools/shared/serverSettings";
@@ -30,6 +29,8 @@ import {
   type AccountRoutingContext,
   type AccountEligibility,
   accountsWithRoom,
+  autoRoute,
+  type CrossProviderMove,
   type McpSignIns,
   readMcpSignIns,
   runLiftsScope,
@@ -37,7 +38,6 @@ import {
   nextAccountRoomAt,
   recoveryRoomAt,
   resolveAutoRoute,
-  routeAutoAccount,
 } from "./AccountRouting.ts";
 import {
   boundedCandidates,
@@ -65,7 +65,7 @@ type ArmCommand = Extract<
   OrchestrationV2ServerCommand,
   { readonly type: "thread.limit-recovery.arm" }
 >;
-type DispatchCommand = Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
+type DispatchCommand = Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
 
 /** Where the thread's next turn runs, and when it has room there (see `recoveryRoomAt`). */
 export interface LimitRecoveryTarget {
@@ -164,17 +164,22 @@ export function limitRecoveryTarget({
   ...input
 }: FailoverInput): LimitRecoveryTarget | null {
   if (thread.latestRunProviderInstanceId == null || thread.latestRunModel == null) return null;
-  const selection = routeAutoAccount({
-    ...input,
-    selection: thread.modelSelection,
-    projectId: thread.projectId,
-    currentInstanceId: thread.providerInstanceId,
-    started: true,
-  });
+  // Another provider's move is `limitFailoverCommand`'s, which records why the thread moved.
+  const { selection } = autoRoute(
+    {
+      ...input,
+      selection: thread.modelSelection,
+      projectId: thread.projectId,
+      currentInstanceId: thread.providerInstanceId,
+      started: true,
+    },
+    false,
+  );
   // Another account is account switching's move, so a reset minutes away is waited out here too.
   if (
     selection.instanceId !== thread.latestRunProviderInstanceId &&
-    !(Date.parse(thread.usageLimitResetAt ?? "") > input.nowMs + MIN_FAILOVER_WAIT_MS)
+    (!isProviderInstanceBackgroundAllowed(input.settings, selection.instanceId) ||
+      !(Date.parse(thread.usageLimitResetAt ?? "") > input.nowMs + MIN_FAILOVER_WAIT_MS))
   )
     return null;
   const roomAtMs = recoveryRoomAt({
@@ -214,17 +219,28 @@ function waitingRunId(
 
 const LIMIT_RESET_RESUME = "limit-reset-resume";
 
-/** Continues a limited thread's run, restarting it when its provider holds it, optionally on another account. */
+/**
+ * Continues a limited thread's run, restarting it when its provider holds it, optionally on another
+ * account, or on another provider (`move`, which the thread then shows).
+ */
 function continueLimitedRun(
   kind: "limit-failover" | typeof LIMIT_RESET_RESUME,
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
   runId: RunId,
-  target?: { readonly instanceId: ProviderInstanceId; readonly model: string },
+  target?: ModelSelection,
+  move?: CrossProviderMove,
 ): DispatchCommand {
   const heldAttemptId = thread.status === "running" ? thread.heldAttemptId : undefined;
   // A held run keeps its id across restarts, so its attempt tells each hold apart. The target is
   // part of the id so a refused switch does not block trying another account.
-  const identity = [thread.id, runId, heldAttemptId, target?.instanceId]
+  const stoppedModel = thread.latestRunModel ?? thread.modelSelection.model;
+  const sameAccountModelSwitch =
+    target !== undefined &&
+    target.instanceId === thread.providerInstanceId &&
+    target.model !== stoppedModel
+      ? target.model
+      : undefined;
+  const identity = [thread.id, runId, heldAttemptId, target?.instanceId, sameAccountModelSwitch]
     .filter((part) => part !== undefined)
     .join(":");
   return {
@@ -234,14 +250,17 @@ function continueLimitedRun(
     threadId: thread.id,
     automaticContinuationOfRunId: runId,
     // A stopped run reuses the manual resume guard: it must still be the thread's latest.
-    ...(heldAttemptId === undefined ? { manualContinuationOfRunId: runId } : {}),
-    ...(target === undefined
+    ...(heldAttemptId === undefined
+      ? { manualContinuationOfRunId: runId }
+      : { expectedHeldAttemptId: heldAttemptId }),
+    ...(target === undefined ? {} : { modelSelection: target }),
+    ...(move === undefined
       ? {}
       : {
-          modelSelection: {
-            ...thread.modelSelection,
-            instanceId: target.instanceId,
-            model: target.model,
+          usageLimitMove: {
+            from: move.from,
+            expectedSourceSelection: thread.modelSelection,
+            notice: move.notice,
           },
         }),
     text: "Continue where you left off.",
@@ -279,6 +298,7 @@ function otherAccountSearch<Input extends AccountRoutingContext & McpSignIns>(
 ) {
   return {
     ...input,
+    background: true,
     driver: current.driver,
     projectId: thread.projectId,
     model: nextTurnModel(input, thread),
@@ -296,12 +316,16 @@ function failoverSearch({ thread, ...input }: FailoverInput) {
   const current = input.providers.find(
     (provider) => provider.instanceId === thread.providerInstanceId,
   );
-  return current === undefined ? null : { ...otherAccountSearch(input, thread, current), runId };
+  return current === undefined
+    ? null
+    : { ...otherAccountSearch(input, thread, current), runId, selection: thread.modelSelection };
 }
 
 /**
  * Moves a thread stopped by a usage limit, or held by its provider until the reset, to the first
- * account of its driver with room left.
+ * account of its driver with plan usage left. Without one, an Auto thread moves to another
+ * provider's account as its next dispatch would (`autoRoute`), which puts plan usage on any
+ * provider before prepaid credits; else it moves to an account of its driver on credits.
  */
 export function limitFailoverCommand(input: FailoverInput): DispatchCommand | null {
   return limitFailoverDecision(input).command;
@@ -316,16 +340,66 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
       reason: instanceId === input.thread.providerInstanceId ? "source_account" : reason,
     });
   };
-  const target =
+  const sameProvider =
     search === null
       ? undefined
       : accountsWithRoom(search, observe).find(
           (account) => account.instanceId !== search.exceptInstanceId,
         );
+  const routed =
+    search === null || sameProvider?.onCredits === false
+      ? null
+      : autoRoute({
+          ...input,
+          selection: input.thread.modelSelection,
+          projectId: input.thread.projectId,
+          currentInstanceId: input.thread.providerInstanceId,
+          started: true,
+        });
+  const sameProviderAutoTarget = (() => {
+    if (
+      routed === null ||
+      routed.move !== null ||
+      sameProvider !== undefined ||
+      input.thread.modelSelection.autoAccount !== true
+    ) {
+      return undefined;
+    }
+    const stoppedModel = input.thread.latestRunModel ?? input.thread.modelSelection.model;
+    const changed =
+      routed.selection.instanceId !== input.thread.providerInstanceId ||
+      routed.selection.model !== stoppedModel;
+    if (!changed) return undefined;
+    const targetProvider = input.providers.find(
+      (provider) => provider.instanceId === routed.selection.instanceId,
+    );
+    if (targetProvider === undefined) return undefined;
+    const eligible = accountsWithRoom({
+      ...input,
+      background: true,
+      driver: targetProvider.driver,
+      projectId: input.thread.projectId,
+      model: routed.selection.model,
+    });
+    return eligible.some((account) => account.instanceId === routed.selection.instanceId)
+      ? routed.selection
+      : undefined;
+  })();
+  const move = routed?.move ?? undefined;
+  const target: ModelSelection | undefined =
+    routed?.move != null
+      ? routed.selection
+      : sameProvider !== undefined
+        ? {
+            ...input.thread.modelSelection,
+            instanceId: sameProvider.instanceId,
+            model: sameProvider.model,
+          }
+        : sameProviderAutoTarget;
   const command =
     search === null || target === undefined
       ? null
-      : continueLimitedRun("limit-failover", input.thread, search.runId, target);
+      : continueLimitedRun("limit-failover", input.thread, search.runId, target, move);
   const reason = !switching
     ? "switching_disabled"
     : search === null
@@ -616,6 +690,7 @@ const makeSweep = Effect.gen(function* () {
           ThreadManagementProviderInstanceDisabledError: () => Effect.succeed("refused" as const),
           OrchestratorContinuationSnoozedError: () => Effect.succeed("refused" as const),
         }),
+        Effect.catchIf(Orchestrator.isStaleDispatchError, () => Effect.succeed("refused" as const)),
         Effect.catchCause((cause) =>
           Effect.logWarning(failureMessage, { threadId: command.threadId, cause }).pipe(
             Effect.as("failed" as const),

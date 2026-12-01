@@ -1,9 +1,7 @@
-import {
-  ClaudeSettings,
-  ProviderDriverKind,
-  ProviderSkillError,
-  ProviderSetupError,
-} from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
+import { ProviderSkillError } from "@t3tools/contracts/providerSkills";
+import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as Cache from "effect/Cache";
 import * as Duration from "effect/Duration";
 import * as Crypto from "effect/Crypto";
@@ -252,7 +250,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const sharedConfigPath = yield* ClaudeResetCredits.claudeAccountConfigPath(
       processEnv.CLAUDE_CONFIG_DIR?.trim() ? sharedHome : undefined,
     );
-    // Runs before each Claude process too, so servers added in a terminal reach every account.
+    // Refresh before ordinary turns so servers added in a terminal reach every account.
     const copyMcpServers =
       accountHome === undefined
         ? Effect.void
@@ -301,14 +299,18 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     });
     const loginHome = loginHomes.activeHome;
     const baseConfigPath = yield* ClaudeResetCredits.claudeAccountConfigPath(configuredHome);
-    const prepareLoginHome = (home: string) =>
+    const materializeLoginHome = (home: string) =>
       materializeClaudeAccountHome({ sharedHome: bindingHome, accountHome: home }).pipe(
-        Effect.andThen(
-          shareClaudeMcpServers({ sharedConfigPath: baseConfigPath, accountHome: home }),
-        ),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       );
+    const copyLoginMcpServers = (home: string) =>
+      shareClaudeMcpServers({ sharedConfigPath: baseConfigPath, accountHome: home }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+    const prepareLoginHome = (home: string) =>
+      materializeLoginHome(home).pipe(Effect.andThen(copyLoginMcpServers(home)));
     if (loginHome) yield* prepareLoginHome(loginHome);
     const effectiveConfig = {
       ...config,
@@ -371,14 +373,17 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );
+    const canLogout =
+      (loginHome !== undefined || accountHome !== undefined) && config.billingKind !== "payPerUse";
     const auth = yield* makeClaudeAuth({
       instanceId,
+      billingKind: config.billingKind,
       binaryPath: effectiveConfig.binaryPath,
       cwd: stateDir,
       environment: claudeEnvironment,
       configDir: bindingKey,
       prepare: loginHome ? prepareLoginHome(loginHome) : prepareAccountHome,
-      canLogout: loginHome !== undefined || accountHome !== undefined,
+      canLogout,
       stageLogin: (id, instances) =>
         loginHomes.stage(id, instances).pipe(Effect.tap(({ home }) => prepareLoginHome(home))),
       saveToken: (token) =>
@@ -485,13 +490,18 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       accentColor,
       continuationGroupKey,
     });
-    const stampIdentity: typeof stampBaseIdentity = (draft) =>
-      stampBaseIdentity({
+    const stampIdentity: typeof stampBaseIdentity = (draft) => ({
+      ...stampBaseIdentity({
         ...draft,
         setup: { canInstall: false, ...draft.setup, canAuthenticate: auth.canAuthenticate },
         // The first Claude provider uses the Claude CLI's own login, which other apps share.
-        auth: { ...draft.auth, canLogout: loginHome !== undefined || accountHome !== undefined },
-      });
+        auth: {
+          ...draft.auth,
+          canLogout,
+        },
+      }),
+      billingKind: config.billingKind,
+    });
 
     const scopedLimitNames = yield* makeClaudeScopedLimitNames;
     const authenticationFailure = yield* makeClaudeAuthenticationFailure(readLoginExpiry);
@@ -532,8 +542,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         onAuthenticated: authenticationFailure.clear.pipe(
           Effect.flatMap((hadFailure) => (hadFailure ? republishAuth : Effect.void)),
         ),
-        prepareHome: copyMcpServers.pipe(
-          Effect.andThen(loginHome ? prepareLoginHome(loginHome) : Effect.void),
+        prepareHome: loginHome ? materializeLoginHome(loginHome) : Effect.void,
+        prepareMcp: copyMcpServers.pipe(
+          Effect.andThen(loginHome ? copyLoginMcpServers(loginHome) : Effect.void),
           Effect.andThen(ensureMcpSignInsFresh),
         ),
       },

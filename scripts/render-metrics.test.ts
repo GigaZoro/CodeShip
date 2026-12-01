@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  checkBudget,
   nondeterministic,
   parseRenderMetricsArguments,
   renderComparison,
@@ -55,6 +56,67 @@ describe("nondeterministic", () => {
         { mount: stable, type: { commits: 1, renders: 5, components: { Editor: 5 } } },
       ]),
     ).toEqual(["type"]);
+  });
+
+  it("does not compare scenarios whose commits depend on frame timing", () => {
+    expect(
+      nondeterministic([
+        { switch: { commits: null, renders: 1063, components: { Tooltip: 64 } } },
+        { switch: { commits: null, renders: 1087, components: { Tooltip: 66 } } },
+      ]),
+    ).toEqual([]);
+  });
+
+  it("ignores long tasks, which vary with the machine", () => {
+    const counts = { commits: 2, renders: 10, components: { Row: 10 } };
+    expect(
+      nondeterministic([
+        { stream: { ...counts, longTasks: { count: 1, totalMs: 80, maxMs: 80 } } },
+        { stream: { ...counts, longTasks: { count: 3, totalMs: 260, maxMs: 120 } } },
+      ]),
+    ).toEqual([]);
+  });
+});
+
+describe("checkBudget", () => {
+  const report = (commits: number | null, totalMs?: number) => ({
+    commits,
+    renders: 10,
+    components: { Row: 10 },
+    ...(totalMs === undefined ? {} : { longTasks: { count: 1, totalMs, maxMs: totalMs } }),
+  });
+
+  it("fails a scenario whose commits grew more than 15% over the baseline", () => {
+    expect(checkBudget({ stream: report(100) }, { stream: report(116) }).failures).toEqual([
+      "stream: 116 commits, over the budget of 115 (baseline 100, plus 15% or 2, whichever is more)",
+    ]);
+  });
+
+  it("passes growth within 15% or 2 commits, fewer commits and uncounted scenarios", () => {
+    expect(
+      checkBudget(
+        { stream: report(100), mount: report(20), switch: report(null), open: report(7) },
+        { stream: report(115), mount: report(10), switch: report(null), open: report(9) },
+      ),
+    ).toEqual({ failures: [], warnings: [] });
+  });
+
+  it("fails a scenario that lost its run or has no baseline yet", () => {
+    expect(checkBudget({ stream: report(10) }, { mount: report(10) }).failures).toEqual([
+      "stream: no report from this run",
+      "mount: no baseline; refresh it with `node scripts/render-metrics.ts run --out apps/web/test/render-baseline.json`",
+    ]);
+  });
+
+  it("only warns when long tasks grow, since runners are noisy", () => {
+    expect(checkBudget({ stream: report(10, 100) }, { stream: report(10, 400) })).toEqual({
+      failures: [],
+      warnings: ["stream: long tasks took 400ms, baseline 100ms"],
+    });
+  });
+
+  it("ignores a long-task growth under 100ms, which one slow task on a runner causes", () => {
+    expect(checkBudget({ stream: report(10, 0) }, { stream: report(10, 60) }).warnings).toEqual([]);
   });
 });
 

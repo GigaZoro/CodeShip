@@ -4,7 +4,6 @@ import {
   CheckpointScopeId,
   CommandId,
   NodeId,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -12,8 +11,9 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
-  VcsProcessExitError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -122,11 +122,15 @@ function layerExecutorFor(input: {
         otherWorkingThreads: () => Effect.succeed([]),
         releaseUnlessBusy: () => Effect.succeed(true),
         releaseIfSilent: () => Effect.die("unused releaseIfSilent"),
+        prepareDetachForUpdate: () => Effect.die("unused prepareDetachForUpdate"),
       }),
     ),
     Layer.succeed(
       ProviderTurnStartService.ProviderTurnStartServiceV2,
       ProviderTurnStartService.ProviderTurnStartServiceV2.of({
+        adopt: (request) => record(`adopt:${request.runId}`),
+        releaseAdoptedOutput: () => Effect.die("unused releaseAdoptedOutput"),
+        abandonAdoption: () => Effect.die("unused abandonAdoption"),
         failUnstartedRun: (request) => record(`fail-unstarted:${request.runId}`),
         start:
           input.start ??
@@ -277,8 +281,19 @@ it.effect.each([
     failure: rollbackFailure(readOnlyUnsupported),
     message: readOnlyUnsupported.message,
   },
-])("reports a rollback blocked by $name only after the last attempt", ({ failure, message }) =>
+  {
+    name: "a checkout awaiting recovery",
+    failure: new CheckpointRollbackService.CheckpointRollbackExecutionError({
+      reason: "worktree-recovery-required",
+      threadId,
+      providerThreadId,
+      checkpointId: rollbackCheckpointId,
+    }),
+    immediate: true,
+  },
+])("reports a rollback blocked by $name", (scenario) =>
   Effect.gen(function* () {
+    const { failure, message = failure.message, immediate = false } = scenario;
     const now = yield* DateTime.now;
     const failures = yield* Ref.make<ReadonlyArray<string>>([]);
     const layer = layerExecutorFor({
@@ -303,6 +318,10 @@ it.effect.each([
           restoreFiles: true,
         },
       };
+      if (immediate) {
+        yield* executor.execute(rollback, { willRetry: true });
+        return;
+      }
       yield* Effect.flip(executor.execute(rollback, { willRetry: true }));
       assert.deepEqual(yield* Ref.get(failures), []);
       yield* Effect.flip(executor.execute(rollback, { willRetry: false }));

@@ -1,17 +1,30 @@
 import { msg, t } from "~/i18n";
 import { BUILT_IN_THEMES } from "@t3tools/shared/themePalettes";
-import { MonitorIcon, MoonIcon, PaletteIcon, SunIcon } from "lucide-react";
+import {
+  MonitorIcon,
+  MoonIcon,
+  PaletteIcon,
+  SlidersHorizontalIcon,
+  SunIcon,
+  SunMoonIcon,
+} from "lucide-react";
 
 import { useCustomThemes } from "../hooks/useCustomThemes";
 import { useEnvironmentThemeDefinitions } from "../hooks/useEnvironmentTheme";
+import { useClientSettings } from "../hooks/useSettings";
 import { useTheme } from "../hooks/useTheme";
-import { getThemeDefinition } from "../themePalette";
+import { getThemeDefinition, standardThemeForMode } from "../themePalette";
 import {
   ADDON_ICON_CLASS,
   ITEM_ICON_CLASS,
   type CommandPaletteActionItem,
   type CommandPaletteSubmenuItem,
 } from "./CommandPalette.logic";
+import {
+  applyCalmPresetWithToast,
+  planCalmPreset,
+  selectCalmPresetSettings,
+} from "./settings/calmPreset";
 import { toggleThemeEditorForTheme } from "./settings/themeEditorStore";
 import {
   STANDARD_THEME_CARDS,
@@ -24,6 +37,7 @@ const APPEARANCE_OPTIONS = [
   { mode: "system", label: msg("System"), icon: MonitorIcon },
   { mode: "light", label: msg("Light"), icon: SunIcon },
   { mode: "dark", label: msg("Dark"), icon: MoonIcon },
+  { mode: "scheduled", label: msg("Day and night"), icon: SunMoonIcon },
 ] as const;
 
 export function notifyThemeSaveFailure(): void {
@@ -107,7 +121,7 @@ export function useCommandPaletteThemeItems() {
             const saved =
               previews.length === 1 && id !== null
                 ? setThemeHalf(previews[0]!.mode, id)
-                : setTheme(id ?? appearanceMode);
+                : setTheme(id ?? standardThemeForMode(appearanceMode));
             if (!saved) notifyThemeSaveFailure();
           },
         })),
@@ -118,7 +132,17 @@ export function useCommandPaletteThemeItems() {
   const changeAppearanceItem: CommandPaletteSubmenuItem = {
     kind: "submenu",
     value: "action:change-appearance",
-    searchTerms: ["change appearance", "light", "dark", "system", "mode", "toggle"],
+    searchTerms: [
+      "change appearance",
+      "light",
+      "dark",
+      "system",
+      "mode",
+      "toggle",
+      "schedule",
+      "day",
+      "night",
+    ],
     title: t("Change appearance"),
     icon: <MonitorIcon className={ITEM_ICON_CLASS} />,
     addonIcon: <MonitorIcon className={ADDON_ICON_CLASS} />,
@@ -161,5 +185,35 @@ export function useCommandPaletteThemeItems() {
     },
   };
 
-  return { changeThemeItem, changeAppearanceItem, themeEditorItem };
+  const calmSettings = useClientSettings(selectCalmPresetSettings);
+  const calmPlan = planCalmPreset(calmSettings);
+  const calmPresetItem: CommandPaletteActionItem = {
+    kind: "action",
+    value: "action:apply-calm-preset",
+    searchTerms: [
+      "calm",
+      "preset",
+      "quiet",
+      "appearance",
+      "compact",
+      "density",
+      "essentials",
+      "thread details",
+      "fold",
+      "status colors",
+    ],
+    title: t("Apply Calm preset"),
+    description: calmPlan.isActive
+      ? t("Already active")
+      : t("Compact spacing, Essentials details, fold older turns, calm status colors"),
+    icon: <SlidersHorizontalIcon className={ITEM_ICON_CLASS} />,
+    titleTrailingContent: calmPlan.isActive ? (
+      <span className="text-xs text-muted-foreground/70">{t("Current")}</span>
+    ) : undefined,
+    run: async () => {
+      applyCalmPresetWithToast();
+    },
+  };
+
+  return { changeThemeItem, changeAppearanceItem, calmPresetItem, themeEditorItem };
 }

@@ -38,6 +38,13 @@ do; reply there when you are done. When the description also has a line `Chat: <
 T3.CodeShip thread link, the step shows **Open chat**, which opens the chat that set it Waiting.
 That works when the app is connected to the machine the chat runs on.
 
+Agents also add a line `Class: <key> · Reason: <why> · Probe: <check> · Blocked by: AB#<id>`. The
+class names the root cause; the reason says why a person is needed (money, bot check, legal,
+hardware or break-glass); the probe is the check that closes the step once it passes; and the
+work item fixes the cause. Two or more steps of one class, from any machine, show as one item under
+**Same cause**, counted once, with the reason, how many steps on which machines, and the blocking
+work item. Open it to see and decide each step.
+
 Each machine also adds the sign-ins it notices itself, with or without a ThreadPage token: an
 enabled provider account that is signed out, a Claude login that ends within 7 days or already
 ended, a Codex account that [ChatGPT's app limit](./providers-codex.md#chatgpts-app-limit) stopped
@@ -71,7 +78,11 @@ start instead of opening a second chat; once a chat has started, choosing again 
 
 To fill the list, create a token in ThreadPage under **Settings → Connections → Connect an
 automation → Script or API**, with **Read only** access to the Machine inbox folder or all threads.
-Save it in **Settings → Threads → ThreadPage** on one machine. A
+Save it in **Settings → Threads → ThreadPage** on one machine, typed in or as a
+[1Password reference](background-service.md#use-1password-for-provider-variables). With a
+reference, a token you rotate in 1Password is used the next time ThreadPage refuses the old one;
+while ThreadPage keeps refusing it, the server reads 1Password again at most once a minute, then
+less often, up to once an hour. A
 [scheduled task's check](project-settings.md#read-and-write-threadpage-from-a-check) on a machine
 uses that machine's token, so save one wherever such checks run, with **Can add notes** access if a
 check adds notes, or **Can edit and organize** if it changes a thread's description or status. The token stays on its machine and is never sent to apps or checks, and every app

@@ -62,13 +62,32 @@ each opening on click: first the ones that need you, longest wait first, then ru
 latest started first, and the threads you last sent to. Recent threads follow the
 sidebar's project and machine scope. The list goes away once you start typing.
 
+## Background notices
+
+On web and desktop, notices that need nothing from you, such as a slow request, a machine that
+answered again or a clone in progress, go to **Background notices** at the top of the sidebar
+instead of popping up. A dot on its button marks notices you have not opened yet, and those
+notices read **New** in the list. Ongoing notices stay at the top; **Clear resolved** hides the
+rest. A clone that stalls, finishes or fails still shows as a pop-up, and so does anything you can
+act on or undo.
+
+The same message from the same place within a minute updates the open pop-up with a count
+instead of stacking another one. **Settings > Diagnostics > Recent notices** lists which parts of
+the app raised the last 200 notices in this window, how many you clicked or closed yourself, and
+how many timed out.
+
 ## See what needs you
 
 Threads waiting on you sit together under **Needs you** on web and desktop, in a box at the
 bottom of the thread's **Details** column: an approval, an answer to a question, a subagent's
 request, a guest's message, or a run that failed or hit a usage limit in a thread you started.
-Failed runs in threads an agent started, scheduled task runs included, are left to agents: they
-show Failed in the thread list but don't wait in Needs you. The longest wait comes
+A working thread whose agent has sent nothing for 10 minutes reads **Stalled**, in its row, the
+thread's activity line and its **Details** status, with the time since its last event; a thread
+you started that stalls also waits in Needs you. A tool that reports progress, such as a long
+build, keeps it from stalling, and the next event clears it. Change the limit, or turn it off,
+in **Settings → Threads → Mark stalled threads**. Failed and stalled runs in threads an agent
+started, scheduled task runs included, are left to agents: they show in the thread list but don't
+wait in Needs you. The longest wait comes
 first, and each row shows how long it has waited and what the thread asks. Approve or decline an
 approval, pick an answer to a question that offers choices, or settle a failed run, right in the
 box; select a row to open its thread. When the chat is too narrow for the Details column, on pages
@@ -113,12 +132,12 @@ The count also shows on the **Threads** icon in the side rail, the desktop dock 
 and the mobile app icon. On web and desktop the window or tab title starts with it, like
 `(3) Fix login - T3.CodeShip`, and drops it at zero, whatever your notification settings.
 
-On web and desktop, other rail icons carry a count too: **Pull requests** (open pull requests with
-failing checks, conflicts or requested changes), **Scheduled tasks** (latest run failed),
-**Extensions** (MCP servers that failed or need sign-in when last checked), **Manual steps** (steps
-waiting on you, highlighted when one is a money decision, or a red dot when ThreadPage cannot be
-read) and **Settings** (installed providers with an error or signed out). Hover an icon to see what
-its number means.
+On web and desktop the rail's **Threads** count also includes money decisions waiting in
+**Manual steps**. Failures share one **Problems** icon, which appears at the bottom of the rail only
+while something has failed: installed providers with an error or signed out, MCP servers that failed
+or need sign-in when last checked, open pull requests with failing checks or conflicts, scheduled
+tasks whose latest run failed, and Manual steps when ThreadPage cannot be read. Its count is the
+total; click it to see each failure and open the page that fixes it.
 
 ## Choose where scheduled tasks show
 
@@ -141,9 +160,11 @@ Change a task's choice with **Show in** in its menu on the **Scheduled tasks** p
 **Show all in** at the top of the **Scheduled tasks** page moves every task shown there at once.
 The choice is saved on the environment, so every device connected to it shows the same place.
 
-CodeShip automatically settles chats started by a scheduled task after a successful run with no
-pending work. To keep those chats in the active list after completion, turn off **Auto-settle
-completed scheduled threads** under **Settings → Threads → Auto-settle**.
+CodeShip automatically settles chats that a scheduled task or another chat's agent started, once
+the run succeeds and nothing is pending: no queued work, failed restore, upcoming scheduled run in
+that chat, or chat it launched that is still in your active list. A chat you write
+in becomes yours and stays in the active list. To keep all of these chats after completion, turn
+off **Auto-settle finished threads an agent started** under **Settings → Threads → Auto-settle**.
 
 The **Scheduled tasks** page lists tasks from every environment this app is connected to, and
 each task shows its machine and project. Machines your computer links to (see
@@ -259,7 +280,7 @@ files directly; see [Attach files](./composer.md#attach-files).
 On web and desktop, pinning or unpinning a thread keeps the sidebar at your current
 scroll position instead of following the thread to its new place in the list.
 
-Pinning does not prevent automatic settlement. Settling a thread removes its pin.
+Automatic settlement skips pinned threads. Settling a thread by hand removes its pin.
 
 On web and desktop, drag a thread between sections to change its state. Drag a thread up into
 the pinned section to pin it at the spot you drop it; drag a pinned thread down into the active
@@ -316,13 +337,51 @@ rename a thread, regenerate its title, or link and unlink a pull request. These 
 appear on web, desktop, and mobile without requiring the originating browser to remain
 open.
 
+### See a chat's running children
+
+When chats a chat started, launched, forked or delegated still work, its row shows
+**↳ N running** on web, desktop and mobile, even after its own run has ended. On web and desktop,
+hover the row to see those chats by title, or click **↳ N running** to pick one and open it. Chats
+the parent is waiting on count under **Waiting on N** instead, so each child is counted once. Only
+direct children count, and a machine you cannot reach right now adds none.
+
+Settling or archiving a chat whose children still run asks first, with their count and titles:
+stop them and go on, keep them running and go on, or cancel. If a child cannot be stopped, the
+chat stays where it is. Selecting several chats asks once for all of them. An agent that settles
+or archives such a chat goes ahead and is told which children keep running.
+
+### Go back to a chat's parent
+
+A chat another chat started, launched, forked or delegated shows **from <parent>** in its row's
+hover card, and search results add **↳ <parent>** after its title. To open the parent, choose
+**Go to parent chat** from the thread menu, the row's context menu or the command palette, or press
+`mod+alt+p` on web and desktop. On iOS and Android, use the parent button in the chat's header or
+the row's long-press menu.
+
+### Nest child chats
+
+Turn on **Settings → General → Nest child chats**, or run **Nest child chats** from the command
+palette, to list forks and launched chats under the chat they came from. On mobile the switch is in
+**Settings → General → Child chats**. A parent starts folded and shows how many chats came straight
+from it; click its chevron, or press Right and Left on the focused row, to unfold and fold it. A
+folded parent still shows the open chat under it, and a child keeps its place under its parent when
+you reorder the list. Rows nest at most two levels deep. A child nests only when its parent is listed
+in the same section or folder, so a pinned child, or one in another folder, stays where it is.
+Unfolded parents stay unfolded until you reload. Mobile nests the same way; tap the count to unfold.
+
+To see one chat's family alone, its first chat and every chat that came from it, choose **Show only
+this chat's family** from the row's context menu or the command palette on web and desktop. A
+**Family of <title>** strip at the top of the list shows it, and **Show all chats** on the strip
+clears it.
+
 ### Fold working threads (beta)
 
 Threads that are working or waiting on work they will resume from move into a collapsed
 **Working** section below the active list.
 That includes subagents, watched pull requests, and background commands or monitors the agent
 says it is waiting on. A dev server or other process an agent leaves running does not keep a thread
-there. A thread returns to the top of the active list when it finishes or fails, and moves to
+there. To see what a waiting thread still waits on without opening it, hover it on web and desktop,
+or long-press it and choose **Show running work** on iOS and Android. A thread returns to the top of the active list when it finishes or fails, and moves to
 **Needs you** when it needs an approval or answer. The Working section lists the thread you last sent work to first. Pinned threads stay in
 the pinned section.
 
@@ -448,6 +507,12 @@ it reported, dimmed, for example **Offline · Working**. That status cannot chan
 is back, so the time stops counting and Settle and Snooze wait too; hover a thread to see when the
 machine was last seen.
 
+When one cause holds two or more threads at once (a machine offline, a provider that is down, or a
+usage limit that stopped several threads until the same reset), the bottom of the web and desktop
+sidebar shows it once, for example **VPS offline · 7 threads waiting**, and the thread's notice and
+pop-up say the same instead of one per thread. Click it to open Machines, Usage or Providers. It
+goes away by itself when the cause clears, and **Background notices** notes **Recovered**.
+
 With more than one machine, the bottom of the web and desktop sidebar lists them by initial. Click
 it to see each machine's connection, when it was last seen, how many threads are working or need
 you, its tightest usage limit, and **Reconnect**. On mobile, the title at the top names a machine
@@ -536,6 +601,12 @@ A subagent, including a chat an agent hands a task to with `delegate_task`, sett
 its parent has its result, even with these rules turned off. One whose task failed or was
 interrupted, or that is waiting, queued, working again or still running background work, stays
 active. A settled subagent its parent picks up again returns to the active list.
+
+A settled thread says why it settled: by you, by its agent, after no activity, when its pull
+request closed, after handing back its result, or when its agent-started work finished. On web and
+desktop the reason shows in its hover card and in the thread's status line; on mobile, at the top
+of its long-press menu and in thread details. A settled thread that finished work you have not
+opened keeps its unread dot.
 
 To keep one thread out of the settled shelf no matter how long it sits idle, open its menu,
 choose **Auto-settle behavior**, and pick **Disabled**. The current option is checked. Pick
@@ -686,64 +757,79 @@ restart. It sends the message again when the agent did no work, and asks it to c
 otherwise. By hand, press **Resume** in an empty composer when the agent had started working,
 or send the message again when it had not.
 
-**Auto** picks the model and the account for you. Set it up in **Settings →
-Providers & models → Models** on web or desktop: pick a primary provider under **Auto mode**, and
-choose the coordinator model and effort for each provider. The list offers the models of every
-account of that provider that can run on this machine. Auto uses these choices as the ceiling for the
-coordinator, starting light requests (short lookups, utility slash commands, and tiny mechanical edits) on a faster model at low effort and tuning effort per turn without downgrading a thread's model once it upgrades. Then pick **Auto** at the top of the model picker, or turn on **Auto** under
-the default model in settings for new threads. A scheduled task's model can be Auto
-too, and an agent you ask to start a thread in Auto, or `t3 thread start --auto`,
-starts it there. A new thread starts on the first account in the primary provider's account
-order that can run in its project and has its coordinator model. With account switching enabled in **Settings → Threads**, a new Auto thread avoids soft-draining accounts and starts on the healthy
-signed-in account with the most remaining quota headroom (preferring accounts with a live usage
-reading over unread ones, and breaking ties by soonest weekly reset and then the saved account
-order), or, when none has room, on the signed-in one whose limit ends
-first, and switches accounts at usage limits. Once started, an Auto thread stays on its current
-account to preserve prompt caches unless it hits a hard limit, would spend prepaid credits, or
-needs an MCP sign-in. A scheduled task on Auto avoids soft-draining accounts and starts its new
-thread on the healthy account whose weekly limit resets soonest (breaking ties by remaining
-headroom and then the saved account order), so usage that would reset unused
-is spent first. A thread whose account signed out moves the
-same way on its next message. The turn a
-finished background command starts stays on the account that ran the command,
-because only that session has its result; if that account is out of usage, the
-thread moves on at that limit as described above. A thread that
-already ran stays with its provider and runs that provider's coordinator. Changing
-a coordinator model moves Auto threads to it on their next message. Picking a model
-in the picker turns Auto off for that thread.
+Choose **Auto** in the model picker to let the machine running a new thread choose its
+provider, account, model and effort. You can also choose Auto as the default for new
+threads, for a scheduled task or for a delegated role. An agent can start a thread in
+Auto, as can `t3 thread start --auto`.
 
-On Claude and Codex, the coordinator does small requests itself. For larger requests,
-it sees usable models from both providers and chooses the best model for each task,
-using cheaper capable models for straightforward work. It uses subscription accounts enabled for the project, skipping
-accounts at their usage limit, including exhausted usage windows even before a turn
-fails. A limit on one model family excludes only that family. Each model uses the first
-account in failover order that can run it; native subagents use the coordinator's
-own account. The short model list points the agent to the full catalog when needed.
-For non-trivial code changes, the coordinator reviews the diff itself and requests an independent
-review in a fresh chat (skipping independent review only for trivial, low-risk edits such as typos, docs, or comments; never auth, data, money, or concurrency changes). Each review uses its provider's Auto model and effort from Settings,
-with the options that model still offers. The independent review runs on the other provider
-while one of its accounts can run that provider's Auto model, and on the coordinator's own
-provider when none can, or when the other's reviewer fails to start. When no account can run a
-reviewer, the coordinator's own review is the only one, and its report says so.
-When the other provider cannot run, it delegates routine work to cheaper models of
-its own provider.
+On machines with quota-aware Auto enabled, there is no primary provider to configure.
+Auto checks which accounts can run the request in this project. For Antigravity, Claude
+and Codex, its default coordinator profiles are Neon, Opus and Astra at xhigh when the
+account supports them. Other providers can participate with an eligible model from their
+own catalog. Naming a model or effort keeps that requirement.
+
+Auto keeps room for required workflow participants, then prefers allowance the work can
+use before it resets. When it can estimate how much comparable work each provider can
+handle, it balances new starts across them. With too little quota data it rotates through
+eligible providers. The conversation shows the chosen model and the reason for the choice.
+When a reset affected the decision, it also shows the reset time. The thread keeps its
+provider for follow-ups. Pick a specific model to pin it.
+
+For work across providers, the coordinator can delegate to eligible peers. Independent
+review prefers a different provider when the workflow allows. A workflow that names
+particular providers keeps those requirements. Native subagents use the coordinator's
+own account.
+
+On machines using the earlier Auto mode, configure the primary provider and each
+provider's coordinator model and effort under **Settings → Providers & models → Models
+→ Auto mode**. The list offers the models of every account of that provider that can run
+on this machine. Auto uses these choices as the ceiling for the coordinator, starting
+light requests (short lookups, utility slash commands, and tiny mechanical edits) on a
+faster model at low effort and tuning effort per turn without downgrading a thread's
+model once it upgrades. A new thread starts on the first account in the primary
+provider's account order that can run in its project and has its coordinator model. With
+account switching enabled in **Settings → Threads**, a new Auto thread avoids
+soft-draining accounts and starts on the healthy signed-in account with the most
+remaining quota headroom (preferring accounts with a live usage reading over unread ones,
+and breaking ties by soonest weekly reset and then the saved account order), or, when
+none has room, on the signed-in one whose limit ends first, and switches accounts at
+usage limits. Once started, an Auto thread stays on its current account to preserve
+prompt caches unless it hits a hard limit, would spend prepaid credits, or needs an MCP
+sign-in. A Claude thread with [saved thinking](./providers-claude.md#usage-limits) does not
+move for an MCP sign-in or a higher account in your order while its account has plan usage
+left. A scheduled task on Auto avoids soft-draining accounts and starts its new thread
+on the healthy account whose weekly limit resets soonest (breaking ties by remaining
+headroom and then the saved account order), so usage that would reset unused is spent
+first. A thread whose account signed out moves the same way on its next message. The turn
+a finished background command starts stays on the account that ran the command, because
+only that session has its result; if that account is out of usage, the thread moves on at
+that limit as described above. A thread that already ran stays with its provider and runs
+that provider's coordinator. Changing a coordinator model moves Auto threads to it on
+their next message. Picking a model in the picker turns Auto off for that thread.
+
+On Claude and Codex in earlier Auto mode, the coordinator does small requests itself. For
+larger requests, it sees usable models from both providers and chooses the best model for
+each task, using cheaper capable models for straightforward work. It uses subscription
+accounts enabled for the project, skipping accounts at their usage limit, including
+exhausted usage windows even before a turn fails. A limit on one model family excludes
+only that family. Each model uses the first account in failover order that can run it;
+native subagents use the coordinator's own account. The short model list points the agent
+to the full catalog when needed. For non-trivial code changes, the coordinator reviews
+the diff itself and requests an independent review in a fresh chat (skipping independent
+review only for trivial, low-risk edits such as typos, docs, or comments; never auth,
+data, money, or concurrency changes). Each review uses its provider's Auto model and
+effort from Settings, with the options that model still offers. The independent review
+runs on the other provider while one of its accounts can run that provider's Auto model,
+and on the coordinator's own provider when none can, or when the other's reviewer fails
+to start. When no account can run a reviewer, the coordinator's own review is the only
+one, and its report says so. When the other provider cannot run, it delegates routine
+work to cheaper models of its own provider.
 
 To run delegated work on other models, set **Delegated tasks** in **Settings →
 Providers & models → Models** on web or desktop. Each role, such as implementation or review, can
 have its own model, including Auto. When an agent hands off a task
-without naming a model, the task runs on the model set for its role; unset roles
-use the thread's model.
-
-**Final review** has other models check what a request changed. Add reviewers
-under **Final review** in **Settings → Providers & models → Models** on web or desktop, and turn on
-**Review new threads** to review every thread. Turn it on or off for one thread
-from the thread's menu on web and desktop, or its settings sheet on mobile. After
-a request you send changes files, the thread's agent starts one read-only review
-task per reviewer, then checks their findings and fixes the ones that hold up.
-Those fixes are not reviewed again. **Review instructions** are added to every
-reviewer's brief. Reviews use turns on the reviewers' accounts. A reviewer set to
-Auto runs where Auto mode starts a new chat, and on its saved model while Auto mode
-is off.
+without naming a provider or model, the destination uses the role’s configured model when it can run there. An explicit
+effort applies when the destination model supports it. A linked host must support role-based selection to accept a role-only request, and must be able to check an explicitly requested effort. Unset roles follow the thread’s model or Auto setting.
 
 On web and desktop, use **Agents** to follow work delegated to subagents.
 On mobile, open a subagent from its conversation card or **Agents**. On iOS
@@ -787,6 +873,12 @@ account in **Settings → Browser & devices → Browser profiles** and sign in t
 Claude there. Then pair each assistant with its profile under **Web assistants**
 on the same page. Duet opens at claude.ai, where Anthropic hosts it.
 
+The Details column is closed until you open it with **Details** in the chat header; that choice
+holds for every thread. While it is closed, the header shows the thread in one line: the machine,
+the branch, how much changed and the pull request, plus failing checks and the context window once
+it passes 75%. Select that line to open the details over the chat; Esc closes them. A new thread
+keeps its column open to choose where it runs.
+
 The thread details card shows what is going on rather than a set of buttons. At the top, once a
 thread has started, a summary names the machine, the branch and its pull request, and how much
 changed; select it to show the workspace and Git controls, and again to fold them. They are folded
@@ -794,13 +886,13 @@ whenever you open a thread. **Agent status** shows whether the agent is working,
 (its own request or a subagent's approval), waiting on another thread or a background task,
 stopped, reverted or idle, how long the run has taken, the model
 it uses, and what it is doing now, with the full command it runs. Below it
-sit the context window, usage limits, the agent's to-do list for the turn it is on, lineage and side
-chats, **Your prompts**, and **Machine load**: CPU, memory and disk of the machine the chat runs
-on. **Your prompts** lists the messages you sent, as far back as the conversation has loaded; the
+sit the context window, the agent's to-do list for the turn it is on, and lineage. Usage limits,
+side chats, **Your prompts**, **Machine load** (CPU, memory and disk of the machine the chat runs
+on), servers, automations, editor and script buttons are there to turn on. **Your prompts** lists the messages you sent, as far back as the conversation has loaded; the
 one on screen is marked, and selecting one scrolls back to it. A new thread shows only the controls
 for choosing where it runs: the environment and the branch.
 
-**Git actions** and **Ask the agent** are off by default. **Ask the agent** sends a common request
+**Ask the agent** sends a common request
 as your message: commit and open a pull request, run the tests, or review the changes. Add your own
 requests, and set their order, in **Settings → Chat & diffs → Ask the agent**; the command palette
 lists them all as **Ask the agent** items for the open thread. While the agent is working, the
@@ -808,9 +900,12 @@ request waits until it finishes. If you are writing a message, the request is ad
 for you to send.
 
 To choose what the thread details card shows, right-click the card or open
-**Settings → Chat & diffs → Thread details**. Hidden rows keep their keyboard
-shortcuts, such as Open in editor and project scripts. **Reset to default** brings
-back the standard rows.
+**Settings → Chat & diffs → Thread details**. **Essentials** is the standard set, **Review** keeps
+the branch, changes and Git actions, and **Debug** shows everything. The menu lists the workspace and
+Git controls separately: they appear once you select the summary line at the top of the card. The
+other items show whenever they have something to show; a long card scrolls rather than dropping
+items you turned on. Hidden rows keep their keyboard shortcuts, such as Open in editor and project
+scripts.
 
 ## Side chats
 

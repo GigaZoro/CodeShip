@@ -1,6 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Claude names its Keychain item after a synchronous hash of the config folder.
 import * as NodeCrypto from "node:crypto";
 
+import { usageAccountKey } from "@t3tools/provider-core/server/usageLimits";
 import { collectStreamAsString } from "@t3tools/provider-core/server/snapshotProbe";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
@@ -10,7 +11,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import type { ClaudeSettings } from "@t3tools/contracts";
+import type { ClaudeSettings } from "@t3tools/contracts/settings";
 import { claudeOAuthTokenExpiry } from "./claudeOAuthToken.ts";
 
 const KEYCHAIN_SERVICE = "Claude Code-credentials";
@@ -18,11 +19,13 @@ const KEYCHAIN_SERVICE = "Claude Code-credentials";
 const KEYCHAIN_READ_TIMEOUT_MS = 5_000;
 const CREDENTIALS_FILE = ".credentials.json";
 
-/** Only the refresh token's expiry is decoded: the token strings in the same document are never read. */
+/** Decode the saved login metadata without carrying OAuth tokens into the application. */
 const LoginCredentials = Schema.Struct({
   claudeAiOauth: Schema.optional(
     Schema.Struct({
       refreshTokenExpiresAt: Schema.optional(Schema.Number),
+      organizationUuid: Schema.optional(Schema.String),
+      accountUuid: Schema.optional(Schema.String),
     }),
   ),
 });
@@ -41,6 +44,14 @@ export const claudeKeychainService = (claudeConfigDir: string | undefined): stri
     .slice(0, 8);
   return `${KEYCHAIN_SERVICE}-${digest}`;
 };
+
+export function claudeCredentialPayer(document: string) {
+  const oauth = Option.getOrUndefined(decodeLoginCredentials(document))?.claudeAiOauth;
+  return {
+    workspaceId: oauth?.organizationUuid?.trim(),
+    accountKey: usageAccountKey(oauth?.accountUuid),
+  };
+}
 
 /** Parses a saved login document and keeps only when its refresh token stops working. */
 export const parseClaudeLoginExpiry = (document: string): string | undefined => {

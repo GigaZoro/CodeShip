@@ -1,27 +1,34 @@
 // Context tags are runtime singletons; drivers need multiple instances.
 import type {
-  ProviderConsumeResetCreditResult,
   AcpRegistryListSessionsResult,
   AcpRegistryListProvidersResult,
   AcpRegistryOperationError,
   AcpRegistrySetProviderInput,
-  ModelSelection,
+} from "@t3tools/contracts/acpRegistry";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
   ProviderDriverKind,
   ResolvedProviderInstanceEnvironment,
   ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
+import type {
+  ProviderMcpError,
+  ProviderMcpServer,
+  ProviderMcpServerConfig,
+} from "@t3tools/contracts/providerMcp";
+import type {
   ProviderPlugin,
   ProviderPluginAddMarketplaceResult,
   ProviderPluginError,
   ProviderPluginInstallResult,
   ProviderPluginMarketplace,
-  ProviderMcpError,
-  ProviderMcpServer,
-  ProviderMcpServerConfig,
-  ProviderSkillError,
-  ServerProvider,
+} from "@t3tools/contracts/providerPlugins";
+import type { ProviderSkillError } from "@t3tools/contracts/providerSkills";
+import type {
+  ProviderConsumeResetCreditResult,
   ServerProviderResetKind,
-  ServerProviderWorkspaceSnapshot,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider, ServerProviderWorkspaceSnapshot } from "@t3tools/contracts/server";
 import type * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -72,14 +79,19 @@ export interface ProviderInstance {
   readonly snapshot: ManagedServerProvider;
   /** Set by the registry from its driver's `privateAccountHomes`; clients read it on the snapshot. */
   readonly sharesAddedAccounts?: boolean;
+  /** Workspace-funded Auto turns also verify the payer on their active native session. */
   readonly fundingForWorkspace?: (input: {
     readonly cwd: string;
     readonly model: string;
     readonly provider: ServerProvider;
   }) => Effect.Effect<NonNullable<ServerProvider["auth"]["funding"]>>;
+  /** Confirms the active credential itself owns this fingerprint, independently of cached quota telemetry. */
+  readonly confirmCredentialOwner?: (fingerprint: string) => Effect.Effect<boolean>;
   readonly snapshotForCwd?: (
     cwd: string,
   ) => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>;
+  /** A private catalog from a session opened in this cwd, used only for quota-aware admission. */
+  readonly autoCatalogForCwd?: ProviderInstance["snapshotForCwd"];
   readonly refreshModels?: () => Effect.Effect<void, ProviderDriverError>;
   readonly invalidateCaches?: Effect.Effect<void>;
   /**

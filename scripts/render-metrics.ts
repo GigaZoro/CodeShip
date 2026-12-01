@@ -5,16 +5,33 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { nonBlankPath, parseCommandLine, positiveInteger } from "./lib/command-line.ts";
 
+const BASELINE = "apps/web/test/render-baseline.json";
+const TOLERANCE_PERCENT = 15;
+// A small scenario's commits move by one when a follow-up render splits across frames.
+const MIN_SLACK_COMMITS = 2;
+const LONG_TASK_NOISE_MS = 100;
+const RUN_TIMEOUT_MS = 15 * 60_000;
+
 const HELP = `Usage:
   node scripts/render-metrics.ts run [--out <file>] [--runs <n>]
   node scripts/render-metrics.ts compare <before.json> <after.json> [--top <n>]
+  node scripts/render-metrics.ts check [--baseline <file>]
 
 run      Runs the web render scenarios (apps/web/test/renderScenarios.renders.tsx,
          vitest project "renders") on this checkout and writes one JSON object of
-         { scenario: { commits, renders, components } }. With --runs above 1 (default 3)
-         it fails unless every run produced identical counts.
+         { scenario: { commits, renders, components } } from the first run. With --runs
+         above 1 (default 3) it lists scenarios whose counts differ between runs, and
+         fails when a later run's commits leave the first run's check budget. A scenario
+         whose commits are null is not compared, since frame timing moves its renders too.
 compare  Prints a markdown table of commit and render deltas per scenario, plus the
          components whose counts changed most (default top 10).
+check    Runs the scenarios once and fails when a scenario's commits exceed its
+         baseline (default ${BASELINE}) by more than ${TOLERANCE_PERCENT}% and by more
+         than ${MIN_SLACK_COMMITS} commits.
+         Long tasks only warn, and only when they grow by ${TOLERANCE_PERCENT}% and at least
+         ${LONG_TASK_NOISE_MS}ms (so from a zero baseline, at ${LONG_TASK_NOISE_MS}ms): they
+         depend on the machine's load. The app scenarios do not record them.
+         After an intended change, refresh the baseline with \`run --out ${BASELINE}\`.
 
 commits are React commits that rendered at least one component (null where frame
 timing splits them); renders are function and class component renders, counted from the
@@ -28,11 +45,19 @@ Comparing two refs needs both checkouts, since the scenarios run each tree's cod
 A second checkout comes from \`git worktree add ../<name> main\`; copy the harness files
 in if that tree predates them.`;
 
+export interface LongTasks {
+  readonly count: number;
+  readonly totalMs: number;
+  readonly maxMs: number;
+}
+
 export interface ScenarioReport {
   /** null where a scenario's commit count depends on frame timing. */
   readonly commits: number | null;
   readonly renders: number;
   readonly components: Readonly<Record<string, number>>;
+  /** Long tasks in the counted window; null where the browser cannot observe them. */
+  readonly longTasks?: LongTasks | null;
 }
 export type RenderMetrics = Readonly<Record<string, ScenarioReport>>;
 
@@ -45,8 +70,11 @@ export function runOnce(): RenderMetrics {
       cwd: NodePath.join(root, "apps/web"),
       env: { ...process.env, T3CODE_RENDER_REPORT_DIR: directory },
       stdio: ["ignore", "inherit", "inherit"],
+      timeout: RUN_TIMEOUT_MS,
     });
-    if (result.status !== 0) throw new Error(`render scenarios failed (exit ${result.status})`);
+    if (result.status !== 0) {
+      throw new Error(`render scenarios failed (exit ${result.status ?? result.signal})`);
+    }
     const files = NodeFS.readdirSync(directory)
       .filter((file) => file.endsWith(".json"))
       .toSorted();
@@ -61,13 +89,61 @@ export function runOnce(): RenderMetrics {
   }
 }
 
-/** Scenarios whose counts differ between runs, by name. */
+const counts = (report: ScenarioReport | undefined) =>
+  report && JSON.stringify([report.commits, report.renders, report.components]);
+
+/** Scenarios whose counts differ between runs, by name. Frame timings are expected to differ. */
 export function nondeterministic(runs: ReadonlyArray<RenderMetrics>): string[] {
   const [first, ...rest] = runs;
   if (!first) return [];
-  return Object.keys(first).filter((scenario) =>
-    rest.some((run) => JSON.stringify(run[scenario]) !== JSON.stringify(first[scenario])),
+  return Object.keys(first).filter(
+    (scenario) =>
+      first[scenario]?.commits !== null &&
+      rest.some((run) => counts(run[scenario]) !== counts(first[scenario])),
   );
+}
+
+export function checkBudget(baseline: RenderMetrics, current: RenderMetrics) {
+  const failures: string[] = [];
+  const warnings: string[] = [];
+  for (const [scenario, before] of Object.entries(baseline)) {
+    const after = current[scenario];
+    if (!after) {
+      failures.push(`${scenario}: no report from this run`);
+      continue;
+    }
+    if (before.commits !== null && after.commits !== null) {
+      const budget = Math.max(
+        Math.floor((before.commits * (100 + TOLERANCE_PERCENT)) / 100),
+        before.commits + MIN_SLACK_COMMITS,
+      );
+      if (after.commits > budget) {
+        failures.push(
+          `${scenario}: ${after.commits} commits, over the budget of ${budget} (baseline ${before.commits}, plus ${TOLERANCE_PERCENT}% or ${MIN_SLACK_COMMITS}, whichever is more)`,
+        );
+      }
+    }
+    const frames = before.longTasks?.totalMs;
+    const now = after.longTasks?.totalMs;
+    if (
+      frames !== undefined &&
+      now !== undefined &&
+      now > (frames * (100 + TOLERANCE_PERCENT)) / 100 &&
+      now - frames >= LONG_TASK_NOISE_MS
+    ) {
+      warnings.push(
+        `${scenario}: long tasks took ${Math.round(now)}ms, baseline ${Math.round(frames)}ms`,
+      );
+    }
+  }
+  for (const scenario of Object.keys(current)) {
+    if (!(scenario in baseline)) {
+      failures.push(
+        `${scenario}: no baseline; refresh it with \`node scripts/render-metrics.ts run --out ${BASELINE}\``,
+      );
+    }
+  }
+  return { failures, warnings };
 }
 
 const signed = (value: number) => (value > 0 ? `+${value}` : `${value}`);
@@ -137,10 +213,25 @@ export function parseRenderMetricsArguments(argv: ReadonlyArray<string>) {
       } as const;
     }
   }
+  if (command === "check") {
+    const { values } = parseCommandLine({
+      args,
+      options: { baseline: { type: "string" } },
+    });
+    const baseline =
+      values.baseline === undefined
+        ? NodePath.join(root, BASELINE)
+        : nonBlankPath(values.baseline, "--baseline");
+    return { command, baseline } as const;
+  }
   if (command === undefined || ((command === "--help" || command === "-h") && args.length === 0)) {
     return { command: "help" } as const;
   }
   throw new Error(HELP);
+}
+
+function read(path: string): RenderMetrics {
+  return JSON.parse(NodeFS.readFileSync(path, "utf8")) as RenderMetrics;
 }
 
 if (import.meta.main) {
@@ -148,32 +239,41 @@ if (import.meta.main) {
   if (options.command === "run") {
     const { runs, out } = options;
     const results = Array.from({ length: runs }, runOnce);
-    const unstable = nondeterministic(results);
-    if (unstable.length) {
-      for (const scenario of unstable) {
-        const counts = results.map((run) => `${run[scenario]?.commits}/${run[scenario]?.renders}`);
-        console.error(`${scenario} differed between runs (commits/renders): ${counts.join(", ")}`);
-        const first = results[0]?.[scenario]?.components ?? {};
-        for (const [index, run] of results.entries()) {
-          const other = run[scenario]?.components ?? {};
-          const names = [...new Set([...Object.keys(first), ...Object.keys(other)])];
-          const moved = names.filter((name) => first[name] !== other[name]);
-          if (moved.length) {
-            const detail = moved.map((name) => `${name} ${first[name] ?? 0}→${other[name] ?? 0}`);
-            console.error(`  run ${index + 1} vs run 1: ${detail.join(", ")}`);
-          }
+    for (const scenario of nondeterministic(results)) {
+      const counts = results.map((run) => `${run[scenario]?.commits}/${run[scenario]?.renders}`);
+      console.error(`${scenario} differed between runs (commits/renders): ${counts.join(", ")}`);
+      const first = results[0]?.[scenario]?.components ?? {};
+      for (const [index, run] of results.entries()) {
+        const other = run[scenario]?.components ?? {};
+        const names = [...new Set([...Object.keys(first), ...Object.keys(other)])];
+        const moved = names.filter((name) => first[name] !== other[name]);
+        if (moved.length) {
+          const detail = moved.map((name) => `${name} ${first[name] ?? 0}→${other[name] ?? 0}`);
+          console.error(`  run ${index + 1} vs run 1: ${detail.join(", ")}`);
         }
       }
-      process.exitCode = 1;
-    } else {
-      const json = JSON.stringify(results[0], null, 2);
+    }
+    const [first = {}, ...rest] = results;
+    const drift = rest.flatMap((run) => checkBudget(first, run).failures);
+    for (const failure of drift) console.error(`::error::${failure}`);
+    if (drift.length) process.exitCode = 1;
+    else {
+      const json = JSON.stringify(first, null, 2);
       if (out) NodeFS.writeFileSync(out, json + "\n");
       else console.log(json);
-      console.error(`${runs} run(s) produced identical counts.`);
+      console.error(`${runs} run(s) stayed within the check budget.`);
     }
   } else if (options.command === "compare") {
-    const read = (path: string) => JSON.parse(NodeFS.readFileSync(path, "utf8")) as RenderMetrics;
     console.log(renderComparison(read(options.before), read(options.after), options.top));
+  } else if (options.command === "check") {
+    const baseline = read(options.baseline);
+    const current = runOnce();
+    console.log(renderComparison(baseline, current));
+    const { failures, warnings } = checkBudget(baseline, current);
+    for (const warning of warnings) console.error(`::warning::${warning}`);
+    for (const failure of failures) console.error(`::error::${failure}`);
+    if (failures.length) process.exitCode = 1;
+    else console.error("Render budget holds.");
   } else {
     console.log(HELP);
   }

@@ -65,6 +65,7 @@ jobs:
           sparse-checkout: |
             /.env.example
             /docs/release-notes.md
+            /docs/release-notes.d/
             /.github/scripts/fork-release.cjs
             /.github/scripts/git-history.cjs
             /.github/scripts/release-notes.cjs
@@ -142,6 +143,14 @@ jobs:
         uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+
+      # The desktop jobs download this so pnpm skips re-verifying the lockfile, as release.yml's preflight shares it.
+      - name: Upload dependency verification
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dependency-verification
+          path: ${{ runner.temp }}/pnpm-metadata/lockfile-verified.jsonl
 
       - name: Align package versions to release version
         run: node scripts/update-release-package-versions.ts "${{ needs.preflight.outputs.version }}"
@@ -255,6 +264,7 @@ jobs:
           fetch-depth: 0
           sparse-checkout: |
             /docs/release-notes.md
+            /docs/release-notes.d/
             /.github/scripts/fork-release.cjs
             /.github/scripts/git-history.cjs
             /.github/scripts/release-notes.cjs

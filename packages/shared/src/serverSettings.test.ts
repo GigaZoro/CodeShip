@@ -1,18 +1,16 @@
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  type ModelSelection,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ProviderOptionDescriptor,
-  SecretProviderId,
   SecretProviderKind,
   ServerSettings,
   ServerSettingsPatch,
-  UsageLimitSourceId,
-  type ServerProvider,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import * as Duration from "effect/Duration";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
@@ -22,14 +20,18 @@ import { resolveProjectScripts } from "./projectScripts.ts";
 import {
   applyServerSettingsPatch,
   autoModePick,
+  autoModeTarget,
+  canAccountRun,
+  isAutoModePickSelected,
   fallbackTextGenerationModelSelection,
+  firstByRank,
   modelPreferencesMigrationPatch,
   resolveModelPreferences,
   isModelSelectionProviderEnabled,
   parsePersistedServerObservabilitySettings,
+  quotaAwareAutoProfiles,
   resolveAutoModelSelection,
   resolveInheritedDefaultModelSelection,
-  resolveQuotaAwareAutoProfile,
   resolveReviewGuideModelSelection,
   resolveSourceControlWriterModelSelection,
   supportsAccountFailover,
@@ -455,14 +457,12 @@ describe("serverSettings helpers", () => {
     expect(resolveSourceControlWriterModelSelection(writers, [], null)).toEqual(auto);
     expect(resolveReviewGuideModelSelection(writers, [], null)).toEqual(auto);
     const manual = applyServerSettingsPatch(
-      { ...settings, scheduledTaskModelSelection: auto, finalReviewModelSelections: [auto] },
+      { ...settings, scheduledTaskModelSelection: auto },
       {
         scheduledTaskModelSelection: pin,
-        finalReviewModelSelections: [pin],
       },
     );
     expect(manual.scheduledTaskModelSelection).toEqual(pin);
-    expect(manual.finalReviewModelSelections).toEqual([pin]);
   });
 
   it("replaces text generation selection across providers without leaking stale options", () => {
@@ -1016,6 +1016,7 @@ describe("supportsAccountFailover", () => {
     ["codex", true],
     ["claudeAgent", true],
     ["muse", true],
+    ["antigravity", true],
     ["cursor", false],
     ["grok", false],
     ["opencode", false],
@@ -1214,6 +1215,56 @@ describe("Auto mode", () => {
     });
   });
 
+  it("picks Antigravity's ranked native Auto profile when no Antigravity Auto model is saved", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const agId = ProviderInstanceId.make("antigravity_main");
+    const agAccount = {
+      ...account("antigravity_main", antigravity, []),
+      models: [
+        {
+          slug: "claude-opus-5-5",
+          name: "Claude Opus 5.5",
+          aliases: ["antigravity-default"],
+          isDefault: true,
+        },
+        {
+          slug: "gemini-4-neon",
+          name: "Gemini 4 Neon",
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "thinking_level",
+                label: "Thinking",
+                type: "select" as const,
+                options: [
+                  { id: "high", label: "High" },
+                  { id: "xhigh", label: "Extra high" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    expect(
+      autoModePick({
+        settings: {
+          ...settings,
+          autoModeProvider: antigravity,
+          autoModeModels: {},
+          providerInstances: { [agId]: { driver: antigravity, enabled: true } },
+        },
+        accounts: [agAccount],
+        projectId: null,
+      }),
+    ).toEqual({
+      instanceId: agId,
+      model: "gemini-4-neon",
+      options: [{ id: "thinking_level", value: "xhigh" }],
+      autoAccount: true,
+    });
+  });
+
   it("leaves Auto picks as they are while no primary provider is picked", () => {
     const overrides = { autoModeProvider: null };
     const selection = auto("claude_second");
@@ -1221,6 +1272,27 @@ describe("Auto mode", () => {
     expect(
       autoModePick({ settings: { ...settings, ...overrides }, accounts, projectId: null }),
     ).toBeNull();
+  });
+
+  it("offers destination Auto without an account, catalog or configured primary and keeps old picks distinct", () => {
+    const context = {
+      settings: { ...settings, autoModeProvider: null },
+      accounts: [],
+      projectId: null,
+      quotaAwareAuto: true,
+    };
+    const pick = autoModePick(context);
+    expect(pick).toMatchObject({ quotaAwareAuto: true });
+    expect(isAutoModePickSelected(pick, pick)).toBe(true);
+    expect(isAutoModePickSelected(auto("claude_second"), pick)).toBe(false);
+    expect(isAutoModePickSelected(pick, auto("claude_second"))).toBe(false);
+    const selection = auto("missing");
+    expect(autoModeTarget({ ...context, selection, started: false })).toEqual({
+      instanceId: selection.instanceId,
+      model: selection.model,
+      quotaAwareAuto: true,
+    });
+    expect(autoModeTarget({ ...context, selection, started: true })).toBeNull();
   });
 
   it("leaves explicit and quota-aware picks to their own routing paths", () => {
@@ -1261,9 +1333,70 @@ describe("Auto mode", () => {
       applyServerSettingsPatch(next, { autoModeModels: { [codex]: null } }).autoModeModels,
     ).toEqual({ [claude]: { model: "claude-sonnet-5-5" } });
   });
+
+  it("excludes allowBackground: false instances from Auto background picks while keeping them for interactive chats", () => {
+    const reservedSettings: ServerSettings = {
+      ...settings,
+      providerInstances: {
+        ...settings.providerInstances,
+        [ProviderInstanceId.make("claude_first")]: {
+          driver: claude,
+          enabled: true,
+          allowBackground: false,
+        },
+      },
+    };
+    const [second, first, codexAccount] = accounts;
+    const interactive = autoModePick({
+      settings: reservedSettings,
+      accounts,
+      projectId: null,
+    });
+    expect(interactive?.instanceId).toBe(first?.instanceId);
+
+    const background = autoModePick({
+      settings: reservedSettings,
+      accounts,
+      projectId: null,
+      background: true,
+    });
+    expect(background?.instanceId).toBe(second?.instanceId);
+    expect(canAccountRun(first!, reservedSettings, null, { background: true })).toBe(false);
+    expect(canAccountRun(first!, reservedSettings, null)).toBe(true);
+    expect(
+      autoModeTarget({
+        selection: {
+          instanceId: first!.instanceId,
+          model: "claude-opus-5-5",
+          autoAccount: true,
+        },
+        started: true,
+        settings: reservedSettings,
+        accounts: [second!, first!, codexAccount!],
+        projectId: null,
+        background: true,
+      })?.instanceId,
+    ).toBe(second?.instanceId);
+    expect(
+      autoModeTarget({
+        selection: {
+          instanceId: first!.instanceId,
+          model: "claude-opus-5-5",
+          autoAccount: true,
+        },
+        started: true,
+        settings: reservedSettings,
+        accounts: [first!],
+        projectId: null,
+        background: true,
+      }),
+    ).toBeNull();
+  });
 });
 
-describe("resolveQuotaAwareAutoProfile", () => {
+describe("quotaAwareAutoProfiles", () => {
+  const resolveQuotaAwareAutoProfile = (...args: Parameters<typeof quotaAwareAutoProfiles>) =>
+    firstByRank([quotaAwareAutoProfiles(...args)]);
   const model = (slug: string, optionDescriptors?: ReadonlyArray<ProviderOptionDescriptor>) => ({
     slug,
     name: slug,
@@ -1373,6 +1506,43 @@ describe("resolveQuotaAwareAutoProfile", () => {
 
   it("returns no profile for an empty catalog", () => {
     expect(resolveQuotaAwareAutoProfile(account("custom_adapter", []))).toBeNull();
+  });
+
+  it("falls back from Antigravity's Neon to Claude Opus, at xhigh only where offered", () => {
+    const thinking = (values: ReadonlyArray<string>) => [select("thinking_level", values)];
+    const models = [
+      model("gemini-4-neon", thinking(["high", "xhigh"])),
+      model("claude-opus-5-9", thinking(["low", "high", "xhigh"])),
+      model("claude-opus-5-10", thinking(["low", "high"])),
+      { ...model("agy-opus", thinking(["low", "xhigh"])), nativeModelFamily: "claude-5.10-opus" },
+    ];
+    const destination = account("antigravity", models);
+    const noNeon = (slug: string) => slug !== "gemini-4-neon";
+
+    expect(resolveQuotaAwareAutoProfile(destination)?.model).toBe("gemini-4-neon");
+    expect(resolveQuotaAwareAutoProfile(destination, noNeon)).toEqual({
+      instanceId: destination.instanceId,
+      model: "agy-opus",
+      options: [{ id: "thinking_level", value: "xhigh" }],
+    });
+    expect(
+      resolveQuotaAwareAutoProfile(destination, (slug) => noNeon(slug) && slug !== "agy-opus"),
+    ).toEqual({ instanceId: destination.instanceId, model: "claude-opus-5-10" });
+  });
+
+  it("prefers a better profile on a later account over a fallback on an earlier one", () => {
+    const thinking = [select("thinking_level", ["xhigh"])];
+    const opusOnly = account("antigravity", [model("claude-opus-5-5", thinking)]);
+    const withNeon = {
+      ...account("antigravity", [model("gemini-4-neon", thinking)]),
+      instanceId: ProviderInstanceId.make("antigravity_second"),
+    };
+    const ranked = (accounts: ReadonlyArray<typeof opusOnly>) =>
+      firstByRank(accounts.map((entry) => quotaAwareAutoProfiles(entry)))?.instanceId;
+
+    expect(ranked([opusOnly, withNeon])).toBe(withNeon.instanceId);
+    expect(ranked([opusOnly])).toBe(opusOnly.instanceId);
+    expect(ranked([])).toBeUndefined();
   });
 });
 

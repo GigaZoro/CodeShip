@@ -88,6 +88,10 @@ const catalog: MessageCatalog = {
   "(no prompt)": "(без запиту)",
   "{account} is out of usage": "{account}: ліміт вичерпано",
   "{account} is out of usage · resets {time}": "{account}: ліміт вичерпано · оновиться {time}",
+  "{account} is spent first, expires in {duration}":
+    "Першим витрачається {account}, спливає через {duration}",
+  "{account}: {percent}% left": "{account}: залишилося {percent}%",
+  "{account}: remaining credit unknown": "{account}: залишок кредитів невідомий",
   "{account}: reset credits": "{account}: кредити скидання",
   "{accounts} are at their limits, and the first resets {time}. Limited threads continue on {account}.":
     {
@@ -216,7 +220,6 @@ const catalog: MessageCatalog = {
     many: "{count} змінених файлів",
     other: "{count} зміненого файлу",
   },
-  "{count} changes requested": "{count}: запрошено зміни",
   "{count} chats": {
     one: "{count} чат",
     few: "{count} чати",
@@ -252,6 +255,18 @@ const catalog: MessageCatalog = {
     few: "{count} перевірки не пройдені",
     many: "{count} перевірок не пройдено",
     other: "{count} перевірки не пройдено",
+  },
+  "{count} child chats": {
+    one: "{count} дочірній чат",
+    few: "{count} дочірні чати",
+    many: "{count} дочірніх чатів",
+    other: "{count} дочірнього чату",
+  },
+  "{count} child chats running": {
+    one: "{count} дочірній чат працює",
+    few: "{count} дочірні чати працюють",
+    many: "{count} дочірніх чатів працює",
+    other: "{count} дочірнього чату працює",
   },
   "{count} clients": {
     one: "{count} клієнт",
@@ -727,6 +742,12 @@ const catalog: MessageCatalog = {
     many: "{count} людей",
     other: "{count} людини",
   },
+  "{count} problems need attention": {
+    one: "{count} проблема потребує уваги",
+    few: "{count} проблеми потребують уваги",
+    many: "{count} проблем потребують уваги",
+    other: "{count} проблеми потребують уваги",
+  },
   "{count} processes": {
     one: "{count} процес",
     few: "{count} процеси",
@@ -1019,6 +1040,18 @@ const catalog: MessageCatalog = {
     few: "{count} відкладені чати",
     many: "{count} відкладених чатів",
     other: "{count} відкладеного чату",
+  },
+  "{count} stalled": {
+    one: "{count} завис",
+    few: "{count} зависли",
+    many: "{count} зависли",
+    other: "{count} зависли",
+  },
+  "{count} steps": {
+    one: "{count} крок",
+    few: "{count} кроки",
+    many: "{count} кроків",
+    other: "{count} кроку",
   },
   "{count} still need a sign-in": {
     one: "{count} ще потребує входу",
@@ -1358,9 +1391,12 @@ const catalog: MessageCatalog = {
   "{files} · {size}": "{files} · {size}",
   "{filtered} of {total}": "{filtered} з {total}",
   "{first} and {second}": "{first} і {second}",
+  "{foreground} on {background}": "{foreground} на {background}",
   "{free} free of {total}": "Вільно {free} з {total}",
   "{from} to {to}": "{from} – {to}",
   "{from}–{to} of {total}": "{from}–{to} з {total}",
+  "{grant} grant · spend unknown": "Грант {grant} · витрати невідомі",
+  "{grant} in grants, remaining unknown": "Гранти на {grant}, залишок невідомий",
   "{guides}, {failed} failed": "{guides}, невдало: {failed}",
   "{head} and {last}": "{head} і {last}",
   "{head}, and {last}": "{head} і {last}",
@@ -1451,6 +1487,7 @@ const catalog: MessageCatalog = {
   "{label}, {value}": "{label}, {value}",
   "{label}: {detail}": "{label}: {detail}",
   "{label}: {failure}": "{label}: {failure}",
+  "{label}: {from} → {to}": "{label}: {from} → {to}",
   "{label}: {kind}.": "{label}: {kind}.",
   "{label}: {kind}. {message}": "{label}: {kind}. {message}",
   "{label}: {left}% left": "{label}: залишилось {left}%",
@@ -1459,7 +1496,6 @@ const catalog: MessageCatalog = {
   "{label}: {segments}": "{label}: {segments}",
   "{label}: {summary}": "{label}: {summary}",
   "{label}: {value}": "{label}: {value}",
-  "{label}: Disabled in settings.": "{label}: вимкнено в налаштуваннях.",
   "{label}: not installed. Show details": "{label}: не встановлено. Показати подробиці",
   "{label}: Off": "{label}: вимкнено",
   "{label}: On": "{label}: увімкнено",
@@ -1503,6 +1539,13 @@ const catalog: MessageCatalog = {
     "{machine} залишає запуски для {other}, де працює інша версія T3.CodeShip. Оновіть T3.CodeShip на обох комп’ютерах.",
   "{machine} left it to {other}, which runs another version of T3.CodeShip: on different versions both could run it. Update T3.CodeShip on both machines.":
     "{machine} залишив його для {other}, де працює інша версія T3.CodeShip: на різних версіях його могли б запустити обидва. Оновіть T3.CodeShip на обох комп’ютерах.",
+  "{machine} offline": "{machine} офлайн",
+  "{machine} offline · {count} threads waiting": {
+    one: "{machine} офлайн · {count} чат чекає",
+    few: "{machine} офлайн · {count} чати чекають",
+    many: "{machine} офлайн · {count} чатів чекають",
+    other: "{machine} офлайн · {count} чату чекають",
+  },
   "{machine} pull request routing": "Маршрутизація пул-реквестів для {machine}",
   "{machine} ran it last, at {time}": "Востаннє запущено на {machine} о {time}",
   "{machine} ran it.": "Його виконав {machine}.",
@@ -1623,6 +1666,7 @@ const catalog: MessageCatalog = {
   "{path}:{start}–{end} is not in the loaded diff.":
     "{path}:{start}–{end} немає в завантажених змінах.",
   "{percent} from cache": "{percent} з кешу",
+  "{percent}% context": "{percent}% контексту",
   "{percent}% done": "Виконано {percent}%",
   "{percent}% left": "Залишилось {percent}%",
   "{percent}% left · {elapsed}% of the window left":
@@ -1630,6 +1674,7 @@ const catalog: MessageCatalog = {
   "{percent}% left by now": "На цей момент залишилось {percent}%",
   "{percent}% of the window left": "Залишилось {percent}% вікна",
   "{percent}% zoom": "Масштаб {percent}%",
+  "{plan} (up to {grant})": "{plan} (до {grant})",
   "{platform} available": "{platform} доступно",
   "{platform} available on some": "{platform} доступно на деяких",
   "{platform} not available": "{platform} недоступно",
@@ -1639,6 +1684,7 @@ const catalog: MessageCatalog = {
   "{pool} {window}: {percent}% left": "{pool} {window}: залишилося {percent}%",
   "{position} of {size}": "{position} з {size}",
   "{position} of {total}": "{position} з {total}",
+  "{position}. {machine} (always-on witness)": "{position}. {machine} (постійний свідок)",
   "{preset} ({when})": "{preset} ({when})",
   "{preview}, tool call failed": "{preview}, виклик інструмента не вдався",
   "{pro} {upgradeLink} to Premier for {premier}.": "{pro} {upgradeLink} до Premier: {premier}.",
@@ -1671,15 +1717,27 @@ const catalog: MessageCatalog = {
   "{provider} protocol": "Протокол {provider}",
   "{provider} provider has limited availability.": "Провайдер {provider} має обмежену доступність.",
   "{provider} provider is unavailable.": "Провайдер {provider} недоступний.",
-  "{provider} provider status": "Стан провайдера {provider}",
   "{provider} repository": "Репозиторій {provider}",
   "{provider} still needs an update": "{provider} досі потребує оновлення",
+  "{provider} unavailable · {count} threads failed": {
+    one: "{provider} недоступний · {count} чат завершився помилкою",
+    few: "{provider} недоступний · {count} чати завершилися помилкою",
+    many: "{provider} недоступний · {count} чатів завершилися помилкою",
+    other: "{provider} недоступний · {count} чату завершилися помилкою",
+  },
   "{provider} update failed": "Не вдалося оновити {provider}",
   "{provider} updated": "{provider} оновлено",
   "{provider} updated: {version}": "{provider} оновлено: {version}",
+  "{provider} usage limit · {count} threads stopped": {
+    one: "Ліміт використання {provider} · {count} чат зупинено",
+    few: "Ліміт використання {provider} · {count} чати зупинено",
+    many: "Ліміт використання {provider} · {count} чатів зупинено",
+    other: "Ліміт використання {provider} · {count} чату зупинено",
+  },
   "{provider} Workspace": "Робочий простір {provider}",
   "{provider} write-only headers JSON": "JSON заголовків {provider} лише для запису",
   "{provider}, {count} models": "{provider}, моделей: {count}",
+  "{provider}: {status}": "{provider}: {status}",
   "{providerName} is temporarily limiting requests, so this diff couldn't be loaded. Try again after the limit resets, or view the changes on {providerName}.":
     "{providerName} тимчасово обмежує запити, тому не вдалося завантажити ці зміни. Спробуйте після скидання ліміту або перегляньте зміни на {providerName}.",
   "{providerName} rate limit reached": "Досягнуто ліміту запитів {providerName}",
@@ -1695,11 +1753,13 @@ const catalog: MessageCatalog = {
   "{publisher} · {count} downloads": "{publisher} · завантажень: {count}",
   "{rate} failed": "невдач: {rate}",
   "{rate} fps": "{rate} кадр/с",
+  "{ratio}, needs {minimum}": "{ratio}, потрібно {minimum}",
   "{ratio}x the raw cost": "{ratio}x від сирої вартості",
   "{reason}\n\nFalling back to the Windows backend so T3.CodeShip can open. Re-enable the WSL backend from Settings > Machines & access once the WSL distro is fixed.":
     "{reason}\n\nПерехід на бекенд Windows, щоб T3.CodeShip міг відкритися. Увімкніть бекенд WSL знову в розділі «Налаштування > Комп’ютери й доступ», коли дистрибутив WSL буде виправлено.",
   "{reason}\n\nT3.CodeShip will use the Windows backend for this launch and retry WSL the next time the app starts.":
     "{reason}\n\nT3.CodeShip використає бекенд Windows для цього запуску й повторить спробу WSL під час наступного запуску застосунку.",
+  "{reason} · {time}": "{reason} · {time}",
   "{reason} Remove the chip or attach the file again.":
     "{reason} Видаліть мітку або додайте файл ще раз.",
   "{reason} Save the ZIP to open it in another app.":
@@ -1711,6 +1771,8 @@ const catalog: MessageCatalog = {
   "{reason} Switch this task to a time or an interval, or turn it off, to save it.":
     "{reason} Перемкніть це завдання на час чи інтервал або вимкніть його, щоб зберегти.",
   "{ref} is already synchronized.": "{ref} уже синхронізовано.",
+  "{remaining} left of {grant}": "Залишилося {remaining} з {grant}",
+  "{remaining} of {grant} left": "Залишилося {remaining} з {grant}",
   "{removed} removed, {kept} kept": "Видалено: {removed}, збережено: {kept}",
   "{removed} removed, {kept} kept, {failed} failed":
     "Видалено: {removed}, збережено: {kept}, помилок: {failed}",
@@ -1791,6 +1853,9 @@ const catalog: MessageCatalog = {
   "{status} · Outdated": "{status} · Застаріло",
   "{status} · Runs on its own": "{status} · Працює самостійно",
   "{status} · v{version}.": "{status} · v{version}.",
+  "{status} {count}/{total}": "{status} {count}/{total}",
+  "{status} on {machine}": "{status} на {machine}",
+  "{status} on {machines}": "{status} на {machines}",
   "{status}, dictating into {label}": "{status}, диктування в {label}",
   "{status}: {title}": "{status}: {title}",
   "{status}.": "{status}.",
@@ -1842,16 +1907,10 @@ const catalog: MessageCatalog = {
   "{title} · Replaced by a newer version": "{title} · Замінено новішою версією",
   "{title} {before} → {after} tokens": "{title} {before} → {after} токенів",
   "{title} family": "Гарнітура: {title}",
-  "{title} is not available for the selected target. Choose its owning scope to continue.":
-    "{title} недоступне для вибраної цілі. Виберіть його власну область, щоб продовжити.",
   "{title} on {environment}": "{title} на {environment}",
   "{title} phase": "Етап: {title}",
   "{title} phase, {tone}": "Фаза {title}, {tone}",
   "{title} phase, {tone}, {count} completed": "Фаза {title}, {tone}, завершено: {count}",
-  "{title} requires a supporting environment. Choose one to continue.":
-    "{title} потребує середовища з підтримкою. Виберіть його, щоб продовжити.",
-  "{title} requires a supporting environment. Connect or update an environment to continue.":
-    "{title} потребує середовища з підтримкою. Підключіть або оновіть середовище, щоб продовжити.",
   "{title}, {kind}, {position} of {count}": "{title}, {kind}, {position} з {count}",
   "{title}, view details": "{title}, переглянути подробиці",
   "{title}: {objective}": "{title}: {objective}",
@@ -1912,6 +1971,7 @@ const catalog: MessageCatalog = {
   "#{number} {term} {status}": "#{number} {term} {status}",
   "% on macOS": "% на macOS",
   "↑ Drag T3.CodeShip into the list above": "↑ Перетягніть T3.CodeShip у список вище",
+  "↳ {title}": "↳ {title}",
   "↻ {duration}": "↻ {duration}",
   "+ {count} files": {
     one: "+ {count} файл",
@@ -1920,6 +1980,12 @@ const catalog: MessageCatalog = {
     other: "+ {count} файлу",
   },
   "+{count}": "+{count}",
+  "+{count} more": {
+    one: "і ще {count}",
+    few: "і ще {count}",
+    many: "і ще {count}",
+    other: "і ще {count}",
+  },
   "+{count} more notices": {
     one: "+{count} інше сповіщення",
     few: "+{count} інші сповіщення",
@@ -2100,6 +2166,7 @@ const catalog: MessageCatalog = {
   Account: "Обліковий запис",
   "Account {initials}": "Обліковий запис {initials}",
   "Account {number}": "Обліковий запис {number}",
+  "Account allowance": "Квота облікового запису",
   "Account name": "Назва облікового запису",
   "Account order": "Порядок облікових записів",
   "Account released": "Обліковий запис розблоковано",
@@ -2150,6 +2217,8 @@ const catalog: MessageCatalog = {
   "Add a 1Password provider": "Додати провайдера 1Password",
   "Add a 1Password provider, then pick it as the source of a provider variable.":
     "Додайте провайдера 1Password, а потім виберіть його як джерело значення змінної провайдера.",
+  "Add a Claude subscription account in Settings → Providers & models to track its API credits.":
+    "Додайте обліковий запис із підпискою Claude в Налаштування → Провайдери й моделі, щоб відстежувати його кредити API.",
   "Add a CLIProxyAPI hub": "Додати хаб CLIProxyAPI",
   "Add a comment…": "Додати коментар…",
   "Add a computer": "Додати комп’ютер",
@@ -2205,8 +2274,6 @@ const catalog: MessageCatalog = {
   "Add argument": "Додати аргумент",
   "Add at least one color role to the theme file.":
     "Додайте до файлу теми принаймні одну роль кольору.",
-  "Add at least one reviewer. Reviewers on different providers catch different issues.":
-    "Додайте принаймні одного рецензента. Рецензенти від різних провайдерів знаходять різні проблеми.",
   "Add attachment": "Додати вкладення",
   "Add ChatGPT account": "Додати обліковий запис ChatGPT",
   "Add choice": "Додати варіант",
@@ -2251,7 +2318,6 @@ const catalog: MessageCatalog = {
   "Add project starts in": "Додавання проєкту починається в",
   "Add provider": "Додати провайдера",
   "Add review comment": "Додати коментар до рев’ю",
-  "Add reviewer": "Додати рецензента",
   "Add route": "Додати маршрут",
   "Add secret provider": "Додати провайдера секретів",
   "Add server": "Додати сервер",
@@ -2282,12 +2348,11 @@ const catalog: MessageCatalog = {
   Added: "Додано",
   "Added {name}": "Додано {name}",
   "Added {name} to this app": "{name} додано до застосунку",
+  "Added line:": "Додано рядок:",
   "Added to {target} for {environment}.": "Додано до {target} для {environment}.",
   "Added to {target} for {environment}. {cookies} skipped.":
     "Додано до {target} для {environment}. Пропущено: {cookies}.",
   "Added to chat": "Додано до чату",
-  "Added to every reviewer's brief, such as project rules, checklists, or the checks to run.":
-    "Додаються до завдання кожного рецензента, наприклад правила проєкту, чек-листи або перевірки для запуску.",
   "Added to the composer": "Додано до поля повідомлення",
   "Adding account…": "Додавання облікового запису…",
   "Adding...": "Додавання...",
@@ -2302,8 +2367,6 @@ const catalog: MessageCatalog = {
   "admin request": "запит до адміністратора",
   Advanced: "Додатково",
   "Advanced (one environment)": "Додатково (одне середовище)",
-  "After a request changes files, each reviewer checks the changes and the agent fixes what they confirm, using turns on the reviewers' accounts.":
-    "Після запиту, що змінює файли, кожен рев’юер перевіряє зміни, а агент виправляє підтверджене, витрачаючи ходи на акаунтах рев’юерів.",
   "After the last run ended, until the chat was settled.":
     "Після завершення останнього запуску, доки чат не завершили.",
   "After the turn": "Після ходу",
@@ -2400,6 +2463,7 @@ const catalog: MessageCatalog = {
   "All servers": "Усі сервери",
   "All states": "Усі стани",
   "All tags": "Усі теги",
+  "All text and controls meet WCAG AA.": "Увесь текст і елементи керування відповідають WCAG AA.",
   Allow: "Дозволити",
   "Allow {server} to run {tool}?": "Дозволити {server} запускати {tool}?",
   "Allow {server} to run {tool}?\n{args}": "Дозволити {server} запустити {tool}?\n{args}",
@@ -2417,6 +2481,8 @@ const catalog: MessageCatalog = {
     "Дозволити агентам використовувати вбудований браузер попереднього перегляду.",
   "Allow agents to use the shared browser. Projects can override it.":
     "Дозволити агентам користуватися спільним браузером. Проєкти можуть це змінити.",
+  "Allow background runs": "Дозволити фонові запуски",
+  "Allow background runs for {name}": "Дозволити фонові запуски для {name}",
   "Allow capture": "Дозволити захоплення",
   "Allow commands and edits without prompts.": "Дозволити команди та зміни без запитів.",
   "Allow each permission, then continue.": "Дозвольте кожен дозвіл, потім продовжуйте.",
@@ -2445,6 +2511,7 @@ const catalog: MessageCatalog = {
   Allowed: "Дозволено",
   "Allows scoped background probes while any subscribed client remains connected.":
     "Дозволяє обмежені фонові перевірки, поки підключений будь-який підписаний клієнт.",
+  "Already active": "Уже активний",
   "Already added {name}": "{name} уже додано",
   "Already asked": "Уже запрошено",
   "Already available locally": "Уже доступно локально",
@@ -2453,6 +2520,7 @@ const catalog: MessageCatalog = {
     "Уже пов’язано. Повторне зв’язування оновить його з вибраним вами доступом.",
   "Already up to date": "Уже актуально",
   "already updating": "уже оновлюється",
+  "Also considered {provider}": "Також розглянуто {provider}",
   "Also in this stop": "Також на цьому етапі",
   "Also include skills in the / command menu. Skills always appear when you type $.":
     "Також додавати навички в меню команд «/». Навички завжди з’являються, коли ви вводите $.",
@@ -2462,6 +2530,7 @@ const catalog: MessageCatalog = {
     "Також призупиняє фонові перевірки, коли хост або клієнт працює від батареї.",
   Always: "Завжди",
   "Always allow this session": "Завжди дозволяти в цій сесії",
+  "Always-on witness": "Постійний свідок",
   Amber: "Бурштиновий",
   Amount: "Кількість",
   "An accessibility call": "Рішення щодо доступності",
@@ -2561,6 +2630,10 @@ const catalog: MessageCatalog = {
   Anyone: "Будь-хто",
   "Anyone on the web": "Будь-хто в інтернеті",
   "Anything annoy you today?": "Щось сьогодні дратувало?",
+  "API credit available": "Кредити API доступні",
+  "API credit exhausted": "Кредити API вичерпано",
+  "API credit spent; waits for the next billing cycle or a successful credit check":
+    "Кредити API вичерпано; очікування наступного платіжного циклу або успішної перевірки кредитів",
   "API estimate": "Оцінка за API",
   "API estimate excludes {percent} unpriced records.":
     "Оцінка за API не враховує записи без ціни ({percent}).",
@@ -2577,6 +2650,7 @@ const catalog: MessageCatalog = {
   Appearance: "Вигляд",
   "Appearance mode": "Режим вигляду",
   "Appearance: Dark": "Вигляд: Темний",
+  "Appearance: Day and night": "Вигляд: День і ніч",
   "Appearance: Light": "Вигляд: Світлий",
   "Appearance: System": "Вигляд: Як у системі",
   "Append instructions to the naming prompt.": "Додайте інструкції до запиту на іменування.",
@@ -2585,6 +2659,10 @@ const catalog: MessageCatalog = {
   "Appended to the prompt for new and regenerated thread titles.":
     "Додається до запиту для нових і повторно створених назв чатів.",
   Applied: "Застосовано",
+  "Applies compact spacing and calm status colors. Notifications stay unchanged.":
+    "Застосовує компактні відступи й спокійні кольори статусів. Сповіщення залишаються без змін.",
+  "Applies compact spacing, Essentials thread details, folding older finished turns, and calm status colors. Notifications stay unchanged.":
+    "Застосовує компактні відступи, подробиці чату «Основне», згортання старіших завершених ходів і спокійні кольори статусів. Сповіщення залишаються без змін.",
   "Applies to the composer when a hardware keyboard is connected.":
     "Діє в полі повідомлення, коли підключено апаратну клавіатуру.",
   "Applies to the route marked In use. Other routes may have different permissions and have not been checked.":
@@ -2592,6 +2670,8 @@ const catalog: MessageCatalog = {
   "Applies to the selected environments.": "Застосовується до вибраних середовищ.",
   "Applies to: {machines}.": "Стосується: {machines}.",
   "Apply auto-settle defaults": "Застосувати типові значення автозавершення",
+  "Apply Calm": "Застосувати спокійний",
+  "Apply Calm preset": "Застосувати спокійний набір",
   "Apply instructions to all": "Застосувати інструкції до всіх",
   "Apply to": "Застосувати до",
   "Applying settings for": "Застосування налаштувань для",
@@ -2638,6 +2718,12 @@ const catalog: MessageCatalog = {
   "Archive project": "Архівувати проєкт",
   "Archive thread": "Архівувати чат",
   'Archive thread "{title}"?': "Архівувати чат «{title}»?",
+  "Archive while {count} child chats are still running?": {
+    one: "Архівувати, поки {count} дочірній чат ще працює?",
+    few: "Архівувати, поки {count} дочірні чати ще працюють?",
+    many: "Архівувати, поки {count} дочірніх чатів ще працює?",
+    other: "Архівувати, поки {count} дочірнього чату ще працює?",
+  },
   Archived: "Архів",
   "Archived {archived}": "Архівовано {archived}",
   "Archived {count} threads": {
@@ -2714,6 +2800,8 @@ const catalog: MessageCatalog = {
   "Assistant quote": "Цитата асистента",
   at: "о",
   "At a time": "У певний час",
+  "At least {remaining} left of {grant}": "Залишилося щонайменше {remaining} з {grant}",
+  "At least {spend} spent of {grant}": "Витрачено щонайменше {spend} з {grant}",
   "Attach a {term} by URL or number": "Прикріпити {term} за URL або номером",
   "Attach a pull request to this thread by its URL, or by its number for this thread's repository.":
     "Прикріпіть пул-реквест до цього чату за його URL або за номером у репозиторії цього чату.",
@@ -2784,20 +2872,22 @@ const catalog: MessageCatalog = {
   "Auto · {model}": "Auto · {model}",
   "Auto balance": "Автобаланс",
   "Auto balance unavailable": "Автобалансування недоступне",
+  "Auto chooses a provider when work starts, using available allowance and reset times.":
+    "На початку роботи автоматичний режим вибирає провайдера з урахуванням залишку квоти й часу її поновлення.",
   "Auto mode": "Режим Auto",
   "Auto mode is off": "Режим «Авто» вимкнено",
   "Auto mode primary provider": "Основний провайдер режиму Auto",
-  "Auto mode, delegated tasks, and final review use one machine's providers and accounts. Choose a machine to set them.":
-    "Режим Auto, делеговані завдання та фінальне рев’ю використовують провайдерів і облікові записи одного комп’ютера. Виберіть комп’ютер, щоб їх налаштувати.",
   "auto pin automations": "автозакріплення автоматизацій",
   "Auto runs a coordinator model you choose. It hands routine work to cheaper models and checks the result.":
     "Авто запускає модель-координатор на ваш вибір. Вона передає рутинну роботу дешевшим моделям і перевіряє результат.",
   "Auto runs the model and effort set for each provider in Settings › Providers.":
     "Авто запускає модель і зусилля, задані для кожного провайдера в Налаштування › Провайдери.",
   "Auto runs this model.": "Auto використовує цю модель.",
+  "Auto selected {route}": "Автоматично вибрано {route}",
   "Auto-accept edits": "Автоприйняття змін",
   "Auto-approve edits, ask before other actions.":
     "Автоматично схвалювати зміни, питати перед іншими діями.",
+  "Auto-dismissed": "Зникли самі",
   "Auto-merge": "Автозлиття",
   "Auto-merge ({method})": "Автозлиття ({method})",
   "Auto-merge disabled": "Автозлиття вимкнено",
@@ -2808,8 +2898,9 @@ const catalog: MessageCatalog = {
   "auto-settle": "автозавершення",
   "Auto-settle": "Автозавершення",
   "Auto-settle behavior": "Поведінка автозавершення",
-  "Auto-settle completed scheduled threads": "Автоматично завершувати виконані чати за розкладом",
   "Auto-settle defaults differ": "Типові значення автозавершення відрізняються",
+  "Auto-settle finished threads an agent started":
+    "Автоматично завершувати виконані чати, запущені агентом",
   "Auto-settle inactive threads": "Автоматично завершувати неактивні чати",
   "Auto-settle merged threads": "Автоматично завершувати злиті чати",
   "auto-settle on merge": "автозавершення після злиття",
@@ -2897,6 +2988,8 @@ const catalog: MessageCatalog = {
   "Background activity": "Фонова активність",
   "Background Activity": "Фонова активність",
   "Background activity profile": "Профіль фонової активності",
+  "Background notices": "Фонові сповіщення",
+  "Background notices, {count} new": "Фонові сповіщення, нових: {count}",
   "Background policy details": "Докладно про фонову політику",
   "Background setup": "Фонове налаштування",
   "Background setup is still running: {name}. Show setup progress.":
@@ -2906,10 +2999,14 @@ const catalog: MessageCatalog = {
   "background task": "фонове завдання",
   "Background task": "Фонове завдання",
   "Background task failed": "Фонове завдання не вдалося",
+  "Background updates such as slow requests and clone progress show here.":
+    "Тут з’являються фонові оновлення, як-от повільні запити та перебіг клонування.",
   "Background work": "Фонова робота",
   "Backup: {path}": "Резервна копія: {path}",
   "Bad signature": "Хибний підпис",
   Balanced: "Збалансований",
+  "Balances allowance across providers":
+    "Рівномірно розподіляє використання квоти між провайдерами",
   Bars: "Смуги",
   Base: "База",
   "Base branch": "Базова гілка",
@@ -2937,6 +3034,8 @@ const catalog: MessageCatalog = {
     "Порожні тарифи кешу використовують ціну входу. Введіть 0 для безкоштовних токенів. Використання зіставленої моделі враховується як модель, з якою її зіставлено.",
   "Blank profile": "Порожній профіль",
   Block: "Заблокувати",
+  Blocked: "Заблоковано",
+  "Blocked by {item}": "Заблоковано через {item}",
   "blocked by your organization's policy": "заблоковано політикою вашої організації",
   "Blocked on me": "Чекають на мене",
   Blue: "Синій",
@@ -2949,6 +3048,7 @@ const catalog: MessageCatalog = {
   Book: "Книжка",
   Books: "Книги",
   Border: "Рамка",
+  "Bot check": "Перевірка на бота",
   "Bot comments": "Коментарі ботів",
   Brain: "Мозок",
   Branch: "Гілка",
@@ -2983,6 +3083,7 @@ const catalog: MessageCatalog = {
     "Гілки не можна змінювати, поки агент працює.",
   "Brand & content": "Бренд і вміст",
   "Brave Search": "Brave Search",
+  "Break-glass": "Аварійний доступ",
   Breakdown: "Розбивка",
   Breakdowns: "Розбивки",
   Brightness: "Яскравість",
@@ -3074,6 +3175,15 @@ const catalog: MessageCatalog = {
     "Кешовані дані залишаються доступними. Розділ «{resource}» завантажиться, коли з’єднання відновиться.",
   "Cached input": "Вхід із кешу",
   Calendar: "Календар",
+  Calm: "Спокійні",
+  "Calm (default)": "Спокійні (за замовчуванням)",
+  "calm preset": "спокійний набір",
+  "Calm preset": "Спокійний набір",
+  "Calm preset applied": "Спокійний набір застосовано",
+  "Calm preset is already active": "Спокійний набір уже активний",
+  "Calm shows healthy statuses in gray, keeps them still, and quiets borders; only what needs you has color. Vivid gives every status its own color.":
+    "Спокійні показують звичайні статуси сірим і без анімації та приглушують рамки; кольоровим лишається тільки те, що чекає на вас. Яскраві дають кожному статусу власний колір.",
+  "Calm status colors": "Спокійні кольори статусів",
   Camera: "Камера",
   "Camera access is off for T3.CodeShip. Turn it on in Settings to take photos.":
     "Доступ до камери для T3.CodeShip вимкнено. Увімкніть його в Налаштуваннях, щоб робити фото.",
@@ -3084,8 +3194,6 @@ const catalog: MessageCatalog = {
   "Can't connect": "Не вдається підключитися",
   "Can't connect to {name}": "Не вдається підключитися до {name}",
   "Can't connect to this machine.": "Не вдається підключитися до цього комп’ютера.",
-  "Can't find a setting? Keep this project picked above and hop to any other settings page.":
-    "Не знаходите налаштування? Залиште вибраним цей проєкт угорі й перейдіть на будь-яку іншу сторінку налаштувань.",
   "Can't send": "Не надсилається",
   cancel: "скасувати",
   Cancel: "Скасувати",
@@ -3194,6 +3302,7 @@ const catalog: MessageCatalog = {
     other: "Змінено {count} файлу",
   },
   "Changed {name}": "Змінено {name}",
+  "Changed by Calm preset": "Змінено спокійним набором",
   "Changed files": "Змінені файли",
   "Changed files the tour does not otherwise cover.":
     "Змінені файли, яких тур не охоплює в інших місцях.",
@@ -3251,6 +3360,7 @@ const catalog: MessageCatalog = {
   "Check access before saving": "Перевірте доступ перед збереженням",
   "Check account": "Перевірити обліковий запис",
   "Check again": "Перевірити знову",
+  "Check API credit": "Перевірити кредити API",
   "Check before running": "Перевірка перед запуском",
   "Check capture access": "Перевірити доступ до захоплення",
   "Check capture access in setup": "Перевірте доступ до захоплення в налаштуванні",
@@ -3259,6 +3369,7 @@ const catalog: MessageCatalog = {
   "Check details are out of date. Refresh the pull request to update them.":
     "Подробиці перевірок застаріли. Оновіть пул-реквест, щоб їх оновити.",
   "Check device tool versions": "Перевірити версії інструментів пристрою",
+  "Check failing": "Перевірка не проходить",
   "Check for issues": "Перевіряти на проблеми",
   "Check for updates": "Перевірити оновлення",
   "Check for Updates...": "Перевірити оновлення...",
@@ -3274,8 +3385,6 @@ const catalog: MessageCatalog = {
   "Check simulator support": "Перевірити підтримку симуляторів",
   "Check T3.CodeShip SnapShots in GNOME Extensions, then try again.":
     "Перевірте T3.CodeShip SnapShots у «Розширеннях GNOME» і спробуйте ще раз.",
-  "Check tenant and permission boundaries. Run the focused tests for changed services.":
-    "Перевірте межі тенантів і дозволів. Запустіть цільові тести для змінених сервісів.",
   "Check that its environment is connected and up to date, then try again.":
     "Переконайтеся, що його середовище підключене й оновлене, і спробуйте ще раз.",
   "Check that the branch still exists and is not checked out elsewhere, then try again.":
@@ -3383,6 +3492,7 @@ const catalog: MessageCatalog = {
   "Checks: {checks}; automatic install: {install}.":
     "Перевірки: {checks}; автоматичне встановлення: {install}.",
   "Checks: {status}": "Перевірки: {status}",
+  "child chat nesting": "вкладення дочірніх чатів",
   "Child process {name}": "Дочірній процес {name}",
   "Child Processes": "Дочірні процеси",
   "Choice label": "Мітка варіанта",
@@ -3391,6 +3501,8 @@ const catalog: MessageCatalog = {
   "Choices in every snooze menu, listed soonest first. Weekdays mean the next one after today.":
     "Варіанти в кожному меню відкладення, від найближчого. Дні тижня означають найближчий після сьогодні.",
   Choose: "Вибрати",
+  "Choose “Update when it finishes” to let these chats finish cleanly while new turns wait for the update.":
+    "Виберіть «Оновити після завершення», щоб ці чати спокійно завершилися, а нові ходи зачекали на оновлення.",
   "Choose {color} color": "Вибрати колір: {color}",
   "Choose a .kdl Niri config or a .conf/.lua Hyprland config.":
     "Виберіть конфігурацію Niri .kdl або конфігурацію Hyprland .conf/.lua.",
@@ -3437,6 +3549,7 @@ const catalog: MessageCatalog = {
     "Виберіть проєкт, щоб керувати його назвою, значком, робочими копіями та діями.",
   "Choose a project with the filter above to manage its name, actions, checkouts and removal.":
     "Виберіть проєкт у фільтрі вище, щоб керувати його назвою, діями, робочими копіями та видаленням.",
+  "Choose a provider automatically": "Вибрати провайдера автоматично",
   "Choose a pull request from the sidebar to review it.":
     "Виберіть пул-реквест на бічній панелі, щоб переглянути його.",
   "Choose a text config file.": "Виберіть текстовий файл конфігурації.",
@@ -3491,8 +3604,6 @@ const catalog: MessageCatalog = {
   "Choose model": "Виберіть модель",
   "Choose models": "Виберіть моделі",
   "Choose models and a base branch": "Виберіть моделі та базову гілку",
-  "Choose one environment to configure its telemetry exports.":
-    "Виберіть одне середовище, щоб налаштувати його експорт телеметрії.",
   "Choose one environment to edit its list. Adding an action here adds it on every selected environment.":
     "Виберіть одне середовище, щоб редагувати його список. Додавання дії тут додає її в кожному вибраному середовищі.",
   "Choose one or more computers. We’ll set up agents and projects on each.":
@@ -3528,12 +3639,17 @@ const catalog: MessageCatalog = {
     "Виберіть власну конфігурацію, а не системну чи типову для Omarchy.",
   "Choose your shortcut": "Виберіть скорочення",
   "Choose: {solution}": "Вибрати: {solution}",
+  "Chooses a different provider for independent review":
+    "Обирає іншого провайдера для незалежного рецензування",
   Cite: "Цитувати",
   "Cite selection in composer": "Цитувати виділене в полі повідомлення",
   claude: "claude",
   "Claude account": "Обліковий запис Claude",
   "Claude and Codex keep their own MCP servers. Turn one on in Settings to add servers and sign in to them here.":
     "Claude і Codex мають власні сервери MCP. Увімкніть одного з них у Налаштуваннях, щоб додавати сервери та входити в них тут.",
+  "Claude API account": "Обліковий запис Claude API",
+  "Claude API credits": "Кредити Claude API",
+  "Claude API credits on {environment}": "Кредити Claude API у середовищі {environment}",
   "Claude Code": "Claude Code",
   "Claude Code and Codex": "Claude Code і Codex",
   "claude code history": "історія claude code",
@@ -3573,6 +3689,7 @@ const catalog: MessageCatalog = {
   "Clear label search": "Очистити пошук міток",
   "Clear model search": "Очистити пошук моделей",
   "Clear package search": "Очистити пошук пакетів",
+  "Clear resolved": "Очистити розв’язані",
   "Clear search": "Очистити пошук",
   "Clear search and filters": "Очистити пошук і фільтри",
   "Clear settings search": "Очистити пошук налаштувань",
@@ -3606,6 +3723,7 @@ const catalog: MessageCatalog = {
   "Click to reveal email": "Натисніть, щоб показати email",
   "Click to zoom in or return to fit. Scroll to zoom, drag to pan. Use Enter to toggle zoom, plus or minus to zoom, and 0 to fit.":
     "Натисніть, щоб збільшити або повернути за розміром. Прокручуйте для масштабування, перетягуйте для зсуву. Enter перемикає масштаб, плюс і мінус змінюють його, 0 повертає за розміром.",
+  Clicked: "Натиснуто",
   "Clicking a pull request link opens it in T3.CodeShip. Turn off to open pull request links like any other link, on your git host.":
     "Клік на посилання пул-реквесту відкриває його в T3.CodeShip. Вимкніть, щоб відкривати такі посилання як звичайні, на вашому git-хостингу.",
   Clicks: "Кліки",
@@ -3713,6 +3831,7 @@ const catalog: MessageCatalog = {
   "Close this {term} without merging its changes?": "Закрити цей {term} без злиття змін?",
   "Close this page and start the sign-in again from your agent.":
     "Закрийте цю сторінку й почніть вхід знову зі свого агента.",
+  "Close thread details": "Закрити подробиці чату",
   "Close thread preview": "Закрити попередній перегляд чату",
   "Close to the right": "Закрити праворуч",
   "Close tools": "Закрити інструменти",
@@ -3728,6 +3847,8 @@ const catalog: MessageCatalog = {
     many: "Закрито {count} пул-реквестів",
     other: "Закрито {count} пул-реквесту",
   },
+  "Closed by you": "Закрили ви",
+  "Closes when {probe} passes": "Закриється, коли {probe} пройде",
   "Closing the window hides it in the notification area, so agents and scheduled tasks keep running. Quit from the tray icon or the File menu.":
     "Закрите вікно ховається в область сповіщень, тож агенти й заплановані завдання продовжують працювати. Вийти можна через значок у треї або меню «Файл».",
   "Closing...": "Закриття...",
@@ -3875,6 +3996,7 @@ const catalog: MessageCatalog = {
   "Committed {sha}": "Створено коміт {sha}",
   "Committed changes": "Зміни закомічено",
   "Committing...": "Створення коміту…",
+  compact: "компактний",
   Compact: "Стиснути",
   "Compact {tokens} tokens of history before sending":
     "Стиснути {tokens} токенів історії перед надсиланням",
@@ -3882,6 +4004,9 @@ const catalog: MessageCatalog = {
   "compact idle threads": "стиснення неактивних чатів",
   "Compact idle threads": "Стискати неактивні чати",
   "Compact spacing": "Компактні відступи",
+  "Compact spacing · Calm status colors": "Компактні відступи · Спокійні кольори статусів",
+  "Compact spacing, Essentials details, fold older turns, calm status colors":
+    "Компактні відступи, подробиці «Основне», згортання старіших ходів, спокійні кольори статусів",
   Compacting: "Ущільнення",
   "Compacting before the cache expires…": "Ущільнення перед завершенням терміну дії кешу…",
   "Compacting context": "Стиснення контексту",
@@ -3930,6 +4055,8 @@ const catalog: MessageCatalog = {
     "Налаштуйте несекретну маршрутизацію. Заголовки лише для запису.",
   "Configure the capture shortcut in your Niri config, not in T3.CodeShip.":
     "Налаштуйте скорочення захоплення в конфігурації Niri, а не в T3.CodeShip.",
+  "Configure this account's API key, linked plan, and monthly credit grant in Providers & models on web or desktop.":
+    "Налаштуйте ключ API, прив’язаний план і щомісячні кредити цього облікового запису в розділі Провайдери й моделі у вебверсії або настільному застосунку.",
   "Configure, install, sign in to, and update providers and usage sources.":
     "Налаштування, встановлення, вхід і оновлення провайдерів та джерел використання.",
   Configured: "Налаштовано",
@@ -3989,8 +4116,6 @@ const catalog: MessageCatalog = {
   "Connect an environment to see limits.": "Підключіть середовище, щоб побачити ліміти.",
   "Connect an environment to see machines.": "Підключіть середовище, щоб бачити комп’ютери.",
   "Connect an environment to see usage.": "Підключіть середовище, щоб побачити використання.",
-  "Connect an environment to set Auto mode, delegated tasks, and final review models.":
-    "Підключіть середовище, щоб налаштувати режим Auto, делеговані завдання та моделі фінального рев’ю.",
   "Connect an environment to set model prices.": "Підключіть середовище, щоб задати ціни моделей.",
   "Connect an environment to set up its providers.":
     "Підключіть середовище, щоб налаштувати його провайдерів.",
@@ -4134,6 +4259,7 @@ const catalog: MessageCatalog = {
   "Continue as {email} on OpenAI.": "Продовжити як {email} на OpenAI.",
   "Continue authentication": "Продовжити автентифікацію",
   "Continue here": "Продовжити тут",
+  "Continue on {account}": "Продовжити на {account}",
   "Continue setup": "Продовжити налаштування",
   "Continue thread": "Продовжити чат",
   "continue threads after restarts": "продовження чатів після перезапусків",
@@ -4306,6 +4432,7 @@ const catalog: MessageCatalog = {
   "Could not configure ACP provider": "Не вдалося налаштувати провайдера ACP",
   "Could not configure environment relay access.":
     "Не вдалося налаштувати доступ середовища до ретранслятора.",
+  "Could not confirm API credit": "Не вдалося підтвердити наявність кредитів API",
   "Could not confirm relay client installation.":
     "Не вдалося підтвердити встановлення клієнта ретранслятора.",
   "Could not confirm signal": "Не вдалося підтвердити сигнал",
@@ -4454,6 +4581,8 @@ const catalog: MessageCatalog = {
   "Could not list ACP sessions": "Не вдалося отримати список сеансів ACP",
   "Could not list pending snapshots.": "Не вдалося отримати список знімків, що очікують.",
   "Could not load {term} activity": "Не вдалося завантажити активність: {term}",
+  "Could not load API credits. Try refreshing.":
+    "Не вдалося завантажити кредити API. Спробуйте оновити.",
   "Could not load archived threads": "Не вдалося завантажити архівні чати",
   "Could not load automations: {error}": "Не вдалося завантажити автоматизації: {error}",
   "Could not load conversation": "Не вдалося завантажити розмову",
@@ -4604,6 +4733,8 @@ const catalog: MessageCatalog = {
   "Could not read the Office viewer response.":
     "Не вдалося прочитати відповідь засобу перегляду Office.",
   "Could not read the snapshot.": "Не вдалося прочитати знімок.",
+  "Could not read the ThreadPage token from its secret provider. Check it in Settings.":
+    "Не вдалося прочитати токен ThreadPage з провайдера секретів. Перевірте його в налаштуваннях.",
   "Could not read this file.": "Не вдалося прочитати цей файл.",
   "Could not rebase the stack": "Не вдалося виконати rebase стека",
   "Could not receive ChatGPT sign-in on this computer. Try again or paste the redirect URL.":
@@ -4739,6 +4870,13 @@ const catalog: MessageCatalog = {
   "Could not start voice recording.": "Не вдалося почати голосовий запис.",
   "Could not start without a project": "Не вдалося почати без проєкту",
   "Could not stash this prompt": "Не вдалося зберегти цей запит",
+  'Could not stop "{title}"': "Не вдалося зупинити «{title}»",
+  "Could not stop {count} child chats": {
+    one: "Не вдалося зупинити {count} дочірній чат",
+    few: "Не вдалося зупинити {count} дочірні чати",
+    many: "Не вдалося зупинити {count} дочірніх чатів",
+    other: "Не вдалося зупинити {count} дочірнього чату",
+  },
   "Could not stop agent": "Не вдалося зупинити агента",
   "Could not stop server": "Не вдалося зупинити сервер",
   "Could not stop sharing": "Не вдалося припинити спільний доступ",
@@ -4748,6 +4886,7 @@ const catalog: MessageCatalog = {
   "Could not switch backend on": "Не вдалося ввімкнути бекенд",
   "Could not switch branch": "Не вдалося перемкнути гілку",
   "Could not switch machine": "Не вдалося змінити комп’ютер",
+  "Could not switch provider": "Не вдалося змінити провайдера",
   "Could not switch to {channel}": "Не вдалося перейти на {channel}",
   "Could not synchronize environment data.": "Не вдалося синхронізувати дані середовища.",
   "Could not synchronize the thread.": "Не вдалося синхронізувати чат.",
@@ -4837,6 +4976,7 @@ const catalog: MessageCatalog = {
   "Couldn’t import from {browser}": "Не вдалося імпортувати з {browser}",
   "Couldn't link this {term}": "Не вдалося зв’язати цей {term}",
   "Couldn't load artifacts from {labels}.": "Не вдалося завантажити артефакти з {labels}.",
+  "Couldn't load diff: {error}": "Не вдалося завантажити зміни: {error}",
   "Couldn't load labels": "Не вдалося завантажити мітки",
   "Couldn't load output: {error}": "Не вдалося завантажити вивід: {error}",
   "Couldn't load pull requests": "Не вдалося завантажити пул-реквести",
@@ -4917,6 +5057,8 @@ const catalog: MessageCatalog = {
   "Create a task to start a new coding session.":
     "Створіть завдання, щоб почати новий сеанс кодування.",
   "Create a token": "Створити токен",
+  "Create an API key in that organization. In Settings → Providers & models, add a Claude account with Billing set to Pay per use, save the API key, and link this plan.":
+    "Створіть ключ API в цій організації. У Налаштування → Провайдери й моделі додайте обліковий запис Claude з оплатою за використання, збережіть ключ API та прив’яжіть цей план.",
   "Create and checkout a ref before pushing or opening a {kind}.":
     "Створіть посилання та перейдіть на нього, перш ніж надсилати або відкривати {kind}.",
   "Create folder": "Створити папку",
@@ -5020,6 +5162,11 @@ const catalog: MessageCatalog = {
   Date: "Дата",
   "Date and time": "Дата й час",
   Day: "День",
+  "Day and night": "День і ніч",
+  "Day and night times": "Час дня й ночі",
+  "Day and night: switch between light and dark on a schedule":
+    "День і ніч: перемикати світлу й темну тему за розкладом",
+  "Day starts at": "День починається о",
   days: {
     one: "день",
     few: "дні",
@@ -5340,7 +5487,7 @@ const catalog: MessageCatalog = {
   disk: "диск",
   Disk: "Диск",
   Dismiss: "Закрити",
-  "Dismiss {provider} provider {status}": "Закрити сповіщення провайдера {provider}: {status}",
+  "Dismiss {provider} provider notice": "Закрити сповіщення провайдера {provider}",
   "Dismiss branch change notice": "Закрити сповіщення про зміну гілки",
   "Dismiss device error": "Закрити помилку пристрою",
   "Dismiss device warning": "Закрити попередження про пристрій",
@@ -5496,7 +5643,6 @@ const catalog: MessageCatalog = {
     "Кожен абзац або блок коду з’являється, щойно він готовий.",
   "Each request runs the prompt. Use {{body.path}}, {{headers.name}}, {{query.name}}, {{body}} or {{request}} in the prompt; only what it names reaches the agent.":
     "Кожен запит запускає цей запит до агента. Використовуйте {{body.path}}, {{headers.name}}, {{query.name}}, {{body}} або {{request}} у запиті; до агента потрапляє лише те, що ви назвали.",
-  "Each reviews the same changes on its own.": "Кожен самостійно перевіряє ті самі зміни.",
   "Each run continues this conversation, in its workspace and with its current model.":
     "Кожен запуск продовжує цю розмову в її робочому просторі та з її поточною моделлю.",
   "Each run happens on one machine: the first in the order that is online and finishes it.":
@@ -5689,6 +5835,8 @@ const catalog: MessageCatalog = {
   "Enter the full owner/repository name.": "Введіть повну назву у форматі власник/репозиторій.",
   "Enter the gateway's origin, such as https://gateway.example.ts.net:4700.":
     "Введіть origin шлюзу, наприклад https://gateway.example.ts.net:4700.",
+  "Enter the grant amount and cycle end shown in Billing. Set Linked plan account to {instanceId}.":
+    "Введіть суму кредитів і кінець циклу з розділу оплати. У полі прив’язаного облікового запису плану вкажіть {instanceId}.",
   "Enter the password or verification code required by {target}. T3.CodeShip passes your response to the local SSH process and keeps it in memory to reuse for this host. T3.CodeShip does not write it to disk.":
     "Введіть пароль або код підтвердження, який вимагає {target}. T3.CodeShip передає вашу відповідь локальному процесу SSH і зберігає її в пам’яті для повторного використання з цим хостом. T3.CodeShip не записує її на диск.",
   "Enter the path of the checkout to run in.":
@@ -5742,6 +5890,7 @@ const catalog: MessageCatalog = {
   "Error report": "Звіт про помилку",
   "Error text": "Текст помилки",
   "error-message": "error-message",
+  Essentials: "Основне",
   "Estimated API-equivalent cost of the turns scheduled task runs started.":
     "Орієнтовна вартість за цінами API для ходів, які почали запуски запланованих завдань.",
   "Even pace": "Рівномірний темп",
@@ -5751,8 +5900,11 @@ const catalog: MessageCatalog = {
   "Every {host} host is turned off.": "Усі хости {host} вимкнено.",
   "Every {interval}": "Кожні {interval}",
   "Every {minutes} min": "Кожні {minutes} хв",
+  "Every {provider} account is out of usage": "Усі облікові записи {provider} вичерпали ліміт",
   "Every {provider} account this task can use was out of usage until {time}.":
     "В усіх облікових записах {provider}, які може використати це завдання, ліміт використання було вичерпано до {time}.",
+  "Every {provider} account this task can use was out of usage. It will wait until an account reports available usage again.":
+    "Усі доступні цьому завданню облікові записи {provider} вичерпали ліміти. Воно чекатиме, доки обліковий запис знову повідомить про доступне використання.",
   "Every {seconds} sec": "Кожні {seconds} с",
   "Every account is at its limit, and the first resets {time}.":
     "Усі облікові записи досягли ліміту, перший скинеться {time}.",
@@ -5780,6 +5932,7 @@ const catalog: MessageCatalog = {
   "Every running agent in {label} stops.": "Усі запущені агенти в {label} буде зупинено.",
   "Every second": "Щосекунди",
   "Every sign-in is done.": "Усі входи виконано.",
+  "Every status has its own color.": "Кожен статус має власний колір.",
   "Every week": "Щотижня",
   "Everything outside code blocks and the terminal.": "Усе поза блоками коду та терміналом.",
   "Excerpts are hidden until the guide is rewritten for the current head.":
@@ -5836,6 +5989,7 @@ const catalog: MessageCatalog = {
   "Expands the working threads.": "Розгортає чати в роботі.",
   Experimental: "Експериментальне",
   Expired: "Прострочено",
+  "Expired · {grant} grant": "Сплив · грант {grant}",
   "Expired terminal contexts omitted from message": {
     one: "Прострочений контекст термінала пропущено в повідомленні",
     few: "Прострочені контексти термінала пропущено в повідомленні",
@@ -5894,6 +6048,12 @@ const catalog: MessageCatalog = {
   "Face ID": "Face ID",
   failed: "помилка",
   Failed: "Помилка",
+  "Failed · {count} still running": {
+    one: "Помилка · ще виконується {count}",
+    few: "Помилка · ще виконуються {count}",
+    many: "Помилка · ще виконується {count}",
+    other: "Помилка · ще виконується {count}",
+  },
   "Failed {program}": "Помилка {program}",
   "Failed tasks": "Завдання з помилкою",
   "Failed to {action}": "Не вдалося {action}",
@@ -6032,7 +6192,6 @@ const catalog: MessageCatalog = {
   "Failed to unpin thread": "Не вдалося відкріпити чат",
   'Failed to update "{title}"': "Не вдалося оновити «{title}»",
   "Failed to update auto-settle": "Не вдалося оновити автозавершення",
-  "Failed to update final review": "Не вдалося оновити підсумкове рев’ю",
   "Failed to update Needs you": "Не вдалося оновити «Потрібні ви»",
   "Failed to update network exposure.": "Не вдалося оновити мережевий доступ.",
   "Failed to update project": "Не вдалося оновити проєкт",
@@ -6051,6 +6210,7 @@ const catalog: MessageCatalog = {
   "fallback model": "резервна модель",
   "Fallback model": "Резервна модель",
   "Fallback model not saved": "Резервну модель не збережено",
+  "Family of {title}": "Родина чату {title}",
   Fast: "Швидко",
   "Fast mode": "Швидкий режим",
   "Fast mode on": "Швидкий режим увімкнено",
@@ -6139,7 +6299,6 @@ const catalog: MessageCatalog = {
   Filters: "Фільтри",
   "Filters, {count} active": "Фільтри, активних: {count}",
   "Final localhost URL": "Остаточна URL-адреса localhost",
-  "Final review": "Фінальне рев’ю",
   Find: "Знайти",
   "Find a branch": "Знайти гілку",
   "Find a model": "Знайти модель",
@@ -6184,6 +6343,8 @@ const catalog: MessageCatalog = {
   "Fit to width": "За шириною",
   "Fit width": "За шириною",
   Fix: "Виправити",
+  "Fix all": "Виправити все",
+  "Fix contrast of {pair}": "Виправити контраст: {pair}",
   "Fix failing checks": "Виправити перевірки, що не пройдені",
   "Fix findings in a thread": "Виправити знахідки в чаті",
   "Fix findings in this thread": "Виправити знахідки в цьому чаті",
@@ -6227,6 +6388,7 @@ const catalog: MessageCatalog = {
   Folders: "Папки",
   "Folders can only be referenced on a server running on this computer":
     "Посилатися на папки можна лише на сервері, що працює на цьому комп’ютері",
+  "Folds the steps of this cause.": "Згортає кроки цієї причини.",
   Follow: "Стежити",
   "Follow change request templates": "Дотримуватися шаблонів запитів на зміни",
   "Follow shared settings": "Приймати спільні налаштування",
@@ -6292,6 +6454,7 @@ const catalog: MessageCatalog = {
   "From {origin}": "Із {origin}",
   "From {ref}": "Із {ref}",
   "From {ref} (remote)": "Із {ref} (віддалена)",
+  "from {title}": "із чату {title}",
   "From t3.json": "Із t3.json",
   "From that environment's Connections, or t3 pair there":
     "З розділу «Підключення» того середовища або командою t3 pair там",
@@ -6366,6 +6529,7 @@ const catalog: MessageCatalog = {
   "Go home": "На головну",
   "Go to file": "Перейти до файлу",
   "Go to message": "Перейти до повідомлення",
+  "Go to parent chat": "Перейти до батьківського чату",
   "Go to source": "Перейти до джерела",
   "Go to threads list": "Перейти до списку чатів",
   Goal: "Мета",
@@ -6391,6 +6555,7 @@ const catalog: MessageCatalog = {
   Grayscale: "Відтінки сірого",
   Green: "Зелений",
   "Green / red (deuteranopia)": "Зелений / червоний (дейтеранопія)",
+  "Greyscale preview": "Попередній перегляд у відтінках сірого",
   "Grok and Composer use this first. Auto can use either pool.":
     "Grok і Composer спочатку використовують цей пул. Auto може використовувати будь-який.",
   Group: "Група",
@@ -6420,8 +6585,10 @@ const catalog: MessageCatalog = {
     "Передає рутинну роботу дешевшим моделям {provider} і перевіряє результат.",
   "Hands work to": "Передає роботу",
   "Hard reload": "Жорстке перезавантаження",
+  Hardware: "Обладнання",
   "hardware keyboard": "апаратна клавіатура",
   "Has conflicts": "Має конфлікти",
+  "Has room for this turn": "Вистачає квоти на цей хід",
   "Having trouble signing in?": "Проблеми з входом?",
   Header: "Заголовок",
   Headers: "Заголовки",
@@ -6462,6 +6629,7 @@ const catalog: MessageCatalog = {
   "Hide account email": "Сховати email облікового запису",
   "Hide account label": "Сховати назву облікового запису",
   "Hide changed files": "Сховати змінені файли",
+  "Hide child chats": "Сховати дочірні чати",
   "Hide connection details for {title}": "Сховати відомості про з’єднання для {title}",
   "Hide details": "Сховати подробиці",
   "Hide device controls": "Сховати елементи керування пристроєм",
@@ -6689,6 +6857,7 @@ const catalog: MessageCatalog = {
   "In a separate worktree": "В окремому worktree",
   "in a terminal {times}": "у терміналі {times}",
   "In a text field": "У текстовому полі",
+  "In background": "У фоні",
   "In each project, matches recent change descriptions and change request titles.":
     "У кожному проєкті враховує нещодавні описи змін і назви запитів на зміни.",
   "In messages": "У повідомленнях",
@@ -6710,6 +6879,7 @@ const catalog: MessageCatalog = {
   "Inactive days": "Днів неактивності",
   "Inactivity does not settle threads with a pull request. Merge and close still do.":
     "Бездіяльність не завершує чати з пул-реквестом. Злиття та закриття завершують.",
+  Incidents: "Інциденти",
   "incl. {tokens} reasoning": "зокрема міркування: {tokens}",
   "Include {file}": "Включити {file}",
   "Include all files": "Включити всі файли",
@@ -6852,6 +7022,7 @@ const catalog: MessageCatalog = {
     "Інтерактивний 3D-пристрій. Перетягуйте екран, щоб взаємодіяти. Перетягуйте поза ним або проведіть двома пальцями, щоб повернути.",
   "Interactive 3D iPhone Duo. Drag the screen to interact. Drag outside it or swipe with two fingers to turn. Pinch over the device to open or close its hinge.":
     "Інтерактивний 3D iPhone Duo. Перетягуйте екран, щоб взаємодіяти. Перетягуйте поза ним або проведіть двома пальцями, щоб повернути. Зведіть чи розведіть пальці над пристроєм, щоб відкрити або закрити шарнір.",
+  "Interactive only": "Лише інтерактивно",
   Interface: "Інтерфейс",
   "interface density": "щільність інтерфейсу",
   "Interface density": "Щільність інтерфейсу",
@@ -6983,6 +7154,8 @@ const catalog: MessageCatalog = {
     "Ліміт використання все ще блокує його до {time}.",
   "Its usage limit still holds it until about {time}.":
     "Ліміт використання все ще блокує його приблизно до {time}.",
+  "Its vote counts twice and breaks ties, so with three machines the task still runs while both of the others are off. It also votes for tasks that leave it out, without running them. It can be set once every machine in the order runs this version.":
+    "Його голос рахується двічі й вирішує нічию, тож із трьома машинами завдання виконується, навіть коли обидві інші вимкнені. Він також голосує за завдання, що його виключають, але не виконує їх. Його можна задати, коли всі машини в порядку працюють на цій версії.",
   "Its worktree could not be checked for changes that are not merged yet.":
     "Не вдалося перевірити його worktree на ще не злиті зміни.",
   "Its worktree has changes that are not merged yet: {summary}.":
@@ -7012,6 +7185,8 @@ const catalog: MessageCatalog = {
   "Keep editing": "Продовжити редагування",
   "Keep mine": "Залишити мою",
   "Keep monorepo paths separate.": "Розділяти шляхи монорепозиторію.",
+  "Keep running and archive": "Не зупиняти й архівувати",
+  "Keep running and settle": "Не зупиняти й завершити",
   "Keep running in the tray": "Працювати у треї",
   "Keep running in the tray when the window closes": "Працювати у треї після закриття вікна",
   "Keep separate": "Не об’єднувати",
@@ -7080,12 +7255,15 @@ const catalog: MessageCatalog = {
   "Large diffs are not rendered by default.": "Великі зміни за замовчуванням не відображаються.",
   "Large paste attached as {name}": "Великий фрагмент додано як {name}",
   "Largest shown": "Спочатку більші",
+  Last: "Останнє",
+  "Last {count} in this window": "Останні {count} у цьому вікні",
   "Last activity": "Остання активність",
   "Last connected at {time}": "Востаннє підключено {time}",
   "last project": "останній проєкт",
   "Last run": "Останній запуск",
   "last run {ago}": "останній запуск {ago}",
   "Last run {when}": "Останній запуск {when}",
+  "Last run {when} on {machine}": "Останній запуск {when} на {machine}",
   "Last run {when}. {size} recovered.": "Останній запуск {when}. Звільнено {size}.",
   "Last run failed": "Останній запуск завершився помилкою",
   "Last run failed: {error}": "Останній запуск не вдався: {error}",
@@ -7128,6 +7306,7 @@ const catalog: MessageCatalog = {
   "Legacy models": "Застарілі моделі",
   legal: "юридичне",
   Legal: "Правова інформація",
+  "Legal requirement": "Юридична вимога",
   "Less often": "Рідше",
   "Let a guest watch a shared thread live and send it messages; turning it off ends every guest link.":
     "Дозвольте гостю наживо стежити за спільним чатом і надсилати йому повідомлення; вимкнення завершує всі гостьові посилання.",
@@ -7197,6 +7376,8 @@ const catalog: MessageCatalog = {
     "Прив’яжіть платний обліковий запис T3 Chat, щоб отримати більше тунелів T3 Connect: до {pro} з Pro, {premier} з Premier.",
   "Link a server from its local Settings to reach it through T3 Connect.":
     "Прив’яжіть сервер у його локальних налаштуваннях, щоб підключатися до нього через T3 Connect.",
+  "Link an Anthropic Console organization and turn off automatic reload in Console billing.":
+    "Прив’яжіть організацію Anthropic Console і вимкніть автоматичне поповнення в розділі оплати Console.",
   "Link an environment": "Пов’язати середовище",
   "Link an environment from its local Settings to make it available through T3 Connect.":
     "Зв’яжіть середовище в його локальних налаштуваннях, щоб зробити його доступним через T3 Connect.",
@@ -7268,6 +7449,8 @@ const catalog: MessageCatalog = {
   "Liquid Glass": "Liquid Glass",
   list: "показати список",
   "List active threads together.": "Показувати активні чати разом.",
+  "List forks and launched chats under the chat they came from. Children start folded.":
+    "Показувати відгалуження та запущені чати під чатом, з якого вони походять. Дочірні чати спочатку згорнуті.",
   "List providers": "Показати провайдерів",
   "List sessions": "Показати сеанси",
   Listed: "Показано список",
@@ -7309,6 +7492,7 @@ const catalog: MessageCatalog = {
   "Loading {term}": "Завантаження: {term}",
   "Loading {term} conversation": "Завантаження обговорення: {term}",
   "Loading {term} diff...": "Завантаження змін: {term}...",
+  "Loading API credits": "Завантаження кредитів API",
   "Loading archive...": "Завантаження архіву...",
   "Loading archived threads": "Завантаження архівних чатів",
   "Loading artifacts...": "Завантаження артефактів...",
@@ -7467,6 +7651,7 @@ const catalog: MessageCatalog = {
     "Папки комп’ютерів, як і раніше, показують проєкт під кожним комп’ютером, де він є. Це визначає, як він відображається у фільтрах і виборі проєкту.",
   "Machine load": "Навантаження машини",
   "Machine not in this app": "Комп’ютера немає в цьому застосунку",
+  "Machine offline": "Машина офлайн",
   "Machine order for {project}": "Порядок комп’ютерів для {project}",
   "Machine over SSH": "Комп’ютер через SSH",
   "Machine to add the project to": "Комп’ютер, на який додати проєкт",
@@ -7474,6 +7659,7 @@ const catalog: MessageCatalog = {
   Machines: "Комп’ютери",
   "Machines & access": "Комп’ютери й доступ",
   "Machines breadcrumb": "Навігація комп’ютерів",
+  "Machines differ": "Комп’ютери відрізняються",
   "Machines you trust here can read PR data through each other's source control access. Enable both machines. Read and act may use broader permissions than the machine that owns them. This applies only to this device.":
     "Комп’ютери, яким ви тут довіряєте, можуть читати дані PR через доступ одне одного до системи керування версіями. Увімкніть обидва комп’ютери. «Читати й діяти» може використовувати ширші дозволи, ніж комп’ютер, якому вони належать. Діє лише на цьому пристрої.",
   "Machines: {states}": "Комп’ютери: {states}",
@@ -7535,13 +7721,13 @@ const catalog: MessageCatalog = {
   "Manual steps": "Ручні кроки",
   "Manual steps ({count})": "Ручні кроки ({count})",
   "Manual steps breadcrumb": "Навігація ручних кроків",
-  "Manual steps: {count}": "Ручні кроки: {count}",
-  "Manual steps: {count}, {money}": "Ручні кроки: {count}, {money}",
   "Manual steps: {reason}": "Ручні кроки: {reason}",
   "Manual update required": "Потрібне ручне оновлення",
   "Map {model} to model": "Зіставити {model} з моделлю",
   "Map to": "Зіставити з",
   "Map to a different model.": "Зіставте з іншою моделлю.",
+  "Mark a working thread Stalled when its agent sends nothing for this long. Stalled threads you started appear in Needs you.":
+    "Позначати робочий чат як завислий, коли його агент нічого не надсилає стільки часу. Завислі чати, які почали ви, з’являються в «Потрібні ви».",
   "Mark environment variable {name} as sensitive":
     "Позначити змінну середовища {name} як конфіденційну",
   "Mark every layer being merged ready for review.":
@@ -7549,6 +7735,7 @@ const catalog: MessageCatalog = {
   "Mark ready for review": "Позначити як готовий до рев’ю",
   "Mark servers another connected machine lacks or sets up differently":
     "Позначати сервери, яких немає на іншому підключеному комп’ютері або які там налаштовано інакше",
+  "Mark stalled threads": "Позначати завислі чати",
   "Mark this {term} as ready for review": "Позначити {term} як готовий до рев’ю",
   "Mark this draft ready for review before merging.":
     "Позначте цю чернетку готовою до рев’ю перед злиттям.",
@@ -7693,6 +7880,7 @@ const catalog: MessageCatalog = {
   minutes: "хвилин",
   Minutes: "Хвилини",
   "Minutes between runs": "Хвилин між запусками",
+  "Minutes without events before Stalled": "Хвилин без подій до стану «Завис»",
   "minutes, optional": "хвилин, необов’язково",
   "Missing here: {servers}": "Немає тут: {servers}",
   Mixed: "Різні",
@@ -7714,6 +7902,7 @@ const catalog: MessageCatalog = {
   Mocks: "Моки",
   Model: "Модель",
   "Model {model}": "Модель {model}",
+  "Model allowance": "Квота моделі",
   "Model and reasoning settings": "Налаштування моделі та міркування",
   "Model filters": "Фільтри моделей",
   "Model for new threads in this project.": "Модель для нових чатів у цьому проєкті.",
@@ -7770,7 +7959,6 @@ const catalog: MessageCatalog = {
   "More activity is available on the provider.": "Більше активності доступно у провайдера.",
   "More approval options": "Більше варіантів схвалення",
   "More comments could not be loaded": "Не вдалося завантажити інші коментарі",
-  "More composer controls": "Більше елементів керування",
   "More device actions": "Більше дій з пристроєм",
   "More filters": "Більше фільтрів",
   "More info": "Докладніше",
@@ -7850,7 +8038,9 @@ const catalog: MessageCatalog = {
   "Need a pairing link?": "Потрібне посилання сполучення?",
   "needs a manual update": "потрібне ручне оновлення",
   "needs a newer desktop app": "потрібен новіший настільний застосунок",
+  "Needs approval": "Потрібне схвалення",
   "Needs attention": "Потрібна увага",
+  "Needs input": "Потрібна відповідь",
   "Needs Keychain access to read its cookies.":
     "Потрібен доступ до Keychain, щоб прочитати його cookie.",
   "Needs sign-in": "Потрібен вхід",
@@ -7859,6 +8049,8 @@ const catalog: MessageCatalog = {
   "Needs you box": "Блок «Потрібні ви»",
   "Negate {name}": "Заперечити {name}",
   "Negate group": "Заперечити групу",
+  "Nest child chats": "Вкладати дочірні чати",
+  "Child chats": "Дочірні чати",
   Network: "Мережа",
   "Network access": "Мережевий доступ",
   "Network error": "Помилка мережі",
@@ -7985,6 +8177,7 @@ const catalog: MessageCatalog = {
   "Next week": "Наступного тижня",
   "Next, choose your shortcut.": "Далі виберіть скорочення.",
   "Next: {title}": "Далі: {title}",
+  "Night starts at": "Ніч починається о",
   Nightly: "Нічний",
   "Nightly artwork": "Ілюстрація Nightly",
   "Nightly updates are turned off on this machine. Switch to the stable channel to keep getting updates.":
@@ -8014,6 +8207,7 @@ const catalog: MessageCatalog = {
   "No Android virtual devices found. Create one in Android Studio's Device Manager, then refresh.":
     "Віртуальних пристроїв Android не знайдено. Створіть один у Device Manager в Android Studio, а потім оновіть.",
   "no answer in time": "немає відповіді вчасно",
+  "No API credit left this cycle": "У цьому циклі API-кредитів не залишилося",
   "No app on this device can show this format. Save or share it to open it elsewhere.":
     "Жоден застосунок на цьому пристрої не може показати цей формат. Збережіть його або поділіться, щоб відкрити деінде.",
   "No approval pending": "Немає схвалень в очікуванні",
@@ -8086,6 +8280,7 @@ const catalog: MessageCatalog = {
     "Жодне середовище не відповідає поточним фільтрам. Змініть фільтри, щоб створити завдання.",
   "No environments match these filters. Change the filter above.":
     "Жодне середовище не відповідає цим фільтрам. Змініть фільтр вище.",
+  "no events for {elapsed}": "немає подій {elapsed}",
   "No events yet.": "Подій ще немає.",
   "No existing Claude Code or Codex projects found.":
     "Наявних проєктів Claude Code чи Codex не знайдено.",
@@ -8175,6 +8370,7 @@ const catalog: MessageCatalog = {
   "No newer version is available yet.": "Новішої версії поки немає.",
   "No non-test files loaded yet": "Нетестові файли ще не завантажено",
   "No note": "Без нотатки",
+  "No notices since this window opened.": "Відколи це вікно відкрито, сповіщень не було.",
   "No open {label}": "Немає відкритого {label}",
   "No open threads": "Немає відкритих чатів",
   "No other environments are published to your account yet. Publish one from another device and it will show up here.":
@@ -8338,6 +8534,8 @@ const catalog: MessageCatalog = {
   "Not available": "Недоступно",
   "Not available on {environments}: they run an older T3.CodeShip.":
     "Недоступно на {environments}: там працює старіша версія T3.CodeShip.",
+  "Not available on {scope}. Choose a machine that supports it.":
+    "Недоступно на {scope}. Виберіть машину, що це підтримує.",
   "Not available on this device": "Недоступно на цьому пристрої",
   "Not available on this server: {hint}": "Недоступно на цьому сервері: {hint}",
   "Not back after {minutes} minutes": "Не повернувся після {minutes} хв",
@@ -8365,13 +8563,13 @@ const catalog: MessageCatalog = {
   "Not installed on this machine.": "Не встановлено на цьому комп’ютері.",
   "Not installed.": "Не встановлено.",
   "Not linked": "Не зв’язано",
+  "Not linked: {plans}": "Не пов’язано: {plans}",
   "Not now": "Не зараз",
   "Not on {machines}": "Немає на: {machines}",
   "Not on a draft thread": "Не в чернетці чату",
   "Not on: {machines}": "Не на: {machines}",
   "Not read on this machine yet. Saving or the next run reads it.":
     "На цій машині ще не прочитано. Збереження або наступний запуск прочитає його.",
-  "Not ready": "Не готово",
   "Not ready yet. Finish the step above.": "Ще не готово. Завершіть крок вище.",
   "Not reported": "Не повідомлено",
   "Not responding to Stop": "Немає відповіді на «Зупинити»",
@@ -8470,12 +8668,14 @@ const catalog: MessageCatalog = {
     "На {host} відкрийте Налаштування > Комп’ютери й доступ і ввімкніть T3 Connect.",
   "on {label}": "на {label}",
   "on {machine}": "на {machine}",
+  "On {machine}": "На {machine}",
   "On {machines}": "На: {machines}",
   "On {name}": "На {name}",
   "On {source} it lives in {location}. Pull that repository on {target} to get it; for agent-config, its check --fix also links missing skills.":
     "На {source} вона розташована в {location}. Виконайте pull цього репозиторію на {target}, щоб отримати її; для agent-config команда check --fix також підключає відсутні навички.",
   "On a draft thread": "У чернетці чату",
   "On a tailnet, run {command} instead.": "У tailnet натомість виконайте {command}.",
+  "On all machines ({count})": "На всіх комп’ютерах ({count})",
   "On another machine, so this machine's agent can't read it. Remove it or switch back to send.":
     "Він на іншому комп’ютері, тому агент цього комп’ютера не може його прочитати. Видаліть його або поверніться назад, щоб надіслати.",
   "On demand": "На вимогу",
@@ -8520,6 +8720,7 @@ const catalog: MessageCatalog = {
   "One tab open": "Відкрита одна вкладка",
   "One UI": "One UI",
   "One-year token": "Токен на один рік",
+  Ongoing: "Триває",
   "Ongoing activity enabled": "Поточну активність ввімкнено",
   "Ongoing activity unavailable": "Поточна активність недоступна",
   "Ongoing Agent Activity": "Поточна активність агента",
@@ -8535,6 +8736,7 @@ const catalog: MessageCatalog = {
   "Only actions that commit can move to a new feature branch. Create a branch yourself or continue on {branch}.":
     "Перейти на нову гілку функції можуть лише дії з комітом. Створіть гілку самі або продовжте в {branch}.",
   "Only available in the desktop app.": "Доступно лише в десктопному застосунку.",
+  "Only available route": "Єдиний доступний варіант",
   "Only built-in themes show artwork, so this theme shows the version pill.":
     "Ілюстрацію показують лише вбудовані теми, тому ця тема показує мітку версії.",
   "Only built-in themes show artwork.": "Ілюстрацію показують лише вбудовані теми.",
@@ -8560,6 +8762,8 @@ const catalog: MessageCatalog = {
     "Підключитися може лише цей комп’ютер. Перезапустіть із не-loopback хостом для віддаленого сполучення.",
   "Only UTF-8 text and images can be opened inside an archive.":
     "В архіві можна відкривати лише текст UTF-8 та зображення.",
+  "Only what needs you has color: amber to answer, red when it failed.":
+    "Кольоровим лишається тільки те, що чекає на вас: бурштиновий, коли треба відповісти, червоний, коли сталася помилка.",
   "Only you": "Лише ви",
   open: "відкрити",
   Open: "Відкрити",
@@ -8575,6 +8779,7 @@ const catalog: MessageCatalog = {
   "Open {relationship} in this chat": "Відкрити {relationship} у цьому чаті",
   "Open {repository} repository": "Відкрити репозиторій {repository}",
   "Open {store}": "Відкрити {store}",
+  "Open {task}": "Відкрити {task}",
   "Open {term}": "Відкрити {term}",
   "Open {term} #{number} on host": "Відкрити {term} #{number} на хості",
   "Open {title}": "Відкрити {title}",
@@ -8593,7 +8798,6 @@ const catalog: MessageCatalog = {
   "Open a surface": "Відкрити панель",
   "Open activity on host": "Відкрити активність на хості",
   "Open agents, {summary}": "Відкрити агентів, {summary}",
-  "Open all environments": "Відкрити всі середовища",
   "Open an app first.": "Спершу відкрийте застосунок.",
   "Open Android Settings, select T3.CodeShip, then enable Live Updates in Notifications.":
     "Відкрийте налаштування Android, виберіть T3.CodeShip, потім увімкніть живі оновлення в розділі «Сповіщення».",
@@ -8619,6 +8823,8 @@ const catalog: MessageCatalog = {
   "Open ChatGPT usage": "Відкрити використання в ChatGPT",
   "Open checks on provider": "Відкрити перевірки у провайдера",
   "Open checks: {summary}": "Відкрити перевірки: {summary}",
+  "Open claude.ai → Settings → Billing → API credits and claim the grant for this plan.":
+    "Відкрийте claude.ai → Settings → Billing → API credits і отримайте кредити для цього плану.",
   "Open commit {sha}": "Відкрити коміт {sha}",
   "Open composer to compact and send": "Відкрийте поле повідомлення, щоб стиснути й надіслати",
   "Open context": "Відкрити контекст",
@@ -8715,6 +8921,7 @@ const catalog: MessageCatalog = {
   "Open provider setup to sign in with Google.":
     "Відкрийте налаштування провайдера, щоб увійти через Google.",
   "Open provider setup to sign in.": "Відкрийте налаштування провайдера, щоб увійти.",
+  "Open providers": "Відкрити провайдерів",
   "Open pull request #{number}, {state}: {title}":
     "Відкрити пул-реквест #{number}, {state}: {title}",
   "Open pull requests": "Відкрити пул-реквести",
@@ -8994,6 +9201,7 @@ const catalog: MessageCatalog = {
   "Partial diff": "Часткові зміни",
   "Partial diff preview": "Частковий перегляд змін",
   "Partial file": "Частина файлу",
+  "Partial quota reading": "Неповні дані про квоту",
   Passed: "Пройдено",
   "Passed for today": "Сьогодні вже минуло",
   Passing: "Пройдено",
@@ -9049,6 +9257,7 @@ const catalog: MessageCatalog = {
   "Pause group": "Призупинити групу",
   "Pause group “{group}”?": "Призупинити групу «{group}»?",
   "Pause group {group}": "Призупинити групу {group}",
+  "Pause on all machines": "Призупинити на всіх комп’ютерах",
   "Pause on battery": "Призупиняти при роботі від батареї",
   "Pause on client low power": "Призупиняти при низькому енергоспоживанні клієнта",
   "Pause on every machine": "Призупинити на всіх комп’ютерах",
@@ -9069,6 +9278,8 @@ const catalog: MessageCatalog = {
   "Pending review · Tap to edit": "Рев’ю в очікуванні · Торкніться, щоб змінити",
   "Pending. Sent when you submit the review": "Очікує. Буде надіслано, коли ви подасте рев’ю",
   "Per 1M tokens": "За 1 млн токенів",
+  "Per machine": "Для кожного комп’ютера",
+  "Per project": "Для кожного проєкту",
   Performance: "Продуктивність",
   "Performed {count} other actions": {
     one: "Виконано {count} іншу дію",
@@ -9086,7 +9297,6 @@ const catalog: MessageCatalog = {
   "Permissions have changed for {machine}": "Дозволи для {machine} змінилися",
   "Permissions have changed for {name}": "Дозволи змінилися для {name}",
   "Permissions: {mode}": "Дозволи: {mode}",
-  "Permissions: {mode}. {description}": "Дозволи: {mode}. {description}",
   Personal: "Особиста",
   "Phase {number}": "Фаза {number}",
   Phone: "Телефон",
@@ -9200,7 +9410,12 @@ const catalog: MessageCatalog = {
   "Preparing worktree...": "Підготовка worktree...",
   "Preparing...": "Підготовка...",
   "Presentation template": "Шаблон презентації",
+  "Preserves allowance for cross-provider work":
+    "Зберігає квоту для спільної роботи кількох провайдерів",
+  "Preserves allowance for required workflow rounds":
+    "Зберігає квоту для обов’язкових етапів завдання",
   "Preset…": "Набір…",
+  Presets: "Набори",
   "Press {modifier} + Enter for single-line prompts or {modifier} + Shift + Enter for multiline prompts to {alternate} instead for one message.":
     "Натисніть {modifier} + Enter для однорядкових запитів або {modifier} + Shift + Enter для багаторядкових, щоб для одного повідомлення {alternate}.",
   "Press {modifier} + Enter to {alternate} instead for one message.":
@@ -9305,6 +9520,7 @@ const catalog: MessageCatalog = {
     other: "Pro · до {count} тунеля.",
   },
   "proactive panels": "автоматичні панелі",
+  Problems: "Проблеми",
   process: "процес",
   Process: "Процес",
   "Process already exited": "Процес уже завершився",
@@ -9537,6 +9753,7 @@ const catalog: MessageCatalog = {
   "Quit shortcut behavior": "Поведінка скорочення для виходу",
   "Quit the browser first so its cookie database can be read.":
     "Спершу закрийте браузер, щоб можна було прочитати його базу cookie.",
+  "Quota unknown": "Квота невідома",
   Quote: "Цитата",
   "Quote is too long": "Цитата надто довга",
   "Quoted assistant text: {label}": "Цитований текст асистента: {label}",
@@ -9637,6 +9854,7 @@ const catalog: MessageCatalog = {
   "Reading existing terminal sessions.": "Читання наявних сеансів термінала.",
   "Reading its settings…": "Читання налаштувань…",
   "Reading the change...": "Читання змін...",
+  "Reading was {duration} old at selection": "На момент вибору даним було {duration}",
   "Reading…": "Читання…",
   "Reads a pull request over many steps to write its review guide, so a stronger model helps.":
     "Читає пул-реквест за багато кроків, щоб написати посібник з рев’ю, тож сильніша модель допомагає.",
@@ -9666,6 +9884,7 @@ const catalog: MessageCatalog = {
     other: "Отримано {count} оновлення",
   },
   "receives changes from": "отримує зміни з",
+  "Recent notices": "Останні сповіщення",
   "Recent requests to this task's webhook URL.": "Останні запити до URL вебгука цього завдання.",
   "Recent threads": "Останні чати",
   "Recent Threads": "Нещодавні чати",
@@ -9750,6 +9969,7 @@ const catalog: MessageCatalog = {
   "Recording preview": "Перегляд запису",
   "Recording saved": "Запис збережено",
   Recordings: "Записи",
+  Recovered: "Відновлено",
   "Recovered ({count})": "Відновилися ({count})",
   Recovery: "Відновлення",
   recurring: "повторювані",
@@ -9776,6 +9996,7 @@ const catalog: MessageCatalog = {
   "Refresh archived threads": "Оновити архівні чати",
   "Refresh artifacts": "Оновити артефакти",
   "Refresh cloud environments": "Оновити хмарні середовища",
+  "Refresh credits": "Оновити кредити",
   "Refresh current diff": "Оновити поточні зміни",
   "Refresh devices": "Оновити пристрої",
   "Refresh diff": "Оновити зміни",
@@ -10015,7 +10236,6 @@ const catalog: MessageCatalog = {
   "Remove review request": "Скасувати запит рев’ю",
   "Remove review request from {login}": "Скасувати запит рев’ю від {login}",
   "Remove review request from {login} team": "Скасувати запит рев’ю від команди {login}",
-  "Remove reviewer {number}": "Видалити рецензента {number}",
   "Remove route": "Видалити маршрут",
   "Remove row": "Видалити рядок",
   "Remove selected": "Видалити вибране",
@@ -10063,6 +10283,7 @@ const catalog: MessageCatalog = {
   "Removed {server}": "{server} видалено",
   "removed code, showing {shown} of {total} diff lines":
     "видалений код, показано {shown} із {total} рядків змін",
+  "Removed line:": "Видалено рядок:",
   "Removed profile": "Профіль видалено",
   "Removed queued message": "Повідомлення прибрано з черги",
   "Removing deletes its URL or command and any keys stored with it.":
@@ -10157,6 +10378,7 @@ const catalog: MessageCatalog = {
     "Вимагати другого натискання вбудованої дії архівування, перш ніж чат буде архівовано.",
   "Require signature": "Вимагати підпис",
   Required: "Обов’язково",
+  "Required tools are available": "Потрібні інструменти доступні",
   "Required tools are installed automatically when needed. Checking versions does not install or start anything.":
     "Потрібні інструменти встановлюються автоматично, коли вони знадобляться. Перевірка версій нічого не встановлює й не запускає.",
   "Requires access to your Cursor login in macOS Keychain.":
@@ -10166,6 +10388,9 @@ const catalog: MessageCatalog = {
   Research: "Дослідження",
   Reset: "Скинути",
   "Reset {label} to default": "Скинути {label} до значення за замовчуванням",
+  "Reset {reset}": "Поновлення {reset}",
+  "Reset {reset} ({duration} after selection)":
+    "Поновлення {reset} (через {duration} після вибору)",
   "Reset all": "Скинути все",
   "Reset all settings": "Скинути всі налаштування",
   "Reset applied. Your windows have cleared.": "Скидання застосовано. Ваші вікна очищено.",
@@ -10221,6 +10446,7 @@ const catalog: MessageCatalog = {
   Resolved: "Розв’язано",
   "Resolved (native)": "Розв’язано (нативно)",
   "Resolved (portable)": "Розв’язано (переносно)",
+  "Resolved after {duration}": "Розв’язано через {duration}",
   "Resolved or dismissed": "Розв’язані або відхилені",
   "Resolving {kind}...": "Визначення: {kind}...",
   "Resource checks are still running. You can choose a machine in the composer.":
@@ -10291,6 +10517,7 @@ const catalog: MessageCatalog = {
   "Resume group {group}": "Відновити групу {group}",
   "Resume interrupted threads after an update or restart.":
     "Відновлювати перервані чати після оновлення чи перезапуску.",
+  "Resume on all machines": "Відновити на всіх комп’ютерах",
   "Resume on every machine": "Відновити на всіх комп’ютерах",
   "Resume queue": "Відновити чергу",
   "Resume thread": "Відновити чат",
@@ -10403,9 +10630,7 @@ const catalog: MessageCatalog = {
   "Review guides are disabled for this server.": "Посібники з рев’ю вимкнено для цього сервера.",
   "Review guides are off. Turn them on in Source control & worktrees.":
     "Посібники з рев’ю вимкнено. Увімкніть їх у розділі «Система керування версіями й worktree».",
-  "Review instructions": "Інструкції для рев’ю",
   "Review link…": "Переглянути зв’язок…",
-  "Review new threads": "Рев’ю нових чатів",
   "Review request to {login} taken back": "Запит на рев’ю до {login} відкликано",
   "Review requested": "Запитано рев’ю",
   "Review requested from {login}": "Запитано рев’ю в {login}",
@@ -10426,8 +10651,6 @@ const catalog: MessageCatalog = {
     "Перегляньте, що працює в цьому середовищі, перш ніж використовувати симулятори й емулятори.",
   "Review your usage settings in ChatGPT.": "Перегляньте налаштування використання в ChatGPT.",
   "Reviewed {time}": "Перевірено {time}",
-  "Reviewer {number}": "Рецензент {number}",
-  "Reviewer {number} model": "Модель рецензента {number}",
   "Reviewer ID": "ID рецензента",
   "Reviewer login or ID": "Логін або ID рецензента",
   Reviewers: "Рецензенти",
@@ -10476,6 +10699,9 @@ const catalog: MessageCatalog = {
   "Rotate URL?": "Змінити URL?",
   "Rotate viewport": "Повернути область перегляду",
   "Rotated logs": "Ротовані журнали",
+  "Rotates across available providers": "Використовує доступних провайдерів по черзі",
+  "Rotates because available usage cannot yet be compared":
+    "Чергує провайдерів, оскільки їхні доступні квоти поки що неможливо порівняти",
   "Rotating…": "Змінення…",
   Route: "Маршрут",
   "Route {position} of {count}": "Маршрут {position} з {count}",
@@ -10520,6 +10746,7 @@ const catalog: MessageCatalog = {
   "Run JavaScript": "Виконати JavaScript",
   "Run now": "Запустити зараз",
   "Run now on": "Запустити зараз на",
+  "Run now on {machine}": "Запустити зараз на {machine}",
   "Run on": "Запускати на",
   "Run on {machine}": "Запускати на {machine}",
   "Run on your computer:": "Виконайте на вашому комп’ютері:",
@@ -10571,6 +10798,8 @@ const catalog: MessageCatalog = {
   "Runs {model}. Set Auto mode in Settings › Providers on web or desktop.":
     "Запускає {model}. Налаштуйте автоматичний режим у Налаштування › Провайдери у вебверсії чи на десктопі.",
   "runs a preview build": "використовує попередню збірку",
+  "Runs a tiny billable check when API credits are next in expiry order. The account stays blocked until the next cycle or the API confirms available credit.":
+    "Виконує коротку платну перевірку, коли черга кредитів API настає за строком дії. Обліковий запис залишається заблокованим до наступного циклу або підтвердження доступних кредитів через API.",
   "Runs before each scheduled run, in the project folder, as one program with its arguments (no shell; ~/ is your home folder). Exit code 0 starts the chat, 10 skips the run, anything else starts the chat anyway. Run now skips the check.":
     "Виконується перед кожним запланованим запуском у теці проєкту як одна програма з аргументами (без оболонки; ~/ це ваша домашня тека). Код завершення 0 запускає чат, 10 пропускає запуск, будь-який інший усе одно запускає чат. «Запустити зараз» пропускає перевірку.",
   "Runs failed": "Запуски завершились збоєм",
@@ -10618,6 +10847,7 @@ const catalog: MessageCatalog = {
   "Same as the thread": "Як у чаті",
   "Same as titles": "Як для назв",
   "Same as writing": "Як для написання",
+  "Same cause": "Спільна причина",
   "Same command again and again": "Одна й та сама команда знову і знову",
   "Same on all machines": "Однаково на всіх комп’ютерах",
   "Same repository": "Той самий репозиторій",
@@ -10732,7 +10962,9 @@ const catalog: MessageCatalog = {
     many: "Заплановані завдання: останні запуски {count} завдань не вдалися",
     other: "Заплановані завдання: останні запуски {count} завдання не вдалися",
   },
+  "scheduled: {title}": "за розкладом: {title}",
   Scheme: "Схема",
+  "Scope of {setting}: {scope}": "Де діє «{setting}»: {scope}",
   "Screen Recording": "Запис екрана",
   "Screenshot · Shift-click to record": "Знімок екрана · Shift-клік для запису",
   "Screenshot capture failed ({status}). Try again.":
@@ -11095,8 +11327,14 @@ const catalog: MessageCatalog = {
   },
   "Settle finished threads": "Завершити готові чати",
   "Settle thread": "Завершити чат",
-  "Settle threads started by a scheduled task when they finish and have no pending work.":
-    "Завершувати чати, запущені за розкладом, після виконання, якщо не залишилося незавершених дій.",
+  "Settle threads a scheduled task or another chat started once they finish cleanly with nothing pending. Writing in one keeps it active.":
+    "Завершувати чати, запущені за розкладом або іншим чатом, коли вони успішно виконані й нічого не очікують. Якщо ви напишете в такому чаті, він залишиться активним.",
+  "Settle while {count} child chats are still running?": {
+    one: "Завершити, поки {count} дочірній чат ще працює?",
+    few: "Завершити, поки {count} дочірні чати ще працюють?",
+    many: "Завершити, поки {count} дочірніх чатів ще працює?",
+    other: "Завершити, поки {count} дочірнього чату ще працює?",
+  },
   Settled: "Завершені",
   "Settled {count} threads": {
     one: "Завершено {count} чат",
@@ -11105,8 +11343,15 @@ const catalog: MessageCatalog = {
     other: "Завершено {count} чату",
   },
   "Settled {time}": "Завершено {time}",
+  "Settled after handing back its result": "Завершено після передачі результату",
+  "Settled after no activity": "Завершено через відсутність активності",
+  "Settled by its agent": "Завершено його агентом",
+  "Settled by you": "Завершено вами",
   "Settled chats": "Завершені чати",
   "Settled thread": "Завершений чат",
+  "Settled when its agent-started work finished":
+    "Завершено, коли робота, запущена агентом, закінчилася",
+  "Settled when its pull request closed": "Завершено після закриття пул-реквесту",
   setup: "налаштування",
   Setup: "Налаштування",
   "Setup continues…": "Налаштування триває…",
@@ -11130,6 +11375,7 @@ const catalog: MessageCatalog = {
   "Share…": "Поділитися…",
   Shared: "Спільний",
   "Shared across models": "Спільні для всіх моделей",
+  "Shared allowance": "Спільна квота",
   "Shared background policy": "Спільна фонова політика",
   "Shared Codex config, sessions, and state.": "Спільна конфігурація, сеанси та стан Codex.",
   "Shared policy": "Спільна політика",
@@ -11139,6 +11385,8 @@ const catalog: MessageCatalog = {
     "Спільні налаштування зберігаються лише на комп’ютерах, які їх приймають.",
   "Shared settings require permission to change every checkout in this group.":
     "Для спільних налаштувань потрібен дозвіл змінювати кожну робочу копію в цій групі.",
+  "Shares usage history with {account}, so remaining credit is unknown.":
+    "Має спільну історію використання з {account}, тому залишок кредитів невідомий.",
   Sheet: "Аркуш",
   "Sheet {page} of {total}": "Аркуш {page} з {total}",
   Sheets: "Аркуші",
@@ -11212,6 +11460,7 @@ const catalog: MessageCatalog = {
   "Show all ({count})": "Показати всі ({count})",
   "Show all {count} queued": "Показати всі ({count}) у черзі",
   "Show all capabilities": "Показати всі можливості",
+  "Show all chats": "Показати всі чати",
   "Show all environments": "Показати всі середовища",
   "Show all in": "Показувати всі у",
   "Show all in…": "Показувати всі у…",
@@ -11221,6 +11470,7 @@ const catalog: MessageCatalog = {
   "Show app": "Показати застосунок",
   "Show Borders": "Показувати межі",
   "Show changed files": "Показати змінені файли",
+  "Show child chats": "Показати дочірні чати",
   "Show code": "Показати код",
   "Show connection details for {title}": "Показати відомості про з’єднання для {title}",
   "Show details": "Показати подробиці",
@@ -11274,7 +11524,9 @@ const catalog: MessageCatalog = {
   "Show notice details": "Показати деталі сповіщення",
   "Show oldest activity first": "Спочатку найстаріша активність",
   "Show oldest comments first": "Спочатку найстаріші коментарі",
+  "Show on all machines in": "Показувати на всіх комп’ютерах у",
   "Show only {count} recent conversations": "Показати лише останні обговорення: {count}",
+  "Show only this chat's family": "Показати лише родину цього чату",
   "Show pressed keys and shortcuts in new recordings. Password fields are excluded.":
     "Показувати натиснуті клавіші та комбінації в нових записах. Поля паролів виключено.",
   "Show preview": "Показати попередній перегляд",
@@ -11285,6 +11537,7 @@ const catalog: MessageCatalog = {
   "Show rendered markdown": "Показати відрендерений markdown",
   "Show rendered page": "Показати сторінку",
   "Show requests": "Показати запити",
+  "Show running work": "Показати запущену роботу",
   "Show screenshot": "Показати знімок екрана",
   "Show service interfaces before implementations. Skip test files unless they change behavior. Keep summaries to two sentences.":
     "Показуйте інтерфейси сервісів перед реалізаціями. Пропускайте тестові файли, якщо вони не змінюють поведінку. Пишіть підсумки у двох реченнях.",
@@ -11310,6 +11563,7 @@ const catalog: MessageCatalog = {
   "Show threads from every environment": "Показати чати з усіх середовищ",
   "Show threads from every project": "Показати чати з усіх проєктів",
   "Show title details": "Показати деталі назви",
+  "Show when the summary line is open": "Показувати, коли рядок підсумку відкрито",
   "Show where {color} is used": "Показати, де використовується {color}",
   "Show whitespace changes": "Показати зміни пробілів",
   "Showing {count} of {total} refs": "Показано {count} із {total} посилань",
@@ -11334,11 +11588,13 @@ const catalog: MessageCatalog = {
   "Showing the newest {count} pages.": "Показано {count} найновіших сторінок.",
   "Showing the source response. The saved quote is unchanged.":
     "Показано вихідну відповідь. Збережена цитата не змінилася.",
+  Shown: "Показано",
   "Shown in picker": "Показується у виборі",
   "Shown in the provider list and model picker.":
     "Показується в списку провайдерів і виборі моделі.",
   "Shown in the provider list.": "Показується в списку провайдерів.",
   "Shows dictation controls": "Показує елементи керування диктуванням",
+  "Shows the steps of this cause.": "Показує кроки цієї причини.",
   "Shrinks {size} a day": "Зменшується на {size} за день",
   "Shut down device": "Вимкнути пристрій",
   "Shutting down…": "Вимкнення…",
@@ -11544,6 +11800,8 @@ const catalog: MessageCatalog = {
   "Some attachments could not be copied. Reconnect to the source environment and copy them again.":
     "Деякі вкладення не вдалося скопіювати. Підключіться до вихідного середовища й скопіюйте їх знову.",
   "Some attachments were not restored": "Деякі вкладення не відновлено",
+  "Some capacity is reserved for upcoming work":
+    "Частину квоти зарезервовано для запланованої роботи",
   "Some checks haven't completed yet": "Деякі перевірки ще не завершилися",
   "Some checks were not successful": "Деякі перевірки не пройдено",
   "Some context is unavailable": "Частина контексту недоступна",
@@ -11560,10 +11818,14 @@ const catalog: MessageCatalog = {
   "Some settings are managed by {organizations} and cannot be changed here.":
     "Деякі налаштування керуються організаціями {organizations} і не можуть бути змінені тут.",
   "Some shared content was skipped": "Частину спільного вмісту пропущено",
+  "Some text or controls fall below WCAG AA.":
+    "Деякий текст або елементи керування не відповідають WCAG AA.",
   "Some thread history could not be imported.": "Не вдалося імпортувати частину історії чатів.",
   "Some totals may be out of date": "Деякі підсумки можуть бути застарілими",
   "Some trace files could not be read, so diagnostics may be incomplete. {message}":
     "Деякі файли трасування не вдалося прочитати, тож діагностика може бути неповною. {message}",
+  "Some usage could not be priced; remaining credit is unknown.":
+    "Частину використання не вдалося оцінити; залишок кредитів невідомий.",
   "Some workspace entries are not shown.": "Деякі елементи робочого простору не показано.",
   "Something went wrong.": "Щось пішло не так.",
   "Something went wrong. Try again.": "Щось пішло не так. Спробуйте ще раз.",
@@ -11593,7 +11855,10 @@ const catalog: MessageCatalog = {
   "Speaker notes": "Нотатки доповідача",
   "Specific checkout": "Конкретна робоча копія",
   Speech: "Мовлення",
+  "Spend is estimated from this environment’s recorded usage. Check Anthropic Console for the authoritative balance. CodeShip does not impose a spending cap; keep automatic reload off.":
+    "Витрати оцінено за використанням, записаним у цьому середовищі. Точний залишок перевіряйте в Anthropic Console. CodeShip не обмежує витрати; залишайте автоматичне поповнення вимкненим.",
   "Spend prepaid credits": "Витрачати передплачені кредити",
+  "Spent · {grant} grant": "Витрачено · грант {grant}",
   Split: "Розділений",
   "Split diff view": "Розділений вигляд змін",
   "Split long work into new chats or hand it off.":
@@ -11642,6 +11907,9 @@ const catalog: MessageCatalog = {
   "Stage: {stage}": "Етап: {stage}",
   "Staged, unstaged, and untracked files":
     "Проіндексовані, непроіндексовані та невідстежувані файли",
+  Stalled: "Завис",
+  "stalled threads": "завислі чати",
+  "Stalled: no events from the agent": "Завис: від агента немає подій",
   Standard: "Стандартний",
   "Standard Android navigation bar and side rail.":
     "Стандартна панель навігації Android і бічна панель.",
@@ -11753,6 +12021,8 @@ const catalog: MessageCatalog = {
   State: "Стан",
   "Static prefix": "Статичний префікс",
   Status: "Стан",
+  "status colors": "кольори статусів",
+  "Status colors": "Кольори статусів",
   "status pending": "стан очікує",
   "Status unknown": "Стан невідомий",
   "Stays signed in for a year with no renewals. Suits accounts that run scheduled tasks. Requires Pro, Max, Ultra, Team or Enterprise. Sessions on this account cannot use Remote Control or claude.ai connectors; MCP servers configured on this machine still work.":
@@ -11786,15 +12056,20 @@ const catalog: MessageCatalog = {
   "Stop {number} of {total}": "Етап {number} із {total}",
   "Stop {number}, read": "Етап {number}, прочитано",
   "Stop {number}: {title}": "Зупинка {number}: {title}",
+  "Stop {task}": "Зупинити {task}",
   "Stop agent": "Зупинити агента",
   "Stop agent {label}": "Зупинити агента {label}",
   "Stop agent?": "Зупинити агента?",
+  "Stop all": "Зупинити все",
   "stop and send": "зупинити й надіслати",
   "Stop and send": "Зупинити й надіслати",
   "Stop and send message": "Зупинити й надіслати повідомлення",
   "Stop background work": "Зупинити фонову роботу",
   "Stop entire workflow": "Зупинити весь робочий процес",
+  "Stop it and archive": "Зупинити його і архівувати",
+  "Stop it and settle": "Зупинити його і завершити",
   "Stop localhost:{port}": "Зупинити localhost:{port}",
+  "Stop nesting child chats": "Не вкладати дочірні чати",
   "Stop recording": "Зупинити запис",
   "Stop server": "Зупинити сервер",
   "Stop sharing": "Припинити спільний доступ",
@@ -11809,6 +12084,8 @@ const catalog: MessageCatalog = {
   "Stop the current turn and send it instead": "Зупинити поточний хід і надіслати замість нього",
   "Stop the provider from automatically merging this {term}.":
     "Вимкнути автоматичне злиття провайдером: {term}.",
+  "Stop them and archive": "Зупинити їх і архівувати",
+  "Stop them and settle": "Зупинити їх і завершити",
   "Stop waiting": "Не чекати",
   "stop watching": "припинити стеження",
   "Stop watching": "Припинити стеження",
@@ -11946,6 +12223,7 @@ const catalog: MessageCatalog = {
   "Switching to WebRTC.": "Перехід на WebRTC.",
   "Switching uses another subscription account of the same provider. Some providers' terms forbid using extra accounts to get around limits. Custom keeps account switching without automatic resume until you choose an action.":
     "Перемикання використовує інший обліковий запис із підпискою того самого провайдера. Умови деяких провайдерів забороняють використовувати додаткові облікові записи для обходу лімітів. Власний варіант зберігає перемикання облікових записів без автоматичного відновлення, доки ви не виберете дію.",
+  "Switching...": "Перемикаємо...",
   "Sync ref": "Синхронізувати посилання",
   "Syncing messages...": "Синхронізація повідомлень…",
   "Syncing threads...": "Синхронізація чатів...",
@@ -12260,6 +12538,8 @@ const catalog: MessageCatalog = {
   "The {term} is in the composer. Type your question, then send.":
     "{term} у полі повідомлення. Введіть запитання та надішліть.",
   "the access token saved here": "токен доступу, збережений тут",
+  "The account is waiting for available usage.":
+    "Обліковий запис очікує на доступний ліміт використання.",
   "The account shorthand, sign-in address without https://, or ID that op account list shows.":
     "Скорочена назва облікового запису, адреса входу без https:// або ID, який показує op account list.",
   "The ACP could not be prepared.": "Не вдалося підготувати ACP.",
@@ -12472,6 +12752,8 @@ const catalog: MessageCatalog = {
     "Файл не знайдено на комп’ютері {machine} за шляхом {path}.",
   "The filter checks file names and folder paths.":
     "Фільтр перевіряє імена файлів і шляхи до папок.",
+  "The first one has room again {time}. Another provider can run this chat now.":
+    "Перший відновиться {time}. Цей чат уже може виконати інший провайдер.",
   "The folder for threads without a project could not be created.":
     "Не вдалося створити папку для чатів без проєкту.",
   "The folder for threads without a project has not reached this device yet. Try again.":
@@ -12595,6 +12877,8 @@ const catalog: MessageCatalog = {
     "Назву вибирає агент. Схвалення повертається до {host} на комп’ютері, який відкрив цю сторінку. Схвалюйте лише вхід, який ви щойно почали.",
   "The name needs at least one letter or digit.":
     "Ім’я має містити принаймні одну літеру або цифру.",
+  "The next event from the agent clears the Stalled state.":
+    "Наступна подія від агента знімає стан «Завис».",
   "The only comment is hidden by the filter.": "Єдиний коментар приховано фільтром.",
   "The original attachment is no longer available.": "Початкове вкладення більше недоступне.",
   "the other machine": "інший комп’ютер",
@@ -12676,6 +12960,8 @@ const catalog: MessageCatalog = {
     "Встановлення клієнта ретранслятора завершилося без остаточного стану.",
   "The relay client is still unavailable after installation.":
     "Клієнт ретранслятора досі недоступний після встановлення.",
+  "The repository already reached its limit of concurrent active or landing implementation threads.":
+    "Репозиторій уже досяг ліміту одночасних активних чатів реалізації або чатів на злитті.",
   "The request failed.": "Запит не вдався.",
   "The request timed out.": "Час очікування відповіді минув.",
   "The requested model is not available, so your default is used.":
@@ -12798,15 +13084,20 @@ const catalog: MessageCatalog = {
   "The ThreadPage token sees no Machine inbox folder.":
     "Токен ThreadPage не бачить папки Machine inbox.",
   "The title could not be saved": "Не вдалося зберегти назву",
+  "The token is read from {source}.": "Токен читається з {source}.",
   "The unsent message could not be restored.": "Не вдалося відновити ненадіслане повідомлення.",
   "The update download failed. Try Download update again.":
     "Не вдалося завантажити оновлення. Спробуйте «Завантажити оновлення» ще раз.",
+  "The update drains new work and installs once running chats and this work finish. Restarting now stops it.":
+    "Оновлення призупиняє нові запуски й встановлюється, коли активні чати та ці завдання завершаться. Перезапуск зараз зупинить їх.",
   "The update install failed. Try Restart to update again.":
     "Не вдалося встановити оновлення. Спробуйте «Перезапустити для оновлення» ще раз.",
   "The update installs once each of these chats has no tool call running, so none is cut halfway. Restarting now stops them.":
     "Оновлення встановиться, коли в жодному з цих чатів не виконуватиметься виклик інструмента, тож жоден не обірветься на півдорозі. Перезапуск зараз зупинить їх.",
   "The update installs once nothing listed here is running. Restarting now stops it.":
     "Оновлення встановиться, коли ніщо з переліченого тут не виконуватиметься. Перезапуск зараз зупинить це.",
+  "The update installs once running chats and background work finish. New turns wait until after the update. Restarting now stops them.":
+    "Оновлення встановиться, коли активні чати й фонові завдання завершаться. Нові ходи зачекають до завершення оновлення. Перезапуск зараз зупинить їх.",
   "The update installs when this work finishes, even if chats have started more by then. Restarting now stops it.":
     "Оновлення встановиться, коли ці завдання завершаться, навіть якщо чати тим часом почнуть нові. Перезапуск зараз зупинить їх.",
   "The update track did not change.": "Канал оновлень не змінився.",
@@ -12956,6 +13247,7 @@ const catalog: MessageCatalog = {
   "This change has more files than the host will report ticks for in one read, so the count is short and some boxes below start empty.":
     "У цій зміні більше файлів, ніж хост повертає позначок за одне читання, тому підрахунок неповний, а деякі прапорці нижче спочатку порожні.",
   "This change has no files to tour.": "У цій зміні немає файлів для туру.",
+  "This chat can run again {time}.": "Чат зможе продовжити роботу {time}.",
   "This chat has reached the limit of {limit} starred messages.":
     "У цьому чаті досягнуто ліміту позначених зірочкою повідомлень ({limit}).",
   "This chat is not settled, not analyzed, or no longer exists.":
@@ -13541,6 +13833,7 @@ const catalog: MessageCatalog = {
   "Thread deleted, but navigation failed": "Чат видалено, але перехід не вдався",
   "thread details": "відомості про чат",
   "Thread details": "Подробиці чату",
+  "Thread details:": "Подробиці чату:",
   "Thread details: {enabled} of {total} on": "Відомості про чат: увімкнено {enabled} із {total}",
   "Thread exported": "Чат експортовано",
   "Thread failed": "Помилка в чаті",
@@ -13560,6 +13853,7 @@ const catalog: MessageCatalog = {
   "Thread search is unavailable on this server.": "Пошук чатів недоступний на цьому сервері.",
   "Thread search results": "Результати пошуку чатів",
   "Thread settings": "Налаштування чату",
+  "Thread stalled": "Чат завис",
   "Thread title": "Назва чату",
   "Thread title cannot be empty": "Назва чату не може бути порожньою",
   "Thread title cannot be empty.": "Назва чату не може бути порожньою.",
@@ -13645,6 +13939,7 @@ const catalog: MessageCatalog = {
     "Щоб дізнатися більше про те, як використовуються ваші дані та як відмовитися, перегляньте нашу {link}.",
   "To read more about how your data is used, see our {link}.":
     "Щоб дізнатися більше про те, як використовуються ваші дані, перегляньте нашу {link}.",
+  Toasts: "Сповіщення",
   today: "сьогодні",
   Today: "Сьогодні",
   Toggle: "Перемкнути",
@@ -13907,6 +14202,8 @@ const catalog: MessageCatalog = {
   "Under pace": "Нижче темпу",
   "Under pace: headroom left for the rest of the window": "Нижче темпу: до кінця вікна є запас",
   Undo: "Скасувати",
+  "Undo Calm preset": "Скасувати спокійний набір",
+  "Undo contrast fix": "Скасувати виправлення контрасту",
   "Undo reset": "Скасувати скидання",
   "Undo reset for {model}": "Скасувати скидання для {model}",
   "Unexpected Android fold response.": "Неочікувана відповідь складання Android.",
@@ -13947,9 +14244,11 @@ const catalog: MessageCatalog = {
   "Unpin ({count})": "Відкріпити ({count})",
   "Unpin {name}": "Відкріпити: {name}",
   "Unpin {title} from sidebar": "Відкріпити {title} з бічної панелі",
+  "Unpin {title} on every machine": "Відкріпити «{title}» на всіх комп’ютерах",
   "unpin confirmation": "підтвердження відкріплення",
   "Unpin confirmation": "Підтвердження відкріплення",
   "Unpin from sidebar": "Відкріпити з бічної панелі",
+  "Unpin on every machine": "Відкріпити на всіх комп’ютерах",
   "Unpin project": "Відкріпити проєкт",
   "Unpin thread": "Відкріпити чат",
   'Unpin thread "{title}"?': "Відкріпити чат «{title}»?",
@@ -13959,6 +14258,8 @@ const catalog: MessageCatalog = {
     many: "Відкріплено {count} чатів",
     other: "Відкріплено {count} чату",
   },
+  "Unpinned {title}": "Відкріплено «{title}»",
+  "Unpinned {title} on {count} machines": "Відкріплено «{title}» на комп’ютерах: {count}",
   "Unpinned thread": "Відкріплений чат",
   Unpriced: "Без ціни",
   "Unpriced usage details": "Відомості про використання без ціни",
@@ -14108,10 +14409,10 @@ const catalog: MessageCatalog = {
     "Оновіть розширення GNOME, потім вийдіть і знову увійдіть, щоб увімкнути ефекти.",
   "Update the README and the user docs for the changes in this thread.":
     "Оновіть README і документацію користувача відповідно до змін у цьому чаті.",
-  "Update the selected environments to use storage cleanup, or choose a machine that supports it.":
-    "Оновіть вибрані середовища, щоб користуватися очищенням сховища, або виберіть комп’ютер, що його підтримує.",
   "Update the selected machines to configure project worktree cleanup.":
     "Оновіть вибрані комп’ютери, щоб налаштувати очищення worktree проєкту.",
+  "Update the selected machines to use storage cleanup, or choose one that supports it.":
+    "Оновіть вибрані комп’ютери, щоб очищати сховище, або виберіть той, що це підтримує.",
   "Update the server and control environment processes.":
     "Оновлення сервера й керування процесами середовища.",
   "Update the server to enable it.": "Оновіть сервер, щоб увімкнути його.",
@@ -14422,8 +14723,11 @@ const catalog: MessageCatalog = {
     "HTTPS-адреса бекенда цього комп’ютера, указана користувачем.",
   "user@host or SSH alias": "user@host або псевдонім SSH",
   Username: "Ім’я користувача",
+  "Uses allowance before it resets": "Використовує квоту до її поновлення",
+  "Uses authorized credits": "Використовує дозволені кредити",
   "Uses custom intervals. Shared policy: {policy}.":
     "Використовує власні інтервали. Спільна політика: {policy}.",
+  "Uses included allowance": "Використовує квоту тарифного плану",
   "Uses the clock on {name}.": "Використовує годинник на {name}.",
   "Uses the custom binary path below. Installation keeps that path.":
     "Використовує власний шлях до бінарного файлу нижче. Встановлення зберігає цей шлях.",
@@ -14431,6 +14735,8 @@ const catalog: MessageCatalog = {
     "Використовує останній коміт відстежуваної віддаленої гілки базової гілки, навіть якщо її назва відрізняється. Інакше використовує гілку з такою самою назвою на origin. Якщо такої віддаленої гілки немає, використовує вашу локальну гілку.",
   "Uses the server's local time in 24-hour HH:MM format.":
     "Використовує місцевий час сервера у 24-годинному форматі HH:MM.",
+  "Uses this device's clock. Light from day start, dark from night start.":
+    "Використовує годинник цього пристрою. Світла тема з початку дня, темна з початку ночі.",
   "Using {model}": "Використовується {model}",
   "Using ChatGPT plan": "Використовується план ChatGPT",
   "Using CURSOR_API_KEY. Remove it from this provider's environment to use browser sign-in.":
@@ -14532,6 +14838,8 @@ const catalog: MessageCatalog = {
   "Viewport width": "Ширина області перегляду",
   Violet: "Фіолетовий",
   Visibility: "Видимість",
+  Vivid: "Яскраві",
+  "Vivid status colors": "Яскраві кольори статусів",
   voice: "голос",
   "Voice input": "Голосове введення",
   "Voice input needs microphone access before it can record or list your microphones.":
@@ -14631,14 +14939,23 @@ const catalog: MessageCatalog = {
   "Waiting for you": "Очікування вас",
   "Waiting for your answer": "Очікують вашої відповіді",
   "Waiting for your computer…": "Очікування вашого комп’ютера…",
+  "Waiting on {count}": {
+    one: "Чекає на {count}",
+    few: "Чекає на {count}",
+    many: "Чекає на {count}",
+    other: "Чекає на {count}",
+  },
   "Waiting on {groups}": "Очікування: {groups}",
+  "Waiting on {machine} · offline": "Очікує {machine} · офлайн",
   "Waiting on a background task": "Очікування фонового завдання",
   "Waiting on a command": "Очікування команди",
+  "Waiting on a machine · offline": "Очікує машину · офлайн",
   "Waiting on a monitor": "Очікування монітора",
   "Waiting on a subagent": "Очікування субагента",
   "Waiting on approvals": "Очікування підтверджень",
   "Waiting on helpers": "Очікування помічників",
   "Waits for background work": "Очікує фонові завдання",
+  "Waits for running chats": "Очікує активні чати",
   "Waits for running tool calls": "Очікує виклики інструментів, що виконуються",
   Wake: "Повернути",
   "Wake {title} now": "Розбудити {title} зараз",
@@ -14716,6 +15033,8 @@ const catalog: MessageCatalog = {
   "When an agent hands work to a child task without naming a model, the task runs on the model set for its role. Unset roles use the thread's own model.":
     "Коли агент передає роботу дочірньому завданню без указання моделі, завдання виконується на моделі, заданій для його ролі. Для незаданих ролей використовується модель самого чату.",
   "When expression": "Вираз умови",
+  "When off, scheduled tasks, Auto background runs, delegated subtasks, and failover never use this account, keeping its quota reserved for interactive chats.":
+    "Коли вимкнено, заплановані завдання, фонові запуски Auto, делеговані підзавдання та перемикання при лімітах ніколи не використовують цей обліковий запис, зберігаючи його квоту для інтерактивних чатів.",
   "When the app crashes or hits an error, it sends the error message, the stack trace, the app version, and the device model and OS version to the T3.CodeShip team. Each launch also sends startup timings. Reports carry a random ID for this install.":
     "Коли застосунок збоїть або натрапляє на помилку, він надсилає команді T3.CodeShip повідомлення про помилку, трасування стека, версію застосунку, модель пристрою та версію ОС. Кожен запуск також надсилає часові показники запуску. Звіти містять випадковий ID для цього встановлення.",
   "When the sidebar groups threads into folders, show them on two lines: the title, then the branch, pull request, and agent.":
@@ -14727,10 +15046,13 @@ const catalog: MessageCatalog = {
   "When to compact an idle Claude thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Each Claude provider can override this.":
     "Коли стискати неактивний чат Claude понад 200 000 токенів: після вашого повернення, безпосередньо перед закінченням строку дії кешу запиту або ніколи. Кожен провайдер Claude може це перевизначити.",
   "When you return": "Коли ви повернетеся",
+  "Where {setting} applies": "Де діє «{setting}»",
   "Where links in the chat and terminal open. Hold ⌘ or Ctrl while clicking a link to open it in your default browser either way.":
     "Де відкриваються посилання з чату й терміналу. Утримуйте ⌘ або Ctrl під час кліку, щоб відкрити посилання у вашому браузері за замовчуванням за будь-яких налаштувань.",
   "Where new scheduled tasks appear on every machine. Change a task's place from its menu.":
     "Де нові заплановані завдання з’являються на всіх комп’ютерах. Змінити місце завдання можна в його меню.",
+  "Where new scheduled tasks appear. Change a task's place from its menu.":
+    "Де з’являються нові заплановані завдання. Місце завдання можна змінити в його меню.",
   "Where new threads in this project start.": "Де починаються нові чати в цьому проєкті.",
   "Where new threads start. Projects and their t3.json can override it.":
     "Де починаються нові чати. Проєкти та їхній t3.json можуть це змінити.",

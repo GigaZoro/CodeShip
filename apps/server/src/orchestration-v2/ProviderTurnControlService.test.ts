@@ -3,20 +3,21 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import { assert, it } from "@effect/vitest";
 import {
-  type ModelSelection,
   NodeId,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ThreadProjection,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -217,6 +218,7 @@ it.effect(
           apply: () => Effect.void,
           getRunTurnItemIdentities: () => Effect.die("unused getRunTurnItemIdentities"),
           getRunsWithLostBackgroundWork: () => Effect.die("unused getRunsWithLostBackgroundWork"),
+          getWorktreeThreadsAwaitingWake: () => Effect.die("unused getWorktreeThreadsAwaitingWake"),
           liftUsageLimitHolds: () => Effect.die("unused liftUsageLimitHolds"),
           recordUsageLimitRefusal: () => Effect.die("unused recordUsageLimitRefusal"),
           getScheduledTaskRecoveryState: () => Effect.die("unused"),
@@ -240,6 +242,7 @@ it.effect(
           findGuestShareThreadId: () => Effect.die("unused findGuestShareThreadId"),
           getThread: () => Ref.get(projection).pipe(Effect.map((state) => state.thread)),
           getSettlementCandidates: () => Effect.die("unused getSettlementCandidates"),
+          getScheduledFollowUpThreadIds: () => Effect.die("unused getScheduledFollowUpThreadIds"),
           getThreadsWithPullRequests: () => Effect.die("unused getThreadsWithPullRequests"),
           getThreadWorktreePaths: () => Effect.die("unused getThreadWorktreePaths"),
           getActiveTurnWorkspaces: () => Effect.die("unused getActiveTurnWorkspaces"),
@@ -258,6 +261,8 @@ it.effect(
           getMemoryAdmissionQueue: () => Effect.die("unused getMemoryAdmissionQueue"),
           getSubagentCount: () => Effect.die("unused subagent count"),
           getLatestReviewRound: () => Effect.die("unused review round read"),
+          firstProvenTaskResultRead: () => Effect.die("unused legacy task read"),
+          listActiveCommandCwds: () => Effect.succeed([]),
           getNextTurnItemOrdinal: () => Effect.die("unused ordinal read"),
           getTurnItem: () => Effect.die("unused turn item read"),
           getThreadRecords: () => Effect.die("unused record read"),
@@ -266,6 +271,7 @@ it.effect(
           getThreadProviderContext: () => Effect.die("unused getThreadProviderContext"),
           getRuntimeResponseContext: () => Effect.die("unused getRuntimeResponseContext"),
           getPendingNativeUserInputs: () => Effect.die("unused getPendingNativeUserInputs"),
+          getPendingProviderTurnRequests: () => Effect.die("unused getPendingProviderTurnRequests"),
           getProviderControlContext: (_threadId, target) =>
             Ref.get(projection).pipe(
               Effect.map((current) => ({
@@ -284,6 +290,9 @@ it.effect(
           getCheckpointRollbackContext: () => Effect.die("unused rollback context"),
           getCheckpointCaptureContext: () => Effect.die("not used"),
           getRunMessage: () => Effect.die("not used"),
+          getRunUserMessages: () => Effect.die("not used"),
+          runHasAgentAnswer: () => Effect.die("not used"),
+          getThreadOrigin: () => Effect.die("not used"),
           isNodeStored: () => Effect.die("not used"),
           canStartQueuedRun: () => Effect.die("not used"),
           getHeldQueuedRuns: () => Effect.die("not used"),
@@ -292,7 +301,6 @@ it.effect(
           getUnreadableThreadIds: () => Effect.die("unused getUnreadableThreadIds"),
           getThreadSnapshot: () => Effect.die("unused getThreadSnapshot"),
           getThreadSnapshotWindow: () => Effect.die("unused getThreadSnapshotWindow"),
-          hasUserWrittenMessage: () => Effect.die("unused hasUserWrittenMessage"),
           hasStarableMessage: () => Effect.die("unused hasStarableMessage"),
           getMessageIdsInRuns: () => Effect.die("unused getMessageIdsInRuns"),
         }),
@@ -316,6 +324,7 @@ it.effect(
           otherWorkingThreads: () => Effect.succeed([]),
           releaseUnlessBusy: () => Effect.succeed(true),
           releaseIfSilent: () => Effect.die("unused releaseIfSilent"),
+          prepareDetachForUpdate: () => Effect.die("unused prepareDetachForUpdate"),
         }),
       );
       const terminalAwaited = yield* Deferred.make<RunAttemptId>();

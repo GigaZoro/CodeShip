@@ -1,4 +1,5 @@
-import { AcpRegistryOperationError, ProviderInstanceId } from "@t3tools/contracts";
+import { AcpRegistryOperationError } from "@t3tools/contracts/acpRegistry";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { AcpRegistrySettings } from "../settings.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -380,6 +381,7 @@ describe("acpRegistrySnapshotReadiness", () => {
       const settings = decodeSettings({ agentId: "test-agent" });
       const environment = { PATH: "/provider/bin" };
       let receivedEnvironment: NodeJS.ProcessEnv | undefined;
+      let receivedCwd: string | undefined;
       const snapshot = yield* checkAcpRegistryProviderStatus(
         {
           ...identity,
@@ -390,6 +392,7 @@ describe("acpRegistrySnapshotReadiness", () => {
         (input) =>
           Effect.sync(() => {
             receivedEnvironment = input.environment;
+            receivedCwd = input.cwd;
             return {
               probe: {
                 instanceId: identity.instanceId,
@@ -418,6 +421,7 @@ describe("acpRegistrySnapshotReadiness", () => {
       );
 
       expect(receivedEnvironment).toBe(environment);
+      expect(receivedCwd).toBe("/workspace");
       expect(snapshot).toMatchObject({
         auth: { status: "unknown" },
         models: [{ slug: "agent-model" }],

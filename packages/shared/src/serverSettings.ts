@@ -1,30 +1,37 @@
-import type { AutoModeModel, ModelPreferences } from "@t3tools/contracts/settings";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_TEXT_GENERATION_MODEL,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
+  type ModelCapabilities,
+} from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  isProviderAvailable,
+  isProviderTextGenerationCapable,
+  type ServerProviderModel,
+} from "@t3tools/contracts/provider";
+import {
   defaultInstanceIdForDriver,
-  type EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import {
   globalIdleCompaction,
   type IdleCompactionMode,
-  isProviderAvailable,
+  isProviderInstanceBackgroundAllowed,
   isUnconfiguredDefaultInstanceEnabled,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
-  isProviderTextGenerationCapable,
-  type ModelCapabilities,
-  type ModelSelection,
-  type ProjectId,
   type ProjectScopedServerSettingKey,
   ProjectSettingsOverrides,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderModel,
   ServerSettings,
   type ServerSettingsPatch,
   withIdleCompaction,
-} from "@t3tools/contracts";
+  type AutoModeModel,
+  type ModelPreferences,
+} from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { deepMerge } from "./Struct.ts";
@@ -33,6 +40,7 @@ import {
   acceptedOptionSelections,
   antigravityModelFamily,
   createModelSelection,
+  optionSelectionProblem,
   readCustomModelEntries,
   resolveSelectableModel,
   type SelectableModelOption,
@@ -115,15 +123,19 @@ export function defaultTextGenerationModel(driver: ProviderDriverKind): string {
 
 // Only these drivers report a usage-limit reset time and a rejected login, which failover needs to
 // skip an account that cannot run.
-export const ACCOUNT_FAILOVER_DRIVERS = ["codex", "claudeAgent", "muse"] as const;
+export const ACCOUNT_FAILOVER_DRIVERS = ["codex", "claudeAgent", "muse", "antigravity"] as const;
 export type AccountFailoverDriver = (typeof ACCOUNT_FAILOVER_DRIVERS)[number];
 const accountFailoverDrivers: ReadonlySet<string> = new Set(ACCOUNT_FAILOVER_DRIVERS);
 
 export const supportsAccountFailover = (driver: ProviderDriverKind): boolean =>
   accountFailoverDrivers.has(driver);
 
-// Their native subagent tools take a model, so Auto's coordinator can hand work to a cheaper one.
-const AUTO_COORDINATOR_DRIVERS: ReadonlySet<string> = new Set(["codex", "claudeAgent"]);
+// Their native subagent tools or orchestration capabilities let Auto's coordinator delegate work.
+const AUTO_COORDINATOR_DRIVERS: ReadonlySet<string> = new Set([
+  "codex",
+  "claudeAgent",
+  "antigravity",
+]);
 
 export const supportsAutoCoordinator = (driver: ProviderDriverKind): boolean =>
   AUTO_COORDINATOR_DRIVERS.has(driver);
@@ -159,7 +171,13 @@ type RunnableAccount = Pick<
 type AutoModeAccount = RunnableAccount & {
   readonly driver: ProviderDriverKind;
   readonly models: ReadonlyArray<
-    SelectableModelOption & { readonly capabilities?: ModelCapabilities | null | undefined }
+    SelectableModelOption & {
+      readonly capabilities?: ModelCapabilities | null | undefined;
+      readonly nativeModelFamily?: string | undefined;
+      readonly isDefault?: boolean | undefined;
+      readonly isCustom?: boolean | undefined;
+      readonly isLegacy?: boolean | undefined;
+    }
   >;
 };
 
@@ -167,10 +185,13 @@ function isAccountEnabledIn(
   account: RunnableAccount,
   settings: Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">,
   projectId: ProjectId | null,
+  options?: { readonly background?: boolean | undefined },
 ): boolean {
   return (
     account.enabled &&
-    resolveProjectProviderInstanceEnabled(settings, projectId, account.instanceId)
+    resolveProjectProviderInstanceEnabled(settings, projectId, account.instanceId) &&
+    (options?.background !== true ||
+      isProviderInstanceBackgroundAllowed(settings, account.instanceId))
   );
 }
 
@@ -193,8 +214,9 @@ export function canAccountRun(
   account: RunnableAccount,
   settings: Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">,
   projectId: ProjectId | null,
+  options?: { readonly background?: boolean | undefined },
 ): boolean {
-  return isAccountReady(account) && isAccountEnabledIn(account, settings, projectId);
+  return isAccountReady(account) && isAccountEnabledIn(account, settings, projectId, options);
 }
 
 /** Auto's primary provider, or null while Auto mode is off. */
@@ -212,92 +234,272 @@ export function autoModeModelFor(
   return model === undefined ? null : typeof model === "string" ? { model } : model;
 }
 
-const NATIVE_AUTO_PROFILES = new Map([
+// Both `claude-opus-5-5` and the older `claude-4.6-opus` naming.
+const CLAUDE_OPUS_FAMILY =
+  /^(?:claude[ -])?(?:(\d+(?:[.-]\d+)*)[ -])?opus\b(?:[ .-]+(\d+(?:[.-]\d+)*))?/i;
+
+interface NativeAutoProfile {
+  readonly family: RegExp;
+  readonly optionId: string;
+  /** "required" skips a model without xhigh; "offered" sets xhigh only where the model lists it. */
+  readonly xhigh: "required" | "offered";
+}
+
+/** Each driver's Auto profiles, best first. */
+const NATIVE_AUTO_PROFILES = new Map<string, ReadonlyArray<NativeAutoProfile>>([
   [
     "antigravity",
-    {
-      family: /^gemini-(?:(\d+(?:[.-]\d+)*)-)?neon\b(?:[.-]+(\d+(?:[.-]\d+)*))?/i,
-      optionId: "thinking_level",
-    },
+    [
+      {
+        family: /^gemini-(?:(\d+(?:[.-]\d+)*)-)?neon\b(?:[.-]+(\d+(?:[.-]\d+)*))?/i,
+        optionId: "thinking_level",
+        xhigh: "required",
+      },
+      // Claude draws on Antigravity's third-party quota, apart from Gemini's, and may list no xhigh.
+      { family: CLAUDE_OPUS_FAMILY, optionId: "thinking_level", xhigh: "offered" },
+    ],
   ],
-  [
-    "claudeAgent",
-    { family: /^(?:claude[ -])?opus\b(?:[ .-]+(\d+(?:[.-]\d+)*))?/i, optionId: "effort" },
-  ],
+  ["claudeAgent", [{ family: CLAUDE_OPUS_FAMILY, optionId: "effort", xhigh: "required" }]],
   [
     "codex",
-    { family: /^(?:openai\.)?gpt[ -](\d+(?:\.\d+)*)[ -]astra\b/i, optionId: "reasoningEffort" },
+    [
+      {
+        family: /^(?:openai\.)?gpt[ -](\d+(?:\.\d+)*)[ -]astra\b/i,
+        optionId: "reasoningEffort",
+        xhigh: "required",
+      },
+    ],
   ],
 ]);
 
-type AutoProfileModel = Pick<
-  ServerProviderModel,
-  "slug" | "nativeModelFamily" | "isDefault" | "capabilities"
-> &
-  Partial<Pick<ServerProviderModel, "isCustom" | "isLegacy">>;
+type AutoProfileModel = Pick<ServerProviderModel, "slug"> & {
+  readonly nativeModelFamily?: ServerProviderModel["nativeModelFamily"] | undefined;
+  readonly isDefault?: ServerProviderModel["isDefault"] | undefined;
+  readonly capabilities?: ServerProviderModel["capabilities"] | undefined;
+  readonly isCustom?: ServerProviderModel["isCustom"] | undefined;
+  readonly isLegacy?: ServerProviderModel["isLegacy"] | undefined;
+};
 
-/**
- * Profile advertised by one account for fresh Auto work. The caller decides which accounts
- * may run and verifies required options at dispatch.
- */
-export function resolveQuotaAwareAutoProfile(
-  account: {
-    readonly instanceId: ProviderInstanceId;
-    readonly driver: ProviderDriverKind;
-    readonly models: ReadonlyArray<AutoProfileModel>;
-  },
-  acceptsModel: (slug: string) => boolean = () => true,
+interface AutoProfileAccount {
+  readonly instanceId: ProviderInstanceId;
+  readonly driver: ProviderDriverKind;
+  readonly models: ReadonlyArray<AutoProfileModel>;
+}
+
+export function supportsNativeAutoOptions(
+  model: AutoProfileModel,
+  options: NonNullable<ModelSelection["options"]>,
+): boolean {
+  const descriptors = model.capabilities?.optionDescriptors ?? [];
+  return options.every((option) => {
+    const descriptor = descriptors.find((d) => d.id === option.id);
+    return (
+      !optionSelectionProblem(option, descriptors) &&
+      !(
+        descriptor?.type === "select" &&
+        typeof option.value === "string" &&
+        descriptor.promptInjectedValues?.includes(option.value)
+      )
+    );
+  });
+}
+
+function fallbackAutoProfiles(
+  account: AutoProfileAccount,
+  acceptsModel: (slug: string) => boolean,
+  required: NonNullable<ModelSelection["options"]> = [],
+): ModelSelection[] {
+  const preference = (model: AutoProfileModel) => (model.isDefault ? 0 : model.isLegacy ? 2 : 1);
+  return account.models
+    .filter((m) => acceptsModel(m.slug) && supportsNativeAutoOptions(m, required))
+    .sort((a, b) => preference(a) - preference(b))
+    .map((m) =>
+      createModelSelection(account.instanceId, m.slug, required.length > 0 ? required : undefined),
+    );
+}
+
+/** A driver without a native profile: its default, else a current model, else a legacy one. */
+export function fallbackAutoProfile(
+  account: AutoProfileAccount,
+  acceptsModel: (slug: string) => boolean,
+  required: NonNullable<ModelSelection["options"]> = [],
 ): ModelSelection | null {
-  const native = NATIVE_AUTO_PROFILES.get(account.driver);
-  if (native === undefined) {
-    const model =
-      account.models.find((model) => model.isDefault && acceptsModel(model.slug)) ??
-      account.models.find(
-        (model) => !model.isDefault && !model.isLegacy && acceptsModel(model.slug),
-      ) ??
-      account.models.find(
-        (model) => !model.isDefault && model.isLegacy && acceptsModel(model.slug),
-      );
-    return model === undefined ? null : createModelSelection(account.instanceId, model.slug);
-  }
+  return fallbackAutoProfiles(account, acceptsModel, required)[0] ?? null;
+}
 
+/** The newest model of `profile`'s family on `account` that it accepts. */
+function nativeAutoProfile(
+  account: AutoProfileAccount,
+  profile: NativeAutoProfile,
+  acceptsModel: (slug: string) => boolean,
+  required: NonNullable<ModelSelection["options"]> = [],
+): ModelSelection | null {
+  const requested = required.find((o) => o.id === profile.optionId);
+  if (requested !== undefined && typeof requested.value !== "string") return null;
   const eligible = account.models.flatMap((model) => {
-    if (model.isCustom) return [];
+    if (model.isCustom || !acceptsModel(model.slug)) return [];
     const identity =
       account.driver === "antigravity"
         ? (antigravityModelFamily(model.slug) ?? model.nativeModelFamily)
         : model.slug;
-    const match = identity === undefined ? null : native.family.exec(identity);
-    if (match === null) return [];
-    const version = match[1] ?? match[2];
+    const match = identity === undefined ? null : profile.family.exec(identity);
+    if (match === null || !supportsNativeAutoOptions(model, required)) return [];
+    const version = (match[1] ?? match[2] ?? "").replaceAll("-", ".");
+    if (requested !== undefined) {
+      return [{ model, xhigh: false, version }];
+    }
     const option = model.capabilities?.optionDescriptors?.find(
-      (option) => option.id === native.optionId,
+      (option) => option.id === profile.optionId,
     );
-    return option?.type === "select" &&
+    const xhigh =
+      option?.type === "select" &&
       option.options.some((choice) => choice.id === "xhigh") &&
-      !option.promptInjectedValues?.includes("xhigh")
-      ? [{ model, version: version?.replaceAll("-", ".") ?? "" }]
-      : [];
+      !option.promptInjectedValues?.includes("xhigh");
+    return xhigh || profile.xhigh === "offered" ? [{ model, xhigh, version }] : [];
   });
-  const preferred = eligible
-    .sort(
-      (left, right) =>
-        right.version.localeCompare(left.version, "en", { numeric: true }) ||
-        Number(right.model.isDefault === true) - Number(left.model.isDefault === true),
-    )
-    .find(({ model }) => acceptsModel(model.slug));
-  return preferred === undefined
-    ? null
-    : createModelSelection(account.instanceId, preferred.model.slug, [
-        { id: native.optionId, value: "xhigh" },
-      ]);
+  const [preferred] = eligible.sort(
+    (left, right) =>
+      right.version.localeCompare(left.version, "en", { numeric: true }) ||
+      Number(right.xhigh) - Number(left.xhigh) ||
+      Number(right.model.isDefault === true) - Number(left.model.isDefault === true),
+  );
+  if (preferred === undefined) return null;
+  const options =
+    requested !== undefined
+      ? required
+      : preferred.xhigh
+        ? [{ id: profile.optionId, value: "xhigh" }, ...required]
+        : required.length > 0
+          ? required
+          : undefined;
+  return createModelSelection(account.instanceId, preferred.model.slug, options);
+}
+
+/**
+ * Each Auto profile `account` offers for fresh work, best first, as a choice that yields null when
+ * it accepts none of that profile's models. The caller decides which accounts may run and verifies
+ * required options at dispatch.
+ */
+export function quotaAwareAutoProfiles(
+  account: AutoProfileAccount,
+  acceptsModel: (slug: string) => boolean = () => true,
+  required: NonNullable<ModelSelection["options"]> = [],
+): ReadonlyArray<() => ModelSelection | null> {
+  const native = NATIVE_AUTO_PROFILES.get(account.driver);
+  return native === undefined
+    ? [() => fallbackAutoProfile(account, acceptsModel, required)]
+    : native.map((profile) => () => nativeAutoProfile(account, profile, acceptsModel, required));
+}
+
+/**
+ * The best rank any account fills, on the first account (in the order given) that fills it, so a
+ * lesser choice on an earlier account never beats a better one on a later account.
+ */
+export function firstByRank<T>(ranked: ReadonlyArray<ReadonlyArray<() => T | null>>): T | null {
+  for (let rank = 0; rank < Math.max(0, ...ranked.map((choices) => choices.length)); rank++) {
+    for (const choices of ranked) {
+      const choice = choices[rank]?.() ?? null;
+      if (choice !== null) return choice;
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether Auto mode should resolve `account` through its ranked native Auto profiles instead of
+ * `auto.model`: no Auto model is saved for the driver, the driver has native profiles, and the
+ * account does not list the provider's default slug directly (for example Antigravity's
+ * `antigravity-default` placeholder alias).
+ */
+function usesNativeAutoProfiles(
+  settings: Pick<ServerSettings, "autoModeModels">,
+  account: Pick<AutoProfileAccount, "driver" | "models">,
+  auto: AutoModeModel,
+): boolean {
+  return (
+    settings.autoModeModels[account.driver] === undefined &&
+    NATIVE_AUTO_PROFILES.has(account.driver) &&
+    !account.models.some((candidate) => candidate.slug === auto.model)
+  );
+}
+
+/**
+ * Ranked native Auto profile choices for `account` when no Auto model is saved for its driver and
+ * its catalog does not list the default slug directly; null when `autoModeModelFor` applies.
+ */
+export function autoModeProfileSelections(
+  settings: Pick<ServerSettings, "autoModeModels">,
+  account: AutoProfileAccount,
+  acceptsModel: (slug: string) => boolean = () => true,
+): ReadonlyArray<() => ModelSelection | null> | null {
+  const auto = autoModeModelFor(settings, account.driver);
+  if (auto === null || !usesNativeAutoProfiles(settings, account, auto)) return null;
+  return quotaAwareAutoProfiles(account, acceptsModel);
+}
+
+/**
+ * What Auto runs on `driver` across `accounts` (for UI display and defaults): the saved Auto
+ * model, else the top native Auto profile when accounts do not list the default slug directly,
+ * else `autoModeModelFor`.
+ */
+export function effectiveAutoModeModelFor(
+  settings: Pick<ServerSettings, "autoModeModels">,
+  driver: ProviderDriverKind,
+  accounts: ReadonlyArray<AutoProfileAccount>,
+): AutoModeModel | null {
+  const auto = autoModeModelFor(settings, driver);
+  if (auto === null || settings.autoModeModels[driver] !== undefined) return auto;
+  const pick = firstByRank(
+    accounts
+      .filter((account) => account.driver === driver)
+      .map((account) => autoModeProfileSelections(settings, account) ?? []),
+  );
+  return pick === null
+    ? auto
+    : { model: pick.model, ...(pick.options?.length ? { options: pick.options } : {}) };
+}
+
+export function resolveQuotaAwareAutoProfiles(
+  account: AutoProfileAccount,
+  acceptsModel: (slug: string) => boolean = () => true,
+  required: NonNullable<ModelSelection["options"]> = [],
+): ModelSelection[] {
+  const native = NATIVE_AUTO_PROFILES.get(account.driver);
+  if (native === undefined) return fallbackAutoProfiles(account, acceptsModel, required);
+  return native.flatMap((profile) => {
+    const selection = nativeAutoProfile(account, profile, acceptsModel, required);
+    return selection === null ? [] : [selection];
+  });
+}
+
+export function resolveQuotaAwareAutoProfile(
+  account: AutoProfileAccount,
+  acceptsModel: (slug: string) => boolean = () => true,
+  required: NonNullable<ModelSelection["options"]> = [],
+): ModelSelection | null {
+  return firstByRank([quotaAwareAutoProfiles(account, acceptsModel, required)]);
+}
+
+export function isAutoModePickSelected(
+  selection: ModelSelection | null | undefined,
+  pick: ModelSelection | null,
+): boolean {
+  return (
+    pick !== null &&
+    (pick.quotaAwareAuto === true
+      ? selection?.quotaAwareAuto === true
+      : selection?.autoAccount === true && selection?.quotaAwareAuto !== true)
+  );
 }
 
 interface AutoModeInput {
+  readonly quotaAwareAuto?: boolean;
   readonly settings: AutoModeSettings;
   readonly accounts: ReadonlyArray<AutoModeAccount>;
   /** Where the thread runs; null for this machine's settings. */
   readonly projectId: ProjectId | null;
+  /** True for background, scheduled, failover, and delegated/agent runs. */
+  readonly background?: boolean | undefined;
 }
 
 /**
@@ -316,14 +518,18 @@ function autoModeRun(input: AutoModeInput, lockedDriver: ProviderDriverKind | nu
     input.accounts.filter(
       (candidate) =>
         candidate.driver === driver &&
-        isAccountEnabledIn(candidate, input.settings, input.projectId),
+        isAccountEnabledIn(candidate, input.settings, input.projectId, {
+          background: input.background,
+        }),
     ),
   );
   if (enabled.length === 0) return null;
   // While none can run (as the server starts, before any check finishes), every enabled one is
   // tried, so the turn goes to one that lists the model and its provider reports what it lacks.
   const runnable = enabled.filter((candidate) =>
-    canAccountRun(candidate, input.settings, input.projectId),
+    canAccountRun(candidate, input.settings, input.projectId, {
+      background: input.background,
+    }),
   );
   return { auto, accounts: runnable.length > 0 ? runnable : enabled };
 }
@@ -346,35 +552,80 @@ function autoModeSelection(account: AutoModeAccount, auto: AutoModeModel): Model
   };
 }
 
+function pickAutoModeAccount(
+  settings: AutoModeInput["settings"],
+  run: NonNullable<ReturnType<typeof autoModeRun>>,
+): ModelSelection | null {
+  const choice = firstByRank(
+    run.accounts.map((candidate) =>
+      usesNativeAutoProfiles(settings, candidate, run.auto)
+        ? quotaAwareAutoProfiles(candidate)
+        : [
+            () =>
+              resolveSelectableModel(candidate.driver, run.auto.model, candidate.models) !== null
+                ? autoModeSelection(candidate, run.auto)
+                : null,
+          ],
+    ),
+  );
+  if (choice !== null) return { ...choice, autoAccount: true };
+  // With no catalog listing the model (one still loading), the first account runs it and its
+  // provider reports what it lacks.
+  return run.accounts[0] === undefined ? null : autoModeSelection(run.accounts[0], run.auto);
+}
+
 /**
  * What a new Auto thread starts on, or null while Auto cannot run: the primary provider's Auto
  * model on its first account that can run in the project and offers that model.
  */
 export function autoModePick(input: AutoModeInput): ModelSelection | null {
+  if (input.quotaAwareAuto) {
+    const first = input.accounts.find(
+      (account) =>
+        isAccountEnabledIn(account, input.settings, input.projectId) && account.models.length > 0,
+    );
+    return {
+      instanceId: first?.instanceId ?? ProviderInstanceId.make("auto"),
+      model: first?.models[0]?.slug ?? "auto",
+      quotaAwareAuto: true,
+    };
+  }
   const run = autoModeRun(input, null);
-  if (run === null) return null;
-  // With no catalog listing the model (one still loading), the first account runs it and its
-  // provider reports what it lacks.
-  const account =
-    run.accounts.find(
-      (candidate) =>
-        resolveSelectableModel(candidate.driver, run.auto.model, candidate.models) !== null,
-    ) ?? run.accounts[0];
-  return account === undefined ? null : autoModeSelection(account, run.auto);
+  return run === null ? null : pickAutoModeAccount(input.settings, run);
 }
 
 /**
  * What turning Auto on for `selection` runs, or null where Auto cannot run. A new thread starts
- * as `autoModePick` says; a thread that already ran keeps its provider and account and runs that
- * provider's Auto model and options.
+ * as `autoModePick` says; a thread that already ran keeps its provider and account (or another
+ * background-allowed account on the same provider when running in background off a firewalled
+ * account) and runs that provider's Auto model and options.
  */
 export function autoModeTarget(
   input: AutoModeInput & { readonly selection: ModelSelection; readonly started: boolean },
 ): ModelSelection | null {
+  if (input.quotaAwareAuto)
+    return input.started
+      ? null
+      : {
+          instanceId: input.selection.instanceId,
+          model: input.selection.model,
+          quotaAwareAuto: true,
+        };
   if (!input.started) return autoModePick(input);
   const own = input.accounts.find((account) => account.instanceId === input.selection.instanceId);
   const run = own === undefined ? null : autoModeRun(input, own.driver);
-  return own === undefined || run === null ? null : autoModeSelection(own, run.auto);
+  if (own === undefined || run === null) return null;
+  if (
+    input.background === true &&
+    !isProviderInstanceBackgroundAllowed(input.settings, own.instanceId)
+  ) {
+    return pickAutoModeAccount(input.settings, run);
+  }
+  if (usesNativeAutoProfiles(input.settings, own, run.auto)) {
+    const choice = firstByRank([quotaAwareAutoProfiles(own)]);
+    if (choice !== null) return { ...choice, autoAccount: true };
+  }
+  return autoModeSelection(own, run.auto);
 }
 
 /** What an Auto pick runs (see `autoModeTarget`); with Auto mode off, it runs as it names. */
@@ -896,9 +1147,6 @@ export function applyServerSettingsPatch(
       : {}),
     ...(patch.scheduledTaskModelSelection !== undefined
       ? { scheduledTaskModelSelection: patch.scheduledTaskModelSelection }
-      : {}),
-    ...(patch.finalReviewModelSelections !== undefined
-      ? { finalReviewModelSelections: patch.finalReviewModelSelections }
       : {}),
     ...(patch.defaultProjectScripts !== undefined
       ? { defaultProjectScripts: patch.defaultProjectScripts }

@@ -1,30 +1,36 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DocumentText from "../provider/DocumentText.ts";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
-  ENVIRONMENT_DESCRIPTOR_PATH,
   EventId,
   MessageId,
-  type ModelSelection,
   NodeId,
-  type OrchestrationV2Run,
-  type OrchestratorMcpThreadReadInput,
   PlanId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
-  RuntimeRequestId,
   ProviderThreadId,
-  type Project,
-  type ServerProvider,
-  type RepositoryIdentity,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import {
+  OrchestratorMcpDelegateTaskResult,
+  type OrchestratorMcpThreadReadInput,
+} from "@t3tools/contracts/orchestratorMcp";
+import {
+  ENVIRONMENT_DESCRIPTOR_PATH,
+  type RepositoryIdentity,
+} from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { Project } from "@t3tools/contracts/project";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as Context from "effect/Context";
@@ -49,12 +55,14 @@ import * as Schema from "effect/Schema";
 import { McpSchema, McpServer, Toolkit } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
+import { resultFingerprint } from "../orchestration-v2/taskResultReadEvidence.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as ProjectHandlers from "../mcp/toolkits/project/handlers.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -73,6 +81,7 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -270,6 +279,27 @@ const boxProviders = [
     driver: ProviderDriverKind.make("claudeAgent"),
   },
 ] as unknown as ReadonlyArray<ServerProvider>;
+const boxModelsWithOptions = ["gpt-5.4", "gpt-6"].map((slug) => ({
+  slug,
+  name: slug,
+  isCustom: false,
+  capabilities: {
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Reasoning",
+        type: "select" as const,
+        options: ["low", "high", "max"].map((id) => ({ id, label: id })),
+      },
+      {
+        id: "serviceTier",
+        label: "Service tier",
+        type: "select" as const,
+        options: ["priority", "fast"].map((id) => ({ id, label: id })),
+      },
+    ],
+  },
+}));
 /** The laptop's own account, which names its model by an alias and has Ultracode as an option. */
 const laptopProviders = [
   {
@@ -303,6 +333,10 @@ const laptopProviders = [
 
 /** What the box offers: its providers, its project tools and its settings. */
 interface BoxSetup {
+  readonly previewQuotaRoute?: NonNullable<
+    ThreadManagement.ThreadManagementService["Service"]["previewQuotaRoute"]
+  >;
+  readonly beforeLaunch?: (input: ThreadLaunch.ThreadLaunchInput) => Effect.Effect<void>;
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly projectRegistration?: typeof McpHttpServer.layerProjectRegistration;
   readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
@@ -310,6 +344,8 @@ interface BoxSetup {
   readonly checkWorktreeBase?: ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"];
   /** Why Git gave the box no repository for its projects, when it gave none. */
   readonly repositoryLookupFailure?: RepositoryIdentityResolver.RepositoryIdentityLookupError;
+  /** Host resource snapshot reported in the box's capabilities().capacity. */
+  readonly hostMetrics?: HostResourcesSnapshot;
 }
 
 interface BoxLaunch {
@@ -335,10 +371,11 @@ const launchedSelection = (
   return b.launches.get(remoteChild.threadId)?.input.modelSelection;
 };
 
-/** A box from before `inheritedOptionIds`: its launch takes no such argument. */
+/** A box that cannot match remotes, distinguish inherited options or pick a role's model. */
 const {
   inheritedOptionIds: _inheritedOptionIds,
   matchedRemote: _matchedRemote,
+  delegatedTaskRole: _delegatedTaskRole,
   ...olderLaunchFields
 } = ProjectToolkit.tools.t3_thread_launch.parametersSchema.fields;
 const layerOlderProjectRegistration = McpHttpServer.toolkitRegistration(
@@ -362,10 +399,13 @@ const boxToolkitLayer = (
   launches: Map<ThreadId, BoxLaunch>,
   {
     providers = boxProviders,
+    previewQuotaRoute,
+    beforeLaunch,
     projectRegistration = McpHttpServer.layerProjectRegistration,
     settings = {},
     checkWorktreeBase = () => Effect.void,
     repositoryLookupFailure,
+    hostMetrics,
   }: BoxSetup = {},
 ) => {
   const interrupts = new Set<string>();
@@ -394,7 +434,7 @@ const boxToolkitLayer = (
       threadId,
       ordinal: 1,
       status,
-      modelSelection,
+      modelSelection: launches.get(threadId)!.input.modelSelection,
       requestedAt: DateTime.makeUnsafe(0),
       startedAt: DateTime.makeUnsafe(0),
       completedAt: null,
@@ -453,6 +493,7 @@ const boxToolkitLayer = (
       }
     });
   const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
+    ...(previewQuotaRoute ? { previewQuotaRoute } : {}),
     getThreadShell: shellOf,
     getProjectThreadRecords: (input) => projectionOf(input.threadId),
     getThreadRecords: (threadId) => projectionOf(threadId),
@@ -675,6 +716,7 @@ const boxToolkitLayer = (
             return yield* Effect.die("A different command already launched this box thread");
           return { threadId, projection: yield* projectionOf(threadId), resumed: true };
         }
+        if (beforeLaunch) yield* beforeLaunch(input);
         const state = launches.size === 0 ? thread : yield* makeBoxThread;
         launches.set(threadId, {
           state,
@@ -760,7 +802,15 @@ const boxToolkitLayer = (
     ),
     Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
     Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
-    Layer.provide(Layer.merge(ServerSettings.layerTest(settings), MemoryAdmission.layerTest())),
+    Layer.provide(
+      Layer.mergeAll(
+        ServerSettings.layerTest(settings),
+        MemoryAdmission.layerTest(),
+        hostMetrics === undefined
+          ? Layer.empty
+          : Layer.succeed(HostResources.HostResources, { read: Effect.succeed(hostMetrics) }),
+      ),
+    ),
     Layer.provide(NodeServices.layer),
   );
 };
@@ -787,6 +837,7 @@ const adapter = {
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 
 const isProjectOperationError = Schema.is(ProjectService.ProjectOperationError);
+const decodeDelegation = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskResult);
 const isRepositoryLookupError = Schema.is(RepositoryIdentityResolver.RepositoryIdentityLookupError);
 
 /**
@@ -808,18 +859,36 @@ const makeLaptop = (
   } as RepositoryIdentity,
   /** The parent checkout's Git remotes. */
   remotes: ReadonlyArray<string> = ["origin"],
+  options?: {
+    readonly hostMetrics?: HostResourcesSnapshot;
+    readonly headPushed?: boolean;
+  },
 ) =>
   Effect.gen(function* () {
     const linking = kept ?? (yield* layerLinkingEnvironment(laptop).pipe(Layer.build));
     const layerDatabase = Layer.succeedContext(database);
     const adapterRegistry = ProviderAdapterRegistry.layerFromAdapters([adapter]);
+    const layerLaptopProject = Layer.mock(ProjectService.ProjectService)({
+      getById: () =>
+        Effect.succeedSome({
+          workspaceRoot: "/home/me/app",
+          repositoryIdentity: null,
+        } as never),
+      getWithRepositoryIdentity: () =>
+        isProjectOperationError(identity) || isRepositoryLookupError(identity)
+          ? Effect.fail(identity)
+          : Effect.succeedSome({
+              workspaceRoot: "/home/me/app",
+              repositoryIdentity: identity,
+            } as never),
+    });
     const layerOrchestrator = Layer.mergeAll(
       layerDatabase,
       ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
       ProviderReplayHarness.layerWithRegistry(
         { name: "remote-delegation-laptop" },
         adapterRegistry,
-        { databaseLayer: layerDatabase, runEffectWorker: false },
+        { databaseLayer: layerDatabase, runEffectWorker: false, inMemoryCheckpoints: true },
       ),
     ).pipe(
       Layer.provide(
@@ -841,22 +910,7 @@ const makeLaptop = (
       Layer.provideMerge(
         RemoteDelegation.layer.pipe(
           Layer.provideMerge(PeerForwarding.layer),
-          Layer.provide(
-            Layer.mock(ProjectService.ProjectService)({
-              getById: () =>
-                Effect.succeedSome({
-                  workspaceRoot: "/home/me/app",
-                  repositoryIdentity: null,
-                } as never),
-              getWithRepositoryIdentity: () =>
-                isProjectOperationError(identity) || isRepositoryLookupError(identity)
-                  ? Effect.fail(identity)
-                  : Effect.succeedSome({
-                      workspaceRoot: "/home/me/app",
-                      repositoryIdentity: identity,
-                    } as never),
-            }),
-          ),
+          Layer.provide(layerLaptopProject),
           Layer.provide(
             Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
               namedProjectsRoot: "/p",
@@ -882,17 +936,26 @@ const makeLaptop = (
       ),
       Layer.provide(adapterRegistry),
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
-      Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
+      Layer.provide(layerLaptopProject),
       Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
       Layer.provide(Layer.mock(ThreadLaunch.ThreadLaunchService)({})),
+      Layer.provide(
+        options?.hostMetrics === undefined
+          ? Layer.empty
+          : Layer.succeed(HostResources.HostResources, {
+              read: Effect.succeed(options.hostMetrics),
+            }),
+      ),
       Layer.provide(
         Layer.mock(GitVcsDriver.GitVcsDriver)({
           resolveCommit: () => Effect.succeed({ commitSha: parentCommit } as never),
           execute: ({ args }) =>
             args.join(" ") === "remote"
               ? Effect.succeed({ stdout: remotes.map((name) => `${name}\n`).join("") } as never)
-              : Effect.die(`The laptop does not expect git ${args.join(" ")}`),
+              : args.join(" ") === "branch -r --contains HEAD" && options?.headPushed !== undefined
+                ? Effect.succeed({ stdout: options.headPushed ? "  origin/main\n" : "" } as never)
+                : Effect.die(`The laptop does not expect git ${args.join(" ")}`),
         }),
       ),
       Layer.fresh,
@@ -920,6 +983,7 @@ const makeLaptop = (
 const laptopScratchProject = ProjectId.make("project:laptop-scratch");
 const parentThreadId = ThreadId.make("thread:laptop-parent");
 const parentRunId = RunId.make("run:laptop-parent");
+const parentDemand = originalDemandId("message", parentThreadId, "message:seed-user:laptop-parent");
 const parentRootNode = NodeId.make("node:laptop-parent:root");
 const parentScope: McpInvocationContext.McpThreadInvocationScope = {
   environmentId: laptop.environmentId,
@@ -1012,35 +1076,56 @@ const seedParent = (
             completedAt: null,
           },
         },
-        {
-          id: EventId.make("event:seed-run:laptop-parent"),
-          type: "run.updated",
-          threadId: parentThreadId,
-          runId: parentRunId,
-          nodeId: parentRootNode,
-          providerInstanceId: instanceId,
-          occurredAt: now,
-          payload: {
-            id: parentRunId,
-            threadId: parentThreadId,
-            ordinal: 1,
-            providerInstanceId: instanceId,
-            modelSelection: parentSelection,
-            providerThreadId,
-            userMessageId: MessageId.make("message:seed-user:laptop-parent"),
-            rootNodeId: parentRootNode,
-            activeAttemptId: null,
-            status: "running",
-            requestedAt: now,
-            startedAt: now,
-            completedAt: null,
-            checkpointId: null,
-            contextHandoffId: null,
-          },
-        },
+        parentRunEvent(now, parentSelection),
       ],
     });
   });
+
+/** The parent's run as `run.updated`: the one its agent delegates from, or a later one. */
+const parentRunEvent = (
+  now: DateTime.Utc,
+  parentSelection: ModelSelection,
+  run: {
+    readonly id: RunId;
+    readonly ordinal: number;
+    readonly userMessageId: MessageId;
+    readonly demandId: string;
+    readonly status: "running" | "completed";
+  } = {
+    id: parentRunId,
+    ordinal: 1,
+    userMessageId: MessageId.make("message:seed-user:laptop-parent"),
+    demandId: parentDemand,
+    status: "running",
+  },
+) =>
+  ({
+    id: EventId.make(`event:${run.id}:${run.status}`),
+    type: "run.updated",
+    threadId: parentThreadId,
+    runId: run.id,
+    nodeId: parentRootNode,
+    providerInstanceId: instanceId,
+    occurredAt: now,
+    payload: {
+      demandId: run.demandId,
+      id: run.id,
+      threadId: parentThreadId,
+      ordinal: run.ordinal,
+      providerInstanceId: instanceId,
+      modelSelection: parentSelection,
+      providerThreadId: ProviderThreadId.make("provider-thread:laptop-parent"),
+      userMessageId: run.userMessageId,
+      rootNodeId: parentRootNode,
+      activeAttemptId: null,
+      status: run.status,
+      requestedAt: now,
+      startedAt: now,
+      completedAt: run.status === "completed" ? now : null,
+      checkpointId: null,
+      contextHandoffId: null,
+    },
+  }) as const;
 
 const delegateToBox = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>) =>
   laptopEnv
@@ -1161,6 +1246,8 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
         threadId: parentThreadId,
         title: "Laptop parent",
       });
+      // ...and serving the demand the parent's run serves here.
+      expect((yield* Ref.get(thread.launched))?.initialMessage?.demandId).toBe(parentDemand);
       // A retry with the same key launches nothing new and records nothing new.
       const retried = yield* delegateToBox(a);
       expect(retried.taskId).toBe(delegated.taskId);
@@ -1217,6 +1304,8 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
       expect(acknowledged.subagents[0]?.completionDelivery).toEqual({
         state: "acknowledged",
         observedByRunId: parentRunId,
+        observedAt: expect.any(String),
+        resultFingerprint: resultFingerprint("All 412 tests pass on the box."),
       });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -1324,8 +1413,9 @@ it.effect.each(["no active parent run", "a newer run owned by another provider"]
         const acknowledged = yield* a.projections.getThreadRecords(parentThreadId, ["subagents"], {
           subagentIds: [delegated.taskId],
         });
+        // A superseded provider run must not acknowledge or consume the result for a newer run owned by another provider.
         expect(acknowledged.subagents[0]?.completionDelivery).toEqual({
-          state: "acknowledged",
+          state: "claimed",
           observedByRunId: null,
         });
       }),
@@ -1382,7 +1472,19 @@ it.effect("a task named only by environment inherits the parent's model, within 
   Effect.scoped(
     Effect.gen(function* () {
       const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
+      const b = yield* serveBox(thread, boxProjects, {
+        providers: [
+          ...boxProviders,
+          {
+            ...readyProvider,
+            instanceId,
+            driver,
+            models: boxModelsWithOptions.map((model) =>
+              model.slug === "gpt-5.4" ? { ...model, aliases: ["gpt"] } : model,
+            ),
+          } as unknown as ServerProvider,
+        ],
+      });
       const offers = yield* SubscriptionRef.make<
         ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
       >([]);
@@ -1579,47 +1681,57 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect(
-  "a box from before inherited options are marked still takes the task, with them all",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread, boxProjects, {
-          projectRegistration: layerOlderProjectRegistration,
-        });
-        const offers = yield* SubscriptionRef.make<
-          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-        >([]);
-        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a = yield* makeLaptop(database, offers);
-        yield* linkTo(a.links, b, "full-access");
-        const parentModel = { ...modelSelection, options: [{ id: "serviceTier", value: "fast" }] };
-        yield* seedParent(a, ProjectId.make("project:laptop"), parentModel);
+it.effect("an old box takes inherited options but refuses required options and role routing", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread, boxProjects, {
+        projectRegistration: layerOlderProjectRegistration,
+      });
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      const parentModel = { ...modelSelection, options: [{ id: "serviceTier", value: "fast" }] };
+      yield* seedParent(a, ProjectId.make("project:laptop"), parentModel);
 
-        const result = yield* a.call("delegate_task", {
-          task: "Run the suite on the box.",
-          isolation: "worktree",
-          target: {
-            environmentId: box.environmentId,
-            options: [{ id: "reasoningEffort", value: "high" }],
-          },
-        });
-        expect(result.isError, JSON.stringify(result.content)).toBe(false);
-        expect((yield* Ref.get(thread.launched))?.workspaceStrategy).toEqual({
-          type: "worktree",
-          baseRef: parentCommit,
-          startFromOrigin: true,
-        });
-        expect(launchedSelection(b, result)).toEqual({
-          ...modelSelection,
-          options: [
-            { id: "serviceTier", value: "fast" },
-            { id: "reasoningEffort", value: "high" },
-          ],
-        });
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      // An old box drops the matched remote of a worktree launch and still takes the task.
+      const result = yield* a.call("delegate_task", {
+        task: "Run the suite on the box.",
+        isolation: "worktree",
+        target: { environmentId: box.environmentId },
+      });
+      expect(result.isError, JSON.stringify(result.content)).toBe(false);
+      expect((yield* Ref.get(thread.launched))?.workspaceStrategy).toEqual({
+        type: "worktree",
+        baseRef: parentCommit,
+        startFromOrigin: true,
+      });
+      expect(launchedSelection(b, result)).toEqual(parentModel);
+
+      const task = "A task that requires the destination to support its selection.";
+      const options = yield* a.call("delegate_task", {
+        task,
+        target: {
+          environmentId: box.environmentId,
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      });
+      expect(options.isError).toBe(true);
+      expect(JSON.stringify(options.content)).toContain("does not take inheritedOptionIds");
+
+      const role = yield* a.call("delegate_task", {
+        task,
+        role: "implementation",
+        target: { environmentId: box.environmentId },
+      });
+      expect(role.isError).toBe(true);
+      expect(JSON.stringify(role.content)).toContain("does not take delegatedTaskRole");
+      expect(b.launches.size).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 const autoParent = { ...modelSelection, autoAccount: true };
@@ -1629,8 +1741,49 @@ const boxAutoOn = {
   autoModeModels: { [driver]: { model: "gpt-6" } },
   providerInstances: { [boxCodex]: { driver, enabled: true } },
 };
+const boxImplementation = {
+  instanceId: boxCodex,
+  model: "gpt-5.4",
+  options: [{ id: "reasoningEffort", value: "high" }],
+};
 
 it.effect.each([
+  {
+    name: "a role-only task uses the box's implementation model before its Auto pick",
+    settings: {
+      ...boxAutoOn,
+      delegatedTaskModelSelections: { implementation: boxImplementation },
+    },
+    input: { role: "implementation" },
+    started: boxImplementation,
+  },
+  {
+    name: "an options-only target overrides the box's configured role without changing the model",
+    settings: {
+      ...boxAutoOn,
+      delegatedTaskModelSelections: { implementation: boxImplementation },
+    },
+    input: { role: "implementation", target: { options: { reasoningEffort: "low" } } },
+    started: { ...boxImplementation, options: [{ id: "reasoningEffort", value: "low" }] },
+  },
+  {
+    name: "a model-only target keeps its explicit choice despite a configured review role",
+    settings: {
+      ...boxAutoOn,
+      delegatedTaskModelSelections: { review: boxImplementation },
+    },
+    input: { role: "review", target: { model: "gpt-6" } },
+    started: { instanceId, model: "gpt-6" },
+  },
+  {
+    name: "a role configured with a missing model falls back to the box's Auto pick",
+    settings: {
+      ...boxAutoOn,
+      delegatedTaskModelSelections: { implementation: { ...boxImplementation, model: "retired" } },
+    },
+    input: { role: "implementation" },
+    started: { instanceId: boxCodex, model: "gpt-6", autoAccount: true },
+  },
   {
     name: "an Auto parent's task named only by environment starts on the box's Auto pick",
     settings: boxAutoOn,
@@ -1659,7 +1812,14 @@ it.effect.each([
   Effect.scoped(
     Effect.gen(function* () {
       const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread, boxProjects, { settings });
+      const b = yield* serveBox(thread, boxProjects, {
+        settings,
+        providers: boxProviders.map((provider) =>
+          provider.instanceId === boxCodex
+            ? { ...provider, models: boxModelsWithOptions }
+            : provider,
+        ),
+      });
       const offers = yield* SubscriptionRef.make<
         ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
       >([]);
@@ -1671,14 +1831,285 @@ it.effect.each([
       const result = yield* a.call("delegate_task", {
         task: "Run the suite on the box.",
         ...input,
+        clientRequestId: "model-precedence",
         target: { environmentId: box.environmentId, ...input.target },
       });
       expect(result.isError, JSON.stringify(result.content)).toBe(false);
       expect((yield* Ref.get(thread.launched))?.modelSelection).toEqual(started);
-      // A launch Auto mode refused there left no thread, so the one task follows the one launched.
+      expect(result.structuredContent).toMatchObject({
+        providerInstanceId: started.instanceId,
+        model: started.model,
+      });
+
+      const replay = yield* a.call("delegate_task", {
+        task: "A changed request with the original key.",
+        clientRequestId: "model-precedence",
+        role: "research",
+        target: { environmentId: box.environmentId, model: "gpt-6" },
+      });
+      expect(replay.isError, JSON.stringify(replay.content)).toBe(false);
+      expect(replay.structuredContent).toEqual(result.structuredContent);
+      expect(yield* Ref.get(thread.launchCalls)).toBe(1);
       expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(1);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  { name: "Auto parent", parentSelection: autoParent },
+  { name: "non-Auto parent", parentSelection: modelSelection },
+])(
+  "explicit auto:true fails with auto_mode_unavailable instead of falling back ($name)",
+  ({ name, parentSelection }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, boxProjects, {
+          settings: { autoModeProvider: null },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a, ProjectId.make("project:laptop"), parentSelection);
+        const parentProjection = yield* a.orchestrator.getThreadProjection(parentThreadId);
+
+        const result = yield* a.remote
+          .delegate(
+            parentScope,
+            { thread: parentProjection.thread, runId: parentRunId, nodeId: parentRootNode },
+            {
+              task: "Run the suite on the box.",
+              auto: true,
+              target: { environmentId: box.environmentId },
+            },
+            {
+              key: `explicit-auto-${name}`,
+              commandId: CommandId.make(`command:explicit-auto-${name}`),
+            },
+          )
+          .pipe(Effect.result);
+
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure") {
+          expect(result.failure.code).toBe("auto_mode_unavailable");
+        }
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "automatic placement offloads an unpinned worktree implementation task through real RemoteDelegation",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const gib = 1024 ** 3;
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, boxProjects, {
+          providers: laptopProviders,
+          hostMetrics: {
+            sampledAt: 1_000,
+            cpuUtilization: 0.1,
+            cpuCount: 8,
+            availableMemoryBytes: 24 * gib,
+            totalMemoryBytes: 32 * gib,
+            loadAverage: [0.5, 0.5, 0.5] as const,
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers, undefined, undefined, undefined, {
+          headPushed: true,
+          hostMetrics: {
+            sampledAt: 1_000,
+            cpuUtilization: 0.9,
+            cpuCount: 8,
+            availableMemoryBytes: 24 * gib,
+            totalMemoryBytes: 32 * gib,
+            loadAverage: [12, 12, 12] as const,
+          },
+        });
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        const result = yield* a.call("delegate_task", {
+          task: "Implement the feature on the least-loaded machine.",
+          role: "implementation",
+          isolation: "worktree",
+        });
+        expect(result.isError, JSON.stringify(result.content)).toBe(false);
+        const launched = yield* Ref.get(thread.launched);
+        expect(launched?.projectId).toBe(boxProject);
+        expect(launched?.modelSelection).toEqual(modelSelection);
+        expect(launched?.workspaceStrategy).toEqual({
+          type: "worktree",
+          baseRef: parentCommit,
+          preferredRemote: "origin",
+          startFromOrigin: true,
+        });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([false, true])(
+  "linked Auto records the destination's constrained choice before each prompt; legacy=%s",
+  (legacy) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        let a: Effect.Success<ReturnType<typeof makeLaptop>>;
+        const firstDriver = ProviderDriverKind.make("custom-one"),
+          secondDriver = ProviderDriverKind.make("custom-two");
+        const chosen = (d: ProviderDriverKind) => ({
+          instanceId: ProviderInstanceId.make(d + "-box"),
+          model: "native",
+          options: [{ id: "effort", value: "high" }],
+        });
+        let previews = 0;
+        const legacyRegistration = McpHttpServer.toolkitRegistration(
+          Toolkit.make(
+            ...Object.values({
+              ...ProjectToolkit.tools,
+              t3_thread_launch: ProjectToolkit.tools.t3_thread_launch.setParameters(
+                Schema.Struct({
+                  ...ProjectToolkit.tools.t3_thread_launch.parametersSchema.fields,
+                  auto: Schema.optional(
+                    Schema.Union([
+                      Schema.Boolean,
+                      Schema.Struct({ quotaAware: Schema.Literal(true) }),
+                    ]),
+                  ),
+                }),
+              ),
+            }),
+          ) as unknown as typeof ProjectToolkit,
+          ProjectHandlers.layer,
+        );
+        const b = yield* serveBox(thread, boxProjects, {
+          ...(legacy ? { projectRegistration: legacyRegistration } : {}),
+          // The verified profile must win over the box's configured role models.
+          settings: {
+            providerInstances: { [boxCodex]: { driver, enabled: true } },
+            delegatedTaskModelSelections: { general: boxImplementation, review: boxImplementation },
+          },
+          providers: boxProviders.map((provider) =>
+            provider.instanceId === boxCodex
+              ? { ...provider, models: boxModelsWithOptions }
+              : provider,
+          ),
+          previewQuotaRoute: (req) =>
+            Effect.sync(() => {
+              const seat = req.linkedSeat!;
+              // The launch confirms the accepted profile on its own pinned seat.
+              const accepted = seat.participant.id === "accepted";
+              const selected = accepted
+                ? seat.participant.targets![0]!.driverKind!
+                : previews++
+                  ? secondDriver
+                  : firstDriver;
+              if (!accepted && selected === secondDriver) {
+                expect(seat.assignments).toEqual([["first", firstDriver]]);
+                expect(seat.excludedDrivers).toEqual([firstDriver]);
+                expect(seat.participant.targets?.[1]?.model).toBe("native");
+              }
+              return {
+                kind: "ready" as const,
+                selection: chosen(selected),
+                driver: selected,
+                entitlement: "verified-box-entitlement",
+                onCredits: false,
+              };
+            }),
+          beforeLaunch: (input) =>
+            Effect.gen(function* () {
+              const accepted = (yield* a.orchestrator.getThreadProjection(
+                parentThreadId,
+              )).subagents.find((task) => task.remoteChild?.threadId === input.threadId);
+              expect(accepted?.driver).toBe(input.modelSelection.quotaBinding?.driver);
+              expect(accepted?.providerInstanceId).toBe(input.modelSelection.instanceId);
+              expect(input.modelSelection).toMatchObject({
+                quotaAwareAuto: true,
+                model: "native",
+                options: [{ id: "effort", value: "high" }],
+              });
+            }).pipe(Effect.orDie),
+        });
+        a = yield* makeLaptop(yield* SqlitePersistence.layerMemory.pipe(Layer.build), offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a, ProjectId.make("project:laptop"), {
+          ...modelSelection,
+          quotaAwareAuto: true,
+        });
+        const first = yield* a.call("delegate_task", {
+          task: "First contribution",
+          target: { environmentId: box.environmentId },
+          mode: "async",
+          clientRequestId: "linked-auto-first",
+          workflowParticipation: {
+            participant: "first",
+            rounds: [
+              {
+                id: "exchange",
+                minimumDistinctDrivers: 2,
+                participants: [
+                  { id: "first", targets: [{ driverKind: firstDriver }] },
+                  {
+                    id: "second",
+                    role: "review",
+                    targets: [
+                      { driverKind: firstDriver, differentDriverFrom: ["first"] },
+                      {
+                        environmentId: box.environmentId,
+                        driverKind: secondDriver,
+                        model: "native",
+                        options: [{ id: "effort", value: "high" }],
+                        differentDriverFrom: ["first"],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        });
+        if (legacy) {
+          expect(first.isError).toBe(true);
+          expect(previews).toBe(0);
+          expect(b.launches.size).toBe(0);
+          expect(
+            (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents,
+          ).toHaveLength(0);
+          return;
+        }
+        expect(first.isError, JSON.stringify(first.content)).toBe(false);
+        const { taskId: owner } = decodeDelegation(first.structuredContent);
+        const ask = {
+          task: "Independent review",
+          target: { environmentId: box.environmentId },
+          mode: "async",
+          clientRequestId: "linked-auto-second",
+          workflowParticipation: { participant: "second", declaredBy: owner },
+        } as const;
+        const second = yield* a.call("delegate_task", ask);
+        expect(second.isError, JSON.stringify(second.content)).toBe(false);
+        expect((yield* a.call("delegate_task", ask)).isError).toBe(false);
+        expect(previews).toBe(2);
+        expect(
+          [...b.launches.values()].map((row) => row.input.modelSelection.quotaBinding?.driver),
+        ).toEqual([firstDriver, secondDriver]);
+      }),
+    ).pipe(
+      Effect.provide(NodeHttpServer.layerTest),
+      Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+    ),
 );
 
 it.effect("a task from a No-project chat runs in the box's No project", () =>
@@ -1886,6 +2317,76 @@ it.effect("a launch whose answer is lost on the way is sent again and followed t
       Effect.provideService(FetchHttpClient.Fetch, fetch),
     );
   }),
+);
+
+it.effect(
+  "a launch sent again after its parent moved on still serves the demand it was delegated for",
+  () =>
+    Effect.gen(function* () {
+      const nativeFetch = yield* FetchHttpClient.Fetch;
+      const demands: Array<string | null> = [];
+      // The first two launches are lost before they reach the box, so nothing is there yet.
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+        const rpc: { params?: { name?: string } } = body?.startsWith("{") ? JSON.parse(body) : {};
+        if (rpc.params?.name === "t3_thread_launch") {
+          demands.push(new Headers(init?.headers).get(McpInvocationContext.DEMAND_HEADER));
+          if (demands.length <= 2) throw new TypeError("fetch failed");
+        }
+        return nativeFetch(input, init);
+      };
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const b = yield* serveBox(thread);
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const retries = yield* steppedRetries;
+          const a = yield* makeLaptop(database, offers).pipe(
+            Effect.provideService(RemoteDelegation.FollowRetrySchedule, retries.schedule),
+          );
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          const delegated = yield* delegateToBox(a);
+          yield* Queue.take(retries.failed);
+          // Meanwhile the parent's run ends, and the user's next message starts one for another demand.
+          const now = yield* DateTime.now;
+          const laterRunId = RunId.make("run:laptop-parent-later");
+          const laterMessageId = MessageId.make("message:later-user:laptop-parent");
+          yield* a.sink.write({
+            commandId: CommandId.make("command:seed:laptop-parent-later"),
+            events: [
+              parentRunEvent(now, modelSelection, {
+                id: parentRunId,
+                ordinal: 1,
+                userMessageId: MessageId.make("message:seed-user:laptop-parent"),
+                demandId: parentDemand,
+                status: "completed",
+              }),
+              parentRunEvent(now, modelSelection, {
+                id: laterRunId,
+                ordinal: 2,
+                userMessageId: laterMessageId,
+                demandId: originalDemandId("message", parentThreadId, laterMessageId),
+                status: "running",
+              }),
+            ],
+          });
+          yield* Queue.offer(retries.retry, undefined);
+          yield* Ref.set(thread.reply, "Done on the box.");
+          yield* Ref.set(thread.status, "completed");
+          yield* Deferred.succeed(thread.finished, undefined);
+          expect(yield* taskResult(a, delegated.taskId)).toMatchObject({ status: "completed" });
+          expect(demands).toEqual([parentDemand, parentDemand, parentDemand]);
+          expect((yield* Ref.get(thread.launched))?.initialMessage?.demandId).toBe(parentDemand);
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+    }),
 );
 
 it.effect("a launch resent while the box cannot be reached is sent again, not stopped there", () =>

@@ -48,9 +48,18 @@ function withFixture(
       "package.json",
       JSON.stringify({ private: true, type: "module", dependencies: { effect: "*" } }),
     );
+    // Bound TypeScript to the fixture so Knip does not load every @types/* package from ancestor node_modules.
     write(
       "tsconfig.json",
-      JSON.stringify({ compilerOptions: { module: "NodeNext", strict: true } }),
+      JSON.stringify({
+        compilerOptions: {
+          module: "NodeNext",
+          strict: true,
+          types: [],
+          skipLibCheck: true,
+          lib: ["es2022"],
+        },
+      }),
     );
     write(
       "knip.json",

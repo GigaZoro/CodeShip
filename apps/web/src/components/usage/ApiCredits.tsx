@@ -1,0 +1,206 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { ApiCreditUsageRow, EnvironmentId } from "@t3tools/contracts";
+import {
+  type ApiCreditAccountView,
+  apiCreditClaimSteps,
+  formatApiCreditAmount,
+  formatApiCreditExpiry,
+  formatApiCreditNext,
+  formatApiCreditTotal,
+  formatUnlinkedApiCreditPlans,
+  summarizeApiCredits,
+} from "@t3tools/shared/apiCredits";
+import { usageLimitTone } from "@t3tools/shared/usageLimits";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { useUsageDocumentVisible, useUsageNow } from "../../hooks/useUsageNow";
+import { serverEnvironment } from "../../state/server";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { Skeleton } from "../ui/skeleton";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { getFormattingLocale, t } from "~/i18n";
+
+export function ApiCredits({
+  environmentId,
+  label,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+}) {
+  const query = serverEnvironment.apiCreditUsage({ environmentId, input: {} });
+  const result = useAtomValue(query);
+  const now = useUsageNow(useUsageDocumentVisible());
+  return (
+    <ApiCreditRows
+      label={label}
+      rows={AsyncResult.getOrElse(result, () => null)}
+      loading={result.waiting}
+      error={result._tag === "Failure"}
+      now={now}
+      onRefresh={() => appAtomRegistry.refresh(query)}
+    />
+  );
+}
+
+export function ApiCreditRows({
+  label,
+  rows,
+  loading,
+  error,
+  now,
+  onRefresh,
+}: {
+  readonly label: string;
+  readonly rows: ReadonlyArray<ApiCreditUsageRow> | null;
+  readonly loading: boolean;
+  readonly error: boolean;
+  readonly now: number;
+  readonly onRefresh: () => void;
+}) {
+  const summary = rows === null ? null : summarizeApiCredits(rows, now);
+  return (
+    <section
+      aria-label={t("Claude API credits on {environment}", { environment: label })}
+      className="space-y-3 py-4"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h2 className="text-sm font-medium">
+            {t("Claude API credits")} <span className="text-muted-foreground">· {label}</span>
+          </h2>
+          {summary && summary.accounts.length > 0 ? (
+            <p className="text-sm text-muted-foreground tabular-nums">
+              {[formatApiCreditTotal(summary), formatApiCreditNext(summary, now)]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>
+          ) : null}
+        </div>
+        <Button variant="outline" size="sm" disabled={loading} onClick={onRefresh}>
+          {t("Refresh credits")}
+        </Button>
+      </div>
+      {error ? (
+        <div role="alert" className="text-sm text-muted-foreground">
+          {t("Could not load API credits. Try refreshing.")}
+        </div>
+      ) : null}
+      {summary === null && loading ? (
+        <div role="status" aria-label={t("Loading API credits")}>
+          <p className="text-sm text-muted-foreground">{t("Loading API credits")}</p>
+          <Skeleton className="h-24 w-full" />
+        </div>
+      ) : null}
+      {rows?.length === 0 ? (
+        <p className="text-sm text-muted-foreground">
+          {t(
+            "Add a Claude subscription account in Settings → Providers & models to track its API credits.",
+          )}
+        </p>
+      ) : null}
+      {summary && summary.accounts.length > 0 ? (
+        <ul className="divide-y rounded-lg border">
+          {summary.accounts.map((account) => (
+            <ApiCreditAccountRow key={account.instanceId} account={account} now={now} />
+          ))}
+        </ul>
+      ) : null}
+      {summary && summary.unlinkedPlans.length > 0 ? (
+        <details className="rounded-lg border px-4 py-2 text-sm">
+          <summary className="cursor-pointer py-1">{formatUnlinkedApiCreditPlans(summary)}</summary>
+          <ol className="mt-2 mb-2 list-decimal space-y-2 pl-5 text-muted-foreground">
+            {apiCreditClaimSteps(summary).map((step) => (
+              <li key={step}>{step}</li>
+            ))}
+          </ol>
+        </details>
+      ) : null}
+      {summary && summary.accounts.length > 0 ? (
+        <p className="text-xs text-muted-foreground">
+          {t(
+            "Spend is estimated from this environment’s recorded usage. Check Anthropic Console for the authoritative balance. CodeShip does not impose a spending cap; keep automatic reload off.",
+          )}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+function ApiCreditAccountRow({
+  account,
+  now,
+}: {
+  readonly account: ApiCreditAccountView;
+  readonly now: number;
+}) {
+  const amount = formatApiCreditAmount(account);
+  const tone = account.remainingPercent === null ? null : usageLimitTone(account.remainingPercent);
+  return (
+    <li className="grid gap-x-4 gap-y-1.5 px-4 py-3 text-sm sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_minmax(0,13rem)] sm:items-center">
+      <div className="min-w-0">
+        <p className="truncate font-medium">{account.displayName}</p>
+        <p className="truncate text-xs text-muted-foreground">{account.planName}</p>
+      </div>
+      <div
+        role="img"
+        aria-label={
+          account.remainingPercent === null
+            ? t("{account}: remaining credit unknown", { account: account.displayName })
+            : t("{account}: {percent}% left", {
+                account: account.displayName,
+                percent: account.remainingPercent,
+              })
+        }
+        className={
+          account.remainingPercent === null
+            ? "h-2 rounded-full border border-dashed border-muted-foreground/50"
+            : "h-2 overflow-hidden rounded-full bg-muted"
+        }
+      >
+        {account.remainingPercent ? (
+          <div
+            className={
+              tone === "error"
+                ? "h-full rounded-full bg-error"
+                : tone === "warning"
+                  ? "h-full rounded-full bg-warning"
+                  : "h-full rounded-full bg-primary"
+            }
+            style={{ width: `${account.remainingPercent}%` }}
+          />
+        ) : null}
+      </div>
+      <div className="min-w-0 sm:text-right">
+        <p className="tabular-nums">
+          {account.state === "spent" || account.state === "expired" ? (
+            <Badge variant="error">{amount}</Badge>
+          ) : (
+            amount
+          )}
+        </p>
+        <p className="text-xs text-muted-foreground tabular-nums">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <time
+                  dateTime={account.expiresAt}
+                  tabIndex={0}
+                  className="rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                />
+              }
+            >
+              {formatApiCreditExpiry(account.expiresAt, now)}
+            </TooltipTrigger>
+            <TooltipPopup side="top">
+              {new Date(account.expiresAt).toLocaleString(getFormattingLocale())}
+            </TooltipPopup>
+          </Tooltip>
+        </p>
+      </div>
+      {account.note ? (
+        <p className="text-xs text-muted-foreground sm:col-span-3">{account.note}</p>
+      ) : null}
+    </li>
+  );
+}

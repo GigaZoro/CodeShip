@@ -1,9 +1,17 @@
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
+import { DelegatedTaskRole } from "./delegatedTaskRole.ts";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProviderOptionSelection, ProviderOptionSelections } from "./model.ts";
-import { ProviderInstanceId } from "./providerInstance.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+
+export const QuotaProfileBinding = Schema.Struct({
+  driver: ProviderDriverKind,
+  proof: Schema.String.check(Schema.isPattern(/^[a-f0-9]{16}$/)),
+  role: Schema.optional(DelegatedTaskRole),
+});
+export type QuotaProfileBinding = typeof QuotaProfileBinding.Type;
 
 const ModelSelectionWire = Schema.Struct({
   instanceId: ProviderInstanceId,
@@ -17,6 +25,8 @@ const ModelSelectionWire = Schema.Struct({
   autoAccount: Schema.optionalKey(Schema.Boolean),
   /** The destination resolves the account and profile for fresh Auto work. */
   quotaAwareAuto: Schema.optionalKey(Schema.Boolean),
+  /** The linked parent has accepted this exact Auto profile; the destination must admit it again. */
+  quotaBinding: Schema.optionalKey(QuotaProfileBinding).annotateKey({ readOnly: true }),
 });
 
 const ModelSelectionSource = Schema.Struct({
@@ -26,6 +36,7 @@ const ModelSelectionSource = Schema.Struct({
   options: Schema.optional(Schema.Unknown),
   autoAccount: Schema.optional(Schema.Unknown),
   quotaAwareAuto: Schema.optional(Schema.Unknown),
+  quotaBinding: Schema.optionalKey(Schema.Unknown).annotateKey({ readOnly: true }),
 });
 
 export const ModelSelection = ModelSelectionSource.pipe(
@@ -46,6 +57,8 @@ export const ModelSelection = ModelSelectionSource.pipe(
         if (raw.options !== undefined) base.options = raw.options;
         if (raw.autoAccount !== undefined) base.autoAccount = raw.autoAccount;
         if (raw.quotaAwareAuto !== undefined) base.quotaAwareAuto = raw.quotaAwareAuto;
+        if (raw.quotaAwareAuto === true && raw.quotaBinding !== undefined)
+          base.quotaBinding = raw.quotaBinding;
         return base as typeof ModelSelectionWire.Encoded;
       },
       encode: (value) => {
@@ -56,6 +69,8 @@ export const ModelSelection = ModelSelectionSource.pipe(
         if (value.options !== undefined) base.options = value.options;
         if (value.autoAccount !== undefined) base.autoAccount = value.autoAccount;
         if (value.quotaAwareAuto !== undefined) base.quotaAwareAuto = value.quotaAwareAuto;
+        if (value.quotaAwareAuto === true && value.quotaBinding !== undefined)
+          base.quotaBinding = value.quotaBinding;
         return base as typeof ModelSelectionSource.Encoded;
       },
     }),
@@ -77,4 +92,30 @@ export const CanonicalModelSelection = Schema.Struct({
   options: Schema.optionalKey(Schema.Array(ProviderOptionSelection)),
   autoAccount: ModelSelectionWire.fields.autoAccount,
   quotaAwareAuto: ModelSelectionWire.fields.quotaAwareAuto,
+  quotaBinding: ModelSelectionWire.fields.quotaBinding,
 });
+
+const AUTO_CAPABILITY_TIERS = ["fast", "standard", "deep", "frontier"] as const;
+export const AutoCapabilityTier = Schema.Literals(AUTO_CAPABILITY_TIERS);
+export type AutoCapabilityTier = typeof AutoCapabilityTier.Type;
+
+export const AutoRoutingDegradationReason = Schema.Literal("no-dissimilar-provider-available");
+export type AutoRoutingDegradationReason = typeof AutoRoutingDegradationReason.Type;
+
+export const AutoRoutingConstraints = Schema.Struct({
+  capabilityTier: Schema.optional(AutoCapabilityTier).annotate({
+    description:
+      "Requested capability tier for Auto routing: 'fast', 'standard', 'deep', or 'frontier'.",
+  }),
+  minTier: Schema.optional(AutoCapabilityTier).annotate({
+    description:
+      "Minimum capability tier floor for Auto routing. Auto will not downgrade below this tier.",
+  }),
+  excludeVendorFamily: Schema.optional(
+    Schema.Union([TrimmedNonEmptyString, Schema.Array(TrimmedNonEmptyString)]).annotate({
+      description:
+        "Vendor family or families to exclude when a dissimilar eligible Auto provider has quota (e.g. 'anthropic', 'openai', 'google', 'xai').",
+    }),
+  ),
+});
+export type AutoRoutingConstraints = typeof AutoRoutingConstraints.Type;

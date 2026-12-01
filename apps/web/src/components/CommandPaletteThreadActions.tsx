@@ -7,7 +7,7 @@ import { threadEnvironment } from "../state/threads";
 import { useAtomCommand } from "../state/use-atom-command";
 import { t } from "~/i18n";
 import { canSnooze, effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
@@ -16,6 +16,8 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import { useAtomValue } from "@effect/atom-react";
+import { useNavigate } from "@tanstack/react-router";
+import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import {
   AlarmClockIcon,
@@ -23,7 +25,9 @@ import {
   ArchiveIcon,
   BellIcon,
   CheckCircle2Icon,
+  CornerUpLeftIcon,
   FolderIcon,
+  GitBranchIcon,
   FolderMinusIcon,
   FolderPlusIcon,
   PaletteIcon,
@@ -37,7 +41,14 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { readThreadFolderMenuState, useThreadFolderActions } from "../hooks/useThreadFolderActions";
 import { archiveThreadWithConfirm } from "../lib/archiveThreadWithConfirm";
+import { useThreadTitle } from "../state/entities";
+import {
+  setSidebarChatFamilyFocus,
+  useHasChildChats,
+  useSidebarChatFamilyFocus,
+} from "./sidebar/sidebarChatFamilyFilter";
 import { environmentServerConfigsAtom } from "../state/server";
+import { buildThreadRouteParams } from "../threadRoutes";
 import { useEnvironmentScope } from "../state/session";
 import { requestCustomSnooze } from "./CustomSnoozeDialog";
 import { ITEM_ICON_CLASS, type CommandPaletteActionItem } from "./CommandPalette.logic";
@@ -94,12 +105,58 @@ export function useActiveThreadPaletteItems(
     threadEnvironment.setPreferences,
     t("Failed to update thread preferences"),
   );
-  if (!thread || !canOperate) return [];
+  const navigate = useNavigate();
+  const parentRef = thread ? chatParentRef(thread) : null;
+  const parentTitle = useThreadTitle(parentRef);
+  const familyFiltered = useSidebarChatFamilyFocus() !== null;
+  const hasChildChats = useHasChildChats(
+    thread ? scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) : null,
+  );
+  if (!thread) return [];
 
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+  const threadKey = scopedThreadKey(threadRef);
   const config = serverConfigs.get(thread.environmentId);
   const now = new Date(`${nowMinute}:00.000Z`);
   const items: CommandPaletteActionItem[] = [];
+
+  if (parentTitle !== null && parentRef !== null) {
+    items.push({
+      kind: "action",
+      value: "action:thread-go-to-parent",
+      searchTerms: ["parent", "origin", "launched", "forked", "from", "go", "thread"],
+      title: t("Go to parent chat"),
+      description: parentTitle,
+      icon: <CornerUpLeftIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: "thread.goToParent",
+      run: async () => {
+        await navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams(parentRef),
+        });
+      },
+    });
+  }
+  if (familyFiltered) {
+    items.push({
+      kind: "action",
+      value: "action:thread-family-filter-clear",
+      searchTerms: ["family", "children", "child", "chats", "filter", "show", "all", "clear"],
+      title: t("Show all chats"),
+      icon: <GitBranchIcon className={ITEM_ICON_CLASS} />,
+      run: async () => setSidebarChatFamilyFocus(null),
+    });
+  } else if (parentRef !== null || hasChildChats) {
+    items.push({
+      kind: "action",
+      value: "action:thread-family-filter",
+      searchTerms: ["family", "children", "child", "chats", "filter", "fork", "launched", "tree"],
+      title: t("Show only this chat's family"),
+      icon: <GitBranchIcon className={ITEM_ICON_CLASS} />,
+      run: async () => setSidebarChatFamilyFocus(threadKey),
+    });
+  }
+  if (!canOperate) return items;
 
   if (canSetPreferences) {
     for (const group of threadPreferenceMenuItems(thread, config?.environment.capabilities)) {

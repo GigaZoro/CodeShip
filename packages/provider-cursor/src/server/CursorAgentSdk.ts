@@ -7,11 +7,9 @@ import type {
   SDKUserMessage,
   SendOptions,
 } from "@cursor/sdk";
-import {
-  type OrchestrationV2ProviderSession,
-  ProviderDriverKind,
-  type ThreadId,
-} from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProviderSession } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -101,6 +99,7 @@ export interface CursorAgentSdkRun {
 
 export interface CursorAgentSdkSession {
   readonly agentId: string;
+  readonly readModel?: Effect.Effect<SendOptions["model"]>;
   readonly send: <Error>(
     input: CursorAgentSdkSendInput<Error>,
   ) => Effect.Effect<CursorAgentSdkRun, CursorAgentSdkRunnerError>;
@@ -423,6 +422,7 @@ export const makeCursorAgentSdkRunner = Effect.fn("makeCursorAgentSdkRunner")(fu
 
       return {
         agentId: agent.agentId,
+        readModel: Effect.sync(() => agent.model),
         send: Effect.fn("CursorAgentSdkSession.send")(function* (sendInput) {
           const context = yield* Effect.context();
           yield* log({

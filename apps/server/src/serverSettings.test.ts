@@ -1,21 +1,20 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProjectScript } from "@t3tools/contracts/project";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
 import {
   ClaudeSettings,
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
-  type ManagedPolicyDocument,
-  ModelSelection,
-  ProjectId,
-  ProjectScript,
   ProjectScriptExistsError,
-  ProviderDriverKind,
-  ProviderInstanceId,
   resolveProviderInstanceEnabled,
-  SecretProviderId,
   ServerSettings,
   ServerSettingsPatch,
-  UsageLimitSourceId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { createModelSelection } from "@t3tools/shared/model";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -219,16 +218,16 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         const service = yield* ServerSettingsModule.ServerSettingsService;
         const seen = yield* Ref.make<ReadonlyArray<boolean>>([]);
         const skipped = yield* service.updateSettings(
-          { finalReviewByDefault: true },
+          { snoozeLimitedThreads: true },
           {
             // @effect-diagnostics-next-line effectSucceedWithVoid:off - A skipped write is undefined, not the wider void type.
             prepare: () => Effect.succeed(undefined),
             persisted: () => Ref.update(seen, (all) => [...all, true]),
           },
         );
-        assert.equal(skipped.finalReviewByDefault, false);
+        assert.equal(skipped.snoozeLimitedThreads, false);
         assert.deepEqual(yield* Ref.get(seen), []);
-        assert.equal((yield* service.getSettings).finalReviewByDefault, false);
+        assert.equal((yield* service.getSettings).snoozeLimitedThreads, false);
         const selection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
         yield* service.updateSettings({
           scheduledTaskModelSelection: {
@@ -237,17 +236,17 @@ it.layer(NodeServices.layer)("server settings", (it) => {
           },
         });
         const saved = yield* service.updateSettings(
-          { finalReviewByDefault: false },
+          { snoozeLimitedThreads: false },
           {
             prepare: (current) =>
               Effect.succeed({
-                patch: { finalReviewByDefault: !current.finalReviewByDefault },
+                patch: { snoozeLimitedThreads: !current.snoozeLimitedThreads },
                 replace: { scheduledTaskModelSelection: selection },
               }),
-            persisted: (stored) => Ref.update(seen, (all) => [...all, stored.finalReviewByDefault]),
+            persisted: (stored) => Ref.update(seen, (all) => [...all, stored.snoozeLimitedThreads]),
           },
         );
-        assert.equal(saved.finalReviewByDefault, true);
+        assert.equal(saved.snoozeLimitedThreads, true);
         // Merged, the stored options would survive.
         assert.deepEqual(saved.scheduledTaskModelSelection, selection);
         assert.deepEqual(yield* Ref.get(seen), [true]);
@@ -1622,6 +1621,10 @@ it.layer(NodeServices.layer)("server settings", (it) => {
                 { name: "BASE_URL", value: "https://example.test", sensitive: false },
               ],
             },
+            [ProviderInstanceId.make("claude_prepaid")]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              config: { billingKind: "payPerUse", apiKey: "claude-prepaid-secret" },
+            },
           },
           sourceControlHosts: {
             github: { tokens: { "github.com": "github-secret" } },
@@ -1651,6 +1654,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         });
         const values = [
           "config-secret",
+          "claude-prepaid-secret",
           "env-secret",
           "github-secret",
           "bitbucket-secret",
@@ -1748,6 +1752,20 @@ it.layer(NodeServices.layer)("server settings", (it) => {
             instanceId
           ]?.environment,
           [{ name: "API_TOKEN", value: secret, sensitive: true }],
+        );
+        // A token typed before the setting took references gives way to one read from 1Password.
+        const threadPageToken = {
+          provider: SecretProviderId.make("personal"),
+          reference: "op://Agents/ThreadPage/credential",
+        };
+        const threadPageReferenced = yield* service.updateSettings({
+          threadPage: { apiToken: threadPageToken },
+        });
+        assert.deepEqual(threadPageReferenced.threadPage.apiToken, threadPageToken);
+        assert.isTrue(Option.isNone(yield* store.get("threadpage-YXBpVG9rZW4")));
+        assert.deepEqual(
+          ServerSettingsModule.redactServerSettingsForClient(threadPageReferenced).threadPage,
+          { apiToken: threadPageToken },
         );
         yield* service.updateSettings({
           providerInstances: {},

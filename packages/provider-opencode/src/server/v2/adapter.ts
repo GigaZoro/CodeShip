@@ -14,9 +14,11 @@ import {
   type OpenCodeEvent,
 } from "@opencode/client/effect";
 import { Mcp } from "@opencode/schema/mcp";
+import type { MessageId, RunId, RuntimeRequestId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isOrchestrationV2WorkActive,
-  type ChatAttachment,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
@@ -30,13 +32,9 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
   type OrchestrationV2UserInputQuestion,
-  type MessageId,
-  type ModelSelection,
-  type ProviderApprovalDecision,
-  type ProviderInstanceId,
-  type RunId,
-  type RuntimeRequestId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -59,7 +57,10 @@ import * as OpenCodeRuntime from "../OpenCodeRuntime.ts";
 import { readableProviderErrorMessage } from "../providerErrorMessage.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
-import { t3OrchestrationSystemPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  activeAutoCoordinatorBlock,
+  t3OrchestrationSystemPrompt,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { getModelSelectionStringOptionValue, modelSelectionsEqual } from "@t3tools/shared/model";
@@ -3126,6 +3127,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const instructions = [
         buildRuntimeInstructions({ harness: "OpenCode", model: turnInput.modelSelection.model }),
         t3OrchestrationSystemPrompt(mcpAvailable, mcpSession?.capabilities?.has("device") === true),
+        activeAutoCoordinatorBlock(
+          turnInput.autoModeInstructions,
+          mcpAvailable && mcpSession?.capabilities?.has("orchestration") === true,
+        ),
       ]
         .filter((part) => part !== undefined && part.length > 0)
         .join("\n\n");
@@ -3406,6 +3411,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     });
 
     const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+      resolvesBufferedTurns: true,
+      confirmsExecutionProfile: true,
       instanceId,
       driver,
       providerSessionId: input.providerSessionId,
@@ -3567,12 +3574,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             !threads
               .get(yield* sessionIdOf(requestedTurnInput.providerThread))
               ?.heldWakes.has(requestedTurnInput.message.messageId);
-          const turnInput = unheldWake
+          const delivery = unheldWake
             ? {
                 ...requestedTurnInput,
                 message: { ...requestedTurnInput.message, creationSource: "server" as const },
               }
             : requestedTurnInput;
+          const turnInput = yield* ProviderAdapter.resolveBufferedTurnInput(
+            delivery,
+            isContinuation(delivery),
+          );
           // Gate checks/setup so rollback/fork sees either no turn or the installed turn; prompt outside it.
           const started = yield* exclusive(turnInput.providerThread)(
             Effect.gen(function* () {
@@ -3591,7 +3602,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                   reason: "previous_turn_active",
                 });
               }
-              if (isContinuation(turnInput)) return yield* runWake(state, turnInput);
+              if (isContinuation(turnInput)) {
+                return yield* runWake(state, turnInput);
+              }
               const afterUnsettled = state.unsettled;
               let stillStopping = false;
               if (state.unsettled) {
@@ -3654,6 +3667,32 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               if (!sameModel(model, state.model)) {
                 yield* client.session.switchModel({ sessionID: Session.ID.make(sessionId), model });
                 state.model = model;
+              }
+              const expected = turnInput.expectedExecutionProfile;
+              if (expected !== undefined) {
+                const actual = yield* client.session
+                  .get({ sessionID: Session.ID.make(sessionId) })
+                  .pipe(
+                    Effect.mapError((cause) =>
+                      ProviderAdapter.executionProfileRefusal(driver, turnInput, cause),
+                    ),
+                  );
+                const observed = actual.model;
+                if (
+                  actual.id !== sessionId ||
+                  observed == null ||
+                  !ProviderAdapter.executionProfileMatches(
+                    expected,
+                    `${observed.providerID}/${observed.id}`,
+                    [{ id: "variant", value: observed.variant ?? "default" }],
+                  )
+                ) {
+                  return yield* ProviderAdapter.executionProfileRefusal(
+                    driver,
+                    turnInput,
+                    "OpenCode did not acknowledge the selected model and options.",
+                  );
+                }
               }
               // Old undelivered steers would run first; failed rollback stages would commit on this prompt.
               yield* cancelStrandedSteers(state);

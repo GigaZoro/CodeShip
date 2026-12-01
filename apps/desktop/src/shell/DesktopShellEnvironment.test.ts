@@ -78,6 +78,13 @@ function withProcessEnv<A, E, R>(
   );
 }
 
+// Made before `withProcessEnv` swaps process.env: Windows derives os.tmpdir() from TEMP and
+// SystemRoot, which the fixture environments omit, so mkdtemp would target a nonexistent folder.
+const makeStateDir = FileSystem.FileSystem.pipe(
+  Effect.flatMap((fs) => fs.makeTempDirectoryScoped()),
+  Effect.provide(NodeServices.layer),
+);
+
 function runShellEnvironment(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly platform: NodeJS.Platform;
@@ -92,18 +99,21 @@ function runShellEnvironment(input: {
   readonly failure?: PlatformError.PlatformError;
   readonly processSpawner?: ChildProcessSpawner.ChildProcessSpawner["Service"];
 }) {
-  const layerEnvironment = Layer.effect(
+  return Effect.flatMap(
+    input.stateDir === undefined ? makeStateDir : Effect.succeed(input.stateDir),
+    (stateDir) => runShellEnvironmentIn(input, stateDir),
+  );
+}
+
+function runShellEnvironmentIn(input: Parameters<typeof runShellEnvironment>[0], stateDir: string) {
+  const layerEnvironment = Layer.succeed(
     DesktopEnvironment.DesktopEnvironment,
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const stateDir = input.stateDir ?? (yield* fs.makeTempDirectoryScoped());
-      return DesktopEnvironment.DesktopEnvironment.of({
-        platform: input.platform,
-        stateDir,
-        homeDirectory: "/test-home",
-      } as DesktopEnvironment.DesktopEnvironment["Service"]);
-    }),
-  ).pipe(Layer.provide(NodeServices.layer));
+    DesktopEnvironment.DesktopEnvironment.of({
+      platform: input.platform,
+      stateDir,
+      homeDirectory: "/test-home",
+    } as DesktopEnvironment.DesktopEnvironment["Service"]),
+  );
   const layerSpawner = Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
     ChildProcessSpawner.make((command) => {

@@ -1,9 +1,9 @@
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import {
-  EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   type ExecutionEnvironmentDescriptor,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environment";
 import { CLI_RELEASE_REPOSITORY } from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
@@ -21,6 +21,7 @@ import { readAgentActivityPublishingActive } from "../cloud/config.ts";
 import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
+import { autoQuotaRollout } from "../orchestration-v2/autoQuotaRollout.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
@@ -248,6 +249,7 @@ export const make = Effect.gen(function* () {
       usageLimitAccountFailover: true,
       usageResetRedeemer: true,
       autoMode: true,
+      ...((yield* autoQuotaRollout) === "canary" ? { quotaAwareAuto: true } : {}),
       lastPickedModel: true,
       providerSkillCopy: true,
       scheduledTaskDefaultModel: true,
@@ -259,6 +261,7 @@ export const make = Effect.gen(function* () {
       scheduledTaskRunConditions: true,
       scheduledTaskPromptFiles: true,
       scheduledTaskDescriptions: true,
+      scheduledTaskMachineWitness: true,
       scheduledTaskGroups: true,
       scheduledTaskSetGroup: true,
       threadFolders: true,
@@ -267,7 +270,6 @@ export const make = Effect.gen(function* () {
       scheduledTaskMaxLiveRuns: true,
       linkedScheduledTasks: true,
       delegatedTaskModels: true,
-      finalReview: true,
       providerWorkspaceSnapshotsOnDemand: true,
       usagePriceOverrides: true,
       usageModelAliases: true,
@@ -281,6 +283,7 @@ export const make = Effect.gen(function* () {
       manualSteps: true,
       detectedManualSteps: true,
       usageHolds: true,
+      threadLimitStand: true,
       creditGrants: true,
       manualStepReviews: true,
       manualStepChats: true,
@@ -311,6 +314,7 @@ export const make = Effect.gen(function* () {
         ? { serverSelfUpdateProgress: true }
         : {}),
       restartHold: true,
+      updateDrain: true,
       ...(desktopAppUpdate ? { desktopAppUpdate: true, desktopAppChannelSwitch: true } : {}),
       serverBrowser: true,
       peerLinks: true,

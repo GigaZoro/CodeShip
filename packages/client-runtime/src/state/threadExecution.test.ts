@@ -22,6 +22,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 import {
+  backgroundWorkKindLabel,
   deriveReportedModelSelection,
   deriveLatestThreadRun,
   deriveProviderSubagentStatus,
@@ -31,6 +32,7 @@ import {
   deriveThreadRuntime,
   isBackgroundWorkStopPending,
   presentPendingBackgroundWork,
+  previewHeldBackgroundWork,
   presentProviderGoal,
   presentRunStop,
   threadRuntimeHasInterruptibleRun,
@@ -652,5 +654,24 @@ describe("presentPendingBackgroundWork", () => {
 
     expect(presentation).toMatchObject({ title: "Waiting · Review the diff", waiting: true });
     expect(presentation?.items.map((item) => item.taskId)).toEqual(["review", "dev"]);
+  });
+
+  it("previews only the held work, capped, with how many more", () => {
+    const preview = previewHeldBackgroundWork(
+      [
+        { taskId: "dev", kind: "command", description: "pnpm dev" },
+        { taskId: "a", kind: "subagent", description: "Review A" },
+        { taskId: "b", kind: "subagent", description: "Review B" },
+        { taskId: "c", kind: "subagent", description: "Review C" },
+      ],
+      2,
+    );
+
+    expect({
+      taskIds: preview.items.map((item) => item.taskId),
+      held: preview.held.length,
+      overflow: preview.overflow,
+      kind: backgroundWorkKindLabel(preview.items[0]!.kind),
+    }).toEqual({ taskIds: ["a", "b"], held: 3, overflow: 1, kind: "Subagent" });
   });
 });

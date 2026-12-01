@@ -1,10 +1,14 @@
 // @effect-diagnostics globalDate:off -- UI snooze presets use local calendar boundaries and Intl labels.
 import * as DateTime from "effect/DateTime";
 import { DEFAULT_SNOOZE_PRESETS, type SnoozePresetSetting } from "@t3tools/contracts/settings";
-import type { VcsStatusResult, VcsUnmergedWorkResult } from "@t3tools/contracts";
+import type {
+  ThreadSettledReason,
+  VcsStatusResult,
+  VcsUnmergedWorkResult,
+} from "@t3tools/contracts";
 
 import type { EnvironmentThreadShell, PendingSubagentRequest } from "./models.ts";
-import { getFormattingLocale, msg, t, tn } from "@t3tools/shared/i18n";
+import { getFormattingLocale, msg, t, tn, type Message } from "@t3tools/shared/i18n";
 
 interface SettlementRunLike {
   readonly turnId?: unknown;
@@ -466,4 +470,18 @@ export function unmergedWorkSettleConfirmation(
       ),
     ].join("\n"),
   };
+}
+
+const SETTLED_REASON_LABELS = {
+  user: msg("Settled by you"),
+  agent: msg("Settled by its agent"),
+  inactivity: msg("Settled after no activity"),
+  pull_request: msg("Settled when its pull request closed"),
+  delivered: msg("Settled after handing back its result"),
+  agent_started_complete: msg("Settled when its agent-started work finished"),
+} satisfies Record<ThreadSettledReason, Message>;
+
+/** Null for threads settled before reasons were recorded. */
+export function settledReasonLabel(reason: ThreadSettledReason | null | undefined): string | null {
+  return reason == null ? null : t(SETTLED_REASON_LABELS[reason]);
 }

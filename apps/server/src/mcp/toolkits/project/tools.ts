@@ -1,30 +1,44 @@
-import { McpAttachmentInput } from "../attachment/input.ts";
 import {
-  NonNegativeInt,
+  QuotaProfileBinding,
+  CanonicalModelSelection,
   ModelSelection,
+} from "@t3tools/contracts/modelSelection";
+import { LinkedWorkflowSeat } from "@t3tools/contracts/providerWorkflow";
+import {
+  EnvironmentId,
+  NonNegativeInt,
   TrimmedNonEmptyString,
   ThreadId,
   RunId,
+  ProjectId,
+  OrchestratorMcpEnvironmentTarget,
+} from "@t3tools/contracts/baseSchemas";
+import { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
+import {
   OrchestrationV2DelegatedFrom,
   OrchestrationV2RunStatus,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
-  RuntimeMode,
-  ProviderInteractionMode,
-  Project,
-  ProjectCreatePayload,
-  ProjectUpdatePayload,
-  ProjectId,
+} from "@t3tools/contracts/orchestrationV2";
+import { RuntimeMode, ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
+import { ProviderOptionSelection } from "@t3tools/contracts/model";
+import { Project, ProjectCreatePayload, ProjectUpdatePayload } from "@t3tools/contracts/project";
+import {
   OrchestratorMcpClientRequestId,
-  OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
+  OrchestratorMcpThreadIntent,
+} from "@t3tools/contracts/orchestratorMcp";
+import { RepoCapExemption } from "@t3tools/contracts/repoCap";
+import {
   SourceControlCloneRepositoryInput,
   SourceControlCloneRepositoryResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/sourceControl";
+import { McpAttachmentInput } from "../attachment/input.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import * as MemoryAdmission from "../../../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as ThreadLaunchService from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as Crypto from "effect/Crypto";
@@ -145,7 +159,7 @@ const REMOTE_DELEGATE_THREAD_ID = /^remote-delegate:[0-9a-f]{64}$/;
 const ThreadLaunchTool = Tool.make("t3_thread_launch", {
   ...shared,
   description:
-    "Create one new top-level thread, bound to its workspace before the agent starts. Task in `message`. Omit `projectId`, model and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. After an error or lost reply, retry with the same `clientRequestId`. Follow it with `t3_thread_read` or `t3_thread_wait`. Mention it with its `link`.",
+    "Start a top-level thread in its workspace with `message`. Project, model and modes default to yours. Outside a thread pass `projectId` or `scratch`. Your modes are the ceiling. Retry with the same `clientRequestId`. Use `t3_thread_read` or `t3_thread_wait` and share its `link`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: Schema.optional(ProjectId),
@@ -160,17 +174,39 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
       description: "Explicit model and options; autoAccount is ignored.",
     }),
     auto: Schema.optional(
-      Schema.Boolean.annotate({
+      Schema.Union([
+        Schema.Boolean,
+        // Only linked environments exchange these phases. Older boolean/object-only peers reject them.
+        Schema.fromJsonString(
+          Schema.Union([
+            Schema.Struct({
+              quotaAware: Schema.Literal("preview"),
+              seat: Schema.optional(LinkedWorkflowSeat),
+              options: Schema.optional(Schema.Array(ProviderOptionSelection)),
+            }),
+            Schema.Struct({
+              quotaAware: Schema.Literal("confirm"),
+              selection: CanonicalModelSelection,
+              binding: QuotaProfileBinding,
+            }),
+          ]),
+        ),
+        Schema.Struct({
+          quotaAware: Schema.Literal(true),
+          options: Schema.optional(Schema.Array(ProviderOptionSelection)),
+        }),
+      ]).annotate({
         description:
-          "true: Auto mode, on the model and account Settings pick. Not with `modelSelection`. Omit both to inherit.",
+          "Omit to inherit. true uses destination Auto. {quotaAware:true} requires quota-aware Auto.",
       }),
     ),
     runtimeMode: Schema.optional(RuntimeMode),
     interactionMode: Schema.optional(ProviderInteractionMode),
+    intent: Schema.optional(OrchestratorMcpThreadIntent),
     workspaceStrategy: Schema.optional(
       LaunchWorkspaceStrategy.annotate({
         description:
-          "'worktree': new checkout from `baseRef`, else from the project's default branch, fetched first. 'existing_worktree': bind `worktreePath`, a project worktree. 'root': project checkout, the default, not your worktree. Stack: parent branch as `baseRef`, `startFromOrigin: false`. Uncommitted edits are not copied.",
+          "'root' (default) uses the project checkout. 'worktree' creates a clean checkout from `baseRef` or the fetched default branch. To stack, pass the parent branch and `startFromOrigin: false`. 'existing_worktree' binds a project `worktreePath`.",
       }),
     ),
     message: Schema.optional(
@@ -191,14 +227,28 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     /** Set by a linked environment for the `modelSelection` options its delegated task inherited rather than named; ignored otherwise. */
     inheritedOptionIds: Schema.optional(Schema.Array(Schema.String)),
     matchedRemote: Schema.optional(TrimmedNonEmptyString),
+    capExemption: Schema.optional(RepoCapExemption),
+    /** Set by a linked environment launching its agent's delegated task here, for the repo cap; ignored otherwise. */
+    delegatedRole: Schema.optional(DelegatedTaskRole),
+    /** A linked delegate's role and named overrides, resolved against this environment's settings. */
+    delegatedTaskRole: Schema.optional(
+      Schema.Struct({
+        role: DelegatedTaskRole,
+        options: Schema.optional(Schema.Array(ProviderOptionSelection)),
+        auto: Schema.optional(Schema.Literal(false)),
+      }),
+    ),
   }),
   success: Schema.Struct({
+    quotaBinding: Schema.optional(QuotaProfileBinding),
     threadId: ThreadId,
     link: Schema.optional(Schema.String),
     projectId: ProjectId,
     modelSelection: ModelSelection,
     runId: Schema.NullOr(RunId),
     status: Schema.NullOr(OrchestrationV2RunStatus),
+    /** The linked machine a worktree launch that named none was placed on, least loaded. */
+    environmentId: Schema.optional(EnvironmentId),
   }),
   dependencies: [
     ...shared.dependencies,
@@ -209,6 +259,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     ServerConfig.ServerConfig,
     ServerSettings.ServerSettingsService,
     ProviderRegistry.ProviderRegistry,
+    ProviderAdapterRegistry.ProviderAdapterRegistryV2,
     DocumentText.DocumentText,
     MemoryAdmission.MemoryAdmission,
   ],

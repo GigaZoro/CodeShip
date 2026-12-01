@@ -2,17 +2,24 @@ import {
   type CustomModelSetting,
   MODEL_SLUG_ALIASES_BY_PROVIDER,
   ModelCapabilities,
-  type ModelSelection,
-  ProviderDriverKind,
-  ProviderInstanceId,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { copySorted } from "./Array.ts";
 
 const DEFAULT_PROVIDER_DRIVER_KIND = ProviderDriverKind.make("codex");
+
+export const CLAUDE_CODE_EFFORT_LEVELS: ReadonlyArray<string> = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
 
 /** Identifies the quota family from an Antigravity model ID or its original ACP name. */
 export function antigravityModelFamily(value: string): string | undefined {
@@ -138,7 +145,12 @@ export function modelPicksEqual(left: ModelSelection, right: ModelSelection): bo
 
 /** `selection` with the server picking its account, or pinned to the account it names. */
 export function withAutoAccount(selection: ModelSelection, autoAccount: boolean): ModelSelection {
-  const { autoAccount: _autoAccount, quotaAwareAuto: _quotaAwareAuto, ...pinned } = selection;
+  const {
+    autoAccount: _autoAccount,
+    quotaAwareAuto: _quotaAwareAuto,
+    quotaBinding: _quotaBinding,
+    ...pinned
+  } = selection;
   return autoAccount ? { ...pinned, autoAccount: true } : pinned;
 }
 
@@ -151,20 +163,25 @@ export function withModelSelectionOptions(
   return options?.length ? { ...pick, options: cloneSelections(options) } : pick;
 }
 
-/**
- * Whether a composer's draft model pick is what the thread already runs. Web sends
- * `fastMode: false` for models with a fast toggle while mobile omits it, so off counts as unset.
- * Two Auto picks match: the server runs both on the model and account Auto settles on.
- */
-export function draftModelPickMatchesThread(pick: ModelSelection, thread: ModelSelection): boolean {
-  const intent = modelRoutingIntent(pick);
-  if (intent !== "pinned" && intent === modelRoutingIntent(thread)) return true;
+/** Web includes fastMode=false for an off toggle that mobile omits. Other option and account choices must match. */
+export function composerModelPicksEqual(left: ModelSelection, right: ModelSelection): boolean {
   const withoutFastModeOff = (selection: ModelSelection) =>
     withModelSelectionOptions(
       selection,
       selection.options?.filter((option) => option.id !== "fastMode" || option.value !== false),
     );
-  return modelPicksEqual(withoutFastModeOff(pick), withoutFastModeOff(thread));
+  return modelPicksEqual(withoutFastModeOff(left), withoutFastModeOff(right));
+}
+
+/**
+ * Whether a composer's draft model pick is what the thread already runs. Web sends
+ * `fastMode: false` for models with a fast toggle while mobile omits it, so off counts as unset.
+ * Two matching Auto picks match: the server runs both on the model and account Auto settles on.
+ */
+export function draftModelPickMatchesThread(pick: ModelSelection, thread: ModelSelection): boolean {
+  const intent = modelRoutingIntent(pick);
+  if (intent !== "pinned" && intent === modelRoutingIntent(thread)) return true;
+  return composerModelPicksEqual(pick, thread);
 }
 
 function resolveDescriptorChoiceValue(

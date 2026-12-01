@@ -24,6 +24,7 @@ import {
   shippedThirdPartyLicenses,
   thirdPartyLicensesPlugin,
 } from "../../scripts/lib/third-party-licenses";
+import { releaseNotesPlugin } from "./vite/releaseNotes";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
 
@@ -94,6 +95,7 @@ const unitTestProject = {
     setupFiles: [
       "../../packages/shared/src/testing/longTempDir.ts",
       "../../packages/shared/src/testing/providerEnv.ts",
+      "../../packages/shared/src/testing/gitEnv.ts",
       "../../packages/shared/src/testing/locale.ts",
     ],
   },
@@ -143,7 +145,8 @@ const browserTestProject = {
     browser: {
       enabled: true,
       headless: true,
-      provider: playwright(),
+      // Chromium otherwise takes the machine's locale, so a count reads "1 000" where tests expect "1,000".
+      provider: playwright({ contextOptions: { locale: "en-US" } }),
       instances: [{ browser: "chromium" }],
       screenshotFailures: false,
       commands: {
@@ -278,6 +281,7 @@ export default defineConfig(() => {
     plugins: [
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
+      releaseNotesPlugin(),
       builtDev
         ? undefined
         : thirdPartyLicensesPlugin(

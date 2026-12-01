@@ -14,9 +14,8 @@ import * as NodeHttp from "node:http";
 
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
-import { EnvironmentHttpApi, type RepositoryIdentity } from "@t3tools/contracts";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
@@ -25,7 +24,6 @@ import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -64,6 +62,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRuntime";
 import * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/OpenCodeServerLedger";
 import * as ProviderHostLive from "./provider/ProviderHostLive.ts";
+import { layerChildProcessSpawner } from "./process/childProcessSpawner.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
@@ -96,6 +95,7 @@ import * as ScheduledTaskStats from "./scheduledTasks/ScheduledTaskStats.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
 import * as ReviewAssignmentRegistry from "./mcp/ReviewAssignmentRegistry.ts";
+import * as SessionHostService from "./sessionHost/SessionHostService.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import * as VisualStudioDebugger from "./visualStudio/VisualStudioDebugger.ts";
@@ -128,6 +128,9 @@ import * as ProviderAutoUpdate from "./provider/ProviderAutoUpdate.ts";
 import * as ClaudeAccountFolders from "./provider/ClaudeAccountFolders.ts";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
+import * as ApiCreditBalance from "./provider/ApiCreditBalance.ts";
+import * as ApiCreditRecovery from "./provider/ApiCreditRecovery.ts";
+import * as ApiCreditUsage from "./provider/ApiCreditUsage.ts";
 import * as ProviderPlugins from "./provider/ProviderPlugins.ts";
 import * as ProviderSkills from "./provider/ProviderSkills.ts";
 import * as DetectedManualSteps from "./provider/DetectedManualSteps.ts";
@@ -140,6 +143,7 @@ import * as ManualStepReviewRepository from "./persistence/ManualStepReviews.ts"
 import * as ThreadPageCheckAccess from "./threadPage/ThreadPageCheckAccess.ts";
 import * as ThreadPageCheckAccessHttp from "./threadPage/checkAccessHttp.ts";
 import * as ThreadPageManualSteps from "./threadPage/ThreadPageManualSteps.ts";
+import * as ThreadPageToken from "./threadPage/ThreadPageToken.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
@@ -192,7 +196,7 @@ import * as MachineRestartHold from "./cloud/machineRestartHold.ts";
 import * as GuestHttp from "./guest/http.ts";
 import * as CloudLink from "./cloud/CloudLink.ts";
 import * as ConnectReachability from "./cloud/ConnectReachability.ts";
-import { pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
+import { layerUpdateShutdownState, pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
 import * as RelayTracing from "./cloud/relayTracing.ts";
 import * as CloudManagedEndpointRuntime from "./cloud/ManagedEndpointRuntime.ts";
 import {
@@ -205,6 +209,7 @@ import {
 import * as CloudCliTokenManager from "./cloud/CliTokenManager.ts";
 import * as CloudCliState from "./cloud/CliState.ts";
 import * as ServerAutoUpdate from "./cloud/autoUpdate.ts";
+import * as UpdateDrain from "./cloud/updateDrain.ts";
 import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
 import * as DesktopAppUpdate from "./desktopUpdate/DesktopAppUpdate.ts";
 import * as DesktopUpdateResume from "./desktopUpdate/DesktopUpdateResume.ts";
@@ -213,6 +218,8 @@ import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as CpuAdmission from "./resourceTelemetry/CpuAdmission.ts";
 import * as MemoryAdmission from "./resourceTelemetry/MemoryAdmission.ts";
+import * as RepoCapTuner from "./peer/RepoCapTuner.ts";
+import * as RepoConcurrencyAdmission from "./peer/RepoConcurrencyAdmission.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as TriageService from "./triage/TriageService.ts";
@@ -247,6 +254,7 @@ import { acceptsPrivateNetworkConnection, localUrlHostForAddress } from "./start
 import * as OrchestrationHttp from "./orchestration-v2/http.ts";
 import * as ProjectHttp from "./project/http.ts";
 import * as NetService from "@t3tools/shared/Net";
+import { layerHeldProcessGroups } from "@t3tools/shared/processGroup";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import {
   disableTailscaleServe,
@@ -471,21 +479,19 @@ const layerMigrationProgress = Layer.effect(
   }),
 );
 
-// On Windows, what a command left running ends with it once something shows it did.
-const layerChildProcessSpawner = Layer.effect(
-  ChildProcessSpawner.ChildProcessSpawner,
-  Effect.gen(function* () {
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    return endingWindowsTrees(spawner, yield* HostProcess.Platform, "leftBehind");
-  }),
-);
-
 export const layerPlatformServices = DocumentText.layer.pipe(
   Layer.provideMerge(layerChildProcessSpawner),
+  Layer.provideMerge(layerHeldProcessGroups),
   Layer.provideMerge(NodeServices.layer),
 );
 
 const layerPersistence = Layer.empty.pipe(Layer.provideMerge(SqlitePersistence.layerConfig));
+
+const layerSessionHost = SessionHostService.layer.pipe(
+  Layer.provide(layerPersistence),
+  Layer.provide(ServerSecretStore.layer),
+  Layer.provide(ProcessRunner.layer),
+);
 
 const layerAccountRouting = AccountRouting.layer.pipe(Layer.provide(ProjectionStoreV2.layer));
 
@@ -674,14 +680,20 @@ const layerScheduledTaskWebhookOrigin = Layer.effect(
   }),
 );
 
+const layerPeerMcpClient = PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer));
+
+const layerRepoConcurrencyAdmission = RepoConcurrencyAdmission.layer.pipe(
+  Layer.provideMerge(RepoCapTuner.layer),
+  Layer.provide(RuntimeLayer.layerProjectService),
+  Layer.provide(ProjectionStoreV2.layer),
+  Layer.provide(layerPeerMcpClient),
+);
+
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   Layer.provide(DesktopUpdateResume.layer),
   // Memoized with the links the rest of the server shares.
-  Layer.provide(
-    SharedTaskPeerCheck.layer.pipe(
-      Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
-    ),
-  ),
+  Layer.provide(SharedTaskPeerCheck.layer.pipe(Layer.provide(layerPeerMcpClient))),
+  Layer.provideMerge(layerRepoConcurrencyAdmission),
   Layer.provide(layerScheduledTaskWebhookOrigin),
   Layer.provide(LaunchJournal.layer),
   Layer.provide(ProviderUsageAnalytics.layer),
@@ -814,51 +826,67 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ReplayMarkers.layer,
   ManualStepChats.layer.pipe(Layer.provide(T3ProjectFileLoader.layer)),
   Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),
-).pipe(
-  Layer.provideMerge(layerOrchestrationApplication),
-  Layer.provideMerge(RuntimeLayer.layerEventInfrastructure),
-  Layer.provideMerge(
-    Layer.mergeAll(ProjectStore.layer, ThreadSearch.layer, HtmlRenderLibrary.layer),
-  ),
-  Layer.provideMerge(ManualStepReviews.layer.pipe(Layer.provide(ManualStepReviewRepository.layer))),
-  Layer.provideMerge(SecretResolver.layer),
-  Layer.provideMerge(layerServerSettings),
-  Layer.provideMerge(layerSourceControlProviderRegistry),
-  Layer.provideMerge(layerGit),
-  Layer.provideMerge(layerVcs),
-  Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice, layerVisualStudio)),
-  Layer.provideMerge(layerPersistence),
-  Layer.provideMerge(
-    Layer.mergeAll(
-      Keybindings.layer,
-      EnvironmentTheme.layer,
-      UsageLimitSources.layer,
-      layerAccountRouting,
-      ResetCreditRedemption.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
-      ThreadPageManualSteps.layer,
-      ThreadPageCheckAccess.layer,
-      DetectedManualSteps.layer.pipe(Layer.provide(layerAccountRouting)),
+)
+  .pipe(
+    Layer.provideMerge(layerOrchestrationApplication),
+    Layer.provideMerge(RuntimeLayer.layerEventInfrastructure),
+    Layer.provideMerge(
+      Layer.mergeAll(ProjectStore.layer, ThreadSearch.layer, HtmlRenderLibrary.layer),
     ),
-  ),
-  Layer.provideMerge(ProviderPlugins.layer),
-  Layer.provideMerge(ProviderSkills.layer),
-  Layer.provideMerge(ProviderMcp.layer),
-  // One runner for the server, so every client and the launch job share its update locks.
-  Layer.provideMerge(ProviderMaintenanceRunner.layer),
-  Layer.provideMerge(ProviderRegistry.layer),
-  Layer.provideMerge(ProviderInstanceRegistryHydration.layer),
-  // Provider hydration builds the Claude runner, which reports agents to the same scanner the
-  // terminal and preview layers share.
-  Layer.provideMerge(layerPortScanner),
-  Layer.provideMerge(
-    Layer.mergeAll(
-      AntigravityInstallation.AntigravityInstallation.layer,
-      CodexInstallation.CodexInstallation.layer,
+    Layer.provideMerge(
+      ManualStepReviews.layer.pipe(Layer.provide(ManualStepReviewRepository.layer)),
     ),
-  ),
-);
+    Layer.provideMerge(SecretResolver.layer),
+    Layer.provideMerge(layerServerSettings),
+    Layer.provideMerge(layerSourceControlProviderRegistry),
+    Layer.provideMerge(layerGit),
+    Layer.provideMerge(layerVcs),
+    Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice, layerVisualStudio)),
+    Layer.provideMerge(layerPersistence),
+    Layer.provideMerge(
+      Layer.mergeAll(
+        Keybindings.layer,
+        EnvironmentTheme.layer,
+        UsageLimitSources.layer,
+        layerAccountRouting,
+        ResetCreditRedemption.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
+        // One token service, so both share the limit on reading a rotated token again.
+        Layer.mergeAll(ThreadPageManualSteps.layer, ThreadPageCheckAccess.layer).pipe(
+          Layer.provide(ThreadPageToken.layer.pipe(Layer.provide(SecretResolver.layer))),
+        ),
+        DetectedManualSteps.layer.pipe(Layer.provide(layerAccountRouting)),
+      ),
+    ),
+    Layer.provideMerge(ProviderPlugins.layer),
+    Layer.provideMerge(ProviderSkills.layer),
+    Layer.provideMerge(ProviderMcp.layer),
+    // One runner for the server, so every client and the launch job share its update locks.
+    Layer.provideMerge(ProviderMaintenanceRunner.layer),
+    Layer.provideMerge(
+      ApiCreditRecovery.layer.pipe(
+        Layer.provide(layerServerSettings),
+        Layer.provide(SecretResolver.layer),
+      ),
+    ),
+    Layer.provideMerge(ProviderRegistry.layer),
+    Layer.provideMerge(ProviderInstanceRegistryHydration.layer),
+  )
+  .pipe(
+    // Provider hydration builds the Claude runner, which reports agents to the same scanner the
+    // terminal and preview layers share.
+    Layer.provideMerge(layerPortScanner),
+    Layer.provideMerge(
+      Layer.mergeAll(
+        AntigravityInstallation.AntigravityInstallation.layer,
+        CodexInstallation.CodexInstallation.layer,
+      ),
+    ),
+  );
 
 const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
+  Layer.provideMerge(ApiCreditUsage.layer),
+  Layer.provideMerge(ApiCreditBalance.layer.pipe(Layer.provide(layerPersistence))),
+  Layer.provideMerge(ProjectionStoreV2.layer.pipe(Layer.provide(layerPersistence))),
   Layer.provideMerge(layerPtyAdapter),
   Layer.provideMerge(AcpRegistrySupport.layerFromHost.pipe(Layer.provide(ProviderHostLive.layer))),
   Layer.provideMerge(
@@ -952,6 +980,7 @@ const layerMakeRoutes = Layer.mergeAll(
   McpHttpServer.layer.pipe(
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+    Layer.provide(ProjectionStoreV2.layer),
   ),
   // Follows delegated tasks running in linked environments, including after a restart.
   Layer.effectDiscard(
@@ -1376,8 +1405,11 @@ const layerMakeServer = Layer.unwrap(
     return layerServerApplication.pipe(
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provideMerge(layerRuntimeServices),
+      Layer.provideMerge(layerSessionHost),
+      Layer.provideMerge(layerUpdateShutdownState),
       Layer.provideMerge(
         McpSessionRegistry.layer.pipe(
+          Layer.provide(layerPersistence),
           Layer.provide(ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer))),
         ),
       ),
@@ -1392,6 +1424,7 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(FetchHttpClient.layer),
       Layer.provide(VcsProcess.layer),
       Layer.provideMerge(AgentScopeLive.layer),
+      Layer.provide(UpdateDrain.layer),
       Layer.provideMerge(layerPlatformServices),
     );
   }),

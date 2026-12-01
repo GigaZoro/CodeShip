@@ -145,9 +145,8 @@ is refused while the runtime is in use.
 
 Open **Usage** to see tokens and estimated API cost from Antigravity's local conversation
 history. With the managed runtime and a Google sign-in, **Usage > Limits** shows the remaining
-allowances reported by the built-in `/usage` command. If you use the same account on two
-environments, its limits can appear twice because the command omits the account ID.
-Threads show any retry time the runtime supplies when a request reaches a limit.
+allowances reported by the built-in `/usage` command. Threads show any retry time the runtime
+supplies when a request reaches a limit.
 
 A server restart keeps your Google sign-in. The provider shows the saved account
 until a session, a refresh, or a sign-out reports something new.
@@ -159,6 +158,11 @@ sign in again, use provider settings on web or desktop, or **Settings > Provider
 If Google reports `SUBSCRIPTION_REQUIRED`, an account restriction, or a usage limit,
 follow the provider's message and any retry time. See [Google's account plans][plans]
 for eligibility.
+
+Google meters Antigravity in separate quotas: Claude and GPT models share one, Gemini
+models another, and Gemini Argon has its own. When one runs out, only the models on that
+quota wait for its reset. Other models on the same account keep working, and a chat waiting
+on the quota resumes after the reset.
 
 [registry]: https://github.com/agentclientprotocol/registry/blob/main/antigravity-acp/agent.json
 [plans]: https://antigravity.google/docs/plans

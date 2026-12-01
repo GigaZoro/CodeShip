@@ -1,5 +1,7 @@
+import * as ServerSettings from "../serverSettings.ts";
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -325,6 +327,7 @@ it.effect("a remote policy refresh preserves a newer health result on the regist
         streamChanges: Stream.empty,
         subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
       }),
+      ServerSettings.layerTest(),
       ServerConfig.layerTest(process.cwd(), { prefix: "compatibility-registry-test" }).pipe(
         Layer.provideMerge(NodeServices.layer),
       ),

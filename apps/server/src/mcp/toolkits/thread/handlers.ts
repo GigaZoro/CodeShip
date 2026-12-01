@@ -2,11 +2,17 @@ import {
   type CommandId,
   type RuntimeRequestId,
   ThreadId,
-  type OrchestrationV2ThreadProjection,
   type RunId,
-  OrchestratorMcpFailure,
-  type OrchestrationV2Command,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadShell,
+  OrchestrationV2Command,
+  OrchestrationV2ServerCommand,
+} from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { type ThreadIntent, passiveIntentOf, passiveIntentOfTag } from "@t3tools/contracts/repoCap";
 import * as Effect from "effect/Effect";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 
@@ -21,7 +27,12 @@ import {
   readThread,
   unavailable,
 } from "../../threadAccess.ts";
+import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
+import { withRepoSlotOrUserRequest } from "../../../peer/RepoCapUserRequest.ts";
+import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
+import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
+import { isNonImplementationThread } from "../../../peer/ThreadIntent.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { ThreadToolkit } from "./tools.ts";
@@ -43,13 +54,95 @@ function queueEntry(
 }
 const dispatch = Effect.fn("mcp.dispatchThreadCommand")(function* (
   threadId: ThreadId | undefined,
-  command: (common: { commandId: CommandId; threadId: ThreadId }) => OrchestrationV2Command,
+  command: (common: { commandId: CommandId; threadId: ThreadId }) => OrchestrationV2ServerCommand,
 ) {
   const { threads, projection } = yield* readThread(threadId);
   const result = yield* threads
     .dispatch(command({ commandId: yield* newCommandId(), threadId: projection.thread.id }))
     .pipe(Effect.mapError(dispatchFailure));
   return { sequence: result.sequence };
+});
+
+const intentOfThread = (
+  thread: Pick<OrchestrationV2AppThread, "tags" | "reviewAssignment" | "interactionMode">,
+): ThreadIntent =>
+  thread.reviewAssignment !== undefined
+    ? "review"
+    : ((thread.tags ?? []).map(passiveIntentOfTag).find((intent) => intent !== undefined) ??
+      (thread.interactionMode === "plan" ? "plan" : "implementation"));
+
+const threadConfiguration = (thread: OrchestrationV2AppThread) => ({
+  threadId: thread.id,
+  modelSelection: thread.modelSelection,
+  runtimeMode: thread.runtimeMode,
+  interactionMode: thread.interactionMode,
+  intent: intentOfThread(thread),
+});
+
+/** Retags the thread for `intent`; leaving every passive intent takes a repository slot. */
+const setThreadIntent = Effect.fn("mcp.setThreadIntent")(function* (input: {
+  readonly threads: ThreadManagement.ThreadManagementService["Service"];
+  readonly caller: OrchestrationV2ThreadShell | undefined;
+  readonly thread: OrchestrationV2AppThread;
+  readonly intent: ThreadIntent;
+}) {
+  const { threads, caller, thread } = input;
+  if (thread.reviewAssignment !== undefined && input.intent !== "review")
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "A review assignment's thread stays a review; launch another thread instead.",
+    });
+  const target = passiveIntentOf(input.intent);
+  const tags = thread.tags ?? [];
+  // The new tag goes on first, so a passive-to-passive switch never passes through implementation.
+  const changes = [
+    ...(target === undefined || tags.some((tag) => passiveIntentOfTag(tag) === target)
+      ? []
+      : [{ tag: target, tagged: true }]),
+    ...tags
+      .filter((tag) => {
+        const intent = passiveIntentOfTag(tag);
+        return intent !== undefined && intent !== target;
+      })
+      .map((tag) => ({ tag, tagged: false })),
+  ];
+  const retagged = {
+    ...thread,
+    tags: [
+      ...tags.filter((tag) => !changes.some((change) => change.tag === tag)),
+      ...changes.filter((change) => change.tagged).map((change) => change.tag),
+    ],
+  };
+  if (target === undefined && isNonImplementationThread(retagged))
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "Plan mode holds no repository slot; leave plan mode to implement.",
+    });
+  if (changes.length === 0) return undefined;
+  const apply = Effect.gen(function* () {
+    let sequence: number | undefined;
+    for (const change of changes) {
+      sequence = (yield* threads
+        .dispatch({
+          type: "thread.tag.set",
+          commandId: yield* newCommandId(),
+          threadId: thread.id,
+          ...change,
+        })
+        .pipe(Effect.mapError(dispatchFailure))).sequence;
+    }
+    return sequence;
+  });
+  if (!isNonImplementationThread(thread) || isNonImplementationThread(retagged))
+    return yield* apply;
+  return yield* withRepoSlotOrUserRequest({
+    admission: yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission),
+    projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+    projectId: thread.projectId,
+    caller,
+    runId: caller?.activeRunId ?? null,
+    use: () => apply,
+  });
 });
 
 const readQuestion = Effect.fn("mcp.readQuestion")(function* (input: {
@@ -199,35 +292,45 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
   ),
   t3_thread_configure: McpToolAccess.either(
-    (input) => input.modelSelection === undefined,
+    (input) => input.modelSelection === undefined && input.intent === undefined,
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
         const {
           projection: { thread },
         } = yield* readThread(input.threadId);
-        return {
-          threadId: thread.id,
-          modelSelection: thread.modelSelection,
-          runtimeMode: thread.runtimeMode,
-          interactionMode: thread.interactionMode,
-        };
+        return threadConfiguration(thread);
       }),
     ),
     writesThread((input) =>
       Effect.gen(function* () {
-        const modelSelection = yield* OrchestrationMcp.requireRegisteredModelSelection(
-          yield* (yield* ProviderRegistry.ProviderRegistry).getProviders,
-          yield* required(input.modelSelection, "modelSelection"),
-        );
+        const modelSelection =
+          input.modelSelection === undefined
+            ? undefined
+            : yield* OrchestrationMcp.requireRegisteredModelSelection(
+                yield* (yield* ProviderRegistry.ProviderRegistry).getProviders,
+                input.modelSelection,
+              );
         const {
           threads,
+          caller,
           projection: { thread },
         } = yield* readThread(input.threadId);
-        const type = modelSelectionCommandType(thread.providerInstanceId, modelSelection);
-        const result = yield* threads
-          .dispatch({ type, threadId: thread.id, commandId: yield* newCommandId(), modelSelection })
-          .pipe(Effect.mapError(dispatchFailure));
-        return { sequence: result.sequence };
+        let sequence =
+          input.intent === undefined
+            ? undefined
+            : yield* setThreadIntent({ threads, caller, thread, intent: input.intent });
+        if (modelSelection !== undefined) {
+          const type = modelSelectionCommandType(thread.providerInstanceId, modelSelection);
+          sequence = (yield* threads
+            .dispatch({
+              type,
+              threadId: thread.id,
+              commandId: yield* newCommandId(),
+              modelSelection,
+            })
+            .pipe(Effect.mapError(dispatchFailure))).sequence;
+        }
+        return sequence === undefined ? threadConfiguration(thread) : { sequence };
       }),
     ),
   ),
@@ -263,6 +366,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             commandId: yield* newCommandId(),
             requestId,
             answers,
+            answeredByAgent: true,
           })
           .pipe(Effect.mapError(dispatchFailure));
         return { sequence: result.sequence };
@@ -315,6 +419,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               type: "queued-run.edit",
               runId,
               text,
+              editedBy: { createdBy: "agent", creationSource: "mcp" },
             }));
           }
           case "reorder": {

@@ -28,6 +28,15 @@ const isNonBlank = Schema.makeFilter((value: string) => value.trim().length > 0,
 });
 export const TrimmedNonEmptyString = TrimmedString.check(isNonBlank);
 
+// Git rejects ASCII whitespace in refs but permits Unicode whitespace, even at either end.
+const trimGitRefInput = (value: string) => value.replace(/^[ \t\r\n\v\f]+|[ \t\r\n\v\f]+$/g, "");
+export const GitRefName = Schema.String.pipe(
+  Schema.decodeTo(
+    Schema.NonEmptyString,
+    SchemaTransformation.transform({ decode: trimGitRefInput, encode: trimGitRefInput }),
+  ),
+);
+
 export const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 export const PositiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
 export const PortSchema = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }));
@@ -344,3 +353,24 @@ export const RawEventId = makeEntityId("RawEventId");
 export type RawEventId = typeof RawEventId.Type;
 export const PlanId = makeEntityId("PlanId");
 export type PlanId = typeof PlanId.Type;
+
+/**
+ * A linked environment to act in; the call is forwarded there, under the link's access and the
+ * caller's own modes. No description: over forty tools take it, and the orchestration
+ * instructions every provider with T3 tools gets explain it once.
+ */
+export const OrchestratorMcpEnvironmentTarget = Schema.optional(EnvironmentId);
+
+// Codex hides `minimum` and `maximum` from the model, so a value above the maximum clamps on
+// decode instead of failing the call; pagination returns the rest. Values below 1 still fail:
+// 0 asks for nothing, and answering it with one item would be a different request.
+export const clampedPositiveInt = (maximum: number) =>
+  PositiveInt.pipe(
+    Schema.decodeTo(
+      PositiveInt.check(Schema.isLessThanOrEqualTo(maximum)),
+      SchemaTransformation.transform({
+        decode: (value) => Math.min(value, maximum),
+        encode: (value) => value,
+      }),
+    ),
+  );

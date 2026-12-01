@@ -1,6 +1,27 @@
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import {
+  EventId,
+  MessageId,
+  ProjectId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type GitActionProgressEvent,
+  type GitPreparePullRequestThreadInput,
+  GitCommandError,
+  TextGenerationError,
+} from "@t3tools/contracts/git";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  SourceControlProviderKind,
+  type ChangeRequest,
+  SourceControlProviderError as SourceControlProviderFailure,
+} from "@t3tools/contracts/sourceControl";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -22,27 +43,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 import { expect } from "vite-plus/test";
-import type {
-  ChangeRequest,
-  GitActionProgressEvent,
-  GitPreparePullRequestThreadInput,
-  ModelSelection,
-} from "@t3tools/contracts";
 
-import {
-  DEFAULT_SERVER_SETTINGS,
-  EventId,
-  GitCommandError,
-  MessageId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  SourceControlProviderError as SourceControlProviderFailure,
-  TextGenerationError,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { TextGenerationAttribution } from "../textGeneration/TextGenerationUsage.ts";
@@ -56,6 +57,7 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "../vcs/VcsProjectConfig.ts";
 import * as GitWorkflowService from "./GitWorkflowService.ts";
+import { readReleasedBranchBase } from "../workspace/worktreeRelease.ts";
 import type {
   SourceControlProvider,
   SourceControlRefSelector,
@@ -4033,8 +4035,8 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
   );
 
-  it.effect.each(["main", "release/1.2"])(
-    "generates PR content from branch changes when the remote base advances (%s)",
+  it.effect.each(["main", "release/1.2", "release/1.2\u00a0"])(
+    "creates a PR on the recorded base after recovery when the remote base advances (%s)",
     (baseBranch) =>
       Effect.gen(function* () {
         const repoDir = yield* makeTempDir("t3code-git-manager-");
@@ -4043,6 +4045,10 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         const remoteDir = yield* createBareRemote();
         yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
         yield* runGit(repoDir, ["push", "-u", "origin", baseBranch]);
+        if (baseBranch === "release/1.2\u00a0") {
+          // The shorter remote ref stays at the old commit while the selected base advances.
+          yield* runGit(repoDir, ["push", "origin", "HEAD:refs/heads/release/1.2"]);
+        }
         yield* runGit(remoteDir, [
           "--git-dir=.",
           "symbolic-ref",
@@ -4057,7 +4063,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           path: worktreePath,
           refName: baseBranch,
           newRefName: "feature/remote-base",
-          baseRefName: baseBranch,
+          baseRefName: `refs/remotes/origin/${baseBranch}`,
         });
         NodeFS.writeFileSync(NodePath.join(worktreePath, "feature.txt"), "feature\n");
         yield* runGit(worktreePath, ["add", "feature.txt"]);
@@ -4104,6 +4110,39 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           },
         });
 
+        const topic = "feature/remote-base";
+        const savedBase = yield* readReleasedBranchBase(worktreePath, topic);
+        expect(savedBase).toMatchObject({
+          name: baseBranch,
+          ref: `refs/remotes/origin/${baseBranch}`,
+        });
+        const { commitSha: previousHead } = yield* driver.resolveCommit({
+          cwd: worktreePath,
+          revision: "HEAD",
+        });
+        yield* runGit(repoDir, ["worktree", "remove", worktreePath]);
+        yield* runGit(repoDir, ["branch", "-D", topic]);
+        const workflow = yield* GitWorkflowService.make.pipe(
+          Effect.provideService(GitManager.GitManager, manager),
+          Effect.provide(Layer.merge(layerEmptyStores, VcsDriverRegistry.layer)),
+        );
+        yield* workflow.createWorktree(
+          { cwd: repoDir, path: worktreePath, refName: baseBranch, newRefName: topic },
+          {
+            releasedBranch: {
+              previousHead,
+              baseRef: `refs/remotes/origin/${baseBranch}`,
+              durableRefs: [`refs/remotes/origin/${topic}`],
+              recordedBase: { ...savedBase, receiptHash: "a".repeat(64) },
+            },
+          },
+        );
+        // Recovery restarts a durable released branch at the current base while keeping recordedBase.
+        expect(yield* readReleasedBranchBase(worktreePath, topic)).toEqual(savedBase);
+        NodeFS.writeFileSync(NodePath.join(worktreePath, "feature.txt"), "feature\n");
+        yield* runGit(worktreePath, ["add", "feature.txt"]);
+        yield* runGit(worktreePath, ["commit", "-m", "Feature commit"]);
+        yield* runGit(worktreePath, ["push", "--force-with-lease", "-u", "origin", topic]);
         const result = yield* runStackedAction(manager, {
           cwd: worktreePath,
           action: "create_pr",

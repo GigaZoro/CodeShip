@@ -1,9 +1,10 @@
-import {
-  DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
-  ProviderDriverKind,
-  type ModelSelection,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { TextGenerationError } from "@t3tools/contracts/git";
+import { DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { CodexSettings } from "@t3tools/contracts/settings";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -24,19 +25,12 @@ import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SeaRequiresCodexMetadata } from "./packagedCodexMetadata.ts";
 import { createModelSelection } from "@t3tools/shared/model";
-import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { ChildProcessSpawner } from "effect/process";
 import { expect } from "vite-plus/test";
 
-import {
-  TextGenerationError,
-  CodexSettings,
-  ProviderInstanceId,
-  ThreadId,
-} from "@t3tools/contracts";
-
 import * as ServerConfig from "../config.ts";
+import { layerChildProcessSpawner } from "../process/childProcessSpawner.ts";
 import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.ts";
 import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
 import * as TextGeneration from "./TextGeneration.ts";
@@ -56,18 +50,7 @@ const DEFAULT_TEST_MODEL_SELECTION = createModelSelection(
 
 const layerCodexTextGenerationTest = ServerConfig.ServerConfig.layerTest(process.cwd(), {
   prefix: "t3code-codex-text-generation-test-",
-}).pipe(
-  Layer.provideMerge(
-    // Production wraps the spawner the same way: on Windows a kill ends only the `.cmd` launcher.
-    Layer.effect(
-      ChildProcessSpawner.ChildProcessSpawner,
-      Effect.gen(function* () {
-        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        return endingWindowsTrees(spawner, yield* HostProcess.Platform, "leftBehind");
-      }),
-    ).pipe(Layer.provideMerge(NodeServices.layer)),
-  ),
-);
+}).pipe(Layer.provideMerge(layerChildProcessSpawner.pipe(Layer.provideMerge(NodeServices.layer))));
 
 interface FakeCodexInput {
   output: string;
@@ -1310,16 +1293,58 @@ it.effect.each([
           }
         : selection,
     ]);
-    const refusal = yield* Effect.flip(
-      service.generateThreadTitle({
-        cwd: "/tmp",
-        message: "Fresh Auto title",
-        linkedContext: "",
-        modelSelection: { ...selection, quotaAwareAuto: true },
-      }),
-    );
-    expect(refusal.operation).toBe("generateThreadTitle");
-    expect(refusal.retryable).toBe(false);
+    const auto = { cwd: "/tmp", modelSelection: { ...selection, quotaAwareAuto: true } };
+    const refusals = yield* Effect.all([
+      Effect.flip(service.generateThreadTitle({ ...auto, message: "title" })),
+      Effect.flip(service.generateBranchName({ ...auto, message: "feature" })),
+      Effect.flip(
+        service.generateCommitMessage({
+          ...auto,
+          branch: "main",
+          stagedSummary: "changed",
+          stagedPatch: "patch",
+        }),
+      ),
+      Effect.flip(
+        service.generatePrContent({
+          ...auto,
+          baseBranch: "main",
+          headBranch: "topic",
+          commitSummary: "changed",
+          diffSummary: "diff",
+          diffPatch: "patch",
+        }),
+      ),
+      Effect.flip(
+        service.generateReviewGuide({
+          ...auto,
+          number: 1,
+          title: "Example",
+          description: "Change",
+          baseBranch: "main",
+          baseCommit: "abc",
+          settledReview: "ready",
+          language: "en",
+        }),
+      ),
+      Effect.flip(
+        service.generateManualStepReview({
+          ...auto,
+          step: { title: "Example", step: "Review", kind: "hands-on", machine: "test" },
+          notes: [],
+          language: "en",
+        }),
+      ),
+    ]);
+    expect(refusals.map((error) => error.operation)).toEqual([
+      "generateThreadTitle",
+      "generateBranchName",
+      "generateCommitMessage",
+      "generatePrContent",
+      "generateReviewGuide",
+      "generateManualStepReview",
+    ]);
+    expect(refusals.every((error) => error.retryable === false)).toBe(true);
     expect(calls).toHaveLength(1);
   }),
 );

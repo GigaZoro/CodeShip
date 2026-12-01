@@ -1,5 +1,5 @@
+import { ContextTransferId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  ContextTransferId,
   OrchestrationV2Actor,
   OrchestrationV2AppThread,
   OrchestrationV2ContextSourcePoint,
@@ -9,8 +9,7 @@ import {
   OrchestrationV2ProviderTurnTokenUsage,
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -103,6 +102,8 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
       // messages, and those past the fork point are not in the fork.
       const {
         delegatedFrom: _delegatedFrom,
+        launchedFrom: _launchedFrom,
+        repoCapBypass: _repoCapBypass,
         starredMessageIds: _starredMessageIds,
         ...inherited
       } = input.sourceProjection.thread;
@@ -137,6 +138,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         archivedAt: null,
         settledOverride: null,
         settledAt: null,
+        settledReason: null,
         snoozedUntil: null,
         snoozedAt: null,
         lastSnoozeWakeAt: null,

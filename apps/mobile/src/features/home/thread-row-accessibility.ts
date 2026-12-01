@@ -69,6 +69,7 @@ export function threadRowAccessibilityActions(input: {
   }> | null;
   readonly pullRequest: string | null;
   readonly dismissWoke: boolean;
+  readonly showRunningWork: boolean;
 }): ReadonlyArray<{ readonly name: string; readonly label: string }> {
   return [
     ...(input.canOperate
@@ -88,6 +89,9 @@ export function threadRowAccessibilityActions(input: {
               ]),
           { name: "delete", label: t("Delete") },
         ]
+      : []),
+    ...(input.showRunningWork
+      ? [{ name: "show-running-work", label: t("Show running work") }]
       : []),
     { name: "export-markdown", label: t("Export as Markdown") },
     ...(input.pullRequest ? [{ name: "openPullRequests", label: input.pullRequest }] : []),

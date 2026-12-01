@@ -14,6 +14,7 @@ import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
 import { useChildThreadInputs, useThreadReportedModelSelection } from "../../state/entities";
+import { ProviderLimitStandCard } from "./ProviderLimitStandCard";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 import { ChatGptUsageLimitNotice } from "./ChatGptUsageLimitNotice";
 import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/native";
@@ -21,9 +22,11 @@ import {
   effectiveSnoozed,
   threadWokeAt,
   isThreadWokeUnseen,
+  settledReasonLabel,
   snoozeWakeLabel,
 } from "@t3tools/client-runtime/state/thread-settled";
 import type { WorktreeSetupCardProps } from "./worktree-setup-card";
+import { describeAutoRoute, threadAutoRouteDecision } from "@t3tools/client-runtime/model-traits";
 import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
 import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -45,6 +48,7 @@ import { deriveBottomControlInsets, type NativeLayoutMetrics } from "../../lib/r
 import type {
   EnvironmentId,
   MessageId,
+  ProviderLimitAlternative,
   RuntimeRequestId,
   ScopedThreadRef,
   ServerConfig as T3ServerConfig,
@@ -91,6 +95,7 @@ import {
 } from "react";
 import {
   AppState,
+  Text,
   Keyboard,
   Platform,
   useWindowDimensions,
@@ -305,6 +310,8 @@ export interface ThreadDetailScreenProps {
   readonly onStopThread: () => void;
   /** Present while the thread's queue is held. */
   readonly onResumeQueue: (() => Promise<void>) | null;
+  /** Switches the thread to another provider's account and resumes it; absent on a draft. */
+  readonly onContinueOnProvider?: (alternative: ProviderLimitAlternative) => Promise<void>;
   readonly onSendMessage: (
     followUp?: ActiveTurnComposerAction,
     beforeDispatch?: (
@@ -373,6 +380,23 @@ const COMPOSER_HEIGHT_SETTLE_MS = 220;
 const NO_RUN_STOP_ATOM = Atom.make<RunStopPresentation | null>(null).pipe(
   Atom.withLabel("mobile-thread-run-stop:empty"),
 );
+
+function AutoRouteReceipt({
+  threadRef,
+  config,
+}: {
+  readonly threadRef: NonNullable<ThreadDetailScreenProps["selectedThreadDetailRef"]>;
+  readonly config: T3ServerConfig;
+}) {
+  const decision = useAtomValue(environmentThreadDetails.quietThreadAtom(threadRef), (thread) =>
+    threadAutoRouteDecision(thread?.projection),
+  );
+  return decision ? (
+    <Text className="px-3 pb-1 text-xs text-foreground-muted">
+      {describeAutoRoute(decision, config.providers)}
+    </Text>
+  ) : null;
+}
 
 // Connection failures survive retries and app suspension.
 const RECONNECT_ERROR_DELAY_MS = 5_000;
@@ -846,7 +870,7 @@ function ThreadDetailBody(
               time: snoozeWakeLabel(snoozedUntil, { now: lifecycleNow }),
             })
           : settled
-            ? t("Settled")
+            ? (settledReasonLabel(props.selectedThread.settledReason) ?? t("Settled"))
             : t("Woke from snooze");
       const actionLabel = snoozed ? t("Wake now") : settled ? t("Un-settle") : t("Dismiss");
       return {
@@ -1717,6 +1741,14 @@ function ThreadDetailBody(
                       thread={props.selectedThread}
                       environmentId={props.environmentId}
                     />
+                    {props.onContinueOnProvider ? (
+                      <ProviderLimitStandCard
+                        environmentId={props.environmentId}
+                        threadId={props.selectedThread.id}
+                        serverConfig={props.serverConfig}
+                        onContinueOn={props.onContinueOnProvider}
+                      />
+                    ) : null}
                     <ChatGptUsageLimitNotice
                       key={`chatgpt-limit:${props.selectedThread.latestRun?.runId}`}
                       thread={props.selectedThread}
@@ -1844,6 +1876,14 @@ function ThreadDetailBody(
                 </View>
 
                 <View style={composerSlotHidden ? { display: "none" } : undefined}>
+                  {props.serverConfig &&
+                  props.selectedThreadDetailRef &&
+                  props.selectedThread.latestRun ? (
+                    <AutoRouteReceipt
+                      threadRef={props.selectedThreadDetailRef}
+                      config={props.serverConfig}
+                    />
+                  ) : null}
                   {archivedAt !== null || isProviderSubagent ? (
                     <View
                       className="self-center px-3 pt-1.5"

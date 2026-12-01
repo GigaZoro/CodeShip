@@ -8,26 +8,29 @@ import {
   CommandId,
   EventId,
   MessageId,
-  type ModelSelection,
   NodeId,
-  type OrchestrationV2Run,
-  type OrchestrationV2SubagentReview,
   PlanId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
+  RunAttemptId,
   RunId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2SubagentReview,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -45,6 +48,8 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { applyToProjection } from "./ProjectionStore.ts";
+import { resultFingerprint as fingerprintResult } from "./taskResultReadEvidence.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 import { delegatedCompletionUpdated } from "./testkit/DelegatedCompletionCohort.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
@@ -64,6 +69,8 @@ const layerPlatformTest = Layer.mergeAll(
 const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-orchestration-v2-delegated-completion-",
 });
+
+const resultFingerprint = fingerprintResult("child finished");
 
 const modelSelection = {
   instanceId: ProviderInstanceId.make("codex"),
@@ -148,7 +155,7 @@ const layerTest = Layer.mergeAll(
   ),
   Layer.provide(McpSessionRegistryTestkit.layer),
   Layer.provide(McpProviderSessions.layer),
-  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provideMerge(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
   Layer.provide(ServerSettings.layerTest()),
@@ -166,6 +173,8 @@ const seedParentWithTerminalTask = (input: {
   readonly completionWake?: "always" | "settled_only";
   readonly deliveryTaskIds?: ReadonlyArray<NodeId>;
   readonly parentRunStatus?: "running" | "completed";
+  readonly taskStatus?: "running" | "completed";
+  readonly taskResult?: string | null;
   readonly siblingTasks?: ReadonlyArray<{
     readonly id: NodeId;
     readonly deliveryState: "delivered" | "claimed";
@@ -304,8 +313,8 @@ const seedParentWithTerminalTask = (input: {
               state: task.deliveryState,
               observedByRunId: task.deliveryState === "acknowledged" ? input.runId : null,
             },
-            status: "completed" as const,
-            result: "child finished",
+            status: input.taskStatus ?? ("completed" as const),
+            result: input.taskResult === undefined ? "child finished" : input.taskResult,
             startedAt: input.now,
             completedAt: input.now,
             updatedAt: input.now,
@@ -963,6 +972,107 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
     }),
   );
 
+  it.effect.each(["settled", "foreign", "provider", "unpublished", "working", "changed"] as const)(
+    "does not resolve a delivery on a stale or unverified %s result read",
+    (scenario) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make(`thread:invalid-read-${scenario}`);
+        const runId = RunId.make(`run:${threadId}`);
+        const taskId = NodeId.make(`node:${threadId}:task`);
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId: ProjectId.make(`project:${threadId}`),
+          rootNodeId: NodeId.make(`node:${threadId}:root`),
+          runId,
+          taskId,
+          deliveryState: "claimed",
+          parentRunStatus: scenario === "settled" ? "completed" : "running",
+          taskStatus: scenario === "working" ? "running" : "completed",
+          taskResult: scenario === "unpublished" ? null : "child finished",
+          now,
+        });
+        yield* orchestrator.dispatch({
+          type: "delegated_task.completion-delivery.acknowledge",
+          commandId: CommandId.make(`command:${threadId}:ack`),
+          parentThreadId: threadId,
+          taskId,
+          observedByRunId: scenario === "foreign" ? RunId.make("foreign") : runId,
+          providerInstanceId:
+            scenario === "provider" ? ProviderInstanceId.make("other") : modelSelection.instanceId,
+          resultFingerprint:
+            scenario === "changed" ? fingerprintResult("old result") : resultFingerprint,
+        });
+        const [task] = (yield* orchestrator.getThreadProjection(threadId)).subagents;
+        assert.deepEqual(task?.completionDelivery, { state: "claimed", observedByRunId: null });
+        assert.isUndefined(task?.terminalResultObservation);
+      }),
+  );
+
+  it.effect.each([
+    { source: "explicit", staleAttempt: false, recordsRead: true },
+    { source: "implicit", staleAttempt: false, recordsRead: false },
+    { source: "explicit", staleAttempt: true, recordsRead: false },
+  ] as const)(
+    "resolves an admitted $source read against disposal with stale attempt $staleAttempt",
+    ({ source, staleAttempt, recordsRead }) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const now = yield* DateTime.now;
+        const scenario = `disposed-during-read:${source}:${staleAttempt}`;
+        const threadId = ThreadId.make(`thread:${scenario}`);
+        const taskId = NodeId.make(`node:${scenario}`);
+        const runId = RunId.make(`run:${scenario}`);
+        yield* seedParentWithTerminalTask({
+          threadId,
+          taskId,
+          runId,
+          projectId: ProjectId.make(`project:${scenario}`),
+          rootNodeId: NodeId.make(`node:${scenario}:root`),
+          deliveryState: "claimed",
+          now,
+        });
+        const before = yield* orchestrator.getThreadProjection(threadId);
+        const read = {
+          type: "delegated_task.completion-delivery.observe",
+          commandId: CommandId.make(`command:${scenario}:observe`),
+          threadId,
+          taskId,
+          observedByRunId: runId,
+          observedByAttemptId: staleAttempt
+            ? RunAttemptId.make("attempt:replaced")
+            : before.runs[0]!.activeAttemptId,
+          providerInstanceId: modelSelection.instanceId,
+          resultFingerprint,
+          source,
+        } as const;
+        yield* orchestrator.dispatch({
+          type: "delegated_task.completion-delivery.dispose",
+          commandId: CommandId.make(`command:${scenario}:dispose`),
+          parentThreadId: threadId,
+          taskId,
+        });
+
+        const receipt = yield* orchestrator.dispatch(read);
+
+        const [task] = (yield* orchestrator.getThreadProjection(threadId)).subagents;
+        assert.deepEqual(task?.completionDelivery, {
+          state: "disposed",
+          observedByRunId: recordsRead ? runId : null,
+          ...(recordsRead && { observedAt: DateTime.formatIso(now), resultFingerprint }),
+        });
+        assert.deepEqual(
+          task?.terminalResultObservation,
+          recordsRead ? { runId, at: now, resultFingerprint } : undefined,
+        );
+        assert.deepEqual(
+          receipt.storedEvents.map(({ event }) => event.type),
+          recordsRead ? ["subagent.updated"] : [],
+        );
+      }),
+  );
+
   it.effect(
     "treats repeated acknowledge and dispose with distinct command IDs as successful no-ops",
     () =>
@@ -992,6 +1102,8 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
           parentThreadId: threadId,
           taskId,
           observedByRunId: runId,
+          providerInstanceId: modelSelection.instanceId,
+          resultFingerprint,
         });
         const secondAck = yield* orchestrator.dispatch({
           type: "delegated_task.completion-delivery.acknowledge",
@@ -999,6 +1111,8 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
           parentThreadId: threadId,
           taskId,
           observedByRunId: runId,
+          providerInstanceId: modelSelection.instanceId,
+          resultFingerprint,
         });
 
         const firstAckTask = firstAck.storedEvents.find(
@@ -1020,6 +1134,7 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         assert.deepEqual(firstAckTask.event.payload.terminalResultObservation, {
           runId,
           at: firstAckTask.event.payload.updatedAt,
+          resultFingerprint,
         });
         assert.equal(firstAckTask.event.payload.completionDelivery?.state, "acknowledged");
         assert.equal(secondAckTask.event.payload.completionDelivery?.state, "acknowledged");
@@ -1039,6 +1154,8 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
           {
             state: "acknowledged",
             observedByRunId: runId,
+            observedAt: DateTime.formatIso(firstAckTask.event.payload.updatedAt),
+            resultFingerprint,
           },
         );
 
@@ -1116,6 +1233,304 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
             observedByRunId: null,
           },
         );
+      }),
+  );
+
+  it.effect.each([
+    { state: "acknowledged", legacy: "timestamp-only" },
+    { state: "acknowledged", legacy: "fingerprinted-command" },
+    { state: "acknowledged", legacy: "impossible" },
+    { state: "acknowledged", legacy: "prepublication" },
+    { state: "disposed", legacy: "valid" },
+    { state: "disposed", legacy: "none" },
+  ] as const)(
+    "preserves the first verified read of a $state result with $legacy legacy evidence",
+    ({ state, legacy }) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const published = DateTime.subtract(now, { minutes: 5 });
+        const firstRead = DateTime.subtract(now, { minutes: 3 });
+        const settled = DateTime.subtract(now, { minutes: legacy === "impossible" ? 4 : 2 });
+        const threadId = ThreadId.make(`thread:first-read-${state}-${legacy}`);
+        const firstRunId = RunId.make(`run:${threadId}:first`);
+        const reader = RunId.make(`run:${threadId}:reader`);
+        const taskId = NodeId.make(`node:${threadId}:task`);
+        yield* seedParentWithTerminalTask({
+          threadId,
+          runId: firstRunId,
+          taskId,
+          projectId: ProjectId.make(`project:${threadId}`),
+          rootNodeId: NodeId.make(`node:${threadId}:root`),
+          now: published,
+          deliveryState: "delivered",
+        });
+        const seed = yield* orchestrator.getThreadProjection(threadId);
+        const run = seed.runs[0]!;
+        const task = seed.subagents[0]!;
+        const historyCommandId = CommandId.make(`command:${threadId}:seed-reader`);
+        const historyEventId = EventId.make(`event:${threadId}:task`);
+        yield* sink.commitCommand({
+          commandType:
+            state === "disposed"
+              ? "delegated_task.completion-delivery.observe-disposed"
+              : "delegated_task.completion-delivery.acknowledge",
+          acceptedAt: firstRead,
+          threadId,
+          effects: [],
+          commandId: historyCommandId,
+          events: [
+            {
+              id: EventId.make(`event:${threadId}:first`),
+              type: "run.updated",
+              threadId,
+              runId: firstRunId,
+              occurredAt: settled,
+              payload: {
+                ...run,
+                status:
+                  legacy === "impossible" || legacy === "prepublication" ? "completed" : "failed",
+                completedAt: settled,
+              },
+            },
+            {
+              id: historyEventId,
+              type: "subagent.updated",
+              threadId,
+              nodeId: taskId,
+              driver,
+              occurredAt: firstRead,
+              payload: {
+                ...task,
+                completionDelivery: {
+                  state,
+                  observedByRunId: legacy === "none" ? null : firstRunId,
+                  ...(legacy === "fingerprinted-command" && {
+                    observedAt: DateTime.formatIso(firstRead),
+                  }),
+                },
+                ...(legacy === "prepublication" && {
+                  status: "running" as const,
+                  result: null,
+                  completedAt: null,
+                }),
+                ...((legacy === "impossible" || legacy === "timestamp-only") && {
+                  terminalResultObservation: {
+                    runId: firstRunId,
+                    at: firstRead,
+                  },
+                }),
+                updatedAt: firstRead,
+              },
+            },
+            {
+              id: EventId.make(`event:${threadId}:reader`),
+              type: "run.created",
+              threadId,
+              runId: reader,
+              occurredAt: now,
+              payload: {
+                ...run,
+                id: reader,
+                ordinal: 2,
+                requestedAt: now,
+                startedAt: now,
+                userMessageId: MessageId.make(`message:${threadId}:reader`),
+              },
+            },
+          ],
+        });
+        if (legacy === "impossible" || legacy === "timestamp-only") {
+          // These versions persisted a boolean marker that the current event codec omits.
+          const sql = yield* SqlClient.SqlClient;
+          const [eventRows, taskRows] = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const eventRows = yield* sql<{ marker: string }>`
+                UPDATE orchestration_events
+                SET payload_json = json_set(payload_json, '$.terminalResultObservation.verified', json('true'))
+                WHERE stream_id = ${threadId} AND event_id = ${historyEventId}
+                RETURNING json_type(payload_json, '$.terminalResultObservation.verified') AS marker
+              `;
+              const taskRows = yield* sql<{ marker: string }>`
+                UPDATE orchestration_v2_projection_subagents
+                SET payload_json = json_set(payload_json, '$.terminalResultObservation.verified', json('true'))
+                WHERE thread_id = ${threadId} AND subagent_id = ${taskId}
+                RETURNING json_type(payload_json, '$.terminalResultObservation.verified') AS marker
+              `;
+              return [eventRows, taskRows] as const;
+            }),
+          );
+          assert.deepEqual(eventRows, [{ marker: "true" }]);
+          assert.deepEqual(taskRows, [{ marker: "true" }]);
+          const history = yield* sink
+            .readByCommandId({ commandId: historyCommandId })
+            .pipe(Stream.runCollect);
+          const replayed = history.reduce(
+            (projection, { event }) => applyToProjection(projection, event),
+            seed,
+          );
+          const persisted = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(replayed.subagents[0], persisted.subagents[0]);
+        }
+        if (legacy === "prepublication") {
+          // Publishing the result carries the earlier acknowledgement onto the terminal row.
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`event:${threadId}:published`),
+                type: "subagent.updated",
+                threadId,
+                nodeId: taskId,
+                driver,
+                occurredAt: settled,
+                payload: {
+                  ...task,
+                  completedAt: settled,
+                  updatedAt: settled,
+                  completionDelivery: { state, observedByRunId: firstRunId },
+                },
+              },
+            ],
+          });
+        }
+        const read = (suffix: string) => {
+          const commandId = CommandId.make(`command:${threadId}:read-${suffix}`);
+          return orchestrator.dispatch(
+            state === "disposed"
+              ? {
+                  type: "delegated_task.completion-delivery.observe-disposed",
+                  commandId,
+                  threadId,
+                  taskId,
+                  providerInstanceId: modelSelection.instanceId,
+                  observedByRunId: reader,
+                  resultFingerprint,
+                }
+              : {
+                  type: "delegated_task.completion-delivery.acknowledge",
+                  commandId,
+                  parentThreadId: threadId,
+                  taskId,
+                  providerInstanceId: modelSelection.instanceId,
+                  observedByRunId: reader,
+                  resultFingerprint,
+                },
+          );
+        };
+        const before = yield* orchestrator.getThreadProjection(threadId);
+        const accepted = yield* read("first");
+        const event = accepted.storedEvents.find(
+          (entry) => entry.event.type === "subagent.updated",
+        )!.event;
+        const recorded = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!;
+        const expectedFirst =
+          legacy === "valid" || legacy === "fingerprinted-command"
+            ? { runId: firstRunId, at: firstRead }
+            : { runId: reader, at: recorded.updatedAt };
+        assert.deepEqual(recorded.terminalResultObservation, {
+          ...expectedFirst,
+          resultFingerprint,
+        });
+        assert.deepEqual(recorded.completionDelivery, {
+          state,
+          observedByRunId: reader,
+          observedAt: DateTime.formatIso(recorded.updatedAt),
+          resultFingerprint,
+        });
+        assert.deepEqual(applyToProjection(before, event).subagents[0], recorded);
+        yield* read("again");
+        assert.deepEqual(
+          (yield* orchestrator.getThreadProjection(threadId)).subagents[0],
+          recorded,
+        );
+      }),
+  );
+
+  it.effect.each([null, "failed", "completed"] as const)(
+    "records a later explicit observation with a prior observer of status %s",
+    (priorStatus) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make(`thread:delegated-observer-${priorStatus}`);
+        const originalRunId = RunId.make(`run:${threadId}:original`);
+        const observingRunId = RunId.make(`run:${threadId}:observing`);
+        const taskId = NodeId.make(`node:${threadId}:task`);
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId: ProjectId.make(`project:${threadId}`),
+          runId: originalRunId,
+          rootNodeId: NodeId.make(`node:${threadId}:root`),
+          taskId,
+          deliveryState: "delivered",
+          now,
+        });
+        const acknowledge = (suffix: string, observedByRunId: RunId | null) =>
+          orchestrator.dispatch({
+            type: "delegated_task.completion-delivery.acknowledge",
+            commandId: CommandId.make(`command:${threadId}:${suffix}`),
+            parentThreadId: threadId,
+            taskId,
+            observedByRunId,
+            providerInstanceId: modelSelection.instanceId,
+            resultFingerprint,
+          });
+        yield* acknowledge("first", priorStatus === null ? null : originalRunId);
+        const first = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!
+          .terminalResultObservation;
+        const settledAt = yield* DateTime.now;
+        const original = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        const observing = {
+          ...original,
+          id: observingRunId,
+          ordinal: 2,
+          userMessageId: MessageId.make(`message:${threadId}:observing`),
+        };
+        yield* sink.write({
+          commandId: CommandId.make(`command:${threadId}:later-run`),
+          events: [
+            {
+              id: EventId.make(`event:${threadId}:original-settled`),
+              type: "run.updated",
+              threadId,
+              runId: originalRunId,
+              occurredAt: now,
+              payload: { ...original, status: priorStatus ?? "completed", completedAt: settledAt },
+            },
+            {
+              id: EventId.make(`event:${threadId}:observing`),
+              type: "run.created",
+              threadId,
+              runId: observingRunId,
+              occurredAt: now,
+              payload: observing,
+            },
+          ],
+        });
+
+        const readDelivery = () =>
+          orchestrator
+            .getThreadProjection(threadId)
+            .pipe(Effect.map((projection) => projection.subagents[0]?.completionDelivery));
+        yield* acknowledge("foreign", RunId.make("run:other-thread"));
+        assert.equal(
+          (yield* readDelivery())?.observedByRunId,
+          priorStatus === null ? null : originalRunId,
+        );
+        yield* acknowledge("later", observingRunId);
+        yield* acknowledge("same-observer", observingRunId);
+        assert.deepEqual(yield* readDelivery(), {
+          state: "acknowledged",
+          observedByRunId: priorStatus === "completed" ? originalRunId : observingRunId,
+          observedAt: (yield* readDelivery())?.observedAt,
+          resultFingerprint,
+        });
+        const saved = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!;
+        assert.isString(saved.completionDelivery?.observedAt);
+        if (first !== undefined) assert.deepEqual(saved.terminalResultObservation, first);
+        else assert.equal(saved.terminalResultObservation?.runId, observingRunId);
       }),
   );
 

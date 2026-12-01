@@ -99,7 +99,8 @@ it("does not damage an installed extension if a bundled file is missing", async 
 
 it("refuses to replace symlinks or downgrade a newer extension", async () => {
   await NodeFSP.mkdir(NodePath.dirname(installedPath()), { recursive: true });
-  await NodeFSP.symlink(bundle, installedPath());
+  // A junction is the unprivileged Windows directory link; POSIX ignores the type.
+  await NodeFSP.symlink(bundle, installedPath(), "junction");
   await expect(installGnomeCaptureBundle({ bundle, dataHome })).rejects.toThrow(
     "regular directory",
   );

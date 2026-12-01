@@ -143,6 +143,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   scheduledTaskPromptFiles: Schema.optionalKey(Schema.Boolean),
   /** Stores a task's description. */
   scheduledTaskDescriptions: Schema.optionalKey(Schema.Boolean),
+  /** Stores and counts the machine order's `witnessEnvironmentId`; hide the witness where absent. */
+  scheduledTaskMachineWitness: Schema.optionalKey(Schema.Boolean),
   /** Stores a task's `group`, serves `scheduledTasks.setGroupPaused` and `scheduledTasks.stats`; hide groups where absent. */
   scheduledTaskGroups: Schema.optionalKey(Schema.Boolean),
   /** Supports changing a task's folder without resaving the whole task. */
@@ -162,8 +164,6 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   linkedScheduledTasks: Schema.optionalKey(Schema.Boolean),
   /** Honors `delegatedTaskModelSelections`; hide that setting where it is absent. */
   delegatedTaskModels: Schema.optionalKey(Schema.Boolean),
-  /** Runs Final review and honors the thread `finalReview` flag; hide its controls where absent. */
-  finalReview: Schema.optionalKey(Schema.Boolean),
   /** Honors `workspaceSnapshotsOnDemand`; older servers send every snapshot and drop them in the stream. */
   providerWorkspaceSnapshotsOnDemand: Schema.optionalKey(Schema.Boolean),
   usagePriceOverrides: Schema.optionalKey(Schema.Boolean),
@@ -182,6 +182,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   detectedManualSteps: Schema.optionalKey(Schema.Boolean),
   /** Serves `provider.usageHolds`, the accounts CodeShip skips after a usage refusal. */
   usageHolds: Schema.optionalKey(Schema.Boolean),
+  /** Serves `provider.threadLimitStand`, whether every account of a chat's provider is out of usage. */
+  threadLimitStand: Schema.optionalKey(Schema.Boolean),
   /** Serves `provider.creditGrants`, what is left of the prepaid credits each account may spend. */
   creditGrants: Schema.optionalKey(Schema.Boolean),
   /** Serves `manualSteps.review` and `manualSteps.reviewAgain`, AI reviews of manual steps. */
@@ -210,6 +212,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   serverUpdateThreadContinuation: Schema.optionalKey(Schema.Boolean),
   /** Serves `server.watchRestartHold`; updates wait on it only where advertised. */
   restartHold: Schema.optionalKey(Schema.Boolean),
+  /** Serves `server.drainForUpdate` so manual updates drain running turns cleanly before restarting. */
+  updateDrain: Schema.optionalKey(Schema.Boolean),
   /** Only explicit false skips Live Activity seeding; older servers may still publish. */
   agentActivityPublishing: Schema.optionalKey(Schema.Boolean),
   projectCloneTracking: Schema.optionalKey(Schema.Boolean),

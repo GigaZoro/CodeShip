@@ -1,25 +1,35 @@
+import type { QuotaProfileBinding, ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  linkedWorkflowSeat,
+  workflowTargetRank,
+  type LinkedWorkflowSeat,
+} from "@t3tools/contracts/providerWorkflow";
 import {
   CommandId,
   type EnvironmentId,
-  type ModelSelection,
   NodeId,
+  type ProjectId,
+  type RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type RepositoryIdentity,
+  repositoryKeysOf,
+  repositoryMatchRank,
+} from "@t3tools/contracts/environment";
+import type {
+  OrchestrationV2RemoteTaskChild,
+  OrchestrationV2Subagent,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import {
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpTaskCancelResult,
   type OrchestratorMcpThreadDetail,
   type OrchestratorMcpThreadTimelineItem,
-  type OrchestrationV2RemoteTaskChild,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2ThreadProjection,
-  type ProjectId,
-  type ProviderInstanceId,
-  ProviderDriverKind,
-  type RepositoryIdentity,
-  repositoryKeysOf,
-  repositoryMatchRank,
-  type RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { type ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import { SUBAGENT_REPLY_TURN_ITEM_TYPES } from "@t3tools/provider-core/server/subagentProjection";
 import * as Context from "effect/Context";
@@ -43,6 +53,7 @@ import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
   advertisedSlug,
+  delegatedTaskRolePreference,
   overrideOptions,
   requireOfferedOptions,
   resolveInteractionMode,
@@ -369,6 +380,14 @@ const make = Effect.gen(function* () {
       // The provider and model inherit as they do for a task here. Another
       // provider there has no model to inherit, so the caller names one.
       const inherited = parent.thread.modelSelection;
+      const namedDestinationModel =
+        target.providerInstanceId !== undefined ||
+        target.driverKind !== undefined ||
+        target.model !== undefined;
+      const quotaAuto =
+        !namedDestinationModel &&
+        input.auto !== false &&
+        (input.auto === true || inherited.quotaAwareAuto === true);
       const instanceId =
         target.providerInstanceId ??
         (target.driverKind === undefined
@@ -405,14 +424,14 @@ const make = Effect.gen(function* () {
       );
       // The other side checks the options against its own catalog: those the agent named must be
       // offered there, and inherited ones it does not offer are dropped, as for a task here.
-      const inheritedOptionIds = (options ?? [])
+      const inheritedOptionIds = (input.workflowParticipation ? [] : (options ?? []))
         .map((option) => option.id)
         .filter((id) => given?.some((option) => option.id === id) !== true);
       // A target that names only where the task runs keeps an Auto parent's child on Auto, there
       // on that environment's Auto settings, as a child here stays Auto on this one's.
       const staysAuto =
-        inherited.autoAccount === true &&
-        input.auto !== false &&
+        input.workflowParticipation === undefined &&
+        (input.auto === true || (inherited.autoAccount === true && input.auto !== false)) &&
         target.providerInstanceId === undefined &&
         target.driverKind === undefined &&
         target.model === undefined &&
@@ -466,10 +485,157 @@ const make = Effect.gen(function* () {
         threadId: remoteThreadId,
         label: link?.label ?? target.environmentId,
       };
-      const modelSelection = { instanceId, model, ...(options === undefined ? {} : { options }) };
+      let modelSelection: ModelSelection = {
+        instanceId,
+        model,
+        ...(options === undefined ? {} : { options }),
+      };
+      // A confirmed quota-aware profile stands, so only a non-quota launch asks for the role's model.
+      const role = delegatedTaskRolePreference(input);
+      const delegatedTaskRole =
+        role === undefined || quotaAuto
+          ? undefined
+          : {
+              role,
+              ...(target.options === undefined ? {} : { options: target.options }),
+              ...(input.auto === false ? { auto: false as const } : {}),
+            };
+      // A peer that predates the repo cap counts every launch, so it may ignore these two.
+      const ignorableLaunchArguments = [
+        "matchedRemote",
+        "capExemption",
+        "delegatedRole",
+        ...(target.options === undefined ? ["inheritedOptionIds"] : []),
+        ...(input.role === undefined ? ["delegatedTaskRole"] : []),
+      ];
+      let driver = ProviderDriverKind.make("remote");
+      let binding: QuotaProfileBinding | undefined;
+      const clientRequestId = yield* composedKey("delegate", scope.thread.threadId, key);
+      const delegatedFrom = {
+        environmentId: hereId,
+        threadId: parent.thread.id,
+        title: parent.thread.title,
+      };
+      if (quotaAuto) {
+        let seat: LinkedWorkflowSeat = {
+          participant: { id: "delegate", ...(input.role ? { role: input.role } : {}) },
+          assignments: [],
+          excludedDrivers: [],
+        };
+        const membership = input.workflowParticipation;
+        if (membership) {
+          const members = membership.declaredBy
+            ? (yield* projections
+                .getThreadRecords(scope.thread.threadId, ["subagents"], {
+                  workflowDeclarationId: membership.declaredBy,
+                })
+                .pipe(
+                  Effect.mapError(
+                    () =>
+                      new OrchestratorMcpFailure({
+                        code: "orchestration_error",
+                        message: "Could not read the accepted workflow.",
+                      }),
+                  ),
+                )).subagents
+            : [];
+          const rounds =
+            membership.rounds ??
+            members.find((m) => m.id === membership.declaredBy)?.workflowParticipation?.rounds;
+          const assigned = new Map(
+            members.flatMap((m) =>
+              m.workflowParticipation && !["failed", "cancelled", "interrupted"].includes(m.status)
+                ? [[m.workflowParticipation.participant, m.driver] as const]
+                : [],
+            ),
+          );
+          const permitted =
+            rounds &&
+            linkedWorkflowSeat(rounds, membership.participant, assigned, target.environmentId);
+          if (
+            !permitted ||
+            (input.role && permitted.participant.role && input.role !== permitted.participant.role)
+          )
+            return yield* new OrchestratorMcpFailure({
+              code: "target_required",
+              message:
+                "This workflow participant has no permitted route on the linked destination.",
+            });
+          seat = input.role
+            ? { ...permitted, participant: { ...permitted.participant, role: input.role } }
+            : permitted;
+        }
+        const preview = yield* forwarding.call(
+          scope,
+          ProjectToolkit.tools.t3_thread_launch,
+          target.environmentId,
+          {
+            ...where.target,
+            title: input.title ?? parent.thread.title,
+            launchId: remoteThreadId,
+            delegatedFrom,
+            clientRequestId,
+            ...(runtimeMode ? { runtimeMode } : {}),
+            ...(interactionMode ? { interactionMode } : {}),
+            ...(workspaceStrategy ? { workspaceStrategy } : {}),
+            auto: {
+              quotaAware: "preview",
+              seat,
+              ...(target.options ? { options: target.options } : {}),
+            },
+          },
+        );
+        const observed = preview.quotaBinding;
+        if (
+          !observed ||
+          observed.role !== seat.participant.role ||
+          preview.threadId !== remoteThreadId ||
+          preview.runId !== null ||
+          preview.status !== null ||
+          preview.modelSelection.quotaAwareAuto ||
+          preview.modelSelection.autoAccount ||
+          seat.excludedDrivers.includes(observed.driver) ||
+          workflowTargetRank(
+            seat.participant,
+            observed.driver,
+            preview.modelSelection,
+            new Map(seat.assignments),
+          ) === null ||
+          (target.options ?? []).some(
+            (o) =>
+              !preview.modelSelection.options?.some((p) => p.id === o.id && p.value === o.value),
+          )
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "provider_unavailable",
+            message:
+              "The linked destination could not verify a permitted quota-aware Auto profile before launch.",
+          });
+        }
+        binding = observed;
+        driver = observed.driver;
+        modelSelection = preview.modelSelection;
+      } else if (input.workflowParticipation) {
+        const workflowProvider = (yield* forwarding.readCapabilities(
+          scope,
+          target.environmentId,
+        )).providers.find((p) => p.providerInstanceId === instanceId);
+        if (!workflowProvider)
+          return yield* new OrchestratorMcpFailure({
+            code: "provider_unavailable",
+            message: "The destination could not confirm this workflow participant's provider.",
+          });
+        driver = workflowProvider.driverKind;
+      }
       const record = threads
         .dispatch({
           type: "delegated_task.remote.request",
+          ...(input.workflowParticipation
+            ? {
+                workflowParticipation: input.workflowParticipation,
+                ...(input.role ? { role: input.role } : {}),
+              }
+            : {}),
           commandId,
           parentThreadId: scope.thread.threadId,
           parentRunId: parent.runId,
@@ -477,7 +643,7 @@ const make = Effect.gen(function* () {
           task,
           ...(input.title === undefined ? {} : { title: input.title }),
           // The driver runs there; this side only labels the task with it.
-          driver: ProviderDriverKind.make("remote"),
+          driver,
           modelSelection,
           remoteChild: requestedChild,
           completionWake: input.mode === "wait" ? "settled_only" : "always",
@@ -554,10 +720,17 @@ const make = Effect.gen(function* () {
                 message: "The delegated task was not recorded.",
               });
             }
-            const clientRequestId = yield* composedKey("delegate", scope.thread.threadId, key);
             const launchWith = (
               selection:
-                | { readonly auto: true }
+                | {
+                    readonly auto:
+                      | true
+                      | {
+                          readonly quotaAware: "confirm";
+                          readonly binding: QuotaProfileBinding;
+                          readonly selection: ModelSelection;
+                        };
+                  }
                 | {
                     readonly modelSelection: ModelSelection;
                     readonly inheritedOptionIds: ReadonlyArray<string>;
@@ -574,33 +747,42 @@ const make = Effect.gen(function* () {
                     : { matchedRemote: where.matchedRemote }),
                   title: input.title ?? parent.thread.title,
                   ...selection,
+                  ...(delegatedTaskRole === undefined ? {} : { delegatedTaskRole }),
                   ...(runtimeMode === undefined ? {} : { runtimeMode }),
                   ...(interactionMode === undefined ? {} : { interactionMode }),
                   ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
                   message: task,
                   clientRequestId,
                   launchId: remoteThreadId,
+                  ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
+                  ...(input.role === undefined ? {} : { delegatedRole: input.role }),
                   // The thread there shows it is this thread's subagent, with a way back.
-                  delegatedFrom: {
-                    environmentId: hereId,
-                    threadId: parent.thread.id,
-                    title: parent.thread.title,
-                  },
+                  delegatedFrom,
                 },
-                // A peer that predates it checks no option, so it runs them all as before.
-                ["inheritedOptionIds", "matchedRemote"],
+                {
+                  // An old peer must advertise support for a named role or explicitly chosen options.
+                  ignorableArguments: ignorableLaunchArguments,
+                  // A resend after the parent moved on still serves the demand it was accepted for.
+                  demandId: accepted.demandId ?? null,
+                },
               );
             const launch = (
-              staysAuto
-                ? launchWith({ auto: true }).pipe(
-                    // Auto mode off there refuses before it makes the thread, so the same key
-                    // then starts it on the parent's model.
-                    Effect.catchIf(
-                      (error) => error.code === "auto_mode_unavailable",
-                      () => launchWith({ modelSelection, inheritedOptionIds }),
-                    ),
-                  )
-                : launchWith({ modelSelection, inheritedOptionIds })
+              binding
+                ? launchWith({
+                    auto: { quotaAware: "confirm", selection: modelSelection, binding },
+                  })
+                : staysAuto
+                  ? input.auto === true
+                    ? launchWith({ auto: true })
+                    : launchWith({ auto: true }).pipe(
+                        // Auto mode off there refuses before it makes the thread, so the same key
+                        // then starts it on the parent's model.
+                        Effect.catchIf(
+                          (error) => error.code === "auto_mode_unavailable",
+                          () => launchWith({ modelSelection, inheritedOptionIds }),
+                        ),
+                      )
+                  : launchWith({ modelSelection, inheritedOptionIds })
             ).pipe(
               Effect.filterOrElse(
                 (result) => result.threadId === remoteThreadId,
@@ -625,24 +807,22 @@ const make = Effect.gen(function* () {
             const started = Effect.fnUntraced(function* (
               launched: Tool.Success<typeof ProjectToolkit.tools.t3_thread_launch>,
             ) {
-              // The follower waits on this run once it knows it; a failure here leaves it on the
-              // thread's latest run, which is the run it launched.
-              if (launched.runId !== null) {
-                yield* threads
-                  .dispatch({
-                    type: "delegated_task.remote.attach-run",
-                    commandId: CommandId.make(`${commandId}:attach-run`),
-                    parentThreadId: scope.thread.threadId,
-                    taskId,
-                    runId: launched.runId,
-                  })
-                  .pipe(
-                    Effect.tapError((cause) =>
-                      Effect.logWarning("remote-delegation.attach-run-failed", { taskId, cause }),
-                    ),
-                    Effect.ignore,
-                  );
-              }
+              // The destination may have chosen a role's model or its own Auto pick.
+              yield* threads
+                .dispatch({
+                  type: "delegated_task.remote.attach-run",
+                  commandId: CommandId.make(`${commandId}:attach-run`),
+                  parentThreadId: scope.thread.threadId,
+                  taskId,
+                  ...(launched.runId === null ? {} : { runId: launched.runId }),
+                  modelSelection: launched.modelSelection,
+                })
+                .pipe(
+                  Effect.tapError((cause) =>
+                    Effect.logWarning("remote-delegation.attach-run-failed", { taskId, cause }),
+                  ),
+                  Effect.ignore,
+                );
               yield* Ref.set(owed, owedStop);
             });
             // Nothing is left there to follow. A failure write that did not happen is owed, so the

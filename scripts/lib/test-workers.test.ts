@@ -37,6 +37,21 @@ describe("vitest configs", () => {
     expect(uncapped).toEqual([]);
   });
 
+  // A project that loads providerEnv.ts but not gitEnv.ts lets its fixtures' git commands reach the
+  // checkout whose hook started the run.
+  it("every Vite config that clears the provider environment also clears git's", () => {
+    const tracked = NodeFS.globSync("{,apps/*/,packages/*/}vite.config.ts", { cwd: root });
+    const count = (source: string, pattern: RegExp) => source.match(pattern)?.length ?? 0;
+    const unguarded = tracked.filter((file) => {
+      const source = NodeFS.readFileSync(NodePath.join(root, file), "utf8");
+      return (
+        count(source, /testing\/providerEnv\.ts["']/g) !== count(source, /testing\/gitEnv\.ts["']/g)
+      );
+    });
+    expect(tracked.length).toBeGreaterThan(4);
+    expect(unguarded).toEqual([]);
+  });
+
   // Without a config beside it, `vp test run <file>` from the package folder uses Vitest's defaults
   // (5 s timeouts, real timers), so a test passes or fails depending on how it was started.
   it("every package whose test script runs vitest has a Vite config beside it", () => {

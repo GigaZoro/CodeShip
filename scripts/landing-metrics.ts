@@ -1,0 +1,103 @@
+// @effect-diagnostics nodeBuiltinImport:off globalConsole:off - a synchronous read-only report over local files.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
+import {
+  aggregateLandings,
+  METRICS_SCHEMA,
+  REPORTED_PHASES,
+  roundMinutes,
+  type LandingMetrics,
+} from "@t3tools/shared/landingMetrics";
+import { nonBlankPath, parseCommandLine, positiveInteger } from "./lib/command-line.ts";
+
+const HELP = `Usage:
+  node scripts/landing-metrics.ts [--json] [--days <n>] [--file <landings.jsonl>]
+
+Reads the landing records that .github/scripts/landing-record.cjs appends to
+<git-common-dir>/t3-landing/landings.jsonl (and the rotated landings.1.jsonl) and prints,
+per UTC day: attempts, landings, failed-check minutes and their share of all landing time,
+speculative pre-check reuse, and p50/p90 of waitForTurn, preWaitCheck, underTurnCheck,
+windowsCheck and leaseHold. It never writes anything.
+
+--json   Prints the report as one JSON object (schema ${METRICS_SCHEMA}); it holds no branch, commit,
+         path or machine name, so it can be posted as is.
+--days   Keeps only the newest <n> days.
+--file   Reads this file instead of the clone's records.`;
+
+const duration = (ms: number | null) =>
+  ms === null ? "-" : ms < 120_000 ? `${Math.round(ms / 1000)}s` : `${roundMinutes(ms)}m`;
+const percent = (share: number | null) => (share === null ? "-" : `${Math.round(share * 100)}%`);
+
+export function renderLandingMetrics(metrics: LandingMetrics): string {
+  const skipped =
+    metrics.skippedLines > 0 ? [`${metrics.skippedLines} unreadable line(s) skipped.`] : [];
+  if (metrics.days.length === 0) return ["No landing records.", ...skipped].join("\n");
+  const lines = [
+    `| day | attempts | landed | failed-check min (share) | speculative reused | ${REPORTED_PHASES.map((phase) => `${phase} p50/p90`).join(" | ")} |`,
+    `| :-- | --: | --: | --: | --: | ${REPORTED_PHASES.map(() => "--:").join(" | ")} |`,
+  ];
+  for (const day of metrics.days) {
+    const phases = REPORTED_PHASES.map((phase) => {
+      const stats = day.phases[phase];
+      return stats.count === 0
+        ? "-"
+        : `${duration(stats.p50Ms)}/${duration(stats.p90Ms)} (${stats.count})`;
+    });
+    lines.push(
+      `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${phases.join(" | ")} |`,
+    );
+  }
+  if (skipped.length > 0) lines.push("", ...skipped);
+  return lines.join("\n");
+}
+
+export function parseLandingMetricsArguments(argv: ReadonlyArray<string>) {
+  const { values } = parseCommandLine({
+    args: [...argv],
+    options: {
+      json: { type: "boolean", default: false },
+      days: { type: "string" },
+      file: { type: "string" },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+  if (values.help) {
+    if (argv.length > 1) throw new Error("--help must be used alone.");
+    return { command: "help" } as const;
+  }
+  return {
+    command: "report",
+    json: values.json,
+    days: values.days === undefined ? undefined : positiveInteger(values.days, "--days"),
+    file: values.file === undefined ? undefined : nonBlankPath(values.file, "--file"),
+  } as const;
+}
+
+/** The clone's record files, rotated one first; missing files are left out. */
+function defaultFiles(): string[] {
+  const commonDir = NodeChildProcess.execFileSync("git", ["rev-parse", "--git-common-dir"], {
+    encoding: "utf8",
+    maxBuffer: GIT_OUTPUT_MAX_BYTES,
+  }).trim();
+  const folder = NodePath.join(NodePath.resolve(commonDir), "t3-landing");
+  return ["landings.1.jsonl", "landings.jsonl"]
+    .map((name) => NodePath.join(folder, name))
+    .filter((file) => NodeFS.existsSync(file));
+}
+
+if (import.meta.main) {
+  const options = parseLandingMetricsArguments(process.argv.slice(2));
+  if (options.command === "help") {
+    console.log(HELP);
+  } else {
+    const files = options.file ? [options.file] : defaultFiles();
+    const texts = files.map((file) => NodeFS.readFileSync(file, "utf8"));
+    const metrics = aggregateLandings(
+      texts,
+      options.days === undefined ? {} : { days: options.days },
+    );
+    console.log(options.json ? JSON.stringify(metrics, null, 2) : renderLandingMetrics(metrics));
+  }
+}

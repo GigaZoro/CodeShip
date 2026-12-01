@@ -19,9 +19,11 @@ import {
   sharedUpsertField,
   describeOneMachineLinkWarning,
   effectiveOneMachineOrder,
+  machineOrderToSave,
   oneMachineLinkWarnings,
   mergeMachineOrder,
   moveMachine,
+  newestProjectMachineOrder,
   seedMachineOrder,
   visibleMachineOrder,
   toggleSharedExclusion,
@@ -173,6 +175,8 @@ describe("planSharedScheduledTaskSync", () => {
         catchUpMissedRun: false,
         delegateProviders: [],
         maxLiveRuns: 1,
+        capExemption: null,
+        routingConstraints: null,
       },
       expected: {
         description: null,
@@ -180,6 +184,19 @@ describe("planSharedScheduledTaskSync", () => {
         catchUpMissedRun: false,
         delegateProviders: [],
         maxLiveRuns: 1,
+        capExemption: null,
+        routingConstraints: null,
+      },
+    },
+    {
+      name: "a source with an active capExemption and routingConstraints preserves them in the shared copy",
+      fields: {
+        capExemption: "broken_main" as const,
+        routingConstraints: { minTier: "deep" as const, excludeVendorFamily: "anthropic" },
+      },
+      expected: {
+        capExemption: "broken_main",
+        routingConstraints: { minTier: "deep", excludeVendorFamily: "anthropic" },
       },
     },
     {
@@ -201,16 +218,23 @@ describe("planSharedScheduledTaskSync", () => {
         ? { delegateProviders: copy?.delegateProviders }
         : {}),
       ...("maxLiveRuns" in (copy ?? {}) ? { maxLiveRuns: copy?.maxLiveRuns } : {}),
+      ...("capExemption" in (copy ?? {}) ? { capExemption: copy?.capExemption } : {}),
+      ...("routingConstraints" in (copy ?? {})
+        ? { routingConstraints: copy?.routingConstraints }
+        : {}),
     }).toEqual(expected);
   });
 });
 
+/** `witness` undefined: as a machine before witnesses sends it, without the field. */
 const order = (
   at: string,
   ids: ReadonlyArray<EnvironmentId>,
+  witness?: EnvironmentId | null,
 ): ScheduledTaskProjectMachineOrder => ({
   project: { type: "none" },
   order: ids,
+  ...(witness === undefined ? {} : { witnessEnvironmentId: witness }),
   revision: rev(at),
 });
 
@@ -236,11 +260,47 @@ describe("project machine orders", () => {
       snapshots: [snap(A, [], [], [order("2", [A])]), snap(B, [], [], [order("2", [A])])],
       expected: [],
     },
+    {
+      name: "a machine that applied the order without its witness gets it at the same revision",
+      snapshots: [
+        snap(A, [], [], [order("2", [A, B], null)]),
+        snap(B, [], [], [order("2", [A, B], B)]),
+      ],
+      expected: ["env-a:projectMachineOrder:env-b"],
+    },
+    {
+      name: "a machine behind takes the copy with the witness over one without at the same revision",
+      snapshots: [
+        snap(A, [], [], [order("2", [A, B])]),
+        snap(B, [], [], [order("2", [A, B], B)]),
+        snap(C, [], [], [order("1", [C])]),
+      ],
+      expected: ["env-c:projectMachineOrder:env-b"],
+    },
+    {
+      name: "a machine before witnesses is not sent the same revision again",
+      snapshots: [snap(A, [], [], [order("2", [A, B])]), snap(B, [], [], [order("2", [A, B], B)])],
+      expected: [],
+    },
+    {
+      name: "a cleared witness changes nothing at the same revision",
+      snapshots: [
+        snap(A, [], [], [order("2", [A, B], null)]),
+        snap(B, [], [], [order("2", [A, B], null)]),
+      ],
+      expected: [],
+    },
   ])("$name", ({ snapshots, expected }) => {
     const ops = planSharedScheduledTaskSync(snapshots).filter(
       (op) => op.input.type === "projectMachineOrder",
     );
-    expect(summary(ops)).toEqual(expected);
+    expect(
+      ops.map((op) =>
+        op.input.type === "projectMachineOrder" && op.input.order.witnessEnvironmentId != null
+          ? `${op.environmentId}:${op.input.type}:${op.input.order.witnessEnvironmentId}`
+          : `${op.environmentId}:${op.input.type}`,
+      ),
+    ).toEqual(expected);
   });
 
   it("keys an order op by environment, project and revision", () => {
@@ -338,6 +398,26 @@ describe("machine order helpers", () => {
     expect(seedMachineOrder(stored([C]), [A, B], B)).toEqual([C, A, B]);
   });
 
+  it.each([
+    {
+      name: "the newer revision",
+      lists: [[order("1", [A], A)], [order("2", [A, B])]],
+      expected: order("2", [A, B]),
+    },
+    {
+      name: "at the same revision, the copy with its witness",
+      lists: [[order("1", [A, B])], [order("1", [A, B], B)]],
+      expected: order("1", [A, B], B),
+    },
+  ])("the newest stored order is $name", ({ lists, expected }) => {
+    expect(
+      newestProjectMachineOrder(
+        lists.map((projectMachineOrders) => ({ projectMachineOrders })),
+        { type: "none" },
+      ),
+    ).toEqual(expected);
+  });
+
   it("moves a machine and stops at the ends", () => {
     expect(moveMachine([A, B, C], B, -1)).toEqual([B, A, C]);
     expect(moveMachine([A, B, C], A, -1)).toEqual([A, B, C]);
@@ -345,6 +425,42 @@ describe("machine order helpers", () => {
 
   it("keeps stored machines that are not shown", () => {
     expect(mergeMachineOrder([B, A], [A, C])).toEqual([B, A, C]);
+  });
+
+  it.each([
+    {
+      name: "a reordering keeps machines not shown in their place after it",
+      edited: [B, A],
+      stored: [A, C, B],
+      witness: null,
+      expected: [B, A, C],
+    },
+    {
+      name: "a project without an order gets one",
+      edited: null,
+      stored: null,
+      witness: null,
+      expected: [A, B],
+    },
+    {
+      name: "only a witness keeps the stored order",
+      edited: null,
+      stored: [C, A, B],
+      witness: A,
+      expected: undefined,
+    },
+    {
+      name: "a witness the order lacks goes last",
+      edited: null,
+      stored: [C, A],
+      witness: B,
+      expected: [C, A, B],
+    },
+  ])("saves the machine order: $name", ({ edited, stored, witness, expected }) => {
+    // The editor shows the user's reordering, or else [A, B].
+    expect(machineOrderToSave({ visible: edited ?? [A, B], edited, stored, witness })).toEqual(
+      expected,
+    );
   });
 });
 
@@ -454,8 +570,24 @@ describe("one-machine link warnings", () => {
       snapshots: [snap(A), snap(B)],
       expected: [],
     },
-  ])("$name", ({ snapshots, expected }) => {
-    const warnings = oneMachineLinkWarnings(snapshots, [A, B], NOW);
+    {
+      name: "the first machine has no link to a witness ranked after it",
+      snapshots: [withLinks(A, links(true)), withLinks(B, links(true, [[A, FUTURE]]))],
+      witness: B,
+      expected: ["noLink:env-a:env-b"],
+    },
+    {
+      name: "a runner has no link to a witness the task excludes",
+      snapshots: [
+        withLinks(A, links(true, [[C, FUTURE]])),
+        withLinks(B, links(true, [[A, FUTURE]])),
+        withLinks(C, links(true)),
+      ],
+      witness: C,
+      expected: ["noLink:env-b:env-c"],
+    },
+  ])("$name", ({ snapshots, expected, witness }) => {
+    const warnings = oneMachineLinkWarnings(snapshots, [A, B], NOW, witness);
     expect(warnings.map((w) => `${w.kind}:${w.checker}:${w.target}`)).toEqual(expected);
   });
 

@@ -1,3 +1,4 @@
+import { EnvironmentId } from "./baseSchemas.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
@@ -8,11 +9,103 @@ import {
   OrchestratorMcpDelegateTaskResult,
 } from "./orchestratorMcp.ts";
 
+import {
+  ProviderWorkflowRounds,
+  workflowParticipant,
+  workflowTargetRank,
+} from "./providerWorkflow.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+
+const decodeWorkflowRounds = Schema.decodeSync(ProviderWorkflowRounds);
 const decodeScheduledTask = Schema.decodeUnknownSync(OrchestratorMcpScheduledTask);
 const decodeDelegateTaskInput = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskInput);
 const decodeDelegateTaskResult = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskResult);
 
 describe("orchestrator MCP contracts", () => {
+  it("keeps declared provider, effort, fallback and round requirements independent from the coordinator", () => {
+    const rounds = decodeWorkflowRounds([
+      {
+        id: "design",
+        participants: [
+          {
+            id: "architect",
+            role: "design",
+            targets: [
+              { driverKind: "custom-a", model: "large", options: [{ id: "depth", value: "deep" }] },
+            ],
+          },
+        ],
+      },
+      {
+        id: "review",
+        minimumDistinctDrivers: 1,
+        participants: [
+          {
+            id: "independent",
+            role: "review",
+            targets: [
+              { driverKind: "custom-b", differentDriverFrom: ["architect"] },
+              { differentDriverFrom: ["architect"] },
+            ],
+          },
+          { id: "optional", maySkip: true },
+        ],
+      },
+    ]);
+    const selection = { instanceId: ProviderInstanceId.make("local-account"), model: "large" };
+    const first = ProviderDriverKind.make("custom-a");
+    const second = ProviderDriverKind.make("custom-b");
+    const prior = new Map([["architect", first]]);
+    const architect = workflowParticipant(rounds, "architect")!;
+    const reviewer = workflowParticipant(rounds, "independent")!;
+    expect(workflowTargetRank(architect, first, selection, prior)).toBeNull();
+    expect(
+      workflowTargetRank(
+        architect,
+        first,
+        { ...selection, options: [{ id: "depth", value: "deep" }] },
+        prior,
+      ),
+    ).toBe(0);
+    expect(
+      workflowTargetRank(
+        { id: "local", targets: [{ providerInstanceId: selection.instanceId }] },
+        first,
+        selection,
+        prior,
+        EnvironmentId.make("peer"),
+      ),
+    ).toBeNull();
+    expect(() =>
+      decodeWorkflowRounds([{ id: "bad", participants: [{ id: "typo", targets: [{}] }] }]),
+    ).toThrow();
+    expect(workflowTargetRank(reviewer, first, selection, prior)).toBeNull();
+    expect(workflowTargetRank(reviewer, second, selection, prior)).toBe(0);
+    expect(
+      workflowTargetRank(reviewer, ProviderDriverKind.make("fourth-adapter"), selection, prior),
+    ).toBe(1);
+    expect(workflowTargetRank(reviewer, second, selection, new Map())).toBeNull();
+    const single = decodeDelegateTaskInput({
+      task: "Review",
+      workflowParticipation: {
+        participant: "review",
+        rounds: [{ id: "only", minimumDistinctDrivers: 1, participants: [{ id: "review" }] }],
+      },
+    });
+    expect(single.workflowParticipation?.rounds).toHaveLength(1);
+    expect(() =>
+      decodeDelegateTaskInput({
+        task: "Review",
+        workflowParticipation: { participant: "missing", rounds },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeWorkflowRounds([
+        { id: "invalid", minimumDistinctDrivers: 2, participants: [{ id: "solo" }] },
+      ]),
+    ).toThrow();
+  });
+
   it("decodes cross-provider delegated task requests and durable results", () => {
     const request = decodeDelegateTaskInput({
       task: "Inspect the workspace and report the result.",
@@ -86,6 +179,13 @@ it.each(["First line\nsecond line", "First line second line", "x".repeat(301)]
 it.each([
   {},
   { modelSelection: { instanceId: "codex", model: "astra" }, followsDefaultModel: false },
+  {
+    routingConstraints: {
+      capabilityTier: "deep",
+      minTier: "standard",
+      excludeVendorFamily: "anthropic",
+    },
+  },
 ])("decodes scheduled tasks from old and current linked machines: %j", (modelFields) => {
   const task = {
     scheduledTaskId: "task-1",
@@ -106,10 +206,25 @@ describe("scheduled task model selection input", () => {
   const decode = Schema.decodeUnknownSync(OrchestratorMcpSaveScheduledTaskInput);
   const base = { environmentId: "local", projectId: "project-1", prompt: "go" };
 
-  it("accepts a canonical selection", () => {
+  it("accepts a canonical selection and optional routingConstraints", () => {
     expect(
       decode({ ...base, modelSelection: { instanceId: "codex", model: "gpt-5" } }).modelSelection,
     ).toEqual({ instanceId: "codex", model: "gpt-5" });
+    expect(decode(base).routingConstraints).toBeUndefined();
+    expect(decode({ ...base, routingConstraints: null }).routingConstraints).toBeNull();
+    expect(
+      decode({
+        ...base,
+        routingConstraints: {
+          minTier: "deep",
+          excludeVendorFamily: ["anthropic", "openai"],
+        },
+      }).routingConstraints,
+    ).toEqual({
+      minTier: "deep",
+      excludeVendorFamily: ["anthropic", "openai"],
+    });
+    expect(() => decode({ ...base, routingConstraints: { capabilityTier: "ultra" } })).toThrow();
   });
 
   it.each([
@@ -119,5 +234,68 @@ describe("scheduled task model selection input", () => {
     ["a non-boolean autoAccount", { instanceId: "codex", model: "gpt-5", autoAccount: "yes" }],
   ])("rejects %s", (_name, modelSelection) => {
     expect(() => decode({ ...base, modelSelection })).toThrow();
+  });
+});
+
+describe("delegate_task declarative Auto routing constraints", () => {
+  it("decodes capabilityTier, minTier, excludeVendorFamily, and degradedReason", () => {
+    const withSingleExclude = decodeDelegateTaskInput({
+      task: "Review the diff carefully.",
+      auto: true,
+      routing: {
+        capabilityTier: "fast",
+        minTier: "standard",
+        excludeVendorFamily: "anthropic",
+      },
+    });
+    expect(withSingleExclude.routing).toEqual({
+      capabilityTier: "fast",
+      minTier: "standard",
+      excludeVendorFamily: "anthropic",
+    });
+
+    const withArrayExclude = decodeDelegateTaskInput({
+      task: "Run a deep security audit.",
+      auto: true,
+      routing: {
+        capabilityTier: "frontier",
+        excludeVendorFamily: ["Anthropic", "OpenAI"],
+      },
+    });
+    expect(withArrayExclude.routing).toEqual({
+      capabilityTier: "frontier",
+      excludeVendorFamily: ["Anthropic", "OpenAI"],
+    });
+
+    expect(() =>
+      decodeDelegateTaskInput({
+        task: "Check types.",
+        auto: true,
+        routing: { capabilityTier: "ultra" },
+      }),
+    ).toThrow();
+
+    const degraded = decodeDelegateTaskResult({
+      taskId: "node-task-2",
+      childThreadId: "thread-child-2",
+      childRunId: "run-child-2",
+      childNodeId: "node-task-2",
+      status: "completed",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+      providerInstanceId: "claudeAgent",
+      model: "claude-opus-5-5",
+      degradedReason: "no-dissimilar-provider-available",
+      summary: "Done.",
+      resultContextTransferId: null,
+      latestTerminalRunId: "run-child-2",
+      latestTerminalStatus: "completed",
+      latestTerminalSummary: "Done.",
+      latestTerminalResultContextTransferId: null,
+      hasPendingQuestion: false,
+      pendingApproval: null,
+      waitTimedOut: false,
+    });
+    expect(degraded.degradedReason).toBe("no-dissimilar-provider-available");
   });
 });

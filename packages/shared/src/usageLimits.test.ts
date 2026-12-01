@@ -1,11 +1,12 @@
-import {
-  DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-  UsageLimitSourceId,
-} from "@t3tools/contracts";
+// @effect-diagnostics nodeBuiltinImport:off - scans the client sources for usage thresholds.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -32,12 +33,15 @@ import {
   paceOf,
   paceRemainingPercent,
   poolResetSummary,
+  refusalScopeCoversModel,
   formatDuration,
   formatResetsIn,
+  nearLimitWindow,
   tightestLimitWindow,
   usesChatGptSharing,
   resolveNewThreadModelSelection,
   showsRelativeLimitTimes,
+  usageLimitTone,
 } from "./usageLimits.ts";
 
 const now = Date.parse("2026-09-03T12:00:00.000Z");
@@ -91,6 +95,61 @@ describe("new thread model fallback", () => {
     providers: [limited, available],
     now,
   };
+  it.each(["available", "exhausted"] as const)(
+    "uses cross-provider fallback only after API credit is %s",
+    (balanceState) => {
+      const claudePlan = {
+        ...limited,
+        instanceId: fallback.instanceId,
+        driver: available.driver,
+        models: listing(fallback.model),
+      };
+      const codexFallback = { ...limited, usageLimits: undefined };
+      const api = provider({
+        driver: available.driver,
+        instanceId: ProviderInstanceId.make("claude-api"),
+        billingKind: "payPerUse",
+        models: listing(fallback.model),
+        auth: { status: "authenticated", type: "apiKey" },
+        payPerUse: {
+          linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
+          grantUsd: 50,
+          meteringStartedAt: "2026-09-01T00:00:00.000Z",
+          unpricedUsage: false,
+          cycleStart: "2026-09-01T00:00:00.000Z",
+          cycleEnd: "2026-12-01T00:00:00.000Z",
+          estimatedRemainingUsd: 48,
+          balanceState,
+          checkedAt: "2026-09-03T11:00:00.000Z",
+          spendUsd: 2,
+          spendSource: "metered",
+        },
+      });
+      for (const autoAccount of [false, true]) {
+        for (const failoverLimitedThreads of [false, true]) {
+          const defaultSelection = { ...fallback, autoAccount };
+          expect(
+            resolveNewThreadModelSelection({
+              ...defaults,
+              defaultSelection,
+              fallbackSelection: selection,
+              settings: {
+                ...DEFAULT_SERVER_SETTINGS,
+                failoverLimitedThreads,
+                providerInstances: Object.fromEntries(
+                  [claudePlan, api, codexFallback].map((entry) => [
+                    entry.instanceId,
+                    { driver: entry.driver, enabled: true, config: {} },
+                  ]),
+                ),
+              },
+              providers: [claudePlan, api, codexFallback],
+            }).selection,
+          ).toEqual(balanceState === "available" ? defaultSelection : selection);
+        }
+      }
+    },
+  );
   it.each([
     ["exhausted default", {}, fallback],
     [
@@ -248,6 +307,64 @@ describe("new thread model fallback", () => {
       resolveNewThreadModelSelection({
         ...defaults,
         providers: [limited, { ...available, ...overrides }],
+      }).selection,
+    ).toEqual(selection);
+  });
+  it("excludes allowBackground: false instances for background thread launches while keeping them for interactive launches", () => {
+    const reservedSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        [selection.instanceId]: {
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          allowBackground: false,
+        },
+        [fallback.instanceId]: {
+          driver: available.driver,
+          enabled: true,
+        },
+      },
+    };
+    const codexHealthy = provider({
+      instanceId: selection.instanceId,
+      models: listing(selection.model),
+    });
+
+    // Interactive keeps the reserved default selection.
+    expect(
+      resolveNewThreadModelSelection({
+        ...defaults,
+        settings: reservedSettings,
+        providers: [codexHealthy, available],
+      }).selection,
+    ).toEqual(selection);
+
+    // Background launch fails over off the reserved default to the background-allowed fallback.
+    expect(
+      resolveNewThreadModelSelection({
+        ...defaults,
+        settings: reservedSettings,
+        providers: [codexHealthy, available],
+        background: true,
+      }).selection,
+    ).toEqual(fallback);
+
+    // Background launch refuses to fall back onto a reserved fallback even when the default is limited.
+    expect(
+      resolveNewThreadModelSelection({
+        ...defaults,
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            [fallback.instanceId]: {
+              driver: available.driver,
+              enabled: true,
+              allowBackground: false,
+            },
+          },
+        },
+        providers: [limited, available],
+        background: true,
       }).selection,
     ).toEqual(selection);
   });
@@ -505,6 +622,38 @@ it.each([
   expect(exhaustedUsageWindow(live, now, model) !== undefined).toBe(applies);
   expect(exhaustedUsageWindow(live, now, null)).toBeUndefined();
 });
+
+// A refusal holds, and work lifts it, only on the quota its scope names.
+it.each([
+  { driver: "antigravity", scope: "third-party", model: "claude-opus-5-5", covers: true },
+  { driver: "antigravity", scope: "third-party", model: "gpt-oss-120b", covers: true },
+  { driver: "antigravity", scope: "third-party", model: "gemini-4-neon", covers: false },
+  { driver: "antigravity", scope: "gemini-default", model: "gemini-4-neon", covers: true },
+  { driver: "antigravity", scope: "gemini-default", model: "antigravity-default", covers: true },
+  { driver: "antigravity", scope: "gemini-default", model: "opaque-model", covers: true },
+  { driver: "antigravity", scope: "gemini-default", model: "gemini-4-argon", covers: false },
+  { driver: "antigravity", scope: "gemini-argon", model: "gemini-4-argon", covers: true },
+  { driver: "antigravity", scope: "gemini-argon", model: "gemini-4-neon", covers: false },
+  { driver: "claudeAgent", scope: "opus", model: "claude-opus-5-5", covers: true },
+  { driver: "claudeAgent", scope: "opus", model: "claude-sonnet-5-5", covers: false },
+] as const)(
+  "a $driver refusal on $scope covers $model: $covers",
+  ({ driver, scope, model, covers }) => {
+    const live = provider({
+      driver: ProviderDriverKind.make(driver),
+      models: [
+        {
+          slug: "opaque-model",
+          name: "My Neon alias",
+          nativeModelFamily: "gemini-4-neon",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    });
+    expect(refusalScopeCoversModel(live, scope, model)).toBe(covers);
+  },
+);
 
 describe("pace", () => {
   it("places the clock three fifths through a five-hour window with two hours left", () => {
@@ -1693,6 +1842,18 @@ describe("pooled account columns", () => {
     },
   );
 
+  it.each([
+    [74, null],
+    [75, "a:Session"],
+    [95, "a:Session"],
+  ])("shows a quota meter only near its limit (%i%% used)", (used, expected) => {
+    const near = nearLimitWindow(
+      collectLimitPools([account("a", [{ ...window, usedPercent: used }])], now),
+      now,
+    );
+    expect(near && `${near.pool.accounts[0]?.key}:${near.window.label}`).toBe(expected);
+  });
+
   it("keeps weekly-only accounts in name order, with reset times still chronological", () => {
     const [pool] = collectLimitPools(
       [
@@ -2235,7 +2396,7 @@ describe("accountFailoverStatus", () => {
     settings: { failoverLimitedThreads?: boolean; order?: readonly string[] } = {},
   ) =>
     accountFailoverStatus({
-      driver: codex,
+      driver: providers[0]?.driver ?? codex,
       providers,
       settings: {
         failoverLimitedThreads: settings.failoverLimitedThreads ?? true,
@@ -2258,12 +2419,70 @@ describe("accountFailoverStatus", () => {
         };
 
   it.each([
+    ["2026-09-03T13:00:00.000Z", "api"],
+    ["2026-09-03T14:00:00.000Z", "plan"],
+    ["2026-09-03T15:00:00.000Z", "plan"],
+  ])("reports the account whose capacity expires first (API cycle %s)", (cycleEnd, active) => {
+    const driver = ProviderDriverKind.make("claudeAgent");
+    const api = account("api", {
+      driver,
+      billingKind: "payPerUse",
+      auth: { status: "authenticated", type: "apiKey" },
+      payPerUse: {
+        linkedPlanInstanceId: ProviderInstanceId.make("plan"),
+        grantUsd: 50,
+        meteringStartedAt: "2026-09-01T00:00:00.000Z",
+        unpricedUsage: false,
+        cycleStart: "2026-09-01T00:00:00.000Z",
+        cycleEnd,
+        estimatedRemainingUsd: 48,
+        balanceState: "available",
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        spendUsd: 2,
+        spendSource: "metered",
+      },
+    });
+    expect(
+      status([api, account("plan", { driver })], { failoverLimitedThreads: false }),
+    ).toMatchObject({
+      kind: "ready",
+      active: { instanceId: active },
+    });
+  });
+
+  it.each([
     ["one account has nothing to switch to", [account("a")], {}, null],
     [
       "an API-key account never takes over",
       [account("a"), account("b", { auth: { status: "authenticated", type: "apiKey" } })],
       {},
       null,
+    ],
+    [
+      "billing priority remains active with switching off",
+      [
+        account("a", {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          billingKind: "payPerUse",
+          auth: { status: "authenticated", type: "apiKey" },
+          payPerUse: {
+            linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
+            grantUsd: 50,
+            meteringStartedAt: "2026-09-01T00:00:00.000Z",
+            unpricedUsage: false,
+            cycleStart: "2026-09-01T00:00:00.000Z",
+            cycleEnd: "2026-12-01T00:00:00.000Z",
+            estimatedRemainingUsd: 48,
+            balanceState: "available",
+            checkedAt: "2026-09-03T11:00:00.000Z",
+            spendUsd: 0,
+            spendSource: "metered",
+          },
+        }),
+        account("b", { driver: ProviderDriverKind.make("claudeAgent") }),
+      ],
+      { failoverLimitedThreads: false },
+      { kind: "ready", active: "b" },
     ],
     [
       "switching off",
@@ -2344,6 +2563,54 @@ describe("accountFailoverStatus", () => {
         }),
       ),
     ).toEqual({ kind: "ready", active: "a" });
+  });
+
+  it("treats an Antigravity account as ready while any quota pool has room, and switches once all live pools are exhausted", () => {
+    const ag = (
+      id: string,
+      windows: ReadonlyArray<{ id: string; usedPercent: number; resetsAt: string }>,
+    ) =>
+      account(id, {
+        driver: ProviderDriverKind.make("antigravity"),
+        usageLimits: {
+          checkedAt: "2026-09-03T11:00:00.000Z",
+          windows: windows.map((entry) => ({
+            ...window,
+            ...entry,
+          })),
+        },
+      });
+    const check = (providers: readonly ServerProvider[]) =>
+      ids(
+        accountFailoverStatus({
+          driver: ProviderDriverKind.make("antigravity"),
+          providers,
+          settings: { failoverLimitedThreads: true, providerInstanceFailoverOrder: [] },
+          now,
+        }),
+      );
+
+    // Third-party pool exhausted, Gemini pool still has room -> account remains ready.
+    expect(
+      check([
+        ag("a", [
+          { id: "gemini-5h", usedPercent: 10, resetsAt: "2026-09-03T14:00:00.000Z" },
+          { id: "3p-5h", usedPercent: 100, resetsAt: "2026-09-03T16:00:00.000Z" },
+        ]),
+        ag("b", [{ id: "gemini-5h", usedPercent: 0, resetsAt: "2026-09-03T14:00:00.000Z" }]),
+      ]),
+    ).toEqual({ kind: "ready", active: "a" });
+
+    // Every live pool on `a` exhausted -> switches to `b`, reporting earliest pool reset.
+    expect(
+      check([
+        ag("a", [
+          { id: "gemini-5h", usedPercent: 100, resetsAt: "2026-09-03T14:00:00.000Z" },
+          { id: "3p-5h", usedPercent: 100, resetsAt: "2026-09-03T16:00:00.000Z" },
+        ]),
+        ag("b", [{ id: "gemini-5h", usedPercent: 0, resetsAt: "2026-09-03T14:00:00.000Z" }]),
+      ]),
+    ).toEqual({ kind: "switched", active: "b", limited: ["a"], until: "2026-09-03T14:00:00.000Z" });
   });
 });
 
@@ -2914,5 +3181,59 @@ describe("hasLiveUsageWindows", () => {
     expect(hasLiveUsageWindows(fableOnly, now)).toBe(true);
     expect(hasLiveUsageWindows(fableOnly, now, "claude-fable-5-1")).toBe(true);
     expect(hasLiveUsageWindows(fableOnly, now, "claude-opus-5-5")).toBe(false);
+  });
+});
+
+describe("usageLimitTone", () => {
+  it("reads every surface's quota warning from one threshold", () => {
+    expect([100, 26, 25, 21, 20, 11, 10, 0].map(usageLimitTone)).toEqual([
+      null,
+      null,
+      "warning",
+      "warning",
+      "warning",
+      "warning",
+      "error",
+      "error",
+    ]);
+  });
+
+  it("is the only quota threshold any web or mobile renderer applies", () => {
+    const repo = NodePath.resolve(
+      NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
+      "../../..",
+    );
+    const renderers: string[] = [];
+    const ownThresholds: string[] = [];
+    for (const root of ["apps/web/src", "apps/mobile/src"]) {
+      for (const entry of NodeFS.readdirSync(NodePath.join(repo, root), { recursive: true })) {
+        const file = `${root}/${String(entry).split(NodePath.sep).join("/")}`;
+        if (!/\.tsx?$/.test(file) || /\.test\.tsx?$/.test(file)) continue;
+        const source = NodeFS.readFileSync(NodePath.join(repo, file), "utf8");
+        // Components handed a percentage through props count as well as those that import it.
+        if (
+          !/from "(?:@t3tools\/shared\/usageLimits|\.\/subscriptionUsageSnapshot)"|\b(?:remaining|used)Percent\b/.test(
+            source,
+          )
+        ) {
+          continue;
+        }
+        if (/\busageLimitTone\(|\.tone === "error"/.test(source)) renderers.push(file);
+        // A remaining share compared with its own percentage drifts from the shared threshold.
+        if (/\b(?:remaining\w*|left|percent)\s*[<>]=?\s*[1-9]\d?\b(?!\.)/.test(source))
+          ownThresholds.push(file);
+      }
+    }
+    expect(ownThresholds).toEqual([]);
+    expect(renderers.toSorted()).toEqual([
+      "apps/mobile/src/features/usage/ApiCredits.tsx",
+      "apps/mobile/src/features/usage/UsageLimitsSection.tsx",
+      "apps/mobile/src/widgets/SubscriptionUsage.android.tsx",
+      "apps/mobile/src/widgets/SubscriptionUsage.tsx",
+      "apps/mobile/src/widgets/subscriptionUsageSnapshot.ts",
+      "apps/web/src/components/chat/ThreadDetailsUsage.tsx",
+      "apps/web/src/components/usage/ApiCredits.tsx",
+      "apps/web/src/components/usage/UsageLimitsGlance.tsx",
+    ]);
   });
 });

@@ -6,13 +6,16 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
-  type OrchestrationV2RestartCancelledBackgroundWork as Work,
-  type OrchestrationV2Run,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2RestartCancelledBackgroundWork as Work,
+  OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
 import {
   backgroundWorkStoppedNoticeId,
+  compactionDelegatedTasksNote,
   cancelledRosterTaskWork,
   cancelledTurnItemWork,
   conversationProviderThreadIds,
@@ -325,6 +328,70 @@ it("tells the agent a command it started still runs and will wake it", () => {
     /t3_command_run\. The restart did not stop them, and each one's end wakes you/,
   );
   assert.equal(note[1], "- Checks: taskId node:delegated-task:command, running");
+});
+
+it("lists only open delegated tasks and commands after compaction, newest first and bounded", () => {
+  const delegated = (
+    index: number,
+    status: "running" | "pending" | "waiting" | "completed" | "failed",
+  ) => ({
+    id: NodeId.make(`node:delegated-task:${index}`),
+    childThreadId: ThreadId.make(`thread:delegated-task:${index}`),
+    title: `Task ${index}`,
+    prompt: `Prompt ${index}`,
+    status,
+  });
+  const command = (index: number, status: "running" | "completed") => ({
+    id: NodeId.make(`node:command:${index}`),
+    childThreadId: null,
+    title: `Cmd ${index}`,
+    prompt: `vp test ${index}`,
+    status,
+    command: {
+      command: `vp test ${index}`,
+      cwd: "/work",
+      logPath: `/state/logs/commands/${index}/output.log`,
+      timeoutMinutes: 30,
+    },
+  });
+
+  assert.isUndefined(
+    compactionDelegatedTasksNote([
+      delegated(1, "completed"),
+      delegated(2, "failed"),
+      command(1, "completed"),
+    ]),
+  );
+
+  const manyOpen = Array.from({ length: 11 }, (_, index) =>
+    delegated(index, index % 2 === 0 ? "running" : "pending"),
+  );
+  const note = compactionDelegatedTasksNote([
+    delegated(99, "completed"),
+    ...manyOpen,
+    command(1, "completed"),
+    command(2, "running"),
+  ]);
+  assert.isDefined(note);
+  const sections = note!.split("\n\n");
+  assert.lengthOf(sections, 2);
+
+  const taskLines = sections[0]!.split("\n");
+  assert.match(taskLines[0]!, /open delegated tasks.*task_status or task_cancel/);
+  assert.equal(
+    taskLines[1],
+    "- Task 10: taskId node:delegated-task:10, childThreadId thread:delegated-task:10, running",
+  );
+  assert.equal(taskLines.at(-1), "- and 1 more");
+  assert.notInclude(sections[0]!, "node:delegated-task:99");
+
+  const commandLines = sections[1]!.split("\n");
+  assert.match(
+    commandLines[0]!,
+    /open commands started with t3_command_run.*task_status or task_cancel/,
+  );
+  assert.equal(commandLines[1], "- Cmd 2: taskId node:command:2, running");
+  assert.notInclude(sections[1]!, "node:command:1");
 });
 
 it("gives each loss on a run its own notice, listing only the work it adds", () => {

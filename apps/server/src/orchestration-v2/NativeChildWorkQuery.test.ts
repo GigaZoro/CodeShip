@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -89,7 +90,8 @@ const readChildren = (olderRun: string) =>
 it.layer(
   Layer.mergeAll(
     NodeServices.layer,
-    ServerConfig.layerTest(process.cwd(), { prefix: "native-child-work-" }).pipe(
+    // Short: Antigravity's database below it must fit Windows MAX_PATH.
+    ServerConfig.layerTest(process.cwd(), { prefix: "t3-ncw-" }).pipe(
       Layer.provide(NodeServices.layer),
     ),
   ),

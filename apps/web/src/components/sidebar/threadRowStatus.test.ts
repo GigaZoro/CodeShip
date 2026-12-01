@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { resolveThreadRowStatus } from "./threadRowStatus";
 
-const base = { goalActive: false, isWoke: false, isUnread: false } as const;
+const base = { goalActive: false, isWoke: false, isUnread: false, waitingOn: 0 } as const;
 
 describe("resolveThreadRowStatus on an unreachable machine", () => {
   it.each([
@@ -17,6 +17,21 @@ describe("resolveThreadRowStatus on an unreachable machine", () => {
     });
   });
 
+  it("leaves the machine state to the incident row that names it", () => {
+    expect(
+      resolveThreadRowStatus({
+        ...base,
+        status: "working",
+        machine: "offline",
+        machineNamedByIncident: true,
+      }),
+    ).toMatchObject({
+      label: "Working",
+      icon: "offline",
+      lastKnown: { label: "Offline, last known status: Working" },
+    });
+  });
+
   it.each([
     ["working", "live"],
     ["working", "connecting"],
@@ -25,5 +40,15 @@ describe("resolveThreadRowStatus on an unreachable machine", () => {
     expect(resolveThreadRowStatus({ ...base, status, machine })).toEqual(
       resolveThreadRowStatus({ ...base, status }),
     );
+  });
+});
+
+describe("resolveThreadRowStatus while waiting", () => {
+  it("names how much work the run waits on", () => {
+    expect(
+      [0, 2].map(
+        (waitingOn) => resolveThreadRowStatus({ ...base, status: "waiting", waitingOn })?.label,
+      ),
+    ).toEqual(["Waiting", "Waiting on 2"]);
   });
 });

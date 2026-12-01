@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "prove:family-release": "node prove-family-release.ts",
     "typecheck": "tsc --noEmit",
     "test": "vp test run"
   },
@@ -14,6 +15,7 @@
     "@t3tools/shared": "workspace:*",
     "@t3tools/tailscale": "workspace:*",
     "agent-device": "0.21.32",
+    "app-builder-lib": "26.16.1",
     "effect": "catalog:",
     "playwright-core": "1.60.0",
     "plist": "catalog:",

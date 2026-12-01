@@ -20,6 +20,7 @@ import {
 export { shouldBundleCliDependency };
 
 const repoEnv = loadRepoEnv();
+const UPGRADE_CHAOS_TEST = "integration/upgradeChaos.integration.test.ts";
 const cliBuildChannel = /^[^-+]+-(?:nightly|preview)\./.test(packageJson.version)
   ? "nightly"
   : "latest";
@@ -152,12 +153,14 @@ export default mergeConfig(
       // Parallel sqlite/git/worktree/orchestration tests introduce load-sensitive flakes.
       fileParallelism: false,
       sequence: { sequencer: WeightedShardSequencer },
-      setupFiles: [
-        "./src/testUtils/gitConfig.setup.ts",
-        "./src/testUtils/managedServiceEnv.setup.ts",
-      ],
+      setupFiles: ["./src/testUtils/managedServiceEnv.setup.ts"],
       hookTimeout: 120_000,
       testTimeout: 120_000,
+      // The upgrade chaos harness boots real servers several times per scenario, so it runs
+      // alone in its own CI job (`test_upgrade_chaos`), with room for a slow runner's starts.
+      ...(process.env.T3CODE_UPGRADE_CHAOS === "1"
+        ? { include: [UPGRADE_CHAOS_TEST], testTimeout: 600_000 }
+        : { exclude: [UPGRADE_CHAOS_TEST] }),
     },
   }),
 );

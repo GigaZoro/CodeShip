@@ -12,16 +12,15 @@ import { vi } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
-  EnvironmentId,
   USAGE_CONTRACT_VERSION,
-  ProviderDriverKind,
-  ProviderInstanceId,
   UsageDay,
   type UsageSource,
   type UsageSummary,
   type UsageSummaryInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/usage";
 import * as Duration from "effect/Duration";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -2351,7 +2350,8 @@ describe("UsageService", () => {
   it.live("reads Antigravity history from each instance's data directory", () =>
     Effect.gen(function* () {
       const { settings, home } = yield* setup;
-      const prefix = "usage-service-antigravity-instances-test";
+      // Short: the database below Antigravity's profile must fit Windows MAX_PATH.
+      const prefix = "agy";
       const first = NodePath.join(home, "antigravity-first");
       const second = NodePath.join(home, "antigravity-second");
       const { profile } = yield* resolveAntigravityInstanceDirectories(
@@ -2958,6 +2958,56 @@ describe("UsageService", () => {
             home,
             settings: { ...settings, usageModelAliases: { "drift-9": "orbit-1" } },
             ratesDocument: rates,
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.live("meters each API history home once and exposes unpriced records", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* Effect.promise(() =>
+        NodeFSP.writeFile(
+          transcript,
+          claudeLine(0, 500, "example-model").replace(
+            "2026-08-01T10:00:00Z",
+            "2026-07-31T10:00:00Z",
+          ) +
+            claudeLine(1, 5, "example-model") +
+            claudeLine(2, 5, "unknown-model"),
+        ),
+      );
+      const primary = ProviderInstanceId.make("claudeAgent");
+      const alias = ProviderInstanceId.make("claude_api_alias");
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        const spend = yield* service.readAccountSpend(
+          [primary, alias].map((instanceId) => ({ instanceId, since: "2026-08-01T00:00:00Z" })),
+        );
+        assert.closeTo(spend.get(primary)?.spendUsd ?? -1, 0.00006, 1e-12);
+        assert.strictEqual(spend.get(primary)?.unpricedUsage, true);
+        assert.deepStrictEqual(spend.get(alias), {
+          spendUsd: null,
+          unpricedUsage: false,
+          sharedWith: primary,
+        });
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerService({
+            prefix: "usage-api-spend",
+            home,
+            settings: {
+              ...settings,
+              providerInstances: {
+                ...settings.providerInstances,
+                [alias]: settings.providerInstances[primary]!,
+              },
+              usagePriceOverrides: {
+                "example-model": { inputCostPerMillionTokens: 2, outputCostPerMillionTokens: 8 },
+              },
+            },
           }),
         ),
       );

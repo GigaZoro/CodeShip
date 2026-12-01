@@ -1,20 +1,35 @@
+import * as DateTime from "effect/DateTime";
+
 import type {
   OrchestratorMcpBankedReset,
   OrchestratorMcpLastRedemption,
   OrchestratorMcpProviderUsage,
+  OrchestratorMcpResetDecision,
   OrchestratorMcpUsageError,
   OrchestratorMcpUsageMeter,
+} from "@t3tools/contracts/orchestratorMcp";
+import type {
   ProviderCreditUse,
   ProviderRetryUsageLimitResult,
-  ServerProvider,
   ServerProviderResetCreditsError,
   ServerProviderResetKindUnknownReason,
+  ServerProviderUsageLimits,
   ServerProviderUsageWindow,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { usageWindowScope } from "@t3tools/shared/usageLimits";
 
-/** How old a usage reading may be before `orchestrator_capabilities` with `usage` reads it again. */
-const USAGE_READING_MAX_AGE_MS = 10 * 60_000;
+import {
+  fullReadAt,
+  usageObservationFresh,
+  usageWindowCapacity,
+} from "@t3tools/provider-core/server/usageLimits";
+
+import {
+  isRateLimit,
+  providerResetDecisions,
+  type UsageResetDecision,
+} from "../usage/usageResetRule.ts";
 
 export function publishesUsage(provider: ServerProvider): boolean {
   return provider.enabled;
@@ -22,12 +37,12 @@ export function publishesUsage(provider: ServerProvider): boolean {
 
 export function staleUsageObservations(provider: ServerProvider, now: number): string[] {
   const limits = provider.usageLimits;
-  const old = (at: string | undefined) =>
-    at === undefined || now - Date.parse(at) > USAGE_READING_MAX_AGE_MS;
-  const accountRead = limits?.accountReadAt ?? limits?.checkedAt;
-  const stale = limits?.streamOnly || old(accountRead) ? ["account"] : [];
-  for (const window of limits?.windows ?? []) {
-    if (old(window.observedAt ?? accountRead)) stale.push(`window:${window.id}`);
+  const stale = usageObservationFresh(fullReadAt(limits), now) ? [] : ["account"];
+  if (limits) {
+    for (const window of limits.windows) {
+      if (usageWindowCapacity(limits, window, now).evidence === "unknown")
+        stale.push(`window:${window.id}`);
+    }
   }
   return stale;
 }
@@ -43,19 +58,49 @@ function meterId(driver: ServerProvider["driver"], window: ServerProviderUsageWi
 function meter(
   driver: ServerProvider["driver"],
   window: ServerProviderUsageWindow,
-  lastFullRead: string,
+  limits: ServerProviderUsageLimits,
+  nowMs: number,
 ): OrchestratorMcpUsageMeter {
   const id = meterId(driver, window);
+  const capacity = usageWindowCapacity(limits, window, nowMs);
   return {
     id,
     ...(id === window.id ? {} : { nativeId: window.id }),
     model: window.model ?? null,
     scope: usageWindowScope(driver, window),
-    observedAt: window.observedAt ?? lastFullRead,
+    ...(capacity.observedAt ? { observedAt: capacity.observedAt } : {}),
+    remainingPercent: capacity.remainingPercent,
+    timeToResetMs: capacity.timeToResetMs,
     usedPercent: window.usedPercent,
     windowMinutes: window.windowDurationMins ?? null,
     resetsAt: window.resetsAt ?? null,
+    rateLimit: isRateLimit(window),
   };
+}
+
+const isoAt = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+
+function resetDecision(decision: UsageResetDecision): OrchestratorMcpResetDecision {
+  const { model } = decision;
+  switch (decision.action) {
+    case "run":
+      return { model, action: "run", reason: decision.reason, until: null };
+    case "wait":
+      return {
+        model,
+        action: "wait",
+        reason: decision.reason,
+        until: decision.boundaryMs === null ? null : isoAt(decision.boundaryMs),
+      };
+    case "claim":
+      return {
+        model,
+        action: "claim",
+        reason: decision.reason,
+        until: isoAt(decision.boundaryMs),
+        kind: decision.kind,
+      };
+  }
 }
 
 const RESET_READ_ERRORS = {
@@ -160,22 +205,53 @@ export function releaseReport(
   };
 }
 
+export interface UsagePublication {
+  /** The account's usage hold. */
+  readonly limited: boolean;
+  /** The redeemer's last claims by account key; only the account held now is published. */
+  readonly redemptions: ReadonlyMap<string, OrchestratorMcpLastRedemption>;
+  /** How the account's prepaid credits stand; spending them lets it run past its plan. */
+  readonly credits: ProviderCreditUse | null;
+  readonly nowMs: number;
+  /** The server's `maxPlanResetWaitHours`, which the reset rule's decisions apply. */
+  readonly maxWaitHours: number;
+  /** Latest computed pay-per-use balance and metered spend for API grant accounts. */
+  readonly credit?: ServerProvider["payPerUse"];
+}
+
 /**
  * The `usage` an enabled provider account publishes in `orchestrator_capabilities`: its
- * meters, credits and banked resets, keyed by a hash of the account id. A provider's own error
- * text is never published, since it can name the account. `limited` is the account's usage hold.
+ * meters, credits, banked resets and the reset rule's decisions, keyed by a hash of the account
+ * id. A provider's own error text is never published, since it can name the account.
  */
 export function providerUsageFields(
   provider: ServerProvider,
-  limited: boolean,
-  /** The redeemer's last claims by account key; only the account held now is published. */
-  redemptions: ReadonlyMap<string, OrchestratorMcpLastRedemption> = new Map(),
-  /** How the account's prepaid credits stand; spending them lets it run past its plan. */
-  credits: ProviderCreditUse | null = null,
+  { limited, redemptions, credits, nowMs, maxWaitHours, credit }: UsagePublication,
 ): {
   readonly usage: OrchestratorMcpProviderUsage | null;
   readonly usageError?: OrchestratorMcpUsageError;
 } {
+  if (provider.driver === "claudeAgent" && provider.billingKind === "payPerUse") {
+    const balance = credit ?? provider.payPerUse;
+    return {
+      usage: {
+        billingKind: "payPerUse",
+        accountKey: null,
+        plan: null,
+        measuredAt: balance?.checkedAt ?? provider.checkedAt,
+        meters: [],
+        credits: null,
+        bankedResets: null,
+        resetDecisions: [],
+        lastRedemption: null,
+        usageAllowed:
+          !limited &&
+          provider.auth.status === "authenticated" &&
+          balance?.balanceState === "available",
+        ...(balance ? { payPerUse: balance } : {}),
+      },
+    };
+  }
   const error = usageError(provider);
   const limits = provider.usageLimits;
   if (error !== undefined || limits === undefined) {
@@ -186,9 +262,7 @@ export function providerUsageFields(
       accountKey: limits.accountKey ?? null,
       plan: limits.plan ?? null,
       measuredAt: limits.checkedAt,
-      meters: limits.windows.map((window) =>
-        meter(provider.driver, window, limits.accountReadAt ?? limits.checkedAt),
-      ),
+      meters: limits.windows.map((window) => meter(provider.driver, window, limits, nowMs)),
       credits:
         limits.credits === undefined
           ? null
@@ -210,6 +284,7 @@ export function providerUsageFields(
             },
           }),
       usageAllowed: !limited && (limits.usageAllowed !== false || credits === "spending"),
+      resetDecisions: providerResetDecisions(provider, { nowMs, maxWaitHours }).map(resetDecision),
       lastRedemption:
         (limits.accountKey === undefined ? undefined : redemptions.get(limits.accountKey)) ?? null,
     },

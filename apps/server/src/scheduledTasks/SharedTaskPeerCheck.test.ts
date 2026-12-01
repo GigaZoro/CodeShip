@@ -1,10 +1,7 @@
 import { expect, it } from "@effect/vitest";
-import {
-  EnvironmentId,
-  OrchestratorMcpFailure,
-  SCHEDULED_TASK_CLAIM_PROTOCOL,
-  ScheduledTaskId,
-} from "@t3tools/contracts";
+import { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { SCHEDULED_TASK_CLAIM_PROTOCOL } from "@t3tools/contracts/scheduledTask";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -556,5 +553,50 @@ it.effect.each([
     Effect.map((result) => {
       expect(result).toEqual({ answered: [], unchecked: [{ environmentId: PEER, reason }] });
     }),
+  ),
+);
+
+// A machine counts the witness only on a claim protocol that has one; anything else is unconfirmed.
+it.effect.each([
+  {
+    name: "on this claim protocol",
+    answer: { tasks: [], claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL },
+    confirmed: true,
+  },
+  {
+    name: "on the protocol before witnesses",
+    answer: { tasks: [], claimProtocol: 1 },
+    confirmed: false,
+  },
+  { name: "naming no protocol", answer: { tasks: [] }, confirmed: false },
+  {
+    name: "unlinked",
+    linked: "none" as const,
+    answer: { tasks: [], claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL },
+    confirmed: false,
+  },
+  {
+    name: "failing to answer",
+    answer: Effect.fail(
+      new OrchestratorMcpFailure({ code: "version_mismatch", message: MISMATCH }),
+    ),
+    confirmed: false,
+  },
+])("a peer $name confirms witness support: $confirmed", ({ answer, linked, confirmed }) =>
+  Effect.gen(function* () {
+    const service = yield* SharedTaskPeerCheck.SharedTaskPeerCheck;
+    const unconfirmed = yield* service.unconfirmedWitnessSupport({ taskId: TASK, peers: [PEER] });
+    expect(unconfirmed).toEqual(confirmed ? [] : [PEER]);
+  }).pipe(
+    Effect.provide(
+      peerCheckLayer(
+        { linked: linked ?? "reachable" },
+        {
+          call: decodedAs(() =>
+            Effect.isEffect(answer) ? answer : Effect.succeed(answer),
+          ) as never,
+        },
+      ),
+    ),
   ),
 );

@@ -9,7 +9,9 @@ import * as Dialog from "../../components/ui/Dialog";
 import { createV5StackNavigator as createNativeStackNavigator } from "../../native/createV5StackNavigator";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 import {
+  isAutoModePickSelected,
   autoModeTarget,
+  autoModePick,
   modelPreferencesMigrationPatch,
   resolveAutoModelSelection,
   resolveModelPreferences,
@@ -104,7 +106,6 @@ import { updateThreadDraftModelSelection } from "../../state/use-thread-composer
 import { useThreadSelection } from "../../state/use-thread-selection";
 import { threadAllowsProviderSwitch } from "../../state/thread-provider-switching";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
-import { threadEnvironment } from "../../state/threads";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useNewTaskFlow } from "./new-task-flow-provider";
@@ -257,6 +258,7 @@ function SwitchRow(props: {
   readonly label: string;
   readonly value: boolean;
   readonly onValueChange: (value: boolean) => void;
+  readonly disabled?: boolean;
   readonly isLast?: boolean;
 }) {
   return (
@@ -269,6 +271,7 @@ function SwitchRow(props: {
       <Text className="text-sm font-t3-medium text-foreground">{props.label}</Text>
       <ThemedSwitch
         accessibilityLabel={props.label}
+        disabled={props.disabled === true}
         onValueChange={props.onValueChange}
         value={props.value}
       />
@@ -298,11 +301,6 @@ type ThreadSettingsSessionProps = {
   readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
   /** Auto: runs its provider's Auto model from settings, on an account the server picks. */
   readonly auto?: AutoSwitch;
-  /** An existing thread's Final review switch, where its server runs Final review. */
-  readonly finalReview?: {
-    readonly checked: boolean;
-    readonly onCheckedChange: (enabled: boolean) => void;
-  };
 };
 
 /** The composer draft the sheet edits: the thread's own, or a queued message being edited. */
@@ -318,7 +316,6 @@ type ThreadSettingsSessionValue = {
   readonly providerGroups: ReadonlyArray<ProviderGroup>;
   readonly appliedModelSelection: ModelSelection | null;
   readonly auto: AutoSwitch | undefined;
-  readonly finalReview: ThreadSettingsSessionProps["finalReview"];
   readonly favoriteKeys: ReadonlySet<string>;
   readonly favoritesLoaded: boolean;
   readonly toggleFavorite: (option: ModelOption) => void;
@@ -633,7 +630,6 @@ function ThreadSettingsSessionProvider(
     providerGroups,
     appliedModelSelection: props.selectedModel,
     auto: props.auto,
-    finalReview: props.finalReview,
     manageHidden,
     setManageHidden,
     toggleHidden,
@@ -930,16 +926,8 @@ function ThreadSettingsOptionsItem(props: {
             <SwitchRow
               label={auto.modelLabel ? t("Auto · {model}", { model: auto.modelLabel }) : t("Auto")}
               value={auto.checked}
+              disabled={auto.disabled}
               onValueChange={auto.onCheckedChange}
-            />
-          </Animated.View>
-        ) : null}
-        {session.finalReview ? (
-          <Animated.View layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}>
-            <SwitchRow
-              label={t("Final review")}
-              value={session.finalReview.checked}
-              onValueChange={session.finalReview.onCheckedChange}
             />
           </Animated.View>
         ) : null}
@@ -1548,6 +1536,7 @@ function ThreadSettingsPickerNavigator(props: ThreadSettingsPickerPresentation) 
 
 type AutoSwitch = {
   readonly modelLabel: string | null;
+  readonly disabled: boolean;
   readonly checked: boolean;
   readonly onCheckedChange: (checked: boolean) => void;
 };
@@ -1561,23 +1550,40 @@ export function withAutoSwitch(input: {
   readonly onChange: (selection: ModelSelection) => void;
 }): { readonly auto?: AutoSwitch } {
   const { serverConfig, selection } = input;
-  if (serverConfig?.environment.capabilities.autoMode !== true || selection === null) return {};
-  const pick = autoModeTarget({
-    selection,
+  if (!serverConfig) return {};
+  const quotaAwareAuto = serverConfig.environment.capabilities.quotaAwareAuto === true;
+  if (!quotaAwareAuto && serverConfig.environment.capabilities.autoMode !== true) return {};
+  const context = {
     settings: serverConfig.settings,
     accounts: serverConfig.providers,
     projectId: input.projectId,
-    started: input.started,
-  });
+    quotaAwareAuto,
+  };
+  const pick = selection
+    ? autoModeTarget({ ...context, selection, started: input.started })
+    : quotaAwareAuto && !input.started
+      ? autoModePick(context)
+      : null;
   if (pick === null) return {};
   const models =
     serverConfig.providers.find((provider) => provider.instanceId === pick.instanceId)?.models ??
     [];
   return {
     auto: {
-      modelLabel: describeModelPick(pick, models),
-      checked: selection.autoAccount === true,
-      onCheckedChange: (value) => input.onChange(value ? pick : withAutoAccount(selection, false)),
+      modelLabel: quotaAwareAuto ? null : describeModelPick(pick, models),
+      checked: isAutoModePickSelected(selection, pick),
+      disabled:
+        selection?.quotaAwareAuto === true &&
+        !serverConfig.providers.some(
+          (provider) =>
+            provider.instanceId === selection.instanceId &&
+            provider.enabled &&
+            provider.models.some((model) => model.slug === selection.model),
+        ),
+      onCheckedChange: (value) => {
+        if (value) input.onChange(pick);
+        else if (selection) input.onChange(withAutoAccount(selection, false));
+      },
     },
   };
 }
@@ -1608,7 +1614,6 @@ export function ExistingThreadSettingsRouteScreen({
   // A queued edit can end while the sheet is open; the prompt then belongs to the thread's draft.
   const draftKey = activeComposerDraftKey(threadKey, route.params.draftKey, queuedRunEdit);
   const prompt = useComposerDraft(draftKey).text;
-  const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata);
 
   if (!selectedThread) {
     return <View className="flex-1 bg-sheet" />;
@@ -1647,17 +1652,6 @@ export function ExistingThreadSettingsRouteScreen({
     updateThreadDraftModelSelection(threadKey, selection);
     setStickyComposerModelSelection(selection);
   };
-  const finalReview =
-    serverConfig?.environment.capabilities.finalReview === true
-      ? {
-          checked: selectedThread.finalReview ?? serverConfig.settings.finalReviewByDefault,
-          onCheckedChange: (enabled: boolean) =>
-            void updateThreadMetadata({
-              environmentId: selectedThread.environmentId,
-              input: { threadId: selectedThread.id, finalReview: enabled },
-            }),
-        }
-      : undefined;
 
   return (
     <ThreadSettingsPickerScreen
@@ -1678,7 +1672,6 @@ export function ExistingThreadSettingsRouteScreen({
         started,
         onChange: updateModelSelection,
       })}
-      {...(finalReview === undefined ? {} : { finalReview })}
       restoreSelection={withRememberedModelOptions}
       optionDescriptors={resolveProviderOptionDescriptors({
         capabilities: currentModelOption?.capabilities,

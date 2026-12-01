@@ -23,6 +23,8 @@ import {
   idleCompactionPatch,
   requiredScopesForProjectMutation,
   resolveIdleCompaction,
+  isProviderInstanceBackgroundAllowed,
+  resolveProviderInstanceAllowBackground,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
   resolveSidebarGrouping,
@@ -281,6 +283,27 @@ describe("custom model settings", () => {
       "bare-slug",
       { slug: "named", name: "Named", capabilities },
     ]);
+  });
+});
+
+describe("Claude API credit settings", () => {
+  it("defaults to a plan and accepts only nonnegative grants", () => {
+    expect(decodeClaudeSettings({})).toMatchObject({
+      billingKind: "plan",
+      apiKey: "",
+      linkedPlanInstanceId: "",
+      apiCreditGrantUsd: 0,
+      apiCreditCycleEnd: "",
+    });
+    expect(
+      decodeClaudeSettings({
+        billingKind: "payPerUse",
+        linkedPlanInstanceId: "claude_plan",
+        apiCreditGrantUsd: 25.5,
+        apiCreditCycleEnd: "2026-12-01T00:00:00Z",
+      }).apiCreditGrantUsd,
+    ).toBe(25.5);
+    expect(() => decodeClaudeSettings({ apiCreditGrantUsd: -1 })).toThrow();
   });
 });
 
@@ -639,6 +662,35 @@ describe("resolveProjectProviderInstanceEnabled", () => {
   });
 });
 
+describe("resolveProviderInstanceAllowBackground", () => {
+  const reservedId = ProviderInstanceId.make("codex_interactive");
+  const defaultId = ProviderInstanceId.make("codex_default");
+
+  it("defaults omitted allowBackground to true and preserves allowBackground: false across persistence", () => {
+    const decoded = decodeServerSettings({
+      providerInstances: {
+        [reservedId]: { driver: "codex", allowBackground: false },
+        [defaultId]: { driver: "codex" },
+      },
+    });
+    expect(resolveProviderInstanceAllowBackground(decoded.providerInstances[defaultId])).toBe(true);
+    expect(resolveProviderInstanceAllowBackground(decoded.providerInstances[reservedId])).toBe(
+      false,
+    );
+    expect(isProviderInstanceBackgroundAllowed(decoded, defaultId)).toBe(true);
+    expect(isProviderInstanceBackgroundAllowed(decoded, reservedId)).toBe(false);
+    expect(
+      isProviderInstanceBackgroundAllowed(decoded, ProviderInstanceId.make("unconfigured")),
+    ).toBe(true);
+
+    const wire = encodeServerSettings(decoded);
+    expect(decodeServerSettings(wire).providerInstances[reservedId]?.allowBackground).toBe(false);
+    expect(
+      decodeServerSettings(wire).providerInstances[defaultId]?.allowBackground,
+    ).toBeUndefined();
+  });
+});
+
 describe("requiredScopesForProjectMutation", () => {
   it("adds the settings scope only when a mutation carries scripts", () => {
     const projectId = "project-1" as ProjectId;
@@ -692,5 +744,39 @@ describe("shouldRecommendDatabaseCompaction", () => {
         status({ reclaimableBytes: 2 * GiB, incrementalVacuumEnabled: false }),
       ),
     ).toBe(true);
+  });
+});
+
+describe("runLoopGuard settings", () => {
+  it("defaults interactive limits well above automated roles", () => {
+    const decoded = decodeServerSettings({});
+    expect(decoded.runLoopGuard).toEqual({
+      enabled: true,
+      thrashBreakerEnabled: true,
+      identicalErrorThreshold: 3,
+      limits: {
+        interactive: { maxTurns: 100, maxToolCalls: 1000 },
+        scheduled: { maxTurns: 20, maxToolCalls: 150 },
+        maintenance: { maxTurns: 5, maxToolCalls: 25 },
+        delegated: { maxTurns: 25, maxToolCalls: 200 },
+      },
+    });
+    expect(DEFAULT_SERVER_SETTINGS.runLoopGuard).toEqual(decoded.runLoopGuard);
+  });
+
+  it("accepts nested partial patches and validates threshold and cap bounds", () => {
+    const patch = {
+      runLoopGuard: {
+        identicalErrorThreshold: 4,
+        limits: { scheduled: { maxToolCalls: 40 } },
+      },
+    };
+    expect(decodeServerSettingsPatch(patch)).toEqual(patch);
+    expect(() =>
+      decodeServerSettingsPatch({ runLoopGuard: { identicalErrorThreshold: 1 } }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ runLoopGuard: { limits: { scheduled: { maxTurns: 0 } } } }),
+    ).toThrow();
   });
 });

@@ -1,11 +1,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ProviderReplayEntry,
-  ProviderInstanceId,
-  type ResolvedProviderInstanceEnvironment,
   type ProviderReplayTranscript,
   type ProviderReplayEntry as ProviderReplayEntryType,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  ProviderInstanceId,
+  type ResolvedProviderInstanceEnvironment,
+} from "@t3tools/contracts/providerInstance";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -21,6 +23,8 @@ import { ProviderAdapterDriverCreateError } from "@t3tools/provider-core/server/
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import type { OrchestratorV2ProviderReplayHarness } from "../testkit/ProviderReplayHarness.ts";
 import { PI_PROVIDER, PiAdapterV2Driver } from "@t3tools/provider-pi/server";
+import { attachWindowsJob } from "@t3tools/shared/windowsJob";
+import { markWindowsJobSpawner } from "@t3tools/shared/windowsJobSpawner";
 
 export const PI_RPC_REPLAY_PROTOCOL = "pi.rpc-jsonl";
 export const PI_REPLAY_ANY = "<any>";
@@ -329,58 +333,64 @@ class PiReplayController {
 /** Deliberately outside the valid pid range so PiRpc's group kill never lands. */
 const REPLAY_PID = 999_999_999;
 
-function isWindowsTreeStop(command: unknown): boolean {
-  return (
-    typeof command === "object" &&
-    command !== null &&
-    "command" in command &&
-    command.command === "powershell.exe"
-  );
+const REPLAY_JOB_HOST = "fake-job-host.exe";
+
+function isWindowsJobStop(command: ChildProcess.Command): boolean {
+  return command._tag === "StandardCommand" && command.command === REPLAY_JOB_HOST;
 }
 
 function makePiReplaySpawner(
   controller: PiReplayController,
 ): ChildProcessSpawner.ChildProcessSpawner["Service"] {
-  return ChildProcessSpawner.make((command) =>
-    Effect.gen(function* () {
-      // On win32 PiRpc ends its tree with a PowerShell stop of the replay pid; it is not a replayed
-      // process, so it exits at once instead of counting as an unexpected process start.
-      if (isWindowsTreeStop(command)) {
-        return ChildProcessSpawner.makeHandle({
-          pid: ChildProcessSpawner.ProcessId(REPLAY_PID + 1),
-          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-          isRunning: Effect.succeed(false),
+  // Replay fakes own synthetic processes; windowsJob.test.ts exercises native membership.
+  return markWindowsJobSpawner(
+    ChildProcessSpawner.make((command) =>
+      Effect.gen(function* () {
+        // On win32 PiRpc stops its tree through the synthetic job host; it is not a replayed
+        // process, so it exits at once instead of counting as an unexpected process start.
+        if (isWindowsJobStop(command)) {
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(REPLAY_PID + 1),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          });
+        }
+        const process = controller.spawn(command, yield* Queue.unbounded<Uint8Array, Cause.Done>());
+        yield* Effect.addFinalizer(() => Effect.sync(() => controller.close(process)));
+        const split = makeLineSplitter();
+        const handle = ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(REPLAY_PID),
+          exitCode: Effect.never,
+          isRunning: Effect.succeed(true),
           kill: () => Effect.void,
           unref: Effect.succeed(Effect.void),
-          stdin: Sink.drain,
-          stdout: Stream.empty,
+          stdin: Sink.forEach((chunk: Uint8Array) =>
+            Effect.sync(() => {
+              for (const line of split(chunk)) controller.receive(process, decodeJsonLine(line));
+            }),
+          ),
+          stdout: Stream.fromQueue(process.stdout),
           stderr: Stream.empty,
           all: Stream.empty,
           getInputFd: () => Sink.drain,
           getOutputFd: () => Stream.empty,
         });
-      }
-      const process = controller.spawn(command, yield* Queue.unbounded<Uint8Array, Cause.Done>());
-      yield* Effect.addFinalizer(() => Effect.sync(() => controller.close(process)));
-      const split = makeLineSplitter();
-      return ChildProcessSpawner.makeHandle({
-        pid: ChildProcessSpawner.ProcessId(REPLAY_PID),
-        exitCode: Effect.never,
-        isRunning: Effect.succeed(true),
-        kill: () => Effect.void,
-        unref: Effect.succeed(Effect.void),
-        stdin: Sink.forEach((chunk: Uint8Array) =>
-          Effect.sync(() => {
-            for (const line of split(chunk)) controller.receive(process, decodeJsonLine(line));
-          }),
-        ),
-        stdout: Stream.fromQueue(process.stdout),
-        stderr: Stream.empty,
-        all: Stream.empty,
-        getInputFd: () => Sink.drain,
-        getOutputFd: () => Stream.empty,
-      });
-    }),
+        attachWindowsJob(handle, {
+          host: REPLAY_JOB_HOST,
+          name: "Global\\CodeShip.Job.pi-replay",
+          child: { pid: handle.pid, created: "134396649968103675" },
+        });
+        return handle;
+      }),
+    ),
   );
 }
 

@@ -1,15 +1,20 @@
+// @effect-diagnostics nodeBuiltinImport:off - reads the stylesheet the calm contrast checks guard.
 import { describe, expect, it, vi } from "vite-plus/test";
 import { converter } from "culori/fn";
+import * as NodeFS from "node:fs";
 import { BUILT_IN_THEMES } from "@t3tools/shared/themePalettes";
 
 import { CONTEXT_CHIP_ACCENTS, contextChipColorVariable } from "./lib/contextChipAccents";
 
 import {
   applyThemePalette,
+  CALM_STATUS_VARIABLES,
+  calmStatusVariables,
   contextChipVariables,
   getThemeColorsForMode,
   getThemeModes,
   getCustomThemes,
+  getStandardPaintedThemeColors,
   getStandardThemeColors,
   getStoredCustomThemeCollection,
   invalidateCustomThemes,
@@ -30,6 +35,12 @@ import {
   themeColorToHex,
   toCanonicalThemeColor,
   THEME_FILE_VERSION,
+  DEFAULT_APPEARANCE_SCHEDULE,
+  msUntilNextScheduleBoundary,
+  parseAppearanceSchedule,
+  scheduledAppearanceAt,
+  standardThemeForMode,
+  themeColorContrast,
 } from "./themePalette";
 
 function asHex(value: string): string {
@@ -44,21 +55,7 @@ function canonical(value: string): string {
   return color;
 }
 
-function contrastRatio(first: string, second: string): number {
-  const toRgb = (value: string) => {
-    const hex = asHex(value).slice(1);
-    return [0, 1, 2].map(
-      (channel) => Number.parseInt(hex.slice(channel * 2, channel * 2 + 2), 16) / 255,
-    );
-  };
-  const luminance = (value: string) =>
-    toRgb(value)
-      .map((channel) => (channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4))
-      .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index]!, 0);
-  const lighter = Math.max(luminance(first), luminance(second));
-  const darker = Math.min(luminance(first), luminance(second));
-  return (lighter + 0.05) / (darker + 0.05);
-}
+const contrastRatio = themeColorContrast;
 
 describe("theme files", () => {
   it("gives non-Latin theme names distinct stable ids", () => {
@@ -554,6 +551,85 @@ describe("theme files", () => {
   });
 });
 
+describe("calm status colors", () => {
+  const palettes = [
+    { name: "standard light", colors: getStandardPaintedThemeColors("light") },
+    { name: "standard dark", colors: getStandardPaintedThemeColors("dark") },
+    ...BUILT_IN_THEMES.flatMap((theme) =>
+      getThemeModes(theme).map((mode) => ({
+        name: `${theme.id} ${mode}`,
+        colors: getThemeColorsForMode(theme, mode)!,
+      })),
+    ),
+  ];
+  const toRgb = converter("rgb");
+  const opaque = (color: string, under: string, opacity = 1) => {
+    const top = toRgb(color)!;
+    const back = toRgb(under)!;
+    const alpha = (top.alpha ?? 1) * opacity;
+    const channel = (value: number, behind: number) =>
+      Math.round(Math.min(1, Math.max(0, value * alpha + behind * (1 - alpha))) * 255)
+        .toString(16)
+        .padStart(2, "0");
+    return `#${channel(top.r, back.r)}${channel(top.g, back.g)}${channel(top.b, back.b)}`;
+  };
+
+  // Calm paints every status in one of these colors (THREAD_STATUS_TONE_SALIENCE), as text and as
+  // dots: on sidebar rows in every state, on canvas lists and their hovered rows (bg-accent), and on
+  // command palette rows (ui/command.tsx); text needs 4.5:1, which covers 3:1.
+  it("keeps every calm status color at AA on every surface it is painted on", () => {
+    const failures: string[] = [];
+    for (const { name, colors } of palettes) {
+      const variables = calmStatusVariables(colors);
+      const canvas = opaque(colors.canvas, "#ffffff");
+      const sidebar = opaque(colors.sidebar, canvas);
+      const popover = opaque(colors.surfaceOverlay, canvas);
+      const surfaces = {
+        canvas,
+        sidebar,
+        sidebarRowHover: opaque(colors.sidebarRowHover, sidebar),
+        sidebarRowActive: opaque(colors.sidebarRowActive, sidebar),
+        sidebarRowSelected: opaque(colors.sidebarRowSelected, sidebar),
+        listRowHover: opaque(colors.accentSurface, canvas),
+        popover,
+        paletteRowSelected: opaque(colors.text, popover, 0.06),
+        paletteRowHighlighted: opaque(colors.text, popover, 0.09),
+        paletteRowActive: opaque(colors.accentSurface, popover),
+      };
+      for (const [salience, variable] of Object.entries(CALM_STATUS_VARIABLES)) {
+        for (const [surfaceName, surface] of Object.entries(surfaces)) {
+          const ratio = contrastRatio(variables[variable], surface);
+          if (ratio < 4.5)
+            failures.push(`${name}: ${salience} on ${surfaceName} ${ratio.toFixed(2)}`);
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  // Calm rests secondary icon buttons at a lower opacity; an icon is a graphic, so it needs 3:1.
+  it("keeps resting secondary icons at 3:1 on every surface", () => {
+    const opacity = Number(
+      /--calm-secondary-icon-opacity:\s*([\d.]+)/.exec(
+        NodeFS.readFileSync(new URL("./index.css", import.meta.url), "utf8"),
+      )?.[1],
+    );
+    expect(opacity).toBeGreaterThan(0);
+    const failures: string[] = [];
+    for (const { name, colors } of palettes) {
+      const canvas = opaque(colors.canvas, "#ffffff");
+      const sidebar = opaque(colors.sidebar, canvas);
+      const surfaces = { canvas, sidebar, surface: opaque(colors.surface, canvas) };
+      for (const [surfaceName, surface] of Object.entries(surfaces)) {
+        const resting = opaque(opaque(colors.mutedForeground, surface), surface, opacity);
+        const ratio = contrastRatio(resting, surface);
+        if (ratio < 3) failures.push(`${name}: icon on ${surfaceName} ${ratio.toFixed(2)}`);
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+});
+
 describe("context chip colors", () => {
   it.each([
     ["#ffffff", 5],
@@ -767,5 +843,98 @@ describe("stored theme preferences", () => {
 
     vi.unstubAllGlobals();
     invalidateCustomThemes();
+  });
+});
+
+describe("appearance schedule", () => {
+  const at = (hours: number, minutes: number, seconds = 0) =>
+    new Date(2026, 10, 30, hours, minutes, seconds);
+
+  it("switches to night at nightStart and back to day at dayStart", () => {
+    const schedule = DEFAULT_APPEARANCE_SCHEDULE;
+    expect(scheduledAppearanceAt(at(6, 59), schedule)).toBe("dark");
+    expect(scheduledAppearanceAt(at(7, 0), schedule)).toBe("light");
+    expect(scheduledAppearanceAt(at(18, 59), schedule)).toBe("light");
+    expect(scheduledAppearanceAt(at(19, 0), schedule)).toBe("dark");
+  });
+
+  it("wraps a day range across midnight", () => {
+    const nightShift = { dayStart: "22:00", nightStart: "06:00" };
+    expect(scheduledAppearanceAt(at(23, 30), nightShift)).toBe("light");
+    expect(scheduledAppearanceAt(at(0, 0), nightShift)).toBe("light");
+    expect(scheduledAppearanceAt(at(5, 59), nightShift)).toBe("light");
+    expect(scheduledAppearanceAt(at(6, 0), nightShift)).toBe("dark");
+    expect(scheduledAppearanceAt(at(21, 59), nightShift)).toBe("dark");
+  });
+
+  it("stays light when both starts are equal", () => {
+    const same = { dayStart: "08:00", nightStart: "08:00" };
+    expect(scheduledAppearanceAt(at(3, 0), same)).toBe("light");
+    expect(scheduledAppearanceAt(at(20, 0), same)).toBe("light");
+  });
+
+  it("times the next switch to the boundary, across midnight too", () => {
+    const schedule = DEFAULT_APPEARANCE_SCHEDULE;
+    expect(msUntilNextScheduleBoundary(at(18, 59, 30), schedule)).toBe(30_000);
+    expect(msUntilNextScheduleBoundary(at(19, 0), schedule)).toBe(12 * 60 * 60_000);
+    expect(msUntilNextScheduleBoundary(at(23, 0), schedule)).toBe(8 * 60 * 60_000);
+  });
+
+  it("falls back to the defaults per field for missing or malformed settings", () => {
+    expect(parseAppearanceSchedule(null)).toEqual(DEFAULT_APPEARANCE_SCHEDULE);
+    expect(parseAppearanceSchedule("not json")).toEqual(DEFAULT_APPEARANCE_SCHEDULE);
+    expect(
+      parseAppearanceSchedule(JSON.stringify({ dayStart: "06:30", nightStart: "25:00" })),
+    ).toEqual({ dayStart: "06:30", nightStart: DEFAULT_APPEARANCE_SCHEDULE.nightStart });
+  });
+
+  it("keeps a standard selection on the system theme while scheduled", () => {
+    expect(standardThemeForMode("scheduled")).toBe("system");
+    expect(standardThemeForMode("system")).toBe("system");
+    expect(standardThemeForMode("dark")).toBe("dark");
+  });
+});
+
+describe("Paper & Graphite", () => {
+  const theme = BUILT_IN_THEMES.find((candidate) => candidate.id === "paper-graphite");
+
+  it.each(["light", "dark"] as const)("meets WCAG AA in %s, terminal colours included", (mode) => {
+    expect(theme).toBeDefined();
+    const colors = getThemeColorsForMode(theme!, mode)!;
+    for (const surface of [colors.canvas, colors.sidebar]) {
+      expect(themeColorContrast(colors.text, surface)).toBeGreaterThanOrEqual(4.5);
+      expect(themeColorContrast(colors.textMuted, surface)).toBeGreaterThanOrEqual(4.5);
+      expect(themeColorContrast(colors.input, surface)).toBeGreaterThanOrEqual(3);
+      expect(themeColorContrast(colors.focus, surface)).toBeGreaterThanOrEqual(3);
+    }
+    const ansi = theme!.terminalPalette?.[mode] ?? [];
+    expect(ansi).toHaveLength(16);
+    for (const color of ansi) {
+      expect(themeColorContrast(color, colors.terminalBackground)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it("paints the terminal ANSI colours as CSS variables and clears them for other themes", () => {
+    const values = new Map<string, string>();
+    vi.stubGlobal("window", { localStorage: { getItem: () => null } });
+    vi.stubGlobal("document", {
+      documentElement: {
+        dataset: {},
+        style: {
+          setProperty: (name: string, value: string) => values.set(name, value),
+          removeProperty: (name: string) => values.delete(name),
+        },
+      },
+    });
+    invalidateCustomThemes();
+    try {
+      applyThemePalette(theme!.id, "dark");
+      expect(values.get("--terminal-ansi-1")).toBe(theme!.terminalPalette!.dark![1]);
+      applyThemePalette(T3_CHAT_THEME.id, "dark");
+      expect(values.has("--terminal-ansi-1")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateCustomThemes();
+    }
   });
 });

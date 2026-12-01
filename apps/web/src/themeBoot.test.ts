@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { BUILT_IN_THEMES } from "@t3tools/shared/themePalettes";
+
 import indexHtml from "../index.html?raw";
 import {
   CUSTOM_THEMES_STORAGE_KEY,
@@ -9,10 +11,7 @@ import {
   isKnownThemePreference,
   resolveThemeAppearance,
   T3_CHAT_THEME,
-  EMBER_THEME,
   GROVE_THEME,
-  IRIS_THEME,
-  OCEAN_THEME,
   THEME_APPEARANCE_MODE_STORAGE_KEY,
   THEME_FOLLOW_SYSTEM_STORAGE_KEY,
   toCanonicalThemeColor,
@@ -284,7 +283,7 @@ describe("index.html boot script", () => {
   });
 
   it("keeps every built-in boot splash in sync with the real palettes", () => {
-    for (const theme of [T3_CHAT_THEME, GROVE_THEME, OCEAN_THEME, EMBER_THEME, IRIS_THEME]) {
+    for (const theme of BUILT_IN_THEMES) {
       expect(theme.appearance).toBe("light");
       for (const mode of ["light", "dark"] as const) {
         const colors = getThemeColorsForMode(theme, mode);
@@ -304,6 +303,29 @@ describe("index.html boot script", () => {
         expect(boot.backgroundColor).toBe(colors!.chrome);
         expect(boot.metaContent).toBe(colors!.chrome);
       }
+    }
+  });
+
+  it("follows the day/night schedule before the app loads", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const storage = {
+        [THEME_STORAGE_KEY]: "paper-graphite",
+        [THEME_APPEARANCE_MODE_STORAGE_KEY]: "scheduled",
+        "t3code:theme-schedule:v1": JSON.stringify({ dayStart: "22:00", nightStart: "06:00" }),
+      };
+      vi.setSystemTime(new Date(2026, 10, 30, 23, 0));
+      expect(runBootScript({ storage, prefersDark: true }).isDark).toBe(false);
+      vi.setSystemTime(new Date(2026, 10, 30, 6, 0));
+      expect(runBootScript({ storage, prefersDark: false }).isDark).toBe(true);
+      vi.setSystemTime(new Date(2026, 10, 30, 12, 0));
+      const defaults = runBootScript({
+        storage: { [THEME_APPEARANCE_MODE_STORAGE_KEY]: "scheduled" },
+        prefersDark: true,
+      });
+      expect(defaults.isDark).toBe(false);
+    } finally {
+      vi.useRealTimers();
     }
   });
 

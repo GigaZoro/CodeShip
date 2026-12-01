@@ -1,34 +1,35 @@
 import { assert, it } from "@effect/vitest";
 import {
   CheckpointScopeId,
-  ChatAttachmentId,
-  ChatFileAttachment,
   CommandId,
   EventId,
   MessageId,
   NodeId,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2CheckpointScope,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2ExecutionNode,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurn,
-  type OrchestrationV2Run,
-  type OrchestrationV2RunAttempt,
-  type OrchestrationV2StoredEvent,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2TurnItem,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
-  ServerSettingsError,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId, ChatFileAttachment } from "@t3tools/contracts/chatAttachment";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2CheckpointScope,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ExecutionNode,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurn,
+  OrchestrationV2Run,
+  OrchestrationV2RunAttempt,
+  OrchestrationV2StoredEvent,
+  OrchestrationV2Subagent,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ServerSettingsError } from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import * as DateTime from "effect/DateTime";
@@ -923,6 +924,251 @@ it.effect("passes the thread's MCP app context to the provider under a safe key"
   ),
 );
 
+it.effect.each(["fails", "unsupported"] as const)(
+  "returns the error of a takeover that cannot proceed (%s) instead of failing the run",
+  (outcome) =>
+    Effect.gen(function* () {
+      const writes = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
+      const key = `run-execution-adopt-${outcome}`;
+      const threadId = ThreadId.make(`thread:${key}`);
+      const runId = RunId.make(`run:${key}`);
+      const attemptId = RunAttemptId.make(`attempt:${key}`);
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const providerThreadId = ProviderThreadId.make(`provider-thread:${key}`);
+      const layerTest = RunExecutionService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ThreadCommandExecutor.layer,
+            McpAppModelContext.layerEmpty,
+            PreviewAgentActivity.layer,
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              captureBaseline: () => Effect.void,
+            }),
+            layerTurnItemPositionsTest,
+            Layer.mock(EventSink.EventSinkV2)({
+              writeIfRunCurrent: (input) =>
+                Ref.update(writes, (current) => [...current, ...input.events]).pipe(
+                  Effect.as({ committed: true, storedEvents: [] }),
+                ),
+            }),
+            IdAllocator.layer,
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+              ingestNormalized: () => Effect.succeed([]),
+            }),
+            ServerSettings.layerTest(),
+          ),
+        ),
+      );
+
+      const error = yield* Effect.gen(function* () {
+        const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+        return yield* Effect.flip(
+          runExecution.startRootRun({
+            commandId: CommandId.make(`command:${key}`),
+            appThread: rootAppThread(threadId),
+            providerSessionId: ProviderSessionId.make(`session:${key}`),
+            session: {
+              driver,
+              events: Stream.never,
+              startTurn: () => Effect.die("A takeover must not start a new turn."),
+              ...(outcome === "fails"
+                ? {
+                    adoptTurn: () =>
+                      Effect.fail(
+                        new ProviderAdapter.ProviderAdapterTurnStartError({
+                          driver,
+                          threadId,
+                          providerThreadId,
+                          runId,
+                          cause: "The Codex turn maps to another provider turn.",
+                        }),
+                      ),
+                  }
+                : {}),
+            } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+            run: { id: runId, threadId, ordinal: 1, providerInstanceId } as OrchestrationV2Run,
+            rootNode: { id: NodeId.make(`node:${key}`) } as OrchestrationV2ExecutionNode,
+            checkpointScope: {
+              id: CheckpointScopeId.make(`checkpoint-scope:${key}`),
+            } as OrchestrationV2CheckpointScope,
+            providerThread: { id: providerThreadId, driver } as OrchestrationV2ProviderThread,
+            attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
+            attemptId,
+            providerTurnOrdinal: 1,
+            startFailure: recordStartFailure,
+            shouldStartProviderTurn: () => Effect.succeed(true),
+            shouldFinalizeRun: () => Effect.succeed(true),
+            message: {
+              messageId: MessageId.make(`message:${key}`),
+              text: "Taken over after the update.",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+            modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+            runtimePolicy: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: process.cwd(),
+              approvalPolicy: "never",
+              sandboxPolicy: {
+                type: "readOnly",
+                access: { type: "fullAccess" },
+                networkAccess: false,
+              },
+            },
+            adoptRunningTurn: {
+              providerTurn: {
+                id: ProviderTurnId.make(`provider-turn:${key}`),
+              } as OrchestrationV2ProviderTurn,
+              turnItems: [],
+              runtimeRequests: [],
+            },
+          }),
+        );
+      }).pipe(Effect.provide(layerTest));
+
+      // Recovery ends the process and continues the run itself; a failed run here would end it.
+      assert.equal(error._tag, "RunExecutionStartError");
+      assert.deepEqual(yield* Ref.get(writes), []);
+    }),
+);
+
+it.effect.each(["paragraph", "turn"] as const)(
+  "stores the %s-streamed text it held back when a detach barrier reaches it",
+  (responseStreamingMode) =>
+    Effect.gen(function* () {
+      const key = `run-execution-barrier-flush-${responseStreamingMode}`;
+      const threadId = ThreadId.make(`thread:${key}`);
+      const runId = RunId.make(`run:${key}`);
+      const attemptId = RunAttemptId.make(`attempt:${key}`);
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const providerThreadId = ProviderThreadId.make(`provider-thread:${key}`);
+      const fullText = "First paragraph.\n\nAn unfinished tail";
+      const stored = yield* Ref.make<ReadonlyArray<string>>([]);
+      const consumed = yield* Deferred.make<void>();
+      const barrierFlush = yield* Deferred.make<Effect.Effect<boolean>>();
+      const now = DateTime.makeUnsafe("2026-11-27T12:00:00.000Z");
+      const streamingEvent = {
+        type: "turn_item.updated",
+        driver,
+        turnItem: {
+          id: TurnItemId.make(`turn-item:${key}`),
+          threadId,
+          runId,
+          nodeId: NodeId.make(`node:${key}`),
+          providerThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "running",
+          title: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+          type: "assistant_message",
+          messageId: MessageId.make(`message:${key}:assistant`),
+          text: fullText,
+          streaming: true,
+        },
+      } as ProviderAdapter.ProviderAdapterV2Event;
+      const layerTest = RunExecutionService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ThreadCommandExecutor.layer,
+            McpAppModelContext.layerEmpty,
+            PreviewAgentActivity.layer,
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              captureBaseline: () => Effect.void,
+            }),
+            layerTurnItemPositionsTest,
+            Layer.mock(EventSink.EventSinkV2)({
+              write: () => Effect.succeed([]),
+              writeWithEffects: () => Effect.succeed([]),
+              writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
+            }),
+            IdAllocator.layer,
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+              ingestNormalized: (input) =>
+                Effect.gen(function* () {
+                  const event = input.event;
+                  if (
+                    event.type === "turn_item.updated" &&
+                    event.turnItem.type === "assistant_message"
+                  ) {
+                    const text = event.turnItem.text;
+                    yield* Ref.update(stored, (current) => [...current, text]);
+                  }
+                  return [];
+                }),
+            }),
+            ServerSettings.layerTest({ responseStreamingMode }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+        yield* runExecution.startRootRun({
+          commandId: CommandId.make(`command:${key}`),
+          appThread: rootAppThread(threadId),
+          providerSessionId: ProviderSessionId.make(`session:${key}`),
+          session: {
+            driver,
+            events: Stream.never,
+            subscribeEvents: Effect.succeed({
+              events: Stream.make(streamingEvent).pipe(
+                Stream.concat(
+                  Stream.fromEffect(Deferred.succeed(consumed, undefined)).pipe(Stream.drain),
+                ),
+                Stream.concat(Stream.never),
+              ),
+              close: Effect.void,
+              setBarrierFlush: (flush: Effect.Effect<boolean>) =>
+                Deferred.succeed(barrierFlush, flush).pipe(Effect.asVoid),
+            }),
+            startTurn: () => Effect.void,
+          } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+          run: { id: runId, threadId, ordinal: 1, providerInstanceId } as OrchestrationV2Run,
+          rootNode: { id: NodeId.make(`node:${key}`) } as OrchestrationV2ExecutionNode,
+          checkpointScope: {
+            id: CheckpointScopeId.make(`checkpoint-scope:${key}`),
+          } as OrchestrationV2CheckpointScope,
+          providerThread: { id: providerThreadId, driver } as OrchestrationV2ProviderThread,
+          attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
+          attemptId,
+          providerTurnOrdinal: 1,
+          startFailure: recordStartFailure,
+          message: {
+            messageId: MessageId.make(`message:${key}`),
+            text: "Stream a reply.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+            approvalPolicy: "never",
+            sandboxPolicy: {
+              type: "readOnly",
+              access: { type: "fullAccess" },
+              networkAccess: false,
+            },
+          },
+        });
+        yield* Deferred.await(consumed);
+        assert.notInclude(yield* Ref.get(stored), fullText);
+        // A detach barrier runs the flush between two pulls, as the session manager does.
+        assert.isTrue(yield* yield* Deferred.await(barrierFlush));
+        assert.strictEqual((yield* Ref.get(stored)).at(-1), fullText);
+      }).pipe(Effect.scoped, Effect.provide(layerTest));
+    }),
+);
+
 it.effect("fails the run when its ownership check cannot be read before calling the provider", () =>
   Effect.gen(function* () {
     const guardCalls = yield* Ref.make(0);
@@ -1030,6 +1276,162 @@ it.effect("fails the run when its ownership check cannot be read before calling 
       "failed",
     );
   }),
+);
+
+it.effect.each([
+  { beforePrompt: true, auto: true, established: false, retry: true },
+  { beforePrompt: false, auto: true, established: false, retry: false },
+  { beforePrompt: false, auto: true, established: false, retry: true, optionRefusal: true },
+  { beforePrompt: true, auto: true, established: false, retry: true, failedOver: true },
+  { beforePrompt: true, auto: true, established: true, retry: false },
+  { beforePrompt: true, auto: false, established: false, retry: false },
+])(
+  "reroutes only a fresh Auto provider-confirmed pre-prompt refusal ($beforePrompt, $auto, $established, $optionRefusal, $failedOver)",
+  ({ beforePrompt, auto, established, retry, optionRefusal, failedOver }) =>
+    Effect.gen(function* () {
+      const retried = yield* Ref.make(0);
+      const sentProfile = yield* Ref.make<unknown>(undefined);
+      const providerStarts = yield* Ref.make(0);
+      const writes = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
+      const threadId = ThreadId.make("thread:run-execution-start-guard-read");
+      const runId = RunId.make("run:run-execution-start-guard-read");
+      const attemptId = RunAttemptId.make("attempt:run-execution-start-guard-read");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const layerTest = RunExecutionService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ThreadCommandExecutor.layer,
+            McpAppModelContext.layerEmpty,
+            PreviewAgentActivity.layer,
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              captureBaseline: () => Effect.void,
+            }),
+            layerTurnItemPositionsTest,
+            Layer.mock(EventSink.EventSinkV2)({
+              writeIfRunCurrent: (input) =>
+                Ref.update(writes, (current) => [...current, ...input.events]).pipe(
+                  Effect.as({ committed: true, storedEvents: [] }),
+                ),
+            }),
+            IdAllocator.layer,
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+              ingestNormalized: () => Effect.succeed([]),
+            }),
+            ServerSettings.layerTest(),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+        yield* runExecution.startRootRun({
+          commandId: CommandId.make("command:run-execution-start-guard-read"),
+          appThread: rootAppThread(threadId),
+          providerSessionId: ProviderSessionId.make("session:run-execution-start-guard-read"),
+          session: {
+            events: Stream.never,
+            startTurn: (turn: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+              Ref.update(providerStarts, (count) => count + 1).pipe(
+                Effect.andThen(Ref.set(sentProfile, turn.expectedExecutionProfile)),
+                Effect.andThen(
+                  Effect.fail(
+                    new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver,
+                      threadId,
+                      runId,
+                      providerThreadId: ProviderThreadId.make(
+                        "provider-thread:run-execution-start-guard-read",
+                      ),
+                      ...(beforePrompt ? { beforePrompt: true } : {}),
+                      cause: optionRefusal
+                        ? { _tag: "ProviderOptionSelectionError" }
+                        : "send response unavailable",
+                    }),
+                  ),
+                ),
+              ),
+          } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+          run: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId,
+            // A usage-limit failover keeps the Auto decision but runs another model.
+            modelSelection: {
+              instanceId: providerInstanceId,
+              model: failedOver ? "gpt-5.5" : "gpt-5.4",
+            },
+            ...(auto
+              ? {
+                  autoRoute: {
+                    version: 1,
+                    driver,
+                    selection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+                    entitlement: null,
+                    workClass: "interactive",
+                    reason: "only_available",
+                    decidedAt: "2026-11-01T00:00:00Z",
+                    alternative: null,
+                    observedAt: null,
+                    resetsAt: null,
+                    inventory: "unknown",
+                  },
+                }
+              : {}),
+          } as OrchestrationV2Run,
+          rootNode: {
+            id: NodeId.make("node:run-execution-start-guard-read"),
+          } as OrchestrationV2ExecutionNode,
+          checkpointScope: {
+            id: CheckpointScopeId.make("checkpoint-scope:run-execution-start-guard-read"),
+          } as OrchestrationV2CheckpointScope,
+          providerThread: {
+            id: ProviderThreadId.make("provider-thread:run-execution-start-guard-read"),
+            driver,
+          } as OrchestrationV2ProviderThread,
+          attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
+          attemptId,
+          providerTurnOrdinal: 1,
+          startFailure: recordStartFailure,
+          retryRefusedAutoStart: () =>
+            Ref.update(retried, (count) => count + 1).pipe(Effect.as(true)),
+          nativeThreadHasTurns: established,
+          message: {
+            messageId: MessageId.make("message:run-execution-start-guard-read"),
+            text: "Start while the store is down.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+            approvalPolicy: "never",
+            sandboxPolicy: {
+              type: "readOnly",
+              access: { type: "fullAccess" },
+              networkAccess: false,
+            },
+          },
+        });
+      }).pipe(Effect.provide(layerTest));
+
+      assert.equal(yield* Ref.get(retried), retry ? 1 : 0);
+      assert.equal(yield* Ref.get(providerStarts), 1);
+      assert.deepStrictEqual(
+        yield* Ref.get(sentProfile),
+        auto && !failedOver
+          ? { instanceId: providerInstanceId, model: "gpt-5.4", options: [] }
+          : undefined,
+      );
+      const runUpdate = (yield* Ref.get(writes)).find((event) => event.type === "run.updated");
+      assert.equal(
+        runUpdate?.type === "run.updated" ? runUpdate.payload.status : undefined,
+        retry ? undefined : "failed",
+      );
+    }),
 );
 
 it.effect(
@@ -4153,5 +4555,442 @@ it.effect("keeps a failed root's still-running native children live while the ru
       written.some((event) => event.type === "subagent.updated"),
       "a child that outlives the failed root must not be settled with it",
     );
+  }),
+);
+
+function runLoopGuardIntegrationScenario(input: {
+  readonly key: string;
+  readonly scheduledTaskId?: ScheduledTaskId;
+  readonly runLoopGuardSettings?: NonNullable<
+    Parameters<typeof ServerSettings.layerTest>[0]
+  >["runLoopGuard"];
+  readonly events: (ids: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly nodeId: NodeId;
+    readonly providerThreadId: ProviderThreadId;
+    readonly providerTurnId: ProviderTurnId;
+  }) => ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>;
+  readonly waitForInterruptToCloseStream?: boolean;
+}) {
+  return Effect.gen(function* () {
+    const threadId = ThreadId.make(`thread:${input.key}`);
+    const runId = RunId.make(`run:${input.key}`);
+    const attemptId = RunAttemptId.make(`attempt:${input.key}`);
+    const nodeId = NodeId.make(`node:${input.key}`);
+    const providerThreadId = ProviderThreadId.make(`provider-thread:${input.key}`);
+    const providerTurnId = ProviderTurnId.make(`provider-turn:${input.key}`);
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    const written = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
+    const interruptCalls = yield* Ref.make<ReadonlyArray<ProviderTurnId>>([]);
+    const streamClosedOnInterrupt = yield* Deferred.make<void>();
+    const ingestionDone = yield* Deferred.make<void>();
+
+    const layerTest = RunExecutionService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ThreadCommandExecutor.layer,
+          McpAppModelContext.layerEmpty,
+          PreviewAgentActivity.layer,
+          Layer.mock(CheckpointService.CheckpointServiceV2)({
+            captureBaseline: () => Effect.void,
+          }),
+          layerTurnItemPositionsTest,
+          Layer.mock(EventSink.EventSinkV2)({
+            write: () => Effect.succeed([]),
+            writeWithEffects: (batch) =>
+              Ref.update(written, (current) => [...current, ...batch.events]).pipe(Effect.as([])),
+            writeIfRunCurrent: (batch) =>
+              Ref.update(written, (current) => [...current, ...batch.events]).pipe(
+                Effect.as({ committed: true, storedEvents: [] }),
+              ),
+          }),
+          IdAllocator.layer,
+          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+            ingestNormalized: () => Effect.succeed([]),
+          }),
+          ServerSettings.layerTest(
+            input.runLoopGuardSettings === undefined
+              ? {}
+              : { runLoopGuard: input.runLoopGuardSettings },
+          ),
+        ),
+      ),
+    );
+
+    const baseEvents = input.events({
+      threadId,
+      runId,
+      nodeId,
+      providerThreadId,
+      providerTurnId,
+    });
+    const eventStream =
+      input.waitForInterruptToCloseStream === true
+        ? Stream.fromIterable(baseEvents).pipe(
+            Stream.concat(
+              Stream.fromEffect(Deferred.await(streamClosedOnInterrupt)).pipe(Stream.drain),
+            ),
+          )
+        : Stream.fromIterable(baseEvents);
+
+    return yield* Effect.gen(function* () {
+      const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+      yield* runExecution.startRootRun({
+        commandId: CommandId.make(`command:${input.key}`),
+        appThread: rootAppThread(threadId),
+        providerSessionId: ProviderSessionId.make(`session:${input.key}`),
+        session: {
+          events: Stream.empty,
+          subscribeEvents: Effect.succeed({
+            events: eventStream,
+            close: Deferred.succeed(ingestionDone, undefined),
+          }),
+          startTurn: () => Effect.void,
+          interruptTurn: (args: { readonly providerTurnId: ProviderTurnId }) =>
+            Ref.update(interruptCalls, (current) => [...current, args.providerTurnId]).pipe(
+              Effect.andThen(Deferred.succeed(streamClosedOnInterrupt, undefined)),
+            ),
+        } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+        run: {
+          id: runId,
+          threadId,
+          ordinal: 1,
+          providerInstanceId,
+        } as OrchestrationV2Run,
+        rootNode: { id: nodeId } as OrchestrationV2ExecutionNode,
+        checkpointScope: {
+          id: CheckpointScopeId.make(`checkpoint-scope:${input.key}`),
+        } as OrchestrationV2CheckpointScope,
+        providerThread: {
+          id: providerThreadId,
+          driver,
+        } as OrchestrationV2ProviderThread,
+        attempt: {
+          id: attemptId,
+          providerTurnId,
+        } as OrchestrationV2RunAttempt,
+        attemptId,
+        providerTurnOrdinal: 1,
+        startFailure: recordStartFailure,
+        message: {
+          messageId: MessageId.make(`message:${input.key}:user`),
+          text: "Execute task.",
+          attachments: [],
+          createdBy: "user",
+          creationSource: input.scheduledTaskId === undefined ? "web" : "server",
+          ...(input.scheduledTaskId === undefined
+            ? {}
+            : { scheduledTaskId: input.scheduledTaskId }),
+        },
+        modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+          approvalPolicy: "never",
+          sandboxPolicy: {
+            type: "readOnly",
+            access: { type: "fullAccess" },
+            networkAccess: false,
+          },
+        },
+      });
+      yield* Deferred.await(ingestionDone);
+      return {
+        events: yield* Ref.get(written),
+        interruptCalls: yield* Ref.get(interruptCalls),
+      };
+    }).pipe(Effect.provide(layerTest));
+  });
+}
+
+it.effect("aborts scheduled run hitting configured tool-call cap with structured reason", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const { events, interruptCalls } = yield* runLoopGuardIntegrationScenario({
+      key: "loop-guard-scheduled-cap",
+      scheduledTaskId: ScheduledTaskId.make("sched:loop-guard"),
+      runLoopGuardSettings: {
+        limits: { scheduled: { maxTurns: 10, maxToolCalls: 2 } },
+      },
+      waitForInterruptToCloseStream: true,
+      events: ({ threadId, runId, nodeId, providerThreadId, providerTurnId }) => [
+        {
+          type: "provider_turn.updated",
+          driver,
+          threadId,
+          providerTurn: {
+            id: providerTurnId,
+            providerThreadId,
+            nodeId,
+            runAttemptId: RunAttemptId.make("attempt:loop-guard-scheduled-cap"),
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "running",
+            startedAt: now,
+            completedAt: null,
+          },
+        },
+        ...[1, 2, 3].map((index): ProviderAdapter.ProviderAdapterV2Event => ({
+          type: "turn_item.updated",
+          driver,
+          turnItem: {
+            id: TurnItemId.make(`cmd:${index}`),
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId,
+            providerTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: index,
+            status: "completed",
+            title: "Run check",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "command_execution",
+            input: `echo ${index}`,
+            exitCode: 0,
+            output: "ok",
+          },
+        })),
+      ],
+    });
+
+    assert.lengthOf(interruptCalls, 1);
+    const runEvent = events.find((event) => event.type === "run.updated");
+    assert.isDefined(runEvent);
+    assert.equal(runEvent.payload.status, "interrupted");
+    const interruptResult = events.find(
+      (event) =>
+        event.type === "turn-item.updated" && event.payload.type === "run_interrupt_result",
+    );
+    assert.isDefined(interruptResult);
+    if (
+      interruptResult.type === "turn-item.updated" &&
+      interruptResult.payload.type === "run_interrupt_result"
+    ) {
+      assert.include(interruptResult.payload.message, "scheduled tool-call cap: 3/2");
+    }
+  }),
+);
+
+it.effect("does not cut off interactive sessions under tight scheduled-task defaults", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const { events, interruptCalls } = yield* runLoopGuardIntegrationScenario({
+      key: "loop-guard-interactive-safe",
+      runLoopGuardSettings: {
+        limits: { scheduled: { maxTurns: 1, maxToolCalls: 2 } },
+      },
+      events: ({ threadId, runId, nodeId, providerThreadId, providerTurnId }) => [
+        {
+          type: "provider_turn.updated",
+          driver,
+          threadId,
+          providerTurn: {
+            id: providerTurnId,
+            providerThreadId,
+            nodeId,
+            runAttemptId: RunAttemptId.make("attempt:loop-guard-interactive-safe"),
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "running",
+            startedAt: now,
+            completedAt: null,
+          },
+        },
+        ...[1, 2, 3, 4].map((index): ProviderAdapter.ProviderAdapterV2Event => ({
+          type: "turn_item.updated",
+          driver,
+          turnItem: {
+            id: TurnItemId.make(`cmd:interactive:${index}`),
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId,
+            providerTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: index,
+            status: "completed",
+            title: "Run check",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "command_execution",
+            input: `echo ${index}`,
+            exitCode: 0,
+            output: "ok",
+          },
+        })),
+        {
+          type: "turn.terminal",
+          driver,
+          providerThreadId,
+          providerTurnId,
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        },
+      ],
+    });
+
+    assert.lengthOf(interruptCalls, 0);
+    const runEvent = events.find((event) => event.type === "run.updated");
+    assert.isDefined(runEvent);
+    assert.equal(runEvent.payload.status, "waiting");
+  }),
+);
+
+it.effect("trips thrash circuit breaker on 3rd identical normalized tool error in stream", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const { events, interruptCalls } = yield* runLoopGuardIntegrationScenario({
+      key: "loop-guard-thrash",
+      scheduledTaskId: ScheduledTaskId.make("sched:thrash"),
+      waitForInterruptToCloseStream: true,
+      events: ({ threadId, runId, nodeId, providerThreadId, providerTurnId }) => [
+        {
+          type: "provider_turn.updated",
+          driver,
+          threadId,
+          providerTurn: {
+            id: providerTurnId,
+            providerThreadId,
+            nodeId,
+            runAttemptId: RunAttemptId.make("attempt:loop-guard-thrash"),
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "running",
+            startedAt: now,
+            completedAt: null,
+          },
+        },
+        ...[
+          "2026-11-28T01:00:00Z /tmp/tmp-aaa111/lock (11111111-1111-1111-1111-111111111111): EACCES",
+          "2026-11-28T01:00:05Z /tmp/tmp-bbb222/lock (22222222-2222-2222-2222-222222222222): EACCES",
+          "2026-11-28T01:00:10Z /private/tmp/tmp-ccc333/lock (33333333-3333-3333-3333-333333333333): EACCES",
+        ].map((output, index): ProviderAdapter.ProviderAdapterV2Event => ({
+          type: "turn_item.updated",
+          driver,
+          turnItem: {
+            id: TurnItemId.make(`err:thrash:${index}`),
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId,
+            providerTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: index + 1,
+            status: "failed",
+            title: "Write file",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "command_execution",
+            input: "touch /etc/protected",
+            exitCode: 1,
+            output,
+          },
+        })),
+      ],
+    });
+
+    assert.lengthOf(interruptCalls, 1);
+    const runEvent = events.find((event) => event.type === "run.updated");
+    assert.isDefined(runEvent);
+    assert.equal(runEvent.payload.status, "interrupted");
+    const interruptResult = events.find(
+      (event) =>
+        event.type === "turn-item.updated" && event.payload.type === "run_interrupt_result",
+    );
+    assert.isDefined(interruptResult);
+    if (
+      interruptResult.type === "turn-item.updated" &&
+      interruptResult.payload.type === "run_interrupt_result"
+    ) {
+      assert.include(interruptResult.payload.message, "thrash circuit breaker");
+      assert.include(interruptResult.payload.message, "command_execution(exit=1)");
+      assert.include(interruptResult.payload.message, "eacces");
+    }
+  }),
+);
+
+it.effect("resets thrash counter on intervening success so retries do not false-trip", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const { events, interruptCalls } = yield* runLoopGuardIntegrationScenario({
+      key: "loop-guard-reset",
+      scheduledTaskId: ScheduledTaskId.make("sched:reset"),
+      events: ({ threadId, runId, nodeId, providerThreadId, providerTurnId }) => [
+        {
+          type: "provider_turn.updated",
+          driver,
+          threadId,
+          providerTurn: {
+            id: providerTurnId,
+            providerThreadId,
+            nodeId,
+            runAttemptId: RunAttemptId.make("attempt:loop-guard-reset"),
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "running",
+            startedAt: now,
+            completedAt: null,
+          },
+        },
+        ...(
+          [
+            { status: "failed", exitCode: 1, output: "compile error" },
+            { status: "failed", exitCode: 1, output: "compile error" },
+            { status: "completed", exitCode: 0, output: "fixed" },
+            { status: "failed", exitCode: 1, output: "compile error" },
+          ] as const
+        ).map((spec, index): ProviderAdapter.ProviderAdapterV2Event => ({
+          type: "turn_item.updated",
+          driver,
+          turnItem: {
+            id: TurnItemId.make(`cmd:reset:${index}`),
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId,
+            providerTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: index + 1,
+            status: spec.status,
+            title: "Build",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "command_execution",
+            input: "tsc",
+            exitCode: spec.exitCode,
+            output: spec.output,
+          },
+        })),
+        {
+          type: "turn.terminal",
+          driver,
+          providerThreadId,
+          providerTurnId,
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        },
+      ],
+    });
+
+    assert.lengthOf(interruptCalls, 0);
+    const runEvent = events.find((event) => event.type === "run.updated");
+    assert.isDefined(runEvent);
+    assert.equal(runEvent.payload.status, "waiting");
   }),
 );

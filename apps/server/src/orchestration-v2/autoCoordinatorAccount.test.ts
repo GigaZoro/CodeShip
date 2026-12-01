@@ -1,12 +1,16 @@
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { autoCoordinatorInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
-  DEFAULT_SERVER_SETTINGS,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-} from "@t3tools/contracts";
-import { autoCoordinatorAccounts, autoCoordinatorBriefInput } from "./autoCoordinatorAccount.ts";
+  autoCoordinatorAccounts,
+  autoCoordinatorBriefInput,
+  readQuotaCoordinatorBrief,
+} from "./autoCoordinatorAccount.ts";
 
 const first = ProviderInstanceId.make("codex_first");
 const second = ProviderInstanceId.make("codex_second");
@@ -39,6 +43,164 @@ const enabledInstances = (ids: ReadonlyArray<ProviderInstanceId>) =>
       },
     ]),
   );
+
+it("finds independent funded peer profiles for an Antigravity coordinator", () => {
+  const driver = ProviderDriverKind.make("antigravity");
+  const instanceId = ProviderInstanceId.make("neon-account");
+  const peers = ["opencode", "future-driver", "paid-driver"].map((kind) =>
+    provider(ProviderInstanceId.make(kind), {
+      driver: ProviderDriverKind.make(kind),
+      auth: { status: "authenticated", funding: kind === "paid-driver" ? "metered" : "included" },
+      models: [
+        {
+          slug: "native-model",
+          name: "Native",
+          isCustom: false,
+          isDefault: true,
+          capabilities: null,
+        },
+      ],
+    }),
+  );
+  const input = autoCoordinatorBriefInput({
+    selection: { instanceId, model: "gemini-neon" },
+    driver,
+    quotaAware: true,
+    projectId: ProjectId.make("project:auto"),
+    providers: peers,
+    settings: {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: Object.fromEntries(
+        peers.map((peer) => [peer.instanceId, { driver: peer.driver, enabled: true }]),
+      ),
+    },
+    orchestrationCapableInstanceIds: new Set(peers.map((peer) => peer.instanceId)),
+    recordedLimits: new Map(),
+    nowMs: Date.parse("2026-11-08T00:00:00Z"),
+  });
+  expect(input.quotaPeers?.map((peer) => [peer.driver, peer.model])).toEqual([
+    ["opencode", "native-model"],
+    ["future-driver", "native-model"],
+  ]);
+});
+
+const nativeProfiles = [
+  ["antigravity", "gemini-4-neon", "thinking_level"],
+  ["claudeAgent", "claude-opus-5-5", "effort"],
+  ["codex", "gpt-6-astra", "reasoningEffort"],
+] as const;
+
+effectIt.effect.each(
+  nativeProfiles.flatMap(([driver, model, effort]) =>
+    [0, 1, 2].map((peerCount) => ({ driver, model, effort, peerCount })),
+  ),
+)(
+  "$driver can request a fresh independent review with $peerCount eligible peers",
+  ({ driver, model, effort, peerCount }) =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:auto");
+      const accounts = nativeProfiles.map(([kind, slug, id]) =>
+        provider(ProviderInstanceId.make(kind), {
+          driver: ProviderDriverKind.make(kind),
+          auth: {
+            status: "authenticated",
+            funding: "included",
+            ...(kind === "antigravity" ? {} : { fundingScope: "workspace" as const }),
+          },
+          models: [
+            {
+              slug,
+              name: slug,
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id,
+                    label: "Reasoning",
+                    type: "select",
+                    options: [{ id: "xhigh", label: "Extra High" }],
+                  },
+                ],
+              },
+            },
+          ],
+          supportedRuntimeModes: ["full-access"],
+        }),
+      );
+      const own = accounts.find((p) => p.driver === driver)!;
+      const peers = accounts.filter((p) => p !== own);
+      const allowed = new Set(peers.slice(0, peerCount).map((p) => p.instanceId));
+      const catalog = accounts.map((p) =>
+        p === own || allowed.has(p.instanceId)
+          ? p
+          : { ...p, supportedRuntimeModes: ["approval-required" as const] },
+      );
+      const selection = {
+        instanceId: own.instanceId,
+        model,
+        options: [{ id: effort, value: "xhigh" }],
+      };
+      const brief = yield* readQuotaCoordinatorBrief({
+        driver: own.driver,
+        selection,
+        projectId,
+        requesterThreadId: ThreadId.make("owner"),
+        cwd: "/destination/worktree",
+        runtimeMode: "full-access",
+        registered: new Set(accounts.map((p) => p.instanceId)),
+        routing: {
+          quotaCandidateContext: (input) => {
+            const eligible = catalog.filter(
+              (p) => input.registered.has(p.instanceId) && input.acceptsAccount?.(p),
+            );
+            expect(input.cwd).toBe("/destination/worktree");
+            expect(eligible.map((p) => p.instanceId)).toEqual([...allowed]);
+            return Effect.succeed({
+              projectId,
+              providers: catalog,
+              settings: {
+                ...DEFAULT_SERVER_SETTINGS,
+                providerInstances: Object.fromEntries(
+                  accounts.map((p) => [p.instanceId, { driver: p.driver, enabled: true }]),
+                ),
+              },
+              recordedLimits: new Map(),
+              nowMs: Date.parse("2026-11-08T00:00:00Z"),
+              selections: [],
+              executableInstanceIds: new Set(eligible.map((p) => p.instanceId)),
+              workspaceFundingByModel: new Map(
+                eligible.map((p) => [
+                  p.instanceId,
+                  new Map([[p.models[0]!.slug, "included" as const]]),
+                ]),
+              ),
+              mcpSignInsNeeded: new Map(),
+            });
+          },
+        },
+      });
+      expect(brief).toContain("independent review");
+      const targets = (brief ?? "")
+        .split("\n")
+        .filter((l) => l.startsWith("{"))
+        .map(
+          (l) =>
+            JSON.parse(l) as {
+              providerInstanceId: string;
+              model: string;
+              options: Record<string, string>;
+            },
+        );
+      expect(targets).toEqual(
+        peers.slice(0, peerCount).map((p) => ({
+          providerInstanceId: p.instanceId,
+          model: p.models[0]!.slug,
+          options: { [p.models[0]!.capabilities!.optionDescriptors![0]!.id]: "xhigh" },
+        })),
+      );
+      if (!peerCount) expect(brief).toContain("delegate a fresh review on this provider");
+    }),
+);
 
 describe("autoCoordinatorAccounts", () => {
   it.each([
@@ -162,6 +324,31 @@ describe("autoCoordinatorAccounts", () => {
     expect(autoCoordinatorAccounts(input)[0]?.instanceId).toBe(first);
     expect(autoCoordinatorAccounts({ ...input, providers: [] })).toEqual([]);
   });
+
+  it("excludes allowBackground: false instances even when all background-eligible accounts are limited", () => {
+    const reserved = ProviderInstanceId.make("codex_reserved");
+    const result = autoCoordinatorAccounts({
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providers: [provider(first), provider(reserved)],
+      projectId: ProjectId.make("project:auto"),
+      nowMs: Date.parse("2026-11-08T00:00:00Z"),
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [first]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+          [reserved]: {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+            allowBackground: false,
+          },
+        },
+        providerInstanceFailoverOrder: [first, reserved],
+      },
+      recordedLimits: new Map([[first, [{ resetAt: null, refusedAt: "2026-11-08T00:00:00Z" }]]]),
+      orchestrationCapableInstanceIds: new Set([first, reserved]),
+    });
+    expect(result).toEqual([]);
+  });
 });
 
 it("skips project-disabled accounts and retains all eligible catalogs in failover order", () => {
@@ -273,6 +460,9 @@ it.each([false, true])(
       projectId: ProjectId.make("project:auto"),
       settings: {
         ...DEFAULT_SERVER_SETTINGS,
+        delegatedTaskModelSelections: {
+          implementation: { instanceId: first, model: "gpt-review" },
+        },
         autoModeModels: {
           [ProviderDriverKind.make("claudeAgent")]: primary,
           [ProviderDriverKind.make("codex")]: otherPrimary,
@@ -292,6 +482,7 @@ it.each([false, true])(
         }),
         provider(ownId, {
           driver: ProviderDriverKind.make("claudeAgent"),
+          version: reviewerLimited ? "2.1.291" : "2.1.292",
           auth: { status: "authenticated", type: "apiKey" },
           models: [model(primary.model), model("claude-sonnet-5-5"), model("legacy", true)],
           usageLimits: {
@@ -323,6 +514,10 @@ it.each([false, true])(
       ],
     });
     expect(result.primary).toEqual(primary);
+    expect(result.configuredWorkerRoles).toEqual(["implementation"]);
+    expect(result.nativeClaudeEfforts).toEqual(
+      reviewerLimited ? [] : ["low", "medium", "high", "xhigh", "max"],
+    );
     expect(result.model).toBe(primary.model);
     expect(result.models.map((model) => model.slug)).toEqual([primary.model]);
     expect(result.otherReviewer).toEqual(
@@ -861,19 +1056,44 @@ it("falls back to Antigravity for cross-provider review using gemini-4-neon and 
     providerInstanceId: agWithGemini,
   });
 
-  // Without the frontier model, Antigravity offers no reviewer: Auto's profile is the one choice.
-  const withoutNeon = autoCoordinatorBriefInput({
-    ...baseInput,
-    providers: baseInput.providers.map((entry) =>
-      entry.instanceId === agNoGemini || entry.instanceId === agWithGemini
-        ? {
-            ...entry,
-            models: entry.models.filter((model) => model.slug !== "gemini-4-neon"),
-          }
-        : entry,
-    ),
+  // With Gemini used up on every account, Claude Opus reviews on the third-party quota, at the
+  // thinking level the account offers since it lists no xhigh.
+  const geminiExhausted = (thirdPartyUsedPercent: number) =>
+    autoCoordinatorBriefInput({
+      ...baseInput,
+      providers: baseInput.providers.map((entry) =>
+        entry.driver !== antigravity
+          ? entry
+          : {
+              ...entry,
+              usageLimits: {
+                checkedAt: "2026-11-27T11:55:00Z",
+                windows: [
+                  {
+                    id: "gemini-default",
+                    kind: "session" as const,
+                    label: "Gemini",
+                    scope: "gemini-default" as const,
+                    usedPercent: 100,
+                  },
+                  {
+                    id: "third-party",
+                    kind: "session" as const,
+                    label: "Claude",
+                    scope: "third-party" as const,
+                    usedPercent: thirdPartyUsedPercent,
+                  },
+                ],
+              },
+            },
+      ),
+    });
+  expect(geminiExhausted(15).otherReviewer).toEqual({
+    model: "claude-opus-5-5",
+    options: [],
+    providerInstanceId: agNoGemini,
   });
-  expect(withoutNeon.otherReviewer).toBeUndefined();
+  expect(geminiExhausted(100).otherReviewer).toBeUndefined();
 
   // When Settings explicitly configures Antigravity's primary, honors that model and options.
   const configured = autoCoordinatorBriefInput({
@@ -948,7 +1168,7 @@ it("reviews on Claude's and Codex's default models when no Auto model is saved",
       },
     ],
   };
-  const brief = autoCoordinatorBriefInput({
+  const input = {
     driver: claude,
     selection: { instanceId: ownId, model: "claude-opus-5-5" },
     projectId: ProjectId.make("project:auto"),
@@ -973,7 +1193,8 @@ it("reviews on Claude's and Codex's default models when no Auto model is saved",
         ],
       }),
     ],
-  });
+  };
+  const brief = autoCoordinatorBriefInput(input);
   // An unsaved default is still the Settings primary: no switch to the xhigh Auto profile.
   expect(brief.otherReviewer).toEqual({
     model: "gpt-6-astra",
@@ -984,6 +1205,30 @@ it("reviews on Claude's and Codex's default models when no Auto model is saved",
     model: "claude-opus-5-5",
     options: [],
     providerInstanceId: ownId,
+  });
+
+  // An earlier account without the default reviews on its Auto profile: failover order decides.
+  const earlier = autoCoordinatorBriefInput({
+    ...input,
+    settings: {
+      ...input.settings,
+      providerInstances: enabledInstances([ownId, first, second]),
+      providerInstanceFailoverOrder: [second, first],
+    },
+    orchestrationCapableInstanceIds: new Set([ownId, first, second]),
+    providers: [
+      ...input.providers,
+      provider(second, {
+        models: [
+          { slug: "gpt-6.2-astra", name: "Astra 6.2", isCustom: false, capabilities: xhigh },
+        ],
+      }),
+    ],
+  });
+  expect(earlier.otherReviewer).toEqual({
+    model: "gpt-6.2-astra",
+    options: [{ id: "reasoningEffort", value: "xhigh" }],
+    providerInstanceId: second,
   });
 });
 
@@ -1041,5 +1286,179 @@ it("discovers all distinct enabled providers for delegation and independent revi
     model: "muse-wonder",
     options: [],
     providerInstanceId: museId,
+  });
+});
+
+describe("AB#7422 Neon/Opus/Astra matrix, 4th driver, and limited-capability providers", () => {
+  const agId = ProviderInstanceId.make("antigravity_main");
+  const claudeId = ProviderInstanceId.make("claude_main");
+  const codexId = ProviderInstanceId.make("codex_main");
+  const fixture4Id = ProviderInstanceId.make("fixture4_main");
+  const agDriver = ProviderDriverKind.make("antigravity");
+  const claudeDriver = ProviderDriverKind.make("claudeAgent");
+  const codexDriver = ProviderDriverKind.make("codex");
+  const fixture4Driver = ProviderDriverKind.make("fixture4");
+  const reasoning = (id: string) => ({
+    optionDescriptors: [
+      {
+        id,
+        label: "Reasoning",
+        type: "select" as const,
+        role: "reasoning" as const,
+        options: ["low", "high", "xhigh"].map((v) => ({ id: v, label: v })),
+      },
+    ],
+  });
+  const agProvider = provider(agId, {
+    driver: agDriver,
+    displayName: "Antigravity",
+    models: [
+      {
+        slug: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        isCustom: false,
+        capabilities: reasoning("thinking_level"),
+      },
+    ],
+  });
+  const claudeProvider = provider(claudeId, {
+    driver: claudeDriver,
+    displayName: "Claude",
+    models: [
+      {
+        slug: "claude-opus-5-5",
+        name: "Opus",
+        aliases: ["opus"],
+        isCustom: false,
+        capabilities: reasoning("effort"),
+      },
+    ],
+  });
+  const codexProvider = provider(codexId, {
+    driver: codexDriver,
+    displayName: "Codex",
+    models: [
+      {
+        slug: "gpt-6.2-astra",
+        name: "Astra",
+        isCustom: false,
+        capabilities: reasoning("reasoningEffort"),
+      },
+    ],
+  });
+
+  const cases = [
+    {
+      label: "Neon",
+      driver: agDriver,
+      own: agProvider,
+      selection: { instanceId: agId, model: "gemini-4-neon" },
+      peers: [claudeProvider, codexProvider],
+    },
+    {
+      label: "Opus",
+      driver: claudeDriver,
+      own: claudeProvider,
+      selection: { instanceId: claudeId, model: "claude-opus-5-5" },
+      peers: [codexProvider, agProvider],
+    },
+    {
+      label: "Astra",
+      driver: codexDriver,
+      own: codexProvider,
+      selection: { instanceId: codexId, model: "gpt-6.2-astra" },
+      peers: [claudeProvider, agProvider],
+    },
+  ] as const;
+
+  it.each(cases.flatMap((c) => ([0, 1, 2] as const).map((peerCount) => ({ ...c, peerCount }))))(
+    "builds Auto coordinator brief for $label with $peerCount peers",
+    ({ driver, own, selection, peers, peerCount }) => {
+      const activePeers = peers.slice(0, peerCount);
+      const all = [own, ...activePeers];
+      const briefInput = autoCoordinatorBriefInput({
+        driver,
+        selection,
+        projectId: ProjectId.make("project:auto-matrix"),
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: Object.fromEntries(
+            all.map((entry) => [entry.instanceId, { driver: entry.driver, enabled: true }]),
+          ),
+          providerInstanceFailoverOrder: all.map((entry) => entry.instanceId),
+        },
+        nowMs: Date.parse("2026-11-30T12:00:00Z"),
+        recordedLimits: new Map(),
+        orchestrationCapableInstanceIds: new Set(all.map((entry) => entry.instanceId)),
+        providers: all,
+      });
+      const brief = autoCoordinatorInstructions(briefInput);
+      expect(brief).not.toBeNull();
+      expect(briefInput.otherProviders?.length).toBe(peerCount);
+      expect(briefInput.otherReviewer !== undefined).toBe(peerCount > 0);
+      expect(briefInput.ownReviewer?.providerInstanceId).toBe(own.instanceId);
+    },
+  );
+
+  it("includes a 4th fixture driver and a limited-capability provider (no xhigh, limited runtime modes) in peer discovery and fallback review", () => {
+    const limitedAgId = ProviderInstanceId.make("ag_limited");
+    const limitedAg = provider(limitedAgId, {
+      driver: agDriver,
+      displayName: "Antigravity Basic",
+      supportedRuntimeModes: ["approval-required"],
+      models: [
+        {
+          slug: "gemini-3-pro",
+          name: "Gemini 3 Pro",
+          isDefault: true,
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    });
+    const fixture4 = provider(fixture4Id, {
+      driver: fixture4Driver,
+      displayName: "Fixture Four",
+      supportedRuntimeModes: ["approval-required"],
+      models: [
+        {
+          slug: "fixture4-default",
+          name: "Fixture Four Default",
+          isDefault: true,
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    });
+    const briefInput = autoCoordinatorBriefInput({
+      driver: fixture4Driver,
+      selection: { instanceId: fixture4Id, model: "fixture4-default" },
+      projectId: ProjectId.make("project:limited-cap"),
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [fixture4Id]: { driver: fixture4Driver, enabled: true },
+          [limitedAgId]: { driver: agDriver, enabled: true },
+        },
+        providerInstanceFailoverOrder: [limitedAgId, fixture4Id],
+      },
+      nowMs: Date.parse("2026-11-30T12:00:00Z"),
+      recordedLimits: new Map(),
+      orchestrationCapableInstanceIds: new Set([fixture4Id, limitedAgId]),
+      providers: [fixture4, limitedAg],
+    });
+    expect(briefInput.otherProviders?.map((entry) => entry.providerInstanceId)).toEqual([
+      limitedAgId,
+    ]);
+    expect(briefInput.otherReviewer).toEqual({
+      model: "gemini-3-pro",
+      options: [],
+      providerInstanceId: limitedAgId,
+    });
+    const brief = autoCoordinatorInstructions(briefInput);
+    expect(brief).not.toBeNull();
+    expect(brief).toContain("Fixture Four Default");
+    expect(brief).toContain("ag_limited");
+    expect(brief).toContain("gemini-3-pro");
   });
 });

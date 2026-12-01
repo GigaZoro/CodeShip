@@ -1,11 +1,14 @@
 import {
   hasUnseenCompletion,
   isThreadWaitingOnWork,
+  threadWaitingOnCount,
   resolveThreadStatus,
   THREAD_STATUS_DISPLAY,
+  THREAD_STATUS_TONE_SALIENCE,
   type ThreadStatus,
   type ThreadStatusDisplayKey,
   type ThreadStatusInput as ThreadRowStatusInput,
+  type ThreadStatusSalience,
   type ThreadStatusTone,
 } from "@t3tools/client-runtime/state/thread-status";
 export { hasUnseenCompletion } from "@t3tools/client-runtime/state/thread-status";
@@ -17,6 +20,7 @@ import {
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
+import { nestChatRows, type ChatNestingAccessors } from "@t3tools/client-runtime/chat-nesting";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import * as React from "react";
@@ -62,14 +66,17 @@ import {
   resolveSidebarProjectScopeKeys,
   type SidebarProjectSnapshot,
 } from "../sidebarProjectGrouping";
-import { normalizeSearchText } from "../lib/utils";
+import { cn, normalizeSearchText } from "../lib/utils";
 import { isLatestRunSettled } from "../session-logic";
 import { observeIntersection } from "../lib/observeIntersection";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { deadlineAfter, deadlineStore } from "@t3tools/client-runtime/clock";
 import { matchesAnyThreadTag } from "@t3tools/client-runtime/state/thread-tag-filter";
 import {
+  isThreadStalled,
   matchesThreadListStatus,
+  threadListDeadlines,
+  type ThreadListDeadlineInput,
   type ThreadListStatusFilter,
 } from "@t3tools/client-runtime/state/thread-status";
 import { threadNeedsYouReason } from "@t3tools/client-runtime/state/thread-inbox";
@@ -173,20 +180,19 @@ export function setFileDragActive(setActive: (active: boolean) => void, active: 
 }
 
 /**
- * A clock that advances exactly when a snooze wake time passes, so a woken
- * thread leaves the shelf on time without a per-second clock.
+ * A clock that advances exactly when a snooze ends or a working thread stalls, so a woken
+ * thread leaves the shelf, and a stalled one joins Needs you, on time without a per-second clock.
  */
-export function useSnoozeWakeClock(
-  threads: ReadonlyArray<{ readonly snoozedUntil?: string | null | undefined }>,
-): number {
+export function useListDeadlineClock(threads: ReadonlyArray<ThreadListDeadlineInput>): number {
   const [clockMs, setClockMs] = React.useState(() => Date.now());
   const wakeTimes: number[] = [];
   let nextWakeAt: number | null = null;
   for (const thread of threads) {
-    const wakeAt = thread.snoozedUntil == null ? Number.NaN : Date.parse(thread.snoozedUntil);
-    if (!(wakeAt > clockMs)) continue;
-    wakeTimes.push(wakeAt);
-    if (nextWakeAt === null || wakeAt < nextWakeAt) nextWakeAt = wakeAt;
+    for (const wakeAt of threadListDeadlines(thread)) {
+      if (!(wakeAt > clockMs)) continue;
+      wakeTimes.push(wakeAt);
+      if (nextWakeAt === null || wakeAt < nextWakeAt) nextWakeAt = wakeAt;
+    }
   }
   const woke = useDeadlinePassed(nextWakeAt);
   // Advancing to the latest wake that has passed skips every wake that elapsed
@@ -221,13 +227,13 @@ export function useRetainedValue<T>(key: string | null, value: T | null): T | nu
  * fires late.
  */
 export function useSidebarClock(
-  threads: ReadonlyArray<{ readonly snoozedUntil?: string | null | undefined }>,
+  threads: ReadonlyArray<ThreadListDeadlineInput>,
   inboxReturns: {
     readonly subscribe: (listener: () => void) => () => void;
     readonly getSnapshot: () => unknown;
   },
 ): number {
-  const wakeClock = useSnoozeWakeClock(threads);
+  const wakeClock = useListDeadlineClock(threads);
   const nowMinute = useNowMinute();
   const inboxVersion = React.useSyncExternalStore(inboxReturns.subscribe, inboxReturns.getSnapshot);
   const key = `${nowMinute}:${wakeClock}:${String(inboxVersion)}`;
@@ -483,6 +489,31 @@ export function resolveSidebarReorderableThreadKeys(input: {
   return { draggableThreadKeys, activeReorderableThreadKeys };
 }
 
+/**
+ * The orders drops plan against, from the Pinned and Active lists the sidebar draws. With chats
+ * nested (`nesting` set), `topLevelKeys` holds the rows not under a parent in their own list.
+ */
+export function sidebarDropOrders<T>(
+  pinned: ReadonlyArray<T>,
+  active: ReadonlyArray<T>,
+  nesting: ChatNestingAccessors<T> | null,
+  keyOf: (thread: T) => string,
+): {
+  readonly pinnedKeys: string[];
+  readonly activeKeys: string[];
+  readonly topLevelKeys: ReadonlySet<string> | undefined;
+} {
+  const topLevelKeys =
+    nesting === null
+      ? undefined
+      : new Set(
+          [pinned, active].flatMap((list) =>
+            nestChatRows(list, nesting, { openState: new Map() }).map((row) => row.key),
+          ),
+        );
+  return { pinnedKeys: pinned.map(keyOf), activeKeys: active.map(keyOf), topLevelKeys };
+}
+
 export function planSidebarThreadDrop(input: {
   readonly activeKey: string;
   readonly activeSection: SidebarSection;
@@ -497,21 +528,35 @@ export function planSidebarThreadDrop(input: {
   readonly activeKeysById: ReadonlyMap<string, string | null | undefined>;
   readonly activeReorderableKeys?: ReadonlySet<string>;
   readonly activeTimeOrdered?: boolean;
+  /** With chats nested, the rows not under a parent; a child follows its parent, so only these order. */
+  readonly topLevelKeys?: ReadonlySet<string> | undefined;
 }): SidebarThreadDropPlan {
   const {
     activeKey,
     activeSection,
     activePinned = activeSection === "pinned",
     activeSettled = activeSection === "settled",
-    target,
-    pinnedOrder,
     pinnedKeysById,
     reorderableKeys,
-    activeOrder,
     activeKeysById,
     activeReorderableKeys,
+    topLevelKeys,
   } = input;
   if (activeSection === "working") return { kind: "none" };
+  if (topLevelKeys?.has(activeKey) === false && input.target.section === activeSection) {
+    return { kind: "none" };
+  }
+  const topLevel = (order: readonly string[]) =>
+    topLevelKeys === undefined
+      ? order
+      : order.filter((key) => key === activeKey || topLevelKeys.has(key));
+  const target: SidebarDropTarget = {
+    section: input.target.section,
+    pinnedOrder: topLevel(input.target.pinnedOrder),
+    activeOrder: topLevel(input.target.activeOrder),
+  };
+  const pinnedOrder = topLevel(input.pinnedOrder);
+  const activeOrder = topLevel(input.activeOrder);
   if (input.supportsSettlement === false && (target.section === "settled" || activeSettled)) {
     return { kind: "none" };
   }
@@ -622,6 +667,7 @@ export function applySidebarThreadDrop<
     | "snoozedAt"
     | "snoozedUntil"
     | "settledAt"
+    | "settledReason"
     | "settledOverride"
     | "unsettledAt"
   >,
@@ -636,11 +682,18 @@ export function applySidebarThreadDrop<
       activeOrderKey: null,
       settledOverride: "settled",
       settledAt: wasSettled ? (thread.settledAt ?? now) : now,
+      settledReason: wasSettled ? thread.settledReason : "user",
       unsettledAt: null,
     };
   }
   const resumed = wasSettled
-    ? { ...awake, settledOverride: "active" as const, settledAt: null, unsettledAt: now }
+    ? {
+        ...awake,
+        settledOverride: "active" as const,
+        settledAt: null,
+        settledReason: null,
+        unsettledAt: now,
+      }
     : awake;
   return {
     ...resumed,
@@ -788,6 +841,8 @@ export interface ThreadStatusPill {
   colorClass: string;
   dotClass: string;
   pulse: boolean;
+  /** For the waiting pill: the child threads and tasks the run waits on. */
+  waitingOn?: number;
 }
 
 type ThreadStatusInput = Pick<
@@ -1017,32 +1072,56 @@ export function resolveSidebarFolderDot(
   return null;
 }
 
+/**
+ * Whether a thread past an open folder's preview stays listed. Only work that needs the user or is
+ * running does: an unread completion folds, since every scheduled run ends unread and would
+ * otherwise keep a busy folder from ever folding.
+ */
+export function keepsSidebarFolderPreviewPlace(thread: ThreadRowStatusInput): boolean {
+  const status = resolveThreadStatus(thread);
+  return status !== "ready" && status !== "waiting";
+}
+
 /** How many threads an open folder lists before the rest fold behind "Show more". */
 export const SIDEBAR_FOLDER_PREVIEW_COUNT = 5;
 
 /**
- * An open folder's rows: its first `limit` threads, plus any later one `keep`
- * holds, so folding the rest never hides work that needs the user. A single
- * leftover stays listed, since a "Show 1 more" row would take its place anyway.
+ * An open folder's rows: its first `limit` rows, plus any later one `keep` holds, so folding the
+ * rest never hides work that needs the user. A single leftover row stays listed, since a "Show 1
+ * more" row would take its place. `familyOf` folds a nested parent with its chats as one row;
+ * `revealTo` and the overflow count chats.
  */
 export function capSidebarFolderThreads<T>(
   threads: readonly T[],
   limit: number,
   keep: (thread: T) => boolean,
   revealTo?: number,
+  familyOf?: (thread: T) => unknown,
 ): { readonly visible: readonly T[]; readonly overflow: readonly T[] } {
   const all = { visible: threads, overflow: [] };
-  if (threads.length <= limit + 1) return all;
-  const visible: T[] = [];
-  const overflow: T[] = [];
-  for (const [index, thread] of threads.entries()) {
-    (index < limit || keep(thread) ? visible : overflow).push(thread);
+  const families = new Map<unknown, T[]>();
+  for (const thread of threads) {
+    const family = familyOf === undefined ? thread : familyOf(thread);
+    const members = families.get(family);
+    if (members === undefined) families.set(family, [thread]);
+    else members.push(thread);
+  }
+  if (families.size <= limit + 1) return all;
+  let visibleCount = 0;
+  const overflow: T[][] = [];
+  for (const [index, members] of [...families.values()].entries()) {
+    if (index < limit || members.some(keep)) visibleCount += members.length;
+    else overflow.push(members);
   }
   if (overflow.length <= 1) return all;
-  const reveal = Math.max(0, (revealTo ?? limit) - visible.length);
-  if (reveal === 0) return { visible, overflow };
-  if (reveal >= overflow.length - 1) return all;
-  const folded = overflow.slice(reveal);
+  let reveal = revealTo === undefined ? 0 : revealTo - visibleCount;
+  let revealed = 0;
+  while (reveal > 0 && revealed < overflow.length) {
+    reveal -= overflow[revealed]!.length;
+    revealed += 1;
+  }
+  if (revealed >= overflow.length - 1) return all;
+  const folded = overflow.slice(revealed).flat();
   const foldedSet = new Set(folded);
   return { visible: threads.filter((thread) => !foldedSet.has(thread)), overflow: folded };
 }
@@ -1143,6 +1222,8 @@ export function partitionSidebarUserFolders<
   readonly active: readonly T[];
   readonly folderActive: readonly T[];
   readonly settled: readonly T[];
+  /** False under a filter that hides every thread outside it, such as one chat's family. */
+  readonly keepEmpty?: boolean;
 }): {
   readonly folders: ReadonlyArray<{
     readonly entry: ThreadFolderEntry;
@@ -1172,7 +1253,14 @@ export function partitionSidebarUserFolders<
     return folder === undefined;
   });
   const active = input.active.filter((thread) => folderOf(thread) === undefined);
-  return { folders, active, settled };
+  return {
+    folders:
+      input.keepEmpty === false
+        ? folders.filter((folder) => folder.threads.length > 0 || folder.settled.length > 0)
+        : folders,
+    active,
+    settled,
+  };
 }
 
 /** Shares the folder open-state map with project folders, outside their key space. */
@@ -1467,7 +1555,7 @@ export function resolveWorkingStartedAt(
   return resolveThreadWorkingStartedAt(thread);
 }
 
-/** Pill colours for each status tone; rows and mobile keep their own palettes. */
+/** Vivid pill colours for each status tone; rows and mobile keep their own palettes. */
 const PILL_TONE_CLASSES: Record<
   ThreadStatusTone,
   Pick<ThreadStatusPill, "colorClass" | "dotClass">
@@ -1503,13 +1591,45 @@ const PILL_TONE_CLASSES: Record<
   },
 };
 
+/** Calm greys every pill but what needs the user; an idle dot is hollow, a live one solid. */
+const CALM_PILL_SALIENCE_CLASSES: Record<
+  ThreadStatusSalience,
+  Pick<ThreadStatusPill, "colorClass" | "dotClass">
+> = {
+  calm: { colorClass: "calm:text-calm-quiet", dotClass: "calm:bg-calm-quiet" },
+  attention: { colorClass: "calm:text-calm-attention", dotClass: "calm:bg-calm-attention" },
+  alarm: { colorClass: "calm:text-calm-alarm", dotClass: "calm:bg-calm-alarm" },
+};
+
+/**
+ * Calm paints these tones the same grey without a pulse, and narrow pills hide their label, so the
+ * dot's shape tells them apart: live is a solid circle, waiting hollow, done a square, plan a diamond.
+ */
+const CALM_HOLLOW_DOT_CLASS =
+  "calm:bg-transparent calm:ring-1 calm:ring-inset calm:ring-calm-quiet";
+const CALM_DOT_SHAPE_CLASSES: Partial<Record<ThreadStatusTone, string>> = {
+  success: "calm:rounded-[1px]",
+  plan: "calm:rotate-45 calm:rounded-[1px]",
+};
+
 function statusPill(key: ThreadStatusDisplayKey, pulse = false): ThreadStatusPill {
-  const display = THREAD_STATUS_DISPLAY[key];
-  return { label: display.label, ...PILL_TONE_CLASSES[display.tone], pulse };
+  const { label, tone } = THREAD_STATUS_DISPLAY[key];
+  const vivid = PILL_TONE_CLASSES[tone];
+  const calm = CALM_PILL_SALIENCE_CLASSES[THREAD_STATUS_TONE_SALIENCE[tone]];
+  const calmDot =
+    tone === "muted" ? CALM_HOLLOW_DOT_CLASS : cn(calm.dotClass, CALM_DOT_SHAPE_CLASSES[tone]);
+  return {
+    label,
+    colorClass: `${vivid.colorClass} ${calm.colorClass}`,
+    dotClass: `${vivid.dotClass} ${calmDot}`,
+    pulse,
+  };
 }
 
 export function resolveThreadStatusPill(input: {
   thread: ThreadStatusInput;
+  /** A working thread quiet past its stall limit (`useThreadStall`). */
+  stalled?: boolean;
 }): ThreadStatusPill | null {
   const { thread } = input;
 
@@ -1526,20 +1646,24 @@ export function resolveThreadStatusPill(input: {
     (thread.runtime?.status === "running" && thread.blockedOnThreadWait !== true) ||
     thread.runtime?.status === "waiting"
   ) {
-    return statusPill("working", true);
+    return input.stalled === true ? statusPill("stalled") : statusPill("working", true);
   }
   if (
     thread.runtime?.status === "preparing" ||
     thread.runtime?.status === "starting" ||
     thread.runtime?.status === "queued"
   ) {
-    return statusPill("starting", true);
+    return input.stalled === true ? statusPill("stalled") : statusPill("starting", true);
   }
   if (isThreadWaitingOnWork(thread)) {
-    return statusPill("waiting");
+    return { ...statusPill("waiting"), waitingOn: threadWaitingOnCount(thread) };
   }
   if (hasUnseenFailure(thread)) {
     return statusPill(thread.runtime?.lastErrorClass === "usage_limit" ? "limited" : "failed");
+  }
+  // Only a failed or usage-limited run still holds work here; once its failure was seen, the work shows.
+  if (threadWaitingOnCount(thread) > 0) {
+    return { ...statusPill("waiting"), waitingOn: threadWaitingOnCount(thread) };
   }
   const hasPlanReadyPrompt =
     !thread.hasPendingUserInput &&
@@ -1641,6 +1765,7 @@ export function matchesSidebarThreadFilters(
       matchesThreadListStatus(thread, filters.statusFilter, {
         woke: hasUnseenServerWake(thread, filters.now),
         locallyUnread: filters.locallyUnreadKeys.has(sidebarThreadKey(thread)),
+        stalled: isThreadStalled(thread, Date.parse(filters.now)),
       }))
   );
 }
@@ -1666,4 +1791,13 @@ export function sidebarSectionsListThread(
     !filters.hiddenTaskThreadKeys.has(sidebarThreadKey(thread)) &&
     threadNeedsYouReason(thread, { now }) === null
   );
+}
+
+/** The tree row a nested row lists under: on the Working shelf, a parent's copy when it has one. */
+export function sidebarNestedParentRowId(
+  parentKey: string,
+  onWorkingShelf: boolean,
+  workingCopyKeys: ReadonlySet<string>,
+): string {
+  return onWorkingShelf && workingCopyKeys.has(parentKey) ? `copy:${parentKey}` : parentKey;
 }

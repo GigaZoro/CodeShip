@@ -81,6 +81,7 @@ import {
   LayoutGridIcon,
   MessageSquareDashedIcon,
   LinkIcon,
+  ListTreeIcon,
   MessageSquareIcon,
   MessagesSquareIcon,
   PaletteIcon,
@@ -131,7 +132,7 @@ import {
   copyPromptLink,
   promptLinkRepositoryOf,
 } from "./promptLinks/copyPromptLink";
-import { useClientSettings } from "../hooks/useSettings";
+import { updateClientSettings, useClientSettings } from "../hooks/useSettings";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { readLocalApi } from "../localApi";
 import { desktopLocalBackendId } from "../connection/desktopLocal";
@@ -548,6 +549,7 @@ function OpenCommandPaletteDialog(props: {
   const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(referenceThreadRef);
   const agentActionsTarget = useAgentActionsTarget();
   const customAgentActions = useClientSettings((settings) => settings.customAgentActions);
+  const nestChildChats = useClientSettings((settings) => settings.sidebarNestChildChats);
   const sidebarFolderControls = useSidebarFolderControls();
   const folderActions = useThreadFolderActions();
   const serverConfigs = useServerConfigs();
@@ -597,7 +599,8 @@ function OpenCommandPaletteDialog(props: {
   );
   const activeThreadLifecycleItems = useActiveThreadPaletteItems(activeThread);
   const providersByEnvironment = useEnvironmentProviders();
-  const { changeThemeItem, changeAppearanceItem, themeEditorItem } = useCommandPaletteThemeItems();
+  const { changeThemeItem, changeAppearanceItem, calmPresetItem, themeEditorItem } =
+    useCommandPaletteThemeItems();
   const currentView = viewStack.at(-1)?.view ?? null;
   const threadSearchQuery = currentView === null && !isActionsOnly ? deferredQuery : "";
   const [browseGeneration, setBrowseGeneration] = useState(0);
@@ -1813,6 +1816,7 @@ function OpenCommandPaletteDialog(props: {
 
   actionItems.push(changeThemeItem);
   actionItems.push(changeAppearanceItem);
+  actionItems.push(calmPresetItem);
 
   actionItems.push(themeEditorItem);
 
@@ -1974,6 +1978,17 @@ function OpenCommandPaletteDialog(props: {
       });
     }
   }
+
+  actionItems.push({
+    kind: "action",
+    value: "action:sidebar-nest-child-chats",
+    searchTerms: ["nest", "child", "chats", "tree", "fork", "launched", "parent", "sidebar"],
+    title: nestChildChats ? t("Stop nesting child chats") : t("Nest child chats"),
+    icon: <ListTreeIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      updateClientSettings({ sidebarNestChildChats: !nestChildChats });
+    },
+  });
 
   actionItems.push({
     kind: "action",
@@ -2601,7 +2616,6 @@ function OpenCommandPaletteDialog(props: {
       input: {
         projectId,
         title: inferProjectTitleFromPath(destinationPath),
-        // oxlint-disable-next-line react/purity -- runs in an event handler (oxc#27309)
         createdAt: new Date().toISOString(),
         remoteUrl: addProjectCloneFlow.remoteUrl,
         destinationPath,

@@ -1,11 +1,12 @@
+import { isProviderWorkspaceSnapshotCurrent } from "@t3tools/contracts/provider";
 import {
+  ProviderInstanceId as ProviderId,
   defaultInstanceIdForDriver,
-  isProviderWorkspaceSnapshotCurrent,
   ProviderDriverKind,
   type ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderUpdateState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import type { ServerProvider, ServerProviderUpdateState } from "@t3tools/contracts/server";
+import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -23,6 +24,8 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
 import { isAccountReady } from "@t3tools/shared/serverSettings";
+import * as Schema from "effect/Schema";
+import * as ServerSettings from "../serverSettings.ts";
 
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ModelManifest from "./ModelManifest.ts";
@@ -39,6 +42,7 @@ import {
   writeProviderStatusCache,
 } from "./providerStatusCache.ts";
 import { withSameAccountMarks } from "./providerAccounts.ts";
+import * as ApiCreditBalance from "./ApiCreditBalance.ts";
 import type {
   ProviderInstance,
   ProviderWorkspaceSnapshot,
@@ -56,7 +60,22 @@ export class ProviderRegistry extends Context.Service<
   ProviderRegistry,
   {
     readonly getProviders: Effect.Effect<ReadonlyArray<ServerProvider>>;
+    readonly observeAutoStartAccount?: (
+      id: ProviderInstanceId,
+    ) => Effect.Effect<ServerProvider | null>;
+    /** Undefined keeps the machine catalog; null means no current observation of this workspace. */
+    readonly autoWorkspaceModels?: (input: {
+      readonly provider: ServerProvider;
+      readonly cwd: string | null;
+      readonly cachedOnly: boolean;
+    }) => Effect.Effect<ServerProvider["models"] | null | undefined>;
+    /** Undefined means this driver has no native credential-owner check. */
+    readonly confirmAutoCredentialOwner?: (
+      provider: ServerProvider,
+    ) => Effect.Effect<boolean | undefined>;
     readonly fundingForWorkspace?: NonNullable<ProviderInstance["fundingForWorkspace"]>;
+    /** Shadow comparisons can reuse a recent verdict on this exact snapshot without launching a probe. */
+    readonly observedWorkspaceFunding?: NonNullable<ProviderInstance["fundingForWorkspace"]>;
 
     readonly refresh: (
       provider?: ProviderDriverKind,
@@ -400,6 +419,8 @@ const buildSnapshotSource = (instance: ProviderInstance): ProviderSnapshotSource
   sharesAddedAccounts: instance.sharesAddedAccounts === true,
 });
 
+const decodeClaudeSettings = Schema.decodeOption(ClaudeSettings);
+
 export const layer = Layer.effect(
   ProviderRegistry,
   Effect.gen(function* () {
@@ -412,6 +433,91 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const apiCredit = yield* Effect.serviceOption(ApiCreditBalance.ApiCreditBalance);
+    const settingsService = yield* ServerSettings.ServerSettingsService;
+    const withBilling = Effect.fn("ProviderRegistry.withBilling")(function* (
+      providers: ReadonlyArray<ServerProvider>,
+    ) {
+      const settings = yield* settingsService.getSettings.pipe(Effect.option);
+      return yield* Effect.forEach(providers, (provider) =>
+        Effect.gen(function* () {
+          if (provider.driver !== "claudeAgent" || provider.billingKind !== "payPerUse")
+            return provider;
+          const config = Option.isSome(settings)
+            ? decodeClaudeSettings(
+                settings.value.providerInstances[provider.instanceId]?.config ?? {},
+              )
+            : Option.none();
+          let reason: string | undefined;
+          if (Option.isNone(config))
+            reason = "Could not read this Claude API credit configuration.";
+          else {
+            const value = config.value;
+            const linked = providers.find(
+              (candidate) => candidate.instanceId === value.linkedPlanInstanceId,
+            );
+            const hasKey =
+              typeof value.apiKey === "string"
+                ? value.apiKey.trim().length > 0
+                : value.apiKey.reference.trim().length > 0;
+            if (!hasKey) reason = "Configure an API key for this Claude API credit account.";
+            else if (
+              !linked ||
+              linked.instanceId === provider.instanceId ||
+              linked.driver !== "claudeAgent" ||
+              linked.billingKind === "payPerUse"
+            )
+              reason = "Link this API credit account to a different Claude subscription account.";
+            else if (
+              providers.some((candidate) => {
+                if (
+                  candidate.instanceId === provider.instanceId ||
+                  candidate.driver !== "claudeAgent" ||
+                  candidate.billingKind !== "payPerUse" ||
+                  Option.isNone(settings)
+                )
+                  return false;
+                const other = decodeClaudeSettings(
+                  settings.value.providerInstances[candidate.instanceId]?.config ?? {},
+                );
+                return (
+                  Option.isSome(other) &&
+                  other.value.linkedPlanInstanceId === value.linkedPlanInstanceId
+                );
+              })
+            )
+              reason =
+                "Only one Claude API credit account may be linked to each subscription account.";
+            else if (
+              !(value.apiCreditGrantUsd > 0) ||
+              !/^\d{4}-\d{2}-\d{2}T/.test(value.apiCreditCycleEnd) ||
+              !Number.isFinite(Date.parse(value.apiCreditCycleEnd))
+            )
+              reason = "Set a positive API credit grant and a valid cycle end date.";
+            else if (Option.isNone(apiCredit))
+              reason = "API credit balance tracking is unavailable.";
+            else {
+              yield* apiCredit.value.configure(provider.instanceId, {
+                linkedPlanInstanceId: ProviderId.make(value.linkedPlanInstanceId),
+                grantUsd: value.apiCreditGrantUsd,
+                cycleEnd: value.apiCreditCycleEnd,
+              });
+              const payPerUse = yield* apiCredit.value.snapshot(provider.instanceId);
+              return { ...provider, ...(payPerUse ? { payPerUse } : {}) };
+            }
+          }
+          const { payPerUse: _payPerUse, ...withoutCredit } = provider;
+          return {
+            ...withoutCredit,
+            status: "error" as const,
+            availability: "unavailable" as const,
+            auth: { ...provider.auth, status: "unauthenticated" as const },
+            message: reason,
+            unavailableReason: reason,
+          };
+        }),
+      );
+    });
 
     const changesPubSub = yield* Effect.acquireRelease(
       PubSub.unbounded<ReadonlyArray<ServerProvider>>(),
@@ -1214,8 +1320,192 @@ export const layer = Layer.effect(
       return yield* Fiber.join(claim.scan);
     });
 
+    type FundingObservation = {
+      readonly cwd: string;
+      readonly model: string;
+      readonly funding: NonNullable<ServerProvider["auth"]["funding"]>;
+      readonly observedAt: number;
+    };
+    const workspaceReadings = new WeakMap<ServerProvider, FundingObservation[]>();
+    type WorkspaceCatalogReading = {
+      owner: ServerProvider;
+      at: number;
+      models: ServerProvider["models"];
+    };
+    type WorkspaceCatalogProbe = {
+      owner: ServerProvider;
+      done: Deferred.Deferred<ServerProvider["models"] | null>;
+    };
+    const activeCatalogProbes = new WeakMap<ProviderInstance, Map<string, WorkspaceCatalogProbe>>();
+    const autoCatalogs = new WeakMap<ProviderInstance, Map<string, WorkspaceCatalogReading>>();
+    const sameCatalogAccount = (a: ServerProvider, b: ServerProvider) =>
+      Equal.equals(a.auth, b.auth) &&
+      Equal.equals(usageAccountIdentity(a), usageAccountIdentity(b));
     return {
-      getProviders: Ref.get(providersRef),
+      getProviders: Ref.get(providersRef).pipe(Effect.flatMap(withBilling)),
+      autoWorkspaceModels: Effect.fn("ProviderRegistry.autoWorkspaceModels")(function* ({
+        provider,
+        cwd,
+        cachedOnly,
+      }) {
+        const instance = yield* instanceRegistry.getInstance(provider.instanceId);
+        const readCatalog = instance?.autoCatalogForCwd;
+        if (!instance || !readCatalog) return undefined;
+        if (!cwd) return null;
+        const live = () =>
+          Ref.get(providersRef).pipe(
+            Effect.map((providers) => providers.find((p) => p.instanceId === provider.instanceId)),
+          );
+        const current = yield* live();
+        if (!instance.enabled || !current?.enabled || !sameCatalogAccount(current, provider))
+          return null;
+        const now = DateTime.toEpochMillis(yield* DateTime.now);
+        const readings = autoCatalogs.get(instance) ?? new Map<string, WorkspaceCatalogReading>();
+        if (cachedOnly) {
+          const reading = readings.get(cwd);
+          return reading &&
+            now >= reading.at &&
+            now - reading.at <= 60_000 &&
+            sameCatalogAccount(current, reading.owner)
+            ? reading.models
+            : null;
+        }
+        const probes =
+          activeCatalogProbes.get(instance) ?? new Map<string, WorkspaceCatalogProbe>();
+        const running = probes.get(cwd);
+        const done =
+          running && sameCatalogAccount(current, running.owner)
+            ? running.done
+            : Deferred.makeUnsafe<ServerProvider["models"] | null>();
+        if (running?.done !== done) {
+          const pending = { owner: current, done };
+          probes.set(cwd, pending);
+          activeCatalogProbes.set(instance, probes);
+          readings.delete(cwd);
+          autoCatalogs.set(instance, readings);
+          // A caller can leave while another admission still depends on the native result.
+          yield* Effect.gen(function* () {
+            const scoped = yield* readCatalog.call(instance, cwd).pipe(
+              Effect.timeout("8 seconds"),
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+              ),
+            );
+            const active = yield* instanceRegistry.getInstance(provider.instanceId);
+            const at = DateTime.toEpochMillis(yield* DateTime.now);
+            const owner = yield* live();
+            if (
+              !scoped ||
+              scoped.status !== "ready" ||
+              !scoped.enabled ||
+              !scoped.installed ||
+              scoped.auth.status === "unauthenticated" ||
+              (scoped.auth.loginExpiresAt && Date.parse(scoped.auth.loginExpiresAt) <= at) ||
+              !Equal.equals(usageAccountIdentity(scoped), usageAccountIdentity(current)) ||
+              scoped.instanceId !== provider.instanceId ||
+              scoped.driver !== provider.driver ||
+              !owner?.enabled ||
+              !sameCatalogAccount(owner, current) ||
+              active !== instance ||
+              probes.get(cwd) !== pending
+            )
+              return null;
+            const models = scoped.models.map((model) =>
+              model.funding !== undefined
+                ? model
+                : { ...model, funding: scoped.auth.funding ?? ("unknown" as const) },
+            );
+            readings.set(cwd, { owner, models, at });
+            if (readings.size > 32) readings.delete(readings.keys().next().value!);
+            return models;
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (probes.get(cwd) === pending) probes.delete(cwd);
+              }),
+            ),
+            Deferred.into(done),
+            Effect.interruptible,
+            Effect.forkIn(serviceScope, { startImmediately: true }),
+          );
+        }
+        const models = yield* Effect.interruptible(Deferred.await(done));
+        if (!models || (yield* instanceRegistry.getInstance(provider.instanceId)) !== instance)
+          return null;
+        const owner = yield* live();
+        return owner?.enabled && sameCatalogAccount(owner, current) ? models : null;
+      }, Effect.uninterruptible),
+      observedWorkspaceFunding: Effect.fn("ProviderRegistry.observedWorkspaceFunding")(function* ({
+        provider,
+        cwd,
+        model,
+      }) {
+        // getProviders decorates Claude API credit accounts with their balance; the reading belongs
+        // to the undecorated snapshot it was taken from.
+        const current = (yield* Ref.get(providersRef)).find(
+          (row) => row.instanceId === provider.instanceId,
+        );
+        if (
+          !current ||
+          (current !== provider &&
+            !Equal.equals(
+              { ...current, payPerUse: undefined },
+              { ...provider, payPerUse: undefined },
+            ))
+        )
+          return "unknown";
+        const reading = workspaceReadings
+          .get(current)
+          ?.find((row) => row.cwd === cwd && row.model === model);
+        const age = reading && DateTime.toEpochMillis(yield* DateTime.now) - reading.observedAt;
+        return reading && age !== undefined && age >= 0 && age <= 60_000
+          ? reading.funding
+          : "unknown";
+      }),
+      observeAutoStartAccount: Effect.fn("ProviderRegistry.observeAutoStartAccount")(
+        function* (id) {
+          const instance = yield* instanceRegistry.getInstance(id);
+          if (!instance?.enabled) return null;
+          const source = buildSnapshotSource(instance);
+          const fresh = yield* source.refresh.pipe(
+            Effect.flatMap((row) => correlateSnapshotWithSource(source, row)),
+            Effect.timeout("8 seconds"),
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+            ),
+          );
+          if (fresh === null || instance !== (yield* instanceRegistry.getInstance(id))) return null;
+          const observed = fresh;
+          if (!observed.enabled || observed.status !== "ready") return null;
+          yield* syncProvider(observed);
+          return observed;
+        },
+      ),
+      confirmAutoCredentialOwner: Effect.fn("ProviderRegistry.confirmAutoCredentialOwner")(
+        function* (provider) {
+          const instance = yield* instanceRegistry.getInstance(provider.instanceId);
+          if (!instance?.enabled) return false;
+          if (!instance.confirmCredentialOwner) return undefined;
+          const fingerprint = provider.usageLimits?.credentialFingerprint;
+          if (!fingerprint) return false;
+          const confirmed = yield* instance.confirmCredentialOwner(fingerprint).pipe(
+            Effect.timeout("8 seconds"),
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(false),
+            ),
+          );
+          if (!confirmed || instance !== (yield* instanceRegistry.getInstance(provider.instanceId)))
+            return false;
+          const current = (yield* Ref.get(providersRef)).find(
+            (p) => p.instanceId === provider.instanceId,
+          );
+          return (
+            current?.enabled === true &&
+            current.status === "ready" &&
+            sameCatalogAccount(current, provider)
+          );
+        },
+      ),
       fundingForWorkspace: Effect.fn("ProviderRegistry.fundingForWorkspace")(function* (input) {
         const instance = yield* instanceRegistry.getInstance(input.provider.instanceId);
         if (!instance?.enabled || !instance.fundingForWorkspace) return "unknown";
@@ -1226,32 +1516,61 @@ export const layer = Layer.effect(
         const current = (yield* Ref.get(providersRef)).find(
           (row) => row.instanceId === input.provider.instanceId,
         );
-        return instance === (yield* instanceRegistry.getInstance(input.provider.instanceId)) &&
+        const matches =
+          instance === (yield* instanceRegistry.getInstance(input.provider.instanceId)) &&
           current?.enabled &&
           current.status === "ready" &&
           Equal.equals(current.auth, input.provider.auth) &&
           Equal.equals(usageAccountIdentity(current), usageAccountIdentity(input.provider)) &&
+          current.models.some((model) => model.slug === input.model) &&
           Equal.equals(
             current.models.find((model) => model.slug === input.model),
             input.provider.models.find((model) => model.slug === input.model),
-          )
-          ? funding
-          : "unknown";
+          );
+        if (!matches || !current) return "unknown";
+        const prior = workspaceReadings.get(current) ?? [];
+        const observedAt = DateTime.toEpochMillis(yield* DateTime.now);
+        workspaceReadings.set(current, [
+          { cwd: input.cwd, model: input.model, funding, observedAt },
+          ...prior.filter((row) => row.cwd !== input.cwd || row.model !== input.model).slice(0, 31),
+        ]);
+        return funding;
       }),
       refresh: (provider?: ProviderDriverKind) =>
-        refresh(provider).pipe(Effect.catchCause(recoverRefreshFailure)),
+        refresh(provider).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withBilling),
+        ),
       refreshInstance: (instanceId: ProviderInstanceId) =>
-        refreshInstance(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
-      refreshUsageIfStale,
+        refreshInstance(instanceId).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withBilling),
+        ),
+      refreshUsageIfStale: (input) => refreshUsageIfStale(input).pipe(Effect.flatMap(withBilling)),
       reloadSecretsAndRefresh: (instanceId?: ProviderInstanceId) =>
-        reloadSecretsAndRefresh(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
+        reloadSecretsAndRefresh(instanceId).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withBilling),
+        ),
       refreshWorkspaceSnapshot: (input) =>
-        refreshWorkspaceSnapshot(input).pipe(Effect.catchCause(recoverRefreshFailure)),
-      refreshAfterUpdate,
+        refreshWorkspaceSnapshot(input).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withBilling),
+        ),
+      refreshAfterUpdate: (...args) =>
+        refreshAfterUpdate(...args).pipe(Effect.flatMap(withBilling)),
       getProviderMaintenanceCapabilitiesForInstance,
       setProviderMaintenanceActionState,
       get streamChanges() {
-        return Stream.fromPubSub(changesPubSub);
+        const snapshots = Stream.fromPubSub(changesPubSub);
+        return (
+          Option.isSome(apiCredit)
+            ? Stream.merge(
+                snapshots,
+                apiCredit.value.changes.pipe(Stream.mapEffect(() => Ref.get(providersRef))),
+              )
+            : snapshots
+        ).pipe(Stream.mapEffect(withBilling));
       },
     } satisfies ProviderRegistry["Service"];
   }),

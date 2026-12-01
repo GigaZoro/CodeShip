@@ -5,23 +5,24 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { MspError } from "@muse-code/sdk";
 import {
-  AUTHENTICATION_FAILED_FAILURE_CODE,
-  MUSE_DEFAULT_MODEL,
   EnvironmentId,
   MessageId,
   NodeId,
   ProjectId,
-  ProviderInstanceId,
-  ProviderDriverKind,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { MUSE_DEFAULT_MODEL } from "@t3tools/contracts/model";
+import {
+  AUTHENTICATION_FAILED_FAILURE_CODE,
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderThread,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { WindowsJobHost } from "@t3tools/shared/windowsJob";
@@ -118,13 +119,15 @@ const makeFakeMuse = Effect.fnUntraced(function* (idPrefix = "native") {
       case "session/read":
         sessionId = String(call.params.sessionId);
         return {
-          session: { sessionId, modelId: MODEL, activeTurnId: null },
+          session: { sessionId, providerId: "meta", modelId: MODEL, activeTurnId: null },
           history: { items: history },
         };
       case "turn/start":
         return { turnId: call.commandId };
       case "turn/steer":
         return { turnId: call.params.expectedTurnId };
+      case "session/setReasoningEffort":
+        return { status: "accepted", commandId: call.commandId };
       case "session/compact":
         return { status: "accepted" };
       default:
@@ -793,6 +796,73 @@ describe("MuseAdapterV2", () => {
       assert.strictEqual(yield* Queue.take(reports), "host 2 accepted");
       assert.strictEqual(yield* Queue.size(reports), 0);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each([
+    "accepted",
+    "older-host",
+    "refresh-denied",
+    "another-command",
+    "another-provider",
+    "pay-as-you-go",
+  ] as const)(
+    "confirms a selected Muse effort on the native session before sending (%s)",
+    (reply) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_800_000_000_000);
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        const input = yield* turnInput(harness.providerThread);
+        fake.queueResponse(
+          "usage/refresh",
+          reply === "older-host" || reply === "refresh-denied"
+            ? new MspError({ code: reply === "older-host" ? -32601 : -32001, message: reply })
+            : { subscriptionActive: reply !== "pay-as-you-go" },
+        );
+        fake.queueResponse("usage/read", {
+          usage: {
+            ...SUBSCRIPTION_USAGE,
+            observedAtMs: DateTime.toEpochMillis(yield* DateTime.now),
+          },
+        });
+        if (reply === "another-command")
+          fake.queueResponse("session/setReasoningEffort", {
+            commandId: "other",
+            status: "accepted",
+          });
+        if (reply === "another-provider")
+          fake.queueResponse("session/read", {
+            session: {
+              sessionId: harness.providerThread.nativeThreadRef!.nativeId,
+              providerId: "other",
+              modelId: MODEL,
+            },
+          });
+        const outcome = yield* harness.runtime
+          .startTurn({ ...input, expectedExecutionProfile: modelSelection() })
+          .pipe(Effect.result);
+        assert.strictEqual(
+          outcome._tag,
+          reply === "accepted" || reply === "older-host" ? "Success" : "Failure",
+        );
+        const sent = fake.calls.filter((c) => c.method === "turn/start");
+        if (reply === "accepted" || reply === "older-host") {
+          assert.strictEqual(sent[0]?.params.reasoningEffort, "max");
+          const native = fake.calls.find((c) => c.method === "session/setReasoningEffort")!;
+          assert.strictEqual(
+            native.params.sessionId,
+            harness.providerThread.nativeThreadRef!.nativeId,
+          );
+          assert.strictEqual(native.params.reasoningEffort, "max");
+          assert.ok(fake.calls.indexOf(native) < fake.calls.indexOf(sent[0]!));
+        } else {
+          assert.deepStrictEqual(sent, []);
+          if (reply === "refresh-denied")
+            assert.isFalse(fake.calls.some((call) => call.method === "usage/read"));
+          if (outcome._tag === "Failure")
+            assert.strictEqual(outcome.failure._tag, "ProviderAdapterTurnStartError");
+        }
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("moves a resumed session on another model back to the catalog default", () =>

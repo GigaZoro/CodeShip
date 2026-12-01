@@ -7,6 +7,7 @@ import ts from "typescript-legacy";
 import { parseBehaviorArguments } from "./mobile-behavior.ts";
 import { parseE2eArguments } from "./mobile-e2e.ts";
 import { parseShowcaseCliArgs } from "./mobile-showcase.ts";
+import { parseLandingMetricsArguments } from "./landing-metrics.ts";
 import { parseRenderMetricsArguments } from "./render-metrics.ts";
 import { parseCachedTestArguments } from "./test-cached.ts";
 import { isChangedTestScript } from "./lib/cached-tests.ts";
@@ -81,12 +82,12 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["stop", "group"], 2, "usage: process-tree.cjs anchor <spec> | stop <group>"],
   ],
   "../.github/scripts/release-notes.cjs": [
-    [["configure", UNREAD], 1, "Usage: node .github/scripts/release-notes.cjs check|render"],
-    [
-      ["merge", "base", "ours", "theirs", UNREAD],
-      1,
-      "Usage: node .github/scripts/release-notes.cjs check|render",
-    ],
+    [["compile", "HEAD", UNREAD], 1, "Usage: node .github/scripts/release-notes.cjs check|render"],
+    [["compile"], 1, "Usage: node .github/scripts/release-notes.cjs check|render"],
+  ],
+  "../.github/scripts/windows-check.cjs": [
+    [["HEAD", UNREAD], 2, "usage: windows-check.cjs <commit>"],
+    [[UNREAD], 2, "usage: windows-check.cjs <commit>"],
   ],
   "../apps/mobile/scripts/upload-sourcemaps.mts": [
     [
@@ -99,6 +100,19 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
       0,
       "warning: Source map upload skipped: Usage: upload-sourcemaps.mts ota <dist-dir> | build",
     ],
+  ],
+  "../apps/server/scripts/auto-quota-report.ts": [
+    [
+      ["statev2.sqlite", "2026-11-26T00:00:00Z", UNREAD],
+      2,
+      "Usage: node apps/server/scripts/auto-quota-report.ts <statev2.sqlite> [since-ISO]",
+    ],
+    [
+      ["statev2.sqlite", UNREAD],
+      2,
+      "Usage: node apps/server/scripts/auto-quota-report.ts <statev2.sqlite> [since-ISO]",
+    ],
+    [[], 2, "Usage: node apps/server/scripts/auto-quota-report.ts <statev2.sqlite> [since-ISO]"],
   ],
   "../apps/server/scripts/run-replay-recorder.ts": [
     [["invalid-recorder"], 1, "Usage: run-replay-recorder.ts codex|claude [recorder arguments]"],
@@ -157,11 +171,26 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
       "Usage: node scripts/i18n-catalog.ts check | missing <file> | merge <file>...",
     ],
   ],
+  "./lint-baseline.ts": [
+    [
+      [UNREAD],
+      2,
+      "Usage: node scripts/lint-baseline.ts <require-toast-source | no-provider-driver-branching>",
+    ],
+  ],
   "./mobile-behavior/fake-fx.ts": [
     [["status", "--typo"], 2, "fake-fx: unsupported command status --typo"],
     [["models", "--json", UNREAD], 2, "fake-fx: unsupported command models --json " + UNREAD],
     [["acp", UNREAD], 2, "fake-fx: unsupported command acp " + UNREAD],
     [["--version", UNREAD], 2, "fake-fx: unsupported command --version " + UNREAD],
+  ],
+  "./prove-family-release.ts": [
+    [[UNREAD], 1, unknownOption(UNREAD)],
+    [
+      ["--windows-short-paths", "--windows-short-paths"],
+      1,
+      "Pass --windows-short-paths at most once.",
+    ],
   ],
   "./render-metrics.ts": [
     [["compare", "before.json", "after.json", UNREAD], 1, unknownOption(UNREAD)],
@@ -172,14 +201,23 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["--verify-codex-metadata", " ", "staged"], 1, "App must be a non-blank path."],
     [["--verify-codex-metadata", "Test.app", " "], 1, "Staged package must be a non-blank path."],
   ],
+  "./i18n-diff-gate.mjs": [
+    [[UNREAD], 2, unknownOption(UNREAD)],
+    [["--needs-run", UNREAD], 2, unknownOption(UNREAD)],
+  ],
+  "./upstream-drift-radar.mjs": [
+    [[UNREAD], 2, unknownOption(UNREAD)],
+    [["--needs-run", UNREAD], 2, unknownOption(UNREAD)],
+    [["--verify-cmd", "   "], 2, "--verify-cmd must not be blank."],
+  ],
   "./wake-usage.mjs": [
     [["statev2.sqlite", "2026-11-25", UNREAD], 1, wakeUsageUsage],
     [["statev2.sqlite"], 1, wakeUsageUsage],
   ],
-  "./upstream-sync.ts": ["begin", "status", "land", "check"].map((command) => [
+  "./upstream-sync.ts": ["begin", "notes", "status", "land", "check"].map((command) => [
     [command, UNREAD],
     2,
-    "Usage: node scripts/upstream-sync.ts begin | status | land | check",
+    "Usage: node scripts/upstream-sync.ts begin | notes | status | land | check",
   ]),
 };
 
@@ -188,6 +226,7 @@ const PARSER_CHECKS = {
   "./mobile-behavior.ts": parseBehaviorArguments,
   "./mobile-e2e.ts": parseE2eArguments,
   "./mobile-showcase.ts": parseShowcaseCliArgs,
+  "./landing-metrics.ts": parseLandingMetricsArguments,
   "./render-metrics.ts": (args: ReadonlyArray<string>) =>
     parseRenderMetricsArguments(["run", ...args]),
 };
@@ -206,6 +245,8 @@ const EXEMPT: Readonly<Record<string, string>> = {
     "covered by the Claude replay parser tests",
   "../apps/server/scripts/record-muse-msp-replay-fixture.ts": "uses the shared replay parser",
   "../apps/server/scripts/record-pi-rpc-replay-fixture.ts": "uses the shared replay parser",
+  "../apps/server/integration/upgradeChaos/fakeProviderAgent.ts":
+    "a test fixture the chaos harness starts with a fixed command line",
   "../apps/desktop/scripts/build-browser-secret.mjs":
     "uses parseCommandLine before invoking the compiler",
   "../apps/server/scripts/verify-background-live.ts":
@@ -214,6 +255,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "../evals/test-signal/run.ts": "uses parseCommandLine before invoking a model",
   "../evals/thread-titles/run.ts": "uses parseCommandLine before invoking a model",
   "../evals/mcp-tool-use/run.ts": "uses parseCommandLine before invoking a model",
+  "../evals/worker-routing/run.ts": "uses parseCommandLine before invoking a model",
   "./lib/command-line.ts": "implements the shared parser and forwards its caller's config",
   "../apps/server/scripts/record-codex-app-server-replay-fixture.ts":
     "covered by the replay recorder parser tests",
@@ -223,6 +265,8 @@ const EXEMPT: Readonly<Record<string, string>> = {
     "covered by the replay recorder parser tests",
   "./build-desktop-artifact.ts": "reads it only in the probe it runs in a child Node",
   "./mobile-native-client.ts": "reads it only in the code it runs with node -e",
+  "../.github/scripts/landing-turn.testkit.cjs":
+    "reads it only in the signal script it writes for a child Node",
   "./npm-launcher/t3.mjs": "passes its command line to the t3 executable, which checks it",
   "./profile-startup.mjs": "passes its command line to the dev runner, which checks it",
 };

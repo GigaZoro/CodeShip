@@ -1,11 +1,11 @@
 import { StrictMode } from "react";
 import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
-import { expect, it } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
 import { act, render } from "../../../test/render";
 import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
 import { PopoverCreateHandle } from "../ui/popover";
-import { ChatCanvasContext } from "./ChatCanvasContext";
+import { ChatCanvasContext, type DetailsCardMeasurement } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
 
@@ -20,8 +20,11 @@ const threadB: ScopedThreadRef = {
 const container = { width: 1200, height: 800 };
 const placement = { x: 908, y: 0, right: 12, width: 280, height: 400 } as const;
 
-function setup() {
-  useRightPanelStore.setState({ threadPanelVisibilityByThreadKey: {} });
+function setup({ columnOpen = true }: { columnOpen?: boolean } = {}) {
+  useRightPanelStore.setState({
+    threadPanelVisibilityByThreadKey: {},
+    threadPanelInlineOpen: columnOpen,
+  });
   const anchor = document.createElement("div");
   document.body.append(anchor);
   return {
@@ -32,26 +35,21 @@ function setup() {
 }
 
 const popoverOpen = (threadRef: ScopedThreadRef) =>
-  selectThreadPanelOpen(
-    useRightPanelStore.getState().threadPanelVisibilityByThreadKey,
-    threadRef,
-    "popover",
-  );
+  selectThreadPanelOpen(useRightPanelStore.getState(), threadRef, "popover", false);
 
 function Card({
   threadRef,
   inline,
   fixture,
   rows = 1,
-  automationRows = 0,
+  measureDetailsCard = () => {},
 }: {
   threadRef: ScopedThreadRef;
   inline: boolean;
   fixture: ReturnType<typeof setup>;
-  /** Rows of 100px shown at full density. Compact always takes 50px. */
+  /** Rows of 100px. */
   rows?: number;
-  /** Rows of 100px in an automations list shown at full density. */
-  automationRows?: number;
+  measureDetailsCard?: (measurement: DetailsCardMeasurement) => void;
 }) {
   return (
     // The web root renders in StrictMode, which re-runs ref callbacks on every mount.
@@ -63,7 +61,7 @@ function Card({
           layout: resolveChatCanvasLayout({ container, preview: null }),
           previewKey: null,
           registerTimeline: () => {},
-          measureDetailsCard: () => {},
+          measureDetailsCard,
           detailsCardTopInset: 0,
           preferredDetailsCard: placement,
           detailsCardPlacement: inline ? placement : null,
@@ -71,20 +69,11 @@ function Card({
       >
         <ThreadDetailsCard
           threadRef={threadRef}
+          isDraft={false}
           anchor={fixture.anchor}
           handle={fixture.handle}
-          contentKey={String(rows)}
         >
-          {(density) => (
-            <>
-              <p style={{ height: density === "full" ? rows * 100 : 50 }}>
-                Details for {threadRef.threadId}
-              </p>
-              {density === "full" && automationRows > 0 ? (
-                <section data-thread-automations-panel style={{ height: automationRows * 100 }} />
-              ) : null}
-            </>
-          )}
+          <p style={{ height: rows * 100 }}>Details for {threadRef.threadId}</p>
         </ThreadDetailsCard>
       </ChatCanvasContext>
     </StrictMode>
@@ -94,7 +83,7 @@ function Card({
 it("stays open once opened", async () => {
   using fixture = setup();
   await using _screen = await render(<Card threadRef={threadB} inline={false} fixture={fixture} />);
-  await act(() => useRightPanelStore.getState().setThreadPanelOpen(threadB, "popover", true));
+  await act(() => useRightPanelStore.getState().setThreadPanelPopoverOpen(threadB, true));
   await expect.element(page.getByText("Details for thread-b")).toBeVisible();
   expect(popoverOpen(threadB)).toBe(true);
 });
@@ -103,13 +92,12 @@ it("closes a popup left open when the card switches inline, and reopens from the
   using fixture = setup();
   await using screen = await render(<Card threadRef={threadB} inline={false} fixture={fixture} />);
   const setOpen = (open: boolean) =>
-    act(() => useRightPanelStore.getState().setThreadPanelOpen(threadB, "popover", open));
+    act(() => useRightPanelStore.getState().setThreadPanelPopoverOpen(threadB, open));
   await setOpen(true);
   await expect.element(page.getByText("Details for thread-b")).toBeVisible();
 
-  useRightPanelStore.getState().setThreadPanelOpen(threadB, "inline", false);
   await screen.rerender(<Card threadRef={threadB} inline fixture={fixture} />);
-  await expect.element(page.getByText("Details for thread-b")).not.toBeInTheDocument();
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
   await setOpen(false);
 
   await screen.rerender(<Card threadRef={threadB} inline={false} fixture={fixture} />);
@@ -121,22 +109,38 @@ it("closes a popup left open when the card switches inline, and reopens from the
 it("does not reopen the popover when the card returns from inline mode", async () => {
   using fixture = setup();
   await using screen = await render(<Card threadRef={threadB} inline={false} fixture={fixture} />);
-  await act(() => useRightPanelStore.getState().setThreadPanelOpen(threadB, "popover", true));
+  await act(() => useRightPanelStore.getState().setThreadPanelPopoverOpen(threadB, true));
   await expect.element(page.getByText("Details for thread-b")).toBeVisible();
 
-  useRightPanelStore.getState().setThreadPanelOpen(threadB, "inline", false);
   await screen.rerender(<Card threadRef={threadB} inline fixture={fixture} />);
-  await expect.element(page.getByText("Details for thread-b")).not.toBeInTheDocument();
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
 
   await screen.rerender(<Card threadRef={threadB} inline={false} fixture={fixture} />);
   await expect.element(page.getByText("Details for thread-b")).not.toBeInTheDocument();
   expect(popoverOpen(threadB)).toBe(false);
 });
 
+it("floats over the chat while the column is closed, keeps focus inside and closes on Escape", async () => {
+  using fixture = setup({ columnOpen: false });
+  await using _screen = await render(<Card threadRef={threadB} inline fixture={fixture} />);
+  await expect.element(page.getByText("Details for thread-b")).not.toBeInTheDocument();
+
+  await act(() => useRightPanelStore.getState().setThreadPanelPopoverOpen(threadB, true));
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog.getByText("Details for thread-b")).toBeVisible();
+  await userEvent.tab();
+  await userEvent.tab();
+  expect(dialog.element().contains(document.activeElement)).toBe(true);
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(dialog).not.toBeInTheDocument();
+  expect(popoverOpen(threadB)).toBe(false);
+});
+
 it("removes the leaving thread's popup on a thread switch", async () => {
   using fixture = setup();
   await using screen = await render(<Card threadRef={threadB} inline={false} fixture={fixture} />);
-  await act(() => useRightPanelStore.getState().setThreadPanelOpen(threadB, "popover", true));
+  await act(() => useRightPanelStore.getState().setThreadPanelPopoverOpen(threadB, true));
   await expect.element(page.getByText("Details for thread-b")).toBeVisible();
 
   await screen.rerender(<Card threadRef={threadA} inline={false} fixture={fixture} />);
@@ -148,7 +152,7 @@ it("reopens after a normal close", async () => {
   using fixture = setup();
   await using _screen = await render(<Card threadRef={threadB} inline={false} fixture={fixture} />);
   const setOpen = (open: boolean) =>
-    act(() => useRightPanelStore.getState().setThreadPanelOpen(threadB, "popover", open));
+    act(() => useRightPanelStore.getState().setThreadPanelPopoverOpen(threadB, open));
   await setOpen(true);
   await expect.element(page.getByText("Details for thread-b")).toBeVisible();
   await setOpen(false);
@@ -157,23 +161,41 @@ it("reopens after a normal close", async () => {
   await expect.element(page.getByText("Details for thread-b")).toBeVisible();
 });
 
-it("returns to full density when hidden items make the content fit", async () => {
+it("reports the card's height to the canvas each time its content grows, even past the column", async () => {
   using fixture = setup();
-  await using screen = await render(<Card threadRef={threadB} inline fixture={fixture} rows={6} />);
-  const card = page.getByRole("region", { name: "Thread details" });
-  await expect.element(card).toHaveAttribute("data-density", "compact");
-
-  await screen.rerender(<Card threadRef={threadB} inline fixture={fixture} rows={2} />);
-  await expect.element(card).toHaveAttribute("data-density", "full");
-});
-
-it("keeps full density when many automations make the content tall", async () => {
-  using fixture = setup();
-  await using _screen = await render(
-    <Card threadRef={threadB} inline fixture={fixture} rows={2} automationRows={6} />,
+  const reported: number[] = [];
+  const measureDetailsCard = (card: DetailsCardMeasurement) =>
+    reported.push(card.fullContentHeight);
+  await using screen = await render(
+    <Card
+      threadRef={threadB}
+      inline
+      fixture={fixture}
+      rows={2}
+      measureDetailsCard={measureDetailsCard}
+    />,
   );
-  await expect.element(page.getByText("Details for thread-b")).toBeVisible();
-  await expect
-    .element(page.getByRole("region", { name: "Thread details" }))
-    .toHaveAttribute("data-density", "full");
+  await vi.waitFor(() => expect(reported.at(-1)).toBeGreaterThanOrEqual(200));
+
+  await screen.rerender(
+    <Card
+      threadRef={threadB}
+      inline
+      fixture={fixture}
+      rows={6}
+      measureDetailsCard={measureDetailsCard}
+    />,
+  );
+  await vi.waitFor(() => expect(reported.at(-1)).toBeGreaterThanOrEqual(600));
+
+  await screen.rerender(
+    <Card
+      threadRef={threadB}
+      inline
+      fixture={fixture}
+      rows={8}
+      measureDetailsCard={measureDetailsCard}
+    />,
+  );
+  await vi.waitFor(() => expect(reported.at(-1)).toBeGreaterThanOrEqual(800));
 });

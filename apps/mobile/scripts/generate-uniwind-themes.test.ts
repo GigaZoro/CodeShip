@@ -12,6 +12,20 @@ import {
   getGeneratedUniwindThemeOutputs,
   renderUniwindThemesCSS,
 } from "./generate-uniwind-themes.mts";
+// pnpm links packages with relative symlinks. Windows resolves a relative link reached through a
+// junction from the junction's own folder, so junctioning the whole node_modules leaves every
+// package dangling. Junction each package to its real folder instead.
+function linkPackages(source: string, target: string) {
+  NodeFS.mkdirSync(target, { recursive: true });
+  for (const entry of NodeFS.readdirSync(source, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
+    const from = NodePath.join(source, entry.name);
+    const to = NodePath.join(target, entry.name);
+    if (entry.name.startsWith("@") && entry.isDirectory()) linkPackages(from, to);
+    else NodeFS.symlinkSync(NodeFS.realpathSync(from), to, "junction");
+  }
+}
+
 function withThemeSandbox(
   test: (
     mobile: string,
@@ -32,10 +46,9 @@ function withThemeSandbox(
       NodeFS.mkdirSync(NodePath.dirname(target), { recursive: true });
       NodeFS.copyFileSync(NodePath.join(root, path), target);
     }
-    NodeFS.symlinkSync(
+    linkPackages(
       NodePath.join(root, "apps/mobile/node_modules"),
       NodePath.join(sandbox, "apps/mobile/node_modules"),
-      "junction",
     );
     const mobile = NodePath.join(sandbox, "apps/mobile");
     const target = NodePath.join(sandbox, script);

@@ -107,6 +107,14 @@
       "types": "./src/guestShareOptions.ts",
       "default": "./src/guestShareOptions.ts"
     },
+    "./chat-origin": {
+      "types": "./src/chatOrigin.ts",
+      "default": "./src/chatOrigin.ts"
+    },
+    "./chat-nesting": {
+      "types": "./src/chatNesting.ts",
+      "default": "./src/chatNesting.ts"
+    },
     "./scheduled-task-pins": {
       "types": "./src/scheduledTaskPins.ts",
       "default": "./src/scheduledTaskPins.ts"
@@ -443,6 +451,10 @@
       "types": "./src/state/threadInbox.ts",
       "default": "./src/state/threadInbox.ts"
     },
+    "./state/thread-incidents": {
+      "types": "./src/state/threadIncidents.ts",
+      "default": "./src/state/threadIncidents.ts"
+    },
     "./state/thread-outbox": {
       "types": "./src/state/threadOutbox.ts",
       "default": "./src/state/threadOutbox.ts"
@@ -502,6 +514,10 @@
     "./state/thread-settled": {
       "types": "./src/state/threadSettled.ts",
       "default": "./src/state/threadSettled.ts"
+    },
+    "./state/running-children-dismissal": {
+      "types": "./src/state/runningChildrenDismissal.ts",
+      "default": "./src/state/runningChildrenDismissal.ts"
     },
     "./state/thread-search": {
       "types": "./src/state/threadSearch.ts",

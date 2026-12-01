@@ -231,7 +231,9 @@ compares against the closest merge base with any remote's `main`, so a fork whos
 upstream still compares against upstream, or with a ref you pass. Before any check it installs
 `pnpm-lock.yaml` with `--frozen-lockfile`, as CI does, so a branch rebased onto new dependencies
 is checked against them, and a `package.json` the lockfile does not match fails at once. Upstream CI still runs the full
-test suites and the jobs the summary lists, so a local pass does not promise a green CI run.
+test suites and the jobs the summary lists, so a local pass does not promise a green CI run. knip's
+passes and the license check are Vite+ tasks that, like typecheck, replay their last result while
+none of the files they read has changed, so a rebase over unrelated commits does not run them again.
 
 The steps run side by side, as many at once as the machine allows: one per two cores and per 6 GiB
 of available memory, with a typecheck per affected package and the test step's workers counted
@@ -245,17 +247,28 @@ change the limit (`1` runs the steps one by one). A step that runs past `--timeo
 more. A run whose checkout changed while it ran fails and lists the
 changed paths. One nobody edited was written inside the checkout by a check or a tool, which should
 write under the system temp folder or a gitignored folder instead. Test groups run concurrently within the test step's worker
-budget. Server groups run one at a time alongside other packages. If Vite+ interrupts an in-flight
+budget. Server groups run in up to four independent serial chains alongside other packages, with each
+running group isolated in its own short temp folder (under `/dev/shm` on Linux when writable,
+executable, and with at least 2 GiB free, under `/tmp` on POSIX when the system temp path is long,
+otherwise the system temp folder) that is removed when the group ends. If Vite+ interrupts an in-flight
 group after another group fails, the test step runs it again and reports failures across the full
-selection. Each run uses a private copy of the cache kept for its HEAD. When the test step ends,
-even after a timeout or interruption, it publishes passed groups if HEAD and runtime inputs still
-match. A change to either fails the test step. A force-killed run leaves its unpublished results in
-the private copy. A HEAD's cache is removed after three days without a run. Retries across worktrees
-and chats, each with its own install, reuse groups at the same commit with the same file modes
-and execute access, matching inputs, install state, tracked environment, user, umask, and host
-capabilities. A group's inputs are the checkout files its tests read, hashed when the group ends.
-The machine's programs, network interfaces and cgroups, Git state beyond the commit, the read and
-write permissions of checkout files, and files another process rewrites during the run are not
+selection. A run under the landing turn stops at its first failure instead, since it can no longer pass: the first step to end
+`FAIL` or `TIMEOUT` stops the others, which report `STOPPED`, and the first failing test group ends the test step. Each run uses a private copy of a cache that every commit with the same install shares;
+once that cache reaches 256 MiB, runs start a new one, and a cache is removed after three days
+without a run. When the test step ends, even after a timeout or interruption, it publishes passed
+groups if HEAD and runtime inputs still match. A change to either fails the test step. A
+force-killed run leaves its unpublished results in the private copy. Retries and rebases across
+worktrees and chats, each with its own install, reuse a group when the tree's file modes, link
+targets and gitlinks, execute access, the group's inputs, install state, tracked environment, user,
+umask, and host capabilities match, at any commit. A group's inputs are the checkout files its tests
+read, hashed when the group ends. A group in which a Git process opens, clones or fetches from this
+checkout, or names it or its Git directories in an argument or a `GIT_DIR`-style variable, as Git's
+trace2 events report, also keys on HEAD, so it reruns at every commit. Git run with `GIT_*`
+variables removed or replaced, Git given a relative path to the checkout from a folder outside it,
+or a test that reads `.git` itself escapes that and needs an uncached task. The machine's programs,
+network interfaces and cgroups, Git state beyond the commit (the index, refs, config and other
+branches, which a group that reads Git does not key on either), the read and write permissions of
+checkout files, and files another process rewrites during the run are not
 inputs, so a pass still replays after a program its tests run
 changes or goes away. A test whose coverage they decide, such as one that skips cases without a
 program or a cgroup it may join, or runs a program a variable names, or that writes a report another
@@ -278,7 +291,7 @@ load. Editing and restoring a file during a run, or changing an installed packag
 invalidate even an uncached verdict. A generated declaration that the checks themselves rewrite
 keeps the whole-run pass out of the cache, and fails a run that reused an earlier pass, because
 only its tests saw the new file. The test step's
-limit grows by two minutes per selected test file, because server test files run one at a time.
+limit grows by two minutes per selected test file, because each server chain runs its test files one at a time.
 
 The checks select their files from the tree a commit of the checkout would get under Git's own
 settings: tracked changes and untracked files that are not ignored. Each pass, a cached one
@@ -291,7 +304,7 @@ directory, so every worktree shares it. The tracked pre-push hook
 and no scratch files: the landing (below) runs the checks after its rebase, against that commit. Git runs these
 hooks itself because `core.hooksPath` is `.vite-hooks`: `machine-config.json` declares that, and
 `node ~/.agents/tools/machine-config.mjs check <checkout> --fix` applies it. A checkout with no
-install still runs the push gate. `prepare` does not run `vp config`: it would point `core.hooksPath` at its
+install still runs the push gate. Nothing runs `vp config`: it would point `core.hooksPath` at its
 generated `.vite-hooks/_` shims, which exist only after an install.
 
 While you iterate, run single checks:
@@ -318,6 +331,13 @@ CI runs the `apps/server` suite on Windows too, as eight duration-balanced `Test
 shards. To reproduce one locally on Windows, run `vp test run --shard N/8` from `apps/server`. In a
 fork, [windows-check-fork.yml](../../.github/workflows/windows-check-fork.yml) runs `check:changed`
 on Windows for every push to `main`, because the push gate runs it only on the machine that pushes.
+`check:changed` runs only the tests a change selects, so
+[windows-suite-fork.yml](../../.github/workflows/windows-suite-fork.yml) also runs every package's
+tests on Windows after each push to `main`, which catches a test that a landing left red there.
+After landing, the ship skill and the upstream sync run
+`node .github/scripts/windows-check.cjs <commit>`, which waits for that commit's windows-check-fork.yml
+run and exits 3 with its failures when it does not pass. Without a token GitHub shows no runs of a private fork, so
+there it exits 3 as `unreadable`.
 
 ### Unused code
 
@@ -333,19 +353,62 @@ unused exports in `apps/web/src/components/ui/*.tsx`, while still reporting an e
 Use `vp run knip --workspace apps/web` to audit one workspace, including exports,
 or `vp run knip:production --workspace apps/web` to find code kept alive only by tests.
 The full export audit still has findings and is not a repo-wide CI gate. Extend the
-export check's workspace selectors as more workspaces become clean. Review callers before
+export check's workspaces (`KNIP_EXPORT_WORKSPACES` in
+[cached-tests.ts](../../scripts/lib/cached-tests.ts)) as more workspaces become clean. Review callers before
 deleting code; production mode can also report development scripts and test fixtures.
 Runtime-discovered entrypoints and dependency exceptions belong in [knip.jsonc](../../knip.jsonc).
 
 ### Landing on main
 
-A pass of `check:changed` covers only the tree it checked, and main moves faster than a slow machine's check, so landers wait in a first-come, first-served queue on origin. `node .github/scripts/landing-turn.cjs land` takes its turn by claiming the lease at `refs/heads/landing-lease/main` on origin. One atomic push then moves main and deletes the lease, and origin refuses it unless the lease is still the commit this lander holds. Before the wait it rebases onto main and runs the checks, so a conflict or a failing check shows at once and holds no turn, and each run of the checks reads a private checkout of the commit to land (a detached worktree with its own `vp i --frozen-lockfile --offline`, about 16 s), so an edit to the lander's worktree meanwhile cannot reach them, and a turn lasts for the push alone unless main moved during the wait; then the lander rebases and checks again under the turn. A branch that was behind main starts again from the rebased tree, so the wait and the turn run the rebased copy of the script, which holds main's changes to it. A lander pushes the commit its checks passed for, stops if its checkout moved to another commit while it ran, and gives up on a fetch or push of main that does not finish within ten minutes awake; one the machine slept under runs again.
+A pass of `check:changed` covers only the tree it checked, and main moves faster than a slow machine's check, so landers wait in a first-come, first-served queue on origin.
+`node .github/scripts/landing-turn.cjs land` takes its turn by claiming the lease at `refs/heads/landing-lease/main` on origin.
+One atomic push then moves main and deletes the lease (and any candidate ref), and origin refuses it unless the lease is still the commit this lander holds.
+Before the wait it rebases onto main and runs the checks, so a conflict or a failing check shows at once and holds no turn, and each run of the checks reads a private checkout of the commit to land (a detached worktree from the clone's bounded warm pool in the user's cache folder—at most two, capped further by the machine's check budget `min(floor(cores / 2), floor(totalMem / 6 GiB))` and overridable with `T3_LANDING_WARM_CHECKOUTS`—reset to the commit but for its `node_modules`, so `vp i --frozen-lockfile --prefer-offline` and Vite+'s cached typechecks start warm; a slot left dirty by a killed holder or whose `vp i` fails is rebuilt cleanly).
+Pre-turn checks never create overflow checkouts: while every warm slot is busy they wait in a local first-come, first-served queue backed by OS-released SQLite locks (a lander gives its slot back once its local check passes, before it waits on the Windows check), and once a waiting lander takes a slot it re-checks its worktree and rebases onto fresh `origin/main` in place before checking if main moved while it waited.
+Only the turn holder (`turn !== null`, for `finalize` or an under-turn re-check) falls back to a transient overflow checkout when all warm slots are busy, stopping any active child tree before removing it after the run or on stop, so it never stalls behind pre-turn landers.
+Thus an edit to the lander's worktree meanwhile cannot reach the checks, and a turn lasts for the push alone unless main moved during the wait; then the lander rebases and checks again under the turn.
+When a holder must run `finalize`, an under-turn re-check, or await an in-flight speculative pre-check, it atomically publishes its candidate commit to `refs/heads/landing-lease/candidate` (and records `candidate` on the lease commit) and removes it on push, release, or lapsed-lease takeover; the first waiter in the queue speculatively rebases and pre-checks a private checkout against that candidate without touching its worktree or claiming under-turn priority, and if the holder lands that exact commit and the rebased tree matches, the waiter reuses the pass (still running `finalize` if configured), skips `underTurnCheck`, and pushes straight to `main`.
+A branch that was behind main starts again from the rebased tree, so the wait and the turn run the rebased copy of the script, which holds main's changes to it.
+A landing refuses to start while the volume of the clone's Git folder or of its warm checkouts has less than 10 GiB free, since running out halfway loses its status.
+A landing that stops after its rebase changed `pnpm-lock.yaml` runs the frozen install in the lander's worktree, so the formatter and hooks there match the gate's before the next fix is committed.
+A lander pushes the commit its checks passed for, stops if its checkout moved to another commit while it ran, and gives up on a fetch or push of main that does not finish within ten minutes awake; one the machine slept under runs again.
 
-The lander renews the lease every few minutes, so a lander that dies or sleeps frees main within ten minutes, and a turn ends three hours after its take. Before its push the lander renews the lease once more, and it stops a push that would outlast that lease. A push whose answer was lost counts as landed when main is at its commit or descends from it. A waiting lander treats a lease as given up once it has watched it unchanged for ten minutes awake, or, for a holder on another machine, once its clock says the lease was last renewed more than twenty minutes ago, so a waiter whose clock runs less than about 15 minutes ahead never takes a lease its holder still renews (10 minutes while the holder pushes). A holder on the waiter's own machine slept whenever the waiter did, so a sleep they share hands over no lease. Until every machine lands with this version, a waiter on an older one, which goes by the lease's expiry alone, can take a holder's lease when its clock runs more than about 5 minutes ahead; that holder then loses its turn and pushes nothing, so main stays intact. A lander also records the turn it takes in its clone's Git folder, so on Linux a waiter in a worktree of that clone takes over a lease whose lander has exited in the same kernel boot and PID namespace with no push to main in flight, without waiting for it to lapse. `node .github/scripts/landing-turn.cjs holder` prints the current lease and, when a worktree of this clone took it, the checkout and process that hold it.
+When a rebase stops only because main and the branch both appended migrations to `apps/server/src/persistence/Migrations.ts`, the lander renumbers the branch's new ones after main's last (files, imports, registry entries and their tests' `toMigrationInclusive`) and goes on; any other conflict still stops the landing.
 
-A call to origin that runs past its limit, and the checks of a lost turn, end with every process they started: on macOS and Linux each runs in a process group of its own, which also ends when the lander dies, and on Windows the shared tree walk ends it. The queue drops entries that stop refreshing, and a waiting lander gives up only once neither the queue nor the lease has moved for longer than a whole turn. Origin is public, so a lease and a queue entry name their machine by the first 12 hex digits of the SHA-256 of its host name; `node -e 'console.log(require("node:crypto").createHash("sha256").update(require("node:os").hostname()).digest("hex").slice(0,12))'` prints this machine's. `.vite-hooks/pre-push` refuses a push to `main` from anyone else, one that does not delete the lease in the same push, or one for a tree no pass covers (the hook cannot tell whether a push is atomic, so land only with `land`), and a `check:changed` run the lander starts under the turn takes free budget slots ahead of other runs. `vp run check:changed` for your own work needs none of this.
+The lander renews the lease every few minutes, so a lander that dies or sleeps frees main within ten minutes, and a turn ends three hours after its take.
+Before its push the lander renews the lease once more, and it stops a push that would outlast that lease.
+A push whose answer was lost counts as landed when main is at its commit or descends from it.
+A waiting lander treats a lease as given up once it has watched it unchanged for ten minutes awake, or, for a holder on another machine, once its clock says the lease was last renewed more than twenty minutes ago, so a waiter whose clock runs less than about 15 minutes ahead never takes a lease its holder still renews (10 minutes while the holder pushes).
+A holder on the waiter's own machine slept whenever the waiter did, so a sleep they share hands over no lease.
+Until every machine lands with this version, a waiter on an older one, which goes by the lease's expiry alone, can take a holder's lease when its clock runs more than about 5 minutes ahead; that holder then loses its turn and pushes nothing, so main stays intact.
+A lander also records the turn it takes in its clone's Git folder, so on Linux a waiter in a worktree of that clone takes over a lease whose lander has exited in the same kernel boot and PID namespace with no push to main in flight, without waiting for it to lapse.
+`node .github/scripts/landing-turn.cjs holder` prints the current lease and, when a worktree of this clone took it, the checkout and process that hold it.
 
-Waiting landers stagger their polls and reuse a lease commit's metadata until origin advertises a different commit. When a fallback lease release fails, the lander retries for up to ten minutes awake; if release still cannot be confirmed, the command prints any landed commit and exits nonzero.
+A call to origin that runs past its limit, and the checks of a lost turn, end with every process they started: on macOS and Linux each runs in a process group of its own, which also ends when the lander dies, and on Windows the shared tree walk ends it.
+The queue drops entries that stop refreshing, and a waiting lander gives up only once neither the queue nor the lease has moved for longer than a whole turn.
+Origin is public, so a lease and a queue entry name their machine by the first 12 hex digits of the SHA-256 of its host name; `node -e 'console.log(require("node:crypto").createHash("sha256").update(require("node:os").hostname()).digest("hex").slice(0,12))'` prints this machine's.
+`.vite-hooks/pre-push` refuses a push to `main` from anyone else, one that does not delete the lease in the same push, or one for a tree no pass covers (the hook cannot tell whether a push is atomic, so land only with `land`), and a `check:changed` run the lander starts under the turn has the machine's check budget to itself: from its first step until it ends, other runs start no new step, while steps they already run finish.
+`vp run check:changed` for your own work needs none of this.
+
+Every `land` run, failed ones included, appends one JSON line to `t3-landing/landings.jsonl` in the clone's common Git folder (`git rev-parse --git-common-dir`): its start time, branch, base and head commits, the head's tree (`tree`), final status (`conflict` for a rebase that stopped, `error` for another failure that throws), the stage it ended in (`before-wait`, `waiting`, `under-turn`, or `remote`, which tells where a check failed), whether the turn's release was confirmed (null when it took no turn), whether a speculative pre-check was reused (`speculativeReused`, present when speculation ran), whether landing ran on a remote host (`remote`, boolean only—never a host name or path), the `check:changed` steps that failed or timed out (`failedSteps`, `{ name, outcome }`, present when a check reported them), and its total and per-phase milliseconds (`rebase`, `localSlotWait` when a pre-turn lander waited for a local warm checkout slot, `checkSlotWait` when an inner `check:changed` run waited with zero slots held for another run's shared budget slots, `preWaitCheck`, `preWaitWindowsCheck`, `waitForTurn`, `leaseHold` from taking the turn until the work under it ends, `speculativeCheck`, `speculativeWindowsCheck`, `finalize`, `underTurnCheck`, `windowsCheck` (absent when a pre-wait or speculative Windows pass covered the landed tree), `push`, or `remoteProbe`, `stagingPush`, `remoteLand` for remote landings).
+A run that rebases before its wait and starts itself again writes one line.
+A full file of 1,000 lines moves to `landings.1.jsonl`, replacing the one before it, and a killed lander writes nothing.
+`node scripts/landing-metrics.ts` summarizes these records per day (see [Landing metrics](./release.md#landing-metrics)).
+These records also bound retries: once two `check-failed` lines for the same tree and base name a `FAIL` step, `land` refuses to run `check:changed` on that tree against that base again (`check-backoff`, naming the runs and their steps), because a third run of unchanged code almost always fails again and holds a check slot other landers wait for.
+The tree, not the commit, since each rebase onto the same main, remote landings' included, makes a new commit of the same code; a change to the code or a move of main gives a new tree.
+Runs that only timed out or failed outside the steps (an install) do not count.
+
+Waiting landers stagger their polls and reuse a lease commit's metadata until origin advertises a different commit.
+When a fallback lease release fails, the lander retries for up to ten minutes awake; if release still cannot be confirmed, the command prints any landed commit and exits nonzero.
+
+To offload a landing to another machine over SSH, pass `--remote <host[,host2,...]>` (or set `T3_LANDING_REMOTE_HOST` or `git config --local t3.landingRemoteHost <host[,host2,...]>`), optionally with `--remote-dir <path>` (or `T3_LANDING_REMOTE_DIR` or `git config --local t3.landingRemoteDir <path>`) when the remote checkout is not in a standard location (`~/CodeShip`, `~/code/CodeShip`, `~/dev/CodeShip`, `~/repos/CodeShip`, `~/src/CodeShip`, `~/projects/CodeShip`, or `~/Projects/CodeShip`); single-quote tilde paths locally (for example `--remote-dir '~/CodeShip'`) so the local shell does not expand `~` to the local home directory.
+Precedence is `--local` > `--remote` > `T3_LANDING_REMOTE_HOST` > `git config --get t3.landingRemoteHost` for hosts, and `--remote-dir` > `T3_LANDING_REMOTE_DIR` > `git config --get t3.landingRemoteDir` for the remote checkout path.
+Remote targets must be POSIX SSH hosts (Linux or macOS, not Windows PowerShell or `cmd.exe`), and any candidate matching the current machine (by hostname, short hostname, or loopback) is skipped automatically; if all candidates match the current machine, the lander logs that and lands locally without probing SSH.
+Pass `--local` to force local landing when `T3_LANDING_REMOTE_HOST` or `t3.landingRemoteHost` is set (`--local` cannot be combined with `--remote`).
+After running the same local worktree cleanliness checks first, the lander probes every remaining candidate host concurrently over batch-mode SSH, checks that its checkout matches this repository's `origin`, and picks the reachable host with the lowest normalized 1-minute load (`load1 / cpus`, preferring known load and preserving list order on ties).
+If no candidate host is reachable or ready, it logs why and falls back cleanly to local landing.
+Once a host is selected, it pushes `HEAD` to a unique staging ref under `refs/heads/landing-staging/`, runs `landing-turn.cjs land --local` (with `--finalize` forwarded and `T3_LANDING_REMOTE_HOST` / `T3_LANDING_REMOTE_DIR` cleared so remote git config can never recurse) in a temporary remote git worktree without touching the remote host's main checkout, always removes both the temporary worktree and the staging ref on `origin`, and syncs the local branch to the landed commit if the local worktree stayed clean and at the original commit.
+Once remote execution has started, a remote check failure, conflict, or mid-run SSH disconnect never falls back to local landing so two landers cannot race on the same change.
 
 ## Desktop artifacts
 
@@ -465,18 +528,19 @@ Add `--signed` after configuring the platform credentials in the
 
 - **Home.** The fork lives on GitHub (`GigaZoro/CodeShip`, remote `origin`); there is no Azure DevOps repository or `ado` remote. `gh` in a checkout defaults to upstream `pingdotgg/t3code`, so pass `-R GigaZoro/CodeShip` for the fork's runs and releases, and check `gh api repos/GigaZoro/CodeShip/actions/workflows` before relying on CI: `release-fork.yml` runs no tests, so `check:changed` is the only test gate.
 - **Follow-ups.** The fork's GitHub Issues are off. Implement a suggested fix; what cannot be finished goes in the private Azure DevOps project `CodeShip` through agent-config's `long-term-fix.mjs`, and is started at once.
-- **A worktree without setup.** With no `node_modules` and no `.t3/setup-*` marker, run `T3CODE_PROJECT_ROOT=<main checkout> node scripts/setup-worktree.ts` (about 15 seconds). Without the variable it throws and writes `.t3/setup-failed`.
+- **A worktree without setup.** With no `node_modules` and no `.t3/setup-*` marker, run `T3CODE_PROJECT_ROOT=<main checkout> node scripts/setup-worktree.ts` from the worktree. Setup needs the main checkout path before it can write its markers.
+- **Interrupted worktree setup.** If a retry reports a preserved `.t3/setup-stage`, it attempts to install dependencies in place and keeps the stage for inspection. Before moving a stage or a `setup-owner-<pid>` directory aside, verify the setup process and its child installers have stopped and preserve any files you need. If `.t3/setup-install-in-place` blocks a retry, verify the same processes have stopped, move the named marker aside, and rerun setup.
 - **A stale worktree.** A work order can name a commit newer than the worktree's base. Run `git fetch origin` and `git log --oneline HEAD..origin/main -- <files>` first, and rebase before designing.
 - **Branch names.** A worktree starts on `t3/<id>` and CodeShip renames it to `cs/<slug>`; read `git branch --show-current` before deleting. A hook blocks `git checkout -- <file>` and `git branch -d`; use `git branch --delete`, and set `--set-upstream-to=origin/main` first when the main checkout's HEAD lags and refuses a merged branch.
 - **zsh.** Brace a variable followed by `:` (`"${head}:refs/heads/main"`): `$head:refs` hits the `:r` modifier. `status` is read-only, so use `rc`.
-- **Landing on a busy main.** Each shipment prepends to `docs/release-notes.md`, so the landing's plain `git rebase` stops on that conflict when its base is older than main. Resolve with your entry above main's, `git add`, `GIT_EDITOR=true git rebase --continue`, and land again; re-date your heading when main has a later entry. The landing merges `agentContextBudget.json` itself (main + yours − base per key); after the same conflict in a manual rebase, do that sum and run `AgentContextBudget.test.ts`. A landing keeps a Mac from idle-sleeping, but closing the lid still sleeps it. Land through `t3_command_run` with `timeoutMinutes: 720`; a full check took about 14 minutes.
+- **Landing on a busy main.** The landing merges `agentContextBudget.json` itself (main + yours − base per key); after a conflict on it in a manual rebase, do that sum and run `AgentContextBudget.test.ts`. A landing keeps a Mac from idle-sleeping, but closing the lid still sleeps it. Land through `t3_command_run` with `timeoutMinutes: 720`; a full check took about 14 minutes.
 - **Seeding the dev database.** The live database is over the 500 MiB auto-seed limit, so `vp run dev` starts empty. `vp run migrate-dev-db --projects 30 --threads-per-project 3` took about 15 minutes on a 5 GB source: start it early. Otherwise add a scratch git repo with `node apps/server/src/bin.ts project add --base-dir ../../.t3 <path>` from `apps/server`.
 - **Dev server limits.** Provider homes sit under `<worktree>/.t3/userdata/providers/...`, so model-backed features fail with "Not logged in": run the prompt builder from a script with `claude -p --model claude-haiku-5-5` and insert results into the dev database. Before a test that starts chats, set `defaultModelSelection` to `{instanceId: "devReplay", model: "showcase"}` and disable every other provider instance in the dev `settings.json`. No-project threads fail inside a git checkout; copy `.t3/userdata` outside any repo and run `vp run dev --home-dir <folder>`. The default Browser panel profile carries so many localhost cookies that Vite answers 431: open with `profileId: "incognito"` and a token from `node apps/server/src/bin.ts pair --base-dir .t3`. Stop a `nohup` dev run by the owners of its two ports (`lsof -nP -iTCP:<port> -sTCP:LISTEN -t`) after checking their cwd; the wrapper's PID is not enough. Never print a secret file.
 - **Replay tests of the timeline.** Prompts sent with `t3 thread send` are Agent messages with no "Edit from here"; type the prompt in the composer to test that. For the "New since your last visit" divider, open the thread, leave, send another prompt, let it finish, reopen.
 - **A component capture without the Browser panel.** A temporary `*.browser.test.tsx` importing `~/index.css`, with mocked state hooks and `page.screenshot({ path })` inside the repo (`.t3/capture`), run with `vp test run --project browser <file>` from `apps/web`. Delete it afterwards.
 - **Preview guest drawing.** Fake-based host tests cannot show whether Chromium draws a preview guest. Run an Electron main script (`apps/desktop/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron <script.mjs> <DesktopBrowserHost.ts> <effect Effect.js>`) that imports the real host, and test both parkings: the Mac keeps an inactive webview visible offscreen, Windows and Linux use `visibility:hidden`.
 - **Mobile on the Mac.** Android emulators work (`device_list`, then `device_open` the AVD); iOS needs Xcode and an Apple ID sign-in, so say iOS was not checked. `vp run mobile:install android` needs `JAVA_HOME` and `ANDROID_HOME`; the Device panel needs `ffmpeg` with libx264 and `java` on the server's PATH. `open` fails with `DEVICE_IN_USE` while another thread holds the emulator: never close its session, retry with `--wait 120000` (larger values are refused). If the emulator is shut down under you (`SESSION_NOT_FOUND`), `device_open` again.
-- **The mark.** The Angleboat logo (`M14 3v6l-6 6l6 3v4l-12 -6zM18 3l12 13l-12 6v-4l6 -3l-6 -6zM3 25h26l-4 4h-18z` in a 32 grid) is duplicated in both `CodeShipMark.tsx` files, `assets/prod/logo.svg` and `apps/mobile/assets/widget/T3Mark.svg`, and `MARK_BOUNDS` in `scripts/export-android-icons.ts` must match it. After a change run `vp run icons:export`, `icons:export:android` and `icons:check`.
+- **The mark.** The Angleboat geometry lives only in `packages/shared/src/brandMark.ts` (one path per cut on a 32 grid). Both `CodeShipMark.tsx` files import it, and the exporters generate `assets/prod/logo.svg`, each `app-icon.icon/Assets/text.svg` and `apps/mobile/assets/widget/T3Mark.svg` from it, centring the mark by its computed bounds. Bench a change with `vp run icons:bench` ([Brand icons](./brand-icons.md)), then run `vp run icons:export`, `icons:export:android` and `icons:check`; `scripts/lib/brand-mark.test.ts` fails when a generated SVG is stale or the path is copied elsewhere.
 
 ## Diagnosing provider and machine failures
 

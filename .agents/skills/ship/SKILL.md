@@ -22,12 +22,13 @@ On a resumed handoff with a confirmed landing SHA, start at step 6. Use the reco
 
 - Read the diff. Stage paths by name, never `git add -A`.
 - Leave out plans, scratch files, screenshots, logs, `.env`, `.t3/`, and secrets. Move untracked files you cannot place out of the worktree, to your scratchpad, and name them in your report. The push gate accepts only the tree `check:changed` checked, and that tree includes untracked files.
-- Prepend a dated entry to `docs/release-notes.md` (`## YYYY-MM-DD — Title`, then user-facing bullets), even for docs or maintenance. See [Release notes](../../../docs/operations/release.md#release-notes-for-every-shipment).
+- Add a release note fragment, `docs/release-notes.d/<YYYY-MM-DD>-<slug>.md` (`## YYYY-MM-DD — Title`, then user-facing bullets), even for docs or maintenance. Leave `docs/release-notes.md` unchanged. See [Release notes](../../../docs/operations/release.md#release-notes-for-every-shipment).
 
 ## 3. Pre-check
 
 - For code changes, run the harness's pre-commit step (such as `/simplify`) first when it has one. Skip it when only docs or tests changed.
-- Fix what it finds before you commit. The check that counts runs in step 5.
+- Before you land, run `vp test run <files>` on the test files you touched and those beside the source files you changed, and `vp run typecheck` in each package you touched (`node --test <file>` for `.github/scripts/*.test.cjs`). `land` is not the first test run: its `check:changed` takes a check slot every other lander waits for.
+- Fix what they find before you commit. The check that counts runs in step 5.
 
 ## 4. Commit
 
@@ -43,17 +44,25 @@ Main grants its landing turn in arrival order, so a pass of `vp run check:change
 A branch behind main is rebased onto it first, and the landing then starts again from the rebased tree, so it waits with the rebased copy of the script, which holds main's changes to it. It runs `vp run check:changed` against main before the wait, in a private checkout of the commit so nothing in your worktree can reach it, like any other run, then takes the turn (a lease on `refs/heads/landing-lease/main` on origin, which it renews while it holds it), pushes `HEAD` to `main` as a fast-forward and gives the turn back in the same atomic push. When main moved during the wait, it rebases and runs the checks again under the turn first, where they get the next free check slot ahead of other runs. A pass records the tree it checked, uncommitted and untracked files included, so `land` refuses to start in a worktree with anything uncommitted or untracked. Main refuses a push from anyone who does not hold the turn, or for a tree no `check:changed` pass covers (`.vite-hooks/pre-push`), so never push to main any other way, never pass `--no-verify`, and never use `--force` or `--force-with-lease`.
 
 - A check that fails ends the landing with exit status 1, before it waits or with the turn released: fix the cause, commit, and land again.
+- `check-backoff`: `check:changed` already failed steps twice on this code, so `land` refuses to check it a third time and names each failed run and its steps. Reproduce the named steps with targeted runs, fix them and commit; changed code resets the count, a reworded commit or a rebase onto the same main does not.
 - A rebase that conflicts stops the landing, before it waits or with the turn released: resolve it, then land again.
 - `head-moved`: the checkout moved to another commit while the landing ran, so it pushed nothing: land again from the commit you mean to land. A landing owns its checkout until it ends, so nothing else switches, commits or edits there meanwhile.
 - `lost-turn`: the landing could not renew its lease in time, as when the machine slept, and another lander took it, so it pushed nothing: land again.
 - If a fallback lease release cannot be confirmed after retries, the command exits nonzero while still printing any landed commit (`releaseConfirmed: false`). Confirm that commit on `origin/main`; once confirmed, no retry is needed and the lease lapses within ten minutes.
 - A fetch or push of main that stops answering ends the landing after ten minutes, with the turn released. A push whose answer was lost counts as landed when main holds its commit. `git push failed, and whether it landed is unknown`: fetch main; if `git merge-base --is-ancestor HEAD origin/main` succeeds, it landed, otherwise land again.
 - Branch protection that refuses the push: stop and offer a PR instead.
+- Optional SSH remote offload: pass `--remote <host[,...]>`, set `T3_LANDING_REMOTE_HOST`, or configure `git config --local t3.landingRemoteHost <host>` (override with `--local`); self-host targets and unreachable remotes fall back to local landing automatically.
 - Confirm with `git fetch origin && git merge-base --is-ancestor HEAD origin/<default>`.
 
 ## 6. Verify the requested delivery
 
 Use the SHA printed by the landing turn, or the previously confirmed SHA when resuming. Reconcile the developer's original request with the results for that commit. A request to verify a release or installed package stays open until the published artifact and its requested behavior have been checked. Retain the checkout and verifier until the check finishes. Record the SHA, hosted run and artifact identifiers. Preserve any unique local inputs in a durable location before a long idle wait so the verifier can resume even if storage cleanup runs.
+
+Main's push also runs `check:changed` on Windows on GitHub ([windows-check-fork.yml](../../../.github/workflows/windows-check-fork.yml)), the only check a change landed from macOS or Linux gets there. Wait for it with `t3_command_run` (`timeoutMinutes: 420`; a large push can take a few hours):
+
+`node .github/scripts/windows-check.cjs <landed commit>`
+
+Exit status 3 means the commit is on main but that check did not pass or could not be read: read `status`, `reason`, `failures` and the run at `url`. Fix a failure in code or tests your change touched, commit, and land again. Name any other failure, or a run that never started or finished, as a follow-up in your report with its `url`.
 
 - If a hosted run is active, start an awaited check, such as `gh run watch <run-id> --repo <owner/repo> --exit-status` in `t3_command_run`. Its completion wakes this thread. Resume the requested verification on that wake, including after a timeout.
 - If an external dependency prevents verification and there is no running check to await, call `t3_thread_organize` with `{"action":"unsettle"}` on the current thread, even when it already appears active. Without this override it can settle during an idle wait. Use an existing retry for this delivery or register a one-time `schedule_task` with `bindToCurrentThread: true` at the next useful retry time. Copy the landed commit SHA or release tag from the handoff into the retry prompt. Identify what to verify in that installed artifact and where the verifier or evidence lives. Read the saved task before yielding. Check its prompt for that same SHA or tag, its owning thread ID, its enabled state and its next run time. Correct the saved task if any of these is missing. Recheck on wake and renew the active state and retry while the dependency is pending. A turn start clears the earlier active override.
@@ -70,4 +79,14 @@ Preserve the full delivery ref and verify that it contains the delivered tip. Ke
 
 ## 8. Report and settle
 
-Report the landed SHA and title, the requested checks and their observed results, and the disposition of any checkout or topic branch. When the full request is complete, settle this thread with `t3_thread_organize` using action `settle` and no `threadId`, if available. Honor an explicit request to close the thread.
+Report the landed SHA and title, the requested checks and their observed results, the Windows check's result, and the disposition of any checkout or topic branch. When the full request is complete, settle this thread with `t3_thread_organize` using action `settle` and no `threadId`, if available. Honor an explicit request to close the thread.
+
+## Stack: a Story's Tasks in one landing
+
+Grouped work, a Story with several Tasks, lands as one linear stack from one integrator chat, never through a shared feature branch. A feature branch adds lease and hook surface, loses the release worktree's ancestry when squashed, and saves no checks. `land` pushes the whole stack in one fast-forward (`landing-turn.land.test.cjs`, "a stack of three commits").
+
+- **One commit per Task.** Each Task's commit carries its own release note fragment and `AB#<id>` in its subject, so each Task's change and SHA stand alone.
+- **Children only commit.** A delegated child commits its Task on its own branch and never lands it. The integrator cherry-picks the children's commits in Predecessor order, so each builds on the Tasks it needs.
+- **Test between Tasks, check once.** After each cherry-pick, run the targeted tests for that Task (`vp test run <files>`). Run `vp run check:changed` and `land` (step 5) once, for the whole stack.
+- **Drop a Task that fails twice.** When a Task's commit fails its tests or checks a second time, drop it from the stack (`git rebase --onto <commit>^ <commit>`), and drop the Tasks that name it as their Predecessor with it. Set each dropped Task back to New with the failure: `node ~/.agents/tools/long-term-fix.mjs set <id> New --comment "<failure>"`. Land the rest.
+- **Close each Task with its landed SHA.** Once the stack is on main, close each landed Task with the SHA of its own commit there: `node ~/.agents/tools/long-term-fix.mjs set <id> Closed --comment "<sha on main> <checks>"`.

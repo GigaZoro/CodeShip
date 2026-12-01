@@ -2,13 +2,26 @@ name: Windows check (fork)
 
 # The pre-push gate runs check:changed only on the machine that pushes, so a
 # change landed from macOS or Linux would otherwise never run its tests on
-# Windows. This runs check:changed on Windows for every push to a fork's main,
-# against the commit main was at before the push. GitHub-hosted runners cost
+# Windows. `landing-turn.cjs land` dispatches this workflow for the rebased tree
+# before pushing to main; the push trigger stays as a backstop for pushes made
+# without the turn (for example, upstream syncs). GitHub-hosted runners cost
 # nothing for a public repository; ci.yml runs the server shards on Windows.
+# The lander waits for this run and gets its failures
+# (.github/scripts/windows-check.cjs), so its limits must fit the largest push.
 
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit SHA or ref to check before pushing to main"
+        required: true
+        type: string
+      base:
+        description: "Base commit SHA (origin/main) for check:changed"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -18,12 +31,14 @@ jobs:
     name: check:changed on Windows
     if: github.repository != 'pingdotgg/t3code'
     runs-on: windows-2025
-    # An upstream sync pushes hundreds of files at once.
-    timeout-minutes: 120
+    # An upstream sync selects every test file, and server tests run one at a
+    # time: about 3 hours here. 360 minutes is a hosted job's ceiling.
+    timeout-minutes: 360
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
           fetch-depth: 0
 
       # setup-vp's own cache restores a Linux-shaped store on Windows, which is
@@ -52,9 +67,15 @@ jobs:
       - name: Ensure Electron runtime is installed
         run: vp run --filter "@t3tools/desktop" ensure:electron
 
-      # check:changed installs Chromium itself when it runs web browser tests.
+      # check:changed installs Chromium itself when it runs web browser tests or the render budget.
       - name: Check the pushed commits
         env:
-          BEFORE: ${{ github.event.before }}
-          CHECK_CHANGED_TIMEOUT: "3600"
-        run: vp run check:changed $env:BEFORE
+          BEFORE: ${{ github.event_name == 'workflow_dispatch' && inputs.base || github.event.before }}
+          # Each step may use the job's time; a lower limit fails a large push
+          # that has no failing test.
+          CHECK_CHANGED_TIMEOUT: "20400"
+        run: |
+          if ($env:BEFORE -notmatch '^[0-9a-f]{40,64}$') {
+            throw "Invalid base commit SHA: $env:BEFORE"
+          }
+          vp run check:changed $env:BEFORE

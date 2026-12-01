@@ -18,6 +18,7 @@ import * as Result from "effect/Result";
 import { Fragment, useState, type ReactElement, type ReactNode } from "react";
 import {
   isProviderDriverKind,
+  resolveProviderInstanceAllowBackground,
   resolveProviderInstanceEnabled,
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
@@ -82,8 +83,7 @@ import { readCodexSignInMode } from "@t3tools/client-runtime/codex-sign-in";
 import {
   getProviderVersionAdvisoryPresentation,
   PROVIDER_STATUS_STYLES,
-  getProviderStatusKey,
-  getProviderSummary,
+  deriveProviderStatus,
   getProviderVersionLabel,
 } from "./providerStatus";
 
@@ -277,6 +277,16 @@ export function nextProviderEnvironmentWithFieldSecret(
   return secret === undefined
     ? others
     : [...others, { name: field.name, value: secret, sensitive: true }];
+}
+
+export function withProviderInstanceAllowBackground(
+  instance: ProviderInstanceConfig,
+  allowBackground: boolean,
+): ProviderInstanceConfig {
+  const { allowBackground: _omit, ...rest } = instance;
+  return allowBackground
+    ? (rest as ProviderInstanceConfig)
+    : ({ ...rest, allowBackground: false } as ProviderInstanceConfig);
 }
 
 function ProviderEnvironmentFieldRow(props: {
@@ -748,11 +758,11 @@ export function ProviderInstanceCard({
   const enabled = projectOverride?.effectiveEnabled ?? resolveProviderInstanceEnabled(instance);
   const effectiveProvider = liveProvider && { ...liveProvider, enabled };
   const compatibility = enabled ? liveProvider?.compatibilityAdvisory : undefined;
-  const statusKey = enabled ? getProviderStatusKey(effectiveProvider) : "disabled";
-  const statusStyle = PROVIDER_STATUS_STYLES[statusKey];
   const summary = enabled
-    ? getProviderSummary(effectiveProvider)
-    : { headline: t("Disabled"), detail: null };
+    ? deriveProviderStatus(effectiveProvider)
+    : { key: "disabled" as const, headline: t("Disabled"), detail: null };
+  const statusKey = summary.key;
+  const statusStyle = PROVIDER_STATUS_STYLES[statusKey];
   const authEmail = liveProvider?.auth.email?.trim();
   const isAuthenticated = enabled && liveProvider?.auth.status === "authenticated";
   const authLabel =
@@ -840,6 +850,11 @@ export function ProviderInstanceCard({
         ? ({ ...rest, displayName: trimmed } as ProviderInstanceConfig)
         : (rest as ProviderInstanceConfig),
     );
+  };
+
+  const allowBackground = resolveProviderInstanceAllowBackground(instance);
+  const updateAllowBackground = (value: boolean) => {
+    onUpdate(withProviderInstanceAllowBackground(instance, value));
   };
 
   const updateEnabled = (value: boolean) => {
@@ -1167,6 +1182,11 @@ export function ProviderInstanceCard({
                   {sharedFrom === null ? t("Shared") : t("From {machine}", { machine: sharedFrom })}
                 </Badge>
               )}
+              {allowBackground ? null : (
+                <Badge variant="outline" size="sm">
+                  {t("Interactive only")}
+                </Badge>
+              )}
               {versionLabel ? (
                 <code className="max-w-24 shrink-0 truncate text-xs text-muted-foreground">
                   {versionLabel}
@@ -1350,6 +1370,20 @@ export function ProviderInstanceCard({
                 spellCheck={false}
               />
             </div>
+          }
+        />
+        <SettingsRow
+          title={t("Allow background runs")}
+          description={t(
+            "When off, scheduled tasks, Auto background runs, delegated subtasks, and failover never use this account, keeping its quota reserved for interactive chats.",
+          )}
+          control={
+            <Switch
+              checked={allowBackground}
+              disabled={readOnly}
+              onCheckedChange={(checked) => updateAllowBackground(Boolean(checked))}
+              aria-label={t("Allow background runs for {name}", { name: displayName })}
+            />
           }
         />
         {instance.driver === "codex" ? (

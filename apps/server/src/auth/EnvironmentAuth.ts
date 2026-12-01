@@ -12,18 +12,20 @@ import {
   type AuthMcpClientAccess,
   type AuthPairingLink,
   type AuthPairingCredentialResult,
-  type AuthSessionId,
   type AuthSessionState,
   authScopeResponse,
   type ServerAuthDescriptor,
   type ServerAuthSessionMethod,
   type AuthWebSocketTicketResult,
   type AuthWebSocketTicketUse,
+  mcpClientScopes,
+} from "@t3tools/contracts/auth";
+import {
+  type AuthSessionId,
   DpopFailureReason,
   type EnvironmentId,
   type DpopFailureReason as DpopFailureReasonType,
-  mcpClientScopes,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
 import * as Context from "effect/Context";
@@ -548,10 +550,12 @@ export class EnvironmentAuth extends Context.Service<
     readonly authenticateMcpClient: (
       request: HttpServerRequest.HttpServerRequest,
     ) => Effect.Effect<McpClientSession, ServerAuthCredentialError | ServerAuthInternalError>;
-    readonly renewMcpClientSession: (
-      token: string,
-    ) => Effect.Effect<
-      SessionStore.IssuedSession & { readonly access: AuthMcpClientAccess },
+    readonly renewMcpClientSession: (token: string) => Effect.Effect<
+      SessionStore.IssuedSession & {
+        readonly access: AuthMcpClientAccess;
+        /** The environment the renewed link signs in from, when it declared one. */
+        readonly peerEnvironmentId?: EnvironmentId;
+      },
       ServerAuthCredentialError | ServerAuthInternalError
     >;
     readonly issueMcpClientSession: (input: {
@@ -1366,6 +1370,9 @@ export const make = Effect.gen(function* () {
       access: session.scopes.includes(AuthOrchestrationOperateScope)
         ? (session.runtimeModeCeiling ?? "approval-required")
         : "read-only",
+      ...(session.peerEnvironmentId === undefined
+        ? {}
+        : { peerEnvironmentId: session.peerEnvironmentId }),
     };
   });
 

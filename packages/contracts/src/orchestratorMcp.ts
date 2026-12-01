@@ -1,3 +1,4 @@
+import * as Struct from "effect/Struct";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
@@ -5,12 +6,14 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import { AuthMcpClientAccess } from "./auth.ts";
 import { DelegatedTaskRole } from "./delegatedTaskRole.ts";
 import {
+  clampedPositiveInt,
   ContextTransferId,
   EnvironmentId,
   IsoDateTime,
   MessageId,
   NodeId,
   NonNegativeInt,
+  OrchestratorMcpEnvironmentTarget,
   PositiveInt,
   ProjectId,
   RunId,
@@ -21,6 +24,8 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import { ServerProviderApiCredit } from "./provider.ts";
+import { RepoCapExemption, ThreadIntent } from "./repoCap.ts";
 import {
   RUN_CONDITION_FAILING_STREAK,
   ScheduledTaskChangedBy,
@@ -28,7 +33,6 @@ import {
   ScheduledTaskGroupLabel,
   ScheduledTaskFailingCheck,
   ScheduledTaskNoWorkSkip,
-  ScheduledTaskPlacement,
   ScheduledTaskPromptFile,
   ScheduledTaskPromptFilePath,
   ScheduledTaskRecentRunCounts,
@@ -43,6 +47,7 @@ import {
   ScheduledTaskSharedDeletion,
   ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
+import { ScheduledTaskPlacement } from "./settingsPrimitives.ts";
 import { ProviderInteractionMode, ProviderRequestKind, RuntimeMode } from "./providerPolicy.ts";
 import {
   ProviderCreditGrant,
@@ -61,13 +66,22 @@ import { ThreadTitleRegeneration } from "./threadTitle.ts";
 import {
   DelegatedReviewNewPartReason,
   OrchestrationV2Actor,
+  AutoRouteDecision,
   OrchestrationV2CreationSource,
+  OrchestrationV2LaunchedFrom,
+  ThreadSettledReason,
   OrchestrationV2RunStatus,
   OrchestrationV2TaskCommand,
   OrchestrationV2TurnItemStatus,
   ReviewAssignmentHandle,
 } from "./orchestrationV2.ts";
-import { CanonicalModelSelection, ModelSelection } from "./modelSelection.ts";
+import { ProviderWorkflowParticipation } from "./providerWorkflow.ts";
+import {
+  AutoRoutingConstraints,
+  AutoRoutingDegradationReason,
+  CanonicalModelSelection,
+  ModelSelection,
+} from "./modelSelection.ts";
 import { SharedSettingVersion } from "./sharedSettings.ts";
 import { ProviderOptionSelection, ProviderOptionSelectionValue } from "./model.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
@@ -158,7 +172,7 @@ export const OrchestratorMcpTarget = Schema.Struct({
     EnvironmentId.pipe(
       Schema.annotateEncoded({
         description:
-          "Linked environment to run in. Provider and model default to yours; others come from `orchestrator_capabilities` with this `environmentId`.",
+          "Linked environment to run in. Its delegated-role setting applies when no provider or model is named. Use `orchestrator_capabilities` with this `environmentId` for its catalog.",
       }),
     ),
   ),
@@ -184,7 +198,7 @@ export type OrchestratorMcpInteractionMode = typeof OrchestratorMcpInteractionMo
 
 const OrchestratorMcpAuto = Schema.Boolean.annotate({
   description:
-    "true: Auto mode, on the model and account Settings pick. Not with `target`. Omit to inherit.",
+    "Omit to inherit. true uses destination Auto. Use target for a specific provider or model.",
 });
 
 export const OrchestratorMcpTaskRole = DelegatedTaskRole;
@@ -261,6 +275,46 @@ export const ReviewMaterialReceipt = Schema.Struct({
 });
 export type ReviewMaterialReceipt = typeof ReviewMaterialReceipt.Type;
 
+const REVIEW_ASSIGNMENT_MAX_MATERIAL = 256;
+
+export const OrchestratorMcpReviewAssignmentInput = Schema.Struct({
+  action: Schema.Literals(["register", "revoke"]),
+  handle: Schema.optional(ReviewAssignmentHandle).annotate({
+    description: "Revoke only: the handle `register` returned.",
+  }),
+  material: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        side: ReviewMaterialRead.fields.side,
+        path: ReviewMaterialRead.fields.path,
+        file: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
+      }),
+    ).check(Schema.isMinLength(1), Schema.isMaxLength(REVIEW_ASSIGNMENT_MAX_MATERIAL)),
+  ).annotate({
+    description:
+      "Register only. `file`: absolute path of a UTF-8 file, read once now. The reviewer reads it as `{handle, side, path}`.",
+  }),
+});
+export type OrchestratorMcpReviewAssignmentInput = typeof OrchestratorMcpReviewAssignmentInput.Type;
+
+export const OrchestratorMcpReviewAssignmentResult = Schema.Struct({
+  handle: ReviewAssignmentHandle,
+  /** What register snapshotted, to match against the receipts on `task_status`. */
+  material: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        side: ReviewMaterialRead.fields.side,
+        path: ReviewMaterialRead.fields.path,
+        byteLength: NonNegativeInt,
+        sha256: Schema.String,
+      }),
+    ),
+  ),
+  revoked: Schema.optional(Schema.Boolean),
+});
+export type OrchestratorMcpReviewAssignmentResult =
+  typeof OrchestratorMcpReviewAssignmentResult.Type;
+
 export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   task: OrchestratorMcpPrompt,
   target: Schema.optional(OrchestratorMcpTarget),
@@ -271,11 +325,19 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     description:
       "Role 'review' only. One line on how the change was re-planned or split since its last review. Starts round 1 of a new part. Required after 3 review rounds in this chat.",
   }),
+  workflowParticipation: Schema.optional(ProviderWorkflowParticipation).annotate({
+    description:
+      "First task declares participant and rounds. Later tasks use participant and declaredBy (first task ID). Targets are ordered fallbacks. Exclude the parent's own work.",
+  }),
   auto: Schema.optional(OrchestratorMcpAuto),
+  routing: Schema.optional(AutoRoutingConstraints).annotate({
+    description:
+      "Auto routing constraints (`capabilityTier`, `minTier`, `excludeVendorFamily`) when `auto: true` or inheriting Auto; ignored for explicit `target` pins.",
+  }),
   isolation: Schema.optional(
     Schema.Union([Schema.Literals(["shared", "worktree"]), AssignmentIsolation]).annotate({
       description:
-        "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out. With `target.projectId` of another local project, or of another repository in a linked environment: a worktree of that repository from its default branch. Assignment isolation requires a provider that can verify all inputs before inference.",
+        "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out. With `target.projectId` of another local project, or of another repository in a linked environment: a worktree of that repository from its default branch. Assignment isolation requires a provider that can verify all inputs before inference; `t3_review_assignment` registers its handle.",
     }),
   ),
   mode: Schema.optional(
@@ -295,6 +357,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     }),
   ),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+  capExemption: Schema.optional(RepoCapExemption),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
 
@@ -303,7 +366,42 @@ export const ORCHESTRATOR_MCP_RUNNING_TASK_NEXT =
   "Completion wakes this thread, so end your turn. Do not wait on it or poll it.";
 const OrchestratorMcpRunningTaskNext = Schema.Literal(ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
 
+const autoRouteEvidenceFields = [
+  "version",
+  "driver",
+  "reason",
+  "alternative",
+  "decidedAt",
+  "observedAt",
+  "resetsAt",
+  "inventory",
+  "effort",
+  "poolScope",
+  "poolMinutes",
+  "onCredits",
+  "protectedTurns",
+  "comparisonUnavailable",
+  "role",
+] as const;
+const OrchestratorMcpAutoRoute = Schema.Struct({
+  ...Struct.pick(AutoRouteDecision.fields, autoRouteEvidenceFields),
+  model: Schema.String,
+});
+
+/** Only publish dispatch evidence. The stored receipt also contains account identifiers and private model options. */
+export function mcpAutoRouteEvidence(decision: AutoRouteDecision | undefined) {
+  return decision
+    ? {
+        autoRoute: {
+          ...Struct.pick(decision, autoRouteEvidenceFields),
+          model: decision.selection.model,
+        },
+      }
+    : {};
+}
+
 export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
+  autoRoute: Schema.optional(OrchestratorMcpAutoRoute),
   taskId: NodeId,
   /** Null for a task that runs in a linked environment; see `remoteChild`. */
   childThreadId: Schema.NullOr(ThreadId),
@@ -326,6 +424,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   model: Schema.NullOr(Schema.String),
   options: Schema.optional(Schema.Array(ProviderOptionSelection)),
+  degradedReason: Schema.optional(AutoRoutingDegradationReason),
   summary: Schema.NullOr(Schema.String),
   resultContextTransferId: Schema.NullOr(ContextTransferId),
   hasPendingQuestion: Schema.Boolean.annotate({
@@ -432,6 +531,11 @@ export const OrchestratorMcpRunCommandResult = Schema.Struct({
 });
 export type OrchestratorMcpRunCommandResult = typeof OrchestratorMcpRunCommandResult.Type;
 
+export const OrchestratorMcpThreadIntent = ThreadIntent.annotate({
+  description:
+    "Default implementation. Any other intent holds no repository slot, so it is not refused at the repo cap, and cannot land or run check:changed.",
+});
+
 export const OrchestratorMcpCreateThreadRequest = Schema.Struct({
   prompt: Schema.optional(OrchestratorMcpPrompt),
   title: Schema.optional(OrchestratorMcpTitle),
@@ -439,6 +543,7 @@ export const OrchestratorMcpCreateThreadRequest = Schema.Struct({
   auto: Schema.optional(OrchestratorMcpAuto),
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+  intent: Schema.optional(OrchestratorMcpThreadIntent),
 });
 export type OrchestratorMcpCreateThreadRequest = typeof OrchestratorMcpCreateThreadRequest.Type;
 
@@ -448,6 +553,7 @@ export const OrchestratorMcpCreateThreadsInput = Schema.Struct({
     Schema.isMaxLength(20),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  capExemption: Schema.optional(RepoCapExemption),
 });
 export type OrchestratorMcpCreateThreadsInput = typeof OrchestratorMcpCreateThreadsInput.Type;
 
@@ -492,13 +598,6 @@ const OrchestratorMcpProjectTarget = Schema.optional(
   ),
 );
 
-/**
- * A linked environment to act in; the call is forwarded there, under the link's access and the
- * caller's own modes. No description: over forty tools take it, and the orchestration
- * instructions every provider with T3 tools gets explain it once.
- */
-export const OrchestratorMcpEnvironmentTarget = Schema.optional(EnvironmentId);
-
 export const OrchestratorMcpThreadListInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   projectId: OrchestratorMcpProjectTarget,
@@ -534,6 +633,8 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   model: Schema.String,
   updatedAt: IsoDateTime,
   parentThreadId: Schema.NullOr(ThreadId),
+  /** The chat whose agent launched this one, only when one did. */
+  launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   /** The sidebar folder, only when the thread is in one. */
   folder: Schema.optional(Schema.String),
   /** With `allProjects` or `fields: "full"`. */
@@ -551,6 +652,7 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   queueHeld: Schema.optional(Schema.Boolean),
   settled: Schema.optional(Schema.Boolean),
   settledAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
   snoozed: Schema.optional(Schema.Boolean),
   snoozedUntil: Schema.optional(Schema.NullOr(IsoDateTime)),
   relationshipToParent: Schema.optional(Schema.NullOr(Schema.Literals(["fork", "subagent"]))),
@@ -568,20 +670,6 @@ export const OrchestratorMcpThreadListResult = Schema.Struct({
   total: NonNegativeInt,
 });
 export type OrchestratorMcpThreadListResult = typeof OrchestratorMcpThreadListResult.Type;
-
-// Codex hides `minimum` and `maximum` from the model, so a value above the maximum clamps on
-// decode instead of failing the call; pagination returns the rest. Values below 1 still fail:
-// 0 asks for nothing, and answering it with one item would be a different request.
-export const clampedPositiveInt = (maximum: number) =>
-  PositiveInt.pipe(
-    Schema.decodeTo(
-      PositiveInt.check(Schema.isLessThanOrEqualTo(maximum)),
-      SchemaTransformation.transform({
-        decode: (value) => Math.min(value, maximum),
-        encode: (value) => value,
-      }),
-    ),
-  );
 
 export const OrchestratorMcpThreadReadInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
@@ -623,12 +711,16 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   worktreePath: Schema.NullOr(Schema.String),
   parentThreadId: Schema.NullOr(ThreadId),
   relationshipToParent: Schema.NullOr(Schema.Literals(["fork", "subagent"])),
+  /** The chat whose agent launched this one, only when one did. */
+  launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   runCount: NonNegativeInt,
   itemCount: NonNegativeInt,
   pendingRequestCount: NonNegativeInt,
   archived: Schema.Boolean,
   settled: Schema.Boolean,
   settledAt: Schema.NullOr(IsoDateTime),
+  /** Why it settled; null while active or when settled before reasons were recorded. Optional so older linked environments' replies decode. */
+  settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
   snoozed: Schema.Boolean,
   snoozedUntil: Schema.NullOr(IsoDateTime),
   createdAt: IsoDateTime,
@@ -637,6 +729,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
 export type OrchestratorMcpThreadDetail = typeof OrchestratorMcpThreadDetail.Type;
 
 export const OrchestratorMcpThreadRun = Schema.Struct({
+  autoRoute: Schema.optional(OrchestratorMcpAutoRoute),
   runId: RunId,
   ordinal: PositiveInt,
   status: OrchestrationV2RunStatus,
@@ -784,11 +877,64 @@ export const OrchestratorMcpUsageMeter = Schema.Struct({
   model: Schema.NullOr(Schema.String),
   scope: Schema.optional(ServerProviderUsageScope),
   observedAt: Schema.optional(IsoDateTime),
+  /** Current headroom, or null when the reading is stale or its window reset. */
+  remainingPercent: Schema.optional(Schema.NullOr(Schema.Number)),
+  timeToResetMs: Schema.optional(Schema.NullOr(Schema.Number)),
   usedPercent: Schema.Number,
   windowMinutes: Schema.NullOr(Schema.Number),
   resetsAt: Schema.NullOr(Schema.String),
+  /** A rate limit the reset rule counts; false for a spending cap, such as a monthly credit or spend limit. */
+  rateLimit: Schema.Boolean,
 });
 export type OrchestratorMcpUsageMeter = typeof OrchestratorMcpUsageMeter.Type;
+
+export const OrchestratorMcpResetRunReason = Schema.Literals(["plan-available", "usage-allowed"]);
+export type OrchestratorMcpResetRunReason = typeof OrchestratorMcpResetRunReason.Type;
+
+export const OrchestratorMcpResetWaitReason = Schema.Literals([
+  "unmeasured",
+  "unknown-plan-reset",
+  "stale-reading",
+  "plan-resets-soon",
+  "no-reset",
+]);
+export type OrchestratorMcpResetWaitReason = typeof OrchestratorMcpResetWaitReason.Type;
+
+/** `reset-too-far`: the plan reset was past the wait. `reset-expiring`: the reset would lapse unused. */
+export const OrchestratorMcpResetClaimReason = Schema.Literals(["reset-too-far", "reset-expiring"]);
+export type OrchestratorMcpResetClaimReason = typeof OrchestratorMcpResetClaimReason.Type;
+
+const OrchestratorMcpResetDecisionLimit = {
+  /** Null for the account's own limits, always the first entry; else the model a scoped meter limits. */
+  model: Schema.NullOr(Schema.String),
+};
+
+/** What the reset rule calls for on one of an account's limits. */
+export const OrchestratorMcpResetDecision = Schema.Union([
+  Schema.Struct({
+    ...OrchestratorMcpResetDecisionLimit,
+    action: Schema.Literal("run"),
+    reason: OrchestratorMcpResetRunReason,
+    until: Schema.Null,
+  }),
+  Schema.Struct({
+    ...OrchestratorMcpResetDecisionLimit,
+    action: Schema.Literal("wait"),
+    reason: OrchestratorMcpResetWaitReason,
+    /** The plan reset the limit waits for; null when it is unknown. */
+    until: Schema.NullOr(Schema.String),
+  }),
+  Schema.Struct({
+    ...OrchestratorMcpResetDecisionLimit,
+    action: Schema.Literal("claim"),
+    reason: OrchestratorMcpResetClaimReason,
+    /** The plan reset the claim clears. */
+    until: Schema.String,
+    /** The reset the claim spends. */
+    kind: ServerProviderResetKind,
+  }),
+]);
+export type OrchestratorMcpResetDecision = typeof OrchestratorMcpResetDecision.Type;
 
 export const OrchestratorMcpBankedReset = Schema.Struct({
   status: Schema.NullOr(Schema.String),
@@ -833,12 +979,13 @@ export const OrchestratorMcpLastRedemption = Schema.Struct({
   at: Schema.String,
   outcome: OrchestratorMcpRedemptionOutcome,
   kind: ServerProviderResetKind,
-  /** `reset-too-far`: the plan reset was past the wait. `reset-expiring`: the reset would lapse unused. */
-  reason: Schema.Literals(["reset-too-far", "reset-expiring"]),
+  reason: OrchestratorMcpResetClaimReason,
 });
 export type OrchestratorMcpLastRedemption = typeof OrchestratorMcpLastRedemption.Type;
 
 export const OrchestratorMcpProviderUsage = Schema.Struct({
+  billingKind: Schema.optional(Schema.Literals(["plan", "payPerUse"])),
+  payPerUse: Schema.optional(ServerProviderApiCredit),
   /** The same on every machine for one provider account; never the account id itself. */
   accountKey: Schema.NullOr(Schema.String),
   plan: Schema.NullOr(Schema.String),
@@ -871,6 +1018,12 @@ export const OrchestratorMcpProviderUsage = Schema.Struct({
    * and it is not spending prepaid credits the user turned on.
    */
   usageAllowed: Schema.Boolean,
+  /**
+   * The reset rule's decision for each limit on this reading, now and with `maxWaitHours`: the
+   * account's own, then each model-scoped meter at 100%. The server claims the first claim only
+   * while `redeemUsageResets` is on, and only for a signed-in account with an `accountKey`.
+   */
+  resetDecisions: Schema.Array(OrchestratorMcpResetDecision),
   /** The last banked reset this server claimed for the account; null when it has claimed none. */
   lastRedemption: Schema.NullOr(OrchestratorMcpLastRedemption),
 });
@@ -961,6 +1114,38 @@ export const OrchestratorMcpEnvironmentLinksResult = Schema.Struct({
 export type OrchestratorMcpEnvironmentLinksResult =
   typeof OrchestratorMcpEnvironmentLinksResult.Type;
 
+export const OrchestratorMcpMachineCapacity = Schema.Struct({
+  loadAverage1m: Schema.Finite,
+  cpuCores: NonNegativeInt,
+  loadPerCore: Schema.Finite,
+  activeThreads: NonNegativeInt,
+  activeLandingCommands: NonNegativeInt,
+  checkSlots: NonNegativeInt,
+  freeCheckSlots: NonNegativeInt,
+  availableMemoryBytes: Schema.NullOr(Schema.Finite),
+  totalMemoryBytes: Schema.NullOr(Schema.Finite),
+  memoryShort: Schema.Boolean,
+  activeImplementationThreadsByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
+  /** The implementation cap this machine applies per repository key, alias keys included. */
+  repoImplementationCapByRepo: Schema.optional(Schema.Record(Schema.String, PositiveInt)),
+  /** This machine's latest tuned-cap decision per repository key, so linked machines catch up to it. */
+  repoCapDecisionByRepo: Schema.optional(
+    Schema.Record(Schema.String, Schema.Struct({ cap: PositiveInt, decidedDate: Schema.String })),
+  ),
+  /** Yesterday's (UTC) local landing-turn wait per repository key, for the fleet's cap tuning. */
+  landingWaitForTurnByRepo: Schema.optional(
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        date: Schema.String,
+        count: NonNegativeInt,
+        p50Ms: Schema.NullOr(Schema.Finite),
+      }),
+    ),
+  ),
+});
+export type OrchestratorMcpMachineCapacity = typeof OrchestratorMcpMachineCapacity.Type;
+
 export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
   parentThreadId: Schema.NullOr(ThreadId),
   inheritedProviderInstanceId: Schema.NullOr(ProviderInstanceId),
@@ -973,6 +1158,7 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
   maxWaitHours: Schema.optional(Schema.Number),
   /** With `usage`: whether this server claims banked resets by itself. */
   redeemUsageResets: Schema.optional(Schema.Boolean),
+  capacity: Schema.optional(OrchestratorMcpMachineCapacity),
   features: Schema.Struct({
     appOwnedSubagents: Schema.Boolean,
     asyncPolling: Schema.Boolean,
@@ -1007,6 +1193,10 @@ const scheduledTaskMachineOrderField = {
         "With oneMachine: the order the project's machines try all its one-machine tasks in, first first. This machine's id and t3_environment_links ids. Replaces it; omit to keep it.",
     },
   ),
+  machineWitness: Schema.optional(Schema.NullOr(EnvironmentId)).annotate({
+    description:
+      "With oneMachine: an always-on machine in the machine order whose claim vote counts twice and breaks ties, so with up to three machines the project's one-machine tasks run while the others are off, also tasks that exclude it. Refused until every machine in the order runs a version with it. Null clears it; omit to keep it.",
+  }),
 };
 
 const scheduledTaskModelFields = {
@@ -1015,8 +1205,7 @@ const scheduledTaskModelFields = {
       "Ordered alternatives for new-thread runs whose primary provider is out of usage. Omit to keep the saved list; [] clears it.",
   }),
   modelSelection: Schema.optional(CanonicalModelSelection).annotate({
-    description:
-      "Own model for new-thread runs; autoAccount:true selects Auto. Not for a bound task.",
+    description: "New threads only. quotaAwareAuto:true uses destination Auto.",
   }),
   followsDefaultModel: Schema.optional(Schema.Boolean).annotate({
     description:
@@ -1087,6 +1276,11 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   }),
   delegateProviders: Schema.optional(OrchestratorMcpDelegateProviders),
   maxLiveRuns: Schema.optional(OrchestratorMcpMaxLiveRuns),
+  capExemption: Schema.optional(Schema.NullOr(RepoCapExemption)),
+  routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)).annotate({
+    description:
+      "Auto routing constraints (`capabilityTier`, `minTier`, `excludeVendorFamily`) when running in Auto mode; ignored for explicit non-Auto model pins. Null clears; omit to keep.",
+  }),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });
 export type OrchestratorMcpScheduleTaskInput = typeof OrchestratorMcpScheduleTaskInput.Type;
@@ -1147,6 +1341,9 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   machineOrder: Schema.optional(Schema.Array(EnvironmentId)).annotate({
     description: "One-machine task: the project's machines, first to try first. Empty: none set.",
   }),
+  machineWitness: Schema.optional(EnvironmentId).annotate({
+    description: "One-machine task: the always-on machine whose claim vote counts twice.",
+  }),
   definedOn: Schema.optional(EnvironmentId).annotate({
     description: "Shared task: the machine whose save is its current definition.",
   }),
@@ -1178,6 +1375,8 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   }),
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
+  capExemption: Schema.optional(Schema.NullOr(RepoCapExemption)),
+  routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)),
   liveRuns: Schema.optional(NonNegativeInt).annotate({
     description:
       "New-thread repeating task: its runs here that still work, delegated tasks included.",
@@ -1317,6 +1516,8 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   group: OrchestratorMcpScheduleTaskInput.fields.group,
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
+  capExemption: OrchestratorMcpScheduleTaskInput.fields.capExemption,
+  routingConstraints: OrchestratorMcpScheduleTaskInput.fields.routingConstraints,
 });
 export type OrchestratorMcpUpdateScheduledTaskInput =
   typeof OrchestratorMcpUpdateScheduledTaskInput.Type;
@@ -1555,6 +1756,12 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "thread_credential_required",
       "target_required",
       "memory_short",
+      /** The repository already reached its per-repo concurrent implementation thread cap across linked machines. */
+      "repo_capacity_full",
+      /** A thread whose intent holds no repository slot asked to land or run check:changed. */
+      "passive_intent_cannot_land",
+      /** The calling thread may not take main's landing turn, such as a child whose landing chat lands its work. */
+      "landing_not_allowed",
       /** A fourth review round of one part of a change, refused until it is re-planned or split. */
       "review_round_limit",
       /** Auto mode is off where the thread would start, or its provider has no enabled account there. */

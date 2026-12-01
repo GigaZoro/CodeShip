@@ -4,30 +4,38 @@ import * as TerminalManager from "../terminal/Manager.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
-  type ChatAttachment,
-  GitCommandError,
   type MessageId,
-  type ModelSelection,
+  ProjectId,
+  type RunId,
+  type ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import { GitCommandError } from "@t3tools/contracts/git";
+import type {
+  AutoRoutingConstraints,
+  AutoRoutingDegradationReason,
+  ModelSelection,
+} from "@t3tools/contracts/modelSelection";
+import {
   type OrchestrationV2Actor,
   type OrchestrationV2CreationSource,
   type OrchestrationV2DelegatedFrom,
+  type OrchestrationV2LaunchedFrom,
   type OrchestrationV2LinkOrigin,
   type OrchestrationV2ProviderThreadNativeMetadata,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   orchestrationV2RunAwaitsMemory,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-  type ProviderInteractionMode,
-  ProjectId,
-  type RunId,
-  type RuntimeMode,
-  type ScheduledTaskId,
-  ThreadId,
-  type ThreadFolder,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { RepoCapBypass } from "@t3tools/contracts/repoCap";
+import type { ThreadFolder } from "@t3tools/contracts/threadFolders";
+import type { ThreadTag } from "@t3tools/contracts/threadTags";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -69,10 +77,15 @@ export interface ThreadLaunchInitialMessage {
   readonly messageId?: MessageId;
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly crossProviderFailoverFrom?: ProviderInstanceId;
+  readonly routingConstraints?: AutoRoutingConstraints;
+  readonly degradedReason?: AutoRoutingDegradationReason;
+  readonly requestedModelSelection?: ModelSelection;
   readonly senderThreadId?: ThreadId;
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
-  readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
+  readonly context?:
+    | import("@t3tools/contracts/composerContext").OrchestrationMessageContext
+    | undefined;
 }
 
 export interface ThreadLaunchInput {
@@ -81,6 +94,7 @@ export interface ThreadLaunchInput {
     threadId: ThreadId,
   ) => Effect.Effect<void>;
   readonly commandId: CommandId;
+  readonly requestedAtMs?: number;
   readonly threadId?: ThreadId;
   readonly reuseExistingThread?: boolean;
   readonly projectId: ProjectId;
@@ -105,8 +119,14 @@ export interface ThreadLaunchInput {
   readonly linkOrigin?: OrchestrationV2LinkOrigin;
   /** The parent there, when that environment's agent delegated this as a task. */
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
+  /** The chat on this server whose agent launched this one. */
+  readonly launchedFrom?: OrchestrationV2LaunchedFrom;
   /** The sidebar folder a newly created thread starts in; a reused thread keeps its own. */
   readonly folder?: ThreadFolder;
+  /** Initial tags for a newly created thread (e.g. non-implementation delegated role). */
+  readonly tags?: ReadonlyArray<ThreadTag>;
+  /** Why the launch skipped the repository cap, recorded on the new thread. */
+  readonly repoCapBypass?: RepoCapBypass;
 }
 
 type PreparationInput = Pick<
@@ -198,7 +218,7 @@ export class ThreadLaunchBaseRefError extends Schema.TaggedError<ThreadLaunchBas
 
 type BaseRefRefusal = Pick<ThreadLaunchBaseRefError, "lookup" | "remoteNames">;
 
-const isCommitSha = (ref: string) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(ref);
+export const isCommitSha = (ref: string) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(ref);
 
 export class ThreadLaunchService extends Context.Service<
   ThreadLaunchService,
@@ -709,74 +729,54 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       }
-      yield* setupTracker.stageStatus(threadId, "setup-script", "running");
+      if (worktreePath === null)
+        yield* setupTracker.stageStatus(threadId, "setup-script", "skipped");
       const setup =
         worktreePath === null
-          ? ({ status: "no-script" } as const)
-          : yield* setupScripts
-              .runForThread({
+          ? null
+          : yield* WorktreeSetupTracker.runTrackedSetupScript(
+              setupTracker,
+              setupScripts,
+              {
                 threadId,
                 projectId: input.projectId,
                 projectCwd: project.workspaceRoot,
                 worktreePath,
-                ...(tracked
-                  ? {
-                      observeCompletion: {
-                        onOutputLine: (line: string) =>
-                          setupTracker.appendTail(threadId, "setup-script", line),
-                      },
-                    }
-                  : {}),
                 project: {
                   id: project.id,
                   workspaceRoot: project.workspaceRoot,
                   scripts: project.scripts,
                 },
-              })
-              .pipe(Effect.mapError(mapError(input, "run-setup-script", threadId)));
+              },
+              tracked,
+            ).pipe(Effect.mapError(mapError(input, "run-setup-script", threadId)));
 
       let awaitAsyncSetup = Effect.void;
-      if (setup.status === "started") {
+      if (setup) {
         setupTerminalId = setup.terminalId;
-        yield* setupTracker.update(threadId, (snapshot) => ({
-          ...snapshot,
-          setupScript: {
-            name: setup.scriptName,
-            command: setup.scriptCommand,
-            terminalId: setup.terminalId,
-          },
-        }));
         if (setup.completion) {
-          const awaitCompletion = Effect.gen(function* () {
-            const completion = yield* setup.completion!;
-            yield* setupTracker.stage(threadId, "setup-script", {
-              status: completion.exitCode === 0 ? "done" : "failed",
-              detail: `exited with ${completion.exitCode ?? "no exit code"}`,
-            });
-            if (completion.exitCode !== 0 && !setup.async)
+          if (setup.async) {
+            awaitAsyncSetup = setup.completion.pipe(
+              Effect.asVoid,
+              Effect.catchCause((cause) =>
+                setupTracker.stageStatus(
+                  threadId,
+                  "setup-script",
+                  "failed",
+                  failureDetail(Cause.squash(cause)),
+                ),
+              ),
+            );
+          } else {
+            const { exitCode } = yield* setup.completion;
+            if (exitCode !== 0)
               return yield* mapError(
                 input,
                 "run-setup-script",
                 threadId,
-              )(`Setup script exited with ${completion.exitCode ?? "no exit code"}.`);
-          });
-          if (setup.async) {
-            awaitAsyncSetup = awaitCompletion.pipe(
-              Effect.catchCause((cause) =>
-                setupTracker.stage(threadId, "setup-script", {
-                  status: "failed",
-                  detail: failureDetail(Cause.squash(cause)),
-                }),
-              ),
-            );
-          } else {
-            yield* awaitCompletion;
+              )(`Setup script exited with ${exitCode ?? "no exit code"}.`);
           }
-        } else {
-          yield* setupTracker.stageStatus(threadId, "setup-script", "done");
         }
-      } else {
-        yield* setupTracker.stageStatus(threadId, "setup-script", "skipped");
       }
       yield* setupTracker.markUncancellable(threadId);
       yield* setupTracker.stageStatus(threadId, "agent", "running");
@@ -961,6 +961,7 @@ const make = Effect.gen(function* () {
 
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
+      const requestedAtMs = request.requestedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =
@@ -989,11 +990,16 @@ const make = Effect.gen(function* () {
       }
 
       const launchReceipt = yield* readReceipt(input, input.commandId);
-      yield* threads.assertProviderInstanceEnabled({
-        projectId: input.projectId,
-        commandId: input.commandId,
-        instanceId: input.modelSelection.instanceId,
-      });
+      if (input.modelSelection.quotaAwareAuto !== true)
+        yield* threads.assertProviderInstanceEnabled({
+          projectId: input.projectId,
+          commandId: input.commandId,
+          instanceId: input.modelSelection.instanceId,
+          background:
+            input.createdBy === "agent" ||
+            input.initialMessage?.scheduledTaskId !== undefined ||
+            input.delegatedFrom !== undefined,
+        });
       return yield* Effect.gen(function* () {
         // Recover ids from accepted launch receipts before allocating; retries have no client id and new ids collide with receipts.
         const reusableLaunchReceipt =
@@ -1073,9 +1079,16 @@ const make = Effect.gen(function* () {
                   : { importedNativeThread: input.importedNativeThread }),
                 ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
                 ...(input.folder === undefined ? {} : { folder: input.folder }),
+                ...(input.tags === undefined || input.tags.length === 0
+                  ? {}
+                  : { tags: input.tags }),
                 ...(input.delegatedFrom === undefined
                   ? {}
                   : { delegatedFrom: input.delegatedFrom }),
+                ...(input.launchedFrom === undefined ? {} : { launchedFrom: input.launchedFrom }),
+                ...(input.repoCapBypass === undefined
+                  ? {}
+                  : { repoCapBypass: input.repoCapBypass }),
                 createdBy: input.createdBy,
                 creationSource: input.creationSource,
               });
@@ -1108,35 +1121,48 @@ const make = Effect.gen(function* () {
               .message({ threadId, ordinal: 1 })
               .pipe(Effect.mapError(mapError(input, "dispatch-message", threadId))));
           const dispatched = yield* threads
-            .dispatch({
-              type: "message.dispatch",
-              commandId: messageCommandId,
-              threadId,
-              messageId,
-              text: input.initialMessage.text,
-              ...(input.initialMessage.demandId === undefined
-                ? {}
-                : { demandId: input.initialMessage.demandId }),
-              ...(input.initialMessage.scheduledTaskId === undefined
-                ? {}
-                : {
-                    scheduledTaskId: input.initialMessage.scheduledTaskId,
-                    launchAlreadyRouted: true as const,
-                  }),
-              ...(input.initialMessage.crossProviderFailoverFrom === undefined
-                ? {}
-                : { crossProviderFailoverFrom: input.initialMessage.crossProviderFailoverFrom }),
-              ...(input.initialMessage.senderThreadId === undefined
-                ? {}
-                : { senderThreadId: input.initialMessage.senderThreadId }),
-              attachments: input.initialMessage.attachments,
-              ...(input.initialMessage.context ? { context: input.initialMessage.context } : {}),
-              ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
-              modelSelection: input.modelSelection,
-              dispatchMode: { type: "defer_start", workspaceStrategy },
-              createdBy: input.createdBy,
-              creationSource: input.creationSource,
-            })
+            .dispatch(
+              {
+                type: "message.dispatch",
+                commandId: messageCommandId,
+                threadId,
+                messageId,
+                text: input.initialMessage.text,
+                ...(input.initialMessage.demandId === undefined
+                  ? {}
+                  : { demandId: input.initialMessage.demandId }),
+                ...(input.initialMessage.scheduledTaskId === undefined
+                  ? {}
+                  : {
+                      scheduledTaskId: input.initialMessage.scheduledTaskId,
+                      launchAlreadyRouted: true as const,
+                    }),
+                ...(input.initialMessage.crossProviderFailoverFrom === undefined
+                  ? {}
+                  : { crossProviderFailoverFrom: input.initialMessage.crossProviderFailoverFrom }),
+                ...(input.initialMessage.requestedModelSelection === undefined
+                  ? {}
+                  : { requestedModelSelection: input.initialMessage.requestedModelSelection }),
+                ...(input.initialMessage.senderThreadId === undefined
+                  ? {}
+                  : { senderThreadId: input.initialMessage.senderThreadId }),
+                ...(input.initialMessage.routingConstraints === undefined
+                  ? {}
+                  : { routingConstraints: input.initialMessage.routingConstraints }),
+                ...(input.initialMessage.degradedReason === undefined
+                  ? {}
+                  : { degradedReason: input.initialMessage.degradedReason }),
+                attachments: input.initialMessage.attachments,
+                ...(input.initialMessage.context ? { context: input.initialMessage.context } : {}),
+                ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
+                modelSelection: input.modelSelection,
+                dispatchMode: { type: "defer_start", workspaceStrategy },
+                createdBy: input.createdBy,
+                creationSource: input.creationSource,
+              },
+              undefined,
+              requestedAtMs,
+            )
             .pipe(
               // An agent's launch can land on a thread that a replay, or a concurrent
               // launch with the same key, created with broader modes. The orchestrator

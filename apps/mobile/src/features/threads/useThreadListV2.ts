@@ -95,6 +95,7 @@ export function useThreadListV2(input: {
   readonly selectedThreadKey: string | null;
   readonly grouping: ThreadListV2Grouping | null;
   readonly chatFolders: ThreadListV2ChatFolders | null;
+  readonly chatNesting: LayoutInput["chatNesting"];
 }) {
   const { threads, workingShelfEnabled, grouping, chatFolders } = input;
   const layoutTime = useMemo(
@@ -252,6 +253,7 @@ export function useThreadListV2(input: {
         grouping,
         chatFolders,
         chatFolderOlder,
+        chatNesting: input.chatNesting,
         isListedSettled: isListed,
         unloadedSettledCount: unloadedCount,
         hasMoreSettledPages: olderSettledShelf.hasMorePages,
@@ -284,6 +286,7 @@ export function useThreadListV2(input: {
       grouping,
       chatFolders,
       chatFolderOlder,
+      input.chatNesting,
       isListed,
       unloadedCount,
       olderSettledShelf.hasMorePages,

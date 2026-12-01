@@ -27,6 +27,7 @@ import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 const SHARED_SERVER_SETTING_KEYS = [
   "continueThreadsAfterServerUpdate",
   "sidebarAutoSettleAfterDays",
+  "stalledThreadAfterMinutes",
   "sidebarAutoSettleScheduledThreads",
   "sidebarAutoSettleOnMerge",
   "autoResumeLimitedThreads",
@@ -243,10 +244,6 @@ export function settingsWriteForDestination<W extends MachineSettingsWrite>(
   const patch = { ...singles };
   let unavailable = singles !== requested;
 
-  if (requested.finalReviewModelSelections?.some((pick) => pick.quotaAwareAuto === true)) {
-    delete patch.finalReviewModelSelections;
-    unavailable = true;
-  }
   const roles = Object.entries(requested.delegatedTaskModelSelections ?? {});
   if (roles.some(([, pick]) => pick?.quotaAwareAuto === true)) {
     const manual = roles.filter(([, pick]) => pick?.quotaAwareAuto !== true);

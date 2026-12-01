@@ -182,33 +182,52 @@ Main also prepares the macOS Codex metadata package in a separate workflow. A re
 
 ### Release notes for every shipment
 
-Before shipping any change to `main`, prepend an entry to
-[`docs/release-notes.md`](../release-notes.md) in the same commit or delivery. Use
-`## YYYY-MM-DD — Short title`, followed by concise bullets describing what changed
-for users. Include fixes, maintenance, and documentation-only shipments; use a new
-title when shipping several times on one day. Preserve previous entries unchanged. Entries
-stay newest first by date. A rebase or merge keeps that order by itself: `.gitattributes` gives
-the file a merge driver, which `vp i` configures and the landing turn passes to its rebase, that
-puts one side's new entries into the other side's notes when only that other side edited,
-retitled, removed or reordered existing entries. Each entry the driver inserts goes between the
-entries around it on its own side, in date order, and the incoming side's entries go above the other side's of the
-same date where the entries around them allow either order. Landings on main keep every entry word
-for word, so a branch can still reword its own entry in a later commit. The driver leaves the file
-to git's text merge, which can conflict, when both sides changed existing entries, when the entries
-around a new entry leave it no place, when both sides added one heading with different text or one
-entry while one of them also rewrote or removed an existing entry, or when a new entry shares its
-title or text with an entry only the other side added or changed: that can be one shipment under
-two dates. The check matches earlier entries by content, so a shipment may also move one back into
-date order.
+Every change shipped to `main` adds a fragment, `docs/release-notes.d/<YYYY-MM-DD>-<slug>.md`, in
+the same delivery, including fixes, maintenance, and documentation-only shipments. The slug uses
+lowercase letters, digits and hyphens. The fragment holds one entry, whose date matches the file's
+name and whose title no other entry of that date uses:
 
-The web and desktop header's Release notes dialog bundles this history with the
-client, so an older install never presents newer changes as already installed.
+```md
+## YYYY-MM-DD — Short title
+
+- What changed for users.
+```
+
+A shipment does not edit [`docs/release-notes.md`](../release-notes.md) or another change's
+fragment, so landings and the upstream sync never conflict over notes. Entries already on `main`
+stay word for word.
+
+The notes people read are that file with the fragments compiled in, newest date first. Within a
+date, fragments come first, in file name order. `.github/scripts/release-notes.cjs` compiles them
+where they are read: the web build bundles the result into the Release notes dialog, so an older
+install never presents newer changes as already installed, and fork release preflight and the
+GitHub release body compile the released commit. Neither a landing nor a release writes the result
+back: that would put an edit of the shared file into every push, or move `main` under the lander
+that holds the turn. The upstream sync alone moves fragments into the file
+(`node scripts/upstream-sync.ts notes`, through `release-notes.cjs compile <base-ref>`), which
+keeps the folder small. It moves only fragments its base already holds, and the check accepts an
+edit of the file only for those.
+
 `vp run check:changed` compares notes against the branch base, a push to `main` runs the same
 check against the remote's `main` (`.vite-hooks/pre-push`, which also requires a check:changed
-pass for the pushed tree), and fork release preflight rejects a
-push without new notes before building installers. The GitHub
-release uses the same notes, adding all entries since the previous published release
-when several pushes were combined. Rebuilding the same source uses its latest entry.
+pass for the pushed tree), and fork release preflight rejects a push without a new fragment before
+building installers. The GitHub release uses the same notes, adding all entries since the previous
+published release when several pushes were combined. Rebuilding the same source uses its newest
+entry.
+
+## Landing metrics
+
+`node scripts/landing-metrics.ts` reads this clone's landing records (`t3-landing/landings.jsonl` and the rotated `landings.1.jsonl` in `git rev-parse --git-common-dir`, described in [Landing on main](./development.md#landing-on-main)) and prints one row per UTC day. It only reads. `--days <n>` keeps the newest days, and `--file <path>` reads another machine's copied file.
+
+`--json` prints the same report for a daily task to post; it carries no branch, commit, path or machine name. The server's cap tuning (`apps/server/src/peer/RepoCapTuner.ts`) aggregates with the same code (`packages/shared/src/landingMetrics.ts`), and tasks that batch landings read this shape, so a field changes meaning or goes away only with a new `schema` number:
+
+- `schema` (1), `skippedLines` (lines that were not a schema-1 record), and `days`, oldest first.
+- Each day: `date` (UTC, `YYYY-MM-DD`), `attempts` (every `land` run), `landings` (`status: "landed"`), `attemptMinutes` (their summed duration).
+- `failedChecks`: `attempts` and `minutes` of runs that ended in `check-failed` or `windows-check-failed`, and `share`, their time over all attempts' time from unrounded durations, 0 to 1 (null when no run took time).
+- `speculative`: `ran` (runs that started a speculative pre-check), `reused`, and `rate` (null when none ran).
+- `phases`: for `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck` and `leaseHold`, the `count` of runs that had the phase and its nearest-rank `p50Ms` and `p90Ms` (null when none had it). `leaseHold` is the time a lander holds main's turn.
+
+The server tunes the per-repository implementation cap from yesterday's `waitForTurn` p50 of each repository's clone and of its linked machines, which publish theirs in `orchestrator_capabilities`, together with the day's fewest free check slots; it keeps the result in `repo-cap-tuning.json` in its state directory. Each machine first adopts the newest decision a linked machine published (the lower cap for the same day), so machines that skipped days do not drift apart.
 
 ## Pull request macOS previews
 
@@ -836,3 +855,48 @@ Checklist:
 Every push to `main` on the fork publishes a signed desktop release (`.github/workflows/release-fork.yml`) so installed apps offer it through the update button. Add no path filters, approval steps or other conditions that let a push skip it; a manual `workflow_dispatch` run is only an extra way to set a version.
 
 A release run can stay `queued` for an hour while later commits release first, so do not watch a commit's own run. Fetch tags and test `git merge-base --is-ancestor <commit> <tag>` against `gh release list -R GigaZoro/CodeShip`. `t3_environment_read` shows the `serverVersion` a machine runs; the desktop app installs an update only from its update button unless `installUpdatesAutomatically` is on.
+
+## Quota-aware Auto trial
+
+Set `T3CODE_QUOTA_AWARE_AUTO=shadow` on a trial server and restart it. Shadow records the
+current primary-first or scheduled choice, a rotation choice, and the quota-aware proposal
+from the same request. Normal routing handles the work. No extra provider turn is needed.
+Use a second comparable environment or a later agreed window for `canary`; on that server
+fresh Auto work uses the new policy. Keep the chosen ordinary completion, quality, and
+start-latency tolerances with the trial record before enabling canary.
+
+Run the local read-only report against the destination database. An optional ISO timestamp
+limits it to decisions made since the start of the trial.
+
+```sh
+node apps/server/scripts/auto-quota-report.ts /path/to/userdata/statev2.sqlite 2026-11-26T00:00:00Z
+```
+
+Compare requested workflows, all required rounds, quota stops and completed ordinary work.
+The report links the first recorded choice for each request to the actual run. It counts each
+declared workflow once, including requests refused before a participant could start when the
+caller recorded that refusal. Only declared panels enter the panel metrics. An undeclared brainstorm
+can appear as ordinary work, so confirm the trial workflows declare their rounds before comparing
+completion rates. Open workflows remain pending. Latency measures elapsed time from dispatch
+entry to an attributable native start with a provider-assigned turn ID. Older samples may lack
+the request timestamp. The expiry count covers completed turns whose native start is timed and
+whose dispatched profile matches the proposed route. Idle expiry and external consumption cannot
+be attributed to that turn.
+
+The rotation comparison uses shadow work with native evidence for the rotation route. Compare terminal panel completion in common project and work-class groups.
+The report shows the denominators and 95% Wilson intervals. This is an observational comparison;
+review differences in workload, remaining quotas and the timing of resets before attributing a
+difference to routing. Unlinked requests and decisions outside the latest 16,384 records cannot
+establish outcomes. The report counts decisions with missing workspace funding evidence separately
+and excludes them from policy comparisons. Missing billing, quality, ownership and avoidability
+evidence stays unknown.
+
+Keep the trial limited until full-panel completion improves over observed rotation across
+representative workloads, ordinary completion and start latency meet the agreed tolerances, and
+independent billing, quality and result-delivery evidence confirms the remaining guardrails.
+Verify new and existing chats on web, desktop and mobile, scheduled work, coordinator delegation,
+a near reset that loses to protected workflow capacity, and any provider expected to participate.
+A selection mismatch, loss of an available route, credible panel regression, unauthorized spend,
+duplicate work or lost owned result calls for rollback. Record the affected request locally,
+unset `T3CODE_QUOTA_AWARE_AUTO` (or set it to `off`) and restart the trial server. Existing bound
+runs keep their route. Use the same report after rollback to reconcile outcomes still in flight.

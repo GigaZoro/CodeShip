@@ -9,10 +9,14 @@ const POSITION_SUFFIX_CAPTURE_PATTERN = /:(\d+)(?::(\d+))?$/;
 
 const POSITION_HASH_PATTERN = /^#L(\d+)(?:C(\d+))?$/i;
 
+const FILE_SCHEME_PATTERN = /^file:/i;
+
 /** Keeps paths percent-encoded to avoid double decoding; non-localhost authorities become UNC shares. */
 export function parseFileUrlHref(
   href: string,
 ): { readonly path: string; readonly hash: string } | null {
+  // Chromium on Windows parses `d:alert(1)` as `file:///D:/alert(1)`, so only an authored `file:` counts.
+  if (!FILE_SCHEME_PATTERN.test(href)) return null;
   try {
     const parsed = new URL(href);
     if (parsed.protocol.toLowerCase() !== "file:") return null;

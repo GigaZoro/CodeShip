@@ -40,6 +40,7 @@ const state = vi.hoisted(() => ({
   toasts: [] as string[],
   afterRequest: undefined as ((action: string) => void) | undefined,
   sessionLookupFails: false,
+  runningChildren: new Map<string, { environmentId: string; threadId: string; title: string }[]>(),
 }));
 
 vi.mock("react", () => ({
@@ -111,6 +112,8 @@ vi.mock("../state/entities", () => ({
       .filter((thread) => thread.environmentId === environmentId)
       .map((thread) => ({ environmentId, threadId: thread.id })),
   readProject: () => ({ workspaceRoot: "/project" }),
+  readRunningChildThreads: (ref: ScopedThreadRef) =>
+    state.runningChildren.get(scopedThreadKey(ref)) ?? [],
 }));
 vi.mock("../components/Sidebar.logic", () => ({
   getFallbackThreadIdAfterDelete: () => null,
@@ -166,7 +169,7 @@ vi.mock("./useSettings", () => ({
     }),
 }));
 
-import { useThreadActions } from "./useThreadActions";
+import { threadsHaveRunningChildren, useThreadActions } from "./useThreadActions";
 
 function seedThreadPanelState(ref: ScopedThreadRef) {
   useRightPanelStore.getState().show(ref);
@@ -248,12 +251,28 @@ beforeEach(() => {
   state.toasts = [];
   state.afterRequest = undefined;
   state.sessionLookupFails = false;
+  state.runningChildren = new Map();
   useRightPanelStore.setState(useRightPanelStore.getInitialState(), true);
   useDiffPanelStore.setState(useDiffPanelStore.getInitialState(), true);
   usePreviewMiniPlayerStore.setState(usePreviewMiniPlayerStore.getInitialState(), true);
 });
 
 describe("thread action permissions", () => {
+  it.each([
+    { name: "a thread this connection can change", parent: "primary", asks: true },
+    { name: "only a thread this connection cannot change", parent: "secondary", asks: false },
+  ] as const)(
+    "asks about running children under $name instead of the plain confirm",
+    ({ parent, asks }) => {
+      const operable = { environmentId: primary, threadId: ThreadId.make("operable") };
+      const parentRef = parent === "primary" ? operable : target;
+      state.runningChildren.set(scopedThreadKey(parentRef), [
+        { environmentId: parentRef.environmentId, threadId: "child", title: "Child" },
+      ]);
+      expect(threadsHaveRunningChildren([operable, target], "archive")).toBe(asks);
+    },
+  );
+
   it.each(operations)("$name requires the target environment's grant", async ({ run }) => {
     const result = await run(useThreadActions(), target);
     expect(result._tag).toBe("Failure");

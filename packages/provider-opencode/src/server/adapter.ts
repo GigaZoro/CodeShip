@@ -12,30 +12,34 @@ import type {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { causeErrorTag } from "@t3tools/shared/observability";
+import type {
+  PlanId,
+  ProviderSessionId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2ExecutionNode,
+  OrchestrationV2PlanStep,
+  OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ProviderFailure,
+  OrchestrationV2ProviderRef,
+  OrchestrationV2ProviderSession,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurn,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2Subagent,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
 import {
   defaultInstanceIdForDriver,
-  type ModelSelection,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2ExecutionNode,
-  type OrchestrationV2PlanStep,
-  type OrchestrationV2ProviderCapabilities,
-  type OrchestrationV2ProviderFailure,
-  type OrchestrationV2ProviderRef,
-  type OrchestrationV2ProviderSession,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurn,
-  type OrchestrationV2RuntimeRequest,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2TurnItem,
-  type PlanId,
   ProviderDriverKind,
   type ProviderInstanceId,
-  type ProviderRequestKind,
-  type ProviderSessionId,
-  type RuntimeRequestId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import type { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
 import { OpenCodeSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -62,7 +66,10 @@ import {
   summarizeNativeProtocolPayload,
 } from "@t3tools/provider-core/server/nativeProtocolLogging";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
-import { t3OrchestrationSystemPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  activeAutoCoordinatorBlock,
+  t3OrchestrationSystemPrompt,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import { readableProviderErrorMessage } from "./providerErrorMessage.ts";
@@ -260,6 +267,7 @@ function accumulateOpenCodeStepUsage(
 }
 
 interface ActiveOpenCodeTurn {
+  readonly autoModeInstructions?: string;
   readonly usage: OpenCodeTurnTokenUsageAccumulator;
   readonly isRoot: boolean;
   readonly threadId: ThreadId;
@@ -3098,6 +3106,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             ...(variant === undefined ? {} : { variant }),
             system: [
               orchestrationSystemPrompt,
+              activeAutoCoordinatorBlock(
+                turn.autoModeInstructions,
+                hasT3Mcp && mcpSession?.capabilities?.has("orchestration") === true,
+              ),
               buildRuntimeInstructions({ harness: "OpenCode", model: turn.modelSelection.model }),
             ]
               .filter(Boolean)
@@ -3196,6 +3208,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
         });
 
         const runtimeSession: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+          confirmsExecutionProfile: true,
           instanceId: options.instanceId,
           driver: OPENCODE_PROVIDER,
           providerSessionId: input.providerSessionId,
@@ -3211,8 +3224,34 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               }
               const permission = openCodePermissionRules(threadInput.runtimePolicy);
               // OpenCode generates a title only when session.create leaves it unset.
-              const response = yield* sdkCall("session.create", { permission }, () =>
-                client.session.create({ permission }),
+              const expected = threadInput.expectedExecutionProfile;
+              const parsedModel =
+                expected === undefined
+                  ? null
+                  : OpenCodeRuntime.parseOpenCodeModelSlug(expected.model);
+              const variant =
+                expected === undefined
+                  ? undefined
+                  : getModelSelectionStringOptionValue(expected, "variant");
+              const agent =
+                expected === undefined
+                  ? undefined
+                  : getModelSelectionStringOptionValue(expected, "agent");
+              const params = {
+                permission,
+                ...(parsedModel === null
+                  ? {}
+                  : {
+                      model: {
+                        id: parsedModel.modelID,
+                        providerID: parsedModel.providerID,
+                        ...(variant === undefined ? {} : { variant }),
+                      },
+                    }),
+                ...(agent === undefined ? {} : { agent }),
+              };
+              const response = yield* sdkCall("session.create", params, () =>
+                client.session.create(params),
               );
               const nativeSession = unwrapData("session.create", response);
               const createdAt = yield* DateTime.now;
@@ -3316,6 +3355,36 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   `OpenCode model '${turnInput.modelSelection.model}' must use provider/model format`,
                 );
               }
+              const expected = turnInput.expectedExecutionProfile;
+              if (expected !== undefined) {
+                const response = yield* sdkCall("session.get", { sessionID: sessionId }, () =>
+                  client.session.get({ sessionID: sessionId }),
+                ).pipe(
+                  Effect.mapError((cause) =>
+                    ProviderAdapter.executionProfileRefusal(OPENCODE_PROVIDER, turnInput, cause),
+                  ),
+                );
+                const actual = unwrapData("session.get", response);
+                const observed = actual.model;
+                if (
+                  actual.id !== sessionId ||
+                  observed == null ||
+                  !ProviderAdapter.executionProfileMatches(
+                    expected,
+                    `${observed.providerID}/${observed.id}`,
+                    [
+                      { id: "variant", value: observed.variant ?? "default" },
+                      { id: "agent", value: actual.agent },
+                    ],
+                  )
+                ) {
+                  return yield* ProviderAdapter.executionProfileRefusal(
+                    OPENCODE_PROVIDER,
+                    turnInput,
+                    "OpenCode did not acknowledge the selected model and options.",
+                  );
+                }
+              }
               yield* applyPermissionRules(state, turnInput.runtimePolicy);
               const isCompaction =
                 turnInput.message.text.trim() === "/compact" &&
@@ -3358,6 +3427,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 runId: turnInput.runId,
                 rootNodeId: turnInput.rootNodeId,
                 appThread: turnInput.appThread,
+                ...(turnInput.autoModeInstructions === undefined
+                  ? {}
+                  : { autoModeInstructions: turnInput.autoModeInstructions }),
                 modelSelection: turnInput.modelSelection,
                 runtimePolicy: turnInput.runtimePolicy,
                 providerTurnId,
@@ -3469,15 +3541,16 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             },
             (effect, turnInput) =>
               effect.pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderAdapter.ProviderAdapterTurnStartError({
-                      driver: OPENCODE_PROVIDER,
-                      threadId: turnInput.threadId,
-                      providerThreadId: turnInput.providerThread.id,
-                      runId: turnInput.runId,
-                      cause,
-                    }),
+                Effect.mapError((cause) =>
+                  ProviderAdapter.isTurnStartError(cause)
+                    ? cause
+                    : new ProviderAdapter.ProviderAdapterTurnStartError({
+                        driver: OPENCODE_PROVIDER,
+                        threadId: turnInput.threadId,
+                        providerThreadId: turnInput.providerThread.id,
+                        runId: turnInput.runId,
+                        cause,
+                      }),
                 ),
               ),
           ),

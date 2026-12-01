@@ -1,23 +1,20 @@
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import {
-  AuthSessionId,
-  EnvironmentId,
-  ProjectId,
-  ThreadId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  WS_METHODS,
-  WsServerRefreshProvidersRpc,
-  WsSubscribeServerConfigRpc,
-  type OrchestrationV2StoredEvent,
-  type OrchestrationV2ThreadShell,
-  type OrchestrationProjectShell,
-  type ServerConfig,
-  type ServerConfigStreamEvent,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { AuthSessionId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import type {
+  OrchestrationV2StoredEvent,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { WsServerRefreshProvidersRpc, WsSubscribeServerConfigRpc } from "@t3tools/contracts/rpc";
+import { WS_METHODS } from "@t3tools/contracts/wsMethods";
+import type {
+  ServerConfig,
+  ServerConfigStreamEvent,
+  ServerProvider,
+} from "@t3tools/contracts/server";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -117,6 +114,7 @@ import * as DetectedManualSteps from "./provider/DetectedManualSteps.ts";
 import * as ManualStepChats from "./threadPage/ManualStepChats.ts";
 import * as ManualStepReviews from "./threadPage/ManualStepReviews.ts";
 import * as ThreadPageManualSteps from "./threadPage/ThreadPageManualSteps.ts";
+import * as ApiCreditUsage from "./provider/ApiCreditUsage.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
@@ -488,6 +486,7 @@ it.effect("shell snapshots omit idle children and older settled threads only on 
                 pinnedAt: null,
                 snoozedUntil: null,
                 mayBeLive: thread.activityRunStatus !== null,
+                localParentThreadId: null,
               })),
             ),
           readShellSnapshot: (options?: { readonly threadIds?: ReadonlyArray<string> }) =>
@@ -631,6 +630,10 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ThreadSearch.ThreadSearch)({}),
   Layer.mock(HtmlRenderLibrary.HtmlRenderLibrary)({}),
   Layer.mock(UsageService.UsageService)({ clientSettingsKey: usageSettingsKeyOf }),
+  Layer.mock(ApiCreditUsage.ApiCreditUsage)({
+    read: () => Effect.succeed(new Map()),
+    listRows: () => Effect.succeed([]),
+  }),
   Layer.mock(VcsProvisioningService.VcsProvisioningService)({}),
   Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
   Layer.mock(WorkspaceEntries.WorkspaceEntries)({}),

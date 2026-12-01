@@ -1,21 +1,27 @@
-import {
-  ANTIGRAVITY_DEFAULT_MODEL,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type OrchestrationV2ProviderCapabilities,
-  type ProviderSetupError,
-} from "@t3tools/contracts";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
+import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { sleepAwake } from "@t3tools/shared/AwakeTime";
+import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as Exit from "effect/Exit";
-import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
+import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { pinnedSystemInstructionsKey } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -23,6 +29,7 @@ import {
   antigravityAppendsSystemPrompt,
   antigravityPermissionMode,
   antigravityRuntimeModeForSessionMode,
+  antigravitySessionMeta,
   applyAntigravityAcpModelSelection,
   buildAntigravityPrompt,
   type AntigravityAcpRuntimeInput,
@@ -33,7 +40,10 @@ import {
   describeAntigravitySubagentLaunches,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
-import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
+import {
+  watchAntigravityPromptLog,
+  watchAntigravityPromptOutcome,
+} from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
   antigravityApprovalOptions,
   antigravitySubagentOutput,
@@ -43,7 +53,10 @@ import {
   makeAntigravityUserInputResponse,
   normalizeAntigravityToolCall,
 } from "../../provider/acp/AntigravityProtocol.ts";
-import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
+import {
+  ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
+  isAntigravitySignInRequiredError,
+} from "../../provider/antigravityAuthSupport.ts";
 import {
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
@@ -52,6 +65,115 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
+
+/**
+ * Maximum awake time an Antigravity prompt may wait with no stream progress before
+ * aborting the stalled model request and retrying once within the same turn (well under
+ * the ~55-minute backend 502 cutoff; AB#7688).
+ */
+export const ANTIGRAVITY_PROMPT_STALL_TIMEOUT = Duration.minutes(10);
+const ANTIGRAVITY_PROMPT_STALL_MAX_RETRIES = 1;
+export const ANTIGRAVITY_PROMPT_STALL_FAILURE_CODE = "model_request_stalled";
+
+const ANTIGRAVITY_STALL_RETRY_PROMPT_TEXT =
+  "Continue from where you left off. The previous model request stalled and was aborted.";
+
+/**
+ * Marks a prompt whose session log shows a finished answer but which never returned.
+ * Antigravity can hold `session/prompt` open after its final reply and ignore
+ * `session/cancel`, so the answered turn completes, its process is stopped and the next
+ * turn starts a new one.
+ */
+const ANTIGRAVITY_STALLED_AFTER_ANSWER_META_KEY = "t3/antigravityStalledAfterAnswer";
+
+function isAntigravityStalledAfterAnswer(result: EffectAcpSchema.PromptResponse): boolean {
+  return result._meta?.[ANTIGRAVITY_STALLED_AFTER_ANSWER_META_KEY] === true;
+}
+
+interface AntigravityPromptStallCause {
+  readonly _tag: "AntigravityPromptStallCause";
+  readonly idleTimeoutMs: number;
+  readonly attempts: number;
+  readonly partialUsage?: EffectAcpSchema.Usage | undefined;
+}
+
+function isAntigravityPromptStallCause(value: unknown): value is AntigravityPromptStallCause {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { readonly _tag?: unknown })._tag === "AntigravityPromptStallCause"
+  );
+}
+
+function extractAntigravityPromptStallCause(
+  cause: unknown,
+): AntigravityPromptStallCause | undefined {
+  if (isAntigravityPromptStallCause(cause)) return cause;
+  if (typeof cause === "object" && cause !== null && "cause" in cause) {
+    const inner = (cause as { readonly cause?: unknown }).cause;
+    if (isAntigravityPromptStallCause(inner)) return inner;
+  }
+  return undefined;
+}
+
+function formatAntigravityStallDuration(idleTimeoutMs: number): string {
+  if (idleTimeoutMs >= 60_000 && idleTimeoutMs % 60_000 === 0) {
+    const minutes = idleTimeoutMs / 60_000;
+    return minutes === 1 ? "1 minute" : minutes + " minutes";
+  }
+  if (idleTimeoutMs >= 1_000 && idleTimeoutMs % 1_000 === 0) {
+    const seconds = idleTimeoutMs / 1_000;
+    return seconds === 1 ? "1 second" : seconds + " seconds";
+  }
+  return idleTimeoutMs + " ms";
+}
+
+function antigravityPromptStallMessage(stall: AntigravityPromptStallCause): string {
+  const duration = formatAntigravityStallDuration(stall.idleTimeoutMs);
+  return stall.attempts > 1
+    ? "Antigravity model request stalled with no stream progress for " +
+        duration +
+        " (aborted and retried once)."
+    : "Antigravity model request stalled with no stream progress for " + duration + ".";
+}
+
+function makeAntigravityPromptStallError(
+  stall: AntigravityPromptStallCause,
+): EffectAcpErrors.AcpTransportError {
+  return new EffectAcpErrors.AcpTransportError({
+    operation: "call-rpc",
+    method: "session/prompt",
+    detail: antigravityPromptStallMessage(stall),
+    cause: stall,
+  });
+}
+
+function sumOptionalTokens(
+  first: number | null | undefined,
+  second: number | null | undefined,
+): number | undefined {
+  if (first == null && second == null) return undefined;
+  return (first ?? 0) + (second ?? 0);
+}
+
+function mergeAcpUsage(
+  first: EffectAcpSchema.Usage | null | undefined,
+  second: EffectAcpSchema.Usage | null | undefined,
+): EffectAcpSchema.Usage | undefined {
+  if (first == null) return second ?? undefined;
+  if (second == null) return first;
+  const cachedReadTokens = sumOptionalTokens(first.cachedReadTokens, second.cachedReadTokens);
+  const cachedWriteTokens = sumOptionalTokens(first.cachedWriteTokens, second.cachedWriteTokens);
+  const thoughtTokens = sumOptionalTokens(first.thoughtTokens, second.thoughtTokens);
+  return {
+    inputTokens: first.inputTokens + second.inputTokens,
+    outputTokens: first.outputTokens + second.outputTokens,
+    totalTokens: first.totalTokens + second.totalTokens,
+    ...(cachedReadTokens === undefined ? {} : { cachedReadTokens }),
+    ...(cachedWriteTokens === undefined ? {} : { cachedWriteTokens }),
+    ...(thoughtTokens === undefined ? {} : { thoughtTokens }),
+  };
+}
 
 const AntigravityProviderCapabilitiesV2 = {
   ...AcpProviderCapabilitiesV2,
@@ -91,6 +213,8 @@ export interface AntigravityAdapterV2Options {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  /** Override the idle-progress stall limit (defaults to `ANTIGRAVITY_PROMPT_STALL_TIMEOUT`). */
+  readonly promptIdleTimeout?: Duration.Input;
 }
 
 /**
@@ -123,6 +247,11 @@ const extractAntigravitySubagentUpdate: NonNullable<AcpAdapterV2Flavor["extractS
   };
 };
 
+export const ANTIGRAVITY_PINNED_SYSTEM_INSTRUCTIONS = {
+  key: pinnedSystemInstructionsKey({ harness: "Antigravity" }),
+  text: PULL_REQUEST_LINKING_INSTRUCTIONS,
+};
+
 interface AntigravityFlavorServices {
   readonly crypto: Crypto.Crypto;
   readonly fileSystem: FileSystem.FileSystem;
@@ -134,18 +263,48 @@ export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterV2Options & AntigravityFlavorServices,
 ): AcpAdapterV2Flavor {
   const { profileDirectory } = options;
+  const idleTimeout = options.promptIdleTimeout ?? ANTIGRAVITY_PROMPT_STALL_TIMEOUT;
+  const idleTimeoutMs = Math.max(1, Duration.toMillis(Duration.fromInputUnsafe(idleTimeout)));
   const antigravityClientFileRoots = (cwd: string | null) =>
     cwd === null ? [options.host.paths.attachmentsDir] : [cwd, options.host.paths.attachmentsDir];
   const makeRuntime = Effect.fn("AntigravityAdapterV2.makeRuntime")(
     function* (input: AcpAdapterV2RuntimeInput) {
       const scope = yield* Scope.fork(yield* Effect.scope);
+      let stallAborting: AntigravityPromptStallCause | undefined;
+      // Set when this process is stopped after its answer; its exit and late calls belong to no turn.
+      let retiredAfterAnswer = false;
+      // The runtime fills in the prompt's session itself, so the log to check follows activation.
+      let activeSessionId: string | undefined;
+      const rememberSession = <E>(
+        activation: Effect.Effect<AcpSessionRuntime.AcpSessionRuntimeStartResult, E>,
+      ) =>
+        activation.pipe(
+          Effect.tap((started) =>
+            Effect.sync(() => {
+              activeSessionId = started.sessionId;
+            }),
+          ),
+        );
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
           options.makeRuntime({
             ...input,
+            ...(input.onTermination === undefined
+              ? {}
+              : {
+                  onTermination: (error) =>
+                    retiredAfterAnswer
+                      ? Effect.void
+                      : input.onTermination!(
+                          stallAborting === undefined
+                            ? error
+                            : makeAntigravityPromptStallError(stallAborting),
+                        ),
+                }),
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            sessionSystemPromptAppend:
+              input.pinnedSystemInstructions ?? PULL_REQUEST_LINKING_INSTRUCTIONS,
             additionalDirectories: [options.host.paths.attachmentsDir],
           }),
         )
@@ -155,45 +314,275 @@ export function makeAntigravityAcpAdapterFlavor(
       // Served reads are reported from the read handler, so they take turns with agent updates.
       const updates = yield* Semaphore.make(1);
       let projectUpdate: Parameters<typeof runtime.handleSessionUpdate>[0] | undefined;
+      let progressEpoch = 0;
+      let attemptMadeProgress = false;
+      let pendingUserInputCount = 0;
+      let userCancelled = false;
+      let progressChanged = yield* Deferred.make<void>();
+      const signalProgress = Effect.fn("AntigravityAdapterV2.signalProgress")(function* (
+        countsAsAttemptProgress: boolean,
+      ) {
+        progressEpoch += 1;
+        if (countsAsAttemptProgress) {
+          attemptMadeProgress = true;
+        }
+        const previous = progressChanged;
+        progressChanged = yield* Deferred.make<void>();
+        yield* Deferred.succeed(previous, undefined).pipe(Effect.ignore);
+      });
+      const withUserInputPaused = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            pendingUserInputCount += 1;
+          }).pipe(Effect.andThen(signalProgress(false))),
+          () => effect,
+          () =>
+            Effect.sync(() => {
+              pendingUserInputCount = Math.max(0, pendingUserInputCount - 1);
+            }).pipe(Effect.andThen(signalProgress(false))),
+        );
+      const silentFor = (gate: Deferred.Deferred<void>, duration: Duration.Input) =>
+        Effect.raceFirst(
+          Deferred.await(gate).pipe(Effect.as(false)),
+          sleepAwake(duration).pipe(Effect.as(true)),
+        );
+      // A pending native timer keeps the prompt silent until it fires, then one idle timeout.
+      const waitForIdleStall = Effect.fn("AntigravityAdapterV2.waitForIdleStall")(function* (
+        pendingTimer: Effect.Effect<number | undefined> | undefined,
+      ) {
+        while (true) {
+          const gate = progressChanged;
+          if (pendingUserInputCount > 0) {
+            yield* Deferred.await(gate);
+            continue;
+          }
+          const epoch = progressEpoch;
+          let silent = yield* silentFor(gate, idleTimeout);
+          while (silent) {
+            const deadline = pendingTimer === undefined ? undefined : yield* pendingTimer;
+            if (deadline === undefined) break;
+            const remainingMs = deadline + idleTimeoutMs - (yield* Clock.currentTimeMillis);
+            if (remainingMs <= 0) break;
+            yield* Effect.logInfo("orchestration-v2.antigravity-prompt-waiting-on-timer", {
+              remainingMs,
+            });
+            silent = yield* silentFor(gate, Duration.millis(remainingMs));
+          }
+          if (silent && progressEpoch === epoch && pendingUserInputCount === 0) {
+            return;
+          }
+        }
+      });
       return {
         ...runtime,
+        handleRequestPermission: (handler) =>
+          runtime.handleRequestPermission((request, context) =>
+            withUserInputPaused(handler(request, context)),
+          ),
+        handleElicitation: (handler) =>
+          runtime.handleElicitation((request, context) =>
+            withUserInputPaused(handler(request, context)),
+          ),
+        handleMcpConnect: (handler) =>
+          runtime.handleMcpConnect((request, context) =>
+            signalProgress(true).pipe(
+              Effect.andThen(handler(request, context)),
+              Effect.ensuring(signalProgress(true)),
+            ),
+          ),
+        handleMcpMessage: (handler) =>
+          runtime.handleMcpMessage((request, context) =>
+            signalProgress(true).pipe(
+              Effect.andThen(handler(request, context)),
+              Effect.ensuring(signalProgress(true)),
+            ),
+          ),
         handleReadTextFile: (handler) =>
           runtime.handleReadTextFile((request, context) =>
-            handler(request, context).pipe(
+            signalProgress(true).pipe(
+              Effect.andThen(handler(request, context)),
               Effect.onExit((exit) => {
                 const served = reads.attempted(request.path, Exit.isSuccess(exit));
-                if (served === undefined || projectUpdate === undefined) return Effect.void;
-                return updates
-                  .withPermit(
-                    projectUpdate({
-                      sessionId: served.sessionId,
-                      update: {
-                        sessionUpdate: "tool_call_update",
-                        toolCallId: served.toolCallId,
-                        status: "completed",
-                      },
-                    }),
-                  )
-                  .pipe(Effect.ignore);
+                const repair =
+                  retiredAfterAnswer || served === undefined || projectUpdate === undefined
+                    ? Effect.void
+                    : updates
+                        .withPermit(
+                          projectUpdate({
+                            sessionId: served.sessionId,
+                            update: {
+                              sessionUpdate: "tool_call_update",
+                              toolCallId: served.toolCallId,
+                              status: "completed",
+                            },
+                          }),
+                        )
+                        .pipe(Effect.ignore);
+                return repair.pipe(Effect.andThen(signalProgress(true)));
               }),
             ),
           ),
-        prompt: (payload, promptOptions) =>
-          Effect.sync(reads.reset).pipe(Effect.andThen(runtime.prompt(payload, promptOptions))),
+        cancel: Effect.suspend(() => {
+          // The stopped process cannot answer a cancel; the turn already completed.
+          if (retiredAfterAnswer) return Effect.void;
+          userCancelled = true;
+          return runtime.cancel;
+        }),
+        prompt: Effect.fn("AntigravityAdapterV2.prompt")(function* (payload, promptOptions) {
+          userCancelled = false;
+          stallAborting = undefined;
+          let accumulatedUsage: EffectAcpSchema.Usage | undefined;
+          let priorAttemptMadeProgress = false;
+          for (let attempt = 0; attempt <= ANTIGRAVITY_PROMPT_STALL_MAX_RETRIES; attempt += 1) {
+            reads.reset();
+            attemptMadeProgress = false;
+            progressChanged = yield* Deferred.make<void>();
+            const attemptPayload =
+              attempt === 0 || !priorAttemptMadeProgress
+                ? payload
+                : {
+                    ...payload,
+                    prompt: [{ type: "text" as const, text: ANTIGRAVITY_STALL_RETRY_PROMPT_TEXT }],
+                  };
+            const promptLog =
+              profileDirectory === undefined || activeSessionId === undefined
+                ? undefined
+                : yield* watchAntigravityPromptLog(profileDirectory, activeSessionId);
+            const promptFiber = yield* runtime
+              .prompt(attemptPayload, attempt === 0 ? promptOptions : undefined)
+              .pipe(Effect.forkIn(scope));
+            let answeredAtStall = false;
+            // The log read below is async; anything that arrives during it resumes the wait.
+            while (true) {
+              const watchdogFiber = yield* waitForIdleStall(promptLog?.pendingTimer).pipe(
+                Effect.forkIn(scope),
+              );
+              const outcome = yield* Effect.raceFirst(
+                Fiber.await(promptFiber).pipe(
+                  Effect.map((exit) => ({ _tag: "prompt" as const, exit })),
+                ),
+                Fiber.await(watchdogFiber).pipe(Effect.as({ _tag: "stalled" as const })),
+              ).pipe(
+                Effect.onInterrupt(() =>
+                  Fiber.interrupt(watchdogFiber).pipe(
+                    Effect.ignore,
+                    Effect.andThen(Fiber.interrupt(promptFiber).pipe(Effect.ignore)),
+                  ),
+                ),
+              );
+              if (outcome._tag === "prompt") {
+                yield* Fiber.interrupt(watchdogFiber).pipe(Effect.ignore);
+                if (Exit.isFailure(outcome.exit)) {
+                  return yield* Effect.failCause(outcome.exit.cause);
+                }
+                accumulatedUsage = mergeAcpUsage(accumulatedUsage, outcome.exit.value.usage);
+                return {
+                  ...outcome.exit.value,
+                  ...(accumulatedUsage === undefined ? {} : { usage: accumulatedUsage }),
+                };
+              }
+              const stallEpoch = progressEpoch;
+              answeredAtStall = promptLog !== undefined && (yield* promptLog.answered);
+              if (userCancelled) {
+                const promptExit = yield* Fiber.await(promptFiber);
+                if (Exit.isFailure(promptExit)) {
+                  return yield* Effect.failCause(promptExit.cause);
+                }
+                accumulatedUsage = mergeAcpUsage(accumulatedUsage, promptExit.value.usage);
+                return {
+                  ...promptExit.value,
+                  ...(accumulatedUsage === undefined ? {} : { usage: accumulatedUsage }),
+                };
+              }
+              const stillSilent =
+                progressEpoch === stallEpoch &&
+                pendingUserInputCount === 0 &&
+                promptFiber.pollUnsafe() === undefined;
+              if (stillSilent) break;
+            }
+            if (answeredAtStall) {
+              // Cancelling would wait on an agent that ignores it and fail the answered turn.
+              retiredAfterAnswer = true;
+              yield* Effect.logWarning("orchestration-v2.antigravity-prompt-stalled-after-answer", {
+                idleTimeoutMs,
+                attempt: attempt + 1,
+              });
+              // Stopping the process ends the open prompt and the agent's leftover work.
+              yield* Scope.close(scope, Exit.void);
+              // The answered attempt's usage never arrived, so none is reported as complete.
+              return {
+                stopReason: "end_turn" as const,
+                _meta: { [ANTIGRAVITY_STALLED_AFTER_ANSWER_META_KEY]: true },
+              };
+            }
+            priorAttemptMadeProgress = priorAttemptMadeProgress || attemptMadeProgress;
+            const stallAttempt: AntigravityPromptStallCause = {
+              _tag: "AntigravityPromptStallCause",
+              idleTimeoutMs,
+              attempts: attempt + 1,
+              ...(accumulatedUsage === undefined ? {} : { partialUsage: accumulatedUsage }),
+            };
+            stallAborting = stallAttempt;
+            const cancelExit = yield* Effect.exit(runtime.cancel);
+            const promptExit = yield* Fiber.await(promptFiber);
+            stallAborting = undefined;
+            if (Exit.isSuccess(promptExit)) {
+              accumulatedUsage = mergeAcpUsage(accumulatedUsage, promptExit.value.usage);
+              if (promptExit.value.stopReason !== "cancelled") {
+                return {
+                  ...promptExit.value,
+                  ...(accumulatedUsage === undefined ? {} : { usage: accumulatedUsage }),
+                };
+              }
+            }
+            if (userCancelled) {
+              return {
+                stopReason: "cancelled" as const,
+                ...(accumulatedUsage === undefined ? {} : { usage: accumulatedUsage }),
+              };
+            }
+            if (attempt < ANTIGRAVITY_PROMPT_STALL_MAX_RETRIES && Exit.isSuccess(cancelExit)) {
+              yield* Effect.logWarning("orchestration-v2.antigravity-prompt-stalled-retrying", {
+                idleTimeoutMs,
+                attempt: attempt + 1,
+                priorAttemptMadeProgress,
+              });
+              continue;
+            }
+            return yield* makeAntigravityPromptStallError({
+              _tag: "AntigravityPromptStallCause",
+              idleTimeoutMs,
+              attempts: attempt + 1,
+              ...(accumulatedUsage === undefined ? {} : { partialUsage: accumulatedUsage }),
+            });
+          }
+          return yield* makeAntigravityPromptStallError({
+            _tag: "AntigravityPromptStallCause",
+            idleTimeoutMs,
+            attempts: ANTIGRAVITY_PROMPT_STALL_MAX_RETRIES + 1,
+            ...(accumulatedUsage === undefined ? {} : { partialUsage: accumulatedUsage }),
+          });
+        }),
         handleSessionUpdate: (handler) => {
           projectUpdate = handler;
           return runtime.handleSessionUpdate((notification) =>
-            updates.withPermit(handler(reads.repair(notification))),
+            retiredAfterAnswer
+              ? Effect.void
+              : signalProgress(true).pipe(
+                  Effect.andThen(updates.withPermit(handler(reads.repair(notification)))),
+                ),
           );
         },
         start: () =>
-          runtime
-            .start()
-            .pipe(
-              Effect.tap(
-                (started) => options.onSessionStarted?.(started, input.cwd) ?? Effect.void,
-              ),
-            ),
+          rememberSession(runtime.start()).pipe(
+            Effect.tap((started) => options.onSessionStarted?.(started, input.cwd) ?? Effect.void),
+          ),
+        loadSession: (sessionId, activation) =>
+          rememberSession(runtime.loadSession(sessionId, activation)),
+        resumeSession: (sessionId, activation) =>
+          rememberSession(runtime.resumeSession(sessionId, activation)),
+        forkSession: (sessionId, activation) =>
+          rememberSession(runtime.forkSession(sessionId, activation)),
       } satisfies typeof runtime;
     },
     Effect.provideService(Crypto.Crypto, options.crypto),
@@ -211,6 +600,12 @@ export function makeAntigravityAcpAdapterFlavor(
     // Agents that advertise HTTP MCP skip the stdio bridge process; others keep stdio.
     mcpOverHttp: true,
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
+    sessionSystemPrompt: {
+      current: ANTIGRAVITY_PINNED_SYSTEM_INSTRUCTIONS,
+      appliesTo: antigravityAppendsSystemPrompt,
+      activationSessionMeta: (text) => (initializeResult) =>
+        antigravitySessionMeta(initializeResult, text),
+    },
     makeRuntime,
     buildPrompt: ({
       text,
@@ -273,14 +668,40 @@ export function makeAntigravityAcpAdapterFlavor(
     // ACP 1.3.0 treats /compact as ordinary model input.
     supportsCompaction: false,
     requiresSignIn: isAntigravitySignInRequiredError,
+    signInRequiredMessage: ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
     // 1.4.5 returns the root trajectory's Gemini usageMetadata delta; 1.4.1 returns none.
     reportsPerTurnPromptUsage: true,
     geminiPromptUsage: true,
+    promptFailure: (cause) => {
+      const stall = extractAntigravityPromptStallCause(cause);
+      if (stall === undefined) return undefined;
+      return makeProviderFailure({
+        class: "transport_error",
+        code: ANTIGRAVITY_PROMPT_STALL_FAILURE_CODE,
+        message: antigravityPromptStallMessage(stall),
+        retryable: true,
+      });
+    },
+    extractPromptFailureUsage: (cause) => extractAntigravityPromptStallCause(cause)?.partialUsage,
+    restartRuntimeAfterPromptError: (cause) =>
+      extractAntigravityPromptStallCause(cause) !== undefined,
+    restartRuntimeAfterPromptResult: isAntigravityStalledAfterAnswer,
     ...(profileDirectory === undefined
       ? {}
       : {
-          watchPromptOutcome: (sessionId: string) =>
-            watchAntigravityPromptOutcome(profileDirectory, sessionId),
+          watchPromptOutcome: Effect.fn("AntigravityAdapterV2.watchPromptOutcome")(function* (
+            sessionId: string,
+            model: string,
+          ) {
+            // The refused quota follows the model the default resolves to.
+            const resolved =
+              model === ANTIGRAVITY_DEFAULT_MODEL ? yield* options.defaultModel : undefined;
+            return yield* watchAntigravityPromptOutcome(
+              profileDirectory,
+              sessionId,
+              resolved ?? model,
+            );
+          }),
         }),
   };
 }

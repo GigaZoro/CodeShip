@@ -1,26 +1,36 @@
 import {
   OrchestratorMcpEnvironmentTarget,
   ScheduledTaskId,
-  ScheduledTask,
-  OrchestrationSearchThreadsInput,
-  OrchestrationThreadSearchMatch,
-  OrchestrationV2ThreadForkSourcePoint,
-  OrchestrationV2ContextTransfer,
   TrimmedNonEmptyString,
-  ModelSelection,
-  RuntimeMode,
-  ProviderInteractionMode,
   RuntimeRequestId,
-  ProviderUserInputAnswers,
   IsoDateTime,
-  OrchestratorMcpFailure,
-  OrchestrationV2DispatchCommandResult,
   ThreadId,
   RunId,
   NonNegativeInt,
   ProjectId,
-  ThreadFolder,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  OrchestrationV2ThreadForkSourcePoint,
+  OrchestrationV2ContextTransfer,
+  OrchestrationV2DispatchCommandResult,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  OrchestratorMcpFailure,
+  OrchestratorMcpThreadIntent,
+} from "@t3tools/contracts/orchestratorMcp";
+import { ThreadIntent } from "@t3tools/contracts/repoCap";
+import {
+  RuntimeMode,
+  ProviderInteractionMode,
+  ProviderUserInputAnswers,
+} from "@t3tools/contracts/providerPolicy";
+import { ScheduledTask } from "@t3tools/contracts/scheduledTask";
+import { ThreadFolder } from "@t3tools/contracts/threadFolders";
+import {
+  OrchestrationSearchThreadsInput,
+  OrchestrationThreadSearchMatch,
+} from "@t3tools/contracts/threadSearch";
 import * as Crypto from "effect/Crypto";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
@@ -31,9 +41,19 @@ import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskServ
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
+const runningChildrenField = {
+  runningChildren: Schema.optional(
+    Schema.Struct({
+      count: Schema.Number,
+      children: Schema.Array(Schema.Struct({ threadId: ThreadId, title: Schema.String })),
+      message: Schema.String,
+    }),
+  ),
+};
+
 const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
   description:
-    "Pin, snooze, settle, archive, mark unread, or move a thread to a sidebar folder. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. `move_to_folder` needs `folder`. Settling or archiving this thread applies at turn end. A failed turn or queued message leaves it active.",
+    "Pin, snooze, settle, archive, mark unread, or move a thread to a sidebar folder. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. `move_to_folder` needs `folder`. Settling or archiving this thread applies at turn end. A failed turn or queued message leaves it active. Settle, or say it can settle, only when everything requested is done; filed or scheduled work is not. Work `t3_worktree_status` counts as unmerged is not done unless the user asked for it elsewhere. Running child chats keep running and are listed in `runningChildren`; stop unwanted ones by calling `t3_thread_interrupt` with their `threadId` and `stop: true`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
@@ -54,9 +74,9 @@ const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
     folder: Schema.optional(ThreadFolder),
   }),
   success: Schema.Union([
-    OrchestrationV2DispatchCommandResult,
-    Schema.Struct({ settlesWhenTurnEnds: Schema.Literal(true) }),
-    Schema.Struct({ archivesWhenTurnEnds: Schema.Literal(true) }),
+    Schema.Struct({ ...OrchestrationV2DispatchCommandResult.fields, ...runningChildrenField }),
+    Schema.Struct({ settlesWhenTurnEnds: Schema.Literal(true), ...runningChildrenField }),
+    Schema.Struct({ archivesWhenTurnEnds: Schema.Literal(true), ...runningChildrenField }),
   ]),
   failure: OrchestratorMcpFailure,
   failureMode: "return" as const,
@@ -160,15 +180,22 @@ const threadConfiguration = Schema.Struct({
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  intent: ThreadIntent,
 });
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,
   description:
-    "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`.",
+    "Read a thread's provider, model, modes, and intent, or set its provider, model, and options with `modelSelection`, or its `intent`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
     modelSelection: Schema.optional(ModelSelection),
+    intent: Schema.optional(
+      OrchestratorMcpThreadIntent.annotate({
+        description:
+          "Any intent but implementation holds no repository slot and cannot land or run check:changed. Switching to implementation takes a slot, so it is refused at the repo cap.",
+      }),
+    ),
   }),
   success: Schema.Union([threadConfiguration, OrchestrationV2DispatchCommandResult]),
   dependencies: [...commandTool.dependencies, ProviderRegistry.ProviderRegistry],

@@ -3,14 +3,13 @@ import {
   AcpRegistryOperationError,
   AcpRegistryListSessionsResult,
   AcpRegistryProbeResult,
-  ServerProviderFunding,
   type AcpRegistryProbeAuthMethod,
   type AcpRegistryProbeModel,
   type AcpRegistryUrlAuthAction,
-  type ProviderInstanceId,
-  type ServerProviderSkill,
-  type ServerProviderSlashCommand,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/acpRegistry";
+import { ServerProviderFunding } from "@t3tools/contracts/model";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderSkill, ServerProviderSlashCommand } from "@t3tools/contracts/server";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
@@ -357,7 +356,7 @@ export type AcpRegistryConfigurationProbe<Requirements = never> = (
 
 export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeConfiguration")(
   function* (
-    input: AcpRegistryConfigurationProbeInput,
+    input: AcpRegistryConfigurationProbeInput & { readonly catalogOnly?: true },
   ): Effect.fn.Return<
     AcpRegistryConfigurationProbeResult,
     AcpRegistryOperationError,
@@ -383,8 +382,8 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
           spawn: resolved.spawn,
           cwd: input.cwd,
           clientCapabilities: {
-            auth: { terminal: Option.isSome(pty) },
-            elicitation: { url: {} },
+            auth: { terminal: !input.catalogOnly && Option.isSome(pty) },
+            ...(input.catalogOnly ? {} : { elicitation: { url: {} } }),
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
@@ -418,6 +417,7 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
       yield* runtime.handleElicitation((request) =>
         Effect.gen(function* () {
           if (
+            input.catalogOnly ||
             request.mode !== "url" ||
             !("url" in request) ||
             !("elicitationId" in request) ||
@@ -462,9 +462,10 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
         );
       }
       const started = startResult.success;
-      yield* Deferred.await(commandsAdvertised).pipe(
-        Effect.timeoutOption(COMMAND_ADVERTISEMENT_GRACE),
-      );
+      if (!input.catalogOnly)
+        yield* Deferred.await(commandsAdvertised).pipe(
+          Effect.timeoutOption(COMMAND_ADVERTISEMENT_GRACE),
+        );
       return { resolved, started, commands: yield* Ref.get(commandsRef) };
     }).pipe(
       Effect.scoped,

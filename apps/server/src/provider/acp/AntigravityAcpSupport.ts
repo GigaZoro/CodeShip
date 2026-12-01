@@ -1,11 +1,11 @@
 import {
-  ANTIGRAVITY_DEFAULT_MODEL,
-  type AntigravityAuthMethod,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-  type ProviderSendTurnInput,
-  type RuntimeMode,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/chatAttachment";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
+import type { ProviderSendTurnInput } from "@t3tools/contracts/provider";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { AntigravityAuthMethod } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -63,16 +63,12 @@ function compareVersions(left: ReadonlyArray<number>, right: ReadonlyArray<numbe
 }
 
 /**
- * 1.4.2 through 1.4.5 create or overwrite skills/system/run-workflow/SKILL.md in the workspace
- * unless `run_workflow` is disabled. Older builds offer the tool and leave the file alone.
+ * From 1.4.2 (still on 1.5.2) the runtime creates or overwrites skills/system/run-workflow/SKILL.md
+ * in the workspace unless `run_workflow` is disabled. Older builds leave the file alone.
  */
 function antigravityWritesRunWorkflowSkill(version: string | null | undefined): boolean {
   const parsed = parseAntigravityVersion(version);
-  return (
-    parsed !== undefined &&
-    compareVersions(parsed, [1, 4, 2]) >= 0 &&
-    compareVersions(parsed, [1, 4, 5]) <= 0
-  );
+  return parsed !== undefined && compareVersions(parsed, [1, 4, 2]) >= 0;
 }
 
 /**

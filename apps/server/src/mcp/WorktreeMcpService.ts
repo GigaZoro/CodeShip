@@ -1,14 +1,12 @@
+import { CommandId, MessageId, type ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
-  CommandId,
-  MessageId,
-  type ProjectId,
   WorktreeMcpFailure,
   type WorktreeMcpContinuationStatus,
   type WorktreeMcpHandoffInput,
   type WorktreeMcpHandoffResult,
   type WorktreeMcpSetupScriptStatus,
   type WorktreeMcpStatusResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/worktreeMcp";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -222,6 +220,14 @@ const make = Effect.gen(function* () {
     }
 
     const ids = yield* handoffIds(scope);
+    // Binding can detach and stop the calling run, so its continuation names that run first.
+    const callingShell =
+      input.continuationPrompt === undefined
+        ? null
+        : yield* threadManagement
+            .getThreadShell(scope.thread.threadId)
+            .pipe(asOperationFailed(`Unable to read thread ${scope.thread.threadId}`));
+    const callingRunId = callingShell?.activeRunId ?? null;
 
     // Mask interruption after worktree creation through setup; binding can detach and interrupt the caller.
     return yield* Effect.uninterruptibleMask((restore) =>
@@ -317,6 +323,7 @@ const make = Effect.gen(function* () {
                     text: input.continuationPrompt,
                     attachments: [],
                     mode: "queue",
+                    ...(callingRunId === null ? {} : { demandSourceRunId: callingRunId }),
                     createdBy: "agent",
                     creationSource: "mcp",
                   })
@@ -416,13 +423,25 @@ const make = Effect.gen(function* () {
       const project = yield* loadProject(scope, projection.thread.projectId);
 
       const defaultStartFromOrigin = yield* readDefaultStartFromOrigin;
+      const worktreePath = projection.thread.worktreePath;
+      const unmergedWork =
+        worktreePath === null
+          ? null
+          : yield* gitWorkflow.unmergedWork({ cwd: worktreePath }).pipe(
+              Effect.map(({ unmergedCommitCount, changedFileCount }) => ({
+                unmergedCommitCount,
+                changedFileCount,
+              })),
+              Effect.catch((error) => Effect.succeed({ checkFailed: errorMessage(error) })),
+            );
 
       const result: WorktreeMcpStatusResult = {
-        attached: projection.thread.worktreePath !== null,
-        worktreePath: projection.thread.worktreePath,
+        attached: worktreePath !== null,
+        worktreePath,
         branch: projection.thread.branch,
         projectWorkspaceRoot: project.workspaceRoot,
         defaultStartFromOrigin,
+        unmergedWork,
       };
       return result;
     },

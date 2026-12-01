@@ -2,6 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 const execute = vi.hoisted(() => vi.fn());
 const startEffects = vi.hoisted(() => vi.fn());
@@ -19,6 +20,7 @@ import {
   hyprlandCaptureShortcut,
 } from "./HyprlandSnapShot.ts";
 import { CaptureSetupRequiredError } from "./linuxCaptureSession.ts";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 let directory: string;
 let paths: { bundle: string; dataHome: string };
@@ -69,7 +71,10 @@ afterEach(async () => {
 });
 it("installs offline at a stable executable path and probes only capabilities", async () => {
   await setup.perform("install-hyprland-helper");
-  expect((await NodeFSP.stat(hyprlandCaptureExecutable(paths))).mode & 0o777).toBe(0o755);
+  // Windows has no POSIX permission bits to assert.
+  if (!isWindowsHost) {
+    expect((await NodeFSP.stat(hyprlandCaptureExecutable(paths))).mode & 0o777).toBe(0o755);
+  }
   expect(await setup.state()).toMatchObject({ status: "ready", feedbackAvailable: true });
   expect(execute.mock.calls.map(([file, args]) => [file, args])).toEqual([
     [hyprlandCaptureExecutable(paths), ["check"]],
@@ -101,7 +106,7 @@ it("leaves first-time installation to explicit setup", async () => {
     code: "ENOENT",
   });
 });
-it("does not overwrite a linked executable", async () => {
+it.skipIf(!symlinksSupported)("does not overwrite a linked executable", async () => {
   const executable = hyprlandCaptureExecutable(paths);
   await NodeFSP.mkdir(NodePath.dirname(executable), { recursive: true });
   await NodeFSP.symlink(paths.bundle, executable);
