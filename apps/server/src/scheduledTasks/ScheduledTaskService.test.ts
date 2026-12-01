@@ -1340,6 +1340,12 @@ it.effect("a task that follows the default runs the scheduled tasks model and ke
         { ids: [task.id], followsDefaultModel: true },
         ScheduledTaskService.CHANGED_IN_APP,
       );
+      // Saved by the retired Auto: the task's pick becomes Auto, a fallback keeps its account.
+      const retiredAuto = JSON.stringify({ ...ownModel, autoAccount: true });
+      yield* sql`UPDATE scheduled_tasks SET model_selection_json = ${retiredAuto}, fallback_model_selections_json = ${`[${retiredAuto}]`} WHERE task_id = ${task.id}`;
+      const saved = (yield* service.list({ resolveModels: false })).tasks[0]!;
+      assert.deepEqual(saved.modelSelection, { ...ownModel, quotaAwareAuto: true });
+      assert.deepEqual(saved.fallbackModelSelections, [ownModel]);
       yield* service.delete({ id: task.id });
       assert.lengthOf(yield* sql`SELECT task_id FROM scheduled_task_default_model`, 0);
     }).pipe(Effect.provide(layer));
