@@ -916,6 +916,33 @@ describe("MessagesTimeline messages", () => {
     });
   });
 
+  it("clears the minimap's current turn on a thread switch until the new thread refreshes it", async () => {
+    setup();
+    const base = baseProps();
+    const turns = (prefix: string) =>
+      Array.from({ length: 16 }, (_, index) => [
+        message(`${prefix} question ${index}`, {}, `${prefix}-user-${index}`),
+        message(`${prefix} answer ${index}`, { role: "assistant" }, `${prefix}-assistant-${index}`),
+      ]).flat();
+    await using screen = await renderElement(
+      <MessagesTimeline {...base} timelineEntries={turns("a")} />,
+    );
+    await vi.waitFor(() => expect(screen.button("Previous turn")).not.toBeDisabled());
+
+    // Frozen frames hold the refresh back, so only the switch itself can clear the old position.
+    using _timers = fakeTimers();
+    await screen.rerender(
+      <MessagesTimeline
+        {...base}
+        routeThreadKey={`${base.routeThreadKey}-other`}
+        timelineEntries={turns("b")}
+      />,
+    );
+    expect(screen.button("Previous turn")).toBeDisabled();
+    await act(() => vi.advanceTimersByTime(1000));
+    await vi.waitFor(() => expect(screen.button("Previous turn")).not.toBeDisabled());
+  });
+
   it("keeps rows in item order after a reload or thread switch, before any timer runs", async () => {
     setup();
     // NVDA's browse mode keeps the first DOM order it reads, so a timer that sorts rows later is too late.

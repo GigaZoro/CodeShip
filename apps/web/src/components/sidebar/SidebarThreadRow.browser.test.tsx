@@ -447,37 +447,43 @@ describe("SidebarThreadRow marker priority", () => {
     ).toEqual(["tags"]);
   });
 
-  it("plays the status moment on a folder row whose status stands in for its marker", async () => {
-    using env = setup();
-    const thread = makeShell(localEnvId, {
-      id: ThreadId.make("thread-folder-moment"),
-      title: "Folder failed",
-      status: "failed",
-      latestRunId: RunId.make("run-folder-moment"),
-      lastError: "Process exited",
-    });
+  it.each([
+    { variant: "folder" as const, testId: "sidebar-row-folder" },
+    { variant: "line" as const, testId: "sidebar-row-line" },
+  ])(
+    "plays the status moment on a $variant row whose status stands in for its marker",
+    async ({ variant, testId }) => {
+      using env = setup();
+      const thread = makeShell(localEnvId, {
+        id: ThreadId.make(`thread-${variant}-moment`),
+        title: `${variant} failed`,
+        status: "failed",
+        latestRunId: RunId.make(`run-${variant}-moment`),
+        lastError: "Process exited",
+      });
 
-    await using screen = await render(
-      <RegistryContext.Provider value={env.registry}>
-        <TooltipProvider delay={0}>
-          <ul>
-            <SortableThreadRow {...makeRowProps({ thread, variant: "folder" })} />
-          </ul>
-        </TooltipProvider>
-      </RegistryContext.Provider>,
-    );
+      await using screen = await render(
+        <RegistryContext.Provider value={env.registry}>
+          <TooltipProvider delay={0}>
+            <ul>
+              <SortableThreadRow {...makeRowProps({ thread, variant })} />
+            </ul>
+          </TooltipProvider>
+        </RegistryContext.Provider>,
+      );
 
-    const marker = screen.container.querySelector<HTMLElement>(
-      '[data-testid="sidebar-row-folder"] [data-row-marker="failed"]',
-    );
-    expect(marker).not.toBeNull();
-    publishStatusMoment({
-      key: scopedThreadKey(scopeThreadRef(localEnvId, thread.id)),
-      kind: "failed",
-      seq: 1,
-    });
-    await vi.waitFor(() => expect(marker!.dataset.statusMoment).toBe("failed"));
-  });
+      const marker = screen.container.querySelector<HTMLElement>(
+        `[data-testid="${testId}"] [data-row-marker="failed"]`,
+      );
+      expect(marker).not.toBeNull();
+      publishStatusMoment({
+        key: scopedThreadKey(scopeThreadRef(localEnvId, thread.id)),
+        kind: "failed",
+        seq: 1,
+      });
+      await vi.waitFor(() => expect(marker!.dataset.statusMoment).toBe("failed"));
+    },
+  );
 
   it("renders failed directly in the marker slot on slim rows that have no status slot", async () => {
     using env = setup();

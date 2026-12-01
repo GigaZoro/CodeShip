@@ -2095,8 +2095,8 @@ const make = Effect.gen(function* () {
       timeoutMs: SETTLE_AFTER_RUN_WAIT_MS,
     });
     if (run?.status !== "completed") return;
-    // A request a release stored without its time counts from the run's start, never a later
-    // restart, so steers and watches since still outrank it and the thread stays active.
+    // A settle request saved by an older release without its time counts from its run's start,
+    // never a later restart, so steers and watches since still outrank it.
     const requestedAt =
       input.requestedAt ??
       (run.startedAt !== null ? DateTime.makeUnsafe(run.startedAt) : yield* DateTime.now);
@@ -2280,7 +2280,7 @@ const make = Effect.gen(function* () {
         threadId,
         runId: request.runId,
         action: request.action,
-        // A request a release stored without its time counts from its run's start.
+        // A settle request saved by an older release without its time counts from its run's start.
         ...(request.requestedAt === undefined
           ? {}
           : { requestedAt: DateTime.makeUnsafe(request.requestedAt) }),

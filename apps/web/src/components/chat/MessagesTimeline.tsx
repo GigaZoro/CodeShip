@@ -1073,6 +1073,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
     });
   });
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the old thread's prompt index and end state must not drive the highlight and Prev/Next while the new thread's restore is in flight
+  useLayoutEffect(() => {
+    minimapPosition.write({ currentPromptIndex: null, atEnd: false });
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- the identity is the trigger, not a value the body reads
+  }, [listIdentityKey, minimapPosition]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the minimap skips refreshes until the restore commits, and the restore can land without a scroll event
   useLayoutEffect(() => {
     if (!restoringThreadPosition) scheduleMinimapRefresh();

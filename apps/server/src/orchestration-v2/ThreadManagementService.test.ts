@@ -1724,10 +1724,36 @@ it.effect.each(["steer", "promoted_queued_to_steer"] as const)(
     }),
 );
 
-// regression: a request a release without `requestedAt` stored counted from the restart.
-it.effect(
-  "keeps a resumed settle without its request time from ending a watch the run started",
-  () =>
+// regression: a settle request saved by an older release without its time counted from the restart.
+// It must count from its run's start: later watches and steers keep the thread open, earlier ones do not.
+it.effect.each([
+  {
+    name: "a watch started before the run",
+    watchStartedAt: "2026-09-13T05:59:00.000Z",
+    steerCompletedAt: null,
+    settles: true,
+  },
+  {
+    name: "a watch started during the run",
+    watchStartedAt: "2026-09-13T06:30:00.000Z",
+    steerCompletedAt: null,
+    settles: false,
+  },
+  {
+    name: "a steer read before the run",
+    watchStartedAt: null,
+    steerCompletedAt: "2026-09-13T05:59:00.000Z",
+    settles: true,
+  },
+  {
+    name: "a steer read during the run",
+    watchStartedAt: null,
+    steerCompletedAt: "2026-09-13T06:30:00.000Z",
+    settles: false,
+  },
+])(
+  "settles a resumed request without its time only when no later activity follows ($name)",
+  ({ watchStartedAt, steerCompletedAt, settles }) =>
     Effect.gen(function* () {
       const projectId = ProjectId.make("project:thread-management:resumed-watch");
       const threadId = ThreadId.make("thread:thread-management:resumed-watch");
@@ -1749,7 +1775,8 @@ it.effect(
                   projectId,
                   deletedAt: null,
                   organizeAfterRun: { runId, action: "settle" },
-                  pullRequests: [{ watch: { startedAt: "2026-09-13T06:30:00.000Z" } }],
+                  pullRequests:
+                    watchStartedAt === null ? [] : [{ watch: { startedAt: watchStartedAt } }],
                 },
                 runs: [
                   {
@@ -1760,7 +1787,19 @@ it.effect(
                     completedAt: DateTime.makeUnsafe("2026-09-13T07:00:00.000Z"),
                   },
                 ],
-                turnItems: [],
+                turnItems:
+                  steerCompletedAt === null
+                    ? []
+                    : [
+                        {
+                          runId,
+                          type: "user_message",
+                          inputIntent: "steer",
+                          status: "completed",
+                          createdAt: steerCompletedAt,
+                          completedAt: steerCompletedAt,
+                        },
+                      ],
               } as unknown as OrchestrationV2ThreadProjection),
             dispatch: (command) =>
               Effect.sync(() => {
@@ -1778,7 +1817,7 @@ it.effect(
 
       yield* service.organizeAfterRun({ projectId, threadId, runId, action: "settle" });
 
-      expect(dispatched.map((command) => command.type)).not.toContain("thread.settle");
+      expect(dispatched.map((command) => command.type).includes("thread.settle")).toBe(settles);
     }),
 );
 
