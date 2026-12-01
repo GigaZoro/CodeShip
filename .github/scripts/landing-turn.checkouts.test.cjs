@@ -380,7 +380,7 @@ test("waiting for a precheck slot records localSlotWait separately and rebases o
   }
 });
 
-test("rebase-after-wait relaunches when .github/scripts/ changed, re-checks notesMergeProblem, and records latestBase on conflict", async () => {
+test("rebase-after-wait relaunches when .github/scripts/ changed, and records latestBase on conflict", async () => {
   const { root, origin, git, clone, commit, dir } = checkoutFixture();
   let holder = null;
   let verifyFree = null;
@@ -427,42 +427,7 @@ test("rebase-after-wait relaunches when .github/scripts/ changed, re-checks note
     verifyFree.release();
     verifyFree = null;
 
-    // Case 2: origin breaks .gitattributes release-notes merge driver while we wait -> throws notesMergeProblem after rebase.
-    const brokenBaseMover = clone("broken-notes");
-    holder = await acquireCheckoutSlot({ cwd: dir, role: "preWait", warmLimit: 1 });
-    await assert.rejects(
-      () =>
-        land({
-          cwd: dir,
-          remote: origin,
-          warmLimit: 1,
-          waitSlot: async () => {
-            fs.writeFileSync(
-              path.join(brokenBaseMover, ".gitattributes"),
-              "docs/release-notes.md -merge\n",
-            );
-            git(brokenBaseMover, "add", ".gitattributes");
-            git(brokenBaseMover, "commit", "-qm", "break release-notes driver");
-            git(brokenBaseMover, "push", "-q", "origin", "HEAD:main");
-            holder.release();
-            holder = null;
-          },
-          check: () => assert.fail("should fail notesMergeProblem before checking"),
-        }),
-      /release-notes: rebases and merges here/,
-    );
-    // Restore .gitattributes on origin and dir so Case 3 starts clean.
-    fs.writeFileSync(
-      path.join(brokenBaseMover, ".gitattributes"),
-      "docs/release-notes.md merge=release-notes\n",
-    );
-    git(brokenBaseMover, "add", ".gitattributes");
-    git(brokenBaseMover, "commit", "-qm", "restore release-notes driver");
-    git(brokenBaseMover, "push", "-q", "origin", "HEAD:main");
-    git(dir, "fetch", "-q", "origin", "main");
-    git(dir, "rebase", "-q", "FETCH_HEAD");
-
-    // Case 3: origin edits mine.txt while we wait -> rebase conflicts and landings.jsonl records latestBase.
+    // Case 2: origin edits mine.txt while we wait -> rebase conflicts and landings.jsonl records latestBase.
     const conflictMover = clone("conflict-mover");
     holder = await acquireCheckoutSlot({ cwd: dir, role: "preWait", warmLimit: 1 });
     await assert.rejects(

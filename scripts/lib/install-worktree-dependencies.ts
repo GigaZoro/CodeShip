@@ -35,7 +35,6 @@ export const setupStatus = (cwd: string, ...paths: string[]) =>
 export const hasSetupEntry = async (file: string) =>
   (await NodeFSP.lstat(file).catch(missingSetupPath)) !== undefined;
 
-const prepareCommand = "node .github/scripts/release-notes.cjs configure";
 const lifecycle = [
   "preinstall",
   "install",
@@ -238,18 +237,7 @@ const canRunPreparePrivately = async (cwd: string, manifests: readonly string[])
     const data = (await readJson(NodePath.join(cwd, manifest))) as {
       scripts?: Record<string, unknown>;
     };
-    if (
-      lifecycle.some(
-        (name) =>
-          data.scripts?.[name] !== undefined &&
-          !(
-            manifest === "package.json" &&
-            name === "prepare" &&
-            data.scripts[name] === prepareCommand
-          ),
-      )
-    )
-      return false;
+    if (lifecycle.some((name) => data.scripts?.[name] !== undefined)) return false;
   }
   return true;
 };
@@ -471,18 +459,5 @@ export const installWorktreeDependencies = async (
   } finally {
     if (stageInspected ?? (await inspectWindowsStage()))
       await NodeFSP.rm(staging, { recursive: true, force: true });
-  }
-};
-
-export const configureWorktreePrepare = async (worktree: string) => {
-  if (await hasSetupEntry(NodePath.join(worktree, ".github/scripts/release-notes.cjs"))) {
-    NodeChildProcess.execFileSync(
-      process.execPath,
-      [".github/scripts/release-notes.cjs", "configure"],
-      {
-        cwd: worktree,
-        stdio: "inherit",
-      },
-    );
   }
 };

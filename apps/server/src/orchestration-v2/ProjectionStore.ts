@@ -955,6 +955,11 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     demandId: string,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  /** Threads an enabled scheduled task will run in again: `hasScheduledFollowUp` on a candidate. */
+  readonly getScheduledFollowUpThreadIds: () => Effect.Effect<
+    ReadonlyArray<ThreadId>,
+    ProjectionStoreV2Error
+  >;
   readonly getThreadsWithPullRequests: (
     threadId?: ThreadId,
     options?: { readonly includeArchived?: boolean },
@@ -10580,6 +10585,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       return { providerThreadsByThreadId, pendingTurnItemsByThreadId };
     });
 
+    const selectScheduledFollowUpThreadIds = (threadId?: ThreadId) =>
+      sql<{ readonly thread_id: string }>`
+        SELECT DISTINCT thread_id FROM scheduled_tasks
+        WHERE enabled = 1 AND next_run_at IS NOT NULL
+          AND ${threadId === undefined ? sql`thread_id IS NOT NULL` : sql`thread_id = ${threadId}`}
+      `.pipe(Effect.map((rows) => rows.map((row) => ThreadId.make(row.thread_id))));
+
+    const getScheduledFollowUpThreadIds: ProjectionStoreV2Shape["getScheduledFollowUpThreadIds"] =
+      () =>
+        selectScheduledFollowUpThreadIds().pipe(
+          Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+        );
+
     const getSettlementCandidates: ProjectionStoreV2Shape["getSettlementCandidates"] = (threadId) =>
       sql
         .withTransaction(
@@ -10734,14 +10752,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           `;
             if (rows.length === 0) return [];
             const threadIds = rows.map((row) => ThreadId.make(row.thread_id));
-            const followUpThreadIds = new Set(
-              (yield* sql<{ readonly thread_id: string }>`
-                SELECT DISTINCT thread_id FROM scheduled_tasks
-                WHERE enabled = 1 AND next_run_at IS NOT NULL
-                  AND ${threadId === undefined ? sql`thread_id IS NOT NULL` : sql`thread_id = ${threadId}`}
-              `).map((row) => row.thread_id),
+            const followUpThreadIds = new Set<string>(
+              yield* selectScheduledFollowUpThreadIds(threadId),
             );
-            // The first two terms match orchestration_v2_projection_threads_launched_from_idx.
+            // The WHERE terms match orchestration_v2_projection_threads_active_launched_from_idx.
             const activeLauncherIds = new Set(
               (yield* sql<{ readonly launcher_id: string }>`
                 SELECT DISTINCT CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.launchedFrom.threadId') END AS launcher_id
@@ -11986,6 +12000,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       findThread: readOnReader(findThread),
       getSettlementCandidates: readOnReader(getSettlementCandidates),
       hasOtherRunDemand: readOnReader(hasOtherRunDemand),
+      getScheduledFollowUpThreadIds: readOnReader(getScheduledFollowUpThreadIds),
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
       getThreadTitles: readOnReader(getThreadTitles),
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),

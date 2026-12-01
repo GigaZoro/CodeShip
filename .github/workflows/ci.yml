@@ -382,7 +382,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_web != 'false' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -429,6 +429,12 @@ jobs:
 
       - name: Test
         run: vp run --filter @t3tools/web test --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
+      # Fails when a render scenario's React commits grow more than 15% over
+      # apps/web/test/render-baseline.json; long tasks only warn. It runs every scenario, so once.
+      - name: Check render budget
+        if: matrix.shard == 1
+        run: node scripts/render-metrics.ts check
 
   # apps/server sets `fileParallelism: false`, so its test files run strictly
   # one at a time. Sharding spreads them over separate runners instead of

@@ -35,15 +35,19 @@ export default Effect.gen(function* () {
     )
   `;
 
-  // Released builds created migration 50's launchedFrom index without json_valid.
-  yield* sql`DROP INDEX IF EXISTS orchestration_v2_projection_threads_launched_from_idx`;
+  // Released migration 53 created the active launchedFrom index without json_valid. The guarded
+  // launchedFrom term comes first, so a malformed payload never reaches the other extracts.
+  // ProjectionStore's settlement query repeats this WHERE clause exactly.
+  yield* sql`DROP INDEX IF EXISTS orchestration_v2_projection_threads_active_launched_from_idx`;
   yield* sql`
-    CREATE INDEX orchestration_v2_projection_threads_launched_from_idx
+    CREATE INDEX orchestration_v2_projection_threads_active_launched_from_idx
     ON orchestration_v2_projection_threads(
       CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.launchedFrom.threadId') END
     )
     WHERE deleted_at IS NULL
       AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.launchedFrom.threadId') END IS NOT NULL
+      AND json_extract(payload_json, '$.archivedAt') IS NULL
+      AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
   `;
 
   yield* sql`DROP INDEX IF EXISTS orchestration_v2_projection_provider_turns_answered_attempt_idx`;

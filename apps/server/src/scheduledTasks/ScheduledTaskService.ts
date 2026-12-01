@@ -106,6 +106,7 @@ import * as Metric from "effect/Metric";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import type * as Scope from "effect/Scope";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -685,6 +686,8 @@ export class ScheduledTaskService extends Context.Service<
       readonly resolveModels?: boolean;
     }) => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
     readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
+    /** Signals that a task may have changed, without reading the list. Subscribes in the scope. */
+    readonly subscribeChanges: Effect.Effect<Stream.Stream<void>, never, Scope.Scope>;
     readonly upsert: (
       input: ScheduledTaskUpsertInput,
       by: ScheduledTaskChanger,
@@ -8127,6 +8130,7 @@ export const layer = Layer.effect(
     return ScheduledTaskService.of({
       list,
       subscribeList,
+      subscribeChanges: PubSub.subscribe(changesPubSub).pipe(Effect.map(Stream.fromSubscription)),
       upsert,
       setEnabled,
       setPlacement,

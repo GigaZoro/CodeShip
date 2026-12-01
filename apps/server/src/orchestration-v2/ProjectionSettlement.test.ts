@@ -482,6 +482,11 @@ it.effect("sql: only a message a person typed counts as written, and claims a sc
       }),
     );
     assert.isFalse((yield* candidate).hasPersonWrittenMessage);
+    // The server's "continue" still advances the merge-settlement clock.
+    assert.equal(
+      DateTime.formatIso((yield* candidate).latestUserAuthoredMessageAt!),
+      DateTime.formatIso(now),
+    );
     assert.isNotNull(yield* settlesAsScheduled);
 
     // A person replying claims the scheduled run's chat.

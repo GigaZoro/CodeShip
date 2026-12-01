@@ -6,6 +6,7 @@ One benchmark per surface, a CI gate on wire size, and a startup profiler:
 | :--------------------- | :-------------------------------- | :--------------------------------------------------------------------------- |
 | Server process         | `vp run report:server`            | [`scripts/metrics/server`](../../scripts/metrics/server)                     |
 | Web client             | `vp run report:client`            | [`scripts/metrics/web`](../../scripts/metrics/web)                           |
+| Web render budget      | CI (Test Web), `check:changed`    | [`scripts/render-metrics.ts`](../../scripts/render-metrics.ts)               |
 | Mobile client          | `vp run mobile:metrics`           | [`scripts/metrics/mobile`](../../scripts/metrics/mobile)                     |
 | Thread payload budgets | CI (`thread-transfer-report.yml`) | [`apps/server/integration`](../../apps/server/integration) `TransferBudget*` |
 | Cold start             | `vp run profile:startup`          | [`scripts/profile-startup.mjs`](../../scripts/profile-startup.mjs)           |
@@ -105,6 +106,19 @@ so read its long tasks, not its input task.
 `noise <ab dirs of one checkout against itself> --out floors.json` measures each metric's A/A
 spread and writes a floor per metric, and which are too noisy to gate on; pass it to `compare` or
 `ab` with `--floors`. Calibrate per machine; without floors, defaults apply.
+
+## Web render budget
+
+`node scripts/render-metrics.ts check` runs the vitest `renders` project
+(`apps/web/test/*.renders.tsx`) in Chromium and counts React commits and component renders per
+scenario, including a 300-event streaming agent turn. It fails when a scenario's commits grow more
+than 15% (and more than 2 commits) over
+[`apps/web/test/render-baseline.json`](../../apps/web/test/render-baseline.json); long tasks only
+warn. CI's Test Web job runs it once, and `vp run check:changed` runs it when web or client-runtime
+source or the harness changes. After an intended change, refresh the baseline with
+`node scripts/render-metrics.ts run --out apps/web/test/render-baseline.json`; `compare` prints the
+per-scenario and per-component deltas between two reports. Unlike `report:client --renders`, it
+needs no production build or server, so it gates every pull request.
 
 ## Mobile switch metrics
 

@@ -65,6 +65,7 @@ jobs:
           sparse-checkout: |
             /.env.example
             /docs/release-notes.md
+            /docs/release-notes.d/
             /.github/scripts/fork-release.cjs
             /.github/scripts/git-history.cjs
             /.github/scripts/release-notes.cjs
@@ -263,6 +264,7 @@ jobs:
           fetch-depth: 0
           sparse-checkout: |
             /docs/release-notes.md
+            /docs/release-notes.d/
             /.github/scripts/fork-release.cjs
             /.github/scripts/git-history.cjs
             /.github/scripts/release-notes.cjs

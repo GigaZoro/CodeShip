@@ -60,6 +60,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerActivation from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -771,6 +772,42 @@ function readsFreshGitState(
   );
 }
 
+function appThread(
+  id: string,
+  settledOverride: OrchestrationV2AppThread["settledOverride"],
+  worktreePath: string | null = null,
+  overrides: Partial<OrchestrationV2AppThread> = {},
+): OrchestrationV2AppThread {
+  const threadId = ThreadId.make(id);
+  return {
+    createdBy: "user",
+    creationSource: "web",
+    id: threadId,
+    projectId: PROJECT_ID,
+    title: id,
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath,
+    activeProviderThreadId: null,
+    lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+    forkedFrom: null,
+    createdAt: DateTime.makeUnsafe(NOW),
+    updatedAt: DateTime.makeUnsafe(NOW),
+    archivedAt: null,
+    settledOverride,
+    settledAt: settledOverride === "settled" ? DateTime.makeUnsafe(NOW) : null,
+    lastVisitedAt: null,
+    deletedAt: null,
+    ...overrides,
+  };
+}
+
+const launchedAppThread = (id: string, launcherId: ThreadId) =>
+  appThread(id, "settled", null, { launchedFrom: { threadId: launcherId } });
+
 interface HarnessOptions {
   readonly snapshot: SettlementSnapshot;
   readonly settings?: ContractServerSettings;
@@ -789,6 +826,7 @@ interface HarnessOptions {
   readonly hasActiveSubprocess?: (input: { readonly threadId: string }) => Effect.Effect<boolean>;
   readonly currentThreads?: ReadonlyArray<OrchestrationV2AppThread>;
   readonly projections?: ProjectionStore.ProjectionStoreV2Shape;
+  readonly scheduledFollowUpThreadIds?: ReadonlyArray<ThreadId>;
 }
 
 const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options: HarnessOptions) {
@@ -821,6 +859,10 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
   const pullRequestLinks = yield* Ref.make<ReadonlyArray<string>>([]);
   const domainEvents = yield* PubSub.unbounded<OrchestrationV2DomainEvent>();
   const observedEvents = yield* Queue.unbounded<EventId>();
+  const scheduledTaskChanges = yield* PubSub.unbounded<void>();
+  const scheduledFollowUpThreadIds = yield* Ref.make<ReadonlyArray<ThreadId>>(
+    options.scheduledFollowUpThreadIds ?? [],
+  );
   const closedIdle = yield* Queue.unbounded<{ readonly threadId: string }>();
   const scriptRuns =
     yield* Queue.unbounded<ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput>();
@@ -935,6 +977,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
               ),
           ),
         ),
+      getScheduledFollowUpThreadIds: () => Ref.get(scheduledFollowUpThreadIds),
       getThread: (threadId) => {
         if (options.projections) return options.projections.getThread(threadId);
         const thread = options.currentThreads?.find((candidate) => candidate.id === threadId);
@@ -957,6 +1000,11 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     }),
     Layer.mock(ProjectService.ProjectService)({
       getShell: () => Effect.succeedNone,
+    }),
+    Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+      subscribeChanges: PubSub.subscribe(scheduledTaskChanges).pipe(
+        Effect.map(Stream.fromSubscription),
+      ),
     }),
     Layer.mock(GitWorkflowService.GitWorkflowService)({
       unmergedWork: () =>
@@ -1056,6 +1104,8 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     scriptRuns,
     observedEvents,
     publishEvent: (event: OrchestrationV2DomainEvent) => PubSub.publish(domainEvents, event),
+    scheduledFollowUpThreadIds,
+    publishScheduledTaskChange: PubSub.publish(scheduledTaskChanges, undefined),
     updateSettings,
     publishRefresh: PubSub.publish(pullRequestRefreshes, 1),
     publishMerge: PubSub.publish(mergedPullRequests, {
@@ -1086,36 +1136,6 @@ const projectionStoreSql = ProjectionStore.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerMemory),
 );
 
-const appThread = (
-  id: string,
-  settledOverride: OrchestrationV2AppThread["settledOverride"],
-  worktreePath: string | null = null,
-): OrchestrationV2AppThread => {
-  const threadId = ThreadId.make(id);
-  return {
-    createdBy: "user",
-    creationSource: "web",
-    id: threadId,
-    projectId: PROJECT_ID,
-    title: id,
-    providerInstanceId: ProviderInstanceId.make("codex"),
-    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
-    runtimeMode: "full-access",
-    interactionMode: "default",
-    branch: null,
-    worktreePath,
-    activeProviderThreadId: null,
-    lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
-    forkedFrom: null,
-    createdAt: DateTime.makeUnsafe(NOW),
-    updatedAt: DateTime.makeUnsafe(NOW),
-    archivedAt: null,
-    settledOverride,
-    settledAt: settledOverride === "settled" ? DateTime.makeUnsafe(NOW) : null,
-    lastVisitedAt: null,
-    deletedAt: null,
-  };
-};
 const settledEvent = (thread: OrchestrationV2AppThread): OrchestrationV2DomainEvent => ({
   type: "thread.settled",
   id: EventId.make(`event:settled:${thread.id}`),
@@ -1258,6 +1278,185 @@ describe("ThreadSettlementServiceV2 worker", () => {
         }),
       ),
   );
+
+  describe("agent-started chains", () => {
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      sidebarAutoSettleAfterDays: null,
+      sidebarAutoSettleOnMerge: false,
+      sidebarAutoSettleScheduledThreads: true,
+    };
+    const finishedAt = DateTime.makeUnsafe("2026-08-20T00:00:00.000Z");
+    const agentStarted = (id: string, overrides: Partial<SettlementShell> = {}) =>
+      makeThread(id, {
+        startedByScheduledTask: true,
+        status: "completed",
+        latestRunCompletedAt: finishedAt,
+        latestUserMessageAt: null,
+        ...overrides,
+      });
+    const runEnded = (threadId: ThreadId): OrchestrationV2DomainEvent => ({
+      type: "run.background-work-cancelled",
+      id: EventId.make(`event:run-ended:${threadId}`),
+      threadId,
+      occurredAt: DateTime.makeUnsafe(NOW),
+      payload: { runId: RunId.make(`run:${threadId}`), restartCancelledBackgroundWork: [] },
+    });
+
+    it.effect("settles a launcher from its launched child's settle, not the next full sweep", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const launcher = agentStarted("launcher", { hasActiveLaunchedChat: true });
+          const running = agentStarted("launched-child", {
+            startedByScheduledTask: false,
+            launchedFrom: { threadId: launcher.id },
+            status: "running",
+            activityRunStatus: "running",
+          });
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([launcher, running]),
+            settings,
+            currentThreads: [launchedAppThread(running.id, launcher.id)],
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            // The launcher's own turn ends while its launched child still works.
+            yield* fixture.publishEvent(runEnded(launcher.id));
+            yield* Queue.take(fixture.snapshotReads);
+            yield* service.drain;
+            assert.deepStrictEqual(yield* Ref.get(fixture.commands), []);
+
+            const finished = { ...running, status: "completed" as const, activityRunStatus: null };
+            yield* Ref.set(fixture.snapshots, makeSnapshot([launcher, finished]));
+            yield* fixture.publishEvent(runEnded(finished.id));
+            yield* Queue.take(fixture.snapshotReads);
+            yield* service.drain;
+
+            yield* Ref.set(
+              fixture.snapshots,
+              makeSnapshot([{ ...launcher, hasActiveLaunchedChat: false }]),
+            );
+            yield* fixture.publishEvent({
+              type: "thread.settled",
+              id: EventId.make("event:settled:launched-child"),
+              threadId: finished.id,
+              occurredAt: DateTime.makeUnsafe(NOW),
+              payload: launchedAppThread(finished.id, launcher.id),
+            });
+            yield* Queue.take(fixture.snapshotReads);
+            yield* service.drain;
+
+            expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual([
+              finished.id,
+              launcher.id,
+            ]);
+            expect(
+              (yield* service.recentDecisions).map(({ threadId, outcome, reason, blockers }) => ({
+                threadId,
+                outcome,
+                reason,
+                blockers,
+              })),
+            ).toEqual([
+              {
+                threadId: launcher.id,
+                outcome: "held",
+                reason: "agent-started-blocked",
+                blockers: ["launched-chat-active"],
+              },
+              {
+                threadId: finished.id,
+                outcome: "settled",
+                reason: "agent_started_complete",
+                blockers: [],
+              },
+              {
+                threadId: launcher.id,
+                outcome: "settled",
+                reason: "agent_started_complete",
+                blockers: [],
+              },
+            ]);
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+      ),
+    );
+
+    it.effect("records only the rule that settled a blocked agent-started thread", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          // A person replied, which blocks the agent-started rule; inactivity still settles it.
+          const replied = agentStarted("replied", {
+            latestUserMessageAt: finishedAt,
+            hasPersonWrittenMessage: true,
+          });
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([replied]),
+            settings: { ...settings, sidebarAutoSettleAfterDays: 7 },
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            yield* service.drain;
+            const before = (yield* service.recentDecisions).length;
+            // The run that ends changes the thread, so its sweep reads past the startup sweep's settle.
+            yield* Ref.set(
+              fixture.snapshots,
+              makeSnapshot([{ ...replied, updatedAt: DateTime.makeUnsafe(NOW) }]),
+            );
+            yield* fixture.publishEvent(runEnded(replied.id));
+            yield* Queue.take(fixture.snapshotReads);
+            yield* service.drain;
+
+            expect(
+              (yield* service.recentDecisions)
+                .slice(before)
+                .map(({ threadId, outcome, reason }) => ({
+                  threadId,
+                  outcome,
+                  reason,
+                })),
+            ).toEqual([{ threadId: replied.id, outcome: "settled", reason: "inactivity" }]);
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+      ),
+    );
+
+    it.effect("settles a thread as soon as its scheduled follow-up ends", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const waiting = agentStarted("follow-up-owner", { hasScheduledFollowUp: true });
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([waiting]),
+            settings,
+            scheduledFollowUpThreadIds: [waiting.id],
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            assert.deepStrictEqual(yield* Ref.get(fixture.commands), []);
+
+            yield* Ref.set(
+              fixture.snapshots,
+              makeSnapshot([{ ...waiting, hasScheduledFollowUp: false }]),
+            );
+            yield* Ref.set(fixture.scheduledFollowUpThreadIds, []);
+            yield* fixture.publishScheduledTaskChange;
+            yield* Queue.take(fixture.snapshotReads);
+            yield* service.drain;
+
+            expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual([
+              waiting.id,
+            ]);
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+      ),
+    );
+  });
 
   it.effect("opens a pull request for unmerged worktree work instead of settling it", () =>
     Effect.scoped(

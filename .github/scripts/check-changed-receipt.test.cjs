@@ -124,10 +124,10 @@ test("reads the working tree where the checkout and scratch objects hold the pat
 test("main refuses a push until check:changed passed for the exact tree it pushes", () =>
   withRoot((root) => {
     const { work, git, write, commit, push, pushGivingBack, base, objects } = fixture(root);
-    write("docs/release-notes.md", `${SECOND_NOTE}\n${FIRST_NOTE}`);
+    write("docs/release-notes.d/2026-11-15-second.md", SECOND_NOTE);
     write("app.txt", "two\n");
     write("helper.txt", "read by app.txt\n");
-    commit("docs/release-notes.md", "app.txt");
+    commit("docs/release-notes.d", "app.txt");
 
     const unchecked = pushGivingBack();
     assert.notEqual(unchecked.status, 0);

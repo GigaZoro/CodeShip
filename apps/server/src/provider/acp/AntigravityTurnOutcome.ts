@@ -7,6 +7,7 @@ import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { antigravityQuotaMeter } from "@t3tools/shared/usageLimits";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -14,6 +15,7 @@ import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import {
+  antigravityTimerDeadline,
   INVOKE_SUBAGENT_STEP_TYPE,
   MAX_STEP_BYTES,
   PLANNER_TOOL_CALLS,
@@ -426,44 +428,86 @@ const isFinishedAnswer = (payload: Uint8Array) => {
 // CORTEX_STEP_STATUS_ERROR: a failed step, which leaves no work running.
 const STEP_STATUS_ERROR = 7;
 
-const endsOnFinishedAnswer = (startIndex: number) => (database: NodeSqlite.DatabaseSync) => {
-  // A reply that says it is waiting looks finished too. Background commands stay unfinished
-  // in the log and subagents report back into the open prompt, so either keeps it running.
-  const backgroundWork = database
+// Unfinished steps read to find background work; this many counts as some.
+const MAX_UNFINISHED_ROWS = 16;
+
+const unfinishedSteps = (
+  database: NodeSqlite.DatabaseSync,
+  where: string,
+  ...params: ReadonlyArray<number>
+) =>
+  database
     .prepare(
-      `SELECT 1 FROM steps
-       WHERE status NOT IN (?, ?) OR (idx > ? AND step_type = ?)
-       LIMIT 1`,
-    )
-    .get(STEP_STATUS_DONE, STEP_STATUS_ERROR, startIndex, INVOKE_SUBAGENT_STEP_TYPE);
-  if (backgroundWork !== undefined) return false;
-  const row = database
-    .prepare(
-      `SELECT step_type AS type, status, step_format AS format,
+      `SELECT idx, step_format AS format,
               CASE WHEN length(step_payload) <= ? THEN step_payload END AS payload
-       FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1`,
+       FROM steps WHERE status NOT IN (?, ?) ${where}
+       ORDER BY idx DESC LIMIT ?`,
     )
-    .get(MAX_STEP_BYTES, startIndex);
-  return (
-    row?.type === PLANNER_RESPONSE_STEP_TYPE &&
-    row.status === STEP_STATUS_DONE &&
-    row.format === 0 &&
-    row.payload instanceof Uint8Array &&
-    isFinishedAnswer(row.payload)
+    .all(MAX_STEP_BYTES, STEP_STATUS_DONE, STEP_STATUS_ERROR, ...params, MAX_UNFINISHED_ROWS)
+    .map((row) => ({
+      index: Number(row.idx),
+      deadline:
+        row.format === 0 && row.payload instanceof Uint8Array
+          ? antigravityTimerDeadline(row.payload)
+          : undefined,
+    }));
+
+const endsOnFinishedAnswer =
+  (now: number) => (startIndex: number) => (database: NodeSqlite.DatabaseSync) => {
+    // A reply that says it is waiting looks finished too. Background commands stay unfinished
+    // in the log and subagents report back into the open prompt, so either keeps it running.
+    // So does the prompt's own timer, even past due: one that never fired is a stall. A timer
+    // an earlier, cancelled prompt left unfinished holds nothing once it is due.
+    const unfinished = unfinishedSteps(
+      database,
+      "OR (idx > ? AND step_type = ?)",
+      startIndex,
+      INVOKE_SUBAGENT_STEP_TYPE,
+    );
+    const backgroundWork =
+      unfinished.length >= MAX_UNFINISHED_ROWS ||
+      unfinished.some(
+        ({ index, deadline }) => index > startIndex || deadline === undefined || deadline > now,
+      );
+    if (backgroundWork) return false;
+    const row = database
+      .prepare(
+        `SELECT step_type AS type, status, step_format AS format,
+                CASE WHEN length(step_payload) <= ? THEN step_payload END AS payload
+         FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1`,
+      )
+      .get(MAX_STEP_BYTES, startIndex);
+    return (
+      row?.type === PLANNER_RESPONSE_STEP_TYPE &&
+      row.status === STEP_STATUS_DONE &&
+      row.format === 0 &&
+      row.payload instanceof Uint8Array &&
+      isFinishedAnswer(row.payload)
+    );
+  };
+
+const latestTimerDeadline = (startIndex: number) => (database: NodeSqlite.DatabaseSync) => {
+  const deadlines = unfinishedSteps(database, "AND idx > ?", startIndex).flatMap(({ deadline }) =>
+    deadline === undefined ? [] : [deadline],
   );
+  return deadlines.length === 0 ? undefined : Math.max(...deadlines);
 };
 
 /**
- * Antigravity can hold `session/prompt` open after its final reply. Returns a check of
- * whether the steps a prompt added end on a finished reply with no tool calls left, the
- * agent's own record that the turn is over. Without a readable log it never reports one.
+ * Reads a prompt's own steps: `answered` when they end on a finished reply with nothing left
+ * running, which Antigravity can hold `session/prompt` open past; `pendingTimer` as the epoch ms
+ * its latest unfinished native `schedule` timer is due, silent on ACP until then.
  */
-export const watchAntigravityPromptAnswer = Effect.fn("AntigravityTurnOutcome.watchAnswer")(
+export const watchAntigravityPromptLog = Effect.fn("AntigravityTurnOutcome.watchPromptLog")(
   function* (profileDirectory: string, sessionId: string) {
     const log = yield* openSessionLog(profileDirectory, sessionId);
-    if (log === undefined) return Effect.succeed(false);
-    return readPromptSteps(log, endsOnFinishedAnswer).pipe(
-      Effect.map((answered) => answered === true),
-    );
+    if (log === undefined) return { answered: Effect.succeed(false), pendingTimer: undefined };
+    return {
+      answered: Clock.currentTimeMillis.pipe(
+        Effect.flatMap((now) => readPromptSteps(log, endsOnFinishedAnswer(now))),
+        Effect.map((answered) => answered === true),
+      ),
+      pendingTimer: readPromptSteps(log, latestTimerDeadline),
+    };
   },
 );

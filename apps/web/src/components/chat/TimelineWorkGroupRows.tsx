@@ -471,7 +471,6 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
         )
       }
       active={live}
-      shimmer={live}
     />
   );
   const { groupId } = row;
@@ -495,7 +494,6 @@ function LiveActivityRow({
   toolIcon,
   failed = false,
   active = false,
-  shimmer = false,
 }: {
   label: ReactNode;
   iconName?: WorkEntryIconName;
@@ -504,10 +502,8 @@ function LiveActivityRow({
   toolIcon?: ToolActivityIcon | undefined;
   failed?: boolean;
   active?: boolean;
-  shimmer?: boolean;
 }) {
   const animated = active && !failed;
-  const showShimmer = animated && shimmer;
   return (
     <div
       ref={animated ? observeVisibleAnimation : undefined}
@@ -520,9 +516,9 @@ function LiveActivityRow({
         toolIcon={toolIcon}
         failed={failed}
         announceFailure={failed}
-        active={animated && !shimmer}
+        live={animated}
       />
-      {showShimmer ? (
+      {animated ? (
         <ActivityShimmerOverlay>
           <LiveActivityContent
             label={label}
@@ -544,7 +540,7 @@ function LiveActivityContent({
   toolIcon,
   failed = false,
   announceFailure = false,
-  active = false,
+  live = false,
   highlighted = false,
 }: {
   label: ReactNode;
@@ -553,7 +549,8 @@ function LiveActivityContent({
   toolIcon?: ToolActivityIcon | undefined;
   failed?: boolean;
   announceFailure?: boolean;
-  active?: boolean;
+  /** Calm hides the shimmer, so a live label keeps full contrast there instead. */
+  live?: boolean;
   highlighted?: boolean;
 }) {
   const showTrailingFailureMark =
@@ -592,8 +589,8 @@ function LiveActivityContent({
         <span
           className={cn(
             "block truncate",
+            live && "calm:text-foreground",
             highlighted && "text-foreground",
-            active && "live-tool-shine",
           )}
         >
           {label}

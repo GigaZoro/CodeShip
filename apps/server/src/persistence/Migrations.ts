@@ -190,8 +190,9 @@ import CodeShipMigration0049 from "./CodeShipMigrations/049_ApiCreditBalances.ts
 import CodeShipMigration0050 from "./CodeShipMigrations/050_LaunchedThreadIndex.ts";
 import CodeShipMigration0051 from "./CodeShipMigrations/051_SubagentsDropLaunchedFrom.ts";
 import CodeShipMigration0052 from "./CodeShipMigrations/052_OpeningUserMessageIndex.ts";
-import CodeShipMigration0053 from "./CodeShipMigrations/053_PayloadIndexesJsonValid.ts";
-import CodeShipMigration0054 from "./CodeShipMigrations/054_RunDemandIndex.ts";
+import CodeShipMigration0053 from "./CodeShipMigrations/053_ActiveLaunchedThreadIndex.ts";
+import CodeShipMigration0054 from "./CodeShipMigrations/054_PayloadIndexesJsonValid.ts";
+import CodeShipMigration0055 from "./CodeShipMigrations/055_RunDemandIndex.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -369,8 +370,9 @@ const codeShipMigrationEntries = [
   [50, "LaunchedThreadIndex", CodeShipMigration0050],
   [51, "SubagentsDropLaunchedFrom", CodeShipMigration0051],
   [52, "OpeningUserMessageIndex", CodeShipMigration0052],
-  [53, "PayloadIndexesJsonValid", CodeShipMigration0053],
-  [54, "RunDemandIndex", CodeShipMigration0054],
+  [53, "ActiveLaunchedThreadIndex", CodeShipMigration0053],
+  [54, "PayloadIndexesJsonValid", CodeShipMigration0054],
+  [55, "RunDemandIndex", CodeShipMigration0055],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(
@@ -562,7 +564,8 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
       toMigrationInclusive,
     ),
   ];
-  if (toMigrationInclusive === undefined) {
+  // A bounded upstream run leaves the fork ledger alone unless the caller bounds it too.
+  if (toMigrationInclusive === undefined || toCodeShipMigrationInclusive !== undefined) {
     plans.push(
       yield* planLedger(
         codeShipMigrationEntries,

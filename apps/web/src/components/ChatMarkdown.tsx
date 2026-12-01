@@ -2163,22 +2163,35 @@ function markdownIslandOptions(state: ChatMarkdownComponentState): MarkdownIslan
   return options;
 }
 
-const MarkdownSource = memo(function MarkdownSource({
-  text,
-  markdown,
-  cache,
-}: {
+interface MarkdownSourceProps {
   text: string;
   markdown: WordsHastOptions;
   /** The text will not change again; streamed text would only fill the cache with prefixes. */
   cache: boolean;
-}) {
+}
+
+/** Keeps, by block text, the parse of each block that rendered while it was still streaming. */
+const StreamingParsesContext = React.createContext<Map<string, () => void> | null>(null);
+
+// `cache` only decides whether a parse is stored, so a block that stops streaming keeps its render;
+// ChatMarkdown stores that parse through StreamingParsesContext instead.
+function sameMarkdownSource(previous: MarkdownSourceProps, next: MarkdownSourceProps) {
+  return previous.text === next.text && previous.markdown === next.markdown;
+}
+
+const MarkdownSource = memo(function MarkdownSource({
+  text,
+  markdown,
+  cache,
+}: MarkdownSourceProps) {
   const render = markdownRenderer(markdown);
   const entry = render.parse(text);
+  const streamingParses = use(StreamingParsesContext);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Caching during render would make React Compiler rebuild the element when `cache` flips.
   useEffect(() => {
     if (cache) render.remember(text, entry);
-  }, [render, text, entry, cache]);
+    else streamingParses?.set(text, () => render.remember(text, entry));
+  }, [render, text, entry, cache, streamingParses]);
   const islandState = use(ChatMarkdownRendererContext);
   return (
     <ChatMarkdownTextContext value={text}>
@@ -2187,7 +2200,7 @@ const MarkdownSource = memo(function MarkdownSource({
         : render.element(entry)}
     </ChatMarkdownTextContext>
   );
-});
+}, sameMarkdownSource);
 
 function ChatMarkdown({
   text,
@@ -2227,6 +2240,17 @@ function ChatMarkdown({
     insights: renderInsights && text.includes("★ Insight"),
   });
   const blocks = streamingBlocks ?? [text];
+  const [streamingParses] = useState(() => new Map<string, () => void>());
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- A block that finishes streaming does not render again, so its parse is stored here, after the commit that finished it.
+  useEffect(() => {
+    const streamingText = isStreaming ? blocks.at(-1) : undefined;
+    for (const [source, remember] of streamingParses) {
+      if (source === streamingText) continue;
+      // A streamed prefix that the block outgrew is dropped unstored.
+      if (blocks.includes(source)) remember();
+      streamingParses.delete(source);
+    }
+  }, [blocks, isStreaming, streamingParses]);
 
   return (
     <Root
@@ -2243,16 +2267,18 @@ function ChatMarkdown({
       onCopy={handleCopy}
     >
       <ChatMarkdownRendererContext value={componentState}>
-        {blocks.map((source, index) => (
-          <MarkdownSource
-            // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
-            key={index}
-            text={source}
-            markdown={markdown}
-            // Every block before the last is finished, so its parse can be reused.
-            cache={!props.isStreaming || index < blocks.length - 1}
-          />
-        ))}
+        <StreamingParsesContext value={streamingParses}>
+          {blocks.map((source, index) => (
+            <MarkdownSource
+              // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
+              key={index}
+              text={source}
+              markdown={markdown}
+              // Every block before the last is finished, so its parse can be reused.
+              cache={!props.isStreaming || index < blocks.length - 1}
+            />
+          ))}
+        </StreamingParsesContext>
       </ChatMarkdownRendererContext>
       {localMediaPreview ? (
         <ExpandedImageDialog preview={localMediaPreview} onClose={closeLocalMediaPreview} />

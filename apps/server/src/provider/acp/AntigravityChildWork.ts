@@ -25,7 +25,12 @@ import {
 
 // Field numbers from the runtime's trajectory protos (exa.cortex_pb).
 const STEP_METADATA = 5;
+const METADATA_CREATED_AT = 1;
 const METADATA_TOOL_CALL = 4;
+const TOOL_CALL_NAME = 2;
+const TOOL_CALL_ARGS = 3;
+const TIMESTAMP_SECONDS = 1;
+const TIMESTAMP_NANOS = 2;
 export const STEP_PLANNER_RESPONSE = 20;
 export const PLANNER_TOOL_CALLS = 7;
 const STEP_INVOKE_SUBAGENT = 143;
@@ -137,7 +142,16 @@ export function describeAntigravitySubagentLaunches(
 
 /** Length-delimited fields only; varints and fixed values are skipped. */
 export function protoFields(bytes: Uint8Array): ReadonlyArray<readonly [number, Uint8Array]> {
+  return scanProto(bytes).fields;
+}
+
+function protoVarint(bytes: Uint8Array, field: number): number | undefined {
+  return scanProto(bytes).varints.find(([number]) => number === field)?.[1];
+}
+
+function scanProto(bytes: Uint8Array) {
   const fields: Array<readonly [number, Uint8Array]> = [];
+  const varints: Array<readonly [number, number]> = [];
   let offset = 0;
   const varint = () => {
     let value = 0;
@@ -153,7 +167,7 @@ export function protoFields(bytes: Uint8Array): ReadonlyArray<readonly [number, 
     const key = varint();
     const wire = key % 8;
     const field = Math.floor(key / 8);
-    if (wire === 0) varint();
+    if (wire === 0) varints.push([field, varint()]);
     else if (wire === 1) offset += 8;
     else if (wire === 5) offset += 4;
     else if (wire === 2) {
@@ -164,7 +178,7 @@ export function protoFields(bytes: Uint8Array): ReadonlyArray<readonly [number, 
     } else throw new Error("Unsupported wire type");
   }
   if (offset > bytes.length) throw new Error("Truncated field");
-  return fields;
+  return { fields, varints };
 }
 
 // Keep a leading byte order mark: T3 stores launch text with it.
@@ -225,6 +239,31 @@ const plannerInvokeCallIds = safely((payload): ReadonlyArray<string> => {
     const id = text(call, 1);
     return text(call, 2) === "invoke_subagent" && id !== undefined ? [id] : [];
   });
+});
+
+// Longer timers than this get no stall exemption: real ones ran 1 to 25 minutes, and the
+// model, or text it read, picks the duration.
+const MAX_TIMER_SECONDS = 2 * 60 * 60;
+const decodeScheduleArgs = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ DurationSeconds: Schema.Finite })),
+);
+
+/** When a native `schedule` step's timer fires, in epoch milliseconds. */
+export const antigravityTimerDeadline = safely((payload): number | undefined => {
+  const metadata = message(payload, STEP_METADATA);
+  const call = message(metadata, METADATA_TOOL_CALL);
+  const created = message(metadata, METADATA_CREATED_AT);
+  const args = text(call, TOOL_CALL_ARGS);
+  if (text(call, TOOL_CALL_NAME) !== "schedule" || created === undefined || args === undefined) {
+    return undefined;
+  }
+  const seconds = protoVarint(created, TIMESTAMP_SECONDS);
+  const timer = decodeScheduleArgs(args);
+  if (seconds === undefined || Option.isNone(timer)) return undefined;
+  const duration = timer.value.DurationSeconds;
+  if (duration <= 0 || duration > MAX_TIMER_SECONDS) return undefined;
+  const nanos = protoVarint(created, TIMESTAMP_NANOS) ?? 0;
+  return seconds * 1_000 + Math.floor(nanos / 1_000_000) + duration * 1_000;
 });
 
 const payloadOf = (row: unknown) =>

@@ -5,6 +5,7 @@ import type { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import { sleepAwake } from "@t3tools/shared/AwakeTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -45,7 +46,7 @@ import {
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import {
-  watchAntigravityPromptAnswer,
+  watchAntigravityPromptLog,
   watchAntigravityPromptOutcome,
 } from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
@@ -359,7 +360,15 @@ export function makeAntigravityAcpAdapterFlavor(
               pendingUserInputCount = Math.max(0, pendingUserInputCount - 1);
             }).pipe(Effect.andThen(signalProgress(false))),
         );
-      const waitForIdleStall: Effect.Effect<void> = Effect.gen(function* () {
+      const silentFor = (gate: Deferred.Deferred<void>, duration: Duration.Input) =>
+        Effect.raceFirst(
+          Deferred.await(gate).pipe(Effect.as(false)),
+          sleepAwake(duration).pipe(Effect.as(true)),
+        );
+      // A pending native timer keeps the prompt silent until it fires, then one idle timeout.
+      const waitForIdleStall = Effect.fn("AntigravityAdapterV2.waitForIdleStall")(function* (
+        pendingTimer: Effect.Effect<number | undefined> | undefined,
+      ) {
         while (true) {
           const gate = progressChanged;
           if (pendingUserInputCount > 0) {
@@ -367,11 +376,18 @@ export function makeAntigravityAcpAdapterFlavor(
             continue;
           }
           const epoch = progressEpoch;
-          const winner = yield* Effect.raceFirst(
-            Deferred.await(gate).pipe(Effect.as("progress" as const)),
-            sleepAwake(idleTimeout).pipe(Effect.as("stalled" as const)),
-          );
-          if (winner === "stalled" && progressEpoch === epoch && pendingUserInputCount === 0) {
+          let silent = yield* silentFor(gate, idleTimeout);
+          while (silent) {
+            const deadline = pendingTimer === undefined ? undefined : yield* pendingTimer;
+            if (deadline === undefined) break;
+            const remainingMs = deadline + idleTimeoutMs - (yield* Clock.currentTimeMillis);
+            if (remainingMs <= 0) break;
+            yield* Effect.logInfo("orchestration-v2.antigravity-prompt-waiting-on-timer", {
+              remainingMs,
+            });
+            silent = yield* silentFor(gate, Duration.millis(remainingMs));
+          }
+          if (silent && progressEpoch === epoch && pendingUserInputCount === 0) {
             return;
           }
         }
@@ -447,17 +463,19 @@ export function makeAntigravityAcpAdapterFlavor(
                     ...payload,
                     prompt: [{ type: "text" as const, text: ANTIGRAVITY_STALL_RETRY_PROMPT_TEXT }],
                   };
-            const answered =
+            const promptLog =
               profileDirectory === undefined || activeSessionId === undefined
                 ? undefined
-                : yield* watchAntigravityPromptAnswer(profileDirectory, activeSessionId);
+                : yield* watchAntigravityPromptLog(profileDirectory, activeSessionId);
             const promptFiber = yield* runtime
               .prompt(attemptPayload, attempt === 0 ? promptOptions : undefined)
               .pipe(Effect.forkIn(scope));
             let answeredAtStall = false;
             // The log read below is async; anything that arrives during it resumes the wait.
             while (true) {
-              const watchdogFiber = yield* waitForIdleStall.pipe(Effect.forkIn(scope));
+              const watchdogFiber = yield* waitForIdleStall(promptLog?.pendingTimer).pipe(
+                Effect.forkIn(scope),
+              );
               const outcome = yield* Effect.raceFirst(
                 Fiber.await(promptFiber).pipe(
                   Effect.map((exit) => ({ _tag: "prompt" as const, exit })),
@@ -483,7 +501,7 @@ export function makeAntigravityAcpAdapterFlavor(
                 };
               }
               const stallEpoch = progressEpoch;
-              answeredAtStall = answered !== undefined && (yield* answered);
+              answeredAtStall = promptLog !== undefined && (yield* promptLog.answered);
               if (userCancelled) {
                 const promptExit = yield* Fiber.await(promptFiber);
                 if (Exit.isFailure(promptExit)) {

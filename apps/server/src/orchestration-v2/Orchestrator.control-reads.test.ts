@@ -1,5 +1,6 @@
 import {
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -3377,7 +3378,7 @@ it.effect("thread.create keeps launchedFrom only for an agent's own launch", () 
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const launchedFrom = { threadId: ThreadId.make("thread:launch-origin") };
-    const create = (name: string, createdBy: "user" | "agent") =>
+    const create = (name: string, createdBy: "user" | "agent", delegated = false) =>
       orchestrator.dispatch({
         type: "thread.create",
         commandId: CommandId.make(`create-launched:${name}`),
@@ -3392,11 +3393,25 @@ it.effect("thread.create keeps launchedFrom only for an agent's own launch", () 
         createdBy,
         creationSource: createdBy === "agent" ? "mcp" : "web",
         launchedFrom,
+        ...(delegated
+          ? {
+              delegatedFrom: {
+                environmentId: EnvironmentId.make("environment:delegator"),
+                threadId: ThreadId.make("thread:delegator"),
+                title: "Delegator",
+              },
+            }
+          : {}),
       });
     yield* create("user", "user");
     yield* create("agent", "agent");
+    // Another server owns a delegated task's outcome, so its launch does not hold a chat here.
+    yield* create("delegated", "agent", true);
     assert.isUndefined(
       (yield* projections.getThread(ThreadId.make("thread:launched:user"))).launchedFrom,
+    );
+    assert.isUndefined(
+      (yield* projections.getThread(ThreadId.make("thread:launched:delegated"))).launchedFrom,
     );
     assert.deepEqual(
       (yield* projections.getThread(ThreadId.make("thread:launched:agent"))).launchedFrom,

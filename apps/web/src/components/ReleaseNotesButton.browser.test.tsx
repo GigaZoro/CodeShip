@@ -1,7 +1,7 @@
 import { expect, it } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
-import releaseNotes from "../../../../docs/release-notes.md?raw";
+import releaseNotes from "virtual:release-notes";
 import { render } from "../../test/render";
 import "../index.css";
 import { ReleaseNotesButton } from "./ReleaseNotesButton";

@@ -6,7 +6,6 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { isProcessAlive } from "../packages/shared/src/processProbe.ts";
 import {
-  configureWorktreePrepare,
   hasSetupEntry,
   installWorktreeDependencies,
   inspectWindowsInPlaceModules,
@@ -332,8 +331,7 @@ const setup = async () => {
       if (sameFiles && canReuse) {
         requireActive();
         if (previousDone === priorProof.marker) return;
-        // A run that failed in configure left the proof but no success marker.
-        await configureWorktreePrepare(worktree);
+        // A run that stopped after writing the proof left no success marker.
         if (!(await hasSetupDone(doneMarker, priorProof.marker))) {
           if (previousDone !== undefined) NodeFS.unlinkSync(doneMarker);
           publishDone(priorProof.marker);
@@ -407,10 +405,7 @@ const setup = async () => {
         links,
       });
     }
-    requireActive();
     warnAboutStore();
-    // The proof is already recorded, so a failure here is retried from it, not from a reinstall.
-    if (sealed) await configureWorktreePrepare(worktree);
     requireActive();
     if (!(isWindows && (await hasSetupEntry(doneMarker)))) publishDone(marker);
   } catch (error) {

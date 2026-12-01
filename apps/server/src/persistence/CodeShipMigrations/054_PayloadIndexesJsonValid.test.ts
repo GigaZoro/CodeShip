@@ -10,7 +10,7 @@ const layer = it.layer(NodeSqliteClient.layer({ filename: ":memory:" }));
 const AT = "2026-11-15T00:00:00.000Z";
 const BROKEN = "{broken";
 
-layer("053_PayloadIndexesJsonValid", (it) => {
+layer("054_PayloadIndexesJsonValid", (it) => {
   // A new database runs the unguarded migrations 3, 10 and 13 before this one.
   it.effect("keeps a malformed payload writable in every table the fork indexes by payload", () =>
     Effect.gen(function* () {
@@ -31,6 +31,24 @@ layer("053_PayloadIndexesJsonValid", (it) => {
           "orchestration_v2_projection_runs_last_executed_idx",
           "orchestration_v2_provider_turns_codex_native_id_idx",
         ],
+      );
+
+      // ProjectionStore's settlement query for launchers that still have active launched chats.
+      const plan = yield* sql<{ readonly detail: string }>`
+        EXPLAIN QUERY PLAN
+        SELECT DISTINCT CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.launchedFrom.threadId') END
+        FROM orchestration_v2_projection_threads child
+        WHERE child.deleted_at IS NULL
+          AND CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.launchedFrom.threadId') END IS NOT NULL
+          AND CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.launchedFrom.threadId') END = 'thread-1'
+          AND json_extract(child.payload_json, '$.archivedAt') IS NULL
+          AND json_extract(child.payload_json, '$.settledOverride') IS NOT 'settled'
+      `;
+      assert.isTrue(
+        plan.some((row) =>
+          row.detail.includes("orchestration_v2_projection_threads_active_launched_from_idx"),
+        ),
+        plan.map((row) => row.detail).join("\n"),
       );
 
       yield* sql`

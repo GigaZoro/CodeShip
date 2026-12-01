@@ -18,6 +18,12 @@ const WorkflowJob = Schema.Struct({
       Schema.Struct({
         uses: Schema.optional(Schema.String),
         run: Schema.optional(Schema.String),
+        with: Schema.optional(
+          Schema.Record(
+            Schema.String,
+            Schema.Union([Schema.String, Schema.Boolean, Schema.Number]),
+          ),
+        ),
         env: Schema.optional(
           Schema.Record(
             Schema.String,
@@ -139,6 +145,15 @@ describe("fork release", () => {
     expect(Object.values(macos.jobs).flatMap(runnersOf).some(isMacosRunner)).toBe(true);
     // A shared group would hold the next release behind a macOS run waiting for a runner.
     expect(macos.concurrency?.group).not.toBe(release.concurrency?.group);
+  });
+
+  it("checks out the release note fragments wherever it checks out the release notes", () => {
+    const checkouts = Object.values(readWorkflow("release-fork.yml").jobs)
+      .flatMap((job) => job.steps ?? [])
+      .map((step) => String(step.with?.["sparse-checkout"] ?? "").split("\n"))
+      .filter((patterns) => patterns.includes("/docs/release-notes.md"));
+    expect(checkouts.length).toBeGreaterThan(0);
+    for (const patterns of checkouts) expect(patterns).toContain("/docs/release-notes.d/");
   });
 
   it("stages the native metadata package built for each released server", () => {

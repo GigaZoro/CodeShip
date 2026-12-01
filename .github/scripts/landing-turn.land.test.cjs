@@ -182,63 +182,6 @@ test("a second lander cannot push to main while the first holds the turn, and th
   }
 });
 
-test("a lander's release notes go among the ones main gained meanwhile by date, with no merge config set up", async () => {
-  const { root, origin, git, clone } = setup();
-  try {
-    const entry = (date, title) => `## ${date} — ${title}\n\n- ${title}.`;
-    const shipped = entry("2026-11-18", "Shipped");
-    const mine = entry("2026-11-18", "Mine");
-    const newer = entry("2026-11-19", "Newer");
-    const notesOf = (dir) => path.join(dir, "docs/release-notes.md");
-    const ship = (dir, ...entries) => {
-      fs.writeFileSync(notesOf(dir), `${entries.join("\n\n")}\n`);
-      git(dir, "add", ".");
-      git(dir, "commit", "-qm", "notes");
-    };
-    const seed = path.join(root, "seed");
-    fs.mkdirSync(path.join(seed, ".github/scripts"), { recursive: true });
-    fs.mkdirSync(path.join(seed, "docs"));
-    for (const file of ["release-notes.cjs", "git-history.cjs"]) {
-      fs.copyFileSync(path.join(__dirname, file), path.join(seed, ".github/scripts", file));
-    }
-    ship(seed, shipped);
-    git(seed, "push", "-q", "origin", "HEAD:main");
-    const lander = clone("lander");
-    ship(lander, mine, shipped);
-    const mover = clone("mover");
-    ship(mover, newer, shipped);
-    git(mover, "push", "-q", "origin", "HEAD:main");
-    // A local attribute outranks .gitattributes. The lander refuses before it waits behind another one's turn.
-    const local = path.join(lander, ".git/info/attributes");
-    fs.mkdirSync(path.dirname(local), { recursive: true });
-    const held = tryAcquire({ cwd: mover, remote: origin, runId: "mover" });
-    const waited = () => assert.fail("waited for the turn");
-    for (const rule of ["merge=union", "!merge"]) {
-      fs.writeFileSync(local, `docs/release-notes.md ${rule}\n`);
-      await assert.rejects(
-        () => land({ cwd: lander, remote: origin, check: () => true, sleep: waited }),
-        /instead of its driver/,
-      );
-    }
-    release({ cwd: mover, remote: origin }, held);
-    fs.rmSync(local);
-
-    // From a subdirectory too: the attribute is the notes' own, not one of a path below it.
-    const landFromDocs = () =>
-      land({ cwd: path.join(lander, "docs"), remote: origin, check: () => true });
-    assert.equal((await landFromDocs()).status, "rebased");
-    const result = await landFromDocs();
-
-    assert.equal(result.status, "landed");
-    assert.equal(
-      fs.readFileSync(notesOf(lander), "utf8"),
-      `${[newer, mine, shipped].join("\n\n")}\n`,
-    );
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("a lander adds its tool text bytes to the ones main gained meanwhile, with no merge config set up", async () => {
   const { root, git, clone } = setup();
   try {

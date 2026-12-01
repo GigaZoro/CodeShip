@@ -430,9 +430,13 @@ done
   };
   const commitChange = (dir, file, noteTitle) => {
     fs.writeFileSync(path.join(dir, file), `${file}\n`);
-    const notesPath = path.join(dir, "docs", "release-notes.md");
-    const existing = fs.readFileSync(notesPath, "utf8");
-    fs.writeFileSync(notesPath, `## 2026-11-27 — ${noteTitle}\n\n- Added ${file}.\n\n${existing}`);
+    const slug = noteTitle.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    const fragments = path.join(dir, "docs", "release-notes.d");
+    fs.mkdirSync(fragments, { recursive: true });
+    fs.writeFileSync(
+      path.join(fragments, `2026-11-27-${slug}.md`),
+      `## 2026-11-27 — ${noteTitle}\n\n- Added ${file}.\n`,
+    );
     git(dir, "add", ".");
     git(dir, "commit", "-qm", noteTitle);
   };

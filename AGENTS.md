@@ -106,7 +106,7 @@ When a task changes this repository and is done, land it on `main` in the same t
 
 ## Pull requests
 
-- Every shipment to `main` must prepend a dated entry to `docs/release-notes.md` in the same change, including fixes, maintenance, and documentation-only work. Write concise user-facing changes; preserve older entries. `vp run check:changed` and fork release preflight enforce this. See [Release notes](docs/operations/release.md#release-notes-for-every-shipment).
+- Every shipment to `main` must add a release note fragment, `docs/release-notes.d/<YYYY-MM-DD>-<slug>.md`, in the same change, including fixes, maintenance, and documentation-only work. It holds one `## YYYY-MM-DD — Title` entry with concise user-facing bullets. Never edit `docs/release-notes.md` or another change's fragment. `vp run check:changed` and fork release preflight enforce this. See [Release notes](docs/operations/release.md#release-notes-for-every-shipment).
 - Never make a PR unless the developer explicitly asks you to do so.
 - This fork's GitHub Issues are off: implement fixes, and file what remains in the Azure DevOps project `CodeShip` ([Working notes](docs/operations/development.md#working-notes)). In a checkout, `gh` defaults to upstream: pass `-R GigaZoro/CodeShip`.
 - `origin` is not always GitHub. Check `git remote get-url origin` before your first forge command and use that forge's CLI and skill. See [Forge mirror](docs/operations/development.md#forge-mirror-optional).

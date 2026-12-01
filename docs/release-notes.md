@@ -1,3 +1,37 @@
+## 2026-11-30 — Migrations keep the previous release able to open the database
+
+- Maintainers: a new test migrates a database to the previous release's migrations, then to
+  HEAD's, and fails when the previous release could no longer read it: a dropped or renamed
+  table or column, a changed column type, a column that became NOT NULL or generated, a new NOT
+  NULL column without a default, a changed primary key, or a dropped unique key. Drop something
+  only after a release has shipped without reading it and listed it in
+  `apps/server/src/persistence/retiredSchema.json`. This keeps going back one release safe
+  without restoring a snapshot.
+
+## 2026-11-30 — Release notes no longer conflict between changes
+
+- Each change now adds its release note as its own file, so changes landing at the same time and
+  updates from T3 Code no longer conflict over a shared file. The Release notes dialog and GitHub
+  releases show the same list as before.
+- The update from T3 Code writes its release note from the titles of the changes it brings in.
+
+## 2026-11-30 — Running tools shimmer without repainting, and streamed text fades in faster
+
+- A running tool's label in the chat now uses the same light sweep as Thinking, which the GPU moves without repainting the text. The old label shine repainted the row on every step for as long as a tool stayed silent. Reduced motion keeps the row still, and calm status colours show its label at full contrast without the sweep.
+- Each new paragraph of a streaming answer now fades in over 180ms instead of 600ms, so the text no longer trails the words it shows. Reduced motion still shows it at once.
+- Paragraphs of an answer that has finished streaming no longer render again when the answer completes.
+- Maintainers: `node scripts/render-metrics.ts check` replays a 300-event agent turn (40 tools, commentary, a growing diff and the answer) with the other render scenarios, and fails when a scenario's React commits grow more than 15% over `apps/web/test/render-baseline.json`. Long tasks are recorded and only warn. CI's Test Web job runs it, and `vp run check:changed` runs it when web or client-runtime source or the harness changes.
+
+## 2026-11-30 — Antigravity turns that wait on a timer no longer fail as stalled
+
+- When an Antigravity model sets one of its own timers (its `schedule` tool) and waits in the turn, T3.CodeShip now waits for the timer instead of aborting the turn after 10 silent minutes with "Antigravity model request stalled with no stream progress". A turn that stays silent for 10 minutes after its timer was due still counts as stalled and is retried once.
+- A timer left behind by a cancelled turn no longer stops later turns that have already answered from finishing when the agent holds them open.
+
+## 2026-11-30 — Chats that wait on a launched chat or a follow-up settle right away
+
+- With "Settle agent-started chats" on, a chat that was held only by a chat it launched now settles as soon as that chat finishes, settles, is archived or is deleted, instead of up to a minute later. A chat held by a scheduled follow-up settles as soon as the follow-up is turned off, deleted or runs out.
+- Maintainers: the server logs each auto-settle decision with the thread id, the rule and what held it, and keeps the last 200 decisions in memory for diagnosis. The index of launched chats now covers only active ones.
+
 ## 2026-11-30 — Settling or archiving a parent asks about its running child chats
 
 - Settling or archiving a chat whose child chats still run now asks first, with their count and titles: stop them and go on, keep them running and go on, or cancel. If a child cannot be stopped, the chat stays where it is. This applies on web, desktop and mobile, from the row's Settle button, menus, the command palette, shortcuts, drag-to-settle and multi-select, which asks once for all selected chats.
@@ -960,12 +994,6 @@
 
 - Text that web and mobile both show from the shared client package is now checked by the translation lint, so English that skips the translator is caught before it ships. Two labels it found, the working-agents count read by screen readers and the fallback workflow title, are now translated.
 
-## 2026-11-26 — Updates from T3 Code
-
-- The Issues page brings issues from configured trackers into one list. You can narrow it by project or status.
-- Chat timestamps follow system time-zone changes while the app is open. Scheduled times update when you change zones, too.
-- Pair existing linked environments again after upgrading. Renewed links now keep access to the threads they started, and unlinking a machine revokes its renewed credentials.
-
 ## 2026-11-26 — More precise provider quota readings
 
 - Usage updates now keep the time each quota window was observed. A new short-window reading leaves the weekly reading’s timestamp intact. Agents reading usage through MCP can distinguish separate Antigravity pools and see which models a limit applies to.
@@ -1912,32 +1940,6 @@
 ## 2026-11-19 — Release notes keep their order when a rebase meets another shipment's notes
 
 - Maintainers: when a rebase or merge meets new entries on both sides of `docs/release-notes.md`, a merge driver now places the other side's new entries by date. `vp i` sets it up, and the landing turn uses it on every machine. Before, git could splice an entry into the middle of another one's lines, or leave a conflict, so a landing failed its format check after waiting for its turn. An entry that was edited, dropped or reordered still merges as text. No change to the app.
-
-## 2026-11-19 — Follow-ups to the T3 Code update
-
-- On Windows, when a spawn helper fails, stopping the commands it started now times each command from its own start rather than from when it was queued. This narrows the chance that a process started meanwhile by a reused process id is stopped with them. A tree stop that fails or cannot start is now logged, and no longer falls back to ending the command by a process id that may already name another process. When a command's launch fails, or its spawn helper fails before it starts, its output now ends and its pending input writes fail, and input written or ended after the helper has let a command go fails at once. A command cancelled through its abort signal now reports the cancellation and is stopped with the signal it asked for, as Node does. A command reports that it closed only once its output has ended, also when its spawn helper fails.
-- Where commands start through spawn helpers (on Windows, and on Linux without GNU `env -C`), a command still running when the server shuts its spawn helpers down can still receive input, be stopped and report when it exits. A command whose output is closed after it exits, while a process it started still holds that output, now finishes instead of keeping the server running.
-- Maintainers: the lint rule against two tests with one title now recognizes `@effect/vitest`'s `layer`, and aliases of its `it` such as `it as effectIt`, only where the name resolves to that import as a value. A local helper or parameter named `layer` no longer opens a describe block, and tests written with an aliased `it` count. The rules that prefer `Effect.catchTags` and `Effect.fn` likewise no longer miss a call beside a local type named like the import.
-- Maintainers: when `node scripts/upstream-sync.ts begin` resumes a held sync branch that lacks the current main, it now fetches and merges main in as one of the run's merges, dating the sync's release-notes entries as `land` does, and prints the files left to resolve. Before, a branch held on a conflict with main had to be merged by hand, which skipped that dating and failed the release-notes check. If that merge is aborted instead, `land` merges main again rather than trying a push main refuses.
-
-## 2026-11-19 — Updates from T3 Code
-
-- A first run now opens one Welcome page instead of a three-step wizard.
-- Kiro joins the providers, and Claude Fable 5.2 is in the model picker. The picker checks for new models when it opens, and you can @-mention a model in the composer to name it for the agent.
-- A stopped chat resumes its provider session where it left off, `/clear` starts a fresh session in the same chat, and a scheduled task can run in one chat with a fresh session each run.
-- Agents can restyle T3.CodeShip with theme colors and CSS, and other apps can use T3.CodeShip through MCP: run **Use T3.CodeShip in another app (MCP)** from the command palette.
-- The computer stays awake while agents work (**Keep awake while agents work**, on by default), and you can send a message while its attachments still upload.
-- T3 Connect asks you to approve each new device, and an agent's sign-in can be approved through T3 Connect instead of a code.
-- Cursor usage and limits come from the Cursor account the Cursor agent signs in with, a `CURSOR_API_KEY`, or a token you give for limits. The **Enable Cursor usage** prompt and its macOS Keychain access are gone, and a machine with only the Cursor CLI's login shows no Cursor usage.
-- Pull request comments can be added to the chat, and watched pull requests react to check suites and host events instead of waiting for the two-minute sweep. GitLab reviews can request changes, and a merged merge request can be reverted.
-- In Ukrainian, the mobile app also translates the message of its alerts for an archived project, a draft or pending task being discarded, triage that could not start, and a server that could not be deregistered.
-- A subagent's thread settles when its parent thread settles, is archived or is deleted, even with automatic settlement turned off, and never opens a pull request for its work.
-- Maintainers: `vp run typecheck` and `vp run check:changed` print only Effect's errors and warnings. Its suggestions, which numbered several hundred after this update's Effect upgrade, stay in the editor.
-
-## 2026-11-19 — A held upstream sync resumes after upstream moves on
-
-- Maintainers: `node scripts/upstream-sync.ts begin` on a sync branch a held run pushed now reports `resumed` and keeps the upstream that branch merged, also when upstream has new commits since. It used to start a second upstream merge on top of the resolved one.
-- Maintainers: when `node scripts/upstream-sync.ts land` merges a main whose newest release-notes entry is newer than the sync's entries, the sync's entries now take that date, so the notes it puts on top stay newest first. Before, the release-notes check rejected them. When the new date would repeat a heading, `land` holds on the release-notes conflict instead.
 
 ## 2026-11-19 — Claude loads only the shared skills its own skills folder picks
 

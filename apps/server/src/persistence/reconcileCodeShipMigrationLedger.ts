@@ -56,6 +56,7 @@ export const legacyCodeShipMigrationNames = [
   "LaunchedThreadIndex",
   "SubagentsDropLaunchedFrom",
   "OpeningUserMessageIndex",
+  "ActiveLaunchedThreadIndex",
 ] as const;
 
 /** Resumable fork migrations whose cursor released builds kept in `migration_progress`. */

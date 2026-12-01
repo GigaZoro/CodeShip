@@ -8,22 +8,17 @@ import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
 
 import { recordPass } from "../../.github/scripts/check-changed-receipt.cjs";
-import { begin, checkCommand, land, recordCheck, RUN_LIMIT_MS, status } from "./upstream-sync.ts";
+import {
+  begin,
+  checkCommand,
+  land,
+  recordCheck,
+  RUN_LIMIT_MS,
+  status,
+  writeReleaseNote,
+} from "./upstream-sync.ts";
 
 const START = new Date("2026-11-16T07:00:00Z");
-// The repository's merge driver, which keeps release notes in date order in every fixture merge.
-const NOTES_DRIVER = {
-  ".gitattributes": "docs/release-notes.md merge=release-notes\n",
-  ...Object.fromEntries(
-    ["release-notes.cjs", "git-history.cjs"].map((script) => [
-      `.github/scripts/${script}`,
-      NodeFS.readFileSync(
-        NodePath.join(import.meta.dirname, "../../.github/scripts", script),
-        "utf8",
-      ),
-    ]),
-  ),
-};
 /** Release notes with one bullet per `YYYY-MM-DD — Title` entry. */
 const notes = (...entries: Array<string>) =>
   entries.map((entry) => `## ${entry}\n\n- ${entry.split(" — ")[1]}\n`).join("\n");
@@ -77,7 +72,6 @@ function fixture(
   commitFiles(
     path("seed"),
     {
-      ...NOTES_DRIVER,
       "docs/release-notes.md": notes("2026-11-01 — Old"),
       "shared.txt": "a\n",
       ...options.seed,
@@ -108,6 +102,13 @@ function fixture(
     sync,
     originMain: () => git(path("origin.git"), "rev-parse", "main"),
     head: () => git(sync, "rev-parse", "HEAD"),
+    /** Upstream gains a commit for each title, before the sync begins. */
+    addUpstreamCommits: (...titles: Array<string>) => {
+      for (const title of titles) {
+        git(path("seed"), "commit", "-q", "--allow-empty", "-m", title);
+      }
+      git(path("seed"), "push", "-q", path("upstream.git"), "main");
+    },
     /** Another change lands on main while the sync runs; `write` adds names a string cannot hold. */
     advanceMain: (files: Record<string, string | Buffer>, write?: (cwd: string) => void) => {
       git(path("dev"), "pull", "-q", "--ff-only");
@@ -243,47 +244,68 @@ describe("upstream sync", () => {
     },
   );
 
-  it.each([
-    {
-      when: "above main's of the same date",
-      sync: "2026-11-21 — Sync",
-      main: "2026-11-21 — Main",
-      merged: ["2026-11-21 — Sync", "2026-11-21 — Main"],
-    },
-    {
-      when: "below main's newer ones",
-      sync: "2026-11-15 — Sync",
-      main: "2026-11-21 — Main",
-      merged: ["2026-11-21 — Main", "2026-11-15 — Sync"],
-    },
-  ])("merges the sync's release notes $when", async ({ sync, main, merged }) => {
-    const repo = fixture();
-    begin(repo.sync, START);
-    commitFiles(repo.sync, { "docs/release-notes.md": notes(sync, "2026-11-01 — Old") }, "notes");
-    passCheck(repo.sync);
-    repo.advanceMain({ "docs/release-notes.md": notes(main, "2026-11-01 — Old") });
-    fastForward(repo.sync, await land(repo.sync, later(60)));
-    expect(NodeFS.readFileSync(NodePath.join(repo.sync, "docs/release-notes.md"), "utf8")).toBe(
-      notes(...merged, "2026-11-01 — Old"),
+  it("writes the tranche's release note from upstream's titles and moves the base's notes into the file", () => {
+    const repo = fixture({
+      seed: { "docs/release-notes.d/2026-11-10-held.md": notes("2026-11-10 — Held") },
+    });
+    repo.addUpstreamCommits(
+      "fix(web): keep @types/node out of T3 Code builds (#12)",
+      "chore(deps): bump vite (#13)",
+      "Show the model beside each turn (#14)",
+      "feat(mobile): swipe to settle a thread (#15) (#16)",
+      "test: cover settling",
+      // A title that is only its pull request number says nothing.
+      "fix: (#17)",
     );
+    begin(repo.sync, START);
+    const read = (file: string) => NodeFS.readFileSync(NodePath.join(repo.sync, file), "utf8");
+    const short = git(repo.sync, "rev-parse", "--short", "upstream/main");
+    const today = new Date(2026, 10, 16, 12);
+    const fragment = `docs/release-notes.d/2026-11-16-upstream-sync-${short}.md`;
+
+    expect(writeReleaseNote(repo.sync, today)).toEqual({ fragment, compiled: 1 });
+    expect(read(fragment)).toBe(
+      [
+        `## 2026-11-16 — Updates from T3 Code (${short})`,
+        "",
+        "- Swipe to settle a thread.",
+        "- Show the model beside each turn.",
+        "- Keep `@types/node` out of T3.CodeShip builds.",
+        // The fixture's own upstream commit.
+        "- U.",
+        "",
+      ].join("\n"),
+    );
+    expect(read("docs/release-notes.md")).toBe(notes("2026-11-10 — Held", "2026-11-01 — Old"));
+    expect(NodeFS.readdirSync(NodePath.join(repo.sync, "docs/release-notes.d"))).toEqual([
+      NodePath.basename(fragment),
+    ]);
+
+    // A run repeated, on a later day too, keeps the note the sync may have edited.
+    NodeFS.appendFileSync(NodePath.join(repo.sync, fragment), "- Edited.\n");
+    const edited = read(fragment);
+    expect(writeReleaseNote(repo.sync, new Date(2026, 10, 17, 12))).toEqual({
+      fragment,
+      compiled: 0,
+    });
+    expect(read(fragment)).toBe(edited);
   });
 
-  it("refuses to merge main where a local rule keeps the release notes from their driver", async () => {
-    const repo = fixture();
+  it("merges main's new release note fragments beside the sync's, with no merge driver", async () => {
+    const repo = fixture({
+      seed: { "docs/release-notes.d/2026-11-10-held.md": notes("2026-11-10 — Held") },
+    });
     begin(repo.sync, START);
+    const { fragment } = writeReleaseNote(repo.sync, new Date(2026, 10, 16, 12));
+    git(repo.sync, "add", "-A", "docs");
+    git(repo.sync, "commit", "-q", "-m", "release notes");
     passCheck(repo.sync);
-    repo.advanceMain({ "main.txt": "main\n" });
-    const rules = git(
-      repo.sync,
-      "rev-parse",
-      "--path-format=absolute",
-      "--git-path",
-      "info/attributes",
+    const own = "docs/release-notes.d/2026-11-16-main.md";
+    repo.advanceMain({ [own]: notes("2026-11-16 — Main") });
+    fastForward(repo.sync, await land(repo.sync, later(60)));
+    expect(NodeFS.readdirSync(NodePath.join(repo.sync, "docs/release-notes.d")).toSorted()).toEqual(
+      [own, fragment].map((file) => NodePath.basename(file)).toSorted(),
     );
-    NodeFS.mkdirSync(NodePath.dirname(rules), { recursive: true });
-    NodeFS.writeFileSync(rules, "docs/release-notes.md merge=text\n");
-    await expect(land(repo.sync, later(60))).rejects.toThrow("instead of its driver");
-    expect(status(repo.sync, later(60)).mergesLeft).toBe(2);
   });
 
   it("holds when merging main leaves a decision Git names only in its messages", async () => {
@@ -370,13 +392,13 @@ describe("upstream sync", () => {
     begin(repo.sync, START);
     commitFiles(
       repo.sync,
-      { "docs/release-notes.md": notes("2026-11-16 — Sync", "2026-11-01 — Old") },
+      { "docs/release-notes.d/2026-11-16-sync.md": notes("2026-11-16 — Sync") },
       "notes",
     );
     passCheck(repo.sync);
     repo.advanceMain({
       "upstream.txt": "ours\n",
-      "docs/release-notes.md": notes("2026-11-18 — Main", "2026-11-01 — Old"),
+      "docs/release-notes.d/2026-11-18-main.md": notes("2026-11-18 — Main"),
     });
     expect(await land(repo.sync, later(60))).toMatchObject({ status: "hold", reason: "conflicts" });
     const followUp = NodePath.join(NodePath.dirname(repo.sync), "follow-up");
@@ -395,9 +417,10 @@ describe("upstream sync", () => {
       upstream: git(followUp, "rev-parse", "upstream/main"),
       conflicts: ["upstream.txt"],
     });
-    expect(NodeFS.readFileSync(NodePath.join(followUp, "docs/release-notes.md"), "utf8")).toBe(
-      notes("2026-11-18 — Main", "2026-11-16 — Sync", "2026-11-01 — Old"),
-    );
+    expect(NodeFS.readdirSync(NodePath.join(followUp, "docs/release-notes.d")).toSorted()).toEqual([
+      "2026-11-16-sync.md",
+      "2026-11-18-main.md",
+    ]);
     commitFiles(followUp, { "upstream.txt": "resolved\n" }, "resolve");
     expect(status(followUp, later(600)).mergesLeft).toBe(2);
     passCheck(followUp);
