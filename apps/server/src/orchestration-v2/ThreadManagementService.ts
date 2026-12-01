@@ -629,7 +629,7 @@ export interface ThreadManagementServiceShape {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly action: "settle" | "archive";
-    /** Defaults to now; a request resumed after a restart passes the time it was made. */
+    /** When the request was made; without it, the run's start (now if it never started). */
     readonly requestedAt?: DateTime.Utc | undefined;
   }) => Effect.Effect<void, ThreadManagementFailure>;
   /** Settles or archives at once, or at its own agent's turn end; reports children still running. */
@@ -2087,7 +2087,6 @@ const make = Effect.gen(function* () {
   const awaitRunThenOrganize = Effect.fnUntraced(function* (
     input: Parameters<ThreadManagementServiceShape["organizeAfterRun"]>[0],
   ) {
-    const requestedAt = input.requestedAt ?? (yield* DateTime.now);
     const { run } = yield* waitForThread({
       projectId: input.projectId,
       threadId: input.threadId,
@@ -2095,6 +2094,11 @@ const make = Effect.gen(function* () {
       timeoutMs: SETTLE_AFTER_RUN_WAIT_MS,
     });
     if (run?.status !== "completed") return;
+    // A request a release stored without its time counts from the run's start, never a later
+    // restart, so steers and watches since still outrank it and the thread stays active.
+    const requestedAt =
+      input.requestedAt ??
+      (run.startedAt !== null ? DateTime.makeUnsafe(run.startedAt) : yield* DateTime.now);
     // A message steered into this run and read after the request supersedes it.
     const { turnItems } = yield* getProjectThreadRecords(input, ["turnItems"], {
       turnItemRunIds: [run.id],
@@ -2275,7 +2279,7 @@ const make = Effect.gen(function* () {
         threadId,
         runId: request.runId,
         action: request.action,
-        // A request a release without the timestamp stored counts from now.
+        // A request a release stored without its time counts from its run's start.
         ...(request.requestedAt === undefined
           ? {}
           : { requestedAt: DateTime.makeUnsafe(request.requestedAt) }),

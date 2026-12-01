@@ -1502,7 +1502,14 @@ it.effect.each([
     const completedAt = DateTime.makeUnsafe("2026-09-13T07:00:01.000Z");
     const followUpCompletedAt = DateTime.makeUnsafe("2026-09-13T07:00:05.000Z");
     const runs = [
-      { id: runId, ordinal: 1, status, userMessageId: MessageId.make("original"), completedAt },
+      {
+        id: runId,
+        ordinal: 1,
+        status,
+        userMessageId: MessageId.make("original"),
+        startedAt: null,
+        completedAt,
+      },
     ];
     const nextRun = {
       id: followUpId,
@@ -1674,7 +1681,15 @@ it.effect.each(["steer", "promoted_queued_to_steer"] as const)(
             getThreadRecords: () =>
               Effect.succeed({
                 thread: { id: threadId, projectId, deletedAt: null },
-                runs: [{ id: runId, ordinal: 1, status: "completed", userMessageId: "original" }],
+                runs: [
+                  {
+                    id: runId,
+                    ordinal: 1,
+                    status: "completed",
+                    userMessageId: "original",
+                    startedAt: null,
+                  },
+                ],
                 messages: [
                   { id: "original", runId, role: "user" },
                   { id: "steered", runId, role: "user" },
@@ -1706,6 +1721,64 @@ it.effect.each(["steer", "promoted_queued_to_steer"] as const)(
       yield* service.organizeAfterRun({ projectId, threadId, runId, action: "settle" });
       // The waiter gives up and clears the stored request.
       expect(dispatched).toEqual(["thread.organize-after-run.set"]);
+    }),
+);
+
+// regression: a request a release without `requestedAt` stored counted from the restart.
+it.effect(
+  "keeps a resumed settle without its request time from ending a watch the run started",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:thread-management:resumed-watch");
+      const threadId = ThreadId.make("thread:thread-management:resumed-watch");
+      const runId = RunId.make("run:thread-management:resumed-watch");
+      const dispatched: Array<OrchestrationV2ServerCommand> = [];
+      // The server restarts the next day, long after the run started its watch and ended.
+      yield* TestClock.setTime(Date.parse("2026-09-14T00:00:00.000Z"));
+      const layerTest = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            restartContinuationPending: () => Effect.succeed(false),
+            listThreadsOrganizingAfterRun: () => Effect.succeed([]),
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: {
+                  id: threadId,
+                  projectId,
+                  deletedAt: null,
+                  organizeAfterRun: { runId, action: "settle" },
+                  pullRequests: [{ watch: { startedAt: "2026-09-13T06:30:00.000Z" } }],
+                },
+                runs: [
+                  {
+                    id: runId,
+                    ordinal: 1,
+                    status: "completed",
+                    startedAt: DateTime.makeUnsafe("2026-09-13T06:00:00.000Z"),
+                    completedAt: DateTime.makeUnsafe("2026-09-13T07:00:00.000Z"),
+                  },
+                ],
+                turnItems: [],
+              } as unknown as OrchestrationV2ThreadProjection),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command);
+                return { sequence: 1, storedEvents: [] } as never;
+              }),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+      const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+        Effect.provide(layerTest),
+      );
+
+      yield* service.organizeAfterRun({ projectId, threadId, runId, action: "settle" });
+
+      expect(dispatched.map((command) => command.type)).not.toContain("thread.settle");
     }),
 );
 
@@ -1741,7 +1814,7 @@ it.effect.each([
                   deletedAt: null,
                   organizeAfterRun: stored ? { runId, action } : null,
                 },
-                runs: [{ id: runId, ordinal: 1, status, completedAt }],
+                runs: [{ id: runId, ordinal: 1, status, startedAt: null, completedAt }],
                 turnItems: [],
               } as unknown as OrchestrationV2ThreadProjection),
             dispatch: (command) =>
