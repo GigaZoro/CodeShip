@@ -209,12 +209,9 @@ that reads the account's limits, so choose **Read limits** for the account under
 When a thread hits a usage limit**. A stopped thread moves to an account with room or resumes
 at the reset.
 
-With that setting on and the thread's model set to **Auto**, a thread that has already run moves to
-another provider when no Codex account has plan usage left for its next turn. It continues on the
-other provider's Auto model, with the conversation handed over, and its queued messages run there.
-The thread shows which provider it left, when the first Codex account gets plan usage back, and
-where it continued. It stays there when Codex has room again. If every eligible account is out,
-the Auto thread waits for the earliest reset across those providers.
+An **Auto** thread that has already run keeps the provider its conversation is on. New Auto chats
+and tasks start wherever the most allowance remains, so they start on another provider while no
+Codex account has room.
 
 A thread pinned to an account or provider, and a delegate told to use a provider, stay on that
 provider until you choose another. The composer shows the first reset and offers **Continue on**

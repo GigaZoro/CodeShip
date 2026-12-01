@@ -1,9 +1,5 @@
 import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import {
-  PROVIDER_DISPLAY_NAMES,
-  type ProviderOptionSelection,
-  type ServerProviderFunding,
-} from "@t3tools/contracts/model";
+import { DEFAULT_MODEL_BY_PROVIDER, type ServerProviderFunding } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -11,7 +7,6 @@ import {
   type ProviderInstanceConfigMap,
   ProviderDriverKind,
   ProviderInstanceId,
-  defaultInstanceIdForDriver,
 } from "@t3tools/contracts/providerInstance";
 import type {
   ProviderCreditGrant,
@@ -25,7 +20,6 @@ import {
 } from "@t3tools/contracts/providerWorkflow";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
-  type AutoModeModel,
   CodexSettings,
   isProviderInstanceBackgroundAllowed,
   type ServerSettingsError,
@@ -49,13 +43,9 @@ import {
   withModelSelectionOptions,
 } from "@t3tools/shared/model";
 import {
-  activeAutoModeProvider,
-  autoModeModelFor,
-  autoModeProfileSelections,
   canAccountRun,
-  effectiveAutoModeModelFor,
   orderProviderInstancesForFailover,
-  resolveAutoModelSelection,
+  quotaAwareAutoProfiles,
   resolveQuotaAwareAutoProfiles,
   supportsAccountFailover,
 } from "@t3tools/shared/serverSettings";
@@ -94,19 +84,6 @@ import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import {
-  applyAutoRoutingConstraints,
-  classifyAutoRequestComplexity,
-  excludedVendorFamilies,
-  filterEligibleAutoProviders,
-  preserveAutoSelectionOnAccount,
-  vendorFamilyOfDriver,
-  type AutoRequestPrompt,
-  type AutoRoutingConstraints,
-  type AutoRoutingDegradationReason,
-} from "./AutoComplexityRouting.ts";
-
-export type { AutoRequestPrompt, AutoRoutingConstraints, AutoRoutingDegradationReason };
 
 export interface AccountRoutingContext {
   readonly settings: Pick<
@@ -115,8 +92,6 @@ export interface AccountRoutingContext {
     | "providerInstances"
     | "projectSettingsOverrides"
     | "failoverLimitedThreads"
-    | "autoModeProvider"
-    | "autoModeModels"
     | "fallbackModelSelection"
   >;
   readonly providers: ReadonlyArray<ServerProvider>;
@@ -665,19 +640,6 @@ const hasRunnableApiAccount = (
       }),
   );
 
-/**
- * Whether billing order places work that names `account`. A named plan account is the caller's
- * choice and stays. A named API account still leaves paid billing for plan capacity, and Auto
- * ranks by billing while an API account can take the work.
- */
-const routesByBilling = (
-  account: ServerProvider,
-  auto: boolean,
-  providers: ReadonlyArray<ServerProvider>,
-  work: Omit<ModelAdmissionInput, "model">,
-) =>
-  isPayPerUseAccount(account) || (auto && hasRunnableApiAccount(providers, account.driver, work));
-
 export function accountsWithRoom(
   input: AccountSearch & McpSignIns,
   observe?: ObserveAccount,
@@ -774,20 +736,10 @@ function accountsByLimitEnd(input: AccountSearch) {
   });
 }
 
-/**
- * When a waiting thread can switch accounts. A started Auto selection can also wait on a reset
- * on another eligible provider. Signed-out recovery only tries the same provider.
- */
+/** When a waiting thread can switch accounts of its provider. */
 export function nextAccountRoomAt(
-  input: AccountSearch & {
-    readonly exceptInstanceId: ProviderInstanceId;
-    readonly selection?: ModelSelection;
-  },
+  input: AccountSearch & { readonly exceptInstanceId: ProviderInstanceId },
 ): number | null {
-  if (input.selection?.autoAccount === true) {
-    const wait = startedThreadWait({ ...input, selection: input.selection });
-    if (wait !== null) return wait.end;
-  }
   const ends = accountsByLimitEnd(input).flatMap(({ instanceId, end }) =>
     instanceId === input.exceptInstanceId || end === null ? [] : [end],
   );
@@ -807,62 +759,20 @@ function firstAccountWithRoomAgain(input: AccountSearch) {
 }
 
 /**
- * What an Auto selection runs, and the model other accounts are searched for: the saved Auto
- * model, which each account matches against its own catalog, since `selection` names it by the id
- * its own account lists.
+ * The models a cross-provider failover tries on `driver`: its built-in Auto profiles ranked across
+ * its accounts in the saved order, else the provider's default model.
  */
-export function resolveAutoRoute(
-  input: Pick<AccountRoutingContext, "settings" | "providers"> & {
-    readonly selection: ModelSelection;
-    readonly projectId: ProjectId;
-    readonly started: boolean;
-    readonly background?: boolean | undefined;
-    readonly scheduled?: boolean | undefined;
-  },
-) {
-  const selection = resolveAutoModelSelection({
-    selection: input.selection,
-    settings: input.settings,
-    accounts: input.providers,
-    projectId: input.projectId,
-    started: input.started,
-    background: isBackgroundContext(input),
-  });
-  const provider = input.providers.find(
-    (candidate) => candidate.instanceId === selection.instanceId,
-  );
-  const driver = provider?.driver;
-  const auto =
-    selection === input.selection ||
-    driver === undefined ||
-    (provider !== undefined && autoModeProfileSelections(input.settings, provider) !== null)
-      ? null
-      : autoModeModelFor(input.settings, driver);
-  return { selection, driver, searchModel: auto?.model ?? selection.model };
-}
-
-/**
- * Ranked Auto models for `driver` across `providers`: the saved Auto model when configured,
- * otherwise native Auto profiles in rank order across the driver's accounts (e.g. Antigravity
- * Gemini before third-party Claude Opus), falling back to `autoModeModelFor`.
- */
-function autoDriverCandidates(
+function driverFailoverModels(
   settings: AccountRoutingContext["settings"],
   providers: ReadonlyArray<ServerProvider>,
   driver: ProviderDriverKind,
-): ReadonlyArray<AutoModeModel> {
-  const auto = autoModeModelFor(settings, driver);
-  if (auto === null) return [];
-  if (settings.autoModeModels[driver] !== undefined) return [auto];
-  const accounts = orderProviderInstancesForFailover(
+): ReadonlyArray<Pick<ModelSelection, "model" | "options">> {
+  const profileLists = orderProviderInstancesForFailover(
     settings.providerInstanceFailoverOrder,
     providers.filter((provider) => provider.driver === driver),
-  );
-  const profileLists = accounts.map(
-    (account) => autoModeProfileSelections(settings, account) ?? [],
-  );
-  const maxRank = profileLists.reduce((max, list) => Math.max(max, list.length), 0);
-  const candidates: Array<AutoModeModel> = [];
+  ).map((account) => quotaAwareAutoProfiles(account));
+  const maxRank = Math.max(0, ...profileLists.map((profiles) => profiles.length));
+  const candidates: Array<Pick<ModelSelection, "model" | "options">> = [];
   const seen = new Set<string>();
   for (let rank = 0; rank < maxRank; rank += 1) {
     for (const profiles of profileLists) {
@@ -875,80 +785,16 @@ function autoDriverCandidates(
       });
     }
   }
-  return candidates.length > 0 ? candidates : [auto];
+  if (candidates.length > 0) return candidates;
+  const fallback = DEFAULT_MODEL_BY_PROVIDER[driver];
+  return fallback === undefined ? [] : [{ model: fallback }];
 }
 
-function applyRequestComplexity(input: {
-  readonly context: AccountRoutingContext & {
-    readonly projectId: ProjectId;
-    readonly background?: boolean | undefined;
-    readonly scheduled?: boolean | undefined;
-  };
-  readonly selection: ModelSelection;
-  readonly requestPrompt: AutoRequestPrompt | undefined;
-  readonly started: boolean;
-  readonly previousSelection?: ModelSelection | undefined;
-  readonly preservePreviousSelection?: boolean | undefined;
-  readonly routingConstraints?: AutoRoutingConstraints | undefined;
-}): ModelSelection {
-  if (input.selection.autoAccount !== true || input.selection.quotaAwareAuto === true) {
-    return input.selection;
-  }
-  const chosenAccount = input.context.providers.find(
-    (provider) => provider.instanceId === input.selection.instanceId,
-  );
-  if (chosenAccount === undefined) return input.selection;
-  const modelHasRoom = (slug: string) =>
-    isSubscriptionAccount(chosenAccount) || isPayPerUseAccount(chosenAccount)
-      ? modelWithRoom(chosenAccount, { ...input.context, model: slug }) !== null
-      : runnableModel(chosenAccount, { ...input.context, model: slug }) !== null;
-  if (
-    input.preservePreviousSelection === true &&
-    input.started &&
-    input.previousSelection !== undefined
-  ) {
-    return preserveAutoSelectionOnAccount({
-      selection: input.selection,
-      previousSelection: input.previousSelection,
-      account: chosenAccount,
-      modelHasRoom,
-    });
-  }
-  const hasTierConstraint =
-    input.routingConstraints?.capabilityTier !== undefined ||
-    input.routingConstraints?.minTier !== undefined;
-  if (input.requestPrompt === undefined && !hasTierConstraint) {
-    return input.selection;
-  }
-  const complexity =
-    input.requestPrompt === undefined
-      ? undefined
-      : classifyAutoRequestComplexity({
-          text: input.requestPrompt.text,
-          attachmentCount: input.requestPrompt.attachmentCount,
-          started: input.started,
-        });
-  return applyAutoRoutingConstraints({
-    selection: input.selection,
-    constraints: input.routingConstraints,
-    complexity,
-    account: chosenAccount,
-    started: input.started,
-    previousModel: input.started ? input.previousSelection?.model : undefined,
-    configuredAuto: effectiveAutoModeModelFor(input.context.settings, chosenAccount.driver, [
-      chosenAccount,
-    ]),
-    modelHasRoom,
-  });
-}
-
-export interface AutoRouteInput extends AccountRoutingContext, McpSignIns {
+export interface AccountRouteInput extends AccountRoutingContext, McpSignIns {
   readonly selection: ModelSelection;
   readonly projectId: ProjectId;
   /** The account the thread already runs on; null for a thread with no run yet. */
   readonly currentInstanceId: ProviderInstanceId | null;
-  /** A thread that already ran stays on its provider until none of its accounts has room. */
-  readonly started: boolean;
   /** The current account produced thinking in the thread's history, which no other may replay. */
   readonly currentHoldsThinking?: boolean | undefined;
   /** A scheduled task's run, which spends the room that would be lost first. */
@@ -956,561 +802,92 @@ export interface AutoRouteInput extends AccountRoutingContext, McpSignIns {
   /** A background/automated/delegated run, which must never consume interactive-only accounts. */
   readonly background?: boolean | undefined;
   readonly observe?: ObserveAccount;
-  /** Optional prompt context for deterministic Auto-mode complexity routing. */
-  readonly requestPrompt?: AutoRequestPrompt | undefined;
-  /** Server-recorded model selection the started thread actually ran. */
-  readonly previousSelection?: ModelSelection | undefined;
-  /** Preserve previousSelection (model + options) on server continuations and wakes. */
-  readonly preservePreviousSelection?: boolean | undefined;
-  /** Declarative capability tier and cross-provider dissimilarity constraints. */
-  readonly routingConstraints?: AutoRoutingConstraints | undefined;
-}
-
-/** A started thread moved to another provider because every account of its own is out of plan usage. */
-export interface CrossProviderMove {
-  readonly from: ProviderInstanceId;
-  /** When the first account of the provider it left gets plan usage back, as an ISO time, or null when unknown. */
-  readonly until: string | null;
-  /** What the thread shows the person: which provider is out, until when, and where it continued. */
-  readonly notice: string;
-}
-
-export interface AutoRouteResult {
-  readonly selection: ModelSelection;
-  readonly move: CrossProviderMove | null;
-  readonly degradedReason?: AutoRoutingDegradationReason | undefined;
-}
-
-/** "Claude account akucheri": the provider, then the account by its own name when it has one. */
-function accountLabel(account: ServerProvider | undefined, instanceId: ProviderInstanceId) {
-  if (account === undefined) return instanceId;
-  const provider = PROVIDER_DISPLAY_NAMES[account.driver] ?? account.driver;
-  if (account.displayName !== undefined && account.displayName !== provider) {
-    return `${provider} account ${account.displayName}`;
-  }
-  return instanceId === defaultInstanceIdForDriver(account.driver)
-    ? provider
-    : `${provider} account ${instanceId}`;
-}
-
-function crossProviderNotice(
-  input: Pick<AccountRoutingContext, "providers">,
-  from: ProviderInstanceId,
-  until: string | null,
-  to: ModelSelection,
-): string {
-  const named = (id: ProviderInstanceId) => input.providers.find((p) => p.instanceId === id);
-  const left = named(from);
-  const provider = left === undefined ? from : (PROVIDER_DISPLAY_NAMES[left.driver] ?? from);
-  const destination = accountLabel(named(to.instanceId), to.instanceId);
-  return until === null
-    ? `Every ${provider} account is out of plan usage. Continued on ${destination} (${to.model}).`
-    : `Every ${provider} account is out of plan usage until ${until.slice(0, 16).replace("T", " ")} UTC. Continued on ${destination} (${to.model}).`;
-}
-
-function resolveCandidateModelForProvider(
-  provider: ServerProvider,
-  input: LimitInput & { readonly projectId: ProjectId },
-  preferredModel: string | null,
-  excludedFamilies: ReadonlySet<string>,
-): string | null {
-  if (preferredModel !== null) {
-    const resolved = runnableModel(provider, { ...input, model: preferredModel });
-    if (
-      resolved !== null &&
-      !excludedFamilies.has(vendorFamilyOfDriver(provider.driver, resolved))
-    ) {
-      return resolved;
-    }
-  }
-  const activeModels = provider.models.filter((model) => !model.isLegacy && !model.isCustom);
-  const nonExcluded = activeModels.filter(
-    (model) => !excludedFamilies.has(vendorFamilyOfDriver(provider.driver, model.slug)),
-  );
-  const pool = nonExcluded.length > 0 ? nonExcluded : activeModels;
-  const withRoom = pool.find(
-    (model) =>
-      accountLimitEnd(provider, input, model.slug) === null &&
-      (runsOnCredits(provider, input, canonicalModel(provider, model.slug)) ||
-        provider.usageLimits?.usageAllowed !== false),
-  );
-  if (withRoom !== undefined) return withRoom.slug;
-  const preferredDefault = pool.find((model) => model.isDefault) ?? pool[0];
-  if (preferredDefault !== undefined) return preferredDefault.slug;
-  return provider.models.length === 0 ? preferredModel : null;
 }
 
 /**
- * Resolves an Auto selection, any cross-provider move (`planFirstMove`), and any constraint
- * degradation reason. `crossProvider` false keeps a started thread on its own provider.
+ * Where a selection that names a pay-per-use account runs: a thread keeps an account with room
+ * unless a better-billed one ranks above it, or while it has plan room and holds its thinking; else
+ * the top one with room. A named plan account is the caller's choice and stays. With none, it keeps
+ * a plan account that can still run, else the one whose limit ends first. Auto selections resolve through `AutoQuotaRouting` instead.
  */
-export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRouteResult {
-  const stay = (selection: ModelSelection): AutoRouteResult => ({ selection, move: null });
-  const namedSelection = input.providers.find(
-    (provider) => provider.instanceId === input.selection.instanceId,
-  );
-  const billingPriority =
-    namedSelection !== undefined &&
-    routesByBilling(namedSelection, input.selection.autoAccount === true, input.providers, input);
-  if (
-    input.selection.quotaAwareAuto === true ||
-    (input.selection.autoAccount !== true && !billingPriority)
-  ) {
-    return stay(input.selection);
-  }
+export function routeAccount(input: AccountRouteInput): ModelSelection {
+  const selection = input.selection;
+  if (selection.quotaAwareAuto === true) return selection;
+  const named = input.providers.find((provider) => provider.instanceId === selection.instanceId);
+  if (named === undefined || !isPayPerUseAccount(named)) return selection;
+  const driver = named.driver;
   const background = isBackgroundContext(input);
-  const excludedFamilies = excludedVendorFamilies(input.routingConstraints);
-  const { selection, driver, searchModel } = resolveAutoRoute(input);
-  const startedKnownRoomAuto =
-    input.started &&
-    input.selection.autoAccount === true &&
-    activeAutoModeProvider(input.settings) !== null &&
-    driver !== undefined &&
-    driverKnowsModelRoom(input, driver, searchModel);
+  const current = input.providers.find(
+    (provider) =>
+      provider.instanceId === input.currentInstanceId &&
+      provider.driver === driver &&
+      (!background || isProviderInstanceBackgroundAllowed(input.settings, provider.instanceId)),
+  );
+  const search = {
+    ...input,
+    background,
+    driver,
+    model: selection.model,
+    preferEarliestReset: input.scheduled === true,
+  };
+  const backgroundSearch = { ...search, background: true };
+  const withRoom =
+    input.observe && input.settings.failoverLimitedThreads
+      ? accountsWithRoom(backgroundSearch, input.observe)
+      : accountsWithRoom(backgroundSearch);
+  const pickWithRoom = () => {
+    if (current !== undefined) {
+      const model = modelWithRoom(current, search);
+      if (model !== null) {
+        const keep = { instanceId: current.instanceId, model };
+        // Moving a thread with saved thinking starts it fresh, so plan room outweighs rank.
+        const pinned =
+          input.currentHoldsThinking === true &&
+          !isPayPerUseAccount(current) &&
+          accountUsageTier(current, input.nowMs, model) === 0;
+        if (pinned) return keep;
+        // Plan usage comes first, then no sign-in, so the top one is the move or there is none.
+        const top = withRoom[0];
+        if (top === undefined || top.instanceId === current.instanceId) return keep;
+        const better = input.providers.find((provider) => provider.instanceId === top.instanceId);
+        if (better && compareAccountUsagePriority(better, current, input.nowMs, model) < 0) {
+          return top;
+        }
+        const onCredits = runsOnCredits(current, input, canonicalModel(current, model));
+        if (onCredits && !top.onCredits) return top;
+        const signedIn = pendingSignIns(input, current.instanceId).length === 0;
+        return !signedIn &&
+          pendingSignIns(input, top.instanceId).length === 0 &&
+          (onCredits || !top.onCredits)
+          ? top
+          : keep;
+      }
+    }
+    return withRoom[0];
+  };
+  const pickTarget = () => {
+    const picked = pickWithRoom();
+    if (picked !== undefined) return picked;
+    // No account has room. A thread keeps a plan account that can still run.
+    const keep = current !== undefined && !isPayPerUseAccount(current) ? current : undefined;
+    const kept = keep === undefined ? null : runnableModel(keep, search);
+    if (keep !== undefined && kept !== null) return { instanceId: keep.instanceId, model: kept };
+    const waitOn = firstAccountWithRoomAgain(backgroundSearch);
+    return waitOn !== undefined
+      ? { instanceId: waitOn.instanceId, model: waitOn.model }
+      : current === undefined
+        ? undefined
+        : { instanceId: current.instanceId, model: selection.model };
+  };
+  const target = pickTarget();
   if (
-    (selection === input.selection && !billingPriority && !startedKnownRoomAuto) ||
-    driver === undefined
+    target === undefined ||
+    (target.instanceId === selection.instanceId && target.model === selection.model)
   ) {
-    return stay(selection);
+    return selection;
   }
-  if (
-    crossProvider &&
-    input.started &&
-    input.settings.failoverLimitedThreads &&
-    input.selection.autoAccount === true
-  ) {
-    const moved = planFirstMove(input, selection, true);
-    if (moved !== null) {
-      const until = limitEndIso(moved.until);
-      return {
-        selection: moved.selection,
-        move: {
-          from: selection.instanceId,
-          until,
-          notice: crossProviderNotice(input, selection.instanceId, until, moved.selection),
-        },
-        ...(moved.degradedReason === undefined ? {} : { degradedReason: moved.degradedReason }),
-      };
-    }
-  }
-
-  if (excludedFamilies.size === 0 || input.started || input.selection.autoAccount !== true) {
-    const current = input.providers.find(
-      (provider) =>
-        provider.instanceId === input.currentInstanceId &&
-        provider.driver === driver &&
-        (!background || isProviderInstanceBackgroundAllowed(input.settings, provider.instanceId)),
-    );
-    const search = {
-      ...input,
-      background,
-      driver,
-      model: searchModel,
-      preferEarliestReset: input.scheduled === true,
-    };
-    const backgroundSearch = { ...search, background: true };
-    const observed =
-      input.observe && input.settings.failoverLimitedThreads
-        ? accountsWithRoom(backgroundSearch, input.observe)
-        : undefined;
-    // Only Auto may change the model or options a selection names.
-    const candidates =
-      input.selection.autoAccount === true
-        ? autoDriverCandidates(input.settings, input.providers, driver)
-        : [];
-    const pickForSearch = (
-      candidateSearch: AccountSearch,
-      withRoomList: ReadonlyArray<ReturnType<typeof accountsWithRoom>[number]>,
-    ) => {
-      if (current !== undefined) {
-        const model = modelWithRoom(current, candidateSearch);
-        if (model !== null) {
-          const keep = { instanceId: current.instanceId, model };
-          const onCredits = runsOnCredits(current, input, canonicalModel(current, model));
-          const signedIn = pendingSignIns(input, current.instanceId).length === 0;
-          // Moving a thread with saved thinking starts it fresh, so plan room outweighs rank.
-          const pinned =
-            input.currentHoldsThinking === true &&
-            !isPayPerUseAccount(current) &&
-            accountUsageTier(current, input.nowMs, model) === 0;
-          if (pinned || (!onCredits && signedIn && !billingPriority)) return keep;
-          // Plan usage comes first, then no sign-in, so the top one is the move or there is none.
-          const top = withRoomList[0];
-          if (top === undefined || top.instanceId === current.instanceId) return keep;
-          const better = input.providers.find((provider) => provider.instanceId === top.instanceId);
-          if (
-            billingPriority &&
-            better &&
-            compareAccountUsagePriority(better, current, input.nowMs, model) < 0
-          ) {
-            return top;
-          }
-          if (onCredits && !top.onCredits) return top;
-          return !signedIn &&
-            pendingSignIns(input, top.instanceId).length === 0 &&
-            (onCredits || !top.onCredits)
-            ? top
-            : keep;
-        }
-      }
-      return withRoomList[0];
-    };
-    const optionsFor = (
-      instanceId: ProviderInstanceId,
-      model: string,
-      candidateOptions: AutoModeModel["options"],
-    ) => {
-      const provider = input.providers.find((candidate) => candidate.instanceId === instanceId);
-      const descriptors = provider?.models.find((candidate) => candidate.slug === model)
-        ?.capabilities?.optionDescriptors;
-      return acceptedOptionSelections(descriptors, candidateOptions);
-    };
-    const pickTarget = ():
-      | {
-          readonly instanceId: ProviderInstanceId;
-          readonly model: string;
-          readonly options?: AutoModeModel["options"];
-          readonly replaceOptions: boolean;
-        }
-      | undefined => {
-      if (candidates.length > 1) {
-        for (const candidate of candidates) {
-          const candidateSearch =
-            candidate.model === searchModel ? search : { ...search, model: candidate.model };
-          const candidateBackgroundSearch =
-            candidate.model === searchModel
-              ? backgroundSearch
-              : { ...backgroundSearch, model: candidate.model };
-          const withRoomList =
-            candidate.model === searchModel
-              ? (observed ?? accountsWithRoom(candidateBackgroundSearch))
-              : accountsWithRoom(candidateBackgroundSearch);
-          const picked = pickForSearch(candidateSearch, withRoomList);
-          if (picked !== undefined) {
-            return {
-              instanceId: picked.instanceId,
-              model: picked.model,
-              options: optionsFor(picked.instanceId, picked.model, candidate.options),
-              replaceOptions: true,
-            };
-          }
-        }
-        const named = input.providers.find(
-          (provider) => provider.instanceId === selection.instanceId,
-        );
-        const keep =
-          current ??
-          (named !== undefined &&
-          !isSubscriptionAccount(named) &&
-          isProviderInstanceBackgroundAllowed(input.settings, named.instanceId)
-            ? named
-            : undefined);
-        if (keep !== undefined) {
-          const keepBaseSearch = keep === current ? search : backgroundSearch;
-          for (const candidate of candidates) {
-            const kept = runnableModel(keep, { ...keepBaseSearch, model: candidate.model });
-            if (kept !== null) {
-              return {
-                instanceId: keep.instanceId,
-                model: kept,
-                options: optionsFor(keep.instanceId, kept, candidate.options),
-                replaceOptions: true,
-              };
-            }
-          }
-        }
-        let earliest:
-          | {
-              readonly instanceId: ProviderInstanceId;
-              readonly model: string;
-              readonly end: number | null;
-              readonly options: AutoModeModel["options"];
-            }
-          | undefined;
-        for (const candidate of candidates) {
-          const waitOn = firstAccountWithRoomAgain({
-            ...backgroundSearch,
-            model: candidate.model,
-          });
-          if (waitOn === undefined) continue;
-          const waitAt = waitOn.end ?? input.nowMs;
-          if (earliest === undefined || waitAt < (earliest.end ?? input.nowMs)) {
-            earliest = {
-              instanceId: waitOn.instanceId,
-              model: waitOn.model,
-              end: waitOn.end,
-              options: optionsFor(waitOn.instanceId, waitOn.model, candidate.options),
-            };
-          }
-        }
-        return earliest !== undefined
-          ? {
-              instanceId: earliest.instanceId,
-              model: earliest.model,
-              options: earliest.options,
-              replaceOptions: true,
-            }
-          : current === undefined
-            ? undefined
-            : { instanceId: current.instanceId, model: selection.model, replaceOptions: false };
-      }
-      const picked = pickForSearch(search, observed ?? accountsWithRoom(backgroundSearch));
-      if (picked !== undefined) return { ...picked, replaceOptions: false };
-      // No subscription account has room. A thread keeps an account that can still run, and a new
-      // one starts on its named account when that has no usage limits (an API key).
-      const named = input.providers.find(
-        (provider) => provider.instanceId === selection.instanceId,
-      );
-      const keep =
-        current !== undefined && !isPayPerUseAccount(current)
-          ? current
-          : named !== undefined &&
-              !isSubscriptionAccount(named) &&
-              !isPayPerUseAccount(named) &&
-              isProviderInstanceBackgroundAllowed(input.settings, named.instanceId)
-            ? named
-            : undefined;
-      const kept =
-        keep === undefined
-          ? null
-          : runnableModel(keep, keep === current ? search : backgroundSearch);
-      if (keep !== undefined && kept !== null) {
-        return { instanceId: keep.instanceId, model: kept, replaceOptions: false };
-      }
-      const waitOn = firstAccountWithRoomAgain(backgroundSearch);
-      return waitOn !== undefined
-        ? { instanceId: waitOn.instanceId, model: waitOn.model, replaceOptions: false }
-        : current === undefined
-          ? undefined
-          : { instanceId: current.instanceId, model: selection.model, replaceOptions: false };
-    };
-    const target =
-      input.settings.failoverLimitedThreads || billingPriority ? pickTarget() : undefined;
-    const routed =
-      target === undefined
-        ? selection
-        : target.replaceOptions
-          ? withModelSelectionOptions(
-              { ...selection, instanceId: target.instanceId, model: target.model },
-              target.options,
-            )
-          : target.instanceId === selection.instanceId && target.model === selection.model
-            ? selection
-            : { ...selection, instanceId: target.instanceId, model: target.model };
-    const tuned = applyRequestComplexity({
-      context: input,
-      selection: routed,
-      requestPrompt: input.requestPrompt,
-      started: input.started,
-      previousSelection: input.started ? (input.previousSelection ?? input.selection) : undefined,
-      preservePreviousSelection: input.preservePreviousSelection,
-      routingConstraints: input.routingConstraints,
-    });
-    return stay(modelPicksEqual(tuned, input.selection) ? input.selection : tuned);
-  }
-
-  interface AutoProviderRouteCandidate {
-    readonly instanceId: ProviderInstanceId;
-    readonly driver: ProviderDriverKind;
-    readonly model: string;
-    readonly options?: ReadonlyArray<ProviderOptionSelection> | undefined;
-    readonly hasQuota: boolean;
-    readonly limitEndMs: number;
-  }
-
-  const candidates: Array<AutoProviderRouteCandidate> = [];
-  const seenInstances = new Set<ProviderInstanceId>();
-
-  const pushCandidate = (candidate: AutoProviderRouteCandidate) => {
-    if (seenInstances.has(candidate.instanceId)) return;
-    seenInstances.add(candidate.instanceId);
-    candidates.push(candidate);
-  };
-
-  const addDriverCandidates = (
-    candidateDriver: ProviderDriverKind,
-    preferredModel: string | null,
-    observe?: ObserveAccount,
-  ) => {
-    const autoCandidates = autoDriverCandidates(input.settings, input.providers, candidateDriver);
-    const primaryAuto =
-      autoCandidates[0] ??
-      effectiveAutoModeModelFor(input.settings, candidateDriver, input.providers);
-    const orderedAutoCandidates =
-      preferredModel !== null &&
-      autoCandidates.every((candidate) => candidate.model !== preferredModel)
-        ? [
-            {
-              model: preferredModel,
-              ...(primaryAuto?.options ? { options: primaryAuto.options } : {}),
-            },
-            ...autoCandidates,
-          ]
-        : autoCandidates.length > 0
-          ? autoCandidates
-          : preferredModel === null
-            ? []
-            : [
-                {
-                  model: preferredModel,
-                  ...(primaryAuto?.options ? { options: primaryAuto.options } : {}),
-                },
-              ];
-    const prioritizedAutoCandidates = [
-      ...orderedAutoCandidates.filter(
-        (candidate) =>
-          !excludedFamilies.has(vendorFamilyOfDriver(candidateDriver, candidate.model)),
-      ),
-      ...orderedAutoCandidates.filter((candidate) =>
-        excludedFamilies.has(vendorFamilyOfDriver(candidateDriver, candidate.model)),
-      ),
-    ];
-    let observedOnce = false;
-    if (input.settings.failoverLimitedThreads) {
-      for (const candidate of prioritizedAutoCandidates) {
-        const inRoom = accountsWithRoom(
-          {
-            ...input,
-            background,
-            driver: candidateDriver,
-            model: candidate.model,
-            preferEarliestReset: input.scheduled === true,
-          },
-          !observedOnce ? observe : undefined,
-        );
-        observedOnce = true;
-        for (const account of inRoom) {
-          const provider = input.providers.find((entry) => entry.instanceId === account.instanceId);
-          if (!account.onCredits && provider?.usageLimits?.usageAllowed === false) {
-            continue;
-          }
-          const descriptors = provider?.models.find((model) => model.slug === account.model)
-            ?.capabilities?.optionDescriptors;
-          pushCandidate({
-            instanceId: account.instanceId,
-            driver: candidateDriver,
-            model: account.model,
-            options: acceptedOptionSelections(descriptors, candidate.options),
-            hasQuota: true,
-            limitEndMs: input.nowMs,
-          });
-        }
-      }
-    }
-    const orderedProviders = orderProviderInstancesForFailover(
-      input.settings.providerInstanceFailoverOrder,
-      input.providers.filter(
-        (provider) =>
-          provider.driver === candidateDriver && !seenInstances.has(provider.instanceId),
-      ),
-    );
-    const preferredNonExcluded = prioritizedAutoCandidates[0]?.model ?? preferredModel;
-    for (const provider of orderedProviders) {
-      if (
-        !canAccountRun(provider, input.settings, input.projectId, { background }) ||
-        (provider.auth.loginExpiresAt && Date.parse(provider.auth.loginExpiresAt) <= input.nowMs)
-      ) {
-        continue;
-      }
-      const chosenModel = resolveCandidateModelForProvider(
-        provider,
-        input,
-        preferredNonExcluded,
-        excludedFamilies,
-      );
-      if (chosenModel === null) continue;
-      const limitEnd = accountLimitEnd(provider, input, chosenModel);
-      const usageAllowed =
-        runsOnCredits(provider, input, canonicalModel(provider, chosenModel)) ||
-        provider.usageLimits?.usageAllowed !== false;
-      const descriptors = provider.models.find((model) => model.slug === chosenModel)?.capabilities
-        ?.optionDescriptors;
-      const matchedCandidate = prioritizedAutoCandidates.find(
-        (candidate) => candidate.model === chosenModel,
-      );
-      const hasRoomNow =
-        ((!isSubscriptionAccount(provider) && !isPayPerUseAccount(provider)) ||
-          (limitEnd === null && usageAllowed)) &&
-        (!providerKnowsModelRoom(provider, input, chosenModel) ||
-          !input.settings.failoverLimitedThreads ||
-          limitEnd === null) &&
-        usageAllowed;
-      pushCandidate({
-        instanceId: provider.instanceId,
-        driver: candidateDriver,
-        model: chosenModel,
-        options: acceptedOptionSelections(
-          descriptors,
-          matchedCandidate?.options ?? primaryAuto?.options,
-        ),
-        hasQuota: hasRoomNow,
-        limitEndMs: limitEnd ?? input.nowMs,
-      });
-    }
-  };
-
-  addDriverCandidates(driver, searchModel, input.observe);
-  const visitedDrivers = new Set<ProviderDriverKind>([driver]);
-  for (const provider of orderProviderInstancesForFailover(
-    input.settings.providerInstanceFailoverOrder,
-    input.providers,
-  )) {
-    if (visitedDrivers.has(provider.driver)) continue;
-    visitedDrivers.add(provider.driver);
-    const auto = effectiveAutoModeModelFor(input.settings, provider.driver, input.providers);
-    addDriverCandidates(provider.driver, auto?.model ?? null);
-  }
-
-  if (candidates.length === 0) {
-    return stay(selection);
-  }
-
-  const filtered = filterEligibleAutoProviders(candidates, input.routingConstraints);
-  const chosen = filtered.providers.some((candidate) => candidate.hasQuota)
-    ? filtered.providers.find((candidate) => candidate.hasQuota)
-    : filtered.providers.toSorted((left, right) => left.limitEndMs - right.limitEndMs)[0];
-  const routed =
-    chosen === undefined ||
-    (chosen.instanceId === selection.instanceId && chosen.model === selection.model)
-      ? selection
-      : {
-          instanceId: chosen.instanceId,
-          model: chosen.model,
-          ...(chosen.options && chosen.options.length > 0 ? { options: chosen.options } : {}),
-          autoAccount: true as const,
-        };
-  const tuned = applyRequestComplexity({
-    context: input,
-    selection: routed,
-    requestPrompt: input.requestPrompt,
-    started: input.started,
-    previousSelection: undefined,
-    preservePreviousSelection: input.preservePreviousSelection,
-    routingConstraints: input.routingConstraints,
-  });
-
-  return {
-    selection: modelPicksEqual(tuned, input.selection) ? input.selection : tuned,
-    move: null,
-    ...(filtered.degradedReason === undefined ? {} : { degradedReason: filtered.degradedReason }),
-  };
-}
-
-/**
- * Resolves an Auto selection and reports any cross-provider move or graceful degradation reason.
- */
-export function routeAutoAccountWithDetails(input: AutoRouteInput): AutoRouteResult {
-  return autoRoute(input);
-}
-
-/**
- * Where an Auto selection runs. With account switching on, a thread keeps an account with room
- * unless the top one ranks above it (plan usage over credits, then no MCP sign-in), or while it has
- * plan room and the thread holds its thinking; else the top one with room. With none, it keeps one
- * that can still run, else the one whose limit ends first.
- */
-export function routeAutoAccount(input: AutoRouteInput): ModelSelection {
-  return autoRoute(input).selection;
+  const routed = { ...selection, instanceId: target.instanceId, model: target.model };
+  return modelPicksEqual(routed, selection) ? selection : routed;
 }
 
 /** Why a launch started on another account than the one it named. */
@@ -1525,17 +902,12 @@ interface LaunchInput {
   readonly scheduled?: boolean | undefined;
   readonly background?: boolean | undefined;
   readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-  readonly requestPrompt?: AutoRequestPrompt | undefined;
-  readonly routingConstraints?: AutoRoutingConstraints | undefined;
-  /** Instances already rejected pre-send for this fresh Auto launch and excluded from retries. */
-  readonly excludedInstanceIds?: ReadonlyArray<ProviderInstanceId> | undefined;
 }
 
 export interface LaunchRoute {
   readonly selection: ModelSelection;
   /** Null when the launch stays on the account it named. */
   readonly failover: LaunchFailover | null;
-  readonly degradedReason?: AutoRoutingDegradationReason | undefined;
 }
 
 /**
@@ -1543,9 +915,7 @@ export interface LaunchRoute {
  */
 function routeNamedLaunch(input: AccountRoutingContext & McpSignIns & LaunchInput): LaunchRoute {
   const stay: LaunchRoute = { selection: input.selection, failover: null };
-  if (input.selection.autoAccount === true) {
-    return stay;
-  }
+  if (input.selection.quotaAwareAuto === true) return stay;
   const current = input.providers.find(
     (provider) => provider.instanceId === input.selection.instanceId,
   );
@@ -1554,11 +924,7 @@ function routeNamedLaunch(input: AccountRoutingContext & McpSignIns & LaunchInpu
     isBackgroundContext(input) &&
     !isProviderInstanceBackgroundAllowed(input.settings, current.instanceId);
   if (!disallowedForBackground) {
-    const selection = routeAutoAccount({
-      ...input,
-      currentInstanceId: input.selection.instanceId,
-      started: false,
-    });
+    const selection = routeAccount({ ...input, currentInstanceId: input.selection.instanceId });
     if (selection !== input.selection) {
       return { selection, failover: null };
     }
@@ -1608,22 +974,6 @@ function routeNamedLaunch(input: AccountRoutingContext & McpSignIns & LaunchInpu
     : { selection: fallback, failover: { reason: signedOut ? "signedOut" : "usageLimit" } };
 }
 
-function primaryLaunch(input: AccountRoutingContext & McpSignIns & LaunchInput): LaunchRoute {
-  if (input.selection.autoAccount === true) {
-    const routed = routeAutoAccountWithDetails({
-      ...input,
-      currentInstanceId: null,
-      started: false,
-    });
-    return {
-      selection: routed.selection,
-      failover: null,
-      ...(routed.degradedReason === undefined ? {} : { degradedReason: routed.degradedReason }),
-    };
-  }
-  return routeNamedLaunch(input);
-}
-
 function alternateLaunches(
   input: AccountRoutingContext & LaunchInput,
   primaryDriver: ProviderDriverKind,
@@ -1655,13 +1005,9 @@ function crossProviderSearches(
   )) {
     if (!providerKnowsModelRoom(provider, input) || drivers.has(provider.driver)) continue;
     drivers.add(provider.driver);
-    for (const auto of autoDriverCandidates(input.settings, eligible, provider.driver)) {
+    for (const model of driverFailoverModels(input.settings, eligible, provider.driver)) {
       searches.push({
-        selection: {
-          instanceId: provider.instanceId,
-          ...auto,
-          ...(input.selection.autoAccount === true ? { autoAccount: true } : {}),
-        },
+        selection: { instanceId: provider.instanceId, ...model },
         driver: provider.driver,
         preferNamed: false,
       });
@@ -1739,60 +1085,6 @@ function crossProviderRoutes(
   );
 }
 
-function pickCrossProviderRoute(
-  input: AccountRoutingContext & McpSignIns & LaunchInput,
-  eligible: ReadonlyArray<{
-    readonly selection: ModelSelection;
-    readonly driver: ProviderDriverKind;
-    readonly onCredits: boolean;
-  }>,
-  started: boolean,
-): {
-  readonly selection: ModelSelection;
-  readonly degradedReason?: AutoRoutingDegradationReason | undefined;
-} | null {
-  if (eligible.length === 0) return null;
-  const auto = input.selection.autoAccount === true;
-  const excludedFamilies =
-    !started && auto ? excludedVendorFamilies(input.routingConstraints) : new Set<string>();
-  const matches = eligible.map((candidate) => {
-    const tuned = applyRequestComplexity({
-      context: input,
-      selection: candidate.selection,
-      requestPrompt: auto ? input.requestPrompt : undefined,
-      started: false,
-      routingConstraints: auto ? input.routingConstraints : undefined,
-    });
-    return {
-      instanceId: tuned.instanceId,
-      driver: candidate.driver,
-      selection: tuned,
-    };
-  });
-  const filtered =
-    excludedFamilies.size > 0
-      ? filterEligibleAutoProviders(
-          matches.map((match) => ({
-            instanceId: match.instanceId,
-            driver: match.driver,
-            model: match.selection.model,
-            hasQuota: true,
-            match,
-          })),
-          input.routingConstraints,
-        )
-      : undefined;
-  const picked = filtered ? filtered.providers[0]?.match : matches[0];
-  return picked === undefined
-    ? null
-    : {
-        selection: picked.selection,
-        ...(filtered?.degradedReason === undefined
-          ? {}
-          : { degradedReason: filtered.degradedReason }),
-      };
-}
-
 /**
  * Where a turn goes when its provider has no plan usage left, and when that comes back. Plan usage on
  * any provider beats prepaid credits (`runsOnCredits`, Codex), and other providers' credits beat
@@ -1801,14 +1093,9 @@ function pickCrossProviderRoute(
 function planFirstMove(
   input: AccountRoutingContext & McpSignIns & LaunchInput,
   selection: ModelSelection,
-  started: boolean,
   options?: { readonly allowWhenFailoverOff?: boolean },
-): {
-  readonly selection: ModelSelection;
-  readonly until: number;
-  readonly degradedReason?: AutoRoutingDegradationReason | undefined;
-} | null {
-  const own = selectionAccounts(input, selection, started);
+): { readonly selection: ModelSelection; readonly until: number } | null {
+  const own = selectionAccounts(input, selection);
   if (own === null) return null;
   const planWait = waitForRoom(
     own.driver,
@@ -1819,8 +1106,8 @@ function planFirstMove(
   const eligible = crossProviderRoutes(input, own.driver, options).filter(
     (candidate) => !(onOwnCredits && candidate.onCredits),
   );
-  const picked = pickCrossProviderRoute(input, eligible, started);
-  return picked === null ? null : { ...picked, until: planWait.end };
+  const picked = eligible[0];
+  return picked === undefined ? null : { selection: picked.selection, until: planWait.end };
 }
 
 /**
@@ -1830,126 +1117,32 @@ function planFirstMove(
 export function failoverLimitedLaunch(
   input: AccountRoutingContext & McpSignIns & LaunchInput,
 ): LaunchRoute {
-  const excludedSet =
-    input.excludedInstanceIds && input.excludedInstanceIds.length > 0
-      ? new Set<ProviderInstanceId>(input.excludedInstanceIds)
-      : undefined;
-  if (excludedSet !== undefined && input.selection.autoAccount === true) {
-    const remainingProviders = input.providers.filter(
-      (provider) => !excludedSet.has(provider.instanceId),
-    );
-    if (remainingProviders.length === 0) {
-      return { selection: input.selection, failover: null };
-    }
-    const filteredInput = {
-      ...input,
-      providers: remainingProviders,
-      excludedInstanceIds: undefined,
-    };
-    const resolved = resolveAutoModelSelection({
-      selection: input.selection,
-      settings: input.settings,
-      accounts: remainingProviders,
-      projectId: input.projectId,
-      started: false,
-      background: isBackgroundContext(input),
-    });
-    if (!excludedSet.has(resolved.instanceId)) {
-      const moved = planFirstMove(filteredInput, resolved, false, { allowWhenFailoverOff: true });
-      const chosen = moved?.selection ?? resolved;
-      return {
-        selection: { ...chosen, autoAccount: true },
-        failover: { reason: "usageLimit", crossProviderFrom: input.selection.instanceId },
-        ...(moved?.degradedReason === undefined ? {} : { degradedReason: moved.degradedReason }),
-      };
-    }
-    const primaryDriver =
-      input.providers.find((provider) => provider.instanceId === input.selection.instanceId)
-        ?.driver ?? activeAutoModeProvider(input.settings);
-    if (primaryDriver !== null) {
-      const picked = pickCrossProviderRoute(
-        filteredInput,
-        crossProviderRoutes(filteredInput, primaryDriver, { allowWhenFailoverOff: true }),
-        false,
-      );
-      if (picked !== null) {
-        return {
-          selection: { ...picked.selection, autoAccount: true },
-          failover: { reason: "usageLimit", crossProviderFrom: input.selection.instanceId },
-          ...(picked.degradedReason === undefined ? {} : { degradedReason: picked.degradedReason }),
-        };
-      }
-    }
-    for (const candidate of remainingProviders) {
-      const candidateModel = candidate.models[0]?.slug;
-      if (!candidateModel) continue;
-      const room = accountsWithRoom({
-        ...filteredInput,
-        driver: candidate.driver,
-        model: candidateModel,
-      });
-      const usable = room.find((entry) => entry.instanceId === candidate.instanceId);
-      if (usable !== undefined) {
-        return {
-          selection: {
-            instanceId: candidate.instanceId,
-            model: usable.model,
-            autoAccount: true,
-          },
-          failover: { reason: "usageLimit", crossProviderFrom: input.selection.instanceId },
-        };
-      }
-    }
-    return { selection: input.selection, failover: null };
-  }
   if (input.selection.quotaAwareAuto === true)
     return { selection: input.selection, failover: null };
-  const primary = primaryLaunch(input);
-  const excludedFamilies =
-    input.selection.autoAccount === true
-      ? excludedVendorFamilies(input.routingConstraints)
-      : new Set<string>();
-  const hasAutoConstraints =
-    input.selection.autoAccount === true &&
-    (excludedFamilies.size > 0 ||
-      input.routingConstraints?.capabilityTier !== undefined ||
-      input.routingConstraints?.minTier !== undefined);
-  const unchanged: LaunchRoute =
-    input.selection.autoAccount === true
-      ? hasAutoConstraints
-        ? primary
-        : { selection: input.selection, failover: null }
-      : primary;
+  const primary = routeNamedLaunch(input);
   const backgroundDisallowed =
     isBackgroundContext(input) &&
     !isProviderInstanceBackgroundAllowed(input.settings, primary.selection.instanceId);
-  const moved = planFirstMove(input, primary.selection, false, {
+  const moved = planFirstMove(input, primary.selection, {
     allowWhenFailoverOff: backgroundDisallowed,
   });
   if (moved !== null) {
     return {
       selection: moved.selection,
       failover: { reason: "usageLimit", crossProviderFrom: primary.selection.instanceId },
-      ...(moved.degradedReason === undefined ? {} : { degradedReason: moved.degradedReason }),
     };
   }
-  if (!backgroundDisallowed) return unchanged;
-  const primaryDriver =
-    input.providers.find((provider) => provider.instanceId === primary.selection.instanceId)
-      ?.driver ??
-    (input.selection.autoAccount === true ? activeAutoModeProvider(input.settings) : null);
-  if (primaryDriver === null) return unchanged;
-  const picked = pickCrossProviderRoute(
-    input,
-    crossProviderRoutes(input, primaryDriver, { allowWhenFailoverOff: true }),
-    false,
-  );
-  return picked === null
-    ? unchanged
+  if (!backgroundDisallowed) return primary;
+  const primaryDriver = input.providers.find(
+    (provider) => provider.instanceId === primary.selection.instanceId,
+  )?.driver;
+  if (primaryDriver === undefined) return primary;
+  const picked = crossProviderRoutes(input, primaryDriver, { allowWhenFailoverOff: true })[0];
+  return picked === undefined
+    ? primary
     : {
         selection: picked.selection,
         failover: { reason: "usageLimit", crossProviderFrom: primary.selection.instanceId },
-        ...(picked.degradedReason === undefined ? {} : { degradedReason: picked.degradedReason }),
       };
 }
 
@@ -2003,59 +1196,20 @@ function waitForRoom(
 /**
  * The accounts a thread on `selection` can start on, usage aside: where routing puts it, or with
  * switching on any account of its provider, each with when its limits end and when its plan has
- * room again. `started` judges a thread that already ran, whose Auto stays on its provider's model.
+ * room again.
  */
-function selectionAccounts(
-  input: AccountRoutingContext & LaunchInput,
-  selection: ModelSelection,
-  started: boolean,
-) {
+function selectionAccounts(input: AccountRoutingContext & LaunchInput, selection: ModelSelection) {
   const own = input.providers.find((provider) => provider.instanceId === selection.instanceId);
   if (own === undefined) return null;
   const switching =
     input.settings.failoverLimitedThreads &&
     driverKnowsModelRoom(input, own.driver, selection.model);
-  if (input.selection.autoAccount === true && switching) {
-    const candidates = autoDriverCandidates(input.settings, input.providers, own.driver);
-    if (candidates.length > 1) {
-      const byInstance = new Map<
-        ProviderInstanceId,
-        { instanceId: ProviderInstanceId; end: number | null; planEnd: number | null }
-      >();
-      const earlier = (a: number | null, b: number | null) =>
-        a === null || b === null ? null : Math.min(a, b);
-      for (const candidate of candidates) {
-        for (const provider of input.providers) {
-          const model =
-            provider.instanceId === own.instanceId
-              ? runnableModel(provider, { ...input, model: candidate.model })
-              : provider.driver === own.driver
-                ? usableModel(provider, { ...input, background: true, model: candidate.model })
-                : null;
-          if (model === null) continue;
-          const end = accountLimitEnd(provider, input, model);
-          const planEnd = accountLimitDetail(provider, input, model, usedUpWindowEnd)?.end ?? null;
-          const existing = byInstance.get(provider.instanceId);
-          byInstance.set(provider.instanceId, {
-            instanceId: provider.instanceId,
-            end: existing === undefined ? end : earlier(existing.end, end),
-            planEnd: existing === undefined ? planEnd : earlier(existing.planEnd, planEnd),
-          });
-        }
-      }
-      return { driver: own.driver, accounts: [...byInstance.values()] };
-    }
-  }
-  const peerModel =
-    input.selection.autoAccount === true
-      ? resolveAutoRoute({ ...input, started }).searchModel
-      : selection.model;
   const accounts = input.providers.flatMap((provider) => {
     const model =
       provider.instanceId === own.instanceId
         ? runnableModel(provider, { ...input, model: selection.model })
         : switching && provider.driver === own.driver
-          ? usableModel(provider, { ...input, background: true, model: peerModel })
+          ? usableModel(provider, { ...input, background: true, model: selection.model })
           : null;
     return model === null
       ? []
@@ -2074,21 +1228,11 @@ function selectionAccounts(
 function selectionWait(
   input: AccountRoutingContext & LaunchInput,
   selection: ModelSelection,
-  started = false,
 ): UsageWait | null {
-  const own = selectionAccounts(input, selection, started);
+  const own = selectionAccounts(input, selection);
   const blocked = own === null ? null : waitForRoom(own.driver, own.accounts);
-  const startedKnownRoomAuto =
-    started &&
-    input.selection.autoAccount === true &&
-    activeAutoModeProvider(input.settings) !== null &&
-    own !== null &&
-    driverKnowsModelRoom(input, own.driver, selection.model);
-  if (blocked === null || (started && selection === input.selection && !startedKnownRoomAuto)) {
-    return blocked;
-  }
+  if (blocked === null) return null;
   const backgroundDisallowed =
-    !started &&
     isBackgroundContext(input) &&
     !isProviderInstanceBackgroundAllowed(input.settings, selection.instanceId);
   const waits = [blocked];
@@ -2112,15 +1256,14 @@ function selectionWait(
 
 function launchWait(input: AccountRoutingContext & LaunchInput): UsageWait | null {
   if (input.selection.quotaAwareAuto === true) return null;
-  const primary = primaryLaunch({ ...input, mcpSignInsNeeded: new Map() });
+  const primary = routeNamedLaunch({ ...input, mcpSignInsNeeded: new Map() });
   return selectionWait(input, primary.selection);
 }
 
 /** The limited thread's own provider, with the first reset the thread can actually use. */
 function startedThreadWait(input: AccountRoutingContext & LaunchInput) {
-  const { selection, driver } = resolveAutoRoute({ ...input, started: true });
-  const wait = selectionWait(input, selection, true);
-  return wait === null || driver === undefined ? null : { driver, end: wait.end };
+  const own = selectionAccounts(input, input.selection);
+  return own === null ? null : waitForRoom(own.driver, own.accounts);
 }
 
 /** Delegation can use any account of the provider that can run in the project. */
@@ -2213,7 +1356,6 @@ export function usageBlock(
     readonly projectId: ProjectId;
     readonly delegates: ReadonlyArray<ProviderDriverKind>;
     readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-    readonly routingConstraints?: AutoRoutingConstraints | undefined;
     readonly background?: boolean | undefined;
     readonly scheduled?: boolean | undefined;
   },
@@ -2301,42 +1443,18 @@ export function creditRefusalMessage(refusal: CreditRefusal): string {
 export class AccountRouting extends Context.Service<
   AccountRouting,
   {
-    /**
-     * Resolves an Auto selection to the model and account its next turn runs on, and says when
-     * that moved a started thread to another provider (`autoRoute`).
-     */
+    /** The account and model a pinned selection's next turn runs on (`routeAccount`). */
     readonly route: (
       input: {
         readonly selection: ModelSelection;
         readonly projectId: ProjectId;
         readonly currentInstanceId: ProviderInstanceId | null;
-        readonly started: boolean;
         readonly currentHoldsThinking?: boolean | undefined;
         readonly scheduled?: boolean;
         readonly background?: boolean | undefined;
         readonly observe?: ObserveAccount;
-        readonly requestPrompt?: AutoRequestPrompt | undefined;
-        readonly previousSelection?: ModelSelection | undefined;
-        readonly preservePreviousSelection?: boolean | undefined;
-        readonly routingConstraints?: AutoRoutingConstraints | undefined;
       } & CreditRequest,
-    ) => Effect.Effect<AutoRouteResult>;
-    /** Resolves an Auto selection along with any cross-provider move or graceful degradation reason. */
-    readonly routeWithDetails?: (
-      input: {
-        readonly selection: ModelSelection;
-        readonly projectId: ProjectId;
-        readonly currentInstanceId: ProviderInstanceId | null;
-        readonly started: boolean;
-        readonly currentHoldsThinking?: boolean | undefined;
-        readonly scheduled?: boolean;
-        readonly observe?: ObserveAccount;
-        readonly requestPrompt?: AutoRequestPrompt | undefined;
-        readonly previousSelection?: ModelSelection | undefined;
-        readonly preservePreviousSelection?: boolean | undefined;
-        readonly routingConstraints?: AutoRoutingConstraints | undefined;
-      } & CreditRequest,
-    ) => Effect.Effect<AutoRouteResult>;
+    ) => Effect.Effect<ModelSelection>;
     /** Accounts and observations available for a fresh quota-aware selection at its destination. */
     readonly quotaCandidateContext: (
       input: AutoQuotaCandidateRequest,
@@ -2422,14 +1540,12 @@ export class AccountRouting extends Context.Service<
         readonly projectId: ProjectId;
         readonly allowFailover?: boolean;
         readonly background?: boolean | undefined;
-        readonly routingConstraints?: AutoRoutingConstraints | undefined;
       } & CreditRequest,
     ) => Effect.Effect<LaunchLimit | null>;
     /**
      * The account a new thread starts on, and why, when its named one is out of plan usage, signed
      * out, or must sign in to an MCP server again. Lists MCP servers first (bounded wait), so a
-     * machine no client polls sees fresh sign-in state; Auto routes from those lists on its first
-     * turn unless this launch changes providers.
+     * machine no client polls sees fresh sign-in state. Auto selections stay as they are.
      */
     readonly failoverLaunch: (
       input: LaunchInput &
@@ -2447,7 +1563,6 @@ export class AccountRouting extends Context.Service<
       readonly projectId: ProjectId;
       readonly delegates: ReadonlyArray<ProviderDriverKind>;
       readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-      readonly routingConstraints?: AutoRoutingConstraints | undefined;
     }) => Effect.Effect<UsageBlock | null>;
     /**
      * Reads the usage of each held Codex account at most every 10 minutes, and lifts its holds as
@@ -2707,7 +1822,6 @@ export const layer = Layer.effect(
       readonly projectId: ProjectId;
       readonly delegates: ReadonlyArray<ProviderDriverKind>;
       readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-      readonly routingConstraints?: AutoRoutingConstraints | undefined;
       readonly background?: boolean | undefined;
       readonly scheduled?: boolean | undefined;
     }) {
@@ -2937,7 +2051,7 @@ export const layer = Layer.effect(
         const targets = input.seats.flatMap((seat) => {
           if (seat.targets) return Array.from(seat.targets);
           const pin = settings.delegatedTaskModelSelections[seat.role ?? "general"];
-          return pin && !pin.autoAccount && !pin.quotaAwareAuto
+          return pin && !pin.quotaAwareAuto
             ? [{ providerInstanceId: pin.instanceId, model: pin.model }]
             : [];
         });
@@ -3447,7 +2561,6 @@ export const layer = Layer.effect(
           const providers = yield* providerRegistry.getProviders;
           const limited = yield* readLimits(now, providers);
           const settings = yield* serverSettings.getSettings;
-          // A new thread's first turn routes like this, so Auto is judged where it would start.
           const context = {
             ...input,
             settings,
@@ -3461,7 +2574,8 @@ export const layer = Layer.effect(
             input.allowFailover === true
               ? failoverLimitedLaunch(context).selection
               : input.selection;
-          const selection = routed === input.selection ? primaryLaunch(context).selection : routed;
+          const selection =
+            routed === input.selection ? routeNamedLaunch(context).selection : routed;
           const provider = providers.find((entry) => entry.instanceId === selection.instanceId);
           return provider === undefined ? null : accountLimit(provider, context, selection.model);
         },
@@ -3477,48 +2591,21 @@ export const layer = Layer.effect(
       failoverLaunch: Effect.fn("AccountRouting.failoverLaunch")(
         function* (input) {
           const stay: LaunchRoute = { selection: input.selection, failover: null };
-          const hasExclusions =
-            input.excludedInstanceIds !== undefined && input.excludedInstanceIds.length > 0;
           if (input.selection.quotaAwareAuto === true) return stay;
           const settings = yield* serverSettings.getSettings;
           const now = yield* DateTime.now;
           const providers = yield* providerRegistry.getProviders;
-          const auto = input.selection.autoAccount === true;
-          const named = auto
-            ? resolveAutoModelSelection({
-                selection: input.selection,
-                settings,
-                accounts: providers,
-                projectId: input.projectId,
-                started: false,
-                background: isBackgroundContext(input),
-              })
-            : input.selection;
+          const named = input.selection;
           const namedAccount = providers.find(
             (provider) => provider.instanceId === named.instanceId,
           );
           if (namedAccount === undefined) return stay;
           const { driver } = namedAccount;
-          const billingPriority = routesByBilling(namedAccount, auto, providers, {
-            ...input,
-            settings,
-          });
+          const billingPriority = isPayPerUseAccount(namedAccount);
           const backgroundDisallowed =
             isBackgroundContext(input) &&
             !isProviderInstanceBackgroundAllowed(settings, named.instanceId);
-          const hasAutoConstraints =
-            auto &&
-            input.routingConstraints !== undefined &&
-            (excludedVendorFamilies(input.routingConstraints).size > 0 ||
-              input.routingConstraints.capabilityTier !== undefined ||
-              input.routingConstraints.minTier !== undefined);
-          if (
-            !hasExclusions &&
-            !settings.failoverLimitedThreads &&
-            !backgroundDisallowed &&
-            !billingPriority &&
-            !hasAutoConstraints
-          ) {
+          if (!settings.failoverLimitedThreads && !backgroundDisallowed && !billingPriority) {
             return stay;
           }
           const context = {
@@ -3546,12 +2633,7 @@ export const layer = Layer.effect(
             mode: "discover",
             driver: destinationDriver,
           });
-          return auto &&
-            !crossProvider &&
-            input.routingConstraints === undefined &&
-            !backgroundDisallowed
-            ? stay
-            : failoverLimitedLaunch({ ...context, mcpSignInsNeeded });
+          return failoverLimitedLaunch({ ...context, mcpSignInsNeeded });
         },
         // Without routing the launch still runs on its own account.
         (effect, input) =>
@@ -3563,50 +2645,18 @@ export const layer = Layer.effect(
             ),
           ),
       ),
-      routeWithDetails: Effect.fn("AccountRouting.routeWithDetails")(
-        function* (input) {
-          if (input.selection.quotaAwareAuto === true) {
-            return { selection: input.selection, move: null };
-          }
-          const now = yield* DateTime.now;
-          const providers = yield* providerRegistry.getProviders;
-          const settings = yield* serverSettings.getSettings;
-          // A message dispatch must not wait on or start a provider, so only what is loaded counts.
-          return routeAutoAccountWithDetails({
-            ...input,
-            settings,
-            providers,
-            recordedLimits: yield* readLimits(now, providers),
-            mcpSignInsNeeded: yield* readMcpSignIns(mcp, {
-              settings,
-              providers,
-              nowMs: DateTime.toEpochMillis(now),
-              mode: "loaded",
-            }),
-            nowMs: DateTime.toEpochMillis(now),
-            creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
-          });
-        },
-        // Routing only improves where a turn starts; the selected account still runs without it.
-        (effect, input) =>
-          effect.pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("orchestration-v2.account-routing.failed", { cause }).pipe(
-                Effect.as({ selection: input.selection, move: null } satisfies AutoRouteResult),
-              ),
-            ),
-          ),
-      ),
       route: Effect.fn("AccountRouting.route")(
         function* (input) {
-          if (input.selection.quotaAwareAuto === true) {
-            return { selection: input.selection, move: null };
-          }
-          const now = yield* DateTime.now;
+          if (input.selection.quotaAwareAuto === true) return input.selection;
           const providers = yield* providerRegistry.getProviders;
+          const named = providers.find(
+            (provider) => provider.instanceId === input.selection.instanceId,
+          );
+          if (named === undefined || !isPayPerUseAccount(named)) return input.selection;
+          const now = yield* DateTime.now;
           const settings = yield* serverSettings.getSettings;
           // A message dispatch must not wait on or start a provider, so only what is loaded counts.
-          return autoRoute({
+          return routeAccount({
             ...input,
             settings,
             providers,
@@ -3626,7 +2676,7 @@ export const layer = Layer.effect(
           effect.pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("orchestration-v2.account-routing.failed", { cause }).pipe(
-                Effect.as({ selection: input.selection, move: null }),
+                Effect.as(input.selection),
               ),
             ),
           ),

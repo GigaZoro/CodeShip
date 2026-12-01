@@ -30,7 +30,6 @@ import {
   canAccountRun,
   isAccountReady,
   orderProviderInstancesForFailover,
-  resolveAutoModelSelection,
   supportsAccountFailover,
 } from "./serverSettings.ts";
 import { msg, t, tn } from "./i18n.ts";
@@ -602,7 +601,7 @@ export function resolveNewThreadModelSelection(input: {
     (entry.driver === "claudeAgent"
       ? accountUsageTier(entry, input.now, model) !== null
       : !exhaustedUsageWindow(entry, input.now, model));
-  // As account switching does, an account takes an Auto thread only when it lists the model.
+  // As account switching does, an account takes the thread only when it lists the model.
   const anyAccountUsable = (driver: ServerProvider["driver"], model: string) =>
     input.providers.some((entry) => {
       const listed =
@@ -614,9 +613,7 @@ export function resolveNewThreadModelSelection(input: {
     (!window && !apiSpent && !disallowedForBackground) ||
     (!disallowedForBackground &&
       // A named API account moves to plan capacity even with account switching off.
-      (selection.autoAccount === true ||
-        input.settings?.failoverLimitedThreads === true ||
-        isPayPerUseAccount(provider)) &&
+      (input.settings?.failoverLimitedThreads === true || isPayPerUseAccount(provider)) &&
       anyAccountUsable(provider.driver, selection.model))
   )
     return unchanged;
@@ -624,32 +621,13 @@ export function resolveNewThreadModelSelection(input: {
   if (input.fallbackSelection.quotaAwareAuto) {
     return { selection: input.fallbackSelection, fallback: fallbackReason };
   }
-  const fallbackSelection = input.settings
-    ? resolveAutoModelSelection({
-        selection: input.fallbackSelection,
-        settings: input.settings,
-        accounts: input.providers,
-        projectId: input.projectId ?? null,
-        started: false,
-        background: input.background,
-      })
-    : input.fallbackSelection;
-  const autoFallback = fallbackSelection.autoAccount === true;
+  const fallbackSelection = input.fallbackSelection;
   const fallback = input.providers.find(
     (entry) => entry.instanceId === fallbackSelection.instanceId,
   );
-  if (
-    !fallback ||
-    !(autoFallback
-      ? anyAccountUsable(fallback.driver, fallbackSelection.model)
-      : usable(fallback, fallbackSelection.model))
-  )
-    return unchanged;
+  if (!fallback || !usable(fallback, fallbackSelection.model)) return unchanged;
   return {
-    // Auto runs the model and effort set for Auto mode.
-    selection: autoFallback
-      ? fallbackSelection
-      : withEffortOf(fallbackSelection, selection, fallback),
+    selection: withEffortOf(fallbackSelection, selection, fallback),
     fallback: fallbackReason,
   };
 }
@@ -2174,7 +2152,7 @@ export function compareAccountUsagePriority(
 }
 
 export type AccountFailoverStatus =
-  /** `expiryOrder`: an API account can run, so Auto and API turns still follow billing order. */
+  /** `expiryOrder`: an API account can run, so turns that name it still follow billing order. */
   | { readonly kind: "off"; readonly expiryOrder: boolean }
   /** No account above `active` is limited, so a limited thread moves no further than it. */
   | { readonly kind: "ready"; readonly active: ServerProvider }
@@ -2337,7 +2315,7 @@ export function describeAccountFailover(
     case "off":
       return status.expiryOrder
         ? t(
-            "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on Auto or on a pay-per-use account still use the plan limit or API credit that expires first.",
+            "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on a pay-per-use account still use the plan limit or API credit that expires first.",
           )
         : t("Switching accounts at usage limits is off, so a limited thread waits for its reset.");
     case "ready":

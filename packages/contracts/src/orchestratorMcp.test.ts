@@ -246,7 +246,6 @@ describe("scheduled task model selection input", () => {
     ["no provider identity", { model: "gpt-5" }],
     ["the legacy provider field alone", { provider: "codex", model: "gpt-5" }],
     ["a blank model", { instanceId: "codex", model: "  " }],
-    ["a non-boolean autoAccount", { instanceId: "codex", model: "gpt-5", autoAccount: "yes" }],
   ])("rejects %s", (_name, modelSelection) => {
     expect(() => decode({ ...base, modelSelection })).toThrow();
   });

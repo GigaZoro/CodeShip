@@ -514,15 +514,6 @@ const make = Effect.gen(function* () {
       const inheritedOptionIds = (input.workflowParticipation ? [] : (options ?? []))
         .map((option) => option.id)
         .filter((id) => given?.some((option) => option.id === id) !== true);
-      // A target that names only where the task runs keeps an Auto parent's child on Auto, there
-      // on that environment's Auto settings, as a child here stays Auto on this one's.
-      const staysAuto =
-        input.workflowParticipation === undefined &&
-        (input.auto === true || (inherited.autoAccount === true && input.auto !== false)) &&
-        target.providerInstanceId === undefined &&
-        target.driverKind === undefined &&
-        target.model === undefined &&
-        target.options === undefined;
       // Modes asked for are checked against this thread. Omitted ones are left
       // to the other side, which inherits this thread's modes capped by the
       // link's access, so a narrower link still takes the task.
@@ -605,6 +596,13 @@ const make = Effect.gen(function* () {
         title: parent.thread.title,
       };
       if (quotaAuto) {
+        // An unreachable link is left to the preview call, which reports why.
+        const peer = yield* links.resolve(target.environmentId).pipe(Effect.option);
+        if (Option.isSome(peer) && peer.value.capabilities.quotaAwareAuto !== true)
+          return yield* new OrchestratorMcpFailure({
+            code: "auto_mode_unavailable",
+            message: `${peer.value.link.label} runs an older T3.CodeShip that has no Auto. Update it, or name a model in target.`,
+          });
         let seat: LinkedWorkflowSeat = {
           participant: { id: "delegate", ...(input.role ? { role: input.role } : {}) },
           assignments: [],
@@ -681,7 +679,6 @@ const make = Effect.gen(function* () {
           preview.runId !== null ||
           preview.status !== null ||
           preview.modelSelection.quotaAwareAuto ||
-          preview.modelSelection.autoAccount ||
           seat.excludedDrivers.includes(observed.driver) ||
           workflowTargetRank(
             seat.participant,
@@ -813,13 +810,11 @@ const make = Effect.gen(function* () {
             const launchWith = (
               selection:
                 | {
-                    readonly auto:
-                      | true
-                      | {
-                          readonly quotaAware: "confirm";
-                          readonly binding: QuotaProfileBinding;
-                          readonly selection: ModelSelection;
-                        };
+                    readonly auto: {
+                      readonly quotaAware: "confirm";
+                      readonly binding: QuotaProfileBinding;
+                      readonly selection: ModelSelection;
+                    };
                   }
                 | {
                     readonly modelSelection: ModelSelection;
@@ -861,18 +856,7 @@ const make = Effect.gen(function* () {
                 ? launchWith({
                     auto: { quotaAware: "confirm", selection: modelSelection, binding },
                   })
-                : staysAuto
-                  ? input.auto === true
-                    ? launchWith({ auto: true })
-                    : launchWith({ auto: true }).pipe(
-                        // Auto mode off there refuses before it makes the thread, so the same key
-                        // then starts it on the parent's model.
-                        Effect.catchIf(
-                          (error) => error.code === "auto_mode_unavailable",
-                          () => launchWith({ modelSelection, inheritedOptionIds }),
-                        ),
-                      )
-                  : launchWith({ modelSelection, inheritedOptionIds })
+                : launchWith({ modelSelection, inheritedOptionIds })
             ).pipe(
               Effect.filterOrElse(
                 (result) => result.threadId === remoteThreadId,

@@ -144,10 +144,7 @@ import { usePreparedConnection } from "../../state/session";
 import { buildModelOptions } from "../../lib/modelOptions";
 import { withImplicitFastModeSelection } from "../../lib/providerOptions";
 import { useProjects, useEnvironmentServerConfig, useServerConfigs } from "../../state/entities";
-import {
-  autoModePick,
-  resolveInheritedDefaultModelSelection,
-} from "@t3tools/shared/serverSettings";
+import { resolveInheritedDefaultModelSelection } from "@t3tools/shared/serverSettings";
 import { useEnvironmentQuery } from "../../state/query";
 import { usePaginatedBranches } from "../../state/queries";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
@@ -1237,15 +1234,6 @@ function TaskForm({
         option.selection.instanceId === shownModel?.instanceId &&
         option.selection.model === shownModel?.model,
     )?.label ?? shownModel?.model;
-  // With Auto mode off, an Auto task runs the model it names.
-  const autoOn =
-    shownModel?.autoAccount === true &&
-    config?.environment.capabilities.autoMode === true &&
-    autoModePick({
-      settings: config.settings,
-      accounts: config.providers,
-      projectId: draft.projectId,
-    }) !== null;
   // Existing webhook tasks keep the option so they can still switch to a timer.
   const webhookDenial = managedCapabilityDenial(config?.managedPolicy, "webhookTasks");
   const canOperate = useAtomValue(
@@ -1811,9 +1799,7 @@ function TaskForm({
                   ? modelOptions.length
                     ? t("Choose model")
                     : t("No models available")
-                  : autoOn
-                    ? t("Auto · {model}", { model: modelLabel })
-                    : modelLabel
+                  : modelLabel
             }
             onPress={() => navigation.navigate("SettingsScheduledTaskModel")}
             // The saved selection only seeds new threads; bound runs ignore it.

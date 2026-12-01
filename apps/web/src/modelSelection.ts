@@ -320,11 +320,8 @@ export function defaultModelSelectionsAreMixed(
     providers: ReadonlyArray<ServerProvider>;
   }>,
 ): boolean {
-  // Auto is one choice, though each machine runs its own Auto model on its own account.
-  if (
-    targets.every(({ settings }) => settings.defaultModelSelection?.quotaAwareAuto === true) ||
-    targets.every(({ settings }) => settings.defaultModelSelection?.autoAccount === true)
-  )
+  // Auto is one choice, though each machine picks its own provider, account and model.
+  if (targets.every(({ settings }) => settings.defaultModelSelection?.quotaAwareAuto === true))
     return false;
   const selections = targets.map(({ projectId, settings, providers }) => {
     const stored = settings.defaultModelSelection;

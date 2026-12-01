@@ -1,9 +1,6 @@
 import { ActiveNewTaskContext } from "../../state/active-new-task";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
-import {
-  resolveAutoModelSelection,
-  resolveInheritedDefaultModelSelection,
-} from "@t3tools/shared/serverSettings";
+import { resolveInheritedDefaultModelSelection } from "@t3tools/shared/serverSettings";
 import { useNowMinuteMs } from "../../lib/clock";
 import * as Dialog from "../../components/ui/Dialog";
 import React, { useRef, useState } from "react";
@@ -225,7 +222,7 @@ type NewTaskFlowContextValue = {
     value: ReadonlyArray<ProviderOptionSelection> | undefined,
   ) => void;
   readonly setSelectedModelSelection: (selection: ModelSelection) => void;
-  /** The selected environment's server config, for its Auto model and providers. */
+  /** The selected environment's server config, for its Auto capability and providers. */
   readonly serverConfig: Pick<ServerConfig, "environment" | "settings" | "providers"> | null;
   readonly setExpandedProvider: (value: string | null) => void;
 };
@@ -462,35 +459,16 @@ export function NewTaskFlowProvider(
           preferredEnvironmentId: null,
         })
       : null);
-  // An Auto default shows the model and account the server will start the thread on.
-  const projectDefaultModelSelection =
-    storedDefaultModelSelection && selectedEnvironmentServerConfig
-      ? resolveAutoModelSelection({
-          selection: storedDefaultModelSelection,
-          settings: selectedEnvironmentServerConfig.settings,
-          accounts: selectedEnvironmentServerConfig.providers,
-          projectId: selectedProject?.id ?? null,
-          started: false,
-        })
-      : storedDefaultModelSelection;
   const stickyModelSelection = resolveDefaultableModelSelection(
     selectedEnvironmentServerConfig,
-    storedStickyModelSelection && selectedEnvironmentServerConfig
-      ? resolveAutoModelSelection({
-          selection: storedStickyModelSelection,
-          settings: selectedEnvironmentServerConfig.settings,
-          accounts: selectedEnvironmentServerConfig.providers,
-          projectId: selectedProject?.id ?? null,
-          started: false,
-        })
-      : storedStickyModelSelection,
+    storedStickyModelSelection,
     selectedProject?.id ?? null,
   );
   const newTaskDefaultModelSelection =
     selectedEnvironmentServerConfig?.settings.newThreadsUseLastModel === true &&
     stickyModelSelection !== null
       ? null
-      : projectDefaultModelSelection;
+      : storedDefaultModelSelection;
   const modelOptions = buildModelOptions(
     selectedEnvironmentServerConfig,
     draftModelSelection ?? newTaskDefaultModelSelection ?? stickyModelSelection,

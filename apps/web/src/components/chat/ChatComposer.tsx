@@ -63,7 +63,7 @@ import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import { type FolderDropTarget, folderDropTarget, resolveDroppedFolderPath } from "./folderDrop";
 import { splitTransferredFiles } from "./workspaceFileDrop";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
-import { autoModeTarget, resolveAutoModelSelection } from "@t3tools/shared/serverSettings";
+import { autoModeTarget } from "@t3tools/shared/serverSettings";
 import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
 import {
   memo,
@@ -403,6 +403,8 @@ export interface ChatComposerProps {
   attachmentUploadsCapabilityKnown: boolean;
   supportsAttachmentUploads: boolean;
   supportsQuotaAwareAuto: boolean;
+  /** The model Auto chose for this thread's current or next turn; null before its first choice. */
+  autoChosenSelection: Pick<ModelSelection, "instanceId" | "model"> | null;
   supportsQuestionAttachments: boolean;
   maxFileAttachmentBytes: number | null;
   routeKind: "server" | "draft";
@@ -542,9 +544,7 @@ export interface ChatComposerProps {
     model: string,
     options?: {
       focusComposer?: boolean;
-      autoAccount?: boolean;
       quotaAwareAuto?: boolean;
-      modelOptions?: ModelSelection["options"];
     },
   ) => void;
   onOpenProviderSetup: (instanceId: ProviderInstanceId) => void;
@@ -568,6 +568,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     attachmentUploadsCapabilityKnown,
     supportsAttachmentUploads,
     supportsQuotaAwareAuto,
+    autoChosenSelection,
     supportsQuestionAttachments,
     maxFileAttachmentBytes,
     routeKind,
@@ -997,16 +998,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     maxFileAttachmentBytes,
     supportsAttachmentUploads,
   ]);
-  // An Auto thread shows the Auto model its next turn runs, as the server resolves it.
-  const shownThreadModelSelection =
-    activeThreadModelSelection &&
-    resolveAutoModelSelection({
-      selection: activeThreadModelSelection,
-      settings,
-      accounts: providerStatuses,
-      projectId: activeProjectId,
-      started: lockedProvider !== null,
-    });
 
   const {
     providerInstanceEntries,
@@ -1018,7 +1009,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     selectedProviderModels,
     composerModelOptions,
     selectedModel,
-    selectedAutoAccount,
     quotaAwareAutoSelection,
     composerProviderState,
   } = useComposerProviderModel({
@@ -1026,13 +1016,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     settings,
     activeProjectId,
     threadRef: composerDraftTarget,
-    threadModelSelection: shownThreadModelSelection,
+    threadModelSelection: activeThreadModelSelection,
     projectModelSelection: activeProjectDefaultModelSelection,
     promptInjectionState: getComposerPromptInjectionState(prompt),
     threadStarted: threadHasStarted(activeThread),
     candidateInstanceIds: [
       activeThread?.runtime?.providerInstanceId,
-      shownThreadModelSelection?.instanceId,
+      activeThreadModelSelection?.instanceId,
       activeProjectDefaultModelSelection?.instanceId,
     ],
     lockedProvider,
@@ -1149,17 +1139,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const selectedModelOptionsForDispatch = composerProviderState.modelOptionsForDispatch;
   const selectedModelSelection: ModelSelection = freshAuto ?? {
     ...createModelSelection(selectedInstanceId, selectedModel, selectedModelOptionsForDispatch),
-    ...(selectedAutoAccount ? { autoAccount: true } : {}),
     ...(quotaAwareAutoSelection ? { quotaAwareAuto: true } : {}),
   };
-  const autoPick = autoModeTarget({
-    quotaAwareAuto: supportsQuotaAwareAuto,
-    selection: selectedModelSelection,
-    settings,
-    accounts: providerStatuses,
-    projectId: activeProjectId,
-    started: lockedProvider !== null,
-  });
+  const autoPick = supportsQuotaAwareAuto
+    ? autoModeTarget({ selection: selectedModelSelection, started: lockedProvider !== null })
+    : null;
   const selectedModelForPicker = selectedModel;
   const modelOptionsByInstance = new Map<ProviderInstanceId, ReadonlyArray<AppModelOption>>();
   for (const entry of providerInstanceEntries) {
@@ -2815,7 +2799,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         multipleModelSelections={multipleModelSelections}
         onMultipleModelSelectionsChange={handleMultipleModelSelectionsChangeStable}
         selectedModelSelection={selectedModelSelection}
+        supportsAuto={supportsQuotaAwareAuto}
         autoPick={autoPick}
+        autoChosen={autoChosenSelection}
         onProviderModelSelect={onProviderModelSelect}
         activeThreadModelSelection={activeThreadModelSelection}
         selectedModelForPickerWithCustomFallback={selectedModelForPickerWithCustomFallback}

@@ -147,14 +147,6 @@ it.effect.each([
     denied: "model_unavailable",
   },
   {
-    name: "unknown Auto model",
-    linked: false,
-    access: "full-access",
-    invalid: false,
-    invalidAuto: true,
-    denied: "model_unavailable",
-  },
-  {
     name: "unknown delegated model",
     linked: false,
     access: "full-access",
@@ -246,10 +238,6 @@ it.effect.each([
     yield* Effect.gen(function* () {
       const toolkit = yield* EnvironmentToolkit;
       const selection = { instanceId, model: invalid ? "typo" : "astra" };
-      const auto = {
-        model: "invalidAuto" in row ? "typo" : "astra",
-        options: [{ id: "reasoningEffort", value: "high" }],
-      };
       const delegated = {
         instanceId:
           "missingDelegatedAccount" in row ? ProviderInstanceId.make("missing") : instanceId,
@@ -266,7 +254,6 @@ it.effect.each([
           },
           scheduledTaskModelSelection: selection,
           defaultModelSelection: { instanceId, model: "astra" },
-          autoModeModels: { [driver]: auto },
           providerUpdates: "automatic",
           installUpdatesAutomatically: true,
           automaticUpdateTime: "04:30",
@@ -281,7 +268,6 @@ it.effect.each([
         expect(result.at(-1)?.result).toMatchObject({
           delegatedTaskModelSelections: { implementation: delegated },
           scheduledTaskModelSelection: selection,
-          autoModeModels: { [driver]: auto },
           providerUpdates: "automatic",
           installUpdatesAutomatically: true,
           automaticUpdateTime: "04:30",
@@ -304,7 +290,6 @@ it.effect.each([
           preferences: {
             delegatedTaskModelSelections: { implementation: delegated },
             scheduledTaskModelSelection: selection,
-            autoModeModels: { [driver]: auto },
             installUpdatesAutomatically: true,
             automaticUpdateTime: "04:30",
             usageLimitRecovery: "switch-and-resume",
@@ -340,7 +325,6 @@ it.effect.each([
           .handle("t3_environment_preferences_update", {
             delegatedTaskModelSelections: { implementation: null },
             scheduledTaskModelSelection: null,
-            autoModeModels: { [driver]: null },
             enableProviderUpdateChecks: false,
           })
           .pipe(Stream.unwrap, Stream.runDrain);
@@ -348,7 +332,6 @@ it.effect.each([
           review: { instanceId, model: "astra" },
         });
         expect((yield* Ref.get(stored)).scheduledTaskModelSelection).toBeNull();
-        expect((yield* Ref.get(stored)).autoModeModels[driver]).toBeUndefined();
         expect((yield* Ref.get(stored)).autoUpdateProviders).toBe(false);
       }
     }).pipe(

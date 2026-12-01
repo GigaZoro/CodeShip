@@ -3,7 +3,6 @@ import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
 import {
   isAutoModePickSelected,
   autoModePick,
-  resolveAutoModelSelection,
   resolveReviewGuideModelSelection,
   resolveSourceControlWriterModelSelection,
 } from "@t3tools/shared/serverSettings";
@@ -99,22 +98,12 @@ function useDefaultModelState() {
           settings.defaultModelSelection ?? inheritedSelection,
         );
   const projectId = target?.projectId ?? null;
-  const quotaAwareAuto = useEveryEnvironmentSupports("quotaAwareAuto");
-  const autoPick = autoModePick({ settings, accounts: providers, projectId, quotaAwareAuto });
-  // An Auto pick shows the model and account Auto starts threads on.
-  const resolveAuto = (stored: ModelSelection) =>
-    resolveAutoModelSelection({
-      selection: stored,
-      settings,
-      accounts: providers,
-      projectId,
-      started: false,
-    });
+  // Auto is offered only where every target environment runs it.
+  const supportsAuto = useEveryEnvironmentSupports("quotaAwareAuto");
+  const autoPick = supportsAuto ? autoModePick({ settings, accounts: providers, projectId }) : null;
   const selection = storedSelection
-    ? resolveEffectiveDefaultModelSelection(settings, providers, resolveAuto(storedSelection))
-    : autoPick?.quotaAwareAuto
-      ? autoPick
-      : null;
+    ? resolveEffectiveDefaultModelSelection(settings, providers, storedSelection)
+    : autoPick;
   const entries = providerInstanceEntriesFor(providers, settings, target?.projectId ?? null);
   const modelDisabledReason = useScopedModelDisabledReason(settings, entries);
   return {
@@ -128,7 +117,6 @@ function useDefaultModelState() {
     inheritedSelection,
     storedSelection,
     autoPick,
-    resolveAuto,
     selection,
     entries,
     modelDisabledReason,
@@ -182,7 +170,7 @@ function DefaultModelUnit() {
     state.targets.every((candidate) => candidate.settings.defaultModelSelection === null);
   const modelSource = useScopedSettingSource(["defaultModelSelection"]);
   const unavailable = state.connectedEnvironments.length === 0;
-  const storedAuto = isAutoModePickSelected(state.storedSelection, autoPick);
+  const storedAuto = autoPick !== null && isAutoModePickSelected(state.storedSelection);
   const providerNote =
     settings.defaultModelSelection === null
       ? null
@@ -233,7 +221,7 @@ function DefaultModelUnit() {
         ) : null
       }
       control={
-        shownSelection && (entries.length > 0 || autoPick?.quotaAwareAuto) ? (
+        shownSelection && (entries.length > 0 || autoPick !== null) ? (
           <ModelSelectionControl
             environmentId={representative?.environmentId ?? null}
             label={t("Default model")}
@@ -249,7 +237,7 @@ function DefaultModelUnit() {
               ? { triggerLabel: automaticModel ? t("Automatic (mixed)") : t("Mixed") }
               : {})}
             showEffort={!mixedModel && !providerNote && !effortDisabledReason}
-            auto={{ pick: autoPick, checked: !mixedModel && storedAuto }}
+            {...(autoPick ? { auto: { pick: autoPick, checked: !mixedModel && storedAuto } } : {})}
             disabledReason={modelDisabledReason}
             failureTitle={t("Default model not saved")}
             {...(openProviderSetup ? { onOpenProviderSetup: openProviderSetup } : {})}
@@ -300,7 +288,6 @@ function FallbackModelRow() {
     entries,
     providers,
     autoPick,
-    resolveAuto,
     isProjectScope,
     modelDisabledReason,
     representative,
@@ -309,8 +296,8 @@ function FallbackModelRow() {
   const mixedFallback = useScopedSettingsMixed(["fallbackModelSelection"]);
   if (isProjectScope) return null;
   const storedFallback = settings.fallbackModelSelection;
-  const fallbackAuto = isAutoModePickSelected(storedFallback, autoPick);
-  const fallbackSelection = storedFallback ? resolveAuto(storedFallback) : selection;
+  const fallbackAuto = autoPick !== null && isAutoModePickSelected(storedFallback);
+  const fallbackSelection = storedFallback ?? selection;
   return (
     <SettingsRow
       serverScoped
@@ -327,7 +314,7 @@ function FallbackModelRow() {
         ) : null
       }
       control={
-        fallbackSelection && (entries.length > 0 || autoPick?.quotaAwareAuto) ? (
+        fallbackSelection && (entries.length > 0 || autoPick !== null) ? (
           <ModelSelectionControl
             environmentId={representative?.environmentId ?? null}
             label={t("Fallback model")}
@@ -345,7 +332,9 @@ function FallbackModelRow() {
                 ? { triggerLabel: t("None") }
                 : {})}
             showEffort={storedFallback !== null && !mixedFallback}
-            auto={{ pick: autoPick, checked: !mixedFallback && fallbackAuto }}
+            {...(autoPick
+              ? { auto: { pick: autoPick, checked: !mixedFallback && fallbackAuto } }
+              : {})}
             disabledReason={modelDisabledReason}
             failureTitle={t("Fallback model not saved")}
             onChange={(next) => updateSettings({ fallbackModelSelection: next })}
@@ -361,16 +350,16 @@ function FallbackModelRow() {
 /** The model scheduled tasks run, which follows the default until one is picked. */
 function ScheduledTaskModelRow() {
   const state = useDefaultModelState();
-  const { settings, selection, entries, providers, autoPick, resolveAuto } = state;
+  const { settings, selection, entries, providers, autoPick } = state;
   const updateSettings = useUpdateScopedSettings();
   const mixedTaskModel = useScopedSettingsMixed(["scheduledTaskModelSelection"]);
   const supported = useEveryEnvironmentSupports("scheduledTaskDefaultModel");
   if (state.isProjectScope || !supported) return null;
   const stored = settings.scheduledTaskModelSelection;
   const inheritance = scheduledTaskModelInheritance(settings);
-  const taskAuto = isAutoModePickSelected(stored, autoPick);
+  const taskAuto = autoPick !== null && isAutoModePickSelected(stored);
   // Empty follows the new-thread model, so it shows that model.
-  const shown = stored ? resolveAuto(stored) : selection;
+  const shown = stored ?? selection;
 
   return (
     <>
@@ -392,7 +381,7 @@ function ScheduledTaskModelRow() {
           ) : null
         }
         control={
-          shown && (entries.length > 0 || autoPick?.quotaAwareAuto) ? (
+          shown && (entries.length > 0 || autoPick !== null) ? (
             <ModelSelectionControl
               environmentId={state.representative?.environmentId ?? null}
               label={t("Scheduled tasks model")}
@@ -410,7 +399,9 @@ function ScheduledTaskModelRow() {
                   ? { triggerLabel: t(inheritance.label) }
                   : {})}
               showEffort={stored !== null && !mixedTaskModel}
-              auto={{ pick: autoPick, checked: !mixedTaskModel && taskAuto }}
+              {...(autoPick
+                ? { auto: { pick: autoPick, checked: !mixedTaskModel && taskAuto } }
+                : {})}
               disabledReason={state.modelDisabledReason}
               failureTitle={t("Scheduled tasks model not saved")}
               onChange={(next) => updateSettings({ scheduledTaskModelSelection: next })}
@@ -745,7 +736,7 @@ export function ModelsSettingsSection() {
       <SettingScope setting="scheduled-task-model" requires={["scheduledTaskDefaultModel"]}>
         <ScheduledTaskModelRow />
       </SettingScope>
-      <MachineModelUnit setting="auto-mode" requires={["usageLimitAccountFailover", "autoMode"]}>
+      <MachineModelUnit setting="auto-mode" requires={["quotaAwareAuto"]}>
         <AutoModeModelRow />
       </MachineModelUnit>
       <SettingScope setting="text-generation-model">

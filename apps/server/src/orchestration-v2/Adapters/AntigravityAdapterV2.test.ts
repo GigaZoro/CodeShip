@@ -4792,7 +4792,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
         const modelSelection = {
           instanceId,
           model: "gemini-test-low",
-          autoAccount: true,
+          quotaAwareAuto: true,
         } as const;
         const now = yield* DateTime.now;
         const makeTurnInput = (

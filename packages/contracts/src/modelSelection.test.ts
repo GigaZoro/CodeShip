@@ -13,16 +13,22 @@ const decodeLegacySelection = Schema.decodeUnknownEffect(
   CanonicalModelSelection.mapFields(Struct.omit(["quotaAwareAuto"])),
 );
 
-it.effect("keeps quota-aware Auto distinct from legacy Auto on the wire", () =>
+it.effect("decodes picks saved by the retired classic Auto as Auto and round-trips Auto", () =>
   Effect.gen(function* () {
     const concrete = {
       instanceId: ProviderInstanceId.make("custom_account"),
       model: "custom-model",
     };
-    const legacy = { ...concrete, autoAccount: true };
     const quotaAware = { ...concrete, quotaAwareAuto: true };
 
-    assert.deepStrictEqual(yield* decodeModelSelection(legacy), legacy);
+    assert.deepStrictEqual(
+      yield* decodeModelSelection({ ...concrete, autoAccount: true }),
+      quotaAware,
+    );
+    assert.deepStrictEqual(
+      yield* decodeModelSelection({ ...concrete, autoAccount: false }),
+      concrete,
+    );
     const encoded = yield* encodeModelSelection(yield* decodeModelSelection(quotaAware));
     assert.deepStrictEqual(encoded, quotaAware);
     assert.deepStrictEqual(yield* decodeCanonicalSelection(encoded), quotaAware);

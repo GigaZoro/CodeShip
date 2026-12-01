@@ -849,8 +849,7 @@ export const resolveLaunchPlacement = Effect.fn("MachinePlacement.resolveLaunchP
     // A pending upload lives here, so it cannot go with the call.
     if (params.hasAttachments) return undefined;
     // Auto picks its account from each machine's own settings.
-    if (params.modelSelection.autoAccount === true || params.modelSelection.quotaAwareAuto === true)
-      return undefined;
+    if (params.modelSelection.quotaAwareAuto === true) return undefined;
     return yield* placeOnLeastLoadedPeer({
       scope: params.scope,
       projectId: params.projectId,

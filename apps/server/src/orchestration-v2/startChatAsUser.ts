@@ -78,15 +78,7 @@ function runnableSelection(
   if (selection.quotaAwareAuto === true) return selection;
   const own = providers.find((provider) => provider.instanceId === selection.instanceId);
   if (own === undefined) return null;
-  if (canAccountRun(own, settings, projectId)) return selection;
-  const sibling =
-    selection.autoAccount === true
-      ? providers.find(
-          (provider) =>
-            provider.driver === own.driver && canAccountRun(provider, settings, projectId),
-        )
-      : undefined;
-  return sibling === undefined ? null : { ...selection, instanceId: sibling.instanceId };
+  return canAccountRun(own, settings, projectId) ? selection : null;
 }
 
 /** The first account that can run a turn, on its default model. */

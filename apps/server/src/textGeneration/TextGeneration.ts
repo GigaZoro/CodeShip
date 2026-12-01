@@ -28,7 +28,7 @@ import * as SourceControlProviderRegistry from "../sourceControl/SourceControlPr
 import { ApiCreditBalance } from "../provider/ApiCreditBalance.ts";
 import { UsageService } from "../usage/UsageService.ts";
 import { TokenPricing } from "../usage/TokenPricing.ts";
-import { routeAutoAccount } from "../orchestration-v2/AccountRouting.ts";
+import { routeAccount } from "../orchestration-v2/AccountRouting.ts";
 import * as ThreadTitleLinks from "./ThreadTitleLinks.ts";
 import * as TextGenerators from "./TextGenerators.ts";
 import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
@@ -195,14 +195,13 @@ export const make = Effect.gen(function* () {
       });
     }
     const route = (candidate: ModelSelection) =>
-      routeAutoAccount({
+      routeAccount({
         selection: candidate,
         settings,
         providers: snapshots,
         nowMs: now,
         projectId: ProjectId.make("text-generation"),
         currentInstanceId: candidate.instanceId,
-        started: true,
         recordedLimits: new Map(),
         mcpSignInsNeeded: new Map(),
       });

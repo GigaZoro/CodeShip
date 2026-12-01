@@ -407,19 +407,12 @@ export type StatusColors = typeof StatusColors.Type;
 export const EffortDisplay = Schema.Literals(["label", "bars"]);
 export type EffortDisplay = typeof EffortDisplay.Type;
 
-/** The model and options Auto runs on one provider. */
-export const AutoModeModel = Schema.Struct({
-  model: TrimmedNonEmptyString,
-  options: Schema.optionalKey(ProviderOptionSelections),
-});
-export type AutoModeModel = typeof AutoModeModel.Type;
 export const ToolCallVisibility = Schema.Literals(["showAll", "hideSuccessful", "hideAll", "zen"]);
 export type ToolCallVisibility = typeof ToolCallVisibility.Type;
 
 /** What the open thread reads to a screen reader: turn status, the agent's in-between messages too, or every step. */
 export const ScreenReaderAnnouncements = Schema.Literals(["status", "messages", "everything"]);
 export type ScreenReaderAnnouncements = typeof ScreenReaderAnnouncements.Type;
-
 export const ModelFavorite = Schema.Struct({
   provider: ProviderInstanceId,
   model: TrimmedNonEmptyString,
@@ -1874,17 +1867,6 @@ export const ServerSettings = Schema.Struct({
   maxPlanResetWaitHours: MaxPlanResetWaitHours.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_MAX_PLAN_RESET_WAIT_HOURS)),
   ),
-  /**
-   * Auto mode's provider: an Auto pick (`ModelSelection.autoAccount`) starts there; null turns
-   * Auto off. Auto moves between accounts only while `failoverLimitedThreads` is on.
-   */
-  autoModeProvider: Schema.NullOr(ProviderDriverKind).pipe(
-    Schema.withDecodingDefault(Effect.succeed(null)),
-  ),
-  /** What Auto runs on each provider, whichever account takes the turn. Unset runs its default model. */
-  autoModeModels: Schema.Record(ProviderDriverKind, AutoModeModel).pipe(
-    Schema.withDecodingDefault(Effect.succeed({})),
-  ),
   /** Model for a task an agent delegates without naming one. Unlisted roles run on the parent's model. */
   delegatedTaskModelSelections: Schema.Record(
     DelegatedTaskRole,
@@ -2285,7 +2267,6 @@ const ModelSelectionPatch = Schema.Struct({
   instanceId: Schema.optionalKey(ProviderInstanceId),
   model: Schema.optionalKey(TrimmedNonEmptyString),
   options: Schema.optionalKey(ProviderOptionSelections),
-  autoAccount: Schema.optionalKey(Schema.Boolean),
   quotaAwareAuto: Schema.optionalKey(Schema.Boolean),
 });
 
@@ -2432,11 +2413,6 @@ export const ServerSettingsPatch = Schema.Struct({
   providerInstanceFailoverOrder: Schema.optionalKey(Schema.Array(ProviderInstanceId)),
   redeemUsageResets: Schema.optionalKey(Schema.Boolean),
   maxPlanResetWaitHours: Schema.optionalKey(MaxPlanResetWaitHours),
-  autoModeProvider: Schema.optionalKey(Schema.NullOr(ProviderDriverKind)),
-  /** Per provider; null clears it back to the provider's default model. */
-  autoModeModels: Schema.optionalKey(
-    Schema.Record(ProviderDriverKind, Schema.NullOr(AutoModeModel)),
-  ),
   /** Per role; null clears a role back to the parent's model. */
   delegatedTaskModelSelections: Schema.optionalKey(
     Schema.Record(DelegatedTaskRole, Schema.optionalKey(Schema.NullOr(ModelSelection))),

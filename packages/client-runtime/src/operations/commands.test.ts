@@ -223,7 +223,7 @@ describe("V2 environment commands", () => {
       const previous = {
         instanceId: ProviderInstanceId.make("codex"),
         model: "auto",
-        autoAccount: true,
+        quotaAwareAuto: true,
       };
 
       yield* updateThreadMetadata({

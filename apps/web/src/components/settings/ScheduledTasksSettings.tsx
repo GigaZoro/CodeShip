@@ -3241,12 +3241,10 @@ function ScheduledTaskEditorForm({
       ? draftSelection
       : defaultSelection;
   const activeSelection = followsDefaultModel ? defaultSelection : ownSelection;
-  const autoPick = autoModePick({
-    quotaAwareAuto: targetCapabilities?.quotaAwareAuto === true,
-    settings,
-    accounts: providers,
-    projectId: selectedProject?.id ?? null,
-  });
+  const autoPick =
+    targetCapabilities?.quotaAwareAuto === true
+      ? autoModePick({ settings, accounts: providers, projectId: selectedProject?.id ?? null })
+      : null;
   const activeInstanceId =
     activeSelection?.instanceId ?? firstInstance?.instanceId ?? ("" as ProviderInstanceId);
   const activeModel = activeSelection?.model ?? "";
@@ -4162,17 +4160,18 @@ function ScheduledTaskEditorForm({
                   if (picked === null) return;
                   setDraft((current) => ({ ...current, modelSelection: picked }));
                 }}
-                auto={{
-                  pick: autoPick,
-                  checked: isAutoModePickSelected(activeSelection, autoPick),
-                  onSelect: () => {
-                    if (autoPick === null) return;
-                    setDraft((current) => ({
-                      ...current,
-                      modelSelection: autoPick,
-                    }));
-                  },
-                }}
+                {...(autoPick
+                  ? {
+                      auto: {
+                        checked: isAutoModePickSelected(activeSelection),
+                        onSelect: () =>
+                          setDraft((current) => ({
+                            ...current,
+                            modelSelection: autoPick,
+                          })),
+                      },
+                    }
+                  : {})}
               />
               {!draft.threadId && activeSelection && activeEntry ? (
                 <TraitsPicker

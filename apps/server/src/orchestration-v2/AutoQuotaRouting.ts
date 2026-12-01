@@ -16,7 +16,6 @@ import type {
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ServerSettingsError } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
-import { autoModePick } from "@t3tools/shared/serverSettings";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -29,7 +28,6 @@ import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.t
 import * as AccountRouting from "./AccountRouting.ts";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import { recordQuotaShadow } from "./AutoQuotaShadow.ts";
-import { autoQuotaRollout } from "./autoQuotaRollout.ts";
 import type { WorkflowAssignmentRetry } from "./AutoWorkflowDemand.ts";
 import { chooseQuotaDestination, quotaWorkflowSeats } from "./chooseQuotaDestination.ts";
 
@@ -139,10 +137,6 @@ export class AutoQuotaRouting extends Context.Service<
     readonly select: (
       request: QuotaDestinationRequest,
     ) => Effect.Effect<AutoRouteDecision, QuotaRouteError>;
-    readonly shadow: (
-      request: QuotaDestinationRequest,
-      actual: ModelSelection,
-    ) => Effect.Effect<void>;
     readonly withAdmission: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   }
 >()("t3/orchestration-v2/AutoQuotaRouting") {}
@@ -155,7 +149,6 @@ export const layer = Layer.effect(
     const instances = yield* ProviderInstanceRegistry;
     const ledger = yield* SqlClient.SqlClient;
     const gate = yield* Semaphore.make(1);
-    const mode = yield* autoQuotaRollout;
     const candidates = Effect.fn("AutoQuotaRouting.candidates")(
       function* (input: Omit<QuotaDestinationRequest, "requestId">, cachedOnly: boolean) {
         const cwd =
@@ -190,57 +183,21 @@ export const layer = Layer.effect(
       Effect.provideService(SqlClient.SqlClient, ledger),
     );
     const decide = Effect.fn("AutoQuotaRouting.decide")(
-      function* (
-        input: QuotaDestinationRequest,
-        stage: "canary" | "shadow",
-        actual?: ModelSelection,
-      ) {
+      function* (input: QuotaDestinationRequest) {
         const requestedAtMs = input.requestedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-        const { context, chosen } = yield* candidates(input, stage === "shadow");
+        const { context, chosen } = yield* candidates(input, false);
         const proposed = chosen.kind === "selected" ? chosen.decision : null;
-        const background = input.background ?? input.workClass !== "interactive";
-        let legacy =
-          actual ??
-          autoModePick({
-            settings: context.settings,
-            accounts: context.providers,
-            projectId: input.projectId,
-            ...(background ? { background: true } : {}),
-          });
-        if (!actual && legacy) {
-          const candidate = {
-            ...context,
-            selection: legacy,
-            scheduled: input.workClass === "scheduled",
-            ...(background ? { background: true } : {}),
-            ...(input.routingConstraints === undefined
-              ? {}
-              : { routingConstraints: input.routingConstraints }),
-          };
-          const before = AccountRouting.failoverLimitedLaunch(candidate);
-          legacy =
-            before.failover?.reason === "usageLimit"
-              ? before.selection
-              : AccountRouting.routeAutoAccount({
-                  ...candidate,
-                  started: false,
-                  currentInstanceId: null,
-                });
-        }
         yield* recordQuotaShadow({
           ...(input.retryOfRunId === undefined ? {} : { retryOfRunId: input.retryOfRunId }),
           fundingEvidence: context.fundingEvidence ?? "known",
           requestId: input.requestId,
           projectId: input.projectId,
           workClass: input.workClass,
-          actual: stage === "shadow" ? (actual ?? null) : (proposed?.selection ?? null),
           proposed,
-          legacy,
           rotation: chosen.kind === "selected" ? chosen.rotation : null,
           ...(input.workflow?.rounds ? { requestedRounds: input.workflow.rounds.length } : {}),
           atMs: context.nowMs,
           requestedAtMs,
-          mode: stage,
         }).pipe(Effect.ignoreCause({ log: true }));
         return chosen;
       },
@@ -249,7 +206,6 @@ export const layer = Layer.effect(
     return {
       withAdmission: gate.withPermit,
       availability: Effect.fn("AutoQuotaRouting.availability")(function* (input) {
-        if (mode !== "canary") return { kind: "unknown" as const };
         const { context, chosen } = yield* candidates(input, input.cachedOnly === true);
         if (chosen.kind === "selected")
           return {
@@ -273,16 +229,8 @@ export const layer = Layer.effect(
           ? { kind: recovery.kind, atMs: recovery.atMs, selection, driver }
           : { kind: "unknown" as const };
       }),
-      shadow: Effect.fn("AutoQuotaRouting.shadow")(function* (input, actual) {
-        if (mode === "shadow")
-          yield* decide(input, "shadow", actual).pipe(Effect.ignoreCause({ log: true }));
-      }),
       select: Effect.fn("AutoQuotaRouting.select")(function* (input) {
-        if (mode !== "canary")
-          return yield* new QuotaRouteUnavailable({
-            message: "Quota-aware Auto is disabled on this environment.",
-          });
-        const chosen = yield* decide(input, "canary");
+        const chosen = yield* decide(input);
         if (chosen.kind === "selected")
           return {
             ...chosen.decision,

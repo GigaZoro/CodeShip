@@ -2,13 +2,8 @@ import { msg, t } from "../../../lib/i18n";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useAtomValue } from "@effect/atom-react";
 import type { ModelSelection, ServerSettingsPatch } from "@t3tools/contracts";
-import { describeModelPick } from "@t3tools/client-runtime/model-traits";
-import { modelPicksEqual, withAutoAccount } from "@t3tools/shared/model";
-import {
-  isAutoModePickSelected,
-  autoModePick,
-  resolveAutoModelSelection,
-} from "@t3tools/shared/serverSettings";
+import { modelPicksEqual, pinnedModelSelection } from "@t3tools/shared/model";
+import { isAutoModePickSelected, autoModePick } from "@t3tools/shared/serverSettings";
 
 import { ListRowLayout } from "../../../components/ui/ListRowLayout";
 import { Menu } from "../../../components/ui/Menu";
@@ -90,46 +85,28 @@ export function DefaultModelSettings(props: {
       (target) => target.environment.serverConfig.environment.capabilities.quotaAwareAuto === true,
     );
   const autoPick = accountSettings
-    ? autoModePick({
-        settings: accountSettings,
-        accounts: accountProviders,
-        projectId,
-        quotaAwareAuto,
-      })
+    ? autoModePick({ settings: accountSettings, accounts: accountProviders, projectId })
     : null;
-  const autoChecked = isAutoModePickSelected(selection, autoPick);
-  // An Auto default shows the model and account Auto starts threads on.
-  const shown =
-    selection && accountSettings
-      ? resolveAutoModelSelection({
-          selection,
-          settings: accountSettings,
-          accounts: accountProviders,
-          projectId,
-          started: false,
-        })
-      : selection;
+  const autoChecked = isAutoModePickSelected(selection);
   const findOption = (target: typeof selection) =>
     options.find(
       (option) =>
         option.selection.instanceId === target?.instanceId &&
         option.selection.model === target.model,
     );
-  const selectedOption = findOption(shown);
+  const selectedOption = findOption(selection);
   const label = mixed
     ? t("Mixed")
-    : quotaAwareAuto && selection?.quotaAwareAuto === true
+    : autoChecked
       ? t("Auto")
-      : shown === null
+      : selection === null
         ? t(copy.unsetLabel)
         : selectedOption
-          ? autoChecked
-            ? t("Auto · {model}", { model: selectedOption.label })
-            : t("{provider} · {model}", {
-                provider: selectedOption.providerLabel,
-                model: selectedOption.label,
-              })
-          : shown.model;
+          ? t("{provider} · {model}", {
+              provider: selectedOption.providerLabel,
+              model: selectedOption.label,
+            })
+          : selection.model;
   const actions: MenuAction[] = [
     {
       id: "automatic",
@@ -147,22 +124,7 @@ export function DefaultModelSettings(props: {
     })),
   ];
   const row = <ListRowLayout label={t("Model")} detail={label} disabled={props.disabled} />;
-  const showAuto =
-    !mixed &&
-    (quotaAwareAuto ||
-      props.targets.every(
-        (target) =>
-          target.environment.serverConfig.environment.capabilities.autoMode === true &&
-          target.environment.serverConfig.environment.capabilities.quotaAwareAuto !== true,
-      )) &&
-    autoPick !== null;
-  const autoDetail = autoPick
-    ? describeModelPick(
-        autoPick,
-        accountProviders.find((provider) => provider.instanceId === autoPick.instanceId)?.models ??
-          [],
-      )
-    : null;
+  const showAuto = !mixed && quotaAwareAuto && autoPick !== null;
   return (
     <SettingsSection
       title={t(copy.title)}
@@ -201,21 +163,15 @@ export function DefaultModelSettings(props: {
       {showAuto ? (
         <SettingsSwitchRow
           label={t("Auto")}
-          subtitle={
-            quotaAwareAuto
-              ? t(
-                  "Auto chooses a provider when work starts, using available allowance and reset times.",
-                )
-              : t("Runs {model}. Set Auto mode in Settings › Providers on web or desktop.", {
-                  model: autoDetail ?? "",
-                })
-          }
+          subtitle={t(
+            "Auto chooses a provider when work starts, using available allowance and reset times.",
+          )}
           value={autoChecked}
           disabled={props.disabled}
           onValueChange={(value) => {
             if (value && autoPick) write(autoPick);
-            else if (!value && shown)
-              write(quotaAwareAuto && !findOption(shown) ? null : withAutoAccount(shown, false));
+            else if (!value && selection)
+              write(!findOption(selection) ? null : pinnedModelSelection(selection));
           }}
         />
       ) : null}

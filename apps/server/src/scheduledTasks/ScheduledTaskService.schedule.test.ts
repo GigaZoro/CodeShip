@@ -16,6 +16,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
+import { DEFAULT_MODEL } from "@t3tools/contracts/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -965,7 +966,7 @@ it.effect.each([
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
           threadLimitStand: () => Effect.succeed(null),
-          route: (input) => Effect.succeed({ selection: input.selection, move: null }),
+          route: (input) => Effect.succeed(input.selection),
           failoverLaunch: (input) =>
             Effect.succeed({
               selection: { ...input.selection, instanceId: spare },
@@ -1165,7 +1166,7 @@ it.effect(
 
 it.effect.each([
   { scenario: "configured alternative", explicit: true, codexLimited: false },
-  { scenario: "Auto model", explicit: false, codexLimited: false },
+  { scenario: "the other provider's default model", explicit: false, codexLimited: false },
   {
     scenario: "fresh Auto with an exhausted placeholder",
     explicit: false,
@@ -1219,7 +1220,6 @@ it.effect.each([
         Layer.mergeAll(
           ServerSettings.layerTest({
             failoverLimitedThreads: true,
-            autoModeModels: { [ProviderDriverKind.make("codex")]: { model: "gpt-auto" } },
             providerInstances: {
               [codex]: { driver: ProviderDriverKind.make("codex"), enabled: true },
               [claude]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
@@ -1228,7 +1228,7 @@ it.effect.each([
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.succeed([
               provider(claude, ProviderDriverKind.make("claudeAgent"), ["claude-opus-5-5"]),
-              provider(codex, ProviderDriverKind.make("codex"), ["gpt-auto", alternative.model]),
+              provider(codex, ProviderDriverKind.make("codex"), [DEFAULT_MODEL, alternative.model]),
             ]),
           }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
@@ -1302,7 +1302,7 @@ it.effect.each([
       } else {
         expect(sent).toMatchObject([
           {
-            modelSelection: explicit ? alternative : { instanceId: codex, model: "gpt-auto" },
+            modelSelection: explicit ? alternative : { instanceId: codex, model: DEFAULT_MODEL },
             initialMessage: { crossProviderFailoverFrom: claude },
           },
         ]);
@@ -2474,131 +2474,46 @@ it.effect(
 );
 
 it.effect(
-  "persists routingConstraints and forwards them into Auto scheduled-task routing (tier floor, vendor exclusion, graceful degradation, and omitted backward compatibility)",
+  "persists routingConstraints and forwards them with the Auto selection to each launch",
   () =>
     Effect.gen(function* () {
       const start = "2026-11-10T12:00:00.000Z";
       yield* TestClock.setTime(Date.parse(start));
       const claude = ProviderInstanceId.make("claude_primary");
-      const codex = ProviderInstanceId.make("codex_primary");
       const claudeDriver = ProviderDriverKind.make("claudeAgent");
-      const codexDriver = ProviderDriverKind.make("codex");
-      const provider = (
-        instanceId: ProviderInstanceId,
-        driver: ProviderDriverKind,
-        models: ServerProvider["models"],
-      ): ServerProvider => ({
-        instanceId,
-        driver,
-        enabled: true,
-        installed: true,
-        version: null,
-        status: "ready",
-        auth: { status: "authenticated" },
-        checkedAt: start,
-        models,
-        slashCommands: [],
-        skills: [],
-      });
-      const codexLimitedRef = yield* Ref.make(false);
-      const claudeLimitedRef = yield* Ref.make(false);
       const routing = AccountRouting.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
             ServerSettings.layerTest({
-              failoverLimitedThreads: false,
-              autoModeProvider: claudeDriver,
-              autoModeModels: {
-                [claudeDriver]: {
-                  model: "claude-opus-5-5",
-                  options: [{ id: "effort", value: "high" }],
-                },
-                [codexDriver]: {
-                  model: "gpt-6.2-astra",
-                  options: [{ id: "reasoningEffort", value: "high" }],
-                },
-              },
-              providerInstances: {
-                [claude]: { driver: claudeDriver, enabled: true },
-                [codex]: { driver: codexDriver, enabled: true },
-              },
-              providerInstanceFailoverOrder: [claude, codex],
+              providerInstances: { [claude]: { driver: claudeDriver, enabled: true } },
             }).pipe(Layer.orDie),
             Layer.mock(ProviderRegistry.ProviderRegistry)({
               getProviders: Effect.succeed([
-                provider(claude, claudeDriver, [
-                  {
-                    slug: "claude-opus-5-5",
-                    name: "Claude Opus 5.5",
-                    aliases: [],
-                    isCustom: false,
-                    capabilities: {
-                      optionDescriptors: [
-                        {
-                          id: "effort",
-                          label: "Effort",
-                          type: "select",
-                          options: [
-                            { id: "low", label: "Low" },
-                            { id: "high", label: "High" },
-                            { id: "max", label: "Max" },
-                          ],
-                        },
-                      ],
+                {
+                  instanceId: claude,
+                  driver: claudeDriver,
+                  enabled: true,
+                  installed: true,
+                  version: null,
+                  status: "ready",
+                  auth: { status: "authenticated" },
+                  checkedAt: start,
+                  models: [
+                    {
+                      slug: "claude-opus-5-5",
+                      name: "Claude Opus 5.5",
+                      aliases: [],
+                      isCustom: false,
+                      capabilities: null,
                     },
-                  },
-                ]),
-                provider(codex, codexDriver, [
-                  {
-                    slug: "gpt-6.2-astra",
-                    name: "GPT 6.2 Astra",
-                    aliases: [],
-                    isCustom: false,
-                    capabilities: {
-                      optionDescriptors: [
-                        {
-                          id: "reasoningEffort",
-                          label: "Reasoning",
-                          type: "select",
-                          options: [
-                            { id: "low", label: "Low" },
-                            { id: "medium", label: "Medium" },
-                            { id: "high", label: "High" },
-                            { id: "xhigh", label: "Extra High" },
-                          ],
-                        },
-                      ],
-                    },
-                  },
-                ]),
+                  ],
+                  slashCommands: [],
+                  skills: [],
+                },
               ]),
             }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getUsageLimitedProviderInstances: () =>
-                Effect.gen(function* () {
-                  const entries: Array<
-                    readonly [
-                      ProviderInstanceId,
-                      ReadonlyArray<{
-                        readonly resetAt: string | null;
-                        readonly refusedAt: string;
-                      }>,
-                    ]
-                  > = [];
-                  if (yield* Ref.get(claudeLimitedRef)) {
-                    entries.push([
-                      claude,
-                      [{ resetAt: "2026-11-10T15:00:00.000Z", refusedAt: start }],
-                    ]);
-                  }
-                  if (yield* Ref.get(codexLimitedRef)) {
-                    entries.push([
-                      codex,
-                      [{ resetAt: "2026-11-10T15:00:00.000Z", refusedAt: start }],
-                    ]);
-                  }
-                  return new Map(entries);
-                }),
+              getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
             }),
             Layer.mock(ProviderMcp.ProviderMcp)({
               listLoaded: () => Effect.succeedNone,
@@ -2621,14 +2536,13 @@ it.effect(
       const autoSelection: ModelSelection = {
         instanceId: claude,
         model: "claude-opus-5-5",
-        autoAccount: true,
-        options: [{ id: "effort", value: "high" }],
+        quotaAwareAuto: true,
       };
 
       yield* Effect.gen(function* () {
         const service = yield* ScheduledTaskService.ScheduledTaskService;
 
-        // 1. Persistence round-trip: create with constraints, omit keeps, update replaces, null clears.
+        // Omitting keeps the saved constraints, and null clears them.
         const initialConstraints = {
           capabilityTier: "frontier" as const,
           minTier: "deep" as const,
@@ -2654,41 +2568,12 @@ it.effect(
         );
         expect(kept.routingConstraints).toEqual(initialConstraints);
 
-        // 2. Scheduled dispatch with excluded vendor limited still runs on dissimilar provider & tier floor.
-        yield* Ref.set(claudeLimitedRef, true);
-        const dissimilarRan = yield* service.subscribeList().pipe(
-          Stream.filter(({ tasks }) =>
-            tasks.some((row) => row.id === constrained.id && row.lastRunStatus === "succeeded"),
-          ),
-          Stream.runHead,
-          Effect.forkChild,
-        );
-        yield* TestClock.adjust("35 seconds");
-        yield* Fiber.join(dissimilarRan);
-
-        const firstLaunch = (yield* Ref.get(launches))[0];
-        expect(firstLaunch?.modelSelection.instanceId).toBe(codex);
-        expect(firstLaunch?.modelSelection.model).toBe("gpt-6.2-astra");
-        expect(firstLaunch?.modelSelection.options).toEqual([
-          { id: "reasoningEffort", value: "xhigh" },
-        ]);
-        expect(firstLaunch?.initialMessage?.routingConstraints).toEqual(initialConstraints);
-        expect(firstLaunch?.initialMessage?.degradedReason).toBeUndefined();
-
-        // 3. Graceful degradation when dissimilar vendor is usage-limited: launches on available vendor with degradedReason.
-        yield* Ref.set(claudeLimitedRef, false);
-        yield* Ref.set(codexLimitedRef, true);
+        // Auto picks the account when the launch dispatches, so the constraints travel with it.
         yield* service.runNow({ id: constrained.id });
-        const degradedLaunch = (yield* Ref.get(launches))[1];
-        expect(degradedLaunch?.modelSelection.instanceId).toBe(claude);
-        expect(degradedLaunch?.modelSelection.model).toBe("claude-opus-5-5");
-        expect(degradedLaunch?.modelSelection.options).toEqual([{ id: "effort", value: "max" }]);
-        expect(degradedLaunch?.initialMessage?.routingConstraints).toEqual(initialConstraints);
-        expect(degradedLaunch?.initialMessage?.degradedReason).toBe(
-          "no-dissimilar-provider-available",
-        );
+        const constrainedLaunch = (yield* Ref.get(launches))[0];
+        expect(constrainedLaunch?.modelSelection).toEqual(autoSelection);
+        expect(constrainedLaunch?.initialMessage?.routingConstraints).toEqual(initialConstraints);
 
-        // 4. Clearing with null and omitting on a fresh task preserves backward compatibility.
         const { task: cleared } = yield* service.upsert(
           yield* historyTask("Constrained", {
             id: constrained.id,
@@ -2700,7 +2585,6 @@ it.effect(
         );
         expect(cleared.routingConstraints).toBeNull();
 
-        yield* Ref.set(codexLimitedRef, false);
         const { task: plain } = yield* service.upsert(
           yield* historyTask("PlainAuto", {
             schedule: { type: "once", runAt: "2026-11-10T12:05:00.000Z" },
@@ -2710,10 +2594,9 @@ it.effect(
         );
         expect(plain.routingConstraints).toBeNull();
         yield* service.runNow({ id: plain.id });
-        const plainLaunch = (yield* Ref.get(launches))[2];
-        expect(plainLaunch?.modelSelection.instanceId).toBe(claude);
+        const plainLaunch = (yield* Ref.get(launches))[1];
+        expect(plainLaunch?.modelSelection).toEqual(autoSelection);
         expect(plainLaunch?.initialMessage?.routingConstraints).toBeUndefined();
-        expect(plainLaunch?.initialMessage?.degradedReason).toBeUndefined();
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

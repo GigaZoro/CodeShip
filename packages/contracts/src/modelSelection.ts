@@ -17,12 +17,6 @@ const ModelSelectionWire = Schema.Struct({
   instanceId: ProviderInstanceId,
   model: TrimmedNonEmptyString,
   options: Schema.optionalKey(ProviderOptionSelections),
-  /**
-   * Auto: runs the `autoModeModels` entry for Auto's provider (see `resolveAutoModelSelection`)
-   * on the first account in the saved account order with usage left. `instanceId` names the
-   * account the selection last ran on.
-   */
-  autoAccount: Schema.optionalKey(Schema.Boolean),
   /** The destination resolves the account and profile for fresh Auto work. */
   quotaAwareAuto: Schema.optionalKey(Schema.Boolean),
   /** The linked parent has accepted this exact Auto profile; the destination must admit it again. */
@@ -34,7 +28,7 @@ const ModelSelectionSource = Schema.Struct({
   instanceId: Schema.optional(Schema.Unknown),
   model: Schema.Unknown,
   options: Schema.optional(Schema.Unknown),
-  autoAccount: Schema.optional(Schema.Unknown),
+  autoAccount: Schema.optional(Schema.Boolean),
   quotaAwareAuto: Schema.optional(Schema.Unknown),
   quotaBinding: Schema.optionalKey(Schema.Unknown).annotateKey({ readOnly: true }),
 });
@@ -55,8 +49,10 @@ export const ModelSelection = ModelSelectionSource.pipe(
           model: raw.model,
         };
         if (raw.options !== undefined && raw.options !== null) base.options = raw.options;
-        if (raw.autoAccount !== undefined) base.autoAccount = raw.autoAccount;
-        if (raw.quotaAwareAuto !== undefined) base.quotaAwareAuto = raw.quotaAwareAuto;
+        // Picks saved before Auto chose providers itself (`autoAccount`) now run as Auto.
+        const auto = raw.quotaAwareAuto === true || raw.autoAccount === true;
+        if (auto) base.quotaAwareAuto = true;
+        else if (raw.quotaAwareAuto !== undefined) base.quotaAwareAuto = raw.quotaAwareAuto;
         if (raw.quotaAwareAuto === true && raw.quotaBinding !== undefined)
           base.quotaBinding = raw.quotaBinding;
         return base as typeof ModelSelectionWire.Encoded;
@@ -67,7 +63,6 @@ export const ModelSelection = ModelSelectionSource.pipe(
           model: value.model,
         };
         if (value.options !== undefined) base.options = value.options;
-        if (value.autoAccount !== undefined) base.autoAccount = value.autoAccount;
         if (value.quotaAwareAuto !== undefined) base.quotaAwareAuto = value.quotaAwareAuto;
         if (value.quotaAwareAuto === true && value.quotaBinding !== undefined)
           base.quotaBinding = value.quotaBinding;
@@ -90,7 +85,6 @@ export const CanonicalModelSelection = Schema.Struct({
   instanceId: ProviderInstanceId,
   model: AdvertisedNonEmptyString,
   options: Schema.optionalKey(Schema.Array(ProviderOptionSelection)),
-  autoAccount: ModelSelectionWire.fields.autoAccount,
   quotaAwareAuto: ModelSelectionWire.fields.quotaAwareAuto,
   quotaBinding: ModelSelectionWire.fields.quotaBinding,
 });

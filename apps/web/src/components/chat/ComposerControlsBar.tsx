@@ -21,7 +21,6 @@ import { resolveComposerTraitsInput } from "./composerProviderState";
 import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
-  ComposerAutoEffortColumn,
   ComposerEffortColumn,
   ComposerPickerFooter,
   describeComposerEffort,
@@ -71,8 +70,12 @@ export function ComposerControlsBar(props: {
   multipleModelSelections: ChatComposerProps["multipleModelSelections"];
   onMultipleModelSelectionsChange: ChatComposerProps["onMultipleModelSelectionsChange"];
   selectedModelSelection: ModelSelection;
-  /** What picking Auto runs here; null where Auto is off or cannot run. */
+  /** The environment runs Auto. */
+  supportsAuto: boolean;
+  /** What picking Auto stores here; null where the chat cannot switch to Auto. */
   autoPick: ModelSelection | null;
+  /** The model Auto chose for the chat's current or next turn; null before its first choice. */
+  autoChosen: Pick<ModelSelection, "instanceId" | "model"> | null;
   onProviderModelSelect: ChatComposerProps["onProviderModelSelect"];
   activeThreadModelSelection: ChatComposerProps["activeThreadModelSelection"];
   selectedModelForPickerWithCustomFallback: string;
@@ -115,7 +118,9 @@ export function ComposerControlsBar(props: {
     multipleModelSelections,
     onMultipleModelSelectionsChange,
     selectedModelSelection,
+    supportsAuto,
     autoPick,
+    autoChosen,
     onProviderModelSelect,
     activeThreadModelSelection,
     selectedModelForPickerWithCustomFallback,
@@ -136,30 +141,24 @@ export function ComposerControlsBar(props: {
     nonPrimaryMachineLabel: useNonPrimaryMachineLabel(environmentId),
   });
   const controlSize = composerControlsCollapsed ? "xs" : "sm";
-  // Auto takes its model and options from Settings, including when the chat still reports an older pick.
-  const autoSelection =
-    isAutoModePickSelected(selectedModelSelection, autoPick) && multipleModelSelections === null
-      ? autoPick
-      : null;
-  const autoOn = autoSelection !== null;
-  const autoProvider = autoSelection
-    ? providerInstanceEntries.find((entry) => entry.instanceId === autoSelection.instanceId)
-    : undefined;
+  // Auto picks model and effort per turn, so the chip names no effort and offers none.
+  const autoOn =
+    supportsAuto &&
+    multipleModelSelections === null &&
+    isAutoModePickSelected(selectedModelSelection);
 
   const applyThreadModelPick = useApplyThreadModelPick();
   const applyRouteThreadModelPick = useStableCallback(() => applyThreadModelPick(routeThreadRef));
   const traitsInput = resolveComposerTraitsInput({
-    provider: autoProvider?.driverKind ?? selectedProvider,
-    instanceId: autoSelection?.instanceId ?? selectedInstanceId,
+    provider: selectedProvider,
+    instanceId: selectedInstanceId,
     ...(routeKind === "server"
       ? { threadRef: routeThreadRef, onDraftModelOptionsChange: applyRouteThreadModelPick }
       : {}),
     ...(routeKind === "draft" && draftId ? { draftId } : {}),
-    model: autoSelection?.model ?? selectedModel,
-    models: autoProvider?.models ?? selectedProviderModels,
-    modelOptions: autoSelection
-      ? autoSelection.options
-      : composerModelOptions?.[selectedInstanceId],
+    model: selectedModel,
+    models: selectedProviderModels,
+    modelOptions: composerModelOptions?.[selectedInstanceId],
     reportedModelSelection: autoOn ? undefined : reportedModelSelection,
     promptUltrathink,
     onPromptEdit,
@@ -174,24 +173,23 @@ export function ComposerControlsBar(props: {
       isComposerOwned
       // The trigger grows away from this edge when its model or effort label changes.
       popupAlign={composerControlsCollapsed ? "start" : "end"}
-      disabled={(providerCatalogPending && !autoPick?.quotaAwareAuto) || isSendBusy}
+      disabled={(providerCatalogPending && !autoOn) || isSendBusy}
       multipleModelsEnabled={multipleModelsEnabled}
       multipleModelSelections={multipleModelSelections}
       onMultipleModelSelectionsChange={onMultipleModelSelectionsChange}
       selectedModelSelection={selectedModelSelection}
       autoPick={autoPick}
+      autoChosen={autoChosen}
       onProviderModelSelect={onProviderModelSelect}
       activeInstanceId={
-        autoSelection?.instanceId ??
-        (providerCatalogPending
+        providerCatalogPending
           ? (activeThreadModelSelection?.instanceId ?? selectedInstanceId)
-          : selectedInstanceId)
+          : selectedInstanceId
       }
       model={
-        autoSelection?.model ??
-        (providerCatalogPending
+        providerCatalogPending
           ? (activeThreadModelSelection?.model ?? selectedModelForPickerWithCustomFallback)
-          : selectedModelForPickerWithCustomFallback)
+          : selectedModelForPickerWithCustomFallback
       }
       lockedProvider={lockedProvider}
       lockedContinuationGroupKey={lockedContinuationGroupKey}
@@ -206,26 +204,17 @@ export function ComposerControlsBar(props: {
       )}
       triggerSuffix={
         <>
-          {autoSelection?.quotaAwareAuto ? null : effort.suffix}
+          {autoOn ? null : effort.suffix}
           {runChip.segments.map((segment) => (
             <RunChipSegment key={segment.kind} segment={segment} />
           ))}
         </>
       }
-      triggerDetail={[
-        autoSelection?.quotaAwareAuto ? null : effort.detail,
-        runChip.accessibleDetail,
-      ]
+      triggerDetail={[autoOn ? null : effort.detail, runChip.accessibleDetail]
         .filter(Boolean)
         .join(", ")}
       triggerShortcuts="composer.effort composer.mode"
-      effortColumn={
-        autoSelection?.quotaAwareAuto ? undefined : autoOn ? (
-          <ComposerAutoEffortColumn />
-        ) : (
-          <ComposerEffortColumn traits={traitsInput} />
-        )
-      }
+      effortColumn={autoOn ? undefined : <ComposerEffortColumn traits={traitsInput} />}
       footer={
         <>
           {autoOn ? null : <ComposerPickerFooter traits={traitsInput} />}

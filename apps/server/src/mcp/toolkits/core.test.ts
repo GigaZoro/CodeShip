@@ -1491,7 +1491,7 @@ it("every tool that takes a model selection is one that checks its options", () 
     Predicate.isObject(node) &&
     ((Predicate.isObject(node.properties) &&
       "model" in node.properties &&
-      "autoAccount" in node.properties) ||
+      "quotaAwareAuto" in node.properties) ||
       Object.values(node).some((child) =>
         Array.isArray(child) ? child.some(takesModelSelection) : takesModelSelection(child),
       ));

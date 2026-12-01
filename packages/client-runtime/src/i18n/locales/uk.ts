@@ -1952,8 +1952,6 @@ const catalog: MessageCatalog = {
   "{provider} account order": "Порядок облікових записів {provider}",
   "{provider} accounts and token": "Облікові записи й токен {provider}",
   "{provider} base URL": "Базовий URL {provider}",
-  "{provider} coordinator": "Координатор {provider}",
-  "{provider} coordinator model": "Модель-координатор {provider}",
   "{provider} credentials": "Облікові дані {provider}",
   "{provider} includes this server.": "{provider} містить цей сервер.",
   "{provider} instance '{id}' was added.": "Екземпляр {provider} «{id}» додано.",
@@ -3444,15 +3442,7 @@ const catalog: MessageCatalog = {
   "Auto balance unavailable": "Автобалансування недоступне",
   "Auto chooses a provider when work starts, using available allowance and reset times.":
     "На початку роботи автоматичний режим вибирає провайдера з урахуванням залишку квоти й часу її поновлення.",
-  "Auto mode": "Режим Auto",
-  "Auto mode is off": "Режим «Авто» вимкнено",
-  "Auto mode primary provider": "Основний провайдер режиму Auto",
   "auto pin automations": "автозакріплення автоматизацій",
-  "Auto runs a coordinator model you choose. It hands routine work to cheaper models and checks the result.":
-    "Авто запускає модель-координатор на ваш вибір. Вона передає рутинну роботу дешевшим моделям і перевіряє результат.",
-  "Auto runs the model and effort set for each provider in Settings › Providers.":
-    "Авто запускає модель і зусилля, задані для кожного провайдера в Налаштування › Провайдери.",
-  "Auto runs this model.": "Auto використовує цю модель.",
   "Auto selected {route}": "Автоматично вибрано {route}",
   "Auto uses the environment’s GPU when it has one.":
     "Auto використовує GPU середовища, якщо він є.",
@@ -3504,8 +3494,6 @@ const catalog: MessageCatalog = {
   "auto-settle on merge": "автозавершення після злиття",
   "auto-show floating preview": "автопоказ плаваючого перегляду",
   "Auto-show floating preview": "Автопоказ плаваючого перегляду",
-  "Auto's coordinator: it does small requests itself, chooses models from available providers for larger work, and checks the result.":
-    "Координатор Auto: сам виконує невеликі запити, вибирає моделі доступних провайдерів для більшої роботи й перевіряє результат.",
   Automatic: "Автоматично",
   "Automatic (mixed)": "Автоматично (різні)",
   "Automatic capture isn't available": "Автоматичне захоплення недоступне",
@@ -3933,7 +3921,6 @@ const catalog: MessageCatalog = {
   "Change comparison target. Currently {base}": "Змінити ціль порівняння. Зараз {base}",
   "Change environment settings": "Зміна налаштувань середовища",
   "Change in Machines & access": "Змінити в розділі «Комп’ютери й доступ»",
-  "Change in Settings": "Змінити в налаштуваннях",
   "Change labels": "Змінити мітки",
   "Change repository": "Змінити репозиторій",
   "Change request": "Запит на зміну",
@@ -8556,8 +8543,6 @@ const catalog: MessageCatalog = {
   "Handled pending questions": "Опрацьовано запитання без відповіді",
   "Handling pending questions": "Опрацювання запитань без відповіді",
   Handoff: "Передача",
-  "Hands routine work to cheaper {provider} models and checks the result.":
-    "Передає рутинну роботу дешевшим моделям {provider} і перевіряє результат.",
   "Hands work to": "Передає роботу",
   Happened: "Фактичний результат",
   "Hard reload": "Жорстке перезавантаження",
@@ -10585,10 +10570,6 @@ const catalog: MessageCatalog = {
   "New {provider} sessions use the change.": "Нові сеанси {provider} використовуватимуть зміну.",
   "New agent sessions can open and drive these devices. agent-device: {versions}":
     "Нові сесії агентів можуть відкривати ці пристрої та керувати ними. agent-device: {versions}",
-  "New Auto chats and usage-limit failovers avoid accounts near their limit and pick the healthy account with the most remaining headroom, breaking ties by soonest weekly reset and then this order. Scheduled runs spend expiring weekly quota first, and started threads stay on their current account unless limited, on credits, or needing MCP sign-in.":
-    "Нові чати Auto та перемикання через ліміт використання уникають облікових записів на межі ліміту й вибирають справний обліковий запис із найбільшим залишком квоти; у разі рівності перевага надається найближчому тижневому скиданню, а далі цьому порядку. Заплановані запуски спершу витрачають тижневу квоту, що минає, а вже розпочаті чати залишаються на своєму поточному обліковому записі, якщо він не обмежений, не працює на кредитах і не потребує входу в MCP.",
-  "New Auto chats start on the top account while account switching is off.":
-    "Нові чати Auto запускаються на першому обліковому записі, доки перемикання облікових записів вимкнено.",
   "New branch": "Нова гілка",
   "New branch name": "Назва нової гілки",
   "New changes since this guide": "Нові зміни після цього посібника",
@@ -12093,10 +12074,6 @@ const catalog: MessageCatalog = {
   "Pick a color from the app": "Виберіть колір із застосунку",
   "Pick a date and time.": "Виберіть дату й час.",
   "Pick a microphone, then start talking.": "Виберіть мікрофон і починайте говорити.",
-  "Pick a primary provider to enable Auto mode. Auto starts new chats on that provider's first account that can run its coordinator model, set below. Pick Auto in the model picker to use it.":
-    "Виберіть основного провайдера, щоб увімкнути режим Auto. Auto запускає нові чати на першому обліковому записі цього провайдера, який може запустити його модель-координатор, указану нижче. Щоб ним скористатися, виберіть Auto у списку моделей.",
-  "Pick a primary provider to enable Auto mode. Auto starts new chats on that provider's healthy account with the most remaining headroom that can run its coordinator model, set below, avoiding accounts near their limit. Pick Auto in the model picker to use it.":
-    "Виберіть основного провайдера, щоб увімкнути режим Auto. Auto запускає нові чати на справному обліковому записі цього провайдера з найбільшим залишком квоти, який може запустити його модель-координатор, указану нижче, уникаючи облікових записів на межі ліміту. Щоб ним скористатися, виберіть Auto у списку моделей.",
   "Pick a thread to continue": "Виберіть чат, щоб продовжити",
   "Pick a time.": "Виберіть час.",
   "Pick one or more {tracker} {scope}s for each project. Their issues list beside the repository's own, and agents file new issues in the first one unless asked for another.":
@@ -14111,8 +14088,6 @@ const catalog: MessageCatalog = {
   "Running: {value}": "Працює: {value}",
   "Running: {value} from {variable}": "Працює: {value} зі змінної {variable}",
   Runs: "Запускається",
-  "Runs {model}. Set Auto mode in Settings › Providers on web or desktop.":
-    "Запускає {model}. Налаштуйте автоматичний режим у Налаштування › Провайдери у вебверсії чи на десктопі.",
   "Runs {run}": "Виконує запуск {run}",
   "runs a preview build": "використовує попередню збірку",
   "Runs a tiny billable check when API credits are next in expiry order. The account stays blocked until the next cycle or the API confirms available credit.":
@@ -15671,9 +15646,6 @@ const catalog: MessageCatalog = {
     "Щоб почати роботу з цього {term}, потрібен доступ на запис до системи керування версіями.",
   "Starting…": "Запуск…",
   "Starts on {triggers}": "Умови запуску: {triggers}",
-  "Starts on the first {provider} account with usage left and switches accounts at usage limits.":
-    "Починає з першого облікового запису {provider} із залишком використання й переходить на інший, коли ліміт вичерпано.",
-  "Starts on the first {provider} account.": "Починає з першого облікового запису {provider}.",
   "starts with": "починається з",
   "Startup crash records are only kept in store and TestFlight builds.":
     "Записи про збої під час запуску зберігаються лише у збірках зі стору та TestFlight.",
@@ -16078,8 +16050,8 @@ const catalog: MessageCatalog = {
   "Switches to the current checkout": "Перемикає на поточну копію",
   "Switching accounts at usage limits is off, so a limited thread waits for its reset.":
     "Перемикання облікових записів на лімітах вимкнено, тому чат на ліміті чекає на скидання.",
-  "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on Auto or on a pay-per-use account still use the plan limit or API credit that expires first.":
-    "Перемикання облікових записів на лімітах вимкнено, тому чат на вибраному вами обліковому записі з планом чекає на скидання. Нові репліки на Auto або на обліковому записі з оплатою за використання й надалі використовують той ліміт плану чи API-кредит, що спливає першим.",
+  "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on a pay-per-use account still use the plan limit or API credit that expires first.":
+    "Перемикання облікових записів на лімітах вимкнено, тому чат на вибраному вами обліковому записі з планом чекає на скидання. Нові репліки на обліковому записі з оплатою за використання й надалі використовують той ліміт плану чи API-кредит, що спливає першим.",
   "Switching accounts at usage limits is on. {account} is first in line.":
     "Перемикання облікових записів на лімітах увімкнено. Першим у черзі є {account}.",
   "Switching branch": "Перемикання гілки",
@@ -19831,7 +19803,6 @@ const catalog: MessageCatalog = {
     "Скористайтеся «Зробити знімок» у палітрі команд, щоб вибрати вікно.",
   "Use template": "Використати шаблон",
   "Use terminals": "Використання терміналів",
-  "Use the default model": "Використовувати модель за замовчуванням",
   "Use the filter above to select a connected environment.":
     "Скористайтеся фільтром вище, щоб вибрати підключене середовище.",
   "Use the first variants for light and dark":
