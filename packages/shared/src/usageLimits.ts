@@ -148,6 +148,29 @@ export function refusalScopeCoversModel(
   return usageScopeCoversModel(scope, model);
 }
 
+/**
+ * Whether a reading after a refusal scoped to `scope` shows that meter has room again: every window
+ * of the meter was read after `refusedAt` and is under 100%. Only Antigravity's quota meters are
+ * scopes of windows of their own; a model family such as Claude's `opus` is not.
+ */
+export function meterReadingShowsRoom(
+  provider: Pick<ServerProvider, "driver" | "usageLimits">,
+  scope: string,
+  refusedAt: string,
+): boolean {
+  if (!isAntigravityQuotaMeter(scope)) return false;
+  const refusedMs = Date.parse(refusedAt);
+  const meter = (provider.usageLimits?.windows ?? []).filter(
+    (window) => usageWindowScope(provider.driver, window) === scope,
+  );
+  return (
+    meter.length > 0 &&
+    meter.every(
+      (window) => window.usedPercent < 100 && Date.parse(window.observedAt ?? "") > refusedMs,
+    )
+  );
+}
+
 /** Whether a rate window covers a canonical model slug. Pass null for account-wide windows. */
 export function usageWindowAppliesToModel(
   provider: Pick<ServerProvider, "driver" | "models">,
