@@ -323,6 +323,21 @@ test("a tranche of thousands of paths fits in the lease", () => {
     );
     const [line] = git(origin, "show", "-s", "--format=%B", SYNC_LEASE_REF).split("\n");
     assert.deepEqual(JSON.parse(line).paths, paths);
+
+    // A git that fails before reading more than a pipe holds of them still names its own error.
+    assert.equal(
+      releaseSyncLease({ cwd: sync, remote: origin, upstream: ELSEWHERE_UPSTREAM, run: RUN }),
+      true,
+    );
+    const broken = clone("broken");
+    git(broken, "config", "core.repositoryformatversion", "1");
+    git(broken, "config", "extensions.landingTurnTest", "true");
+    const upstream = "b".repeat(40);
+    const manyMore = Array.from({ length: 20 }, () => paths).flat();
+    assert.throws(
+      () => claimSyncLease({ cwd: broken, remote: origin, upstream, run: RUN, paths: manyMore }),
+      /git commit-tree failed: .*landingturntest/s,
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
