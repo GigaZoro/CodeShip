@@ -1147,6 +1147,7 @@ describe("OpenCodeAdapterV2", () => {
             },
           }),
         );
+        yield* TestClock.adjust("20 minutes");
         yield* Effect.promise(() =>
           nativeEvents.push({
             type: "session.compacted",
@@ -1177,6 +1178,9 @@ describe("OpenCodeAdapterV2", () => {
         const assistant = items.filter((item) => item.type === "assistant_message");
         assert.equal(assistant.at(-1)?.text, "Tool results received");
         assert.equal(assistant.at(-1)?.status, "completed");
+        // OpenCode reports only the end of a mid-turn compaction, not the turn's work before it.
+        const compaction = items.find((item) => item.type === "compaction");
+        assert.deepEqual(compaction?.startedAt, compaction?.completedAt);
       }).pipe(
         Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
         Effect.scoped,

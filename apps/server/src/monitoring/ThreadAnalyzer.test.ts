@@ -511,11 +511,17 @@ describe("analyzeThread", () => {
         messages: [message(1)],
         items: [
           item({ type: "compaction", updatedAt: at(3) }),
-          item({ type: "compaction", updatedAt: at(6) }),
+          item({
+            type: "compaction",
+            startedAt: at(4.5),
+            completedAt: at(6),
+            updatedAt: at(6),
+          }),
         ],
         turns: [turn({ contextUsedTokens: 20_000, contextMaxTokens: 200_000 })],
       }),
     );
+    // The run waits while the provider writes its summary, so that span is time lost.
     expect(
       compacted.summary.findings.filter((finding) => finding.code.startsWith("context_")),
     ).toEqual([
@@ -523,6 +529,7 @@ describe("analyzeThread", () => {
         code: "context_compacted",
         severity: "medium",
         count: 2,
+        wastedMs: ms(1.5),
         detail: null,
       }),
     ]);
