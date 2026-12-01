@@ -46,7 +46,7 @@ a message offers to reload, since the app shows a new language only after a relo
 
 The profile holds fonts and sizes, word wrap, sidebar grouping and sorting, the Working and manual
 steps shelves, confirmations, diff preferences, chat width, interface density, status colors, accent color, effort display, glass opacity, contrast,
-motion, paused indicators, time format, language, composer and send behavior, math rendering and
+identity rail, machine colors, motion, paused indicators, time format, language, composer and send behavior, math rendering and
 notifications. Themes, window sizes, browser settings, model favorites and per-project choices stay
 on each device.
 
@@ -98,6 +98,25 @@ asks for reduced motion, loops always stay still and the switch stays on. The **
 indicators** command palette action switches it from anywhere. With reduced
 motion, panels also open without sliding. Moving between threads always snaps to the selected
 thread's panel state without replaying its transitions.
+
+## Identity rail
+
+On web and desktop, **Settings → Appearance → Identity rail** puts a thin colored line on each
+sidebar row and under the chat header, so you can see at a glance which project or machine a chat
+belongs to before you type:
+
+- **Project** (default): the project's icon color, or a color picked automatically from its name.
+- **Machine**: the machine's badge color, so a machine always shows one color.
+- **Off**: no line.
+
+Under the setting, **Machine colors** lets you choose a color for each machine or return it to
+**Automatic**, whatever the rail setting is, since the choice also recolors the machine's badge. It
+is part of your settings profile, so the badge follows on web, desktop and mobile. Automatic colors
+skip the ones you picked, and machine colors never use red or amber.
+
+The colors avoid the reds and ambers that status uses. The project label or machine badge stays
+next to the line, and when your system forces its own colors the line becomes a short tag such as
+`BB`.
 
 ## Custom themes
 

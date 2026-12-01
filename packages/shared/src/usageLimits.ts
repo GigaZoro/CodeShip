@@ -169,6 +169,29 @@ export function refusalScopeCoversModel(
   return usageScopeCoversModel(scope, model);
 }
 
+/**
+ * Whether a reading after a refusal scoped to `scope` shows that meter has room again: every window
+ * of the meter was read after `refusedAt` and is under 100%. Only Antigravity's quota meters are
+ * scopes of windows of their own; a model family such as Claude's `opus` is not.
+ */
+export function meterReadingShowsRoom(
+  provider: Pick<ServerProvider, "driver" | "usageLimits">,
+  scope: string,
+  refusedAt: string,
+): boolean {
+  if (!isAntigravityQuotaMeter(scope)) return false;
+  const refusedMs = Date.parse(refusedAt);
+  const meter = (provider.usageLimits?.windows ?? []).filter(
+    (window) => usageWindowScope(provider.driver, window) === scope,
+  );
+  return (
+    meter.length > 0 &&
+    meter.every(
+      (window) => window.usedPercent < 100 && Date.parse(window.observedAt ?? "") > refusedMs,
+    )
+  );
+}
+
 /** Whether a rate window covers a canonical model slug. Pass null for account-wide windows. */
 export function usageWindowAppliesToModel(
   provider: Pick<ServerProvider, "driver" | "models">,
@@ -582,11 +605,10 @@ export function resolveNewThreadModelSelection(input: {
     !provider ||
     (!window && !apiSpent && !disallowedForBackground) ||
     (!disallowedForBackground &&
+      // A named API account moves to plan capacity even with account switching off.
       (selection.autoAccount === true ||
         input.settings?.failoverLimitedThreads === true ||
-        input.providers.some(
-          (entry) => entry.driver === provider.driver && isPayPerUseAccount(entry),
-        )) &&
+        isPayPerUseAccount(provider)) &&
       anyAccountUsable(provider.driver, selection.model))
   )
     return unchanged;
@@ -2144,7 +2166,8 @@ export function compareAccountUsagePriority(
 }
 
 export type AccountFailoverStatus =
-  | { readonly kind: "off" }
+  /** `expiryOrder`: an API account can run, so Auto and API turns still follow billing order. */
+  | { readonly kind: "off"; readonly expiryOrder: boolean }
   /** No account above `active` is limited, so a limited thread moves no further than it. */
   | { readonly kind: "ready"; readonly active: ServerProvider }
   | {
@@ -2226,21 +2249,17 @@ export function accountFailoverStatus(input: {
       ),
     ),
   ];
-  if (accounts.some(isPayPerUseAccount))
-    accounts.sort((a, b) => compareAccountUsagePriority(a, b, input.now));
   if (accounts.length < 2) return null;
-  if (!input.settings.failoverLimitedThreads && !accounts.some(isPayPerUseAccount))
-    return { kind: "off" };
+  // The server ranks by billing only while an API account can take the work.
+  const expiryOrder = accounts.some(
+    (account) => isPayPerUseAccount(account) && isAccountReady(account),
+  );
+  if (!input.settings.failoverLimitedThreads) return { kind: "off", expiryOrder };
+  if (expiryOrder) accounts.sort((a, b) => compareAccountUsagePriority(a, b, input.now));
   const limited: ServerProvider[] = [];
   const returns: Array<string | null> = [];
   for (const account of accounts) {
-    if (
-      !account.installed ||
-      account.status === "error" ||
-      account.auth.status === "unauthenticated" ||
-      !isProviderAvailable(account)
-    )
-      continue;
+    if (!isAccountReady(account)) continue;
     const until = limitedUntil(account, input.now);
     if (until === undefined) {
       return limited.length === 0
@@ -2308,9 +2327,11 @@ export function describeAccountFailover(
 ): string {
   switch (status.kind) {
     case "off":
-      return t(
-        "Switching accounts at usage limits is off, so a limited thread waits for its reset.",
-      );
+      return status.expiryOrder
+        ? t(
+            "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on Auto or on a pay-per-use account still use the plan limit or API credit that expires first.",
+          )
+        : t("Switching accounts at usage limits is off, so a limited thread waits for its reset.");
     case "ready":
       return t("Switching accounts at usage limits is on. {account} is first in line.", {
         account: format.accountName(status.active),

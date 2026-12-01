@@ -1,6 +1,11 @@
 import { BUILT_IN_THEMES } from "@t3tools/shared/themePalettes";
 import { describe, expect, it } from "vite-plus/test";
 
+import { IDENTITY_RAIL_HEX } from "@t3tools/client-runtime/project-identity";
+import {
+  MACHINE_ACCENT_COLORS,
+  MACHINE_ACCENT_DARK_RAIL_COLORS,
+} from "@t3tools/client-runtime/connection";
 import {
   fixAllThemeContrast,
   fixThemeContrastPair,
@@ -54,6 +59,50 @@ describe("theme contrast", () => {
       ),
     );
     expect([...failures, ...standard]).toEqual([]);
+  });
+
+  it("keeps every identity rail tone at 3:1 on the sidebar, header and rows in every theme", () => {
+    const railTones = [
+      ...Object.entries(IDENTITY_RAIL_HEX).map(([name, tones]) => ({ name, ...tones })),
+      ...MACHINE_ACCENT_COLORS.map((accent) => ({
+        name: `machine ${accent}`,
+        light: accent,
+        dark: MACHINE_ACCENT_DARK_RAIL_COLORS[accent],
+      })),
+    ];
+    const surfaces = [
+      "sidebar",
+      "canvas",
+      "sidebarRowActive",
+      "sidebarRowSelected",
+      "sidebarRowHover",
+    ] as const;
+    const failures = [
+      ...BUILT_IN_THEMES.flatMap((theme) =>
+        getThemeModes(theme).map((appearance) => ({
+          theme: theme.id,
+          appearance,
+          colors: getThemeColorsForMode(theme, appearance)!,
+        })),
+      ),
+      ...(["light", "dark"] as const).map((appearance) => ({
+        theme: "standard",
+        appearance,
+        colors: getStandardThemeColors(appearance),
+      })),
+    ].flatMap(({ theme, appearance, colors }) =>
+      railTones.flatMap((tone) =>
+        surfaces.flatMap((surface) => {
+          const ratio = themeColorContrast(tone[appearance], colors[surface]);
+          return ratio >= 3
+            ? []
+            : [
+                `${theme} ${appearance}: ${tone.name} ${tone[appearance]} on ${surface} ${ratio.toFixed(2)}`,
+              ];
+        }),
+      ),
+    );
+    expect(failures).toEqual([]);
   });
 
   it("flags terminal text colours below 3:1 and skips black, bright black and white", () => {

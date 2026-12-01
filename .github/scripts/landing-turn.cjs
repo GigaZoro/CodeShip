@@ -41,6 +41,12 @@ const WORKTREE_LOCK_CHECK_SOURCE = fs.readFileSync(require.resolve("./worktree-l
 
 const LEASE_REF = "refs/heads/landing-lease/main";
 const CANDIDATE_REF = "refs/heads/landing-lease/candidate";
+/** The upstream sync's lease: while it is live, other pushes to main keep off the paths it names. */
+const SYNC_LEASE_REF = "refs/heads/landing-lease/sync";
+// The sync renews between its steps; one that dies frees those paths this long after its last renewal.
+const SYNC_LEASE_TTL_MS = 90 * 60 * 1000;
+// How far a claimant's clock may run ahead: a lease expiring later than a fresh one would came from a wrong clock.
+const SYNC_LEASE_SKEW_MS = 10 * 60 * 1000;
 // Staging refs live outside refs/heads/landing-lease/ so lease/queue scans stay strictly scoped.
 const STAGING_REF_PREFIX = "refs/heads/landing-staging/";
 // Temporary branch pushed for pre-push Windows check:changed runs; deleted as soon as the check settles.
@@ -162,7 +168,7 @@ function gitResult(args, { status, stdout, stderr, timeoutMs, allowFailure, trim
   return { ok, timedOut, status, stdout: trimOutput ? stdout.trim() : stdout, stderr: message };
 }
 
-function git(cwd, args, { allowFailure = false, timeoutMs, ...options } = {}) {
+function git(cwd, args, { allowFailure = false, timeoutMs, input, trimOutput, ...options } = {}) {
   const [argv, spawnOptions] = gitCommand(cwd, args, options);
   const bounded = timeoutMs !== undefined;
   const result = spawnSync(
@@ -170,6 +176,7 @@ function git(cwd, args, { allowFailure = false, timeoutMs, ...options } = {}) {
     bounded ? [BOUNDED_GIT, String(timeoutMs), ...argv] : argv,
     {
       ...spawnOptions,
+      input,
       encoding: "utf8",
       maxBuffer: GIT_OUTPUT_MAX_BYTES,
       timeout: bounded ? timeoutMs + STOP_GRACE_MS : undefined,
@@ -177,8 +184,11 @@ function git(cwd, args, { allowFailure = false, timeoutMs, ...options } = {}) {
   );
   const timedOut =
     result.error?.code === "ETIMEDOUT" || (bounded && result.status === TIMED_OUT_STATUS);
-  if (result.error && !timedOut) throw result.error;
-  return gitResult(args, { ...result, timeoutMs: timedOut ? timeoutMs : undefined, allowFailure });
+  // A git that exits before reading its stdin breaks the pipe (EPIPE, or EOF on Windows); its exit and stderr say why.
+  const unreadInput = input !== undefined && result.status !== null;
+  if (result.error && !timedOut && !unreadInput) throw result.error;
+  const bound = timedOut ? timeoutMs : undefined;
+  return gitResult(args, { ...result, timeoutMs: bound, allowFailure, trimOutput });
 }
 
 /** Runs `run` once `ms` passed; the function it returns cancels that. */
@@ -301,10 +311,15 @@ function remoteGit(cwd, args, callMs, { allowFailure = false } = {}) {
   return result;
 }
 
+/** The commit origin has each of `refs` at, by ref, read in one call; a ref it lacks has no entry. */
+function remoteRefs({ cwd, remote, callMs = LEASE_CALL_MS }, refs) {
+  const listing = remoteGit(cwd, ["ls-remote", "--refs", remote, ...refs], callMs).stdout;
+  return new Map(listing.split("\n").map((line) => line.split("\t").toReversed()));
+}
+
 /** The commit origin's `ref` is at, or null. The lease calls take `{ cwd, remote, callMs }`; `callMs` bounds each one. */
-function remoteRef({ cwd, remote, callMs = LEASE_CALL_MS }, ref) {
-  const listing = remoteGit(cwd, ["ls-remote", "--refs", remote, ref], callMs).stdout;
-  return listing ? listing.split(/\s+/)[0] : null;
+function remoteRef(lease, ref) {
+  return remoteRefs(lease, [ref]).get(ref) ?? null;
 }
 
 function remoteLease(lease) {
@@ -427,20 +442,20 @@ function localHolder(cwd, turn) {
 }
 
 /**
- * Moves origin's lease from `from` to `to` (null: no lease). A push git reports failed may still have reached origin,
- * or lost the race to another lander, so origin's lease afterwards decides. False when another lander moved it.
+ * Moves origin's lease at `ref` from `from` to `to` (null: no lease). A push git reports failed may still have reached
+ * origin, or lost the race to another writer, so origin's lease afterwards decides. False when another writer moved it.
  */
-function moveLease(lease, from, to) {
+function moveLease(lease, from, to, ref = LEASE_REF) {
   const { cwd, remote, callMs = LEASE_CALL_MS } = lease;
-  const expected = from ? [`--force-with-lease=${LEASE_REF}:${from}`] : [];
+  const expected = from ? [`--force-with-lease=${ref}:${from}`] : [];
   const pushed = remoteGit(
     cwd,
-    ["push", "--quiet", ...expected, remote, `${to ?? ""}:${LEASE_REF}`],
+    ["push", "--quiet", ...expected, remote, `${to ?? ""}:${ref}`],
     callMs,
     { allowFailure: true },
   );
   if (pushed.ok) return true;
-  const after = remoteLease(lease);
+  const after = remoteRef(lease, ref);
   if (after === to) return true;
   if (after !== from) return false;
   throw new RemoteFailure(`git push failed: ${pushed.stderr}`);
@@ -597,8 +612,9 @@ function tryAcquire({
 /** A commit of `data` on the empty tree, a child of `parent` when one is given. */
 function landingCommit(cwd, data, parent) {
   const parents = parent ? ["-p", parent] : [];
-  const message = `${JSON.stringify(data)}\n[skip ci]`;
-  return git(cwd, ["commit-tree", EMPTY_TREE, ...parents, "-m", message], {
+  return git(cwd, ["commit-tree", EMPTY_TREE, ...parents, "-F", "-"], {
+    // On stdin: a sync lease's paths outgrow a Windows command line.
+    input: `${JSON.stringify(data)}\n[skip ci]\n`,
     env: {
       GIT_AUTHOR_NAME: "landing-turn",
       GIT_AUTHOR_EMAIL: "landing-turn@localhost",
@@ -1220,19 +1236,114 @@ async function pushChecked({ cwd, remote, head, ...options }) {
 }
 
 /**
- * The pre-push check: a push to main must come from the lander whose turn origin's lease is, and give that lease back.
- * The lease must be live, and be the turn's first lease commit or a renewal of it, which descends from it. `updates`
- * are the push's `{ localSha, remoteRef }`. The hook cannot see `--atomic`, and GitHub runs no hook of the repository's
- * own, so a push that names both refs without it passes; `land` pushes them atomically.
+ * Whether sync lease data `holder` still holds main's paths; anything else, an unreadable lease or one expiring further
+ * ahead than a lease taken now would included, holds none.
+ */
+function liveSyncLease(holder, now) {
+  const expires = Date.parse(holder?.expires_at);
+  const time = now();
+  return (
+    OBJECT_ID.test(holder?.upstream ?? "") &&
+    Array.isArray(holder.paths) &&
+    expires > time &&
+    expires <= time + SYNC_LEASE_TTL_MS + SYNC_LEASE_SKEW_MS
+  );
+}
+
+/** Whether sync lease data `holder` is the one run `run` took for the tranche merging `upstream`. */
+function ownSyncLease(holder, { upstream, run }) {
+  return holder?.upstream === upstream && holder?.run === run;
+}
+
+/**
+ * Takes or renews run `run`'s sync lease for the tranche merging `upstream`: until SYNC_LEASE_TTL_MS from now, a
+ * push to main that does not carry that commit leaves `paths` alone, or waits altogether with `blockAll`. A renewal
+ * that names no `blockAll` keeps the lease's. `held` is false while another run's lease is live, or when another
+ * writer moved the lease first.
+ */
+function claimSyncLease({ upstream, run, paths, blockAll, now = Date.now, ...lease }) {
+  if (!OBJECT_ID.test(upstream)) throw new Error(`sync lease: not a commit id: ${upstream}`);
+  if (typeof run !== "string" || run === "") throw new Error("sync lease: no run named");
+  const held = remoteRef(lease, SYNC_LEASE_REF);
+  const holder = held === null ? null : readHolder(lease, held);
+  const own = ownSyncLease(holder, { upstream, run });
+  if (!own && liveSyncLease(holder, now)) return { held: false, expiresAt: holder.expires_at };
+  const time = now();
+  const data = {
+    upstream,
+    run,
+    host: machineTag(),
+    block_all: blockAll ?? (own && holder.block_all === true),
+    renewed_at: new Date(time).toISOString(),
+    expires_at: new Date(time + SYNC_LEASE_TTL_MS).toISOString(),
+    ttl_ms: SYNC_LEASE_TTL_MS,
+    paths,
+  };
+  const commit = landingCommit(lease.cwd, data);
+  return moveLease(lease, held, commit, SYNC_LEASE_REF)
+    ? { held: true, expiresAt: data.expires_at }
+    : { held: false, expiresAt: null };
+}
+
+/** Deletes run `run`'s sync lease for the tranche merging `upstream`; false when origin holds none of its own. */
+function releaseSyncLease({ upstream, run, ...lease }) {
+  const held = remoteRef(lease, SYNC_LEASE_REF);
+  if (held === null || !ownSyncLease(readHolder(lease, held), { upstream, run })) return false;
+  return moveLease(lease, held, null, SYNC_LEASE_REF);
+}
+
+// Enough to tell which change to wait with; a tranche can lease hundreds of the paths one push touches.
+const SYNC_PATHS_SHOWN = 5;
+
+/**
+ * Why the sync lease commit `held` (null: origin has none) refuses a push that moves main from `base` to `head`, as
+ * `{ expiresAt, paths, message }`, or null when main takes it. `paths` are the leased ones the push touches.
+ */
+function syncLeaseRefusal(lease, held, { base, head, now }) {
+  if (held === null) return null;
+  const holder = readHolder(lease, held);
+  if (!liveSyncLease(holder, now)) return null;
+  // The tranche's own push carries the upstream commit it merges, which nothing else bound for main holds yet.
+  const carries = ["merge-base", "--is-ancestor", holder.upstream, head];
+  if (git(lease.cwd, carries, { allowFailure: true }).ok) return null;
+  const leased = new Set(holder.paths);
+  // Without renames, so a leased file a push moves away is listed under its own name too.
+  const diff = ["diff", "--name-only", "-z", "--no-renames", base, head, "--"];
+  const paths = holder.block_all
+    ? []
+    : git(lease.cwd, diff, { trimOutput: false })
+        .stdout.split("\0")
+        .filter((file) => leased.has(file));
+  if (!holder.block_all && paths.length === 0) return null;
+  const more = paths.length - SYNC_PATHS_SHOWN;
+  const touched = `${paths.slice(0, SYNC_PATHS_SHOWN).join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
+  const holds = holder.block_all
+    ? `The upstream sync holds main against every other push to main until ${holder.expires_at}.`
+    : `The upstream sync holds the files it is resolving until ${holder.expires_at}, and this push touches ${touched}.`;
+  return {
+    expiresAt: holder.expires_at,
+    paths,
+    message: `${holds} It renews that while it works and releases it when it ends: end your turn, and land again after that time.`,
+  };
+}
+
+/**
+ * The pre-push check: a push to main must come from the lander whose turn origin's lease is (live, and its first
+ * lease commit or a renewal, which descends from it), give that lease back, and pass any sync lease. `updates` are
+ * the push's `{ localSha, remoteRef, remoteSha }`. The hook cannot see `--atomic`, and GitHub runs no hook of the
+ * repository's own, so a push that names both refs without it passes; `land` pushes them atomically.
  */
 function verifyPush({ cwd, remote, env = process.env, updates, now = Date.now }) {
-  if (!updates.some(({ remoteRef }) => remoteRef === "refs/heads/main")) return;
+  const main = updates.find(({ remoteRef }) => remoteRef === "refs/heads/main");
+  if (main === undefined) return;
   const givesBack = updates.some(
     ({ localSha, remoteRef }) => remoteRef === LEASE_REF && /^0+$/.test(localSha),
   );
   const turn = OBJECT_ID.test(env[TURN_ENV] ?? "") ? env[TURN_ENV] : null;
   const lease = { cwd, remote };
-  const held = givesBack && turn ? remoteLease(lease) : null;
+  // One listing answers for the turn and the sync lease, so a push costs no call more while no sync holds one.
+  const refs = givesBack && turn ? remoteRefs(lease, [LEASE_REF, SYNC_LEASE_REF]) : new Map();
+  const held = refs.get(LEASE_REF) ?? null;
   const holder = held ? readHolder(lease, held) : null;
   const ours =
     holder !== null &&
@@ -1244,6 +1355,12 @@ function verifyPush({ cwd, remote, env = process.env, updates, now = Date.now })
       "A push to main needs the landing turn and gives back its lease: land with `node .github/scripts/landing-turn.cjs land`.",
     );
   }
+  const refusal = syncLeaseRefusal(lease, refs.get(SYNC_LEASE_REF) ?? null, {
+    base: main.remoteSha,
+    head: main.localSha,
+    now,
+  });
+  if (refusal) throw new Error(refusal.message);
 }
 
 /**
@@ -3065,6 +3182,20 @@ async function runLanding(
       ? moved
       : { ...moved, expectedBranch: topic, actualBranch: current.stdout };
   };
+  // What the pre-push hook will ask, asked before a check or the push spends time on a change the sync holds back.
+  const heldBySync = (base) => {
+    if (branch !== "main") return null;
+    const lease = { cwd, remote };
+    const refusal = syncLeaseRefusal(lease, remoteRef(lease, SYNC_LEASE_REF), {
+      base,
+      head: tip,
+      now: now ?? Date.now,
+    });
+    if (!refusal) return null;
+    report(`landing: ${refusal.message}`);
+    const { expiresAt, paths } = refusal;
+    return { status: "sync-lease", head: tip, expiresAt, paths };
+  };
   if (rebased && tip !== rebased.head) return { status: "head-moved" };
   const preflightIssue = checkLocalWorktree(cwd);
   if (preflightIssue) return preflightIssue;
@@ -3101,6 +3232,8 @@ async function runLanding(
       report(formatCheckBackoff(tip, named));
       return { status: "check-backoff", head: tip, failures: named };
     }
+    const heldBeforeCheck = heldBySync(checked);
+    if (heldBeforeCheck) return heldBeforeCheck;
     // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
     let endSlotWait = null;
     let preSlot;
@@ -3460,6 +3593,9 @@ async function runLanding(
               await stopSpeculative("turn lost");
               return lostTurn();
             }
+            // A sync that took its lease during the wait is waiting for this turn to end.
+            const heldUnderTurn = heldBySync(base);
+            if (heldUnderTurn) return heldUnderTurn;
             let turnWinController = null;
             let onTurnAbortForWin = null;
             let turnWinPromise = null;
@@ -3633,6 +3769,8 @@ async function runLanding(
                   windowsCheck: turnWinResult,
                 };
               }
+              const heldAtPush = heldBySync(base);
+              if (heldAtPush) return heldAtPush;
               if (!(await record.time("push", () => pushMain(branch, tip)))) return lostTurn();
               return { status: "landed", commit: tip };
             } finally {
@@ -4292,6 +4430,7 @@ const REMOTE_TERMINAL_STATUSES = new Set([
   "windows-check-failed",
   "low-disk",
   "check-backoff",
+  "sync-lease",
 ]);
 
 function isValidRemoteLandingResult(parsed) {
@@ -5176,7 +5315,7 @@ async function main(
         if (!OBJECT_ID.test(localSha ?? "") || !OBJECT_ID.test(remoteSha ?? "") || !remoteRef) {
           throw new Error(`landing turn: cannot read the pushed ref in "${line}"`);
         }
-        return { localSha, remoteRef };
+        return { localSha, remoteRef, remoteSha };
       });
     verifyPush({ cwd, remote: rest[0], updates });
     return 0;
@@ -5225,6 +5364,10 @@ if (require.main === module) {
 module.exports = {
   LEASE_REF,
   CANDIDATE_REF,
+  SYNC_LEASE_REF,
+  SYNC_LEASE_TTL_MS,
+  claimSyncLease,
+  releaseSyncLease,
   STAGING_REF_PREFIX,
   WIN_CHECK_REF_PREFIX,
   TURN_ENV,

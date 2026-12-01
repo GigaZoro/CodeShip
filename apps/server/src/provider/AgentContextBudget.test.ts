@@ -13,6 +13,7 @@ import { McpSchema, McpServer } from "effect/ai";
 
 import { AssetSigner } from "../assets/AssetSigner.ts";
 import { ServerSecretStore } from "../auth/ServerSecretStore.ts";
+import { UpdateReceipts } from "../cloud/updateReceipts.ts";
 import { AccountRouting } from "../orchestration-v2/AccountRouting.ts";
 import { ServerConfig } from "../config.ts";
 import { DeviceService } from "../device/DeviceService.ts";
@@ -117,6 +118,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(SourceControlRepositoryService)({}),
   Layer.mock(TerminalManager)({}),
   Layer.mock(ThreadIssueService)({}),
+  Layer.mock(UpdateReceipts)({}),
   Layer.mock(ThreadLaunchService)({}),
   Layer.mock(ThreadManagementService)({}),
   Layer.mock(ThreadSearch)({}),

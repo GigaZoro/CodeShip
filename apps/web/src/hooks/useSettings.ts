@@ -75,6 +75,7 @@ import {
 } from "~/state/session";
 import { environmentIdsKey } from "~/state/environmentAtomList";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { localMachineAccentOverridesAtom } from "~/state/presentation";
 
 const CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE = "[CLIENT_SETTINGS]";
 
@@ -107,8 +108,15 @@ function getClientSettingsSnapshot(): ClientSettings {
   return clientSettingsSnapshot;
 }
 
-function replaceClientSettingsSnapshot(settings: ClientSettings): void {
+function setClientSettingsSnapshot(settings: ClientSettings): void {
+  if (settings.machineAccentOverrides !== clientSettingsSnapshot.machineAccentOverrides) {
+    appAtomRegistry.set(localMachineAccentOverridesAtom, settings.machineAccentOverrides);
+  }
   clientSettingsSnapshot = settings;
+}
+
+function replaceClientSettingsSnapshot(settings: ClientSettings): void {
+  setClientSettingsSnapshot(settings);
   emitClientSettingsChange();
 }
 
@@ -891,7 +899,7 @@ export function updateClientSettings(patch: ClientSettingsPatch): Promise<void> 
 
 export function __resetClientSettingsPersistenceForTests(): void {
   clientSettingsHydrationGeneration += 1;
-  clientSettingsSnapshot = DEFAULT_CLIENT_SETTINGS;
+  setClientSettingsSnapshot(DEFAULT_CLIENT_SETTINGS);
   clientSettingsHydrationStatus = "pending";
   clientSettingsHydrationPromise = null;
   clientSettingsPersistenceQueue = Promise.resolve();
@@ -904,7 +912,7 @@ export function __resetClientSettingsPersistenceForTests(): void {
 
 export function __setClientSettingsForTests(settings: ClientSettings): void {
   clientSettingsHydrationGeneration += 1;
-  clientSettingsSnapshot = settings;
+  setClientSettingsSnapshot(settings);
   clientSettingsHydrationStatus = "ready";
   clientSettingsHydrationPromise = null;
 }

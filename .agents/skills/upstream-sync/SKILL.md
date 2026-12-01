@@ -18,7 +18,10 @@ new text is translatable and translated, as well as merged.
    itself. That commit is the sync's base: do not pull, rebase or merge main into the branch.
 3. In that worktree, `node scripts/upstream-sync.ts begin` merges upstream/main as
    `chore: sync with upstream t3code (<upstream short sha>)` and starts the run's bounds (3 merges,
-   3 hours). Amend the merge commit's body with the commit count and range and the conflict
+   3 hours). With conflicts it also takes the sync lease, which keeps other pushes to main off the
+   files to resolve: [automations/upstream-sync.md](../../../automations/upstream-sync.md) says how
+   to keep it, and `node scripts/upstream-sync.ts release` gives it back when you stop without
+   landing. Amend the merge commit's body with the commit count and range and the conflict
    decisions.
 
 ## 2. Resolve conflicts

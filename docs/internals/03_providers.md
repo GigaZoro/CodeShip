@@ -155,7 +155,9 @@ gets a 401, renews without it. So an added Claude account's folder never links C
 [the Claude driver](../../apps/server/src/provider/Drivers/ClaudeMcpSignInRenewal.ts) has Claude
 renew each MCP sign-in four minutes before it expires, while the old token still works. A sign-in
 that expired anyway (after sleep or a long restart) is renewed once before any new Claude process of
-the account starts, and every process starting meanwhile waits for that renewal.
+the account starts, and every process starting meanwhile waits for that renewal. When it fails, a
+start waits for the next try itself, up to three a minute apart, since not every failed start runs
+again (a delegated child's does not); then it goes ahead.
 
 Portable context handoffs are textual summaries and never carry reasoning. Claude relies on that:
 it binds saved thinking to the organization that produced it, so its adapter refuses to resume or

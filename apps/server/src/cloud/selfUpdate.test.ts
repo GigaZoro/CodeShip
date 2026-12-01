@@ -32,6 +32,7 @@ import { posixLauncherScript, readPosixLauncherTarget } from "./pinnedRuntime.ts
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
+import * as UpdateReceipts from "./updateReceipts.ts";
 import * as UpdateDrain from "./updateDrain.ts";
 
 interface HarnessOptions {
@@ -200,6 +201,19 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
   const config = yield* ServerConfig.ServerConfig.pipe(
     Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
   );
+  const receipts: string[] = [];
+  const updateReceipts = UpdateReceipts.UpdateReceipts.of({
+    recordHandoff: (input) =>
+      Effect.sync(() => {
+        receipts.push(`handoff ${input.method} ${input.targetVersion} ${input.updateId ?? "-"}`);
+      }),
+    recordInstallFailure: (reason) =>
+      Effect.sync(() => {
+        receipts.push(`failed ${reason}`);
+      }),
+    settleAfterRestart: Effect.undefined,
+    list: () => Effect.succeed([]),
+  });
   const drainRef = yield* SubscriptionRef.make<UpdateDrain.DrainState>({
     holders: 0,
     peopleHolders: 0,
@@ -207,6 +221,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
   });
   const selfUpdate = yield* ServerSelfUpdate.make().pipe(
     Effect.provideService(UpdateDrain.UpdateDrain, drainRef),
+    Effect.provideService(UpdateReceipts.UpdateReceipts, updateReceipts),
     Effect.provideService(ProcessRunner.ProcessRunner, runner),
     Effect.provideService(ServiceLauncherClient.ServiceLauncherClient, launcher),
     Effect.provideService(
@@ -233,7 +248,16 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
       ),
     ),
   );
-  return { selfUpdate, order, urls, baseDir, dbPath: config.dbPath, preflightProtocols, drainRef };
+  return {
+    selfUpdate,
+    order,
+    receipts,
+    urls,
+    baseDir,
+    dbPath: config.dbPath,
+    preflightProtocols,
+    drainRef,
+  };
 });
 
 it.layer(NodeServices.layer)("server self update", (it) => {
@@ -491,7 +515,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
   it.effect("waits for a staged preflight that takes a minute on a loaded host", () =>
     Effect.gen(function* () {
       const preflightStarted = yield* Deferred.make<void>();
-      const { selfUpdate, order } = yield* makeHarness({
+      const { selfUpdate, order, receipts } = yield* makeHarness({
         preflightDuration: "60 seconds",
         preflightStarted,
       });
@@ -505,6 +529,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
         "launcher handoff",
       );
       expect(order).toEqual(["download", "extract", "preflight", "accept"]);
+      expect(receipts).toEqual(["handoff boot-service 1.1.0 launcher-id"]);
     }),
   );
 
@@ -689,7 +714,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       Effect.gen(function* () {
         const handoffAccepted = yield* Deferred.make<void>();
         const failInstall = yield* Deferred.make<void>();
-        const { selfUpdate, drainRef } = yield* makeHarness({
+        const { selfUpdate, drainRef, receipts } = yield* makeHarness({
           mode: "desktop",
           desktopAppUpdate: {
             available: true,
@@ -717,6 +742,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
         yield* Deferred.succeed(failInstall, undefined);
         const error = yield* Fiber.join(commitFiber);
         expect(error.reason).toBe("install failed");
+        expect(receipts).toEqual(["handoff desktop-app unknown -", "failed install failed"]);
         expect((yield* SubscriptionRef.get(drainRef)).holders).toBe(0);
         expect(yield* UpdateDrain.isDrainingRef(drainRef)).toBe(false);
       }),

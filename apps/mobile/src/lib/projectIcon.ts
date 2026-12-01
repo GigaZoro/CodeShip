@@ -1,5 +1,6 @@
+import { deriveProjectIdentity } from "@t3tools/client-runtime/project-identity";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
-import { ProjectIconColor, type ProjectIconOverride } from "@t3tools/contracts";
+import type { ProjectIconColor, ProjectIconOverride } from "@t3tools/contracts";
 import { isProjectFaviconFallbackUrl } from "@t3tools/shared/projectFavicon";
 import { projectMonogram } from "@t3tools/shared/projectMonogram";
 import type { AppSymbolName } from "../components/ui/AppSymbol";
@@ -13,21 +14,13 @@ export function countGlyphs(text: string): number {
   return Array.from(text.replace(/\p{M}/gu, "")).length;
 }
 
-function projectMonogramColor(projectName: string): ProjectIconColor {
-  const seed = projectName.normalize("NFKC").trim().toLocaleLowerCase("en-US") || "project";
-  let index = 0;
-  for (const glyph of seed) {
-    index = (index * 31 + (glyph.codePointAt(0) ?? 0)) % ProjectIconColor.literals.length;
-  }
-  return ProjectIconColor.literals[index] ?? "blue";
-}
-
 export function projectAutoMonogram(projectTitle: string): ProjectIconGlyph | null {
   if (!projectTitle.trim()) return null;
+  const identity = deriveProjectIdentity(projectTitle);
   return {
     kind: "monogram",
-    text: projectMonogram(projectTitle),
-    color: projectMonogramColor(projectTitle),
+    text: identity.monogram,
+    color: identity.color,
   };
 }
 

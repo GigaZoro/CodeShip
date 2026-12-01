@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { IsoDateTime, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ServerSelfUpdateMethod } from "./environment.ts";
 import { DesktopUpdateChannelSchema } from "./settingsPrimitives.ts";
 
@@ -69,3 +69,57 @@ export class ServerSelfUpdateError extends Schema.TaggedError<ServerSelfUpdateEr
     return `Server update failed: ${this.reason}`;
   }
 }
+
+/** Only cold updates (stop, install, start) exist until split bundles ship. */
+export const ServerUpdateTrack = Schema.Literals(["hot", "warm", "cold"]);
+export type ServerUpdateTrack = typeof ServerUpdateTrack.Type;
+
+export const ServerUpdateInstallerOutcome = Schema.Literals([
+  "applied",
+  "not-applied",
+  "rolled-back",
+  "failed",
+]);
+export type ServerUpdateInstallerOutcome = typeof ServerUpdateInstallerOutcome.Type;
+
+export const ServerUpdateFirstTurnCache = Schema.Struct({
+  threadId: TrimmedNonEmptyString,
+  providerInstanceId: Schema.NullOr(TrimmedNonEmptyString),
+  /**
+   * Cached input tokens over input tokens in the thread's first provider turn after the update.
+   * "unknown" when that provider reports no cached tokens, "no-turn-yet" before the turn runs.
+   */
+  cacheReadRatio: Schema.Union([Schema.Number, Schema.Literals(["unknown", "no-turn-yet"])]),
+});
+export type ServerUpdateFirstTurnCache = typeof ServerUpdateFirstTurnCache.Type;
+
+/** The most receipts one read returns. */
+export const SERVER_UPDATE_RECEIPTS_MAX = 50;
+
+/** What one update attempt cost, written by the server that started after it. */
+export const ServerUpdateReceipt = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  method: ServerSelfUpdateMethod,
+  track: ServerUpdateTrack,
+  fromVersion: TrimmedNonEmptyString,
+  targetVersion: TrimmedNonEmptyString,
+  /** The version that started after the attempt and wrote this receipt. */
+  runningVersion: TrimmedNonEmptyString,
+  handedOffAt: IsoDateTime,
+  settledAt: IsoDateTime,
+  /** How long new starts were held before the handoff; 0 when nothing drained. */
+  drainMs: NonNegativeInt,
+  /** Runs the restart cut, by provider instance. */
+  turnsCut: Schema.Record(Schema.String, NonNegativeInt),
+  /** `t3_command_run` commands running at the handoff whose end was lost. */
+  lostCommands: NonNegativeInt,
+  installer: Schema.Struct({
+    outcome: ServerUpdateInstallerOutcome,
+    /** Null until the installers report one to the server. */
+    exitCode: Schema.NullOr(Schema.Int),
+    logPath: Schema.NullOr(Schema.String),
+    reason: Schema.NullOr(Schema.String),
+  }),
+  firstTurnCache: Schema.Array(ServerUpdateFirstTurnCache),
+});
+export type ServerUpdateReceipt = typeof ServerUpdateReceipt.Type;

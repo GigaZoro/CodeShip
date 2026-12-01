@@ -45,6 +45,7 @@ A branch behind main is rebased onto it first, and the landing then starts again
 
 - A check that fails ends the landing with exit status 1, before it waits or with the turn released: fix the cause, commit, and land again.
 - `check-backoff`: `check:changed` already failed steps twice on this code, so `land` refuses to check it a third time and names each failed run and its steps. Reproduce the named steps with targeted runs, fix them and commit; changed code resets the count, a reworded commit or a rebase onto the same main does not.
+- `sync-lease`: the upstream sync is resolving files your change touches, or holds main against every push, until `expiresAt`, so `land` pushed nothing. Do not work around it: end your turn and land again after that time (a thread-bound `schedule_task` brings you back). The sync may release it sooner.
 - A rebase that conflicts stops the landing, before it waits or with the turn released: resolve it, then land again.
 - `head-moved`: the checkout moved to another commit while the landing ran, so it pushed nothing: land again from the commit you mean to land. A landing owns its checkout until it ends, so nothing else switches, commits or edits there meanwhile.
 - `lost-turn`: the landing could not renew its lease in time, as when the machine slept, and another lander took it, so it pushed nothing: land again.

@@ -22,6 +22,7 @@ import type {
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -37,10 +38,13 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderMcp from "../provider/ProviderMcp.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as AccountRouting from "./AccountRouting.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
@@ -396,6 +400,130 @@ it.effect.each([
         expect(outcome._tag).toBe("Success");
         expect(dispatched).toHaveLength(1);
       }
+    }).pipe(Effect.provide(layerTest));
+  },
+);
+
+it.effect.each([true, false])(
+  "a delegated task keeps the Claude account, model and options it names (API account enabled: %s)",
+  (apiEnabled) => {
+    const claude = ProviderDriverKind.make("claudeAgent");
+    const paid = ProviderInstanceId.make("claude_paid");
+    const first = ProviderInstanceId.make("claude_first");
+    const named = ProviderInstanceId.make("claude_named");
+    const accounts = [paid, first, named].map((instanceId): ServerProvider => ({
+      instanceId,
+      driver: claude,
+      enabled: instanceId !== paid || apiEnabled,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated", ...(instanceId === paid ? { type: "apiKey" } : {}) },
+      checkedAt: "2026-11-08T00:00:00.000Z",
+      models: ["claude-opus-5-5", "claude-sonnet-5-5"].map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: null,
+      })),
+      slashCommands: [],
+      skills: [],
+      ...(instanceId === paid
+        ? {
+            billingKind: "payPerUse" as const,
+            payPerUse: {
+              balanceState: "available" as const,
+              linkedPlanInstanceId: first,
+              grantUsd: 50,
+              meteringStartedAt: "2026-11-01T00:00:00.000Z",
+              unpricedUsage: false,
+              cycleStart: "2026-11-01T00:00:00.000Z",
+              cycleEnd: "2026-12-01T00:00:00.000Z",
+              estimatedRemainingUsd: 40,
+              checkedAt: "2026-11-08T00:00:00.000Z",
+              spendUsd: 10,
+              spendSource: "metered" as const,
+            },
+          }
+        : {
+            usageLimits: {
+              checkedAt: "2026-11-08T00:00:00.000Z",
+              windows: [
+                {
+                  id: "seven_day",
+                  label: "Weekly",
+                  kind: "weekly" as const,
+                  usedPercent: 20,
+                  // The account the task does not name resets first, so it ranks higher.
+                  resetsAt:
+                    instanceId === first ? "2026-11-09T00:00:00.000Z" : "2026-11-12T00:00:00.000Z",
+                },
+              ],
+            },
+          }),
+    }));
+    const settingsLayer = ServerSettings.layerTest({
+      providerInstances: {
+        [ProviderInstanceId.make("codex_work")]: { driver: "codex", enabled: true },
+        ...Object.fromEntries(
+          accounts.map((account) => [account.instanceId, { driver: claude, enabled: true }]),
+        ),
+      },
+      providerInstanceFailoverOrder: [paid, first, named],
+      failoverLimitedThreads: true,
+      autoModeProvider: claude,
+    });
+    const modelSelection = {
+      instanceId: named,
+      model: "claude-sonnet-5-5",
+      options: [{ id: "effort", value: "high" }],
+    };
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const layerTest = layerDispatchChokepointTest(settingsLayer, {
+      accountRouting: AccountRouting.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            settingsLayer,
+            // Routing keeps the selection when it fails, so every read it makes must answer.
+            Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(accounts),
+            }),
+          ),
+        ),
+        Layer.orDie,
+      ),
+    })(dispatched);
+
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-08T00:03:00.000Z"));
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const delegate = (id: string, selection: ModelSelection) =>
+        threads.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: CommandId.make(`command:thread-management:account-delegate-${id}`),
+          parentThreadId: ThreadId.make("thread:thread-management:chokepoint"),
+          parentRunId: RunId.make("run:thread-management:chokepoint"),
+          parentNodeId: NodeId.make("node:thread-management:chokepoint"),
+          task: "Review the change.",
+          modelSelection: selection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+      yield* delegate("named", modelSelection);
+      // Auto still picks the higher account, so routing did run for the named one.
+      yield* delegate("auto", { ...modelSelection, autoAccount: true });
+
+      expect(dispatched).toMatchObject([
+        { modelSelection },
+        { modelSelection: { instanceId: first } },
+      ]);
+      expect(dispatched[0]).toHaveProperty("modelSelection", modelSelection);
     }).pipe(Effect.provide(layerTest));
   },
 );

@@ -9,10 +9,17 @@ import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
 
 import { recordPass } from "../../.github/scripts/check-changed-receipt.cjs";
 import {
+  claimSyncLease,
+  SYNC_LEASE_REF,
+  SYNC_LEASE_TTL_MS,
+} from "../../.github/scripts/landing-turn.cjs";
+import {
   begin,
   checkCommand,
+  keepingLease,
   land,
   recordCheck,
+  release,
   RUN_LIMIT_MS,
   status,
   writeReleaseNote,
@@ -101,6 +108,16 @@ function fixture(
   return {
     sync,
     originMain: () => git(path("origin.git"), "rev-parse", "main"),
+    /** What origin's sync lease holds, or null without one. */
+    originLease: (): { expires_at: string; paths: Array<string> } | null => {
+      const [line = ""] = git(
+        path("origin.git"),
+        "for-each-ref",
+        "--format=%(contents)",
+        SYNC_LEASE_REF,
+      ).split("\n");
+      return line === "" ? null : JSON.parse(line);
+    },
     head: () => git(sync, "rev-parse", "HEAD"),
     /** Upstream gains a commit for each title, before the sync begins. */
     addUpstreamCommits: (...titles: Array<string>) => {
@@ -411,12 +428,15 @@ describe("upstream sync", () => {
     // Only begin's own fetch sees this commit; land's fetch before the hold did not.
     repo.advanceMain({ "later.txt": "later\n" });
     const main = repo.originMain();
+    const expiresAt = new Date(later(600).getTime() + SYNC_LEASE_TTL_MS).toISOString();
     expect(begin(followUp, later(600))).toEqual({
       status: "resumed",
       base: main,
       upstream: git(followUp, "rev-parse", "upstream/main"),
       conflicts: ["upstream.txt"],
+      lease: { held: true, expiresAt, paths: 1 },
     });
+    expect(repo.originLease()).toMatchObject({ expires_at: expiresAt, paths: ["upstream.txt"] });
     expect(NodeFS.readdirSync(NodePath.join(followUp, "docs/release-notes.d")).toSorted()).toEqual([
       "2026-11-16-sync.md",
       "2026-11-18-main.md",
@@ -427,6 +447,7 @@ describe("upstream sync", () => {
     const resolved = git(followUp, "rev-parse", "HEAD");
     expect(await land(followUp, later(610))).toEqual({ status: "landed", commit: resolved });
     expect(repo.originMain()).toBe(resolved);
+    expect(repo.originLease()).toBeNull();
   });
 
   it("neither checks nor lands a resumed branch whose chat aborted the merge begin left to resolve", async () => {
@@ -610,5 +631,235 @@ describe("upstream sync", () => {
       releaseConfirmed: false,
     });
     expect(repo.originMain()).toBe(merged);
+  });
+});
+
+describe("upstream sync lease", () => {
+  const expiryFrom = (time: Date) => new Date(time.getTime() + SYNC_LEASE_TTL_MS).toISOString();
+  /** A run with `contested.txt` to resolve, and `resolve` to commit its resolution. */
+  function conflicted() {
+    const repo = fixture({ upstream: { "contested.txt": "upstream\n" } });
+    commitFiles(repo.sync, { "contested.txt": "ours\n" }, "ours");
+    const resolve = () => {
+      commitFiles(repo.sync, { "contested.txt": "both\n" }, "resolved");
+      passCheck(repo.sync);
+    };
+    return { ...repo, resolve };
+  }
+
+  it("leases the files begin leaves to resolve and the files that import them, unless too many do", () => {
+    const wide = "packages/shared/src/wide.ts";
+    const conflicts = ["apps/web/src/lib/view.ts", "packages/shared/src/thing.ts", wide];
+    const wideImporters = Object.fromEntries(
+      Array.from({ length: 51 }, (_, index) => [
+        `packages/shared/src/uses-wide-${index}.ts`,
+        'import "./wide";\n',
+      ]),
+    );
+    const both = (content: string) => Object.fromEntries(conflicts.map((file) => [file, content]));
+    const importers = {
+      "apps/web/src/relative.ts": 'import { view } from "./lib/view";\n',
+      "apps/web/src/aliased.ts": 'import { view } from "~/lib/view";\n',
+      "apps/server/src/packaged.ts": 'export {\n  thing,\n} from "@t3tools/shared/thing";\n',
+    };
+    const repo = fixture({
+      seed: {
+        ...both("seed\n"),
+        ...importers,
+        ...wideImporters,
+        "packages/shared/package.json": JSON.stringify({
+          name: "@t3tools/shared",
+          exports: { "./thing": "./src/thing.ts" },
+        }),
+        // Imports an importer, and spells apps/web's alias outside apps/web.
+        "apps/web/src/indirect.ts": 'import "./relative";\n',
+        "apps/server/src/other-alias.ts": 'import "~/lib/view";\n',
+      },
+      upstream: both("upstream\n"),
+    });
+    commitFiles(repo.sync, both("ours\n"), "ours");
+
+    const begun = begin(repo.sync, START);
+
+    const paths = [...conflicts, ...Object.keys(importers)].toSorted();
+    expect(begun).toMatchObject({
+      status: "conflicts",
+      conflicts,
+      lease: { held: true, expiresAt: expiryFrom(START), paths: paths.length, wide: [wide] },
+    });
+    expect(repo.originLease()).toMatchObject({ expires_at: expiryFrom(START), paths });
+  });
+
+  it("takes no lease for a merge that leaves nothing to resolve", () => {
+    const repo = fixture();
+    expect(begin(repo.sync, START)).not.toHaveProperty("lease");
+    expect(status(repo.sync, later(30))).not.toHaveProperty("lease");
+    expect(repo.originLease()).toBeNull();
+  });
+
+  it("renews the lease on status, and through verify and unchecked, until it lands", async () => {
+    const repo = conflicted();
+    begin(repo.sync, START);
+    expect(status(repo.sync, later(45)).lease).toEqual({
+      held: true,
+      expiresAt: expiryFrom(later(45)),
+      paths: 1,
+    });
+    repo.resolve();
+    repo.advanceMain({ "other.txt": "other\n" });
+    const verify = await land(repo.sync, later(60));
+    expect([verify.status, repo.originLease()?.expires_at]).toEqual([
+      "verify",
+      expiryFrom(later(60)),
+    ]);
+    expect((await land(repo.sync, later(70))).status).toBe("unchecked");
+    expect(repo.originLease()?.expires_at).toBe(expiryFrom(later(70)));
+    fastForward(repo.sync, verify);
+    passCheck(repo.sync);
+
+    expect(await land(repo.sync, later(90))).toEqual({ status: "landed", commit: repo.head() });
+    expect(repo.originLease()).toBeNull();
+  });
+
+  it("renews the lease while a check that can outlast it runs", async () => {
+    const repo = conflicted();
+    begin(repo.sync, START);
+    repo.resolve();
+    vi.useFakeTimers({ now: later(60) });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const reports: Array<string> = [];
+
+    const expiries = await keepingLease(
+      repo.sync,
+      async () => {
+        const atStart = repo.originLease()?.expires_at;
+        await vi.advanceTimersByTimeAsync(100 * 60_000);
+        return [atStart, repo.originLease()?.expires_at];
+      },
+      (text) => reports.push(text),
+    );
+
+    expect(expiries).toEqual([expiryFrom(later(60)), expiryFrom(later(160))]);
+    expect(reports).toEqual([]);
+  });
+
+  it.each([
+    {
+      end: "main conflicts with it",
+      run: async (repo: ReturnType<typeof conflicted>) => {
+        repo.resolve();
+        repo.advanceMain({ "contested.txt": "main\n" });
+        expect(await land(repo.sync, later(60))).toMatchObject({
+          status: "hold",
+          reason: "conflicts",
+        });
+      },
+    },
+    {
+      end: "land finds it out of time",
+      run: async (repo: ReturnType<typeof conflicted>) => {
+        const deadline = new Date(START.getTime() + RUN_LIMIT_MS);
+        expect(await land(repo.sync, deadline)).toMatchObject({ reason: "time-limit" });
+      },
+    },
+    {
+      end: "status finds it out of time",
+      run: async (repo: ReturnType<typeof conflicted>) => {
+        const deadline = new Date(START.getTime() + RUN_LIMIT_MS);
+        expect(status(repo.sync, deadline).lease).toMatchObject({ held: false });
+      },
+    },
+    {
+      end: "the sync gives up",
+      run: async (repo: ReturnType<typeof conflicted>) => {
+        expect(release(repo.sync)).toEqual({ status: "released", released: true });
+        expect(release(repo.sync)).toEqual({ status: "released", released: false });
+      },
+    },
+  ])("releases the lease for good when $end", async ({ run }) => {
+    const repo = conflicted();
+    begin(repo.sync, START);
+    expect(repo.originLease()).not.toBeNull();
+
+    await run(repo);
+
+    expect(status(repo.sync, later(61))).not.toHaveProperty("lease");
+    expect(repo.originLease()).toBeNull();
+  });
+
+  it("keeps land's result and names the error when origin refuses the release, which release retries", async () => {
+    const repo = conflicted();
+    begin(repo.sync, START);
+    repo.resolve();
+    const origin = git(repo.sync, "remote", "get-url", "origin");
+    const landsThenLosesOrigin = ({ head }: { readonly head: string }) => {
+      git(repo.sync, "push", "-q", "origin", `${head}:main`);
+      git(repo.sync, "remote", "set-url", "--push", "origin", `${origin}-gone`);
+      return true;
+    };
+
+    expect(await land(repo.sync, later(60), landsThenLosesOrigin)).toMatchObject({
+      status: "landed",
+      leaseError: expect.stringContaining("git push failed"),
+    });
+    expect(repo.originLease()).not.toBeNull();
+
+    git(repo.sync, "remote", "set-url", "--push", "origin", origin);
+    expect(release(repo.sync)).toEqual({ status: "released", released: true });
+    expect(repo.originLease()).toBeNull();
+  });
+
+  it("reports another sync's live lease instead of taking it", () => {
+    const repo = conflicted();
+    const other = claimSyncLease({
+      cwd: repo.sync,
+      remote: "origin",
+      upstream: "a".repeat(40),
+      run: "another run",
+      paths: ["elsewhere.txt"],
+      now: () => START.getTime(),
+    });
+
+    expect(begin(repo.sync, START)).toMatchObject({
+      lease: { held: false, reason: expect.stringContaining(other.expiresAt ?? "no expiry") },
+    });
+    expect(repo.originLease()?.paths).toEqual(["elsewhere.txt"]);
+  });
+
+  it("leaves a live lease that another run took for the same tranche alone", () => {
+    const repo = conflicted();
+    const begun = begin(repo.sync, START);
+    if (begun.status !== "conflicts") throw new Error(`begin: ${begun.status}`);
+
+    const other = claimSyncLease({
+      cwd: repo.sync,
+      remote: "origin",
+      upstream: begun.upstream,
+      run: "another run",
+      paths: [],
+      now: () => later(5).getTime(),
+    });
+
+    expect(other).toEqual({ held: false, expiresAt: expiryFrom(START) });
+    expect(repo.originLease()?.paths).toEqual(["contested.txt"]);
+  });
+
+  it("leases a resumed run's earlier resolutions and what main conflicts with now", async () => {
+    const repo = conflicted();
+    begin(repo.sync, START);
+    commitFiles(repo.sync, { "contested.txt": "both\n", "shared.txt": "sync\n" }, "resolved");
+    passCheck(repo.sync);
+    repo.advanceMain({ "shared.txt": "main\n" });
+    expect(await land(repo.sync, later(60))).toMatchObject({ reason: "conflicts" });
+    const followUp = NodePath.join(NodePath.dirname(repo.sync), "follow-up");
+    git(repo.sync, "worktree", "add", "-q", followUp, "-b", "follow-up", "sync/upstream-x");
+
+    expect(begin(followUp, later(600))).toMatchObject({
+      status: "resumed",
+      lease: { held: true, paths: 2 },
+    });
+    expect(repo.originLease()?.paths).toEqual(["contested.txt", "shared.txt"]);
   });
 });

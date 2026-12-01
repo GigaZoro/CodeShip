@@ -64,13 +64,15 @@ export const legacyCodeShipMigrationNames = [
   "CommandRunReceipts",
   "ApiCreditGrantStop",
   "LiveWorktreeIndex",
+  "ServerUpdateReceipts",
 ] as const;
 
 // Main released ids 131-134 after the upstream sync had taken fork ids 54 and 55 for its own
-// migrations, and ids 135 and up after it had also taken fork id 60, so each released group moves
-// past them.
+// migrations, ids 135-137 after it had also taken fork id 60, and ids 138 and up after it had also
+// taken fork id 64, so each released group moves past them.
 const FIRST_LEGACY_ID_AFTER_SYNC_FORK_MIGRATIONS = 131;
 const FIRST_LEGACY_ID_AFTER_SYNC_FORK_MIGRATION_60 = 135;
+const FIRST_LEGACY_ID_AFTER_SYNC_FORK_MIGRATION_64 = 138;
 
 /** The fork ledger id that a released fork migration recorded upstream at `legacyId` moves to. */
 const codeShipMigrationIdForLegacyId = (legacyId: number) =>
@@ -79,7 +81,9 @@ const codeShipMigrationIdForLegacyId = (legacyId: number) =>
     ? 77
     : legacyId < FIRST_LEGACY_ID_AFTER_SYNC_FORK_MIGRATION_60
       ? 75
-      : 74);
+      : legacyId < FIRST_LEGACY_ID_AFTER_SYNC_FORK_MIGRATION_64
+        ? 74
+        : 73);
 
 /** Resumable fork migrations whose cursor released builds kept in `migration_progress`. */
 const legacyResumableCodeShipMigrationIds = [91, 97, 100] as const;

@@ -69,6 +69,7 @@ import {
   hasLiveUsageWindows,
   isCodexCloudAccount,
   isSubscriptionAccount,
+  meterReadingShowsRoom,
   nextWeeklyResetMs,
   softDrainingUsageWindow,
   refusalScopeCoversModel,
@@ -157,8 +158,8 @@ const canonicalModel = (provider: ServerProvider, slug: string) =>
 
 /**
  * Whether later work, completed or answered, lifts a model-scoped refusal: its model, aliases
- * resolved, is in the scope. No snapshot lifts one: partial updates refresh `checkedAt` without the
- * window they omit, so a stale bar under 100% could end the hold early.
+ * resolved, is in the scope. A snapshot's `checkedAt` lifts none, since partial updates refresh it
+ * without the window they omit; only a meter's own windows read after the refusal do (`refusalHolds`).
  */
 export function runLiftsScope(
   providers: ReadonlyArray<ServerProvider>,
@@ -203,6 +204,11 @@ function recordedUsageLimitEnd(
     : { end: Date.parse(refusal.resetAt), estimated: false };
 }
 
+/** Whether a refusal still holds: one scoped to a quota meter ends once a later reading shows room. */
+const refusalHolds = (provider: ServerProvider, refusal: ProjectionStore.RecordedUsageLimit) =>
+  refusal.modelScope === undefined ||
+  !meterReadingShowsRoom(provider, refusal.modelScope, refusal.refusedAt);
+
 /** Future ends of the refusals that hold `model`; a null model counts only account-wide ones. */
 function refusalEnds(
   provider: ServerProvider,
@@ -212,8 +218,9 @@ function refusalEnds(
 ): Array<LimitEnd> {
   return refusals.flatMap((refusal) => {
     if (
-      refusal.modelScope !== undefined &&
-      !refusalScopeCoversModel(provider, refusal.modelScope, model)
+      !refusalHolds(provider, refusal) ||
+      (refusal.modelScope !== undefined &&
+        !refusalScopeCoversModel(provider, refusal.modelScope, model))
     )
       return [];
     const end = recordedUsageLimitEnd(provider, refusal);
@@ -529,8 +536,9 @@ export function recoveryRoomAt(
     model === canonicalModel(provider, input.stopped.model) &&
     (input.recordedLimits.get(provider.instanceId) ?? []).some(
       (refusal) =>
-        refusal.modelScope === undefined ||
-        refusalScopeCoversModel(provider, refusal.modelScope, model),
+        refusalHolds(provider, refusal) &&
+        (refusal.modelScope === undefined ||
+          refusalScopeCoversModel(provider, refusal.modelScope, model)),
     )
   )
     return Infinity;
@@ -642,6 +650,34 @@ function driverKnowsModelRoom(
   );
 }
 
+/** An API account that cannot take the work must not change how the others are chosen. */
+const hasRunnableApiAccount = (
+  providers: ReadonlyArray<ServerProvider>,
+  driver: ProviderDriverKind,
+  work: Omit<ModelAdmissionInput, "model">,
+) =>
+  providers.some(
+    (provider) =>
+      provider.driver === driver &&
+      isPayPerUseAccount(provider) &&
+      canAccountRun(provider, work.settings, work.projectId, {
+        background: isBackgroundContext(work),
+      }),
+  );
+
+/**
+ * Whether billing order places work that names `account`. A named plan account is the caller's
+ * choice and stays. A named API account still leaves paid billing for plan capacity, and Auto
+ * ranks by billing while an API account can take the work.
+ */
+const routesByBilling = (
+  account: ServerProvider,
+  auto: boolean,
+  providers: ReadonlyArray<ServerProvider>,
+  work: Omit<ModelAdmissionInput, "model">,
+) =>
+  isPayPerUseAccount(account) || (auto && hasRunnableApiAccount(providers, account.driver, work));
+
 export function accountsWithRoom(
   input: AccountSearch & McpSignIns,
   observe?: ObserveAccount,
@@ -687,9 +723,7 @@ export function accountsWithRoom(
       },
     ];
   });
-  const billingPriority = input.providers.some(
-    (provider) => provider.driver === input.driver && isPayPerUseAccount(provider),
-  );
+  const billingPriority = hasRunnableApiAccount(input.providers, input.driver, input);
   const needsSignIn = (account: { readonly instanceId: ProviderInstanceId }) =>
     pendingSignIns(input, account.instanceId).length > 0;
   return orderProviderInstancesForFailover(input.settings.providerInstanceFailoverOrder, eligible)
@@ -1017,9 +1051,7 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
   );
   const billingPriority =
     namedSelection !== undefined &&
-    input.providers.some(
-      (provider) => provider.driver === namedSelection.driver && isPayPerUseAccount(provider),
-    );
+    routesByBilling(namedSelection, input.selection.autoAccount === true, input.providers, input);
   if (
     input.selection.quotaAwareAuto === true ||
     (input.selection.autoAccount !== true && !billingPriority)
@@ -1081,7 +1113,11 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
       input.observe && input.settings.failoverLimitedThreads
         ? accountsWithRoom(backgroundSearch, input.observe)
         : undefined;
-    const candidates = autoDriverCandidates(input.settings, input.providers, driver);
+    // Only Auto may change the model or options a selection names.
+    const candidates =
+      input.selection.autoAccount === true
+        ? autoDriverCandidates(input.settings, input.providers, driver)
+        : [];
     const pickForSearch = (
       candidateSearch: AccountSearch,
       withRoomList: ReadonlyArray<ReturnType<typeof accountsWithRoom>[number]>,
@@ -3458,13 +3494,15 @@ export const layer = Layer.effect(
                 background: isBackgroundContext(input),
               })
             : input.selection;
-          const driver = providers.find(
+          const namedAccount = providers.find(
             (provider) => provider.instanceId === named.instanceId,
-          )?.driver;
-          if (driver === undefined) return stay;
-          const billingPriority = providers.some(
-            (provider) => provider.driver === driver && isPayPerUseAccount(provider),
           );
+          if (namedAccount === undefined) return stay;
+          const { driver } = namedAccount;
+          const billingPriority = routesByBilling(namedAccount, auto, providers, {
+            ...input,
+            settings,
+          });
           const backgroundDisallowed =
             isBackgroundContext(input) &&
             !isProviderInstanceBackgroundAllowed(settings, named.instanceId);

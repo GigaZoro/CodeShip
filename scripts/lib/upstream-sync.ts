@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalDate:off - A maintainer script over git.
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off - A maintainer script over git.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -11,8 +11,13 @@ import {
 } from "../../.github/scripts/git-history.cjs";
 import { FRAGMENTS_DIR, foldReleaseNotes } from "../../.github/scripts/release-notes.cjs";
 // Loaded with this script, so a checkout that moves while `land` runs cannot swap the push it runs.
-import { pushChecked } from "../../.github/scripts/landing-turn.cjs";
-import { gitPaths } from "./cached-tests.ts";
+import {
+  claimSyncLease,
+  pushChecked,
+  releaseSyncLease,
+} from "../../.github/scripts/landing-turn.cjs";
+import { gitPaths, isReferenceRepoPath } from "./cached-tests.ts";
+import { PACKAGE_IMPORT, RELATIVE_REFERENCE, importResolver } from "./import-targets.ts";
 
 // A busy main moves every few minutes while a sync's checks take an hour, so a sync that chased
 // it by re-merging never ended. These limits make a run land or hold within a working morning.
@@ -20,6 +25,8 @@ const MAX_MERGES = 3;
 export const RUN_LIMIT_MS = 3 * 60 * 60 * 1000;
 // A sync's check:changed covers the whole upstream merge, far past the 900 s default per step.
 const CHECK_TIMEOUT_SECONDS = "3600";
+// Well inside the lease's TTL, so a renewal that origin misses is tried again before it lapses.
+const LEASE_HEARTBEAT_MS = 10 * 60 * 1000;
 
 const STATE_FILE = "upstream-sync.json";
 const MAIN_MERGE_MESSAGE = "chore: merge main into upstream sync";
@@ -52,7 +59,22 @@ interface SyncState {
   readonly attempts: ReadonlyArray<MergeAttempt>;
   /** Step 7a's last pass. `land` pushes that commit alone, and only while its base is still the run's. */
   readonly checked?: CheckedCommit;
+  /** What the run's sync lease keeps other pushes to main off: absent without one, and once released. */
+  readonly leased?: ReadonlyArray<string>;
+  /** Conflicted files with more importers than SYNC_LEASE_IMPORTER_CAP, whose importers the lease leaves out. */
+  readonly wide?: ReadonlyArray<string>;
+  /** Set by hand in the state file: the lease then holds main against every other push. */
+  readonly blockAll?: boolean;
 }
+
+type SyncLeaseReport =
+  | {
+      readonly held: true;
+      readonly expiresAt: string;
+      readonly paths: number;
+      readonly wide?: ReadonlyArray<string>;
+    }
+  | { readonly held: false; readonly reason: string };
 
 type SyncResult =
   | { readonly status: "up-to-date"; readonly upstream: string }
@@ -62,8 +84,15 @@ type SyncResult =
       readonly base: string;
       readonly upstream: string;
       readonly conflicts: ReadonlyArray<string>;
+      readonly lease?: SyncLeaseReport;
     }
-  | { readonly status: "landed"; readonly commit: string; readonly releaseConfirmed?: false }
+  | {
+      readonly status: "landed";
+      readonly commit: string;
+      readonly releaseConfirmed?: false;
+      /** Why origin still holds the run's sync lease: `release` tries again. */
+      readonly leaseError?: string;
+    }
   | {
       /** HEAD is not the commit step 7a last passed for against the run's base (`checked`, null when none did). */
       readonly status: "unchecked";
@@ -80,6 +109,7 @@ type SyncResult =
       readonly status: "hold";
       readonly reason: "conflicts" | "merge-limit" | "time-limit";
       readonly conflicts: ReadonlyArray<string>;
+      readonly leaseError?: string;
     }
   | { readonly status: "push-failed"; readonly detail: string };
 
@@ -89,6 +119,7 @@ interface SyncStatus {
   readonly mergesLeft: number;
   readonly minutesLeft: number;
   readonly attempts: ReadonlyArray<MergeAttempt>;
+  readonly lease?: SyncLeaseReport;
 }
 
 function run(cwd: string, args: ReadonlyArray<string>) {
@@ -163,6 +194,235 @@ function cleanHead(worktree: string): string {
   return gitOrThrow(worktree, "rev-parse", "HEAD");
 }
 
+function outOfTime(state: SyncState, now: Date): boolean {
+  return now.getTime() >= Date.parse(state.startedAt) + RUN_LIMIT_MS;
+}
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** Forgets the run's leased paths, so no later command takes them again, and deletes its lease on origin. */
+function releaseLease(worktree: string): boolean {
+  const { leased: _leased, wide: _wide, ...state } = readState(worktree);
+  writeState(worktree, state);
+  return releaseSyncLease({
+    cwd: worktree,
+    remote: "origin",
+    upstream: state.upstream,
+    run: state.startedAt,
+  });
+}
+
+/**
+ * Takes or renews the run's sync lease, and releases it once the run is out of time. Null for a run
+ * that holds no paths. A failure is reported, not thrown: the run goes on and renews it later.
+ */
+function keepLease(worktree: string, now: Date): SyncLeaseReport | null {
+  const state = readState(worktree);
+  if (state.leased === undefined) return null;
+  try {
+    if (outOfTime(state, now)) {
+      releaseLease(worktree);
+      return { held: false, reason: "The run is out of time, so it released the lease." };
+    }
+    const claim = claimSyncLease({
+      cwd: worktree,
+      remote: "origin",
+      upstream: state.upstream,
+      run: state.startedAt,
+      paths: state.leased,
+      blockAll: state.blockAll === true,
+      now: () => now.getTime(),
+    });
+    if (claim.held) {
+      const { wide } = state;
+      return {
+        held: true,
+        expiresAt: claim.expiresAt,
+        paths: state.leased.length,
+        ...(wide?.length ? { wide } : {}),
+      };
+    }
+    return {
+      held: false,
+      reason:
+        claim.expiresAt === null
+          ? "Origin's sync lease moved while this run took it."
+          : `Another sync holds main until ${claim.expiresAt}.`,
+    };
+  } catch (error) {
+    return { held: false, reason: errorText(error) };
+  }
+}
+
+/** `result` after releasing the lease of a run that landed or holds, which no failed release changes. */
+function releasing(
+  worktree: string,
+  result: Extract<SyncResult, { status: "landed" | "hold" }>,
+): SyncResult {
+  if (readState(worktree).leased === undefined) return result;
+  try {
+    releaseLease(worktree);
+    return result;
+  } catch (error) {
+    return { ...result, leaseError: errorText(error) };
+  }
+}
+
+/** Gives the run's sync lease back, as a run that gives up does; safe to repeat. */
+export function release(worktree: string) {
+  return { status: "released" as const, released: releaseLease(worktree) };
+}
+
+/** Runs `task` while renewing the run's lease, which a whole check:changed can outlast. */
+export async function keepingLease<T>(
+  worktree: string,
+  task: () => Promise<T>,
+  report: (text: string) => void,
+): Promise<T> {
+  const renew = () => {
+    const lease = keepLease(worktree, new Date());
+    if (lease?.held === false) {
+      report(`upstream-sync: the sync lease was not renewed: ${lease.reason}`);
+    }
+  };
+  renew();
+  const heartbeat = setInterval(renew, LEASE_HEARTBEAT_MS);
+  try {
+    return await task();
+  } finally {
+    clearInterval(heartbeat);
+  }
+}
+
+const IMPORTING_CODE = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"].map(
+  (extension) => `*.${extension}`,
+);
+
+// A barrel such as packages/contracts/src/index.ts has thousands of importers: leasing them would
+// keep most feature pushes off main for a whole sync, to guard files no merge conflict touches.
+const SYNC_LEASE_IMPORTER_CAP = 50;
+
+/**
+ * The files of `commit` whose own text imports each of `targets`, by target: direct importers only,
+ * a barrel that re-exports one included, found line by line so the scan reads no file whole.
+ */
+function importingFiles(
+  worktree: string,
+  commit: string,
+  targets: ReadonlySet<string>,
+): ReadonlyMap<string, ReadonlySet<string>> {
+  const files = new Set(
+    gitPaths(
+      gitBytesOrThrow(worktree, "ls-tree", "-r", "-z", "--name-only", "--full-tree", commit),
+    ).filter((file) => file !== "" && !isReferenceRepoPath(file)),
+  );
+  const packages = [...files]
+    .filter((file) => /^(?:[^/]+\/){1,2}package\.json$/.test(file))
+    .flatMap((file) => {
+      const manifest = JSON.parse(gitOrThrow(worktree, "show", `${commit}:${file}`));
+      return typeof manifest.name === "string"
+        ? [
+            {
+              name: manifest.name,
+              dir: NodePath.posix.dirname(file),
+              exports: manifest.exports as unknown,
+            },
+          ]
+        : [];
+    });
+  const { resolvePath, resolvePackage } = importResolver({ files, packages });
+  // Each match is `<commit>:<path>\0<line>\n`. Git exits 1 when nothing matches.
+  const grep = run(worktree, [
+    "grep",
+    "-z",
+    "-I",
+    "--no-color",
+    "--no-line-number",
+    "--no-column",
+    "-E",
+    "[\"'`](\\.\\.?/|~/|@t3tools/)",
+    commit,
+    "--",
+    ...IMPORTING_CODE,
+    ":(exclude).repos",
+  ]);
+  if (!grep.ok && grep.status !== 1) throw new Error(`git grep failed: ${grep.stderr}`);
+  const importers = new Map<string, Set<string>>();
+  for (const [, file = "", line = ""] of grep.stdout.toString().matchAll(/([^\0]*)\0([^\n]*)\n/g)) {
+    const importer = file.slice(commit.length + 1);
+    const imported = [
+      ...Array.from(line.matchAll(RELATIVE_REFERENCE), ([, path = ""]) =>
+        resolvePath(NodePath.posix.join(NodePath.posix.dirname(importer), path)),
+      ),
+      ...Array.from(line.matchAll(PACKAGE_IMPORT), ([, specifier = ""]) =>
+        // apps/web's tsconfig alias for its own sources.
+        specifier.startsWith("~/") && importer.startsWith("apps/web/")
+          ? resolvePath(`apps/web/src/${specifier.slice(2)}`)
+          : resolvePackage(specifier),
+      ),
+    ].flat();
+    for (const target of imported) {
+      if (!targets.has(target)) continue;
+      const found = importers.get(target) ?? new Set();
+      importers.set(target, found.add(importer));
+    }
+  }
+  return importers;
+}
+
+/**
+ * Takes the run's sync lease over the files it has to resolve and those importing them, as main had
+ * them at the run's base. Null when there is nothing to resolve.
+ */
+function takeLease(
+  worktree: string,
+  conflicts: ReadonlyArray<string>,
+  now: Date,
+): SyncLeaseReport | null {
+  if (conflicts.length === 0) return null;
+  const { wide: _wide, ...state } = readState(worktree);
+  // Recorded first: should the scan fail, `status` still leases the conflicts.
+  writeState(worktree, { ...state, leased: conflicts.toSorted() });
+  const paths = new Set(conflicts);
+  const wide: string[] = [];
+  for (const [target, importers] of importingFiles(worktree, state.base, new Set(conflicts))) {
+    if (importers.size > SYNC_LEASE_IMPORTER_CAP) wide.push(target);
+    else for (const importer of importers) paths.add(importer);
+  }
+  writeState(worktree, {
+    ...state,
+    leased: [...paths].toSorted(),
+    ...(wide.length > 0 ? { wide: wide.toSorted() } : {}),
+  });
+  return keepLease(worktree, now);
+}
+
+/**
+ * What a held branch's runs had to resolve, in each merge it made, and what main conflicts with now:
+ * the files a follow-up must keep main from changing.
+ */
+function resumedConflicts(worktree: string, base: string): ReadonlyArray<string> {
+  const merges = gitOrThrow(
+    worktree,
+    "rev-list",
+    "--merges",
+    "--first-parent",
+    "--parents",
+    `${base}..HEAD`,
+  );
+  const pairs = merges
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => line.split(" ").slice(1, 3));
+  return [
+    ...new Set(
+      [...pairs, ["HEAD", "origin/main"]].flatMap(
+        ([ours = "", theirs = ""]) => mergeTree(worktree, ours, theirs).conflicts,
+      ),
+    ),
+  ];
+}
+
 /**
  * Merges upstream into the sync branch made from origin/main, freezing that commit as the base, or
  * starts a new run's bounds on a branch that has it merged already, merging the main it lacks.
@@ -193,7 +453,8 @@ export function begin(worktree: string, now: Date): SyncResult {
     };
     if (main === base) {
       writeState(worktree, resumed);
-      return { status: "resumed", base, upstream: synced, conflicts: [] };
+      const lease = takeLease(worktree, resumedConflicts(worktree, base), now);
+      return { status: "resumed", base, upstream: synced, conflicts: [], ...(lease && { lease }) };
     }
     // Land held on this main or main moved on; merging it here keeps chats from merging it by hand.
     // The merge stays in the checkout with its conflicts, for the chat to resolve and commit.
@@ -205,7 +466,9 @@ export function begin(worktree: string, now: Date): SyncResult {
       base: main,
       attempts: [{ kind: "main", commit: main, at: now.toISOString(), conflicts }],
     });
-    return { status: "resumed", base: main, upstream: synced, conflicts };
+    // HEAD is still the commit before this merge, so this covers the earlier merges and current main.
+    const lease = takeLease(worktree, resumedConflicts(worktree, base), now);
+    return { status: "resumed", base: main, upstream: synced, conflicts, ...(lease && { lease }) };
   }
   const short = gitOrThrow(worktree, "rev-parse", "--short", upstream);
   const merged = git(
@@ -224,7 +487,14 @@ export function begin(worktree: string, now: Date): SyncResult {
     upstream,
     attempts: [{ kind: "upstream", commit: upstream, at: now.toISOString(), conflicts }],
   });
-  return { status: conflicts.length === 0 ? "merged" : "conflicts", base, upstream, conflicts };
+  const lease = takeLease(worktree, conflicts, now);
+  return {
+    status: conflicts.length === 0 ? "merged" : "conflicts",
+    base,
+    upstream,
+    conflicts,
+    ...(lease && { lease }),
+  };
 }
 
 // Past this a note is a changelog nobody reads; the sync's commits hold the rest.
@@ -288,7 +558,9 @@ export function writeReleaseNote(worktree: string, now: Date) {
   return { fragment, compiled };
 }
 
+/** The run's bounds, renewing its sync lease: the automation asks before each long step. */
 export function status(worktree: string, now: Date): SyncStatus {
+  const lease = keepLease(worktree, now);
   const state = readState(worktree);
   const left = Date.parse(state.startedAt) + RUN_LIMIT_MS - now.getTime();
   return {
@@ -297,6 +569,7 @@ export function status(worktree: string, now: Date): SyncStatus {
     mergesLeft: Math.max(0, MAX_MERGES - state.attempts.length),
     minutesLeft: Math.max(0, Math.floor(left / 60_000)),
     attempts: state.attempts,
+    ...(lease && { lease }),
   };
 }
 
@@ -339,10 +612,10 @@ export function recordCheck(worktree: string, covers: CheckedCommit): void {
   try {
     requirePass(worktree, covers.commit, covers.base);
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`check:changed left no pass the push gate takes for this commit: ${detail}`, {
-      cause: error,
-    });
+    throw new Error(
+      `check:changed left no pass the push gate takes for this commit: ${errorText(error)}`,
+      { cause: error },
+    );
   }
   writeState(worktree, { ...readState(worktree), checked: covers });
 }
@@ -369,6 +642,21 @@ function parseMergeTree(output: Buffer) {
   return { tree: field(0), conflicts: [...conflicts] };
 }
 
+/** What merging `theirs` into `ours` would make, away from the checkout: the tree and the conflicts. */
+function mergeTree(worktree: string, ours: string, theirs: string) {
+  const merged = run(worktree, ["merge-tree", "--write-tree", "--name-only", "-z", ours, theirs]);
+  if (merged.status !== 0 && merged.status !== 1) {
+    throw new Error(`git merge-tree failed: ${merged.stderr}`);
+  }
+  const parsed = parseMergeTree(merged.stdout);
+  if (parsed.conflicts.length > 0 !== (merged.status === 1)) {
+    throw new Error(
+      `git merge-tree exited ${merged.status} with ${parsed.conflicts.length} conflicts.`,
+    );
+  }
+  return parsed;
+}
+
 /**
  * Main merged into the checked commit away from the checkout: the merge commit, the checked commit
  * when it holds main already, or null when Git leaves anything to decide.
@@ -381,14 +669,7 @@ function mergeMain(
   if (git(worktree, "merge-base", "--is-ancestor", main, checked).ok) {
     return { commit: checked, conflicts: [] };
   }
-  const merged = run(worktree, ["merge-tree", "--write-tree", "--name-only", "-z", checked, main]);
-  if (merged.status !== 0 && merged.status !== 1) {
-    throw new Error(`git merge-tree failed: ${merged.stderr}`);
-  }
-  const { tree, conflicts } = parseMergeTree(merged.stdout);
-  if (conflicts.length > 0 !== (merged.status === 1)) {
-    throw new Error(`git merge-tree exited ${merged.status} with ${conflicts.length} conflicts.`);
-  }
+  const { tree, conflicts } = mergeTree(worktree, checked, main);
   if (conflicts.length > 0) return { commit: null, conflicts };
   const commit = gitOrThrow(
     worktree,
@@ -413,43 +694,49 @@ function holdsCandidate(worktree: string, candidate: string): boolean {
  * Pushes the commit step 7a passed for to main when that is a fast-forward of the base it was checked
  * against. When main moved, merges it into that commit once and returns the merge, for the sync to
  * fast-forward to and check again, holding instead when the merge conflicts or the run is out of
- * merges or time. It moves no branch and leaves the checkout as it is.
+ * merges or time. It moves no branch or checkout; landing or holding releases the sync lease.
  */
 export async function land(
   worktree: string,
   now: Date,
   push: (options: Parameters<typeof pushChecked>[0]) => boolean | Promise<boolean> = pushChecked,
+  report: (text: string) => void = (text) => process.stderr.write(`${text}\n`),
 ): Promise<SyncResult> {
   const state = readState(worktree);
-  const hold = (reason: "conflicts" | "merge-limit" | "time-limit", from = state): SyncResult => ({
-    status: "hold",
-    reason,
-    conflicts: allConflicts(from),
-  });
+  const hold = (reason: "conflicts" | "merge-limit" | "time-limit", from = state): SyncResult =>
+    releasing(worktree, { status: "hold", reason, conflicts: allConflicts(from) });
   const checked = checkedCommit(state);
   gitOrThrow(worktree, "fetch", "-q", "origin");
   // A push whose reply was lost, or one cut by the time limit, may have landed.
   if (checked !== null && holdsCandidate(worktree, checked)) {
-    return { status: "landed", commit: checked };
+    return releasing(worktree, { status: "landed", commit: checked });
   }
-  if (now.getTime() >= Date.parse(state.startedAt) + RUN_LIMIT_MS) return hold("time-limit");
+  if (outOfTime(state, now)) return hold("time-limit");
+  // The push below waits for main's turn, so the lease starts its whole TTL again first.
+  const renewal = keepLease(worktree, now);
+  if (renewal?.held === false) {
+    report(`upstream-sync: the sync lease was not renewed: ${renewal.reason}`);
+  }
   // As `check` required: a change beside the commit would not land with it.
   let head = cleanHead(worktree);
   if (checked === null || head !== checked) return { status: "unchecked", head, checked };
-  const landed: SyncResult = { status: "landed", commit: checked };
+  const landed = { status: "landed", commit: checked } as const;
   let main = gitOrThrow(worktree, "rev-parse", "origin/main");
   let failure: string | null = null;
   if (main === state.base) {
     try {
       // Main refuses a push from anyone who does not hold its landing turn (.github/scripts/landing-turn.cjs).
       const releaseConfirmed = await push({ cwd: worktree, remote: "origin", head: checked });
-      return releaseConfirmed ? landed : { ...landed, releaseConfirmed: false };
+      return releasing(
+        worktree,
+        releaseConfirmed ? landed : { ...landed, releaseConfirmed: false },
+      );
     } catch (error) {
       // Origin decides: a push whose reply was lost may have landed, and one git refused may mean main moved.
-      failure = error instanceof Error ? error.message : String(error);
+      failure = errorText(error);
     }
     gitOrThrow(worktree, "fetch", "-q", "origin");
-    if (holdsCandidate(worktree, checked)) return landed;
+    if (holdsCandidate(worktree, checked)) return releasing(worktree, landed);
     main = gitOrThrow(worktree, "rev-parse", "origin/main");
   }
   if (failure !== null) {

@@ -5,13 +5,20 @@ import {
   createEnvironmentSummaryAtoms,
 } from "@t3tools/client-runtime/state/presentation";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS, type MachineAccentOverrides } from "@t3tools/contracts/settings";
 import { Atom } from "effect/reactivity";
 
 import { environmentCatalog } from "../connection/catalog";
 import { serverEnvironment } from "./server";
 import { expectsPrimaryEnvironment } from "./shell";
 
+/** This device's picks; the client settings store (hooks/useSettings) owns the copy and writes it here. */
+export const localMachineAccentOverridesAtom = Atom.make<MachineAccentOverrides>(
+  DEFAULT_CLIENT_SETTINGS.machineAccentOverrides,
+).pipe(Atom.keepAlive, Atom.withLabel("web-machine-accent-overrides"));
+
 export const environmentPresentations = createEnvironmentPresentationAtoms({
+  machineAccentOverridesAtom: localMachineAccentOverridesAtom,
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   stateAtom: environmentCatalog.stateAtom,
   serverConfigValueAtom: serverEnvironment.configValueAtom,

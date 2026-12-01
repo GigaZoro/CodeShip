@@ -43,6 +43,44 @@ describe("machineAccents", () => {
     }
   });
 
+  it("keeps status hues out and every chromatic colour 35 degrees from the next", () => {
+    const hue = (hex: string) => {
+      const [r, g, b] = [1, 3, 5].map(
+        (index) => Number.parseInt(hex.slice(index, index + 2), 16) / 255,
+      );
+      const max = Math.max(r!, g!, b!);
+      const delta = max - Math.min(r!, g!, b!);
+      const raw =
+        max === r!
+          ? ((g! - b!) / delta) % 6
+          : max === g!
+            ? (b! - r!) / delta + 2
+            : (r! - g!) / delta + 4;
+      return (raw * 60 + 360) % 360;
+    };
+    const hues = MACHINE_ACCENT_COLORS.filter((color) => color !== "#475569")
+      .map(hue)
+      .toSorted((left, right) => left - right);
+    expect(hues.every((value) => value > 55 && value < 350)).toBe(true);
+    for (let index = 1; index < hues.length; index += 1) {
+      expect(hues[index]! - hues[index - 1]!).toBeGreaterThanOrEqual(35);
+    }
+  });
+
+  it("shows an override and keeps automatic colours off it", () => {
+    const machines = Array.from({ length: 8 }, (_, index) => ({
+      environmentId: EnvironmentId.make(`env-${index}`),
+      label: `Machine ${index}`,
+    }));
+    const taken = MACHINE_ACCENT_COLORS[3];
+    const overrides = { "env-0": taken, "env-1": "#b91c1c", "env-gone": MACHINE_ACCENT_COLORS[0] };
+    const accents = machineAccents(machines.slice(0, 5), overrides);
+    expect(accents.get(machines[0]!.environmentId)?.color).toBe(taken);
+    const others = machines.slice(1, 5).map((machine) => accents.get(machine.environmentId)!.color);
+    expect(others).not.toContain(taken);
+    expect(new Set(others).size).toBe(others.length);
+  });
+
   it("gives machines in view their own colours and two letters where initials clash", () => {
     const machines = ["Zoro Mac", "Zoro Linux", "Zoro-PC", "VPS"].map((label, index) => ({
       environmentId: EnvironmentId.make(`env-${index}`),

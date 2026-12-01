@@ -15,6 +15,7 @@ import {
   accountFailoverStatus,
   displayLimitWindows,
   cursorUsageWindowDetails,
+  describeAccountFailover,
   collectProviderUsageLimits,
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
@@ -148,7 +149,12 @@ describe("new thread model fallback", () => {
               },
               providers: [claudePlan, api, codexFallback],
             }).selection,
-          ).toEqual(balanceState === "available" ? defaultSelection : selection);
+          ).toEqual(
+            // A named plan account moves only through Auto or account switching.
+            balanceState === "available" && (autoAccount || failoverLimitedThreads)
+              ? defaultSelection
+              : selection,
+          );
         }
       }
     },
@@ -2996,6 +3002,34 @@ describe("accountFailoverStatus", () => {
     checkedAt: "2026-09-03T11:00:00.000Z",
     windows: [{ ...window, id, usedPercent: 100, resetsAt }],
   });
+  const apiAccount = (id: string, cycleEnd: string, overrides: Partial<ServerProvider> = {}) =>
+    account(id, {
+      driver: ProviderDriverKind.make("claudeAgent"),
+      billingKind: "payPerUse",
+      auth: { status: "authenticated", type: "apiKey" },
+      payPerUse: {
+        linkedPlanInstanceId: ProviderInstanceId.make("plan"),
+        grantUsd: 50,
+        meteringStartedAt: "2026-09-01T00:00:00.000Z",
+        unpricedUsage: false,
+        cycleStart: "2026-09-01T00:00:00.000Z",
+        cycleEnd,
+        estimatedRemainingUsd: 48,
+        balanceState: "available",
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        spendUsd: 2,
+        spendSource: "metered",
+      },
+      ...overrides,
+    });
+  const resettingPlan = (id: string, resetsAt: string) =>
+    account(id, {
+      driver: ProviderDriverKind.make("claudeAgent"),
+      usageLimits: { checkedAt: "2026-09-03T11:00:00.000Z", windows: [{ ...window, resetsAt }] },
+    });
+  const signedOutApi = apiAccount("api", "2026-12-01T00:00:00.000Z", {
+    auth: { status: "unauthenticated", type: "apiKey" },
+  });
   const status = (
     providers: readonly ServerProvider[],
     settings: { failoverLimitedThreads?: boolean; order?: readonly string[] } = {},
@@ -3016,6 +3050,7 @@ describe("accountFailoverStatus", () => {
       ? null
       : {
           kind: result.kind,
+          ...("expiryOrder" in result ? { expiryOrder: result.expiryOrder } : {}),
           ...("active" in result ? { active: result.active.instanceId } : {}),
           ...("limited" in result
             ? { limited: result.limited.map((entry) => entry.instanceId) }
@@ -3029,27 +3064,7 @@ describe("accountFailoverStatus", () => {
     ["2026-09-03T15:00:00.000Z", "plan"],
   ])("reports the account whose capacity expires first (API cycle %s)", (cycleEnd, active) => {
     const driver = ProviderDriverKind.make("claudeAgent");
-    const api = account("api", {
-      driver,
-      billingKind: "payPerUse",
-      auth: { status: "authenticated", type: "apiKey" },
-      payPerUse: {
-        linkedPlanInstanceId: ProviderInstanceId.make("plan"),
-        grantUsd: 50,
-        meteringStartedAt: "2026-09-01T00:00:00.000Z",
-        unpricedUsage: false,
-        cycleStart: "2026-09-01T00:00:00.000Z",
-        cycleEnd,
-        estimatedRemainingUsd: 48,
-        balanceState: "available",
-        checkedAt: "2026-09-03T11:00:00.000Z",
-        spendUsd: 2,
-        spendSource: "metered",
-      },
-    });
-    expect(
-      status([api, account("plan", { driver })], { failoverLimitedThreads: false }),
-    ).toMatchObject({
+    expect(status([apiAccount("api", cycleEnd), account("plan", { driver })])).toMatchObject({
       kind: "ready",
       active: { instanceId: active },
     });
@@ -3064,36 +3079,35 @@ describe("accountFailoverStatus", () => {
       null,
     ],
     [
-      "billing priority remains active with switching off",
+      "switching off beside an API account names no destination",
       [
-        account("a", {
-          driver: ProviderDriverKind.make("claudeAgent"),
-          billingKind: "payPerUse",
-          auth: { status: "authenticated", type: "apiKey" },
-          payPerUse: {
-            linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
-            grantUsd: 50,
-            meteringStartedAt: "2026-09-01T00:00:00.000Z",
-            unpricedUsage: false,
-            cycleStart: "2026-09-01T00:00:00.000Z",
-            cycleEnd: "2026-12-01T00:00:00.000Z",
-            estimatedRemainingUsd: 48,
-            balanceState: "available",
-            checkedAt: "2026-09-03T11:00:00.000Z",
-            spendUsd: 0,
-            spendSource: "metered",
-          },
-        }),
+        apiAccount("a", "2026-12-01T00:00:00.000Z"),
         account("b", { driver: ProviderDriverKind.make("claudeAgent") }),
       ],
       { failoverLimitedThreads: false },
+      { kind: "off", expiryOrder: true },
+    ],
+    [
+      "an API account that cannot run leaves the plan order alone",
+      [
+        resettingPlan("b", "2026-09-03T15:00:00.000Z"),
+        resettingPlan("c", "2026-09-03T13:00:00.000Z"),
+        signedOutApi,
+      ],
+      {},
       { kind: "ready", active: "b" },
+    ],
+    [
+      "switching off beside an API account that cannot run names no billing order",
+      [resettingPlan("b", "2026-09-03T15:00:00.000Z"), signedOutApi],
+      { failoverLimitedThreads: false },
+      { kind: "off", expiryOrder: false },
     ],
     [
       "switching off",
       [account("a"), account("b")],
       { failoverLimitedThreads: false },
-      { kind: "off" },
+      { kind: "off", expiryOrder: false },
     ],
     [
       "the saved order picks the first account",
@@ -3147,6 +3161,21 @@ describe("accountFailoverStatus", () => {
     ],
   ] as const)("%s", (_name, providers, settings, expected) => {
     expect(ids(status(providers, settings))).toEqual(expected);
+  });
+
+  it.each([
+    [false, "Switching accounts at usage limits is off, so a limited thread waits for its reset."],
+    [
+      true,
+      "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on Auto or on a pay-per-use account still use the plan limit or API credit that expires first.",
+    ],
+  ])("says which threads still move with switching off (expiry order: %s)", (expiryOrder, text) => {
+    expect(
+      describeAccountFailover(
+        { kind: "off", expiryOrder },
+        { accountName: (entry) => entry.instanceId, time: (iso) => iso },
+      ),
+    ).toBe(text);
   });
 
   it("leaves a Claude account usable when only one model's weekly cap is spent", () => {

@@ -38,6 +38,7 @@ import AutoQuotaRequestTime from "./CodeShipMigrations/059_AutoQuotaRequestTime.
 import CommandRunReceipts from "./CodeShipMigrations/061_CommandRunReceipts.ts";
 import ApiCreditGrantStop from "./CodeShipMigrations/062_ApiCreditGrantStop.ts";
 import LiveWorktreeIndex from "./CodeShipMigrations/063_LiveWorktreeIndex.ts";
+import ServerUpdateReceipts from "./CodeShipMigrations/065_ServerUpdateReceipts.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
@@ -243,6 +244,7 @@ describe("runMigrations", () => {
           [62, "ApiCreditGrantStop"],
           [63, "LiveWorktreeIndex"],
           [64, "LiveWorktreeIndexJsonValid"],
+          [65, "ServerUpdateReceipts"],
         ]);
         assert.deepEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
@@ -656,6 +658,7 @@ it.effect("moves main's released Auto quota migrations past the sync's own fork 
         { migration_id: 61, name: "CommandRunReceipts" },
         { migration_id: 62, name: "ApiCreditGrantStop" },
         { migration_id: 63, name: "LiveWorktreeIndex" },
+        { migration_id: 65, name: "ServerUpdateReceipts" },
       ],
     );
     assert.deepEqual(
@@ -668,7 +671,7 @@ it.effect("moves main's released Auto quota migrations past the sync's own fork 
 it.effect("runs the sync's own fork migrations that main's released history never recorded", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    // Main's release ran upstream through 77, then every fork migration recorded upstream at 78-137.
+    // Main's release ran upstream through 77, then every fork migration recorded upstream at 78-138.
     yield* runMigrations({ toMigrationInclusive: 77, toCodeShipMigrationInclusive: 53 });
     yield* Migrator.make({})({
       loader: Migrator.fromRecord({
@@ -679,11 +682,12 @@ it.effect("runs the sync's own fork migrations that main's released history neve
         "61_CommandRunReceipts": CommandRunReceipts,
         "62_ApiCreditGrantStop": ApiCreditGrantStop,
         "63_LiveWorktreeIndex": LiveWorktreeIndex,
+        "65_ServerUpdateReceipts": ServerUpdateReceipts,
       }),
       table: "codeship_migrations",
     });
     yield* sql`INSERT INTO effect_sql_migrations (migration_id, name, created_at)
-      SELECT migration_id + CASE WHEN migration_id < 54 THEN 77 WHEN migration_id < 60 THEN 75 ELSE 74 END, name, created_at
+      SELECT migration_id + CASE WHEN migration_id < 54 THEN 77 WHEN migration_id < 60 THEN 75 WHEN migration_id < 64 THEN 74 ELSE 73 END, name, created_at
       FROM codeship_migrations`;
     yield* sql`DROP TABLE codeship_migrations`;
     assert.deepEqual(

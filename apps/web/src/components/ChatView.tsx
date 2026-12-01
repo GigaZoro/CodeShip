@@ -1,4 +1,5 @@
 import { resolveMarkedMessage } from "@t3tools/shared/markedMessage";
+import { IdentityRailMark } from "./IdentityRailMark";
 import { t } from "~/i18n";
 import { useQueuedMessagesBanner } from "./chat/useQueuedMessagesBanner";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -3911,6 +3912,11 @@ export default function ChatView(props: ChatViewProps) {
               COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
             )}
           >
+            <IdentityRailMark
+              environmentId={activeThread.environmentId}
+              project={activeProject ?? null}
+              placement="header"
+            />
             {isElectron && rightPanelControlsAtRoot ? (
               <span
                 aria-hidden

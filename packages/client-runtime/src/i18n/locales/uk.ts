@@ -2453,6 +2453,8 @@ const catalog: MessageCatalog = {
     "Завдання запускає чат за розкладом або коли його URL вебгука отримує запит.",
   "A theme collection cannot be empty.": "Колекція тем не може бути порожньою.",
   'A theme named "{label}" is already installed.': "Тема з назвою «{label}» уже встановлена.",
+  "A thin colored line on sidebar rows and under the chat header that shows which project or machine a chat belongs to. The label or badge stays alongside it.":
+    "Тонка кольорова лінія на рядках бічної панелі та під заголовком чату показує, до якого проєкту чи машини належить чат. Назва або значок залишаються поруч.",
   "a thread": "чат",
   "A token is saved.": "Токен збережено.",
   "A token saved here is used before {envVar} and the {cli} login, so {host} works without the {cliLabel}. Give it {access}.":
@@ -4836,6 +4838,8 @@ const catalog: MessageCatalog = {
   "Color buttons, selections, and focus rings. Theme keeps the theme's own.":
     "Колір кнопок, виділення та контурів фокуса. «Тема» залишає власний колір теми.",
   "Color filter": "Колірний фільтр",
+  "color of {machine}": "колір для {machine}",
+  "Color of {machine}": "Колір для {machine}",
   "Color scheme": "Колірна схема",
   "Color: {value}": "Колір: {value}",
   colors: "кольори",
@@ -8738,6 +8742,8 @@ const catalog: MessageCatalog = {
   Idea: "Ідея",
   Identity: "Ідентифікація",
   "Identity file": "Файл ідентифікації",
+  "identity rail": "смугу ідентичності",
+  "Identity rail": "Смуга ідентичності",
   "Identity: {identity}": "Ідентифікатор: {identity}",
   idle: "очікує",
   Idle: "Неактивний",
@@ -9993,6 +9999,8 @@ const catalog: MessageCatalog = {
   Machine: "Комп’ютер",
   "Machine folders still list a project under each machine it is on. This decides how it shows in filters and the project picker.":
     "Папки комп’ютерів, як і раніше, показують проєкт під кожним комп’ютером, де він є. Це визначає, як він відображається у фільтрах і виборі проєкту.",
+  "machine colors": "кольори комп’ютерів",
+  "Machine colors": "Кольори комп’ютерів",
   "Machine load": "Навантаження машини",
   "Machine not in this app": "Комп’ютера немає в цьому застосунку",
   "Machine offline": "Машина офлайн",
@@ -12365,6 +12373,7 @@ const catalog: MessageCatalog = {
     "Профілі розділяють cookie та входи. Дані інкогніто очищаються під час закриття застосунку.",
   project: "проєкт",
   Project: "Проєкт",
+  "Project (default)": "Проєкт (за замовчуванням)",
   "Project actions": "Дії проєкту",
   "Project added": "Проєкт додано",
   "Project already exists": "Проєкт уже існує",
@@ -12795,6 +12804,12 @@ const catalog: MessageCatalog = {
     "Читання чатів, стану, контрольних точок і конфігурації.",
   "Read throughput": "Пропускна здатність читання",
   "Read Total": "Усього прочитано",
+  "Read update receipts {count} times": {
+    one: "Квитанції оновлень прочитано {count} раз",
+    few: "Квитанції оновлень прочитано {count} рази",
+    many: "Квитанції оновлень прочитано {count} разів",
+    other: "Квитанції оновлень прочитано {count} разу",
+  },
   "Read-only": "Лише читання",
   "Read-only access": "Доступ лише для читання",
   "Read-only connection. Unsaved edits are kept until write access returns.":
@@ -15319,6 +15334,7 @@ const catalog: MessageCatalog = {
   slept: "у режимі сну",
   "Slide {number}": "Слайд {number}",
   "Slide {page} of {count}": "Слайд {page} з {count}",
+  Slate: "Сланцевий",
   "Slow commands": "Повільні команди",
   "Slow Spans": "Повільні спани",
   Slowest: "Найповільніші",
@@ -16064,6 +16080,8 @@ const catalog: MessageCatalog = {
   "Switches to the current checkout": "Перемикає на поточну копію",
   "Switching accounts at usage limits is off, so a limited thread waits for its reset.":
     "Перемикання облікових записів на лімітах вимкнено, тому чат на ліміті чекає на скидання.",
+  "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on Auto or on a pay-per-use account still use the plan limit or API credit that expires first.":
+    "Перемикання облікових записів на лімітах вимкнено, тому чат на вибраному вами обліковому записі з планом чекає на скидання. Нові репліки на Auto або на обліковому записі з оплатою за використання й надалі використовують той ліміт плану чи API-кредит, що спливає першим.",
   "Switching accounts at usage limits is on. {account} is first in line.":
     "Перемикання облікових записів на лімітах увімкнено. Першим у черзі є {account}.",
   "Switching branch": "Перемикання гілки",
@@ -16553,6 +16571,8 @@ const catalog: MessageCatalog = {
   "The code expired.": "Термін дії коду минув.",
   'The color for "{role}" must be a literal CSS color such as oklch(0.62 0.2 280).':
     "Колір для «{role}» має бути явним значенням CSS, наприклад oklch(0.62 0.2 280).",
+  "The color of each machine's badge and identity rail. Automatic picks one that no other machine uses.":
+    "Колір значка й смуги ідентичності кожного комп’ютера. «Автоматично» вибирає колір, який не використовує жоден інший комп’ютер.",
   "The color scheme pages are told to prefer. System follows your OS setting.":
     "Кольорова схема, якій сторінкам радять віддавати перевагу. «Як у системі» відповідає налаштуванню вашої ОС.",
   "The command and its arguments. It runs on the machine {provider} runs on.":
@@ -18664,6 +18684,12 @@ const catalog: MessageCatalog = {
     few: "Спроба прочитати чати: {count} рази",
     many: "Спроба прочитати чати: {count} разів",
     other: "Спроба прочитати чати: {count} разу",
+  },
+  "Tried to read update receipts {count} times": {
+    one: "Спроба прочитати квитанції оновлень: {count} раз",
+    few: "Спроба прочитати квитанції оновлень: {count} рази",
+    many: "Спроба прочитати квитанції оновлень: {count} разів",
+    other: "Спроба прочитати квитанції оновлень: {count} разу",
   },
   "Tried to register {count} projects": {
     one: "Спроба зареєструвати {count} проєкт",

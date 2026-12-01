@@ -185,11 +185,11 @@ describe("pay-per-use account priority", () => {
     }
   });
 
-  const plan = (instanceId: ProviderInstanceId, resetsAt: string) =>
+  const plan = (instanceId: ProviderInstanceId, resetsAt: string, usedPercent = 20) =>
     provider(instanceId, {
       usageLimits: {
         ...full,
-        windows: [{ ...full.windows[0]!, usedPercent: 20, resetsAt }],
+        windows: [{ ...full.windows[0]!, usedPercent, resetsAt }],
       },
     });
 
@@ -216,6 +216,164 @@ describe("pay-per-use account priority", () => {
       );
     },
   );
+
+  it.each([true, false])(
+    "keeps the plan account a selection names (API account enabled: %s)",
+    (enabled) => {
+      const search = input([
+        { ...api("available"), enabled },
+        plan(second, "2026-11-06T12:00:00.000Z"),
+        plan(third, "2026-11-04T12:00:00.000Z"),
+      ]);
+      const selection = { instanceId: second, model: auto.model };
+      for (const failoverLimitedThreads of [false, true]) {
+        for (const started of [false, true]) {
+          assert.deepEqual(
+            autoRoute({
+              ...search,
+              settings: { ...search.settings, failoverLimitedThreads },
+              selection,
+              currentInstanceId: started ? second : null,
+              started,
+              background: true,
+            }),
+            { selection, move: null },
+          );
+        }
+      }
+    },
+  );
+
+  it.each([
+    ["is disabled", { enabled: false }, {}],
+    [
+      "is off for the project",
+      {},
+      {
+        projectSettingsOverrides: {
+          [projectId]: { providerInstances: { [primary]: { enabled: false } } },
+        },
+      },
+    ],
+    [
+      "may not take background work",
+      {},
+      {
+        providerInstances: {
+          [primary]: { driver: claude, allowBackground: false },
+          [second]: { driver: claude },
+          [third]: { driver: claude },
+        },
+      },
+    ],
+  ])("ranks plan accounts as usual when the API account %s", (_, account, overrides) => {
+    // Expiry order would pick the third account. Without it, the second has more headroom.
+    const search = input([
+      { ...api("available"), ...account },
+      plan(second, "2026-11-06T12:00:00.000Z"),
+      plan(third, "2026-11-04T12:00:00.000Z", 60),
+    ]);
+    const context = {
+      ...search,
+      settings: { ...search.settings, ...overrides },
+      background: true,
+    };
+    assert.deepEqual(
+      accountsWithRoom(context).map((entry) => entry.instanceId),
+      [second, third],
+    );
+    assert.strictEqual(
+      routeAutoAccount({
+        ...context,
+        selection: { instanceId: second, model: auto.model, autoAccount: true },
+        currentInstanceId: second,
+        started: true,
+      }).instanceId,
+      second,
+    );
+  });
+
+  it.effect("reads no usage to place a launch that names a plan account with switching off", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      let usageReads = 0;
+      const layer = AccountRouting.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({
+              ...settings([primary, second]),
+              failoverLimitedThreads: false,
+            }).pipe(Layer.orDie),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([api("available"), provider(second)]),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getUsageLimitedProviderInstances: () =>
+                Effect.sync(() => {
+                  usageReads += 1;
+                  return new Map();
+                }),
+            }),
+            Layer.mock(ProviderMcp.ProviderMcp)({
+              listLoaded: () => Effect.succeedNone,
+              discover: () => Effect.succeedNone,
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const routing = yield* AccountRouting.AccountRouting;
+        const named = { instanceId: second, model: auto.model };
+        const kept = yield* routing.failoverLaunch({ selection: named, projectId });
+        assert.deepEqual(kept, { selection: named, failover: null });
+        assert.strictEqual(usageReads, 0);
+        // Control: naming the API account still needs a reading, so the count can move.
+        const moved = yield* routing.failoverLaunch({
+          selection: { instanceId: primary, model: auto.model },
+          projectId,
+        });
+        assert.strictEqual(moved.selection.instanceId, second);
+        assert.strictEqual(usageReads, 1);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it("keeps the model and options a selection names when it leaves API billing", () => {
+    // Neither plan lists the default model, so Auto would offer two other models here.
+    const catalog = (opus: string) =>
+      [opus, "claude-sonnet-5-5"].map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "effort",
+              label: "Effort",
+              type: "select" as const,
+              options: [
+                { id: "high", label: "High" },
+                { id: "xhigh", label: "Extra high" },
+              ],
+            },
+          ],
+        },
+      }));
+    const options = [{ id: "effort", value: "high" }];
+    assert.deepEqual(
+      routeAutoAccount({
+        ...input([
+          { ...api("available"), models: catalog("claude-opus-6") },
+          provider(second, { models: catalog("claude-opus-6") }),
+          provider(third, { models: catalog("claude-opus-7") }),
+        ]),
+        selection: { instanceId: primary, model: "claude-sonnet-5-5", options },
+        currentInstanceId: null,
+        started: false,
+      }),
+      { instanceId: second, model: "claude-sonnet-5-5", options },
+    );
+  });
 
   it("keeps provider admission open until API credits are spent, then waits for a real plan reset", () => {
     for (const balance of ["available", "exhausted"] as const) {
@@ -273,7 +431,8 @@ describe("pay-per-use account priority", () => {
           currentInstanceId: expected === primary ? second : primary,
           started: true,
         });
-        assert.equal(selected.instanceId, expected);
+        // A plan account named without Auto stays, even when an API cycle expires first.
+        assert.equal(selected.instanceId, autoAccount || expected !== primary ? expected : second);
         assert.equal(selected.model, auto.model);
       }
     }
@@ -2233,6 +2392,68 @@ describe("a thread whose provider has no account with room", () => {
         model: "claude-opus-5-5",
         autoAccount: true,
       });
+    });
+
+    it.each([
+      {
+        case: "a later reading shows room",
+        usedPercent: 1,
+        readAt: "2026-11-03T11:59:00.000Z",
+        room: true,
+      },
+      {
+        case: "a later reading is still used up",
+        usedPercent: 100,
+        readAt: "2026-11-03T11:59:00.000Z",
+        room: false,
+      },
+      {
+        case: "the reading predates the refusal",
+        usedPercent: 1,
+        readAt: "2026-11-03T11:40:00.000Z",
+        room: false,
+      },
+    ])("frees a Gemini meter refusal only when $case", ({ usedPercent, readAt, room }) => {
+      const read = agAccount(agMain, { gemini: usedPercent, argon: usedPercent, thirdParty: 100 });
+      const account: ServerProvider = {
+        ...read,
+        usageLimits: {
+          ...read.usageLimits!,
+          windows: read.usageLimits!.windows.map((window) => ({ ...window, observedAt: readAt })),
+        },
+      };
+      const context = {
+        settings: agSettings(),
+        providers: [account],
+        mcpSignInsNeeded: new Map(),
+        nowMs,
+        projectId,
+        recordedLimits: new Map([
+          [
+            agMain,
+            [
+              { resetAt: meterReset, refusedAt, modelScope: "gemini-default" },
+              { resetAt: meterReset, refusedAt, modelScope: "gemini-argon" },
+              { resetAt: meterReset, refusedAt, modelScope: "third-party" },
+            ],
+          ],
+        ]),
+      };
+      const roomFor = (model: string) =>
+        AccountRouting.modelWithRoom(account, { ...context, model });
+
+      assert.deepEqual(
+        [roomFor("gemini-4-neon"), roomFor("gemini-4-argon"), roomFor("claude-opus-5-5")],
+        room ? ["gemini-4-neon", "gemini-4-argon", null] : [null, null, null],
+      );
+      assert.equal(
+        AccountRouting.recoveryRoomAt({
+          ...context,
+          selection: { instanceId: agMain, model: "gemini-4-neon" },
+          stopped: { instanceId: agMain, model: "gemini-4-neon" },
+        }),
+        room ? nowMs : Infinity,
+      );
     });
 
     it("gates account switching on known per-model room rather than only a driver allow-list", () => {

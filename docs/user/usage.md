@@ -163,6 +163,15 @@ it resets first; API credit comes first when its billing cycle ends sooner. Ties
 plan reset times favor the plan. Banked resets and extra usage come after both. The account must
 support the requested model and be enabled for the project. This also applies to scheduled work.
 
+This order chooses the account for Auto and for switching accounts at usage limits. When a new
+turn or delegated task names a plan account without Auto, expiry order never moves it to another
+account or changes its model or options. One that names a pay-per-use account still moves to
+plan capacity when a plan comes first in this order, and keeps its model and options. With
+**Switch accounts at usage limits** off, a thread on a plan account you picked waits for that
+account's reset. A pay-per-use account that cannot take the work, because it is signed out,
+disabled, turned off for the project or barred from background work, does not change the order of
+your plan accounts.
+
 CodeShip stops a pay-per-use account once its estimated spend this cycle reaches the grant less
 a 10% safety margin, even while Anthropic still accepts calls, and routes nothing more to it
 until the next cycle. The account shows **Grant used: stopped by CodeShip**. Spend that cannot be

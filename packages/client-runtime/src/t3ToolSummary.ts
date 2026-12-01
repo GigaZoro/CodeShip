@@ -809,6 +809,17 @@ export function summarizeT3ToolCalls(
           );
       break;
     }
+    case "update-receipts": {
+      const count = selected.length;
+      label = done
+        ? tn(count, "Read update receipts {count} time", "Read update receipts {count} times")
+        : tn(
+            count,
+            "Tried to read update receipts {count} time",
+            "Tried to read update receipts {count} times",
+          );
+      break;
+    }
     case "environment-update": {
       const count = selected.length;
       label = done

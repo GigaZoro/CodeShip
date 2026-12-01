@@ -44,7 +44,8 @@ import {
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 const driver = (value: string) => ProviderDriverKind.make(value);
-// Shell stubs use POSIX paths; Windows temp paths cannot split on colon.
+// Shell stubs and extensionless command links are POSIX layouts: Windows temp paths cannot split
+// on colon, and Windows command lookup only finds names with a PATHEXT extension.
 const windowsHost = HostProcess.Platform.defaultValue() === "win32";
 const makeTempDir = (name: string) =>
   SecureRandom.SecureRandom.pipe(
@@ -819,7 +820,7 @@ it.layer(
     ),
   );
 
-  it.effect.skipIf(!symlinksSupported)(
+  it.effect.skipIf(!symlinksSupported || windowsHost)(
     "pins npm updates to the global prefix that owns the package and the provider's PATH",
     () =>
       Effect.gen(function* () {
@@ -1490,7 +1491,7 @@ it.layer(
     }),
   );
 
-  it.effect.skipIf(!symlinksSupported)(
+  it.effect.skipIf(!symlinksSupported || windowsHost)(
     "switches to pnpm updates when the real path lives in pnpm's global store",
     () =>
       Effect.gen(function* () {
@@ -2017,7 +2018,7 @@ it.layer(
       }),
   );
 
-  it.effect.skipIf(!symlinksSupported)(
+  it.effect.skipIf(!symlinksSupported || windowsHost)(
     "prefers npm ownership over the Node keg the package lives under",
     () =>
       Effect.gen(function* () {
@@ -2808,36 +2809,41 @@ it.layer(
     { skip: !symlinksSupported || windowsHost },
   );
 
-  it.effect.skipIf(!symlinksSupported)("updates Yarn global installs with yarn", () =>
-    Effect.gen(function* () {
-      const tempDir = yield* makeTempDir("t3-yarn-capabilities");
-      const link = linkIntoPackage(tempDir, "package-tool", [
-        ".config",
-        "yarn",
-        "global",
-        "node_modules",
-        "@example",
-        "package-tool",
-      ]);
+  it.effect.skipIf(!symlinksSupported || windowsHost)(
+    "updates Yarn global installs with yarn",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* makeTempDir("t3-yarn-capabilities");
+        const link = linkIntoPackage(tempDir, "package-tool", [
+          ".config",
+          "yarn",
+          "global",
+          "node_modules",
+          "@example",
+          "package-tool",
+        ]);
 
-      const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(packageToolUpdate, {
-        binaryPath: link,
-        env: { PATH: "" },
-      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
+        const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
+          packageToolUpdate,
+          {
+            binaryPath: link,
+            env: { PATH: "" },
+          },
+        ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
 
-      expect(capabilities.update).toMatchObject({
-        command: "yarn global add @example/package-tool@latest",
-        lockKey: "yarn-global",
-      });
-      expect(makeTargetedProviderUpdateAction(capabilities, "2.0.0")?.args).toEqual([
-        "global",
-        "add",
-        "@example/package-tool@2.0.0",
-      ]);
-    }),
+        expect(capabilities.update).toMatchObject({
+          command: "yarn global add @example/package-tool@latest",
+          lockKey: "yarn-global",
+        });
+        expect(makeTargetedProviderUpdateAction(capabilities, "2.0.0")?.args).toEqual([
+          "global",
+          "add",
+          "@example/package-tool@2.0.0",
+        ]);
+      }),
   );
 
-  it.effect.skipIf(!symlinksSupported)(
+  it.effect.skipIf(!symlinksSupported || windowsHost)(
     "updates Volta installs only when Volta has the package",
     () =>
       Effect.gen(function* () {
