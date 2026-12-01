@@ -232,6 +232,8 @@ const EXEMPT: Readonly<Record<string, string>> = {
     "covered by the Claude replay parser tests",
   "../apps/server/scripts/record-muse-msp-replay-fixture.ts": "uses the shared replay parser",
   "../apps/server/scripts/record-pi-rpc-replay-fixture.ts": "uses the shared replay parser",
+  "../apps/server/integration/upgradeChaos/fakeProviderAgent.ts":
+    "a test fixture the chaos harness starts with a fixed command line",
   "../apps/desktop/scripts/build-browser-secret.mjs":
     "uses parseCommandLine before invoking the compiler",
   "../apps/server/scripts/verify-background-live.ts":
