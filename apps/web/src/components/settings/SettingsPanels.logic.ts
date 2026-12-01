@@ -393,6 +393,7 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/general", msg("Time format"), ["timestampFormat"]),
   restorable("/settings/general", msg("Thread notifications"), [
     "notificationMode",
+    "notificationSounds",
     "inAppNotificationsEnabled",
   ]),
   restorable("/settings/general", msg("Project grouping"), ["sidebarProjectGroupingMode"]),

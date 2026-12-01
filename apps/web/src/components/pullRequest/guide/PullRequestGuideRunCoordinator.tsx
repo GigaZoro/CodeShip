@@ -11,7 +11,7 @@ import { observedPullRequestTitle, pullRequestEnvironment } from "~/state/pullRe
 import {
   hasDesktopNotifications,
   hasNotificationSound,
-  playNotificationSound,
+  playNotificationEvent,
 } from "~/threadNotifications";
 
 import { toastManager } from "../../ui/toast";
@@ -111,11 +111,14 @@ function watchGuideRun(
         },
       });
     };
-    const mode = getClientSettings().notificationMode;
+    const { notificationMode: mode, notificationSounds } = getClientSettings();
     if (hasNotificationSound(mode)) {
-      void playNotificationSound(failure === null ? "completion" : "input", () =>
-        hasNotificationSound(getClientSettings().notificationMode),
-      );
+      playNotificationEvent({
+        event: failure === null ? "done" : "failed",
+        sounds: notificationSounds,
+        threadIsFocused: false,
+        shouldPlay: () => hasNotificationSound(getClientSettings().notificationMode),
+      });
     }
     if (looking) {
       const toastId = toastManager.add({

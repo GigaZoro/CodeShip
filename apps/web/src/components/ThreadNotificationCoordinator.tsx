@@ -50,7 +50,8 @@ import { environmentThreadShells } from "../state/threads";
 import {
   hasDesktopNotifications,
   hasNotificationSound,
-  playNotificationSound,
+  notificationSoundEvent,
+  playNotificationEvent,
   setNotificationBadge,
   threadNotificationTag,
   unlockNotificationAudio,
@@ -222,7 +223,11 @@ export function startThreadNotifications(
         .has(threadKey({ environmentId, threadId: thread.id }))
     )
       return;
-    const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
+    const {
+      notificationMode: mode,
+      notificationSounds,
+      inAppNotificationsEnabled,
+    } = getClientSettings();
     const active = activeThread();
     const title = t(
       kind === "completion"
@@ -244,16 +249,22 @@ export function startThreadNotifications(
         : null;
     const incidentView = incident === null ? null : presentIncident(incident);
     if (hasNotificationSound(mode)) {
-      void playNotificationSound(
-        kind,
-        () =>
+      playNotificationEvent({
+        event: notificationSoundEvent(kind, status),
+        sounds: notificationSounds,
+        threadIsFocused:
+          document.visibilityState === "visible" &&
+          document.hasFocus() &&
+          active.environmentId === environmentId &&
+          active.threadId === thread.id,
+        shouldPlay: () =>
           hasNotificationSound(getClientSettings().notificationMode) &&
           shouldNotifyThread(
             true,
             watched.get(environmentId)?.previous.get(thread.id)?.thread.notificationLevel,
             kind,
           ),
-      );
+      });
     }
     if (
       shouldNotifyThread(inAppNotificationsEnabled, level, kind) &&

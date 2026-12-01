@@ -2,6 +2,7 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { msg } from "~/i18n";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 
+import { createNotificationSoundGate, type NotificationSoundEvent } from "./notificationSoundGate";
 import completionUrl from "./assets/notification-completion.mp3";
 import inputUrl from "./assets/notification-input.mp3";
 
@@ -113,9 +114,10 @@ export function unlockNotificationAudio() {
   }
 }
 
-export async function playNotificationSound(
+async function playBuffer(
   kind: "completion" | "input",
   shouldPlay: () => boolean,
+  options?: { readonly volume: number; readonly coalesce: boolean },
 ) {
   if (!audioContext || audioContext.state !== "running") return;
   const context = audioContext;
@@ -124,13 +126,98 @@ export async function playNotificationSound(
     const decoded = await loadNotificationBuffer(context, url);
     if (!shouldPlay() || context.state !== "running") return;
     // Coalesce same-sound bursts after decode to avoid clipping; input and completion alerts keep separate slots.
-    if (context.currentTime < (playingUntil.get(url) ?? 0)) return;
+    const coalesce = options?.coalesce ?? true;
+    if (coalesce && context.currentTime < (playingUntil.get(url) ?? 0)) return;
     const source = context.createBufferSource();
     source.buffer = decoded;
-    source.connect(context.destination);
+    if (options) {
+      const gain = context.createGain();
+      gain.gain.value = options.volume;
+      source.connect(gain).connect(context.destination);
+    } else {
+      source.connect(context.destination);
+    }
     source.start();
-    playingUntil.set(url, context.currentTime + decoded.duration);
+    if (coalesce) playingUntil.set(url, context.currentTime + decoded.duration);
   } catch {
     // A failed load is retried on the next alert.
   }
+}
+
+export function playNotificationSound(kind: "completion" | "input", shouldPlay: () => boolean) {
+  return playBuffer(kind, shouldPlay);
+}
+
+const FAILED_NOTES_HZ = [520, 390] as const;
+const FAILED_NOTE_SECONDS = 0.12;
+const FAILED_NOTE_FADE_SECONDS = 0.02;
+
+/** Two short descending notes, synthesised so the failed alert needs no licensed asset. */
+function playFailedTone(volume: number) {
+  if (!audioContext || audioContext.state !== "running") return;
+  const context = audioContext;
+  const start = context.currentTime;
+  FAILED_NOTES_HZ.forEach((frequency, index) => {
+    const noteStart = start + index * FAILED_NOTE_SECONDS;
+    const noteEnd = noteStart + FAILED_NOTE_SECONDS;
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.type = "triangle";
+    oscillator.frequency.value = frequency;
+    gain.gain.setValueAtTime(0, noteStart);
+    gain.gain.linearRampToValueAtTime(volume, noteStart + FAILED_NOTE_FADE_SECONDS);
+    gain.gain.setValueAtTime(volume, noteEnd - FAILED_NOTE_FADE_SECONDS);
+    gain.gain.linearRampToValueAtTime(0, noteEnd);
+    oscillator.connect(gain).connect(context.destination);
+    oscillator.start(noteStart);
+    oscillator.stop(noteEnd);
+  });
+}
+
+/** Plays one event's sound at a volume, with no gate or enabled check; the settings preview uses it. */
+export function previewNotificationSound(event: NotificationSoundEvent, volume: number) {
+  unlockNotificationAudio();
+  if (event === "failed") playFailedTone(volume);
+  else
+    void playBuffer(event === "done" ? "completion" : "input", () => true, {
+      volume,
+      coalesce: false,
+    });
+}
+
+type NotificationSounds = ClientSettings["notificationSounds"];
+
+/** A failure or a thread that needs input maps to the input sound today; only completion differs. */
+export function notificationSoundEvent(
+  kind: "completion" | "input",
+  status: string | undefined,
+): NotificationSoundEvent {
+  if (kind === "completion") return "done";
+  return status === "failed" ? "failed" : "needsYou";
+}
+
+const soundGate = createNotificationSoundGate();
+
+export function playNotificationEvent(options: {
+  readonly event: NotificationSoundEvent;
+  readonly sounds: NotificationSounds;
+  /** The window is visible and focused on the thread this event belongs to. */
+  readonly threadIsFocused: boolean;
+  readonly shouldPlay: () => boolean;
+}) {
+  const { event, sounds, threadIsFocused, shouldPlay } = options;
+  if (!sounds.perEvent) {
+    void playNotificationSound(event === "done" ? "completion" : "input", shouldPlay);
+    return;
+  }
+  const { enabled, volume } = sounds[event];
+  if (!enabled || !soundGate.shouldPlay({ event, now: Date.now(), threadIsFocused })) return;
+  if (event === "failed") {
+    if (shouldPlay()) playFailedTone(volume);
+    return;
+  }
+  void playBuffer(event === "done" ? "completion" : "input", shouldPlay, {
+    volume,
+    coalesce: false,
+  });
 }

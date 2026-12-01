@@ -476,9 +476,43 @@ export const VoiceTranscriptionDestination = Schema.Union([
 ]);
 export type VoiceTranscriptionDestination = typeof VoiceTranscriptionDestination.Type;
 
+const NOTIFICATION_SOUND_DEFAULT_VOLUME = 0.8;
+const NotificationSoundEventSettings = Schema.Struct({
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  volume: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 })).pipe(
+    Schema.withDecodingDefault(Effect.succeed(NOTIFICATION_SOUND_DEFAULT_VOLUME)),
+  ),
+});
+const defaultNotificationSoundEvent = () =>
+  Effect.succeed({ enabled: true, volume: NOTIFICATION_SOUND_DEFAULT_VOLUME });
+/** `perEvent` off keeps the original two sounds; on, each event has its own sound, switch and volume. */
+export const NotificationSounds = Schema.Struct({
+  perEvent: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  done: NotificationSoundEventSettings.pipe(
+    Schema.withDecodingDefault(defaultNotificationSoundEvent()),
+  ),
+  needsYou: NotificationSoundEventSettings.pipe(
+    Schema.withDecodingDefault(defaultNotificationSoundEvent()),
+  ),
+  failed: NotificationSoundEventSettings.pipe(
+    Schema.withDecodingDefault(defaultNotificationSoundEvent()),
+  ),
+});
+export type NotificationSounds = typeof NotificationSounds.Type;
+
 export const ClientSettingsSchema = Schema.Struct({
   notificationMode: NotificationMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("off" as const)),
+  ),
+  notificationSounds: NotificationSounds.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed({
+        perEvent: false,
+        done: { enabled: true, volume: NOTIFICATION_SOUND_DEFAULT_VOLUME },
+        needsYou: { enabled: true, volume: NOTIFICATION_SOUND_DEFAULT_VOLUME },
+        failed: { enabled: true, volume: NOTIFICATION_SOUND_DEFAULT_VOLUME },
+      }),
+    ),
   ),
   inAppNotificationsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   diffColorScheme: DiffColorScheme.pipe(
@@ -2639,6 +2673,7 @@ export function requiredScopesForProjectMutation(
 
 export const ClientSettingsPatch = Schema.Struct({
   notificationMode: Schema.optionalKey(NotificationMode),
+  notificationSounds: Schema.optionalKey(NotificationSounds),
   inAppNotificationsEnabled: Schema.optionalKey(Schema.Boolean),
   diffColorScheme: Schema.optionalKey(DiffColorScheme),
   chatWidth: Schema.optionalKey(ChatWidth),
