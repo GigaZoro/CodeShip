@@ -122,11 +122,13 @@ export const THEME_DIFF_TOOL_ROLES = [
   "diffRemovedSurface",
   "diffHunkSurface",
 ] as const;
-/** The share of its colour a derived row surface takes in each appearance. */
-export const DIFF_SURFACE_MIX = { light: 0.16, dark: 0.24 } as const;
-/** The share of its colour the changed-word emphasis takes. */
+/** The share of its colour a derived added or removed row paints; the diff stylesheet paints the tint as is. */
+export const DIFF_SURFACE_MIX = 0.06;
+/** The share of its colour the changed-word emphasis paints. */
 export const DIFF_EMPHASIS_MIX = 0.2;
 export const HUNK_SURFACE_MIX = 0.03;
+/** The share of the code text colour a derived hunk header text takes. */
+export const HUNK_TEXT_MIX = 0.7;
 export type ThemeDiffToolRole = (typeof THEME_DIFF_TOOL_ROLES)[number];
 /** Optional per-appearance colours for diffs and tool cards; absent roles are derived from the palette. */
 export type ThemeDiffToolRoles = Readonly<Partial<Record<ThemeDiffToolRole, string>>>;

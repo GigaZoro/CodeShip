@@ -14635,6 +14635,8 @@ const catalog: MessageCatalog = {
   "Diff added background": "Тло доданого в різниці",
   "Diff removed background": "Тло видаленого в різниці",
   "Diff hunk header background": "Тло заголовка фрагмента різниці",
+  "Code background": "Тло коду",
+  "Code text": "Текст коду",
   "Diff added changed words": "Різниця: змінені слова в доданому",
   "Diff removed changed words": "Різниця: змінені слова у видаленому",
   "Enter a valid colour such as #1a2b3c.": "Введіть дійсний колір, наприклад #1a2b3c.",

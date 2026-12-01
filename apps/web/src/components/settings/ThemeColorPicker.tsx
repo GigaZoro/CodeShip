@@ -41,6 +41,8 @@ export function getThemeContrastRoleLabel(
 export function getThemeRoleLabel(role: ThemeColorRole): string {
   const labels: Partial<Record<ThemeColorRole, string>> = {
     canvas: t("Background"),
+    codeBackground: t("Code background"),
+    codeForeground: t("Code text"),
     toolbar: t("Toolbar background"),
     toolbarForeground: t("Toolbar text"),
     toolbarBorder: t("Toolbar border"),

@@ -7,6 +7,7 @@ import { BUILT_IN_THEMES } from "@t3tools/shared/themePalettes";
 import { CONTEXT_CHIP_ACCENTS, contextChipColorVariable } from "./lib/contextChipAccents";
 
 import {
+  applyThemeColorPreview,
   applyThemePalette,
   CALM_STATUS_VARIABLES,
   CALM_DONE_UNREAD_VARIABLE,
@@ -178,7 +179,7 @@ describe("theme files", () => {
     ).toBe(false);
   });
 
-  it("gives a theme without diff and tool roles the same variables as one that sets them", () => {
+  it("emits no row surface variables for a theme that leaves them derived", () => {
     const colors = getStandardThemeColors("light");
     const derived = diffToolVariables(colors, undefined, "light");
     const explicit = diffToolVariables(
@@ -201,7 +202,7 @@ describe("theme files", () => {
     expect(Object.keys(derived).filter((name) => name.endsWith("-surface"))).toEqual([]);
     expect(derived).toMatchInlineSnapshot(`
       {
-        "--diff-role-added": "#007454",
+        "--diff-role-added": "#047857",
         "--diff-role-hunk": "#68686a",
         "--diff-role-removed": "#b91c1c",
         "--tool-role-error": "oklch(0.509494 0.208583 28.513)",
@@ -1117,6 +1118,29 @@ describe("Paper & Graphite", () => {
     } finally {
       vi.unstubAllGlobals();
       invalidateCustomThemes();
+    }
+  });
+
+  it("clears a stale diff row surface when the next palette leaves it derived", () => {
+    const values = new Map<string, string>();
+    vi.stubGlobal("document", {
+      documentElement: {
+        dataset: {},
+        classList: { toggle: () => {} },
+        style: {
+          setProperty: (name: string, value: string) => values.set(name, value),
+          removeProperty: (name: string) => values.delete(name),
+        },
+      },
+    });
+    try {
+      const colors = getStandardThemeColors("light");
+      applyThemeColorPreview(colors, "light", { diffAddedSurface: "#e6ffe6" });
+      expect(values.get("--diff-role-added-surface")).toBe("#e6ffe6");
+      applyThemeColorPreview(colors, "light", undefined);
+      expect(values.has("--diff-role-added-surface")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

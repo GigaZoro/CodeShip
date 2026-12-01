@@ -143,7 +143,6 @@ export function diffToolContrastFailures(
   appearance: ThemeAppearance,
 ): ReadonlyArray<DiffToolContrastFailure> {
   const resolved = resolveDiffToolRoles(colors, roles, appearance);
-  const surfaceMix = DIFF_SURFACE_MIX[appearance];
   const failures: DiffToolContrastFailure[] = [];
   const check = (
     foreground: DiffToolContrastFailure["foreground"],
@@ -172,7 +171,7 @@ export function diffToolContrastFailures(
       const roleColor = resolved[role].color;
       const surfaceColor = resolved[surface].explicit
         ? resolved[surface].color
-        : mixThemeColors(under, roleColor, surfaceMix);
+        : mixThemeColors(under, roleColor, DIFF_SURFACE_MIX);
       const emphasis = mixThemeColors(under, roleColor, DIFF_EMPHASIS_MIX);
       check("codeForeground", colors.codeForeground, surface, surfaceColor, base, TEXT_CONTRAST);
       check(role, roleColor, surface, surfaceColor, base, UI_CONTRAST);

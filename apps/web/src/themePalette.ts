@@ -22,6 +22,7 @@ import {
   THEME_COLOR_ROLES,
   DIFF_SURFACE_MIX,
   HUNK_SURFACE_MIX,
+  HUNK_TEXT_MIX,
   THEME_DIFF_TOOL_ROLES,
   type ThemeAppearance,
   type ThemeColorRole,
@@ -937,6 +938,7 @@ const DIFF_TOOL_BASE_COLORS = {
 } as const;
 
 const DIFF_TOOL_TEXT_CONTRAST = 4.5;
+const DIFF_ROW_CONTRAST = 3;
 
 /** The hex colour of `amount` of `overlay` mixed into `base`, as the diff stylesheets' colour-mix does. */
 export function mixThemeColors(base: string, overlay: string, amount: number): string {
@@ -969,8 +971,16 @@ export function resolveDiffToolRoles(
     return value !== undefined && isThemeColor(value) ? value : undefined;
   };
   const resolved = {} as Record<ThemeDiffToolRole, ResolvedDiffToolRole>;
-  const solved = (base: string, surfaces: ReadonlyArray<ThemeRgbColor>) =>
-    readableThemeColorOn(base, surfaces.map(themeRgbToHexColor), DIFF_TOOL_TEXT_CONTRAST);
+  const hex = (surfaces: ReadonlyArray<ThemeRgbColor>) => surfaces.map(themeRgbToHexColor);
+  const solved = (
+    base: string,
+    surfaces: ReadonlyArray<ThemeRgbColor>,
+    tints: ReadonlyArray<ThemeRgbColor> = [],
+    tintContrast = DIFF_TOOL_TEXT_CONTRAST,
+  ) => {
+    const readable = readableThemeColorOn(base, hex(surfaces), DIFF_TOOL_TEXT_CONTRAST);
+    return tints.length === 0 ? readable : readableThemeColorOn(readable, hex(tints), tintContrast);
+  };
   const set = (role: ThemeDiffToolRole, derive: () => string, under: ThemeRgbColor) => {
     const given = explicit(role);
     const css = given ?? derive();
@@ -983,27 +993,29 @@ export function resolveDiffToolRoles(
 
   const base = DIFF_TOOL_BASE_COLORS[appearance];
   const hunkSurface = mixThemeRgbColors(code, codeForeground, HUNK_SURFACE_MIX);
-  const diffMix = DIFF_SURFACE_MIX[appearance];
-  const diffSurfaces = (role: "diffAdded" | "diffRemoved") => {
+  const diffMix = DIFF_SURFACE_MIX;
+  const rowTints = (role: "diffAdded" | "diffRemoved") => {
     const color = parseThemeRgbColor(base[role], code);
-    return [
-      canvas,
-      code,
-      mixThemeRgbColors(code, color, diffMix),
-      mixThemeRgbColors(canvas, color, diffMix),
-    ];
+    return [mixThemeRgbColors(code, color, diffMix), mixThemeRgbColors(canvas, color, diffMix)];
   };
-  set("diffAdded", () => solved(base.diffAdded, diffSurfaces("diffAdded")), code);
-  set("diffRemoved", () => solved(base.diffRemoved, diffSurfaces("diffRemoved")), code);
+  set(
+    "diffAdded",
+    () => solved(base.diffAdded, [canvas, code], rowTints("diffAdded"), DIFF_ROW_CONTRAST),
+    code,
+  );
+  set(
+    "diffRemoved",
+    () => solved(base.diffRemoved, [canvas, code], rowTints("diffRemoved"), DIFF_ROW_CONTRAST),
+    code,
+  );
   set(
     "diffHunk",
     () =>
-      solved(themeRgbToHexColor(mixThemeRgbColors(code, codeForeground, 0.7)), [
-        code,
-        canvas,
-        hunkSurface,
-        mixThemeRgbColors(canvas, codeForeground, HUNK_SURFACE_MIX),
-      ]),
+      solved(
+        themeRgbToHexColor(mixThemeRgbColors(code, codeForeground, HUNK_TEXT_MIX)),
+        [code, canvas],
+        [hunkSurface, mixThemeRgbColors(canvas, codeForeground, HUNK_SURFACE_MIX)],
+      ),
     code,
   );
   set("toolRunning", () => solved(base.toolRunning, [canvas]), canvas);

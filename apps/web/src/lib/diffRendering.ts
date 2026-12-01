@@ -2,7 +2,12 @@ import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
 import { t } from "~/i18n";
 import { parseDiffFromFile } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
-import { DIFF_SURFACE_MIX, HUNK_SURFACE_MIX } from "@t3tools/shared/themePalettes";
+import {
+  DIFF_EMPHASIS_MIX,
+  DIFF_SURFACE_MIX,
+  HUNK_SURFACE_MIX,
+  HUNK_TEXT_MIX,
+} from "@t3tools/shared/themePalettes";
 import { READABLE_LIGHT_THEME_NAME } from "./readableSyntaxTheme";
 
 // Light mode uses a darker pierre-light so syntax stays readable on every code surface.
@@ -267,14 +272,25 @@ export function buildFileDiffContentVersion(fileDiff: FileDiffMetadata): number 
 }
 
 const percent = (share: number) => Math.round(share * 100);
+const mixedFrom = (base: string, overlay: string, share: number) =>
+  `color-mix(in srgb, var(${base}) ${percent(1 - share)}%, var(${overlay}))`;
 
-/** A row tint mixed from the code background in force where it paints; a theme's explicit surface wins over it. */
-export const diffSurfaceFallback = (variable: "--diff-addition" | "--diff-deletion") =>
-  `light-dark(color-mix(in srgb, var(--code-background) ${percent(1 - DIFF_SURFACE_MIX.light)}%, var(${variable})), color-mix(in srgb, var(--code-background) ${percent(1 - DIFF_SURFACE_MIX.dark)}%, var(${variable})))`;
+/** A row tint from the code background in force where it paints; a theme's explicit surface wins over it. */
+const diffSurfaceFallback = (variable: "--diff-addition" | "--diff-deletion") =>
+  mixedFrom("--code-background", variable, DIFF_SURFACE_MIX);
+const diffEmphasis = (variable: "--diff-addition" | "--diff-deletion") =>
+  mixedFrom("--code-background", variable, DIFF_EMPHASIS_MIX);
 
-export const HUNK_SURFACE_FALLBACK = `color-mix(in srgb, var(--code-background) ${percent(1 - HUNK_SURFACE_MIX)}%, var(--code-foreground))`;
-export const HUNK_TEXT_FALLBACK =
-  "color-mix(in srgb, var(--code-foreground) 50%, var(--code-background))";
+export const HUNK_SURFACE_FALLBACK = mixedFrom(
+  "--code-background",
+  "--code-foreground",
+  HUNK_SURFACE_MIX,
+);
+export const HUNK_TEXT_FALLBACK = mixedFrom(
+  "--code-background",
+  "--code-foreground",
+  HUNK_TEXT_MIX,
+);
 
 export const DIFF_SURFACE_THEME_UNSAFE_CSS = `
 [data-diffs-header],
@@ -307,27 +323,27 @@ export const DIFF_SURFACE_THEME_UNSAFE_CSS = `
     color-mix(in srgb, var(--code-background) 35%, var(--diff-addition)),
     color-mix(in srgb, var(--code-background) 60%, var(--diff-addition))
   );
-  --diffs-bg-addition-hover-override: color-mix(in srgb, var(--code-background) 85%, var(--diff-addition));
-  --diffs-bg-addition-emphasis-override: color-mix(
-    in srgb,
-    var(--code-background) 80%,
-    var(--diff-addition)
-  );
+  --diffs-bg-addition-emphasis-override: ${diffEmphasis("--diff-addition")};
 
   --diffs-bg-deletion-override: var(--diff-role-removed-surface, ${diffSurfaceFallback("--diff-deletion")});
   --diffs-bg-deletion-number-override: light-dark(
     color-mix(in srgb, var(--code-background) 35%, var(--diff-deletion)),
     color-mix(in srgb, var(--code-background) 60%, var(--diff-deletion))
   );
-  --diffs-bg-deletion-hover-override: color-mix(in srgb, var(--code-background) 85%, var(--diff-deletion));
-  --diffs-bg-deletion-emphasis-override: color-mix(
-    in srgb,
-    var(--code-background) 80%,
-    var(--diff-deletion)
-  );
+  --diffs-bg-deletion-emphasis-override: ${diffEmphasis("--diff-deletion")};
 
   background-color: var(--diffs-bg) !important;
   color: var(--code-foreground) !important;
+}
+
+/* The library mixes a row's background override into the code background again (88%/80%).
+   Added and removed rows paint their override as is, so the theme's colour is what shows. */
+:is([data-line-type="change-addition"], [data-line-type="change-deletion"]):is(
+    [data-line],
+    [data-no-newline]
+  ) {
+  --mix-light: 0%;
+  --mix-dark: 0%;
 }
 
 /* The library's change-icon colors are tuned for dark canvases; light mode takes the app's darker tokens. */
