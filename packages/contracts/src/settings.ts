@@ -1219,7 +1219,7 @@ export type UsageLimitSourceConfig = typeof UsageLimitSourceConfig.Type;
 /** ThreadPage, which agents keep each machine's pending list in. */
 export const ThreadPageSettings = Schema.Struct({
   /** A ThreadPage Integration API token for the Machine inbox list and scheduled-task checks. */
-  apiToken: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed("")), secretSetting),
+  apiToken: SettingsSecretValue.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
 });
 export type ThreadPageSettings = typeof ThreadPageSettings.Type;
 export const TextGeneratorKind = Schema.Literals(["openaiCompatible", "anthropic"]);
@@ -2375,7 +2375,9 @@ export const ServerSettingsPatch = Schema.Struct({
   simlockDeviceHosts: Schema.optionalKey(SimlockDeviceHostConfigs),
   simlockDeviceHostsEnabled: Schema.optionalKey(Schema.Boolean),
   /** A redaction marker keeps the saved token; an empty token removes it. */
-  threadPage: Schema.optionalKey(Schema.Struct({ apiToken: Schema.optionalKey(TrimmedString) })),
+  threadPage: Schema.optionalKey(
+    Schema.Struct({ apiToken: Schema.optionalKey(SettingsSecretValue) }),
+  ),
   sidebarAutoSettleAfterDays: Schema.optionalKey(Schema.NullOr(SidebarAutoSettleAfterDays)),
   stalledThreadAfterMinutes: Schema.optionalKey(Schema.NullOr(StalledThreadAfterMinutes)),
   compactIdleThreads: Schema.optionalKey(LegacyCompactIdleThreads),

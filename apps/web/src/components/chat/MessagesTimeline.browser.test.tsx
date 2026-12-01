@@ -1276,6 +1276,7 @@ describe("MessagesTimeline messages", () => {
           : {
               turnItemSource: {
                 detail: () => source.detail(),
+                withholdsFileDiffs: false,
                 commandOutput: () => source.commandOutput(),
               },
             })}

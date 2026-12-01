@@ -445,6 +445,11 @@ describe("orchestration V2 wire projection", () => {
     });
     expect(failed).toMatchObject({ diffStr: "String to replace not found" });
     expect(failed).not.toHaveProperty("newStr");
+    expect(failed).not.toHaveProperty("diffPreviewRows");
+    expect(projectTurnItemForWire(item)).not.toHaveProperty("diffPreviewRows");
+    expect(
+      projectTurnItemForWire({ ...item, diffStr: "@@ -1 +1 @@\n-old code\n+new code\n" }),
+    ).toMatchObject({ diffPreviewRows: 3 });
   });
 
   it("retains only result identities and failure metadata in live tool events", () => {

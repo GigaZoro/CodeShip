@@ -2720,6 +2720,7 @@ const catalog: MessageCatalog = {
   "Added {name}": "Додано {name}",
   "Added {name} to this app": "{name} додано до застосунку",
   "added a label": "додано мітку",
+  "Added line:": "Додано рядок:",
   "added the {label} label": "додано мітку «{label}»",
   "Added to {file}. Open a new terminal to use {command}.":
     "Додано до {file}. Відкрийте новий термінал, щоб користуватися {command}.",
@@ -5841,6 +5842,8 @@ const catalog: MessageCatalog = {
   "Could not read the Office viewer response.":
     "Не вдалося прочитати відповідь засобу перегляду Office.",
   "Could not read the snapshot.": "Не вдалося прочитати знімок.",
+  "Could not read the ThreadPage token from its secret provider. Check it in Settings.":
+    "Не вдалося прочитати токен ThreadPage з провайдера секретів. Перевірте його в налаштуваннях.",
   "Could not read the workflow files": "Не вдалося прочитати файли робочих процесів",
   "Could not read this file.": "Не вдалося прочитати цей файл.",
   "Could not read this thread through {via}": "Не вдалося прочитати цей чат через {via}",
@@ -6182,6 +6185,7 @@ const catalog: MessageCatalog = {
     "Не вдалося отримати список мікрофонів. Системний мікрофон за замовчуванням усе одно працює.",
   "Couldn't load {name} models": "Не вдалося завантажити моделі {name}",
   "Couldn't load artifacts from {labels}.": "Не вдалося завантажити артефакти з {labels}.",
+  "Couldn't load diff: {error}": "Не вдалося завантажити зміни: {error}",
   "Couldn't load issues": "Не вдалося завантажити задачі",
   "Couldn't load labels": "Не вдалося завантажити мітки",
   "Couldn't load output: {error}": "Не вдалося завантажити вивід: {error}",
@@ -13299,6 +13303,7 @@ const catalog: MessageCatalog = {
   "removed a label": "вилучено мітку",
   "removed code, showing {shown} of {total} diff lines":
     "видалений код, показано {shown} із {total} рядків змін",
+  "Removed line:": "Видалено рядок:",
   "Removed profile": "Профіль видалено",
   "Removed queued message": "Повідомлення прибрано з черги",
   "removed the {label} label": "вилучено мітку «{label}»",
@@ -17032,6 +17037,7 @@ const catalog: MessageCatalog = {
   "The ThreadPage token sees no Machine inbox folder.":
     "Токен ThreadPage не бачить папки Machine inbox.",
   "The title could not be saved": "Не вдалося зберегти назву",
+  "The token is read from {source}.": "Токен читається з {source}.",
   "The tracker refused it.": "Система відстеження задач відхилила запит.",
   "The unsent message could not be restored.": "Не вдалося відновити ненадіслане повідомлення.",
   "The update download failed. Try Download update again.":

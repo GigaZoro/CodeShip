@@ -2617,9 +2617,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
   }
 
-  // Web browser tests run in the Chromium build CI installs for this Playwright, which no
-  // package install fetches. Already installed, this takes about two seconds.
-  if (vitestTests.some((file) => WEB_BROWSER_TEST.test(file))) {
+  // Web browser tests and the render budget run in the Chromium build CI installs for this
+  // Playwright, which no package install fetches. Already installed, this takes about two seconds.
+  if (vitestTests.some((file) => WEB_BROWSER_TEST.test(file)) || files.some(movesRenderBudget)) {
     const chromium = yield* vp([
       "exec",
       "node",
@@ -2630,7 +2630,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ]);
     if (!chromium.ok) {
       return yield* Effect.fail(
-        `check:changed could not install Chromium for the browser tests:\n${chromium.output}`,
+        `check:changed could not install Chromium for the browser tests and render budget:\n${chromium.output}`,
       );
     }
   }

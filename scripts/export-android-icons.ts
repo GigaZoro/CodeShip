@@ -19,11 +19,11 @@ type IconVariant = "dev" | "nightly" | "prod";
 const ADAPTIVE_CANVAS = 432;
 const SPLASH_CANVAS = 1152;
 const NOTIFICATION_CANVAS = 96;
-const MARK_FRACTION = 0.48;
+export const MARK_FRACTION = 0.48;
 const NOTIFICATION_MARK_FRACTION = 2 / 3;
 const SVG_DENSITY = 300;
 const OUTPUT_DIRECTORY = "apps/mobile/assets";
-const BACKGROUND_COLORS = { dev: "#14243b", nightly: "#211b38", prod: "#090e19" } as const;
+export const BACKGROUND_COLORS = { dev: "#14243b", nightly: "#211b38", prod: "#090e19" } as const;
 
 export class AndroidIconRenderError extends Schema.TaggedError<AndroidIconRenderError>()(
   "AndroidIconRenderError",

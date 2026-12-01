@@ -1945,6 +1945,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             .providerInstances[instanceId]?.environment,
           [{ name: "API_TOKEN", value: secret, sensitive: true }],
         );
+        // A token typed before the setting took references gives way to one read from 1Password.
+        const threadPageToken = {
+          provider: SecretProviderId.make("personal"),
+          reference: "op://Agents/ThreadPage/credential",
+        };
+        const threadPageReferenced = yield* service.updateSettings({
+          threadPage: { apiToken: threadPageToken },
+        });
+        assert.deepEqual(threadPageReferenced.threadPage.apiToken, threadPageToken);
+        assert.isTrue(Option.isNone(yield* store.get("threadpage-YXBpVG9rZW4")));
+        assert.deepEqual(
+          ServerSettingsModule.redactServerSettingsForClient(threadPageReferenced, {
+            secretReferences: true,
+          }).threadPage,
+          { apiToken: threadPageToken },
+        );
         yield* service.updateSettings({
           providerInstances: {},
           sourceControlHosts: {
@@ -2180,6 +2196,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
               maxLeaseMinutes: 60,
             },
           ],
+          threadPage: { apiToken: usageReference },
           providerInstances: {
             [antigravity]: {
               driver: ProviderDriverKind.make("antigravity"),
@@ -2218,6 +2235,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         assert.equal(legacy.textGenerators[router]?.apiKey, SECRET_REDACTED);
         assert.equal(legacy.easDeviceHosts[0]?.accessToken, SECRET_REDACTED);
         assert.equal(legacy.simlockDeviceHosts[0]?.agentToken, SECRET_REDACTED);
+        assert.equal(legacy.threadPage.apiToken, SECRET_REDACTED);
         const configOf = (settings: ServerSettings, id: ProviderInstanceId) =>
           settings.providerInstances[id]?.config as Record<string, unknown> | undefined;
         assert.equal(configOf(legacy, antigravity)?.apiKey, SECRET_REDACTED);
@@ -2229,9 +2247,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           textGenerators: legacy.textGenerators,
           easDeviceHosts: legacy.easDeviceHosts,
           simlockDeviceHosts: legacy.simlockDeviceHosts,
+          threadPage: legacy.threadPage,
           providerInstances: legacy.providerInstances,
         });
         assert.deepEqual(echoed.sourceControlHosts.bitbucket?.accessToken, reference);
+        assert.deepEqual(echoed.threadPage.apiToken, usageReference);
         assert.deepEqual(echoed.sourceControlHosts.github?.tokens, {
           "github.com": gitHubReference,
           "ghe.acme.test": "ghp_ghe",
@@ -2493,6 +2513,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         "cloudSpeechCredentials.openrouter",
         "easDeviceHosts.[].accessToken",
         "simlockDeviceHosts.[].agentToken",
+        "threadPage.apiToken",
         "usageLimitSources.*.managementKey",
         "textGenerators.*.apiKey",
       ]);

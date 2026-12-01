@@ -1,5 +1,5 @@
 import type { SecretReference } from "@t3tools/contracts/secretReference";
-import type { ServerSettings } from "@t3tools/contracts/settings";
+import { type ServerSettings, ThreadPageSettings } from "@t3tools/contracts/settings";
 import {
   isSecretReference,
   secretReferencesInSettings,
@@ -124,6 +124,7 @@ export const invalidateSettingsSecrets = Effect.fn("SettingsSecrets.invalidate")
       | "easDeviceHosts"
       | "simlockDeviceHosts"
       | "cloudSpeechCredentials"
+      | "threadPage"
     >,
     E
   >,
@@ -137,6 +138,9 @@ export const invalidateSettingsSecrets = Effect.fn("SettingsSecrets.invalidate")
       ),
       ...collectDeviceHostSecretReferences(current),
       ...Object.values(current.cloudSpeechCredentials).filter(isSecretReference),
+      ...secretReferencesInSettings(ThreadPageSettings, current.threadPage).map(
+        ({ reference }) => reference,
+      ),
     ]),
     Effect.orElseSucceed(() => undefined),
   );

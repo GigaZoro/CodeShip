@@ -1,6 +1,6 @@
 import { t, msg } from "~/i18n";
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
-
+import { TRANSPORT_TRUNCATION_MARKER } from "@t3tools/shared/diffPreview";
 import { getRenderablePatch, resolveFileDiffPath } from "./diffRendering";
 
 type FileChange = Extract<OrchestrationV2TurnItem, { type: "file_change" }>;
@@ -91,9 +91,11 @@ function relativeHeaderPaths(patch: string | undefined, workspaceRoot: string | 
 }
 
 function recordedText(value: string | undefined) {
-  const suffix = "\n… output truncated for transport";
-  const truncated = value !== undefined && value.endsWith(suffix);
-  return { text: truncated ? value.slice(0, -suffix.length) : value, truncated };
+  const truncated = value !== undefined && value.endsWith(TRANSPORT_TRUNCATION_MARKER);
+  return {
+    text: truncated ? value.slice(0, -TRANSPORT_TRUNCATION_MARKER.length) : value,
+    truncated,
+  };
 }
 
 export function toolCallDiff(

@@ -278,6 +278,7 @@ export function useConnectLinkedEnvironment(
 export const linkedThreadItemSource = (
   target: Pick<LinkedThreadSurface, "viaEnvironmentId" | "environmentId">,
 ): TurnItemSource => ({
+  withholdsFileDiffs: false,
   detail: (input) =>
     peerLinkEnvironment.threadItem({
       environmentId: target.viaEnvironmentId,

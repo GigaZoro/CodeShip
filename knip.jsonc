@@ -78,6 +78,9 @@
         "scripts/update-test-shard-weights.ts",
         "scripts/verify-background-live.ts",
         "src/provider/testFixtures/*.mjs",
+        // The upgrade chaos harness starts these as processes and preloads.
+        "integration/upgradeChaos/fakeProviderAgent.ts",
+        "integration/upgradeChaos/nextVersion.ts",
         // graphqlgen reads its config.
         "graphql.config.ts",
       ],

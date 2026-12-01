@@ -58,6 +58,7 @@ import {
 } from "./MessagesTimeline.logic";
 import { cn } from "~/lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
+import { DiffStatLabel, hasNonZeroStat } from "./DiffStatLabel";
 import { FetchedToolOutput, V2ItemInspector } from "./V2ItemInspector";
 import { SubagentNotificationLink } from "./V2LifecycleRow";
 import {
@@ -407,6 +408,12 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       ? undefined
       : (workEntry.toolIcon ?? workEntry.toolSource?.icon);
   const isReasoning = workEntry.itemType === "reasoning";
+  const editItem = workEntry.projectedItem?.item;
+  const fileStat =
+    editItem?.type === "file_change"
+      ? { additions: editItem.additions ?? 0, deletions: editItem.deletions ?? 0 }
+      : null;
+  const editStat = fileStat && hasNonZeroStat(fileStat) ? fileStat : null;
   const questionHeading = workEntry.questionAnswer
     ? getQuestionTextPreview(workEntry.questionAnswer)
     : "";
@@ -518,9 +525,12 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         ? "text-secondary-label"
         : "text-foreground/80";
   const threadLabel = isReasoning ? null : threadReadLabel(previewText, workEntry, threadTarget, t);
-  const accessiblePreview = [threadLabel?.text ?? previewText, answerPreview]
+  const accessiblePreview = [
+    [threadLabel?.text ?? previewText, answerPreview].filter(Boolean).join(": "),
+    editStat ? t("{additions} additions, {deletions} deletions", editStat) : null,
+  ]
     .filter(Boolean)
-    .join(": ");
+    .join(", ");
   const accessibleDisplayText = showFailedIndicator
     ? t("{preview}, tool call failed", { preview: accessiblePreview })
     : accessiblePreview;
@@ -655,6 +665,14 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
           !showDestructiveRowStyle &&
           !toolIconAcceptsTint(entryToolIcon) ? (
             <XIcon aria-hidden className={cn("size-3 shrink-0", failedToolIconClassName)} />
+          ) : null}
+          {editStat ? (
+            <DiffStatLabel
+              layout="inline"
+              className="shrink-0 text-xs"
+              additions={editStat.additions}
+              deletions={editStat.deletions}
+            />
           ) : null}
           {canExpandProjectedItem ? (
             <span className="flex size-4 shrink-0 items-center justify-center" aria-hidden>

@@ -1,4 +1,5 @@
 import type { EnvironmentId } from "@t3tools/contracts";
+import type { SettingsSecretValue } from "@t3tools/contracts/settingsSecretValue";
 import { Link } from "@tanstack/react-router";
 import { ExternalLinkIcon } from "lucide-react";
 import { useState } from "react";
@@ -9,7 +10,7 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button, InlineButton } from "../ui/button";
 import { Label } from "../ui/label";
-import { SecretInput } from "./SecretInput";
+import { SecretSourceInput, useSecretSources } from "./SecretSourceInput";
 import { SettingScope, supportsCapabilities } from "./SettingScope";
 import { SettingsSection } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
@@ -22,17 +23,20 @@ function ThreadPageTokenForm(props: {
   readonly environmentId: EnvironmentId;
   readonly machineLabel: string | null;
 }) {
-  const saved = useEnvironmentSettings(
+  const savedToken = useEnvironmentSettings(
     props.environmentId,
-    (settings) => settings.threadPage.apiToken.length > 0,
+    (settings) => settings.threadPage.apiToken,
   );
+  const reference = typeof savedToken === "string" ? undefined : savedToken;
+  const saved = typeof savedToken === "string" ? savedToken.length > 0 : true;
+  const sources = useSecretSources(props.environmentId);
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, {
     label: t("save the ThreadPage token"),
   });
   const refreshManualSteps = useManualSteps().refresh;
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
-  const save = async (apiToken: string) => {
+  const save = async (apiToken: SettingsSecretValue) => {
     setSaving(true);
     const result = await updateSettings({
       environmentId: props.environmentId,
@@ -79,17 +83,27 @@ function ThreadPageTokenForm(props: {
               ? t("ThreadPage token")
               : t("ThreadPage token on {machine}", { machine: props.machineLabel })}
           </Label>
-          <SecretInput
+          <SecretSourceInput
             id={inputId}
             size="sm"
-            configured={saved}
-            value={draft}
+            configured={reference === undefined && saved}
+            value={reference ?? draft}
+            sources={sources}
             onChange={(event) => setDraft(event.target.value)}
+            onSecretChange={(secret) => void save(secret ?? "")}
           />
         </div>
         <div className="flex items-center justify-between gap-3">
           <p className="text-xs text-muted-foreground">
-            {saved ? t("A token is saved.") : t("No token saved.")}
+            {reference !== undefined
+              ? t("The token is read from {source}.", {
+                  source:
+                    sources.find((source) => source.id === reference.provider)?.label ??
+                    reference.provider,
+                })
+              : saved
+                ? t("A token is saved.")
+                : t("No token saved.")}
           </p>
           <div className="flex shrink-0 gap-2">
             {saved ? (

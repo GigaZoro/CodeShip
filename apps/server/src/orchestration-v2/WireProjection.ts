@@ -1,3 +1,4 @@
+import { TRANSPORT_TRUNCATION_MARKER, fileChangeDiffPreview } from "@t3tools/shared/diffPreview";
 import type { CheckpointId, MessageId, NodeId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Checkpoint,
@@ -28,8 +29,7 @@ const MAX_WIRE_CHECKPOINT_FILES = 200;
 const MAX_DETAIL_STRING_BYTES = 32_768;
 const MAX_DYNAMIC_VALUE_BYTES = 16_384;
 const MAX_ON_DEMAND_BYTES = 256 * 1024;
-const TRUNCATION_MARKER = "\n… output truncated for transport";
-const TRUNCATION_MARKER_BYTES = Buffer.byteLength(TRUNCATION_MARKER, "utf8");
+const TRUNCATION_MARKER_BYTES = Buffer.byteLength(TRANSPORT_TRUNCATION_MARKER, "utf8");
 
 function truncateDetail(
   value: string | undefined,
@@ -48,7 +48,7 @@ function truncateDetail(
     .subarray(0, budget)
     .toString("utf8")
     .replace(/\uFFFD$/u, "");
-  return `${prefix}${TRUNCATION_MARKER}`;
+  return `${prefix}${TRANSPORT_TRUNCATION_MARKER}`;
 }
 
 /** Bound stored diffs to the client wire limit to avoid retaining invisible data in SQLite and heap. */
@@ -176,9 +176,11 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
     }
     case "file_change": {
       const { diffStr, oldStr: _old, newStr: _new, ...projected } = item;
-      return item.status === "failed" && diffStr?.trim()
-        ? { ...projected, diffStr: truncateDetail(diffStr) }
-        : projected;
+      if (item.status === "failed" && diffStr?.trim()) {
+        return { ...projected, diffStr: truncateDetail(diffStr) };
+      }
+      const diffPreviewRows = fileChangeDiffPreview(item).length;
+      return diffPreviewRows > 0 ? { ...projected, diffPreviewRows } : projected;
     }
     case "subagent":
       return {

@@ -665,6 +665,72 @@ jobs:
         working-directory: apps/server
         run: vp test run --shard ${{ matrix.shard }}/${{ strategy.job-total }}
 
+  # Boots real servers with a fake provider CLI and swaps, rolls back and kills them
+  # mid-turn (apps/server/integration/upgradeChaos). Known restart and update defects
+  # are expected failures there until their fixes flip them.
+  test_upgrade_chaos:
+    name: Upgrade Chaos ${{ matrix.os }}
+    needs: changes
+    if: ${{ needs.changes.outputs.test_server != 'false' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: Linux
+            runner: blacksmith-4vcpu-ubuntu-2404
+          - os: Windows
+            runner: windows-2025
+          - os: macOS
+            runner: blacksmith-6vcpu-macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      # setup-vp's cache restores a Linux-shaped store on Windows, so every OS caches its own
+      # store, as test_server_windows does.
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@v1
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+
+      - name: Resolve package cache path
+        id: package_cache_path
+        shell: bash
+        run: echo "path=$(vp pm cache dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.package_cache_path.outputs.path }}
+          key: ${{ runner.os }}-upgrade-chaos-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install
+        run: vp install --filter=t3...
+
+      - name: Upgrade chaos
+        working-directory: apps/server
+        env:
+          T3CODE_UPGRADE_CHAOS: "1"
+          T3CODE_UPGRADE_CHAOS_ARTIFACTS: ${{ runner.temp }}/upgrade-chaos
+        run: vp test run
+
+      - name: Upload server logs and agent records
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: upgrade-chaos-${{ matrix.os }}
+          path: ${{ runner.temp }}/upgrade-chaos
+          if-no-files-found: ignore
+
   rust:
     name: Rust
     needs: changes
@@ -774,6 +840,7 @@ jobs:
         test_server,
         test_persistence_latest,
         test_server_windows,
+        test_upgrade_chaos,
         rust,
         mobile_native_static_analysis,
         release_smoke,
@@ -790,7 +857,7 @@ jobs:
           # not needed. Gates are keyed by job name, except merged Build and the
           # macOS lint.
           echo "$RESULTS" | jq -e '.changes.outputs as $gates
-            | {build: ["build", "typecheck", "desktop_launch"], mobile_native_static_analysis: ["mobile_native"], test_persistence_latest: ["test_server"], test_server_windows: ["test_server"]} as $renamed
+            | {build: ["build", "typecheck", "desktop_launch"], mobile_native_static_analysis: ["mobile_native"], test_persistence_latest: ["test_server"], test_server_windows: ["test_server"], test_upgrade_chaos: ["test_server"]} as $renamed
             | all(to_entries[];
                 .value.result == "success"
                 or (.value.result == "skipped"

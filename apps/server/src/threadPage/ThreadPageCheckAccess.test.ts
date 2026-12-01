@@ -15,9 +15,12 @@ import {
 } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 
-import * as Settings from "../serverSettings.ts";
+import type { SecretReference } from "@t3tools/contracts/secretReference";
+import type * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+
 import * as ThreadPageCheckAccessHttp from "./checkAccessHttp.ts";
 import * as ThreadPageCheckAccess from "./ThreadPageCheckAccess.ts";
+import { fakeVault, TOKEN_REFERENCE, tokenLayer } from "./ThreadPageToken.testkit.ts";
 
 const OPERATION_ID = "5b0c1f8e-3f4a-4d55-9a7e-2f1d6c8b9a01";
 const THREAD_ID = "8a9599c3-b928-5940-843e-b6cefd568115";
@@ -85,12 +88,13 @@ const fakeThreadPage = (answer: (request: SeenRequest) => Response) => {
 const withAccess = <A, E>(
   http: HttpClient.HttpClient,
   use: (access: ThreadPageCheckAccess.ThreadPageCheckAccess["Service"]) => Effect.Effect<A, E>,
-  apiToken = "tp_test",
+  apiToken: string | SecretReference = "tp_test",
+  resolver?: SecretResolver.SecretResolver["Service"],
 ) =>
   Effect.flatMap(ThreadPageCheckAccess.ThreadPageCheckAccess, use).pipe(
     Effect.provide(
       ThreadPageCheckAccess.layer.pipe(
-        Layer.provide(Settings.ServerSettingsService.layerTest({ threadPage: { apiToken } })),
+        Layer.provide(tokenLayer(apiToken, resolver)),
         Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
         Layer.provide(
           Layer.succeed(
@@ -205,6 +209,37 @@ describe("ThreadPageCheckAccess", () => {
       expect(first?.body).toEqual({ content: { markdown: "Healthy" } });
       assert.equal(second?.headers["operation-id"], generated.operation_id);
     }),
+  );
+
+  it.effect(
+    "adds a note again, under the same operation id, with a token rotated in 1Password",
+    () =>
+      Effect.gen(function* () {
+        const { vault, resolver } = fakeVault("tp_old");
+        const { http, requests } = fakeThreadPage((request) =>
+          request.headers.authorization === "Bearer tp_new"
+            ? Response.json(
+                { operation_id: request.headers["operation-id"], status: "accepted", note_id: "n" },
+                { status: 201 },
+              )
+            : Response.json({ code: "token_invalid" }, { status: 401 }),
+        );
+        // The token was read before it was rotated.
+        yield* resolver.read([TOKEN_REFERENCE]);
+        vault.token = "tp_new";
+        const note = yield* withAccess(
+          http,
+          (access) => access.addNote({ threadId: "t-1", markdown: "Healthy" }),
+          TOKEN_REFERENCE,
+          resolver,
+        );
+        expect(requests.map(({ headers }) => headers.authorization)).toEqual([
+          "Bearer tp_old",
+          "Bearer tp_new",
+        ]);
+        assert.equal(requests[1]?.headers["operation-id"], note.operation_id);
+        assert.equal(requests[0]?.headers["operation-id"], note.operation_id);
+      }),
   );
 
   it.effect("changes a thread only while it is at the revision the check read", () =>
@@ -379,6 +414,13 @@ describe("ThreadPageCheckAccess", () => {
         "",
       );
       assert.equal(error.reason, "not_connected");
+      const unreadable = yield* withAccess(
+        http,
+        (access) => access.listThreads("folder-1").pipe(Effect.flip),
+        TOKEN_REFERENCE,
+        fakeVault(undefined).resolver,
+      );
+      assert.equal(unreadable.reason, "not_connected");
       assert.lengthOf(requests, 0);
     }),
   );
