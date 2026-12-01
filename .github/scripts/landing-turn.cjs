@@ -63,6 +63,10 @@ const REMOTE_HOST_RE = /^[A-Za-z0-9._@%+\-[\]:]+$/;
 const PROBE_CONNECT_TIMEOUT_SEC = 10;
 const PROBE_TIMEOUT_MS = 15 * 1000;
 const PROBE_OUTPUT_MAX_BYTES = 1024 * 1024;
+// A remote landing runs detached from its SSH session, so a laptop that sleeps or changes network reconnects to it
+// instead of losing hours of checks. A reconnect that brings new output starts the count again.
+const REMOTE_REATTACH_ATTEMPTS = 60;
+const REMOTE_REATTACH_DELAY_MS = 30 * 1000;
 const TEST_STEP_MAX_ENV = "CHECK_CHANGED_TEST_STEP_MAX";
 const CHECK_TIMEOUT_ENV = "CHECK_CHANGED_TIMEOUT";
 const CHECK_METRICS_FILE_ENV = "CHECK_CHANGED_METRICS_FILE";
@@ -1422,15 +1426,21 @@ async function prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild }) {
         for (const oid of change.blobs) wanted.add(oid);
     }
     if (wanted.size === 0) return;
-    const present = await gitAsync(cwd, ["cat-file", "--batch-check=%(objectname)"], {
-      ...bounded,
-      env: { GIT_NO_LAZY_FETCH: "1" },
-      input: `${[...wanted].join("\n")}\n`,
-    });
-    const missing = present.stdout
-      .split("\n")
-      .filter((line) => line.endsWith(" missing"))
-      .map((line) => line.slice(0, -" missing".length));
+    let missing = [...wanted];
+    try {
+      const present = await gitAsync(cwd, ["cat-file", "--batch-check=%(objectname)"], {
+        ...bounded,
+        env: { GIT_NO_LAZY_FETCH: "1" },
+        input: `${missing.join("\n")}\n`,
+      });
+      missing = present.stdout
+        .split("\n")
+        .filter((line) => line.endsWith(" missing"))
+        .map((line) => line.slice(0, -" missing".length));
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // Older git, such as Apple's 2.39, stops at the first object it may not fetch instead of naming it missing.
+    }
     if (missing.length === 0) return;
     await gitAsync(
       cwd,
@@ -4256,18 +4266,82 @@ const REMOTE_LAND_SHELL = [
   'exit "$RC"',
 ].join("; ");
 
-function buildRemoteLandCommand({ remoteDir, stagingRef, tip, runId, finalizeCommand }) {
+const REMOTE_RUNS_DIR = '"${XDG_CACHE_HOME:-$HOME/.cache}/t3-landing/remote-runs"';
+
+// Runs REMOTE_LAND_SHELL ($2) for run folder $1: its stdout goes to `out`, both streams to `log`, its exit status to
+// `rc`, and `done` marks the end.
+const REMOTE_RUN_WRAPPER = [
+  "RUN=$1",
+  "JOB=$2",
+  "shift 2",
+  '{ sh -c "$JOB" sh "$@" 2>>"$RUN/log" & printf "%s\\n" "$!" > "$RUN/pid"; wait "$!"; printf "%s\\n" "$?" > "$RUN/rc"; } | tee "$RUN/out" >> "$RUN/log"',
+  ': > "$RUN/done"',
+].join("; ");
+
+// Starts run $1 once, detached from this SSH session, then streams its log from line $2 and ends with the landing's
+// result line and exit status. Sent again after a dropped session, it only reattaches.
+const REMOTE_START_SHELL = [
+  `RUNS=${REMOTE_RUNS_DIR}`,
+  'RUN="$RUNS/$1"',
+  "N=$2",
+  "WRAPPER=$3",
+  "JOB=$4",
+  "shift 4",
+  'mkdir -p "$RUNS" || exit 1',
+  'if mkdir "$RUN" 2>/dev/null; then find "$RUNS" -mindepth 1 -maxdepth 1 -type d -mtime +1 -exec rm -rf {} + 2>/dev/null; : > "$RUN/log"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$WRAPPER" sh "$RUN" "$JOB" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$WRAPPER" sh "$RUN" "$JOB" "$@" </dev/null >/dev/null 2>&1 & fi; fi',
+  "LOST=0",
+  "while :; do " +
+    [
+      'if [ -f "$RUN/done" ]; then sed -n "$N,\\$p" "$RUN/log"; awk \'NF { last = $0 } END { if (last ~ /^[[:space:]]*[{]/) print last }\' "$RUN/out"; RC=$(cat "$RUN/rc" 2>/dev/null); if [ -z "$RC" ] || [ "$RC" = 255 ]; then RC=1; fi; exit "$RC"; fi',
+      'TOTAL=$(wc -l < "$RUN/log" | tr -d " ")',
+      'if [ "$TOTAL" -ge "$N" ]; then sed -n "$N,${TOTAL}p" "$RUN/log"; N=$((TOTAL + 1)); fi',
+      'if [ ! -f "$RUN/rc" ] && ! { [ -f "$RUN/pid" ] && kill -0 "$(cat "$RUN/pid")" 2>/dev/null; }; then LOST=$((LOST + 1)); else LOST=0; fi',
+      'if [ "$LOST" -ge 5 ]; then printf "%s\\n" "landing turn: the remote landing stopped without a result" >&2; exit 1; fi',
+      "sleep 2",
+    ].join("; ") +
+    "; done",
+].join("; ");
+
+const REMOTE_CANCEL_SHELL = [
+  `RUN=${REMOTE_RUNS_DIR}/$1`,
+  "I=0",
+  'while [ -d "$RUN" ] && [ ! -f "$RUN/pid" ] && [ "$I" -lt 5 ]; do sleep 1; I=$((I + 1)); done',
+  'if [ -f "$RUN/pid" ] && [ ! -f "$RUN/rc" ]; then kill -TERM "$(cat "$RUN/pid")" 2>/dev/null; fi',
+  "exit 0",
+].join("; ");
+
+function remoteRunId(runId) {
+  const safeId = String(runId).replace(/[^A-Za-z0-9-]/g, "");
+  if (!safeId) throw new Error("landing turn: invalid remote landing run id");
+  return safeId;
+}
+
+/** Starts the remote landing, or reattaches to it, streaming its log from `fromLine`. */
+function buildRemoteLandCommand({
+  remoteDir,
+  stagingRef,
+  tip,
+  runId,
+  finalizeCommand,
+  fromLine = 1,
+}) {
   validateRemoteDir(remoteDir);
   if (!remoteDir) {
     throw new RemoteConfigError("landing turn: remote directory must not be empty");
   }
   validateStagingRef(stagingRef);
   if (!OBJECT_ID.test(tip)) throw new Error(`landing turn: invalid commit "${tip}"`);
-  const safeId = String(runId).replace(/[^A-Za-z0-9-]/g, "");
-  if (!safeId) throw new Error("landing turn: invalid remote landing run id");
+  if (!Number.isSafeInteger(fromLine) || fromLine < 1) {
+    throw new Error(`landing turn: invalid remote log line ${fromLine}`);
+  }
+  const safeId = remoteRunId(runId);
   const tmpBranch = `remote-land-${safeId}`;
   const tmpRef = `refs/tmp/remote-land-${safeId}`;
   const args = [
+    safeId,
+    String(fromLine),
+    REMOTE_RUN_WRAPPER,
+    REMOTE_LAND_SHELL,
     remoteDir,
     stagingRef,
     tip,
@@ -4275,7 +4349,35 @@ function buildRemoteLandCommand({ remoteDir, stagingRef, tip, runId, finalizeCom
     tmpRef,
     ...(finalizeCommand ? [finalizeCommand] : []),
   ];
-  return `exec sh -c ${shellQuote(REMOTE_LAND_SHELL)} sh ${args.map(shellQuote).join(" ")}`;
+  return `exec sh -c ${shellQuote(REMOTE_START_SHELL)} t3-remote-land ${args.map(shellQuote).join(" ")}`;
+}
+
+function buildRemoteCancelCommand(runId) {
+  return `exec sh -c ${shellQuote(REMOTE_CANCEL_SHELL)} t3-remote-land-cancel ${shellQuote(remoteRunId(runId))}`;
+}
+
+const sessionDropped = (exec) => exec?.code === 255 || exec?.code === null || exec === undefined;
+
+/**
+ * Runs the remote landing and, while SSH sessions drop, reattaches to it until it ends. Gives up after
+ * REMOTE_REATTACH_ATTEMPTS reconnects in a row that brought no new output; the landing may then still finish remotely.
+ */
+async function followRemoteLanding({ host, command, run, pause, isStopping }) {
+  let linesSeen = 0;
+  let failures = 0;
+  for (;;) {
+    const exec = await run(command(linesSeen + 1));
+    if (!sessionDropped(exec) || isStopping()) return exec;
+    const lines = exec?.lines ?? exec?.stdout?.match(/\n/g)?.length ?? 0;
+    linesSeen += lines;
+    failures = lines > 0 ? 1 : failures + 1;
+    if (failures > REMOTE_REATTACH_ATTEMPTS) return exec;
+    process.stderr.write(
+      `landing turn: SSH session to ${host} dropped; the landing keeps running there. Reconnecting in ${REMOTE_REATTACH_DELAY_MS / 1000}s (try ${failures} of ${REMOTE_REATTACH_ATTEMPTS}).\n`,
+    );
+    await pause(REMOTE_REATTACH_DELAY_MS);
+    if (isStopping()) return exec;
+  }
 }
 
 const REMOTE_TERMINAL_STATUSES = new Set([
@@ -4374,8 +4476,10 @@ async function runSshCommand({
   let remainder = "";
   let pendingResultLine = null;
   let lastResult = null;
+  let lines = 0;
 
   const pushStdoutLine = (line) => {
+    lines += 1;
     const parsed = parseLandingResultLine(line);
     if (parsed) {
       if (pendingResultLine !== null) process.stderr.write(`${pendingResultLine}\n`);
@@ -4449,6 +4553,7 @@ async function runSshCommand({
       stdout: streamStdout ? "" : Buffer.concat(stdoutChunks).toString("utf8"),
       stderr: streamStdout ? "" : Buffer.concat(stderrChunks).toString("utf8"),
       lastResult,
+      lines,
     };
   } finally {
     cancel();
@@ -4672,6 +4777,7 @@ async function landRemote({
   execSsh = runSshCommand,
   probeHost,
   runRemote,
+  pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
   const hosts = Array.isArray(rawHosts)
     ? [
@@ -4754,6 +4860,7 @@ async function landRemote({
       let stopping = false;
       let cleanupPromise = null;
       let stagingPushedOrStarted = false;
+      let remoteRunStarted = false;
 
       const trackChild = (entry) => {
         activeChildren.add(entry);
@@ -4791,6 +4898,21 @@ async function landRemote({
         for (const stopSignal of STOP_SIGNALS) process.removeListener(stopSignal, onStop);
       };
 
+      // The remote run outlives its SSH session, so a stopped lander stops it explicitly.
+      const cancelRemoteRun = async () => {
+        if (!remoteRunStarted) return;
+        try {
+          await execSsh({
+            host: selected.host,
+            remoteCommand: buildRemoteCancelCommand(runId),
+            timeoutMs: LEASE_CALL_MS,
+            after,
+          });
+        } catch (error) {
+          warnLanding("stop the remote landing", error);
+        }
+      };
+
       const cleanupOnce = () => {
         if (cleanupPromise !== null) return cleanupPromise;
         cleanupPromise = (async () => {
@@ -4808,6 +4930,7 @@ async function landRemote({
         void (async () => {
           try {
             await stopActiveChildren();
+            await cancelRemoteRun();
             await cleanupOnce();
           } finally {
             worktreeLock.release();
@@ -4833,31 +4956,40 @@ async function landRemote({
           }),
         );
         await waitIfStopping();
-        const remoteCommand = buildRemoteLandCommand({
-          remoteDir: selected.dir,
-          stagingRef,
-          tip,
-          runId,
-          finalizeCommand,
-        });
+        remoteRunStarted = true;
         const remoteExec = await record.time("remoteLand", () =>
-          runRemote
-            ? runRemote({
-                host: selected.host,
-                dir: selected.dir,
+          followRemoteLanding({
+            host: selected.host,
+            command: (fromLine) =>
+              buildRemoteLandCommand({
+                remoteDir: selected.dir,
                 stagingRef,
                 tip,
                 runId,
                 finalizeCommand,
-                remoteCommand,
-                trackChild,
-              })
-            : execSsh({
-                host: selected.host,
-                remoteCommand,
-                streamStdout: true,
-                trackChild,
+                fromLine,
               }),
+            run: (remoteCommand) =>
+              runRemote
+                ? runRemote({
+                    host: selected.host,
+                    dir: selected.dir,
+                    stagingRef,
+                    tip,
+                    runId,
+                    finalizeCommand,
+                    remoteCommand,
+                    trackChild,
+                  })
+                : execSsh({
+                    host: selected.host,
+                    remoteCommand,
+                    streamStdout: true,
+                    trackChild,
+                  }),
+            pause,
+            isStopping: () => stopping,
+          }),
         );
         await waitIfStopping();
         const exitCode = remoteExec?.code ?? null;
@@ -4904,7 +5036,7 @@ async function landRemote({
         }
         if (exitCode === 255 || exitCode === null) {
           process.stderr.write(
-            `landing turn: SSH session to ${selected.host} disconnected after remote landing started; not falling back to local landing. Inspect ${remote}/${branch} before retrying.\n`,
+            `landing turn: could not reconnect to ${selected.host} after its SSH session dropped; the landing may still finish there, so not falling back to local landing. Inspect ${remote}/${branch} before retrying.\n`,
           );
           const disconnected = {
             status: "remote-disconnected",
@@ -5028,6 +5160,7 @@ async function main(
     runRemote,
     probeTimeoutMs,
     statfs,
+    pause,
   } = {},
 ) {
   const [command, ...rest] = argv;
@@ -5063,6 +5196,7 @@ async function main(
         ...(execSsh === undefined ? {} : { execSsh }),
         ...(probeHost === undefined ? {} : { probeHost }),
         ...(runRemote === undefined ? {} : { runRemote }),
+        ...(pause === undefined ? {} : { pause }),
       });
       if (remoteResult.status !== "remote-unavailable") {
         console.log(JSON.stringify(remoteResult));
@@ -5296,6 +5430,7 @@ module.exports = {
     buildSshArgs,
     normalizeOriginUrl,
     buildRemoteProbeCommand,
+    buildRemoteCancelCommand,
     buildRemoteLandCommand,
     parseLandingResultLine,
     probeRemoteHost,

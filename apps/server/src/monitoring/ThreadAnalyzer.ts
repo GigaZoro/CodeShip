@@ -882,6 +882,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
   const lanes: Array<LaneDraft> = [];
   const helperModels = new Set<string>();
   const helpers = { subagents: 0, delegates: 0, commands: 0, workflows: 0, failed: 0 };
+  let longestHelper: { name: string; durationMs: number } | null = null;
   const subagents = [...input.subagents].toSorted(
     (left, right) => (epoch(left.startedAt) ?? 0) - (epoch(right.startedAt) ?? 0),
   );
@@ -897,6 +898,12 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
     const end = epoch(subagent.completedAt) ?? epoch(subagent.updatedAt);
     if (start !== null && end !== null && end > start) {
       intervals.push({ start, end, category: "delegate" });
+      if (longestHelper === null || end - start > longestHelper.durationMs) {
+        longestHelper = {
+          name: shorten(helperName(subagent) ?? subagent.prompt, COMMAND_EXCERPT_LENGTH),
+          durationMs: end - start,
+        };
+      }
     }
     if (kind === "command" && subagent.command !== null && start !== null && end !== null) {
       commands.push(
@@ -1302,7 +1309,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
       severity: severityByTime(time.delegateWaitMs, 60 * MINUTE_MS, 180 * MINUTE_MS),
       wastedMs: time.delegateWaitMs,
       count: helpers.delegates + helpers.commands + helpers.subagents + helpers.workflows,
-      detail: null,
+      detail: longestHelper?.name ?? null,
     });
   }
   if (tokens.inputTokens >= LOW_CACHE_REUSE_MIN_INPUT) {

@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const {
@@ -24,6 +25,17 @@ const { copyLanderScripts, setup } = require("./landing-turn.testkit.cjs");
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- plain CommonJS node:test script
 const POSIX_ONLY = { skip: process.platform === "win32" };
+
+// macOS volumes ignore case by default, so ~/projects/CodeShip, which the probe tries first, finds ~/Projects there.
+function tempFolderIgnoresCase() {
+  const probe = fs.mkdtempSync(path.join(os.tmpdir(), "landing-case-"));
+  try {
+    fs.mkdirSync(path.join(probe, "Probe"));
+    return fs.existsSync(path.join(probe, "probe"));
+  } finally {
+    fs.rmSync(probe, { recursive: true, force: true });
+  }
+}
 
 function recordsOf(lander) {
   const file = path.join(lander, ".git", "t3-landing", "landings.jsonl");
@@ -96,7 +108,7 @@ test("AB#7790: isSelfRemoteTarget matches local hostname, short name, user@host,
 
 test(
   "AB#7790: remote probe auto-discovers ~/Projects/CodeShip on case-sensitive paths",
-  POSIX_ONLY,
+  { skip: POSIX_ONLY.skip || (tempFolderIgnoresCase() && "the temp folder ignores case") },
   async () => {
     const { root, origin, git } = setup();
     try {
@@ -375,6 +387,7 @@ test(
       const remoteEnv = {
         ...process.env,
         HOME: remoteHome,
+        XDG_CACHE_HOME: "",
         TMPDIR: remoteTmp,
         PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
         [REMOTE_HOST_ENV]: "must-not-recurse",

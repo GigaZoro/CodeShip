@@ -137,7 +137,7 @@ const WEAK_POINT_TEXT: Readonly<Record<MonitoringFindingCode, WeakPointText>> = 
     title: "Waited on helpers",
     definition: `The chat sat idle ${minutes(DELEGATE_WAIT_MS)} or more while delegates, subagents or background commands ran.`,
     counted: "helpers",
-    detail: null,
+    detail: (detail) => `longest helper: ${quoted(detail)}`,
   },
   low_cache_reuse: {
     title: "Low prompt-cache reuse",

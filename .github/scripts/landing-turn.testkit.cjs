@@ -34,6 +34,15 @@ Object.assign(process.env, {
   GIT_COMMITTER_NAME: "Fixture",
   GIT_COMMITTER_EMAIL: "fixture@example.invalid",
 });
+// A landing refuses below its free-space floor, so a nearly full test machine failed every test that lands. Here and in
+// the node processes the tests start, the volume reads as roomy; the floor's own tests pass `statfs` to `main`.
+const ROOMY_STATFS =
+  "() => ({ type: 0, bsize: 4096, blocks: 2 ** 30, bfree: 2 ** 30, bavail: 2 ** 30, files: 0, ffree: 0 })";
+const roomyDisk = path.join(cache, "roomy-disk.cjs");
+fs.writeFileSync(roomyDisk, `require("node:fs").statfsSync = ${ROOMY_STATFS};\n`);
+require(roomyDisk);
+process.env.NODE_OPTIONS =
+  `${process.env.NODE_OPTIONS ?? ""} --require ${JSON.stringify(roomyDisk)}`.trim();
 
 const QUEUE_PREFIX = "refs/heads/landing-lease/queue/";
 

@@ -408,7 +408,8 @@ Pass `--local` to force local landing when `T3_LANDING_REMOTE_HOST` or `t3.landi
 After running the same local worktree cleanliness checks first, the lander probes every remaining candidate host concurrently over batch-mode SSH, checks that its checkout matches this repository's `origin`, and picks the reachable host with the lowest normalized 1-minute load (`load1 / cpus`, preferring known load and preserving list order on ties).
 If no candidate host is reachable or ready, it logs why and falls back cleanly to local landing.
 Once a host is selected, it pushes `HEAD` to a unique staging ref under `refs/heads/landing-staging/`, runs `landing-turn.cjs land --local` (with `--finalize` forwarded and `T3_LANDING_REMOTE_HOST` / `T3_LANDING_REMOTE_DIR` cleared so remote git config can never recurse) in a temporary remote git worktree without touching the remote host's main checkout, always removes both the temporary worktree and the staging ref on `origin`, and syncs the local branch to the landed commit if the local worktree stayed clean and at the original commit.
-Once remote execution has started, a remote check failure, conflict, or mid-run SSH disconnect never falls back to local landing so two landers cannot race on the same change.
+The remote landing runs detached from its SSH session, with its log and result under `${XDG_CACHE_HOME:-~/.cache}/t3-landing/remote-runs/` on the host, because a laptop that sleeps or changes network drops the session mid-check. After a drop the lander reconnects every 30 seconds and streams the log from where it stopped; it gives up after 60 reconnects in a row that bring no new output, and the landing may then still finish on the host. Stopping the lander stops the remote run too.
+Once remote execution has started, a remote check failure, conflict, or lost SSH session never falls back to local landing so two landers cannot race on the same change.
 
 ## Desktop artifacts
 

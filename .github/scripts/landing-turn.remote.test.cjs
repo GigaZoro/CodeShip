@@ -13,6 +13,7 @@ const {
   main,
   testing: {
     RemoteConfigError,
+    buildRemoteCancelCommand,
     buildRemoteLandCommand,
     buildRemoteProbeCommand,
     buildSshArgs,
@@ -63,6 +64,22 @@ function runShell(command, env) {
         stdout: Buffer.concat(stdout).toString("utf8"),
         stderr: Buffer.concat(stderr).toString("utf8"),
       }),
+    );
+  });
+}
+
+/** Runs `command` and kills its shell once it printed something, as a dropped SSH session ends. */
+function dropAfterFirstOutput(command, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("sh", ["-c", command], { env, stdio: ["ignore", "pipe", "ignore"] });
+    let stdout = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+      child.kill("SIGKILL");
+    });
+    child.on("error", reject);
+    child.on("close", () =>
+      resolve({ code: 255, signal: null, stopped: false, stdout, stderr: "" }),
     );
   });
 }
@@ -560,18 +577,27 @@ test("AB#7668: remote check-failed, conflict, remote error, and mid-run SSH disc
     assert.deepEqual(JSON.parse(logs.at(-1)), { status: "conflict", remote: "linux-box" });
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
 
-    // 3. Mid-run SSH disconnect (exit 255, no JSON result line).
+    // 3. Mid-run SSH disconnect (exit 255, no JSON result line) that no reconnect gets past: each reconnect asks
+    // for the log after the lines already shown, and a reconnect without new output counts toward giving up.
+    const sessions = [];
     const disconnectCode = await main(["land", "--remote", "linux-box"], {
       ...baseOpts,
-      runRemote: async () => ({ code: 255, stdout: "Checking packages...\n" }),
+      pause: async () => {},
+      runRemote: async ({ remoteCommand }) => (
+        sessions.push(remoteCommand),
+        { code: 255, stdout: sessions.length === 1 ? "Checking packages...\n" : "" }
+      ),
     });
+    assert.equal(sessions.length, 61);
+    assert.match(sessions[0], / t3-remote-land '[0-9a-f-]+' '1' /);
+    assert.match(sessions[1], / t3-remote-land '[0-9a-f-]+' '2' /);
     assert.equal(disconnectCode, 1);
     assert.deepEqual(JSON.parse(logs.at(-1)), {
       status: "remote-disconnected",
       remote: "linux-box",
       exitCode: 255,
     });
-    assert.ok(stderrLines.join("").includes("disconnected after remote landing started"));
+    assert.ok(stderrLines.join("").includes("could not reconnect to linux-box"));
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
 
     // 4. Remote exit 1 without JSON (e.g. uncaught rebase error on remote).
@@ -867,6 +893,7 @@ test(
       const remoteEnv = {
         ...process.env,
         HOME: remoteHome,
+        XDG_CACHE_HOME: "",
         TMPDIR: remoteTmp,
         // Set on remote to verify buildRemoteLandCommand unsets it and never recurses!
         [REMOTE_HOST_ENV]: "should-never-recurse",
@@ -876,17 +903,26 @@ test(
       const logs = [];
       t.mock.method(console, "log", (line) => logs.push(String(line)));
 
+      // The first landing session drops as soon as the landing has printed anything, as a laptop's sleep or
+      // network change drops it; the landing must go on on the host and the lander reattach to it.
+      let landSessions = 0;
       const exitCode = await main(
         ["land", "--remote", "sim-linux", "--finalize", finalizeCommand],
         {
           cwd: local,
+          pause: async () => {},
           execSsh: async ({ host, remoteCommand }) => {
             assert.equal(host, "sim-linux");
-            return runShell(remoteCommand, remoteEnv);
+            if (!remoteCommand.includes("set -- land --local"))
+              return runShell(remoteCommand, remoteEnv);
+            landSessions += 1;
+            if (landSessions > 1) return runShell(remoteCommand, remoteEnv);
+            return dropAfterFirstOutput(remoteCommand, remoteEnv);
           },
         },
       );
 
+      assert.equal(landSessions, 2);
       assert.equal(exitCode, 0);
       const output = JSON.parse(logs.at(-1));
       assert.equal(output.status, "landed");
@@ -1216,13 +1252,16 @@ test("AB#7668: fail-closed remote stdout parsing rejects missing commit, SSH exi
     );
     assert.equal(JSON.parse(logs.at(-1)).status, "remote-failed");
 
-    // 2. Streamed stdout ending with valid landed SHA but SSH exit 255 fails closed.
+    // 2. Streamed stdout ending with valid landed SHA but SSH exit 255 on every reconnect fails closed.
+    let dropped = 0;
     assert.equal(
       await main(["land", "--remote", "linux-box"], {
         ...baseOpts,
+        pause: async () => {},
         runRemote: async () => ({
           code: 255,
-          stdout: `${JSON.stringify({ status: "landed", commit: tip })}\n`,
+          stdout:
+            (dropped += 1) === 1 ? `${JSON.stringify({ status: "landed", commit: tip })}\n` : "",
         }),
       }),
       1,
@@ -1292,16 +1331,18 @@ test("AB#7668: fail-closed remote stdout parsing rejects missing commit, SSH exi
 });
 
 test(
-  "AB#7668: POSIX SIGTERM during landRemote stops SSH child and deletes staging ref; remote shell forwards SIGTERM to background child",
+  "AB#7668: POSIX SIGTERM during landRemote stops SSH child, stops the remote run and deletes staging ref; the remote run outlives its session until stopped",
   POSIX_ONLY,
   async () => {
     const { root, origin, git, clone, commit } = setup();
     try {
-      // Part 1: Local SIGTERM during landRemote stops SSH child and deletes refs/heads/landing-staging/<id>.
+      // Part 1: Local SIGTERM during landRemote stops SSH child, sends the remote run's stop, and deletes
+      // refs/heads/landing-staging/<id>.
       const local = clone("sigterm-local");
       commit(local, "work.txt");
       const fakeBin = path.join(root, "fake-bin");
       const sshPidFile = path.join(root, "ssh-pids.txt");
+      const sshCancelFile = path.join(root, "ssh-cancel.txt");
       fs.mkdirSync(fakeBin, { recursive: true });
       const fakeSsh = path.join(fakeBin, "ssh");
       fs.writeFileSync(
@@ -1311,6 +1352,10 @@ test(
           'case "$*" in',
           '  *"exec node -e"*)',
           '    printf \'%s\\n\' \'{"ok":true,"dir":"/tmp/fake","load1":0.1,"cpus":4}\'',
+          "    exit 0",
+          "    ;;",
+          '  *"t3-remote-land-cancel"*)',
+          '    printf "%s\\n" "$*" > "$SSH_CANCEL_FILE"',
           "    exit 0",
           "    ;;",
           "esac",
@@ -1324,7 +1369,7 @@ test(
         { mode: 0o755 },
       );
 
-      let sawStagingRefBeforeSigterm = false;
+      let stagingRefBeforeSigterm = "";
       const localChild = spawn(
         process.execPath,
         [path.join(__dirname, "landing-turn.cjs"), "land", "--remote", "fake-box"],
@@ -1334,6 +1379,7 @@ test(
             ...process.env,
             PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
             SSH_PID_FILE: sshPidFile,
+            SSH_CANCEL_FILE: sshCancelFile,
             NODE_BIN: process.execPath,
           },
           stdio: ["ignore", "pipe", "pipe"],
@@ -1347,7 +1393,12 @@ test(
           stderrBuf += chunk.toString("utf8");
           if (!sentSigterm && stderrBuf.includes("SSH_LAND_READY")) {
             sentSigterm = true;
-            sawStagingRefBeforeSigterm = git(origin, "for-each-ref", STAGING_REF_PREFIX).length > 0;
+            stagingRefBeforeSigterm = git(
+              origin,
+              "for-each-ref",
+              "--format=%(refname)",
+              STAGING_REF_PREFIX,
+            );
             localChild.kill("SIGTERM");
           }
         });
@@ -1355,7 +1406,11 @@ test(
       });
 
       assert.equal(sentSigterm, true);
-      assert.equal(sawStagingRefBeforeSigterm, true);
+      assert.ok(stagingRefBeforeSigterm.startsWith(STAGING_REF_PREFIX));
+      const stoppedRunId = stagingRefBeforeSigterm.slice(STAGING_REF_PREFIX.length);
+      assert.ok(
+        fs.readFileSync(sshCancelFile, "utf8").includes(`t3-remote-land-cancel '${stoppedRunId}'`),
+      );
       assert.equal(localExit.signal, "SIGTERM");
       const [sshPid, waitPid] = fs.readFileSync(sshPidFile, "utf8").trim().split(/\s+/).map(Number);
       assert.ok(Number.isInteger(sshPid) && sshPid > 0);
@@ -1364,7 +1419,7 @@ test(
       assert.equal(running(waitPid), false);
       assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
 
-      // Part 2: Remote buildRemoteLandCommand forwards SIGTERM to background node child and cleans up temp worktree.
+      // Part 2: The remote run outlives a dropped session, and its stop command ends it and cleans up.
       const remoteSeed = clone("remote-sigterm-seed");
       const stubDir = path.join(remoteSeed, ".github", "scripts");
       fs.mkdirSync(stubDir, { recursive: true });
@@ -1394,39 +1449,36 @@ test(
       const remoteTmp = path.join(root, "remote-sigterm-tmp");
       fs.mkdirSync(remoteTmp, { recursive: true });
       const remoteChildStopped = path.join(root, "remote-child-stopped");
-
-      const remoteCmd = buildRemoteLandCommand({
-        remoteDir: remoteCheckout,
-        stagingRef,
-        tip: stubTip,
-        runId: "sigterm-remote",
-      });
-      const remoteChild = spawn("sh", ["-c", remoteCmd], {
-        env: {
-          ...process.env,
-          HOME: root,
-          TMPDIR: remoteTmp,
-          PATH: `${path.dirname(process.execPath)}:${process.env.PATH ?? ""}`,
-          REMOTE_CHILD_STOPPED: remoteChildStopped,
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let remoteStdout = "";
-      let sentRemoteTerm = false;
-      const remoteExit = await new Promise((resolve, reject) => {
-        remoteChild.on("error", reject);
-        remoteChild.stdout.on("data", (chunk) => {
-          remoteStdout += chunk.toString("utf8");
-          if (!sentRemoteTerm && remoteStdout.includes("REMOTE_CHILD_READY")) {
-            sentRemoteTerm = true;
-            remoteChild.kill("SIGTERM");
-          }
+      const remoteEnv = {
+        ...process.env,
+        HOME: root,
+        XDG_CACHE_HOME: "",
+        TMPDIR: remoteTmp,
+        PATH: `${path.dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+        REMOTE_CHILD_STOPPED: remoteChildStopped,
+      };
+      const remoteCommand = (fromLine) =>
+        buildRemoteLandCommand({
+          remoteDir: remoteCheckout,
+          stagingRef,
+          tip: stubTip,
+          runId: "sigterm-remote",
+          fromLine,
         });
-        remoteChild.on("close", (code, signal) => resolve({ code, signal }));
-      });
 
-      assert.equal(sentRemoteTerm, true);
-      assert.equal(remoteExit.code, 143);
+      const dropped = await dropAfterFirstOutput(remoteCommand(1), remoteEnv);
+      assert.ok(dropped.stdout.includes("REMOTE_CHILD_READY"));
+      const runDir = path.join(root, ".cache", "t3-landing", "remote-runs", "sigterm-remote");
+      const jobPid = Number(fs.readFileSync(path.join(runDir, "pid"), "utf8"));
+      assert.equal(running(jobPid), true);
+      assert.equal(fs.existsSync(remoteChildStopped), false);
+
+      const stop = await runShell(buildRemoteCancelCommand("sigterm-remote"), remoteEnv);
+      assert.equal(stop.code, 0);
+      // Sent again after the drop, the same command reattaches instead of starting a second landing.
+      const reattached = await runShell(remoteCommand(2), remoteEnv);
+      assert.equal(reattached.code, 143);
+      assert.equal(reattached.stdout.includes("REMOTE_CHILD_READY"), false);
       assert.equal(fs.readFileSync(remoteChildStopped, "utf8"), "term");
       assert.equal(git(remoteCheckout, "branch", "--list", "remote-land-*"), "");
       assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-"), "");

@@ -324,6 +324,13 @@ describe("analyzeThread", () => {
           commandAgent("c2", 20, 2, "failed"),
           commandAgent("c3", 25, 2, "failed"),
           commandAgent("c4", 30, 2),
+          subagent({
+            id: "d1",
+            title: "Review the diff",
+            startedAt: at(40),
+            completedAt: at(41),
+            updatedAt: at(41),
+          }),
         ],
       }),
     );
@@ -354,6 +361,10 @@ describe("analyzeThread", () => {
         { code: "repeated_command", count: 4, wastedMs: ms(6) },
         { code: "failing_commands", count: 3, wastedMs: ms(16) },
       ]),
+    );
+    // The finding names the helper the chat waited on longest, not the latest one.
+    expect(summary.findings.find((finding) => finding.code === "delegate_wait")?.detail).toBe(
+      "vp test run a.test.ts",
     );
     expect(summary.time.commandMs).toBe(0);
     expect(Object.values(summary.time).reduce((sum, value) => sum + value, 0)).toBe(
