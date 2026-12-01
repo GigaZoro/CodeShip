@@ -1,5 +1,11 @@
+import type {
+  ThemeAppearance,
+  ThemeDiffToolRole,
+  ThemeDiffToolRoles,
+} from "@t3tools/shared/themePalettes";
 import {
   readableThemeColorOn,
+  resolveDiffToolRoles,
   themeColorContrast,
   type ThemeColorRole,
   type ThemeColors,
@@ -112,4 +118,48 @@ export function fixThemeContrastPair(colors: ThemeColors, pair: ThemeContrastPai
 
 export function fixAllThemeContrast(colors: ThemeColors): ThemeColors {
   return themeContrastFailures(colors).reduce(fixThemeContrastPair, colors);
+}
+
+export type DiffToolContrastFailure = Readonly<{
+  foreground: ThemeDiffToolRole | ThemeColorRole;
+  background: ThemeDiffToolRole | ThemeColorRole;
+  ratio: number;
+  minimum: number;
+}>;
+
+/**
+ * Diff and tool roles on the surfaces they are painted on: coloured text on the canvas and code
+ * surface, code text on the changed-row tints, and each tool glyph on its own surface.
+ */
+export function diffToolContrastFailures(
+  colors: ThemeColors,
+  roles: ThemeDiffToolRoles | undefined,
+  appearance: ThemeAppearance,
+): ReadonlyArray<DiffToolContrastFailure> {
+  const resolved = resolveDiffToolRoles(colors, roles, appearance);
+  const color = (role: ThemeDiffToolRole | ThemeColorRole) =>
+    role in resolved ? resolved[role as ThemeDiffToolRole].color : colors[role as ThemeColorRole];
+  const pairs: ReadonlyArray<
+    readonly [ThemeDiffToolRole | ThemeColorRole, ThemeDiffToolRole | ThemeColorRole, number]
+  > = [
+    ["diffAdded", "canvas", TEXT_CONTRAST],
+    ["diffAdded", "codeBackground", TEXT_CONTRAST],
+    ["diffRemoved", "canvas", TEXT_CONTRAST],
+    ["diffRemoved", "codeBackground", TEXT_CONTRAST],
+    ["diffHunk", "diffHunkSurface", TEXT_CONTRAST],
+    ["codeForeground", "diffAddedSurface", TEXT_CONTRAST],
+    ["codeForeground", "diffRemovedSurface", TEXT_CONTRAST],
+    ["diffAdded", "diffAddedSurface", UI_CONTRAST],
+    ["diffRemoved", "diffRemovedSurface", UI_CONTRAST],
+    ["toolRunning", "canvas", UI_CONTRAST],
+    ["toolSuccess", "canvas", UI_CONTRAST],
+    ["toolError", "canvas", UI_CONTRAST],
+    ["toolRunning", "toolRunningSurface", UI_CONTRAST],
+    ["toolSuccess", "toolSuccessSurface", UI_CONTRAST],
+    ["toolError", "toolErrorSurface", UI_CONTRAST],
+  ];
+  return pairs.flatMap(([foreground, background, minimum]) => {
+    const ratio = themeColorContrast(color(foreground), color(background));
+    return ratio < minimum ? [{ foreground, background, ratio, minimum }] : [];
+  });
 }

@@ -400,3 +400,58 @@ export const ThemeColorField = memo(function ThemeColorField({
     </div>
   );
 });
+
+/** A colour a theme may leave unset; unset shows the colour derived from the palette. */
+export const ThemeOptionalColorField = memo(function ThemeOptionalColorField({
+  id,
+  label,
+  value,
+  derivedValue,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: string | undefined;
+  derivedValue: string;
+  onChange: (value: string | undefined) => void;
+}) {
+  const shown = value ?? derivedValue;
+  const isColorValue = isThemeColor(shown);
+  return (
+    <div
+      className="flex min-h-11 min-w-0 items-center gap-2 rounded-lg px-2 py-1.5"
+      data-theme-color-role={id}
+    >
+      <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">{label}</span>
+      <div className="ml-auto flex shrink-0 items-center gap-2">
+        {value === undefined ? (
+          <span className="text-xs text-muted-foreground">{t("Derived")}</span>
+        ) : (
+          <button
+            className="cursor-pointer rounded-md text-xs text-muted-foreground underline outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            onClick={() => onChange(undefined)}
+            type="button"
+          >
+            {t("Use derived")}
+          </button>
+        )}
+        <ThemeColorPicker
+          label={label}
+          onChange={onChange}
+          value={isColorValue ? shown : "#000000"}
+        />
+        <Input
+          aria-invalid={!isColorValue}
+          aria-label={t("{color} hex value", { color: label })}
+          className="w-28 shrink-0"
+          font="mono"
+          id={`${id}-hex`}
+          nativeInput
+          onChange={(event) => onChange(event.currentTarget.value)}
+          size="compact"
+          value={value === undefined ? (themeColorToHex(derivedValue) ?? derivedValue) : value}
+        />
+      </div>
+    </div>
+  );
+});

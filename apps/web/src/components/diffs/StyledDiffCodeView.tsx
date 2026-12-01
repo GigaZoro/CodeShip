@@ -115,18 +115,18 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
   /* Exact and margin-free: the virtualizer places rows from hunkSeparatorHeight below. */
   height: 24px !important;
   margin-block: 0 !important;
-  --diffs-bg-separator: color-mix(in srgb, var(--code-background) 97%, var(--code-foreground));
+  --diffs-bg-separator: var(--diff-role-hunk-surface);
 }
 
 :is([data-separator="line-info"], [data-separator="line-info-basic"]) [data-separator-content] {
-  color: color-mix(in srgb, var(--code-foreground) 50%, var(--code-background)) !important;
+  color: var(--diff-role-hunk) !important;
   font-family: var(--font-sans) !important;
   font-size: 11px !important;
   text-decoration: none !important;
 }
 
 :is([data-separator="line-info"], [data-separator="line-info-basic"]) [data-expand-button] {
-  color: color-mix(in srgb, var(--code-foreground) 50%, var(--code-background)) !important;
+  color: var(--diff-role-hunk) !important;
 }
 
 :is([data-separator="line-info"], [data-separator="line-info-basic"])[data-expand-index]

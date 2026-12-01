@@ -4,6 +4,7 @@ import { ChevronDown, ChevronUp } from "lucide";
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
   applyThemeColorPreview,
+  resolveDiffToolRoles,
   THEME_COLOR_ROLES,
   THEME_FILE_VERSION,
   createVividThemeColors,
@@ -23,6 +24,11 @@ import {
   type ThemeColorRole,
   type ThemeDefinition,
 } from "../../themePalette";
+import {
+  THEME_DIFF_TOOL_ROLES,
+  type ThemeDiffToolRole,
+  type ThemeDiffToolRoles,
+} from "@t3tools/shared/themePalettes";
 import { useViewportSize } from "../../hooks/useViewportSize";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
@@ -31,7 +37,7 @@ import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { getThemeRoleLabel, ThemeColorField } from "./ThemeColorPicker";
+import { getThemeRoleLabel, ThemeColorField, ThemeOptionalColorField } from "./ThemeColorPicker";
 import { ThemeContrastChecks } from "./ThemeContrastChecks";
 import {
   clearThemeInspectorHover,
@@ -233,6 +239,21 @@ const THEME_EDITOR_ROLE_GROUPS: ReadonlyArray<{
   },
 ];
 
+const DIFF_TOOL_ROLE_LABELS: Record<ThemeDiffToolRole, Message> = {
+  diffAdded: msg("Diff added"),
+  diffRemoved: msg("Diff removed"),
+  diffHunk: msg("Diff hunk header text"),
+  toolRunning: msg("Tool running"),
+  toolSuccess: msg("Tool success"),
+  toolError: msg("Tool error"),
+  diffAddedSurface: msg("Diff added background"),
+  diffRemovedSurface: msg("Diff removed background"),
+  diffHunkSurface: msg("Diff hunk header background"),
+  toolRunningSurface: msg("Tool running background"),
+  toolSuccessSurface: msg("Tool success background"),
+  toolErrorSurface: msg("Tool error background"),
+};
+
 const THEME_EDITOR_COLOR_FAMILIES = THEME_EDITOR_ROLE_GROUPS.flatMap((group) => group.families);
 const THEME_EDITOR_COLOR_FAMILY_BY_ROLE = new Map(
   THEME_EDITOR_COLOR_FAMILIES.flatMap((family) =>
@@ -360,6 +381,9 @@ export function ThemeEditorPanel({
     Record<ThemeAppearance, boolean>
   >({ light: false, dark: false });
   const [shouldRegenerateGuidedColors, setShouldRegenerateGuidedColors] = useState(false);
+  const [diffToolRolesByAppearance, setDiffToolRolesByAppearance] = useState<
+    Partial<Record<ThemeAppearance, ThemeDiffToolRoles>>
+  >({});
   const [error, setError] = useState<string | null>(null);
   const [isMinimized, setIsMinimized] = useState(false);
   const [roleQuery, setRoleQuery] = useState("");
@@ -414,6 +438,7 @@ export function ThemeEditorPanel({
       setSimpleColorsDirtyByAppearance({ light: false, dark: false });
       setShouldRegenerateGuidedColors(sourceTheme !== null && sourceTheme.managed !== true);
       setColorsByAppearance(nextColors);
+      setDiffToolRolesByAppearance({ ...sourceTheme?.diffToolRoles });
       setContrastFix(null);
       setGreyscale(false);
       setSelectedRole(null);
@@ -471,8 +496,12 @@ export function ThemeEditorPanel({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies the edited colors to the document as a live theme preview while the editor is open
   useEffect(() => {
     if (!open) return;
-    applyThemeColorPreview(colorsByAppearance[activeAppearance], activeAppearance);
-  }, [activeAppearance, colorsByAppearance, open]);
+    applyThemeColorPreview(
+      colorsByAppearance[activeAppearance],
+      activeAppearance,
+      diffToolRolesByAppearance[activeAppearance],
+    );
+  }, [activeAppearance, colorsByAppearance, diffToolRolesByAppearance, open]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores the document theme when the editor closes or unmounts
   useEffect(() => {
@@ -868,6 +897,12 @@ export function ThemeEditorPanel({
               ...Object.fromEntries(editedModes.map((mode) => [mode, colorsForSave[mode]])),
             },
             statusRoles: mergeTarget.statusRoles,
+            diffToolRoles: {
+              ...mergeTarget.diffToolRoles,
+              ...Object.fromEntries(
+                editedModes.map((mode) => [mode, diffToolRolesByAppearance[mode]]),
+              ),
+            },
             ...(mergeTarget.managed === true && !isAdvanced ? { managed: true } : {}),
           }),
           ...(mergeTarget.collection ? { collection: mergeTarget.collection } : {}),
@@ -888,6 +923,7 @@ export function ThemeEditorPanel({
               ? { variants: { [variantAppearance]: colorsForSave[variantAppearance] } }
               : {}),
             statusRoles: editingTheme.statusRoles,
+            diffToolRoles: diffToolRolesByAppearance,
             ...(isAdvanced ? {} : { managed: true }),
           }),
           ...(editingTheme.collection ? { collection: editingTheme.collection } : {}),
@@ -914,6 +950,10 @@ export function ThemeEditorPanel({
               [activeAppearance]: colorsForSave[activeAppearance],
             },
             statusRoles: mergeTarget.statusRoles,
+            diffToolRoles: {
+              ...mergeTarget.diffToolRoles,
+              [activeAppearance]: diffToolRolesByAppearance[activeAppearance],
+            },
             ...(mergeTarget.managed === true && !isAdvanced ? { managed: true } : {}),
           }),
           ...(mergeTarget.collection ? { collection: mergeTarget.collection } : {}),
@@ -925,6 +965,7 @@ export function ThemeEditorPanel({
             name,
             appearance: activeAppearance,
             colors: colorsForSave[activeAppearance],
+            diffToolRoles: diffToolRolesByAppearance,
             ...(isAdvanced ? {} : { managed: true }),
           }),
         );
@@ -1069,6 +1110,45 @@ export function ThemeEditorPanel({
     </div>
   );
 
+  const updateDiffToolRole = (role: ThemeDiffToolRole, value: string | undefined) => {
+    setDiffToolRolesByAppearance((current) => {
+      const kept = Object.entries(current[activeAppearance] ?? {}).filter(
+        ([name]) => name !== role,
+      );
+      return {
+        ...current,
+        [activeAppearance]: Object.fromEntries(
+          value === undefined ? kept : [...kept, [role, value]],
+        ),
+      };
+    });
+  };
+
+  const renderDiffToolFields = () => {
+    const resolved = resolveDiffToolRoles(
+      colorsByAppearance[activeAppearance],
+      undefined,
+      activeAppearance,
+    );
+    return (
+      <section className="space-y-2">
+        <h4 className="text-sm font-medium text-foreground">{t("Diffs and tool calls")}</h4>
+        <div className="grid gap-1">
+          {THEME_DIFF_TOOL_ROLES.map((role) => (
+            <ThemeOptionalColorField
+              key={role}
+              derivedValue={resolved[role].color}
+              id={role}
+              label={t(DIFF_TOOL_ROLE_LABELS[role])}
+              onChange={(value) => updateDiffToolRole(role, value)}
+              value={diffToolRolesByAppearance[activeAppearance]?.[role]}
+            />
+          ))}
+        </div>
+      </section>
+    );
+  };
+
   const renderColorFields = () => {
     const query = roleQuery.trim().toLowerCase();
     const groups = THEME_EDITOR_ROLE_GROUPS.map((group) => ({
@@ -1093,6 +1173,7 @@ export function ThemeEditorPanel({
         {groups.length === 0 ? (
           <p className="text-xs text-muted-foreground">{t("No matches.")}</p>
         ) : null}
+        {query === "" ? renderDiffToolFields() : null}
       </div>
     ) : (
       <div className="grid gap-1">

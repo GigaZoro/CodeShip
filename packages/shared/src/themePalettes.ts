@@ -111,6 +111,23 @@ export type ThemeStatusRole =
   | "doneUnreadSurface";
 /** Optional per-appearance colours for the status salience levels; absent roles keep today's colours. */
 export type ThemeStatusRoles = Readonly<Partial<Record<ThemeStatusRole, string>>>;
+export const THEME_DIFF_TOOL_ROLES = [
+  "diffAdded",
+  "diffRemoved",
+  "diffHunk",
+  "toolRunning",
+  "toolSuccess",
+  "toolError",
+  "diffAddedSurface",
+  "diffRemovedSurface",
+  "diffHunkSurface",
+  "toolRunningSurface",
+  "toolSuccessSurface",
+  "toolErrorSurface",
+] as const;
+export type ThemeDiffToolRole = (typeof THEME_DIFF_TOOL_ROLES)[number];
+/** Optional per-appearance colours for diffs and tool cards; absent roles are derived from the palette. */
+export type ThemeDiffToolRoles = Readonly<Partial<Record<ThemeDiffToolRole, string>>>;
 export type ThemeDefinition = Readonly<{
   id: string;
   label: string;
@@ -123,6 +140,7 @@ export type ThemeDefinition = Readonly<{
   /** The 16 ANSI colours per appearance; terminals use their standard palette when a theme omits it. */
   terminalPalette?: Readonly<Partial<Record<ThemeAppearance, ReadonlyArray<string>>>>;
   statusRoles?: Readonly<Partial<Record<ThemeAppearance, ThemeStatusRoles>>>;
+  diffToolRoles?: Readonly<Partial<Record<ThemeAppearance, ThemeDiffToolRoles>>>;
 }>;
 
 export const TERMINAL_ANSI_COLOR_COUNT = 16;

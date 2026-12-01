@@ -16,6 +16,7 @@ import {
   getThemeModes,
   getCustomThemes,
   getStandardPaintedThemeColors,
+  diffToolVariables,
   getStandardThemeColors,
   getStoredCustomThemeCollection,
   invalidateCustomThemes,
@@ -143,6 +144,74 @@ describe("theme files", () => {
     expect(parseThemeFile(JSON.parse(serializeThemeFile(theme))).statusRoles).toEqual(
       theme.statusRoles,
     );
+  });
+
+  it("round-trips diff and tool roles through a theme file and drops invalid entries", () => {
+    const theme = parseThemeFile({
+      version: THEME_FILE_VERSION,
+      name: "Signals",
+      appearance: "dark",
+      colors: { canvas: "#101010" },
+      diffToolRoles: {
+        dark: { diffAdded: "#33cc66", toolErrorSurface: "not a color", bogus: "#ffffff" },
+        sepia: { diffAdded: "#ffffff" },
+      },
+    });
+    expect(Object.keys(theme.diffToolRoles ?? {})).toEqual(["dark"]);
+    expect(Object.keys(theme.diffToolRoles?.dark ?? {})).toEqual(["diffAdded"]);
+    expect(parseThemeFile(JSON.parse(serializeThemeFile(theme))).diffToolRoles).toEqual(
+      theme.diffToolRoles,
+    );
+    expect(
+      "diffToolRoles" in
+        parseThemeFile({
+          version: THEME_FILE_VERSION,
+          name: "Plain",
+          appearance: "dark",
+          colors: { canvas: "#101010" },
+        }),
+    ).toBe(false);
+  });
+
+  it("gives a theme without diff and tool roles the same variables as one that sets them", () => {
+    const colors = getStandardThemeColors("light");
+    const derived = diffToolVariables(colors, undefined, "light");
+    const explicit = diffToolVariables(
+      colors,
+      {
+        diffAdded: "#116611",
+        diffRemoved: "#991111",
+        diffHunk: "#555555",
+        toolRunning: "#1a3f99",
+        toolSuccess: "#116611",
+        toolError: "#991111",
+        diffAddedSurface: "#e6ffe6",
+        diffRemovedSurface: "#ffe6e6",
+        diffHunkSurface: "#f0f0f0",
+        toolRunningSurface: "#e6eeff",
+        toolSuccessSurface: "#e6ffe6",
+        toolErrorSurface: "#ffe6e6",
+      },
+      "light",
+    );
+    expect(Object.keys(derived)).toEqual(Object.keys(explicit));
+    expect(explicit["--diff-role-added"]).toBe("#116611");
+    expect(derived).toMatchInlineSnapshot(`
+      {
+        "--diff-role-added": "#047857",
+        "--diff-role-added-surface": "color-mix(in srgb, var(--code-background) 84%, var(--diff-addition) 16%)",
+        "--diff-role-hunk": "#68686a",
+        "--diff-role-hunk-surface": "color-mix(in srgb, var(--code-background) 97%, var(--code-foreground))",
+        "--diff-role-removed": "#b91c1c",
+        "--diff-role-removed-surface": "color-mix(in srgb, var(--code-background) 84%, var(--diff-deletion) 16%)",
+        "--tool-role-error": "oklch(0.509494 0.208583 28.513)",
+        "--tool-role-error-surface": "color-mix(in srgb, var(--background) 90%, var(--tool-role-error) 10%)",
+        "--tool-role-running": "#1d4ed8",
+        "--tool-role-running-surface": "color-mix(in srgb, var(--background) 90%, var(--tool-role-running) 10%)",
+        "--tool-role-success": "#047857",
+        "--tool-role-success-surface": "color-mix(in srgb, var(--background) 90%, var(--tool-role-success) 10%)",
+      }
+    `);
   });
 
   it("keeps a theme without status roles free of the field", () => {

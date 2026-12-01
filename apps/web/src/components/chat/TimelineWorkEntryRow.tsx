@@ -520,7 +520,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
             />
           ) : null}
           {receipt?.status === "succeeded" && !showFailedIndicator ? (
-            <CheckIcon aria-hidden className="size-3 shrink-0 text-icon-muted" />
+            <CheckIcon aria-hidden className="size-3 shrink-0 text-tool-success" />
           ) : null}
           {receiptText ? (
             <span className="shrink-0 text-xs tabular-nums text-muted-foreground">

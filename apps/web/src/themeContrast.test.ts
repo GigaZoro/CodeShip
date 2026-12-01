@@ -10,6 +10,7 @@ import {
   fixAllThemeContrast,
   fixThemeContrastPair,
   terminalPaletteContrastFailures,
+  diffToolContrastFailures,
   THEME_CONTRAST_PAIRS,
   themeContrastFailures,
 } from "./themeContrast";
@@ -59,6 +60,56 @@ describe("theme contrast", () => {
       ),
     );
     expect([...failures, ...standard]).toEqual([]);
+  });
+
+  it("keeps derived and explicit diff and tool roles readable in every built-in theme", () => {
+    const explicit = {
+      light: {
+        diffAdded: "#116611",
+        diffRemoved: "#991111",
+        toolRunning: "#1a3f99",
+        toolSuccess: "#116611",
+        toolError: "#991111",
+      },
+      dark: {
+        diffAdded: "#66dd66",
+        diffRemoved: "#ff8888",
+        toolRunning: "#88aaff",
+        toolSuccess: "#66dd66",
+        toolError: "#ff8888",
+      },
+    } as const;
+    const failures = [
+      ...BUILT_IN_THEMES.flatMap((theme) =>
+        getThemeModes(theme).map((appearance) => ({
+          theme: theme.id,
+          appearance,
+          colors: getThemeColorsForMode(theme, appearance)!,
+        })),
+      ),
+      ...(["light", "dark"] as const).map((appearance) => ({
+        theme: "standard",
+        appearance,
+        colors: getStandardThemeColors(appearance),
+      })),
+    ].flatMap(({ theme, appearance, colors }) =>
+      [undefined, explicit[appearance]].flatMap((roles) =>
+        diffToolContrastFailures(colors, roles, appearance).map(
+          ({ foreground, background, ratio, minimum }) =>
+            `${theme} ${appearance} ${roles ? "explicit" : "derived"}: ${foreground} on ${background} ${ratio.toFixed(2)} < ${minimum}`,
+        ),
+      ),
+    );
+    expect(failures).toEqual([]);
+  });
+
+  it("flags an explicit diff colour that is unreadable on the code surface", () => {
+    const colors = getStandardThemeColors("light");
+    expect(
+      diffToolContrastFailures(colors, { diffAdded: colors.codeBackground }, "light").map(
+        ({ foreground, background }) => `${foreground} on ${background}`,
+      ),
+    ).toContain("diffAdded on codeBackground");
   });
 
   it("keeps every identity rail tone at 3:1 on the sidebar, header and rows in every theme", () => {

@@ -290,6 +290,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --color-status-alarm-surface: var(--status-alarm-surface, var(--error-surface));
   --color-status-done-unread-surface: var(--status-done-unread-surface, var(--accent));
   --color-tool-error-icon: var(--tool-error-icon);
+  --color-tool-running: var(--tool-role-running, var(--info-foreground));
+  --color-tool-success: var(--tool-role-success, var(--success-foreground));
+  --color-tool-running-surface: var(--tool-role-running-surface, transparent);
+  --color-tool-success-surface: var(--tool-role-success-surface, transparent);
+  --color-tool-error-surface: var(--tool-role-error-surface, var(--error-surface));
   --color-error: var(--error);
   --color-error-surface: var(--error-surface);
   --color-update-foreground: var(--update-foreground);
@@ -1218,7 +1223,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --accent-foreground: var(--color-zinc-900);
   --error: var(--color-red-500);
   --error-foreground: var(--color-red-700);
-  --tool-error-icon: var(--error);
+  --tool-error-icon: var(--tool-role-error, var(--error));
   --error-surface: color-mix(in srgb, var(--error) 8%, transparent);
   --destructive: var(--error);
   --border: var(--color-zinc-200);
@@ -1279,7 +1284,6 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     --message-surface: color-mix(in srgb, var(--color-neutral-950) 92%, var(--color-white));
     --error: color-mix(in srgb, var(--color-red-500) 90%, var(--color-white));
     --error-foreground: var(--color-red-400);
-    --tool-error-icon: #fca5a5;
     --error-surface: color-mix(in srgb, var(--error) 16%, transparent);
     --border: --alpha(var(--color-white) / 8%);
     --input: --alpha(var(--color-white) / 11%);
@@ -1431,7 +1435,7 @@ html[data-theme-id]:not([data-theme-id=""]) {
   --message-action-hover: var(--app-theme-message-action-hover);
   --error: var(--app-theme-error);
   --error-foreground: var(--app-theme-error-foreground);
-  --tool-error-icon: var(--error-foreground);
+  --tool-error-icon: var(--tool-role-error, var(--error-foreground));
   --error-surface: var(--app-theme-error-surface);
   --destructive: var(--error);
   --destructive-foreground: var(--error-foreground);
@@ -2432,10 +2436,16 @@ code {
 }
 
 :root {
-  --diff-addition: var(--success);
-  --diff-deletion: var(--destructive);
-  --diff-addition-foreground: light-dark(var(--color-emerald-700), var(--color-emerald-400));
-  --diff-deletion-foreground: light-dark(var(--color-red-700), var(--color-red-400));
+  --diff-addition: var(--diff-role-added, var(--success));
+  --diff-deletion: var(--diff-role-removed, var(--destructive));
+  --diff-addition-foreground: var(
+    --diff-role-added,
+    light-dark(var(--color-emerald-700), var(--color-emerald-400))
+  );
+  --diff-deletion-foreground: var(
+    --diff-role-removed,
+    light-dark(var(--color-red-700), var(--color-red-400))
+  );
 }
 
 /* Interface density. Comfortable is the default; compact tightens the sidebar rows, the
@@ -2482,12 +2492,37 @@ code {
   --diff-deletion-foreground: var(--diff-deletion);
   --diffs-addition-color-override: var(--diff-addition);
   --diffs-deletion-color-override: var(--diff-deletion);
+  /* Beats a theme's own row surfaces, which are inline, so the setting wins. Mixes match
+     DIFF_SURFACE_MIX in themePalette.ts. */
+  --diff-role-added-surface: color-mix(
+    in srgb,
+    var(--code-background) 84%,
+    var(--diff-addition)
+  ) !important;
+  --diff-role-removed-surface: color-mix(
+    in srgb,
+    var(--code-background) 84%,
+    var(--diff-deletion)
+  ) !important;
   --trees-status-added-override: var(--diff-addition);
   --trees-status-deleted-override: var(--diff-deletion);
   --trees-status-untracked-override: var(--diff-addition);
   --trees-git-added-color-override: var(--diff-addition);
   --trees-git-deleted-color-override: var(--diff-deletion);
   --trees-git-untracked-color-override: var(--diff-addition);
+
+  @variant dark {
+    --diff-role-added-surface: color-mix(
+      in srgb,
+      var(--code-background) 76%,
+      var(--diff-addition)
+    ) !important;
+    --diff-role-removed-surface: color-mix(
+      in srgb,
+      var(--code-background) 76%,
+      var(--diff-deletion)
+    ) !important;
+  }
 }
 
 .diff-render-surface diffs-container {

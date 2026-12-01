@@ -20,10 +20,13 @@ import {
   RESERVED_THEME_IDS,
   TERMINAL_ANSI_COLOR_COUNT,
   THEME_COLOR_ROLES,
+  THEME_DIFF_TOOL_ROLES,
   type ThemeAppearance,
   type ThemeColorRole,
   type ThemeColors,
   type ThemeDefinition,
+  type ThemeDiffToolRole,
+  type ThemeDiffToolRoles,
   type ThemeStatusRole,
   type ThemeStatusRoles,
   type ThemeVariants,
@@ -73,6 +76,7 @@ export type ThemeFile = Readonly<{
   collection?: ThemeCollection;
   managed?: boolean;
   statusRoles?: ThemeDefinition["statusRoles"];
+  diffToolRoles?: ThemeDefinition["diffToolRoles"];
 }>;
 
 const THEME_STATUS_ROLE_NAMES = [
@@ -177,6 +181,23 @@ function parseThemeStatusRoles(value: unknown): ThemeDefinition["statusRoles"] |
   return Object.keys(parsed).length > 0 ? parsed : undefined;
 }
 
+/** Keeps the appearances and role names it knows and the colours it can parse; drops the rest. */
+function parseThemeDiffToolRoles(value: unknown): ThemeDefinition["diffToolRoles"] | undefined {
+  if (!isRecord(value)) return undefined;
+  const parsed: Partial<Record<ThemeAppearance, ThemeDiffToolRoles>> = {};
+  for (const appearance of ["light", "dark"] as const) {
+    const roles = value[appearance];
+    if (!isRecord(roles)) continue;
+    const kept: Partial<Record<ThemeDiffToolRole, string>> = {};
+    for (const role of THEME_DIFF_TOOL_ROLES) {
+      const normalized = toCanonicalThemeColor(roles[role]);
+      if (normalized) kept[role] = normalized;
+    }
+    if (Object.keys(kept).length > 0) parsed[appearance] = kept;
+  }
+  return Object.keys(parsed).length > 0 ? parsed : undefined;
+}
+
 function parseStoredThemeColors(value: unknown, appearance: ThemeAppearance): ThemeColors | null {
   if (!isRecord(value)) return null;
   return { ...getDefaultThemeColors(appearance), ...lenientThemeColorOverrides(value) };
@@ -211,6 +232,7 @@ function parseStoredTheme(value: unknown): ThemeDefinition | null {
   if (value.variants !== undefined && variants === null) return null;
   const collection = parseThemeCollection(value.collection);
   const statusRoles = parseThemeStatusRoles(value.statusRoles);
+  const diffToolRoles = parseThemeDiffToolRoles(value.diffToolRoles);
 
   return {
     id: value.id,
@@ -220,6 +242,7 @@ function parseStoredTheme(value: unknown): ThemeDefinition | null {
     ...(variants ? { variants } : {}),
     ...(collection ? { collection } : {}),
     ...(statusRoles ? { statusRoles } : {}),
+    ...(diffToolRoles ? { diffToolRoles } : {}),
     ...(value.managed === true ? { managed: true } : {}),
   };
 }
@@ -880,6 +903,166 @@ function applyStatusVariables(
     const value = roles?.[role as keyof typeof STATUS_SURFACE_VARIABLES];
     if (value !== undefined && isThemeColor(value)) root.style.setProperty(variable, value);
     else root.style.removeProperty(variable);
+  }
+}
+
+const DIFF_TOOL_VARIABLES = {
+  diffAdded: "--diff-role-added",
+  diffRemoved: "--diff-role-removed",
+  diffHunk: "--diff-role-hunk",
+  toolRunning: "--tool-role-running",
+  toolSuccess: "--tool-role-success",
+  toolError: "--tool-role-error",
+  diffAddedSurface: "--diff-role-added-surface",
+  diffRemovedSurface: "--diff-role-removed-surface",
+  diffHunkSurface: "--diff-role-hunk-surface",
+  toolRunningSurface: "--tool-role-running-surface",
+  toolSuccessSurface: "--tool-role-success-surface",
+  toolErrorSurface: "--tool-role-error-surface",
+} as const satisfies Record<ThemeDiffToolRole, string>;
+
+/** Starting hues for the derived colours; each is solved to read on the surfaces it sits on. */
+const DIFF_TOOL_BASE_COLORS = {
+  light: {
+    diffAdded: "#047857",
+    diffRemoved: "#b91c1c",
+    toolRunning: "#1d4ed8",
+    toolSuccess: "#047857",
+  },
+  dark: {
+    diffAdded: "#34d399",
+    diffRemoved: "#f87171",
+    toolRunning: "#60a5fa",
+    toolSuccess: "#34d399",
+  },
+} as const;
+
+/** The share of its colour a derived surface takes; the blue-orange rule in index.css repeats the diff pair. */
+const DIFF_SURFACE_MIX = { light: 0.16, dark: 0.24 } as const;
+const TOOL_SURFACE_MIX = { light: 0.1, dark: 0.16 } as const;
+const DIFF_TOOL_TEXT_CONTRAST = 4.5;
+
+export type ResolvedDiffToolRole = Readonly<{ css: string; color: string }>;
+
+/**
+ * Every diff and tool role as the CSS value to paint and the opaque colour it resolves to. Roles
+ * a theme omits derive from its palette; a derived surface mixes its own role's colour into the
+ * surface it sits on, so an explicit colour carries its surface with it.
+ */
+export function resolveDiffToolRoles(
+  colors: ThemeColors,
+  roles: ThemeDiffToolRoles | undefined,
+  appearance: ThemeAppearance,
+): Readonly<Record<ThemeDiffToolRole, ResolvedDiffToolRole>> {
+  const canvas = parseThemeRgbColor(colors.canvas, THEME_BLACK_FOREGROUND);
+  const code = parseThemeRgbColor(colors.codeBackground, canvas);
+  const codeForeground = parseThemeRgbColor(colors.codeForeground, THEME_BLACK_FOREGROUND);
+  const explicit = (role: ThemeDiffToolRole) => {
+    const value = roles?.[role];
+    return value !== undefined && isThemeColor(value) ? value : undefined;
+  };
+  const resolved = {} as Record<ThemeDiffToolRole, ResolvedDiffToolRole>;
+  const solved = (base: string, surfaces: ReadonlyArray<ThemeRgbColor>) =>
+    readableThemeColorOn(base, surfaces.map(themeRgbToHexColor), DIFF_TOOL_TEXT_CONTRAST);
+  const setColor = (role: ThemeDiffToolRole, derive: () => string, under: ThemeRgbColor) => {
+    const css = explicit(role) ?? derive();
+    resolved[role] = { css, color: themeRgbToHexColor(parseThemeRgbColor(css, under)) };
+  };
+  const setSurface = (
+    role: ThemeDiffToolRole,
+    derive: () => Readonly<{ css: string; rgb: ThemeRgbColor }>,
+    under: ThemeRgbColor,
+  ) => {
+    const css = explicit(role);
+    if (css !== undefined) {
+      resolved[role] = { css, color: themeRgbToHexColor(parseThemeRgbColor(css, under)) };
+      return;
+    }
+    const derived = derive();
+    resolved[role] = { css: derived.css, color: themeRgbToHexColor(derived.rgb) };
+  };
+  const mixInto = (
+    under: ThemeRgbColor,
+    underVariable: string,
+    role: ThemeDiffToolRole,
+    colorVariable: string,
+    amount: number,
+  ) => {
+    const percent = Math.round(amount * 100);
+    return {
+      css: `color-mix(in srgb, var(${underVariable}) ${100 - percent}%, var(${colorVariable}) ${percent}%)`,
+      rgb: mixThemeRgbColors(under, parseThemeRgbColor(resolved[role].color, under), amount),
+    };
+  };
+
+  const base = DIFF_TOOL_BASE_COLORS[appearance];
+  const hunkSurface = mixThemeRgbColors(code, codeForeground, 0.03);
+  setColor("diffAdded", () => solved(base.diffAdded, [canvas, code]), code);
+  setColor("diffRemoved", () => solved(base.diffRemoved, [canvas, code]), code);
+  setColor(
+    "diffHunk",
+    () =>
+      solved(themeRgbToHexColor(mixThemeRgbColors(code, codeForeground, 0.7)), [code, hunkSurface]),
+    code,
+  );
+  setColor("toolRunning", () => solved(base.toolRunning, [canvas]), canvas);
+  setColor("toolSuccess", () => solved(base.toolSuccess, [canvas]), canvas);
+  setColor("toolError", () => solved(colors.errorForeground, [canvas]), canvas);
+
+  const diffMix = DIFF_SURFACE_MIX[appearance];
+  const toolMix = TOOL_SURFACE_MIX[appearance];
+  setSurface(
+    "diffAddedSurface",
+    () => mixInto(code, "--code-background", "diffAdded", "--diff-addition", diffMix),
+    code,
+  );
+  setSurface(
+    "diffRemovedSurface",
+    () => mixInto(code, "--code-background", "diffRemoved", "--diff-deletion", diffMix),
+    code,
+  );
+  setSurface(
+    "diffHunkSurface",
+    () => ({
+      css: "color-mix(in srgb, var(--code-background) 97%, var(--code-foreground))",
+      rgb: hunkSurface,
+    }),
+    code,
+  );
+  for (const [role, colorRole] of [
+    ["toolRunningSurface", "toolRunning"],
+    ["toolSuccessSurface", "toolSuccess"],
+    ["toolErrorSurface", "toolError"],
+  ] as const) {
+    setSurface(
+      role,
+      () => mixInto(canvas, "--background", colorRole, DIFF_TOOL_VARIABLES[colorRole], toolMix),
+      canvas,
+    );
+  }
+  return resolved;
+}
+
+/** Every theme gets the same variable names, so one that omits the roles matches one that sets them. */
+export function diffToolVariables(
+  colors: ThemeColors,
+  roles: ThemeDiffToolRoles | undefined,
+  appearance: ThemeAppearance,
+): Readonly<Record<string, string>> {
+  const resolved = resolveDiffToolRoles(colors, roles, appearance);
+  return Object.fromEntries(
+    THEME_DIFF_TOOL_ROLES.map((role) => [DIFF_TOOL_VARIABLES[role], resolved[role].css]),
+  );
+}
+
+function applyDiffToolVariables(
+  root: HTMLElement,
+  colors: ThemeColors,
+  roles: ThemeDiffToolRoles | undefined,
+  appearance: ThemeAppearance,
+): void {
+  for (const [variable, value] of Object.entries(diffToolVariables(colors, roles, appearance))) {
+    root.style.setProperty(variable, value);
   }
 }
 
@@ -1651,6 +1834,7 @@ export function parseThemeFile(value: unknown): ThemeDefinition {
 
   const overrides = parseThemeColorOverrides(rawColors);
   const statusRoles = parseThemeStatusRoles(value.statusRoles);
+  const diffToolRoles = parseThemeDiffToolRoles(value.diffToolRoles);
   const collection = parseThemeCollection(value.collection);
   if (value.collection !== undefined && !collection) {
     throw new Error(t("Theme collections need a valid id and label."));
@@ -1685,6 +1869,7 @@ export function parseThemeFile(value: unknown): ThemeDefinition {
     ...(Object.keys(variants).length > 0 ? { variants } : {}),
     ...(collection ? { collection } : {}),
     ...(statusRoles ? { statusRoles } : {}),
+    ...(diffToolRoles ? { diffToolRoles } : {}),
     ...(value.managed === true ? { managed: true } : {}),
   };
 }
@@ -1700,6 +1885,7 @@ export function serializeThemeFile(theme: ThemeDefinition): string {
     ...(canonicalTheme.variants ? { variants: canonicalTheme.variants } : {}),
     ...(canonicalTheme.collection ? { collection: canonicalTheme.collection } : {}),
     ...(canonicalTheme.statusRoles ? { statusRoles: canonicalTheme.statusRoles } : {}),
+    ...(canonicalTheme.diffToolRoles ? { diffToolRoles: canonicalTheme.diffToolRoles } : {}),
     ...(canonicalTheme.managed ? { managed: true } : {}),
   };
   return `${JSON.stringify(file, null, 2)}\n`;
@@ -1776,7 +1962,11 @@ export function getThemeColorVariable(role: ThemeColorRole): string {
 export const THEME_PREVIEW_ID = "__preview";
 
 /** Callers must restore the stored theme with refreshTheme when the draft closes. */
-export function applyThemeColorPreview(colors: ThemeColors, appearance: ThemeAppearance): void {
+export function applyThemeColorPreview(
+  colors: ThemeColors,
+  appearance: ThemeAppearance,
+  diffToolRoles?: ThemeDiffToolRoles,
+): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   if (!root?.style) return;
@@ -1787,6 +1977,7 @@ export function applyThemeColorPreview(colors: ThemeColors, appearance: ThemeApp
     if (isThemeColor(value)) root.style.setProperty(APP_THEME_VARIABLES[role], value);
   }
   applyStatusVariables(root, colors, undefined);
+  applyDiffToolVariables(root, colors, diffToolRoles, appearance);
   applyTerminalPalette(root, undefined);
   setThemePreviewAppearance(appearance);
 }
@@ -1825,6 +2016,7 @@ export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppe
       root.style.setProperty(APP_THEME_VARIABLES[role], value);
     }
     applyStatusVariables(root, colors, palette.statusRoles?.[mode]);
+    applyDiffToolVariables(root, colors, palette.diffToolRoles?.[mode], mode);
     applyTerminalPalette(root, palette.terminalPalette?.[mode]);
     return;
   }
@@ -1834,7 +2026,10 @@ export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppe
   for (const variable of Object.values(APP_THEME_VARIABLES)) {
     root.style.removeProperty(variable);
   }
-  applyStatusVariables(root, getStandardPaintedThemeColors(appearance ?? "light"), undefined);
+  const standardAppearance = appearance ?? "light";
+  const standardColors = getStandardPaintedThemeColors(standardAppearance);
+  applyStatusVariables(root, standardColors, undefined);
+  applyDiffToolVariables(root, standardColors, undefined, standardAppearance);
 }
 
 export function resolveThemeAppearance(
