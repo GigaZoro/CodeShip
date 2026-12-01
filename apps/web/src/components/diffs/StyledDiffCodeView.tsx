@@ -9,7 +9,11 @@ import {
 /* oxlint-enable eslint/no-restricted-imports */
 import type { Ref } from "react";
 
-import { DIFF_SURFACE_THEME_UNSAFE_CSS } from "~/lib/diffRendering";
+import {
+  DIFF_SURFACE_THEME_UNSAFE_CSS,
+  HUNK_SURFACE_FALLBACK,
+  HUNK_TEXT_FALLBACK,
+} from "~/lib/diffRendering";
 import { DiffWorkerPoolProvider } from "../DiffWorkerPoolProvider";
 
 export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
@@ -115,18 +119,18 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
   /* Exact and margin-free: the virtualizer places rows from hunkSeparatorHeight below. */
   height: 24px !important;
   margin-block: 0 !important;
-  --diffs-bg-separator: var(--diff-role-hunk-surface);
+  --diffs-bg-separator: var(--diff-role-hunk-surface, ${HUNK_SURFACE_FALLBACK});
 }
 
 :is([data-separator="line-info"], [data-separator="line-info-basic"]) [data-separator-content] {
-  color: var(--diff-role-hunk) !important;
+  color: var(--diff-role-hunk, ${HUNK_TEXT_FALLBACK}) !important;
   font-family: var(--font-sans) !important;
   font-size: 11px !important;
   text-decoration: none !important;
 }
 
 :is([data-separator="line-info"], [data-separator="line-info-basic"]) [data-expand-button] {
-  color: var(--diff-role-hunk) !important;
+  color: var(--diff-role-hunk, ${HUNK_TEXT_FALLBACK}) !important;
 }
 
 :is([data-separator="line-info"], [data-separator="line-info-basic"])[data-expand-index]

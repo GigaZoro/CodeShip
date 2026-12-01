@@ -292,9 +292,6 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --color-tool-error-icon: var(--tool-error-icon);
   --color-tool-running: var(--tool-role-running, var(--info-foreground));
   --color-tool-success: var(--tool-role-success, var(--success-foreground));
-  --color-tool-running-surface: var(--tool-role-running-surface, transparent);
-  --color-tool-success-surface: var(--tool-role-success-surface, transparent);
-  --color-tool-error-surface: var(--tool-role-error-surface, var(--error-surface));
   --color-error: var(--error);
   --color-error-surface: var(--error-surface);
   --color-update-foreground: var(--update-foreground);
@@ -2492,37 +2489,16 @@ code {
   --diff-deletion-foreground: var(--diff-deletion);
   --diffs-addition-color-override: var(--diff-addition);
   --diffs-deletion-color-override: var(--diff-deletion);
-  /* Beats a theme's own row surfaces, which are inline, so the setting wins. Mixes match
-     DIFF_SURFACE_MIX in themePalette.ts. */
-  --diff-role-added-surface: color-mix(
-    in srgb,
-    var(--code-background) 84%,
-    var(--diff-addition)
-  ) !important;
-  --diff-role-removed-surface: color-mix(
-    in srgb,
-    var(--code-background) 84%,
-    var(--diff-deletion)
-  ) !important;
+  /* Drops a theme's own row surfaces, which are inline, so the diff stylesheets mix this
+     scheme's tints from the code background instead. */
+  --diff-role-added-surface: initial !important;
+  --diff-role-removed-surface: initial !important;
   --trees-status-added-override: var(--diff-addition);
   --trees-status-deleted-override: var(--diff-deletion);
   --trees-status-untracked-override: var(--diff-addition);
   --trees-git-added-color-override: var(--diff-addition);
   --trees-git-deleted-color-override: var(--diff-deletion);
   --trees-git-untracked-color-override: var(--diff-addition);
-
-  @variant dark {
-    --diff-role-added-surface: color-mix(
-      in srgb,
-      var(--code-background) 76%,
-      var(--diff-addition)
-    ) !important;
-    --diff-role-removed-surface: color-mix(
-      in srgb,
-      var(--code-background) 76%,
-      var(--diff-deletion)
-    ) !important;
-  }
 }
 
 .diff-render-surface diffs-container {

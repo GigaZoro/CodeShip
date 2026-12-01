@@ -20,6 +20,8 @@ import {
   RESERVED_THEME_IDS,
   TERMINAL_ANSI_COLOR_COUNT,
   THEME_COLOR_ROLES,
+  DIFF_SURFACE_MIX,
+  HUNK_SURFACE_MIX,
   THEME_DIFF_TOOL_ROLES,
   type ThemeAppearance,
   type ThemeColorRole,
@@ -916,9 +918,6 @@ const DIFF_TOOL_VARIABLES = {
   diffAddedSurface: "--diff-role-added-surface",
   diffRemovedSurface: "--diff-role-removed-surface",
   diffHunkSurface: "--diff-role-hunk-surface",
-  toolRunningSurface: "--tool-role-running-surface",
-  toolSuccessSurface: "--tool-role-success-surface",
-  toolErrorSurface: "--tool-role-error-surface",
 } as const satisfies Record<ThemeDiffToolRole, string>;
 
 /** Starting hues for the derived colours; each is solved to read on the surfaces it sits on. */
@@ -937,17 +936,25 @@ const DIFF_TOOL_BASE_COLORS = {
   },
 } as const;
 
-/** The share of its colour a derived surface takes; the blue-orange rule in index.css repeats the diff pair. */
-const DIFF_SURFACE_MIX = { light: 0.16, dark: 0.24 } as const;
-const TOOL_SURFACE_MIX = { light: 0.1, dark: 0.16 } as const;
 const DIFF_TOOL_TEXT_CONTRAST = 4.5;
 
-export type ResolvedDiffToolRole = Readonly<{ css: string; color: string }>;
+/** The hex colour of `amount` of `overlay` mixed into `base`, as the diff stylesheets' colour-mix does. */
+export function mixThemeColors(base: string, overlay: string, amount: number): string {
+  const under = parseThemeRgbColor(base, THEME_BLACK_FOREGROUND);
+  return themeRgbToHexColor(mixThemeRgbColors(under, parseThemeRgbColor(overlay, under), amount));
+}
+
+export type ResolvedDiffToolRole = Readonly<{
+  /** The value to paint. */
+  css: string;
+  /** The opaque colour it resolves to; for a derived surface, the one on the code background. */
+  color: string;
+  explicit: boolean;
+}>;
 
 /**
- * Every diff and tool role as the CSS value to paint and the opaque colour it resolves to. Roles
- * a theme omits derive from its palette; a derived surface mixes its own role's colour into the
- * surface it sits on, so an explicit colour carries its surface with it.
+ * Every diff and tool role as the opaque colour it resolves to. Roles a theme omits derive from
+ * its palette; a derived row surface is mixed where it is painted, so it carries no CSS value.
  */
 export function resolveDiffToolRoles(
   colors: ThemeColors,
@@ -964,86 +971,59 @@ export function resolveDiffToolRoles(
   const resolved = {} as Record<ThemeDiffToolRole, ResolvedDiffToolRole>;
   const solved = (base: string, surfaces: ReadonlyArray<ThemeRgbColor>) =>
     readableThemeColorOn(base, surfaces.map(themeRgbToHexColor), DIFF_TOOL_TEXT_CONTRAST);
-  const setColor = (role: ThemeDiffToolRole, derive: () => string, under: ThemeRgbColor) => {
-    const css = explicit(role) ?? derive();
-    resolved[role] = { css, color: themeRgbToHexColor(parseThemeRgbColor(css, under)) };
-  };
-  const setSurface = (
-    role: ThemeDiffToolRole,
-    derive: () => Readonly<{ css: string; rgb: ThemeRgbColor }>,
-    under: ThemeRgbColor,
-  ) => {
-    const css = explicit(role);
-    if (css !== undefined) {
-      resolved[role] = { css, color: themeRgbToHexColor(parseThemeRgbColor(css, under)) };
-      return;
-    }
-    const derived = derive();
-    resolved[role] = { css: derived.css, color: themeRgbToHexColor(derived.rgb) };
-  };
-  const mixInto = (
-    under: ThemeRgbColor,
-    underVariable: string,
-    role: ThemeDiffToolRole,
-    colorVariable: string,
-    amount: number,
-  ) => {
-    const percent = Math.round(amount * 100);
-    return {
-      css: `color-mix(in srgb, var(${underVariable}) ${100 - percent}%, var(${colorVariable}) ${percent}%)`,
-      rgb: mixThemeRgbColors(under, parseThemeRgbColor(resolved[role].color, under), amount),
+  const set = (role: ThemeDiffToolRole, derive: () => string, under: ThemeRgbColor) => {
+    const given = explicit(role);
+    const css = given ?? derive();
+    resolved[role] = {
+      css,
+      color: themeRgbToHexColor(parseThemeRgbColor(css, under)),
+      explicit: given !== undefined,
     };
   };
 
   const base = DIFF_TOOL_BASE_COLORS[appearance];
-  const hunkSurface = mixThemeRgbColors(code, codeForeground, 0.03);
-  setColor("diffAdded", () => solved(base.diffAdded, [canvas, code]), code);
-  setColor("diffRemoved", () => solved(base.diffRemoved, [canvas, code]), code);
-  setColor(
+  const hunkSurface = mixThemeRgbColors(code, codeForeground, HUNK_SURFACE_MIX);
+  const diffMix = DIFF_SURFACE_MIX[appearance];
+  const diffSurfaces = (role: "diffAdded" | "diffRemoved") => {
+    const color = parseThemeRgbColor(base[role], code);
+    return [
+      canvas,
+      code,
+      mixThemeRgbColors(code, color, diffMix),
+      mixThemeRgbColors(canvas, color, diffMix),
+    ];
+  };
+  set("diffAdded", () => solved(base.diffAdded, diffSurfaces("diffAdded")), code);
+  set("diffRemoved", () => solved(base.diffRemoved, diffSurfaces("diffRemoved")), code);
+  set(
     "diffHunk",
     () =>
-      solved(themeRgbToHexColor(mixThemeRgbColors(code, codeForeground, 0.7)), [code, hunkSurface]),
+      solved(themeRgbToHexColor(mixThemeRgbColors(code, codeForeground, 0.7)), [
+        code,
+        canvas,
+        hunkSurface,
+        mixThemeRgbColors(canvas, codeForeground, HUNK_SURFACE_MIX),
+      ]),
     code,
   );
-  setColor("toolRunning", () => solved(base.toolRunning, [canvas]), canvas);
-  setColor("toolSuccess", () => solved(base.toolSuccess, [canvas]), canvas);
-  setColor("toolError", () => solved(colors.errorForeground, [canvas]), canvas);
+  set("toolRunning", () => solved(base.toolRunning, [canvas]), canvas);
+  set("toolSuccess", () => solved(base.toolSuccess, [canvas]), canvas);
+  set("toolError", () => solved(colors.errorForeground, [canvas]), canvas);
 
-  const diffMix = DIFF_SURFACE_MIX[appearance];
-  const toolMix = TOOL_SURFACE_MIX[appearance];
-  setSurface(
-    "diffAddedSurface",
-    () => mixInto(code, "--code-background", "diffAdded", "--diff-addition", diffMix),
-    code,
-  );
-  setSurface(
-    "diffRemovedSurface",
-    () => mixInto(code, "--code-background", "diffRemoved", "--diff-deletion", diffMix),
-    code,
-  );
-  setSurface(
-    "diffHunkSurface",
-    () => ({
-      css: "color-mix(in srgb, var(--code-background) 97%, var(--code-foreground))",
-      rgb: hunkSurface,
-    }),
-    code,
-  );
-  for (const [role, colorRole] of [
-    ["toolRunningSurface", "toolRunning"],
-    ["toolSuccessSurface", "toolSuccess"],
-    ["toolErrorSurface", "toolError"],
-  ] as const) {
-    setSurface(
-      role,
-      () => mixInto(canvas, "--background", colorRole, DIFF_TOOL_VARIABLES[colorRole], toolMix),
-      canvas,
+  const tint = (role: "diffAdded" | "diffRemoved") => () =>
+    themeRgbToHexColor(
+      mixThemeRgbColors(code, parseThemeRgbColor(resolved[role].color, code), diffMix),
     );
-  }
+  set("diffAddedSurface", tint("diffAdded"), code);
+  set("diffRemovedSurface", tint("diffRemoved"), code);
+  set("diffHunkSurface", () => themeRgbToHexColor(hunkSurface), code);
   return resolved;
 }
 
-/** Every theme gets the same variable names, so one that omits the roles matches one that sets them. */
+/**
+ * Every role as a CSS variable. Derived row surfaces are left out: the diff stylesheets mix them
+ * from the code background where they paint, which a root-level value cannot follow.
+ */
 export function diffToolVariables(
   colors: ThemeColors,
   roles: ThemeDiffToolRoles | undefined,
@@ -1051,7 +1031,11 @@ export function diffToolVariables(
 ): Readonly<Record<string, string>> {
   const resolved = resolveDiffToolRoles(colors, roles, appearance);
   return Object.fromEntries(
-    THEME_DIFF_TOOL_ROLES.map((role) => [DIFF_TOOL_VARIABLES[role], resolved[role].css]),
+    THEME_DIFF_TOOL_ROLES.flatMap((role) =>
+      resolved[role].explicit || !role.endsWith("Surface")
+        ? [[DIFF_TOOL_VARIABLES[role], resolved[role].css]]
+        : [],
+    ),
   );
 }
 
@@ -1061,8 +1045,11 @@ function applyDiffToolVariables(
   roles: ThemeDiffToolRoles | undefined,
   appearance: ThemeAppearance,
 ): void {
-  for (const [variable, value] of Object.entries(diffToolVariables(colors, roles, appearance))) {
-    root.style.setProperty(variable, value);
+  const variables = diffToolVariables(colors, roles, appearance);
+  for (const variable of Object.values(DIFF_TOOL_VARIABLES)) {
+    const value = variables[variable];
+    if (value === undefined) root.style.removeProperty(variable);
+    else root.style.setProperty(variable, value);
   }
 }
 

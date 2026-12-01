@@ -121,10 +121,12 @@ export const THEME_DIFF_TOOL_ROLES = [
   "diffAddedSurface",
   "diffRemovedSurface",
   "diffHunkSurface",
-  "toolRunningSurface",
-  "toolSuccessSurface",
-  "toolErrorSurface",
 ] as const;
+/** The share of its colour a derived row surface takes in each appearance. */
+export const DIFF_SURFACE_MIX = { light: 0.16, dark: 0.24 } as const;
+/** The share of its colour the changed-word emphasis takes. */
+export const DIFF_EMPHASIS_MIX = 0.2;
+export const HUNK_SURFACE_MIX = 0.03;
 export type ThemeDiffToolRole = (typeof THEME_DIFF_TOOL_ROLES)[number];
 /** Optional per-appearance colours for diffs and tool cards; absent roles are derived from the palette. */
 export type ThemeDiffToolRoles = Readonly<Partial<Record<ThemeDiffToolRole, string>>>;

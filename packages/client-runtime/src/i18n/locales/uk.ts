@@ -14635,9 +14635,10 @@ const catalog: MessageCatalog = {
   "Diff added background": "Тло доданого в різниці",
   "Diff removed background": "Тло видаленого в різниці",
   "Diff hunk header background": "Тло заголовка фрагмента різниці",
-  "Tool running background": "Тло працюючого інструмента",
-  "Tool success background": "Тло виконаного інструмента",
-  "Tool error background": "Тло помилки інструмента",
+  "Diff added changed words": "Різниця: змінені слова в доданому",
+  "Diff removed changed words": "Різниця: змінені слова у видаленому",
+  "Enter a valid colour such as #1a2b3c.": "Введіть дійсний колір, наприклад #1a2b3c.",
+  "{foreground} on {background} ({base})": "{foreground} на {background} ({base})",
   "Use advanced theme colors": "Використовувати розширені кольори теми",
   "Use arrow keys to adjust the focused value. Hold Shift for larger steps. Use Home and End for the minimum and maximum. Press Tab to move between saturation and brightness.":
     "Використовуйте клавіші зі стрілками, щоб змінити вибране значення. Утримуйте Shift для більших кроків. Home і End задають мінімум і максимум. Натисніть Tab, щоб перемикатися між насиченістю та яскравістю.",

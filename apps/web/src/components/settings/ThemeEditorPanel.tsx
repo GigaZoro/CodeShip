@@ -29,6 +29,7 @@ import {
   type ThemeDiffToolRole,
   type ThemeDiffToolRoles,
 } from "@t3tools/shared/themePalettes";
+import { diffToolContrastFailures } from "../../themeContrast";
 import { useViewportSize } from "../../hooks/useViewportSize";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
@@ -37,7 +38,12 @@ import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { getThemeRoleLabel, ThemeColorField, ThemeOptionalColorField } from "./ThemeColorPicker";
+import {
+  getThemeDiffToolRoleLabel,
+  getThemeRoleLabel,
+  ThemeColorField,
+  ThemeOptionalColorField,
+} from "./ThemeColorPicker";
 import { ThemeContrastChecks } from "./ThemeContrastChecks";
 import {
   clearThemeInspectorHover,
@@ -238,21 +244,6 @@ const THEME_EDITOR_ROLE_GROUPS: ReadonlyArray<{
     ],
   },
 ];
-
-const DIFF_TOOL_ROLE_LABELS: Record<ThemeDiffToolRole, Message> = {
-  diffAdded: msg("Diff added"),
-  diffRemoved: msg("Diff removed"),
-  diffHunk: msg("Diff hunk header text"),
-  toolRunning: msg("Tool running"),
-  toolSuccess: msg("Tool success"),
-  toolError: msg("Tool error"),
-  diffAddedSurface: msg("Diff added background"),
-  diffRemovedSurface: msg("Diff removed background"),
-  diffHunkSurface: msg("Diff hunk header background"),
-  toolRunningSurface: msg("Tool running background"),
-  toolSuccessSurface: msg("Tool success background"),
-  toolErrorSurface: msg("Tool error background"),
-};
 
 const THEME_EDITOR_COLOR_FAMILIES = THEME_EDITOR_ROLE_GROUPS.flatMap((group) => group.families);
 const THEME_EDITOR_COLOR_FAMILY_BY_ROLE = new Map(
@@ -1124,22 +1115,28 @@ export function ThemeEditorPanel({
     });
   };
 
-  const renderDiffToolFields = () => {
+  const renderDiffToolFields = (query: string) => {
     const resolved = resolveDiffToolRoles(
       colorsByAppearance[activeAppearance],
-      undefined,
+      diffToolRolesByAppearance[activeAppearance],
       activeAppearance,
     );
+    const heading = t("Diffs and tool calls");
+    const roles = THEME_DIFF_TOOL_ROLES.filter(
+      (role) =>
+        !query || `${heading} ${getThemeDiffToolRoleLabel(role)}`.toLowerCase().includes(query),
+    );
+    if (roles.length === 0) return null;
     return (
       <section className="space-y-2">
-        <h4 className="text-sm font-medium text-foreground">{t("Diffs and tool calls")}</h4>
+        <h4 className="text-sm font-medium text-foreground">{heading}</h4>
         <div className="grid gap-1">
-          {THEME_DIFF_TOOL_ROLES.map((role) => (
+          {roles.map((role) => (
             <ThemeOptionalColorField
               key={role}
               derivedValue={resolved[role].color}
               id={role}
-              label={t(DIFF_TOOL_ROLE_LABELS[role])}
+              label={getThemeDiffToolRoleLabel(role)}
               onChange={(value) => updateDiffToolRole(role, value)}
               value={diffToolRolesByAppearance[activeAppearance]?.[role]}
             />
@@ -1162,6 +1159,7 @@ export function ThemeEditorPanel({
             .includes(query),
       ),
     })).filter((group) => group.families.length > 0);
+    const diffToolFields = isAdvanced ? renderDiffToolFields(query) : null;
     return isAdvanced ? (
       <div className="space-y-5">
         {groups.map((group) => (
@@ -1170,10 +1168,10 @@ export function ThemeEditorPanel({
             {renderRoleFields(group.families, "grid gap-1")}
           </section>
         ))}
-        {groups.length === 0 ? (
+        {diffToolFields}
+        {groups.length === 0 && diffToolFields === null ? (
           <p className="text-xs text-muted-foreground">{t("No matches.")}</p>
         ) : null}
-        {query === "" ? renderDiffToolFields() : null}
       </div>
     ) : (
       <div className="grid gap-1">
@@ -1384,6 +1382,11 @@ export function ThemeEditorPanel({
               onFix={fixContrast}
               onGreyscaleChange={setGreyscale}
               onUndo={undoableContrastFix ? undoContrastFix : null}
+              diffToolFailures={diffToolContrastFailures(
+                colorsByAppearance[activeAppearance],
+                diffToolRolesByAppearance[activeAppearance],
+                activeAppearance,
+              )}
             />
           </div>
           <div className="flex items-center justify-end gap-2 border-t border-border/70 px-3 py-2">

@@ -2,6 +2,7 @@ import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
 import { t } from "~/i18n";
 import { parseDiffFromFile } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
+import { DIFF_SURFACE_MIX, HUNK_SURFACE_MIX } from "@t3tools/shared/themePalettes";
 import { READABLE_LIGHT_THEME_NAME } from "./readableSyntaxTheme";
 
 // Light mode uses a darker pierre-light so syntax stays readable on every code surface.
@@ -265,6 +266,16 @@ export function buildFileDiffContentVersion(fileDiff: FileDiffMetadata): number 
   return hash;
 }
 
+const percent = (share: number) => Math.round(share * 100);
+
+/** A row tint mixed from the code background in force where it paints; a theme's explicit surface wins over it. */
+export const diffSurfaceFallback = (variable: "--diff-addition" | "--diff-deletion") =>
+  `light-dark(color-mix(in srgb, var(--code-background) ${percent(1 - DIFF_SURFACE_MIX.light)}%, var(${variable})), color-mix(in srgb, var(--code-background) ${percent(1 - DIFF_SURFACE_MIX.dark)}%, var(${variable})))`;
+
+export const HUNK_SURFACE_FALLBACK = `color-mix(in srgb, var(--code-background) ${percent(1 - HUNK_SURFACE_MIX)}%, var(--code-foreground))`;
+export const HUNK_TEXT_FALLBACK =
+  "color-mix(in srgb, var(--code-foreground) 50%, var(--code-background))";
+
 export const DIFF_SURFACE_THEME_UNSAFE_CSS = `
 [data-diffs-header],
 [data-diff],
@@ -291,37 +302,27 @@ export const DIFF_SURFACE_THEME_UNSAFE_CSS = `
   );
   --diffs-bg-buffer-override: color-mix(in srgb, var(--code-background) 90%, var(--code-foreground));
 
-  --diffs-bg-addition-override: var(--diff-role-added-surface);
-  --diffs-bg-addition-number-override: color-mix(
-    in srgb,
-    var(--diff-role-added-surface) 75%,
-    var(--diff-addition)
+  --diffs-bg-addition-override: var(--diff-role-added-surface, ${diffSurfaceFallback("--diff-addition")});
+  --diffs-bg-addition-number-override: light-dark(
+    color-mix(in srgb, var(--code-background) 35%, var(--diff-addition)),
+    color-mix(in srgb, var(--code-background) 60%, var(--diff-addition))
   );
-  --diffs-bg-addition-hover-override: color-mix(
-    in srgb,
-    var(--diff-role-added-surface) 85%,
-    var(--diff-addition)
-  );
+  --diffs-bg-addition-hover-override: color-mix(in srgb, var(--code-background) 85%, var(--diff-addition));
   --diffs-bg-addition-emphasis-override: color-mix(
     in srgb,
-    var(--diff-role-added-surface) 70%,
+    var(--code-background) 80%,
     var(--diff-addition)
   );
 
-  --diffs-bg-deletion-override: var(--diff-role-removed-surface);
-  --diffs-bg-deletion-number-override: color-mix(
-    in srgb,
-    var(--diff-role-removed-surface) 75%,
-    var(--diff-deletion)
+  --diffs-bg-deletion-override: var(--diff-role-removed-surface, ${diffSurfaceFallback("--diff-deletion")});
+  --diffs-bg-deletion-number-override: light-dark(
+    color-mix(in srgb, var(--code-background) 35%, var(--diff-deletion)),
+    color-mix(in srgb, var(--code-background) 60%, var(--diff-deletion))
   );
-  --diffs-bg-deletion-hover-override: color-mix(
-    in srgb,
-    var(--diff-role-removed-surface) 85%,
-    var(--diff-deletion)
-  );
+  --diffs-bg-deletion-hover-override: color-mix(in srgb, var(--code-background) 85%, var(--diff-deletion));
   --diffs-bg-deletion-emphasis-override: color-mix(
     in srgb,
-    var(--diff-role-removed-surface) 70%,
+    var(--code-background) 80%,
     var(--diff-deletion)
   );
 
