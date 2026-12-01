@@ -168,6 +168,7 @@ import {
 import * as ApiCreditUsage from "../provider/ApiCreditUsage.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
+import * as RepoCapTuner from "../peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import { withRepoSlotOrUserRequest } from "../peer/RepoCapUserRequest.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -1776,6 +1777,7 @@ const make = Effect.gen(function* () {
   const repoConcurrencyAdmission = yield* Effect.serviceOption(
     RepoConcurrencyAdmission.RepoConcurrencyAdmission,
   );
+  const repoCapTuner = yield* Effect.serviceOption(RepoCapTuner.RepoCapTuner);
 
   const readCapacity = () =>
     MachinePlacement.readLocalCapacity({
@@ -1783,6 +1785,7 @@ const make = Effect.gen(function* () {
       memoryAdmission,
       projections,
       projects,
+      repoCapTuner,
     });
 
   /** Everything a restricted review needs that the request alone can show, checked before any reuse or forwarding. */

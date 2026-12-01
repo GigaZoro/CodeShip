@@ -28,6 +28,7 @@ import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../../../resourceTelemetry/MemoryAdmission.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as MachinePlacement from "../../../peer/MachinePlacement.ts";
+import * as RepoCapTuner from "../../../peer/RepoCapTuner.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
@@ -256,6 +257,7 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
   const hostResources = yield* Effect.serviceOption(HostResources.HostResources);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const git = yield* GitVcsDriver.GitVcsDriver;
+  const repoCapTuner = yield* Effect.serviceOption(RepoCapTuner.RepoCapTuner);
   const resolve = MachinePlacement.resolveLaunchPlacement({
     scope: input.scope,
     projectId: input.projectId,
@@ -265,7 +267,13 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
     runtimeMode: input.runtimeMode,
     hasAttachments: input.hasAttachments,
     localCapacity: () =>
-      MachinePlacement.readLocalCapacity({ hostResources, memoryAdmission, projections, projects }),
+      MachinePlacement.readLocalCapacity({
+        hostResources,
+        memoryAdmission,
+        projections,
+        projects,
+        repoCapTuner,
+      }),
     peerLinks: peerLinks.value,
     peerForwarding: forwarding.value,
     projects,

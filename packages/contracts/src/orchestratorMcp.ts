@@ -1126,6 +1126,23 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
   totalMemoryBytes: Schema.NullOr(Schema.Finite),
   memoryShort: Schema.Boolean,
   activeImplementationThreadsByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
+  /** The implementation cap this machine applies per repository key, alias keys included. */
+  repoImplementationCapByRepo: Schema.optional(Schema.Record(Schema.String, PositiveInt)),
+  /** This machine's latest tuned-cap decision per repository key, so linked machines catch up to it. */
+  repoCapDecisionByRepo: Schema.optional(
+    Schema.Record(Schema.String, Schema.Struct({ cap: PositiveInt, decidedDate: Schema.String })),
+  ),
+  /** Yesterday's (UTC) local landing-turn wait per repository key, for the fleet's cap tuning. */
+  landingWaitForTurnByRepo: Schema.optional(
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        date: Schema.String,
+        count: NonNegativeInt,
+        p50Ms: Schema.NullOr(Schema.Finite),
+      }),
+    ),
+  ),
 });
 export type OrchestratorMcpMachineCapacity = typeof OrchestratorMcpMachineCapacity.Type;
 

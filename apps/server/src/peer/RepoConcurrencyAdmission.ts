@@ -20,12 +20,12 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
+import * as RepoCapTuner from "./RepoCapTuner.ts";
+import * as RepoCapTuning from "./RepoCapTuning.ts";
 import { isNonImplementationThread } from "./ThreadIntent.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 
-const DEFAULT_MAX_ACTIVE_IMPLEMENTATION_THREADS_PER_REPO = 4;
-export const REPO_IMPLEMENTATION_CAP_ENV = "T3CODE_REPO_IMPLEMENTATION_CAP";
 const DEFAULT_REPO_CONCURRENCY_PEER_PROBE_TIMEOUT = Duration.millis(1500);
 // A reachable peer whose probe times out keeps its last answer this long, so one slow answer
 // cannot admit launches past the cap; a peer that never answered or refused counts as 0.
@@ -36,7 +36,13 @@ const TRANSIENT_PEER_FAILURE_CODES: ReadonlySet<OrchestratorMcpFailure["code"]> 
 ]);
 
 type PeerProbeOutcome =
-  | { readonly _tag: "answered"; readonly countsByRepo: Readonly<Record<string, number>> }
+  | {
+      readonly _tag: "answered";
+      readonly countsByRepo: Readonly<Record<string, number>>;
+      readonly freeCheckSlots: number;
+      readonly landingWaitForTurnByRepo: Readonly<Record<string, RepoCapTuner.LandingDayWait>>;
+      readonly repoCapDecisionByRepo: Readonly<Record<string, RepoCapTuning.RepoCapDecision>>;
+    }
   | { readonly _tag: "missed"; readonly transient: boolean };
 const TRANSIENT_MISS: PeerProbeOutcome = { _tag: "missed", transient: true };
 const DEFINITE_MISS: PeerProbeOutcome = { _tag: "missed", transient: false };
@@ -55,6 +61,23 @@ const decodePeerCapacity = Schema.decodeUnknownOption(
         activeImplementationThreadsByRepo: Schema.optional(
           Schema.Record(Schema.String, Schema.Number),
         ),
+        freeCheckSlots: Schema.optional(Schema.Number),
+        landingWaitForTurnByRepo: Schema.optional(
+          Schema.Record(
+            Schema.String,
+            Schema.Struct({
+              date: Schema.String,
+              count: Schema.Number,
+              p50Ms: Schema.NullOr(Schema.Number),
+            }),
+          ),
+        ),
+        repoCapDecisionByRepo: Schema.optional(
+          Schema.Record(
+            Schema.String,
+            Schema.Struct({ cap: Schema.Number, decidedDate: Schema.String }),
+          ),
+        ),
       }),
     ),
   }),
@@ -64,6 +87,18 @@ export interface RepoConcurrencyMachineCount {
   readonly environmentId: EnvironmentId | "local";
   readonly label: string;
   readonly count: number;
+}
+
+interface PeerCount {
+  readonly entry: RepoConcurrencyMachineCount;
+  /** Set only when the peer answered this probe, not from a reused earlier answer. */
+  readonly answered:
+    | {
+        readonly freeCheckSlots: number;
+        readonly landingDay: RepoCapTuner.LandingDayWait | undefined;
+        readonly capDecision: RepoCapTuning.RepoCapDecision | undefined;
+      }
+    | undefined;
 }
 
 export interface RepoConcurrencyDecision {
@@ -102,18 +137,16 @@ export function isNonImplementationRole(
   return role !== undefined && NON_IMPLEMENTATION_ROLES.has(role);
 }
 
-/**
- * Parses `T3CODE_REPO_IMPLEMENTATION_CAP` as a strict positive integer,
- * falling back to {@link DEFAULT_MAX_ACTIVE_IMPLEMENTATION_THREADS_PER_REPO}.
- */
-export function parseRepoImplementationCap(raw: string | undefined): number {
-  if (raw === undefined) return DEFAULT_MAX_ACTIVE_IMPLEMENTATION_THREADS_PER_REPO;
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return DEFAULT_MAX_ACTIVE_IMPLEMENTATION_THREADS_PER_REPO;
-  const parsed = Number.parseInt(trimmed, 10);
-  return Number.isSafeInteger(parsed) && parsed > 0
-    ? parsed
-    : DEFAULT_MAX_ACTIVE_IMPLEMENTATION_THREADS_PER_REPO;
+/** What a peer published for this repository, by its first matching key. */
+function peerValueForKeys<A>(
+  byRepo: Readonly<Record<string, A>>,
+  targetKeys: ReadonlyArray<string>,
+): A | undefined {
+  for (const key of targetKeys) {
+    const day = byRepo[key];
+    if (day !== undefined) return day;
+  }
+  return undefined;
 }
 
 /**
@@ -174,7 +207,6 @@ const fallbackOnNonInterrupt = <A, E, R>(
 export class RepoConcurrencyAdmission extends Context.Service<
   RepoConcurrencyAdmission,
   {
-    readonly limit: number;
     readonly check: (input: RepoConcurrencyCheckInput) => Effect.Effect<RepoConcurrencyDecision>;
     /**
      * Atomically checks capacity and reserves `requestedCount` local in-flight slots for the
@@ -263,11 +295,43 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const peerLinks = yield* Effect.serviceOption(PeerLinks.PeerLinks);
   const peerMcpClient = yield* Effect.serviceOption(PeerMcpClient.PeerMcpClient);
   const serverEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const tuner = yield* Effect.serviceOption(RepoCapTuner.RepoCapTuner);
 
-  const limit =
+  const fixedLimit =
     options.limit !== undefined && Number.isSafeInteger(options.limit) && options.limit > 0
       ? options.limit
-      : parseRepoImplementationCap(process.env[REPO_IMPLEMENTATION_CAP_ENV]);
+      : Option.isNone(tuner)
+        ? (RepoCapTuning.parseRepoCapOverride(
+            process.env[RepoCapTuning.REPO_IMPLEMENTATION_CAP_ENV],
+          ) ?? RepoCapTuning.REPO_CAP_INITIAL)
+        : undefined;
+  const capFor = (targetKeys: ReadonlyArray<string>): Effect.Effect<number> =>
+    fixedLimit !== undefined || Option.isNone(tuner)
+      ? Effect.succeed(fixedLimit ?? RepoCapTuning.REPO_CAP_INITIAL)
+      : tuner.value.capFor(targetKeys);
+
+  const stepCap = Effect.fn("RepoConcurrencyAdmission.stepCap")(function* (
+    targetKeys: ReadonlyArray<string>,
+    workspaceRoot: string,
+    localFreeCheckSlots: number,
+    answeredPeers: ReadonlyArray<NonNullable<PeerCount["answered"]>>,
+  ) {
+    if (fixedLimit !== undefined || Option.isNone(tuner)) return yield* capFor(targetKeys);
+    return yield* tuner.value.stepIfDue({
+      targetKeys,
+      workspaceRoot,
+      peerDays: answeredPeers.flatMap((peer) =>
+        peer.landingDay === undefined ? [] : [peer.landingDay],
+      ),
+      peerDecisions: answeredPeers.flatMap((peer) =>
+        peer.capDecision === undefined ? [] : [peer.capDecision],
+      ),
+      fleetFreeCheckSlots: answeredPeers.reduce(
+        (sum, peer) => sum + peer.freeCheckSlots,
+        localFreeCheckSlots,
+      ),
+    });
+  });
   const probeTimeout = options.probeTimeout ?? DEFAULT_REPO_CONCURRENCY_PEER_PROBE_TIMEOUT;
   const hereEnvironmentId = Option.isSome(serverEnvironment)
     ? Option.some(yield* serverEnvironment.value.getEnvironmentId)
@@ -396,12 +460,17 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     return acquireAll(0);
   };
 
-  const resolveTargetKeys = (projectId: ProjectId): Effect.Effect<ReadonlyArray<string>> =>
+  const resolveTarget = (
+    projectId: ProjectId,
+  ): Effect.Effect<{ readonly keys: ReadonlyArray<string>; readonly workspaceRoot: string }> =>
     fallbackOnNonInterrupt(projects.getWithRepositoryIdentity(projectId), () => Option.none()).pipe(
       Effect.map((project) =>
         Option.isNone(project) || project.value.repositoryIdentity == null
-          ? []
-          : repositoryKeysOf(project.value.repositoryIdentity),
+          ? { keys: [], workspaceRoot: "" }
+          : {
+              keys: repositoryKeysOf(project.value.repositoryIdentity),
+              workspaceRoot: project.value.workspaceRoot,
+            },
       ),
     );
 
@@ -419,11 +488,19 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       })
       .pipe(
         Effect.map((response): PeerProbeOutcome => {
-          const countsByRepo = Option.isNone(response)
+          const capacity = Option.isNone(response)
             ? undefined
-            : Option.getOrUndefined(decodePeerCapacity(response.value))?.capacity
-                ?.activeImplementationThreadsByRepo;
-          return countsByRepo === undefined ? DEFINITE_MISS : { _tag: "answered", countsByRepo };
+            : Option.getOrUndefined(decodePeerCapacity(response.value))?.capacity;
+          const countsByRepo = capacity?.activeImplementationThreadsByRepo;
+          return countsByRepo === undefined
+            ? DEFINITE_MISS
+            : {
+                _tag: "answered",
+                countsByRepo,
+                freeCheckSlots: Math.max(0, Math.floor(capacity?.freeCheckSlots ?? 0)),
+                landingWaitForTurnByRepo: capacity?.landingWaitForTurnByRepo ?? {},
+                repoCapDecisionByRepo: capacity?.repoCapDecisionByRepo ?? {},
+              };
         }),
         Effect.timeoutOption(probeTimeout),
         Effect.map(Option.getOrElse(() => TRANSIENT_MISS)),
@@ -445,10 +522,17 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     if (outcome._tag === "answered") {
       recordPeerObservation(link.environmentId, probeStartedAtNanos, outcome.countsByRepo);
       return {
-        environmentId: link.environmentId,
-        label: link.label,
-        count: maxRepoCountForKeys(outcome.countsByRepo, targetKeys),
-      } satisfies RepoConcurrencyMachineCount;
+        entry: {
+          environmentId: link.environmentId,
+          label: link.label,
+          count: maxRepoCountForKeys(outcome.countsByRepo, targetKeys),
+        } satisfies RepoConcurrencyMachineCount,
+        answered: {
+          freeCheckSlots: outcome.freeCheckSlots,
+          landingDay: peerValueForKeys(outcome.landingWaitForTurnByRepo, targetKeys),
+          capDecision: peerValueForKeys(outcome.repoCapDecisionByRepo, targetKeys),
+        },
+      };
     }
     if (!outcome.transient)
       recordPeerObservation(link.environmentId, probeStartedAtNanos, undefined);
@@ -458,14 +542,18 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       lastCounts?.countsByRepo !== undefined &&
       nowNanos - lastCounts.observedAtNanos <= peerCountReuseWindowNanos;
     return {
-      environmentId: link.environmentId,
-      label: reusable ? `${link.label} (last answer)` : link.label,
-      count: reusable ? maxRepoCountForKeys(lastCounts.countsByRepo, targetKeys) : 0,
-    } satisfies RepoConcurrencyMachineCount;
+      entry: {
+        environmentId: link.environmentId,
+        label: reusable ? `${link.label} (last answer)` : link.label,
+        count: reusable ? maxRepoCountForKeys(lastCounts.countsByRepo, targetKeys) : 0,
+      } satisfies RepoConcurrencyMachineCount,
+      answered: undefined,
+    };
   });
 
   const evaluateForKeys = Effect.fn("RepoConcurrencyAdmission.evaluateForKeys")(function* (
     targetKeys: ReadonlyArray<string>,
+    workspaceRoot: string,
     requestedCount: number,
     wakeThreadId: ThreadId | undefined,
     unitHead?: ThreadId,
@@ -516,6 +604,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           } satisfies RepoConcurrencyMachineCount,
           unitHasRoom,
           wakeSlots,
+          freeCheckSlots: capacity.freeCheckSlots,
         };
       }),
       // Unread units could be full, so a child then takes a slot of its own.
@@ -528,17 +617,18 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           } satisfies RepoConcurrencyMachineCount,
           unitHasRoom: false,
           wakeSlots: requestedCount,
+          freeCheckSlots: 0,
         }),
       ),
     );
 
     const readPeerCounts = Effect.gen(function* () {
       if (Option.isNone(peerLinks) || Option.isNone(peerMcpClient)) {
-        return [] as ReadonlyArray<RepoConcurrencyMachineCount>;
+        return [] as ReadonlyArray<PeerCount>;
       }
       const enabled = yield* fallbackOnNonInterrupt(peerLinks.value.enabled, () => false);
       if (!enabled) {
-        return [] as ReadonlyArray<RepoConcurrencyMachineCount>;
+        return [] as ReadonlyArray<PeerCount>;
       }
       const listStartedAtNanos = yield* Clock.monotonicTimeNanos;
       const listed = yield* fallbackOnNonInterrupt(peerLinks.value.list, () => []);
@@ -554,7 +644,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         }
       }
       if (reachablePeers.length === 0) {
-        return [] as ReadonlyArray<RepoConcurrencyMachineCount>;
+        return [] as ReadonlyArray<PeerCount>;
       }
       return yield* Effect.forEach(
         reachablePeers,
@@ -570,7 +660,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         allowed: true,
         activeCount: unitLocal.entry.count,
         requestedCount: 0,
-        limit,
+        limit: yield* capFor(targetKeys),
         repoKey: targetKeys[0] ?? null,
         breakdown: [unitLocal.entry],
         sharesSlotOf: unitHead,
@@ -580,10 +670,14 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       [unitLocal === undefined ? readLocal : Effect.succeed(unitLocal), readPeerCounts],
       { concurrency: "unbounded" },
     );
-    const breakdown = [local.entry, ...peerCounts];
+    const breakdown = [local.entry, ...peerCounts.map((peer) => peer.entry)];
     const activeCount = breakdown.reduce((sum, entry) => sum + entry.count, 0);
     // A woken thread that joins a landing unit already counted here takes no new slot.
     const slotsNeeded = wakeThreadId === undefined ? requestedCount : local.wakeSlots;
+    const answered = peerCounts.flatMap((peer) =>
+      peer.answered === undefined ? [] : [peer.answered],
+    );
+    const limit = yield* stepCap(targetKeys, workspaceRoot, local.freeCheckSlots, answered);
     return {
       allowed: activeCount + slotsNeeded <= limit,
       activeCount,
@@ -598,13 +692,13 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     "RepoConcurrencyAdmission.check",
   )(function* (input) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
-    const targetKeys = yield* resolveTargetKeys(input.projectId);
-    if (targetKeys.length === 0) {
+    const target = yield* resolveTarget(input.projectId);
+    if (target.keys.length === 0) {
       return {
         allowed: true,
         activeCount: 0,
         requestedCount,
-        limit,
+        limit: yield* capFor(target.keys),
         repoKey: null,
         breakdown: [],
       } satisfies RepoConcurrencyDecision;
@@ -613,7 +707,13 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       requestedCount === 1
         ? yield* resolveUnitHead(input.delegatingThreadId, input.projectId)
         : undefined;
-    return yield* evaluateForKeys(targetKeys, requestedCount, input.wakeThreadId, unitHead);
+    return yield* evaluateForKeys(
+      target.keys,
+      target.workspaceRoot,
+      requestedCount,
+      input.wakeThreadId,
+      unitHead,
+    );
   });
 
   const withReservation: RepoConcurrencyAdmission["Service"]["withReservation"] = Effect.fn(
@@ -623,7 +723,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     use: (decision: RepoConcurrencyDecision) => Effect.Effect<A, E, R>,
   ) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
-    const targetKeys = yield* resolveTargetKeys(input.projectId);
+    const { keys: targetKeys, workspaceRoot } = yield* resolveTarget(input.projectId);
     const unitHead =
       requestedCount === 1 && targetKeys.length > 0
         ? yield* resolveUnitHead(input.delegatingThreadId, input.projectId)
@@ -633,7 +733,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         allowed: true,
         activeCount: 0,
         requestedCount,
-        limit,
+        limit: yield* capFor(targetKeys),
         repoKey: null,
         breakdown: [],
       };
@@ -650,7 +750,13 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             Effect.uninterruptibleMask((restoreInLock) =>
               Effect.gen(function* () {
                 const evaluated = yield* restoreInLock(
-                  evaluateForKeys(targetKeys, requestedCount, input.wakeThreadId, unitHead),
+                  evaluateForKeys(
+                    targetKeys,
+                    workspaceRoot,
+                    requestedCount,
+                    input.wakeThreadId,
+                    unitHead,
+                  ),
                 );
                 if (evaluated.allowed && evaluated.sharesSlotOf !== undefined) {
                   changeInFlightChildren(evaluated.sharesSlotOf, targetKeys, 1);
@@ -682,7 +788,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     });
   });
 
-  return RepoConcurrencyAdmission.of({ limit, check, withReservation });
+  return RepoConcurrencyAdmission.of({ check, withReservation });
 });
 
 export const layerLive = (options?: RepoConcurrencyAdmissionOptions) =>
@@ -712,12 +818,10 @@ export const layerTest = (
 
   if (typeof impl === "function") {
     return Layer.succeed(RepoConcurrencyAdmission, {
-      limit: DEFAULT_MAX_ACTIVE_IMPLEMENTATION_THREADS_PER_REPO,
       check: impl,
       withReservation: defaultWithReservation(impl),
     });
   }
-  const limit = impl?.limit ?? DEFAULT_MAX_ACTIVE_IMPLEMENTATION_THREADS_PER_REPO;
   const check =
     impl?.check ??
     ((input) =>
@@ -725,12 +829,11 @@ export const layerTest = (
         allowed: true,
         activeCount: 0,
         requestedCount: Math.max(1, Math.floor(input.requestedCount ?? 1)),
-        limit,
+        limit: RepoCapTuning.REPO_CAP_INITIAL,
         repoKey: null,
         breakdown: [],
       }));
   return Layer.succeed(RepoConcurrencyAdmission, {
-    limit,
     check,
     withReservation: impl?.withReservation ?? defaultWithReservation(check),
   });

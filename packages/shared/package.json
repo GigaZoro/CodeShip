@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./landingMetrics": {
+      "types": "./src/landingMetrics.ts",
+      "import": "./src/landingMetrics.ts"
+    },
     "./windowsJobNode": {
       "types": "./src/windowsJobNode.ts",
       "import": "./src/windowsJobNode.ts"

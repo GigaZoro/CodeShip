@@ -218,6 +218,7 @@ import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as CpuAdmission from "./resourceTelemetry/CpuAdmission.ts";
 import * as MemoryAdmission from "./resourceTelemetry/MemoryAdmission.ts";
+import * as RepoCapTuner from "./peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "./peer/RepoConcurrencyAdmission.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
@@ -682,6 +683,7 @@ const layerScheduledTaskWebhookOrigin = Layer.effect(
 const layerPeerMcpClient = PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer));
 
 const layerRepoConcurrencyAdmission = RepoConcurrencyAdmission.layer.pipe(
+  Layer.provideMerge(RepoCapTuner.layer),
   Layer.provide(RuntimeLayer.layerProjectService),
   Layer.provide(ProjectionStoreV2.layer),
   Layer.provide(layerPeerMcpClient),

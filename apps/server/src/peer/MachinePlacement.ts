@@ -34,6 +34,7 @@ import type * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type * as PeerForwarding from "./PeerForwarding.ts";
 import type * as PeerLinks from "./PeerLinks.ts";
+import type * as RepoCapTuner from "./RepoCapTuner.ts";
 import { isLandingOrCheckCommand, isNonImplementationThread } from "./ThreadIntent.ts";
 
 const GIB = 1024 ** 3;
@@ -69,6 +70,8 @@ export interface ReadLocalCapacityDeps {
    * how many slots waking it adds: none when it shares the slot of a landing unit already counted.
    */
   readonly wakeThreadId?: ThreadId | undefined;
+  /** Publishes the tuned caps and landing waits to `orchestrator_capabilities`. */
+  readonly repoCapTuner?: Option.Option<Pick<RepoCapTuner.RepoCapTuner["Service"], "published">>;
 }
 
 export interface ResolveAutomaticPlacementInput {
@@ -435,7 +438,10 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
 export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")(function* (
   deps: ReadLocalCapacityDeps,
 ): Effect.fn.Return<OrchestratorMcpMachineCapacity> {
-  return (yield* readLocalCapacityWithUnits(deps)).capacity;
+  const { capacity } = yield* readLocalCapacityWithUnits(deps);
+  if (deps.repoCapTuner === undefined || Option.isNone(deps.repoCapTuner)) return capacity;
+  const published = yield* deps.repoCapTuner.value.published;
+  return { ...capacity, ...published };
 });
 
 /** Orders candidates least-loaded first: healthy memory, free check slots, lower load pressure, then local/lexicographical tie-break. */
