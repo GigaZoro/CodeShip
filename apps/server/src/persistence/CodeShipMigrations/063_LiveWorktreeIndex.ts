@@ -4,15 +4,18 @@ import * as SqlClient from "effect/sql/SqlClient";
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
-  // Settlement asks whether another live chat shares a worktree before every settle decision on
-  // it. Only unsettled, visible chats in a worktree count, so the partial index holds just those;
-  // the query repeats this WHERE clause exactly so SQLite can use it.
+  // Only unsettled, visible chats in a worktree count, and hasOtherLiveWorktreeOwner repeats this
+  // WHERE exactly so SQLite uses it. json_valid guards each read: a malformed payload already in
+  // the table would otherwise fail the build and stop startup. Migration 64 rebuilds this same
+  // index for databases that ran the earlier unguarded form (main's 137).
   yield* sql`
     CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_live_worktree_idx
-    ON orchestration_v2_projection_threads(json_extract(payload_json, '$.worktreePath'))
+    ON orchestration_v2_projection_threads(
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END
+    )
     WHERE deleted_at IS NULL
-      AND json_extract(payload_json, '$.worktreePath') IS NOT NULL
-      AND json_extract(payload_json, '$.archivedAt') IS NULL
-      AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
+      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END IS NOT NULL
+      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.archivedAt') END IS NULL
+      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END IS NOT 'settled'
   `;
 });

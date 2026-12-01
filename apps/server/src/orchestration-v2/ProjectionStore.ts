@@ -10041,12 +10041,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
 
     // Mirrors typedByPersonInClient: server recoveries, reviews and answers carry createdBy user
     // too, and a scheduled run's prompt carries its task's creator.
+    // A malformed message reads as not person-written instead of failing the whole read.
     const hasPersonWrittenMessage = (threadAlias: string) => sql`EXISTS (
       SELECT 1 FROM orchestration_v2_projection_messages message
       WHERE message.thread_id = ${sql.literal(`${threadAlias}.thread_id`)} AND message.role = 'user'
-        AND json_extract(message.payload_json, '$.createdBy') = 'user'
-        AND json_extract(message.payload_json, '$.creationSource') IN ('web', 'mobile')
-        AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
+        AND CASE WHEN json_valid(message.payload_json) THEN
+          json_extract(message.payload_json, '$.createdBy') = 'user'
+          AND json_extract(message.payload_json, '$.creationSource') IN ('web', 'mobile')
+          AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
+        ELSE 0 END
     )`;
     // Mirror idleCompactionOf, including JavaScript trim whitespace.
     const isIdleCompactionMessage = (alias: string) => {

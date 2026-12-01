@@ -1070,3 +1070,47 @@ it.effect("sql: only another live chat that looks after a worktree shares it", (
     );
   }).pipe(Effect.provide(layerSql)),
 );
+
+it.effect(
+  "sql: a malformed message neither fails nor counts as a person-written worktree owner",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const worktreePath = "/worktrees/malformed";
+      const launcherId = yield* createThread("malformed-launcher", { worktreePath });
+      const launchedId = yield* createThread("malformed-launched", {
+        worktreePath,
+        launchedFrom: { threadId: launcherId },
+      });
+      // Today's partial indexes and search triggers on messages refuse a malformed payload on write,
+      // so drop the ones that read JSON to stand in for a row written before them; the read must not
+      // rely on them.
+      const payloadReaders = yield* sql<{
+        readonly type: "index" | "trigger";
+        readonly name: string;
+      }>`
+      SELECT type, name FROM sqlite_master
+      WHERE type IN ('index', 'trigger') AND tbl_name = 'orchestration_v2_projection_messages'
+        AND sql LIKE '%json_%'
+    `;
+      for (const { type, name } of payloadReaders) {
+        yield* type === "index" ? sql`DROP INDEX ${sql(name)}` : sql`DROP TRIGGER ${sql(name)}`;
+      }
+      yield* sql`
+      INSERT INTO orchestration_v2_projection_messages (
+        message_id, thread_id, role, streaming, created_at, updated_at, payload_json
+      ) VALUES (
+        'message:settlement:malformed', ${launchedId}, 'user', 0, ${DateTime.formatIso(now)},
+        ${DateTime.formatIso(now)}, '{broken'
+      )
+    `;
+      assert.isFalse(
+        yield* store.hasOtherLiveWorktreeOwner({
+          threadId: launcherId,
+          worktreePath,
+          requiresPersonWritten: true,
+        }),
+      );
+    }).pipe(Effect.provide(layerSql)),
+);

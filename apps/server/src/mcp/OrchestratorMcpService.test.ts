@@ -4838,6 +4838,8 @@ describe("OrchestratorMcpService provider resolution", () => {
     readonly parentWorktreePath?: string;
     /** Holds each dispatch open this long on the test clock, so concurrent calls overlap. */
     readonly dispatchDelay?: Duration.Input;
+    /** Completes when the first dispatch starts, before its delay. */
+    readonly dispatchStarted?: Deferred.Deferred<void>;
   }) =>
     Layer.mergeAll(
       NodeServices.layer,
@@ -4861,6 +4863,9 @@ describe("OrchestratorMcpService provider resolution", () => {
         dispatch: (command) =>
           Effect.gen(function* () {
             yield* Ref.update(input.dispatched, (commands) => [...commands, command]);
+            if (input.dispatchStarted !== undefined) {
+              yield* Deferred.succeed(input.dispatchStarted, undefined);
+            }
             if (input.dispatchDelay !== undefined) yield* Effect.sleep(input.dispatchDelay);
             const tasks = yield* Ref.get(input.tasks);
             const task = {
@@ -4984,6 +4989,45 @@ describe("OrchestratorMcpService provider resolution", () => {
         Effect.provide(
           layerOrchestratorService.pipe(
             Layer.provide(spawnDependencies({ tasks, dispatched, dispatchDelay: "1 second" })),
+          ),
+        ),
+      );
+    }),
+  );
+
+  it.effect("a delegation waiting behind the same work stops when its caller goes away", () =>
+    Effect.gen(function* () {
+      const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+      const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+      const dispatchStarted = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const delegate = service.delegateTask(scope, {
+          task: "Fix it.",
+          mode: "async",
+          scopeKey: "AB#8019",
+        });
+        const first = yield* delegate.pipe(Effect.forkChild);
+        yield* Deferred.await(dispatchStarted);
+        // The first call holds the gate until the paused clock passes its dispatch delay, and
+        // starting the second at once runs it until it suspends on that gate.
+        const second = yield* Effect.forkChild(delegate, { startImmediately: true });
+        // Only an interruptible wait lets this return before the clock moves.
+        yield* Fiber.interrupt(second);
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(first);
+        assert.equal((yield* Ref.get(dispatched)).length, 1);
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorService.pipe(
+            Layer.provide(
+              spawnDependencies({
+                tasks,
+                dispatched,
+                dispatchDelay: "1 second",
+                dispatchStarted,
+              }),
+            ),
           ),
         ),
       );

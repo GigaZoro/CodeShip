@@ -6702,10 +6702,20 @@ const make = Effect.gen(function* () {
       // upgrade on interrupt. The checks before the commit stay interruptible.
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const admission = restore(admitDelegation(callerScope, input)).pipe(Effect.flatten);
+          const admission = restore(admitDelegation(callerScope, input)).pipe(
+            Effect.flatMap((commit) =>
+              commit.pipe(Effect.withSpan("OrchestratorMcpService.commitDelegation")),
+            ),
+          );
+          // Only the wait for the gate answers to the caller going away; admission and its
+          // commit keep the mask once this call holds the gate.
           const admitted = yield* input.scopeKey === undefined || callerScope.thread === undefined
             ? admission
-            : scopedDelegationGate(`${callerScope.thread.threadId}\0${input.scopeKey}`, admission);
+            : scopedDelegationGate(
+                `${callerScope.thread.threadId}\0${input.scopeKey}`,
+                admission,
+                restore,
+              );
           const result = yield* input.mode === "wait"
             ? awaitTask(
                 admitted.scope,
