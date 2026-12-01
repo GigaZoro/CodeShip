@@ -8,5 +8,5 @@
   to another account. **Usage** now says which threads still move. With switching on, limited
   threads switch as before.
 - Leaving a pay-per-use account for plan capacity now keeps the model and options you chose.
-- A pay-per-use account that is disabled, turned off for the project or barred from background
-  work no longer changes the order of your plan accounts for that work.
+- A pay-per-use account that is signed out, disabled, turned off for the project or barred from
+  background work no longer changes the order of your plan accounts for that work.

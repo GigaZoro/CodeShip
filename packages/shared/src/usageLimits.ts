@@ -1795,7 +1795,7 @@ export function compareAccountUsagePriority(
 }
 
 export type AccountFailoverStatus =
-  /** `expiryOrder`: an API account is enabled, so Auto and API turns still follow billing order. */
+  /** `expiryOrder`: an API account can run, so Auto and API turns still follow billing order. */
   | { readonly kind: "off"; readonly expiryOrder: boolean }
   /** No account above `active` is limited, so a limited thread moves no further than it. */
   | { readonly kind: "ready"; readonly active: ServerProvider }
@@ -1879,19 +1879,16 @@ export function accountFailoverStatus(input: {
     ),
   ];
   if (accounts.length < 2) return null;
-  const expiryOrder = accounts.some(isPayPerUseAccount);
+  // The server ranks by billing only while an API account can take the work.
+  const expiryOrder = accounts.some(
+    (account) => isPayPerUseAccount(account) && isAccountReady(account),
+  );
   if (!input.settings.failoverLimitedThreads) return { kind: "off", expiryOrder };
   if (expiryOrder) accounts.sort((a, b) => compareAccountUsagePriority(a, b, input.now));
   const limited: ServerProvider[] = [];
   const returns: Array<string | null> = [];
   for (const account of accounts) {
-    if (
-      !account.installed ||
-      account.status === "error" ||
-      account.auth.status === "unauthenticated" ||
-      !isProviderAvailable(account)
-    )
-      continue;
+    if (!isAccountReady(account)) continue;
     const until = limitedUntil(account, input.now);
     if (until === undefined) {
       return limited.length === 0
