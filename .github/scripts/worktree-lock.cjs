@@ -173,10 +173,15 @@ function defaultProbePid(pid) {
   }
 }
 
+// .vite-hooks/check-landing-lock finds the lander's token by this layout, so every lock write goes through here.
+function serializeLock(marker) {
+  return `${JSON.stringify(marker, null, 2)}\n`;
+}
+
 function formatWorktreeLockError(marker) {
   const branchLabel = marker.branch ? `branch ${marker.branch}` : "detached HEAD";
   const headLabel = typeof marker.head === "string" ? marker.head.slice(0, 12) : "unknown";
-  return `landing turn: refusing to modify worktree while a landing is active (pid ${marker.pid}, ${branchLabel}, head ${headLabel}, started ${marker.startedAt}). Wait for the landing to finish or stop it before committing or moving HEAD.`;
+  return `landing turn: refusing to modify worktree while a landing is active (pid ${marker.pid}, ${branchLabel}, head ${headLabel}, started ${marker.startedAt}). Wait for the landing to finish or stop it before committing or moving HEAD. If its rebase was left stopped on a conflicted hook, \`git -c core.hooksPath=/dev/null rebase --abort\` undoes it.`;
 }
 
 /**
@@ -448,6 +453,7 @@ module.exports = {
   readProcessStarted,
   refTransactionTargetsLockedWorktree,
   removeWorktreeLockIfTokenMatches,
+  serializeLock,
   worktreeLockCheckPath,
   worktreeLockPath,
 };

@@ -31,6 +31,7 @@ const {
   readEnvCaseInsensitive,
   readProcessStarted,
   removeWorktreeLockIfTokenMatches,
+  serializeLock,
   worktreeLockCheckPath,
   worktreeLockPath,
 } = require("./worktree-lock.cjs");
@@ -2716,7 +2717,6 @@ function writeFileAtomic(filePath, content) {
   }
 }
 
-// .vite-hooks/check-landing-lock finds the lander's token by this layout.
 function writeJsonAtomic(filePath, data) {
   writeFileAtomic(filePath, `${JSON.stringify(data, null, 2)}\n`);
 }
@@ -2773,7 +2773,7 @@ function acquireWorktreeLock({
     startedAt: new Date(now()).toISOString(),
     owner: `pid:${process.pid}`,
   };
-  const payload = `${JSON.stringify(marker, null, 2)}\n`;
+  const payload = serializeLock(marker);
   const inspectEnv = withoutEnvKeys(env, [ACTIVE_TOKEN_ENV]);
   let acquired = false;
   for (let attempt = 0; attempt < WORKTREE_LOCK_ACQUIRE_ATTEMPTS; attempt += 1) {
@@ -2856,7 +2856,7 @@ function acquireWorktreeLock({
     updateHead(nextHead) {
       if (released || !nextHead || marker.head === nextHead) return;
       marker.head = nextHead;
-      writeJsonAtomic(lockPath, marker);
+      writeFileAtomic(lockPath, serializeLock(marker));
     },
     release,
   };
