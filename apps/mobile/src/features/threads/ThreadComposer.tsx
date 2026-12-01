@@ -1,4 +1,7 @@
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { isAutoModePickSelected } from "@t3tools/shared/serverSettings";
+import { autoRouteModel } from "@t3tools/client-runtime/model-traits";
+import { resolveModelShortName } from "@t3tools/client-runtime/provider-clients";
 import { resolveSkillProvidersForProject } from "@t3tools/client-runtime/providerSkills";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
@@ -14,6 +17,7 @@ import {
   AuthOrchestrationOperateScope,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  type AutoRouteDecision,
   type ChatAttachment,
   type EnvironmentId,
   type MessageId,
@@ -149,6 +153,8 @@ export interface ThreadComposerProps {
   readonly environmentLabel: string | null;
   readonly selectedThread: EnvironmentThreadShell;
   readonly reportedModelSelection?: ModelSelection | null;
+  /** The route Auto chose for the thread, once it has run. */
+  readonly autoRoute?: AutoRouteDecision | undefined;
   readonly hasCompactableConversation: boolean;
   /** Set while the next send compacts the thread first. */
   readonly compactBeforeSend?: {
@@ -340,6 +346,20 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       states: uploadStates,
     });
   const currentModelSelection = props.selectedThread.modelSelection;
+  const autoRouted =
+    props.autoRoute && props.serverConfig
+      ? autoRouteModel(props.autoRoute, props.serverConfig.providers)
+      : undefined;
+  // Auto picks model and effort per turn, so the chip names the model Auto chose and no effort.
+  const auto =
+    props.serverConfig?.environment.capabilities.quotaAwareAuto === true &&
+    isAutoModePickSelected(currentModelSelection)
+      ? {
+          modelLabel: autoRouted
+            ? (resolveModelShortName(autoRouted, props.autoRoute?.driver) ?? autoRouted.name)
+            : null,
+        }
+      : undefined;
   const modelUnavailable =
     props.connectionState === "connected" &&
     isModelSelectionUnavailable(
@@ -701,6 +721,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         selection={currentModelSelection}
         provider={selectedProviderStatus?.driver}
         reportedSelection={props.reportedModelSelection}
+        auto={auto}
         prompt={draftMessage}
         surfaceColor={composerPanel}
         iconOnly={!compactEditor.isExpanded}

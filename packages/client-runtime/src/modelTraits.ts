@@ -63,15 +63,24 @@ export function threadAutoRouteDecision(
   return ownerId ? projection?.runs.find((run) => run.id === ownerId)?.autoRoute : undefined;
 }
 
+/** The model Auto routed a run to, among the providers the client knows. */
+export function autoRouteModel(
+  decision: AutoRouteDecision,
+  providers: readonly ServerProvider[],
+): ServerProvider["models"][number] | undefined {
+  return providers
+    .find(
+      (entry) =>
+        entry.instanceId === decision.selection.instanceId && entry.driver === decision.driver,
+    )
+    ?.models.find((entry) => entry.slug === decision.selection.model);
+}
+
 export function describeAutoRoute(
   decision: AutoRouteDecision,
   providers: readonly ServerProvider[],
 ): string {
-  const provider = providers.find(
-    (entry) =>
-      entry.instanceId === decision.selection.instanceId && entry.driver === decision.driver,
-  );
-  const model = provider?.models.find((entry) => entry.slug === decision.selection.model);
+  const model = autoRouteModel(decision, providers);
   const descriptor = model?.capabilities?.optionDescriptors?.find(isReasoningSelect);
   const option = decision.selection.options?.find(
     (o) => o.id === descriptor?.id || REASONING_EFFORT_OPTION_IDS.includes(o.id),
