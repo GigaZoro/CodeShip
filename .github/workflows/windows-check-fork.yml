@@ -67,7 +67,7 @@ jobs:
       - name: Ensure Electron runtime is installed
         run: vp run --filter "@t3tools/desktop" ensure:electron
 
-      # check:changed installs Chromium itself when it runs web browser tests.
+      # check:changed installs Chromium itself when browser tests or the render budget run.
       - name: Check the pushed commits
         env:
           BEFORE: ${{ github.event_name == 'workflow_dispatch' && inputs.base || github.event.before }}
