@@ -216,7 +216,6 @@ describe("analyzeThread", () => {
       })),
     ).toEqual([
       { code: "usage_limit", severity: "medium", wastedMs: ms(10), count: 1 },
-      { code: "run_failures", severity: "medium", wastedMs: ms(8), count: 1 },
       { code: "long_queue", severity: "low", wastedMs: ms(3), count: 2 },
       { code: "approval_wait", severity: "low", wastedMs: ms(2), count: 1 },
     ]);
@@ -249,6 +248,39 @@ describe("analyzeThread", () => {
       { code: "retries", count: 1 },
       { code: "steering_restarts", count: 1 },
     ]);
+  });
+
+  it("leaves a run its last error shows a usage limit stopped out of run failures", () => {
+    const error = (runId: string, failureClass: string, minute: number) =>
+      item({ type: "error", runId, failureClass, startedAt: at(minute), completedAt: at(minute) });
+    const { summary } = analyzeThread(
+      input({
+        runs: [
+          run(1, 0, 0, 10, { status: "failed" }),
+          run(2, 12, 12, 20, { status: "failed" }),
+          run(3, 30, 30, 40, { status: "failed" }),
+          run(4, 45, 45, 50, { status: "failed" }),
+        ],
+        messages: [message(1), message(2), message(3), message(4)],
+        items: [
+          error("run-1", "transport_error", 10),
+          error("run-2", "transport_error", 15),
+          error("run-2", "usage_limit", 20),
+          // Failover carried this run past the limit; the provider error ended it.
+          error("run-3", "usage_limit", 32),
+          error("run-3", "provider_error", 40),
+        ],
+      }),
+    );
+
+    expect(summary.runs.failed).toBe(4);
+    expect(summary.findings.find((finding) => finding.code === "usage_limit")?.count).toBe(2);
+    expect(summary.findings.find((finding) => finding.code === "run_failures")).toMatchObject({
+      severity: "high",
+      wastedMs: ms(10 + 10 + 5),
+      count: 3,
+      detail: "transport_error",
+    });
   });
 
   it("groups commands, excludes monitors and flags repeats, failures and slow commands", () => {

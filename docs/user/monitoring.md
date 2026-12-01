@@ -26,7 +26,8 @@ offline. An environment that runs an older T3.CodeShip server is named too until
   waited on: the model, commands, tools, approvals, the queue, usage limits, helpers, you, and
   the time before settling.
 - **Weak points** ranks findings such as repeated or slow commands, failed runs and low cache
-  reuse. Select one to list only the chats it hit. **Fix root cause** starts a chat that reads
+  reuse. A run that a usage limit stopped counts under usage limits, not as a failed run. Select
+  one to list only the chats it hit. **Fix root cause** starts a chat that reads
   the chats it hit, up to 20 that lost the most time, traces the weak point to its cause and fixes
   it. The chat runs on the machine and in the project that lost the most time to it, and starts
   the way a new chat there would, in a worktree when the project uses them. The button shows

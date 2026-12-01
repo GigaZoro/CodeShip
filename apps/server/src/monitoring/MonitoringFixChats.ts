@@ -81,7 +81,7 @@ const WEAK_POINT_TEXT: Readonly<Record<MonitoringFindingCode, WeakPointText>> = 
   run_failures: {
     title: "Runs failed",
     definition:
-      "Runs failed, or hit provider, network or other errors. A chat's count is its errors or its failed runs, whichever is more.",
+      "Runs failed, or hit provider, network or other errors. A chat's count is its errors or its failed runs, whichever is more, and its time lost is the working time of those failed runs. A run a usage limit stopped counts under usage limits instead.",
     counted: "errors or failed runs",
     detail: (detail) => `most common error: ${quoted(detail)}`,
   },
