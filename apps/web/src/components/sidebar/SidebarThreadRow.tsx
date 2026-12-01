@@ -2181,6 +2181,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                       data-row-marker={
                         statusCoversPrimary ? (pickedMarkers.primary ?? undefined) : undefined
                       }
+                      data-status-moment={
+                        statusCoversPrimary
+                          ? statusMomentAttribute(statusMoment, pickedMarkers.primary)
+                          : undefined
+                      }
                       className={cn(
                         "inline-flex items-center gap-1 text-xs font-medium",
                         topStatus.className,

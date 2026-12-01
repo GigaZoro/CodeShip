@@ -1,5 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
@@ -26,6 +26,7 @@ import { makeThreadFixture } from "../../test-fixtures";
 import { useThreadOutboxStore } from "../../threadOutboxStore";
 import { TooltipProvider } from "../ui/tooltip";
 import { SortableThreadRow, type SidebarProviderEntry } from "./SidebarThreadRow";
+import { publishStatusMoment } from "./statusMomentStore";
 
 const localEnvId = EnvironmentId.make("local-env");
 const remoteEnvId = EnvironmentId.make("remote-env");
@@ -444,6 +445,38 @@ describe("SidebarThreadRow marker priority", () => {
         node.getAttribute("data-row-marker"),
       ),
     ).toEqual(["tags"]);
+  });
+
+  it("plays the status moment on a folder row whose status stands in for its marker", async () => {
+    using env = setup();
+    const thread = makeShell(localEnvId, {
+      id: ThreadId.make("thread-folder-moment"),
+      title: "Folder failed",
+      status: "failed",
+      latestRunId: RunId.make("run-folder-moment"),
+      lastError: "Process exited",
+    });
+
+    await using screen = await render(
+      <RegistryContext.Provider value={env.registry}>
+        <TooltipProvider delay={0}>
+          <ul>
+            <SortableThreadRow {...makeRowProps({ thread, variant: "folder" })} />
+          </ul>
+        </TooltipProvider>
+      </RegistryContext.Provider>,
+    );
+
+    const marker = screen.container.querySelector<HTMLElement>(
+      '[data-testid="sidebar-row-folder"] [data-row-marker="failed"]',
+    );
+    expect(marker).not.toBeNull();
+    publishStatusMoment({
+      key: scopedThreadKey(scopeThreadRef(localEnvId, thread.id)),
+      kind: "failed",
+      seq: 1,
+    });
+    await vi.waitFor(() => expect(marker!.dataset.statusMoment).toBe("failed"));
   });
 
   it("renders failed directly in the marker slot on slim rows that have no status slot", async () => {
