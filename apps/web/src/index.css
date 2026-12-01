@@ -281,6 +281,14 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     var(--calm-status-alarm, var(--error-foreground)),
     var(--appearance-contrast-target) var(--appearance-contrast-boost)
   );
+  --color-calm-done-unread: color-mix(
+    in oklab,
+    var(--calm-status-done-unread, var(--muted-foreground)),
+    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+  );
+  --color-status-attention-surface: var(--status-attention-surface, var(--warning-surface));
+  --color-status-alarm-surface: var(--status-alarm-surface, var(--error-surface));
+  --color-status-done-unread-surface: var(--status-done-unread-surface, var(--accent));
   --color-tool-error-icon: var(--tool-error-icon);
   --color-error: var(--error);
   --color-error-surface: var(--error-surface);
@@ -2300,6 +2308,72 @@ code {
 
     @starting-style {
       opacity: 0;
+    }
+  }
+}
+
+/* One-shot status moments: a state change on a mounted row plays once (statusMomentStore) and
+   settles into the persistent marker. Under 500ms, transform and opacity on absolutely placed
+   pseudo-elements so nothing reflows. They are not continuous loops, so the indicator pause
+   (data-indicators) leaves them alone; the motion level and reduced motion switch them off. */
+@keyframes status-moment-sweep {
+  from {
+    opacity: 0;
+    transform: translateX(-100%);
+  }
+  30% {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+}
+@keyframes status-moment-beacon {
+  from {
+    opacity: 0.7;
+    transform: scale(0.6);
+  }
+  to {
+    opacity: 0;
+    transform: scale(2.2);
+  }
+}
+@keyframes status-moment-failed {
+  from {
+    color: var(--color-foreground);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:is([data-motion="calm"], [data-motion="expressive"]) {
+    [data-sidebar-row]:has([data-status-moment="done"])::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background: linear-gradient(
+        90deg,
+        transparent,
+        var(--color-status-done-unread-surface),
+        transparent
+      );
+      animation: status-moment-sweep 450ms ease-out both;
+    }
+    [data-status-moment="needsYou"] {
+      position: relative;
+    }
+    [data-status-moment="needsYou"]::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: 9999px;
+      pointer-events: none;
+      background: var(--color-status-attention-surface);
+      box-shadow: 0 0 0 1px currentColor;
+      animation: status-moment-beacon 400ms ease-out both;
+    }
+    [data-status-moment="failed"] {
+      animation: status-moment-failed 450ms ease-out both;
     }
   }
 }

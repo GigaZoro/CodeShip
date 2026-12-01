@@ -12,6 +12,8 @@ export type { RowMarkerKind };
 
 interface SidebarThreadRowMarkerState {
   readonly status: ThreadStatus;
+  /** A finished turn the user has not opened; clears when the chat is opened (`lastVisitedAt`). */
+  readonly isUnread: boolean;
   readonly hasRunningChildren: boolean;
   readonly hasPr: boolean;
   readonly machineUnreachable: boolean;
@@ -41,6 +43,7 @@ export function resolveSidebarRowMarkers(
       needsYou:
         state.status === "approval" || state.status === "input" || state.status === "request",
       failed: state.status === "failed" || state.status === "limited",
+      doneUnread: state.isUnread,
       runningChildren: state.hasRunningChildren,
       pr: state.hasPr,
       machineOffline: state.machineUnreachable,
@@ -71,5 +74,6 @@ export function statusCoversRowMarker(
 ): boolean {
   if (primary === null || !showsStatusSlot || topStatus === null) return false;
   if (primary === "needsYou" || primary === "failed") return true;
+  if (primary === "doneUnread") return topStatus.unseen === true;
   return primary === "machineOffline" && topStatus.lastKnown !== undefined;
 }

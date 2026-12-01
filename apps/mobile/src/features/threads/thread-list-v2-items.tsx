@@ -1838,6 +1838,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     {
       needsYou: status === "approval" || status === "input" || status === "request",
       failed: status === "failed" || status === "limited",
+      doneUnread: isUnread && !snoozedRow,
       runningChildren: runningChildThreads.length > 0,
       pr: variant === "card" && pr !== null,
       machineOffline: machineUnreachable,
@@ -2392,7 +2393,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           {runningChildrenMarker}
           {renderedMarkerKind === "tags" ? tagChips : null}
           {renderedMarkerKind === "queued" ? <QueuedMessageIcon selected={selected} /> : null}
-          {isUnread && !snoozedRow ? (
+          {renderedMarkerKind === "doneUnread" ? (
             <SymbolView
               name="circle.fill"
               size={8}

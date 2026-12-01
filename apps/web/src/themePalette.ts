@@ -24,6 +24,8 @@ import {
   type ThemeColorRole,
   type ThemeColors,
   type ThemeDefinition,
+  type ThemeStatusRole,
+  type ThemeStatusRoles,
   type ThemeVariants,
 } from "@t3tools/shared/themePalettes";
 import {
@@ -70,7 +72,18 @@ export type ThemeFile = Readonly<{
   variants?: ThemeVariantOverrides;
   collection?: ThemeCollection;
   managed?: boolean;
+  statusRoles?: ThemeDefinition["statusRoles"];
 }>;
+
+const THEME_STATUS_ROLE_NAMES = [
+  "calmForeground",
+  "attentionForeground",
+  "alarmForeground",
+  "doneUnreadForeground",
+  "attentionSurface",
+  "alarmSurface",
+  "doneUnreadSurface",
+] as const satisfies ReadonlyArray<ThemeStatusRole>;
 
 const customThemeListeners = new Set<() => void>();
 type CustomThemeLibrarySnapshot =
@@ -147,6 +160,23 @@ function lenientThemeColorOverrides(
   return overrides;
 }
 
+/** Keeps the appearances and role names it knows and the colours it can parse; drops the rest. */
+function parseThemeStatusRoles(value: unknown): ThemeDefinition["statusRoles"] | undefined {
+  if (!isRecord(value)) return undefined;
+  const parsed: Partial<Record<ThemeAppearance, ThemeStatusRoles>> = {};
+  for (const appearance of ["light", "dark"] as const) {
+    const roles = value[appearance];
+    if (!isRecord(roles)) continue;
+    const kept: Partial<Record<ThemeStatusRole, string>> = {};
+    for (const role of THEME_STATUS_ROLE_NAMES) {
+      const normalized = toCanonicalThemeColor(roles[role]);
+      if (normalized) kept[role] = normalized;
+    }
+    if (Object.keys(kept).length > 0) parsed[appearance] = kept;
+  }
+  return Object.keys(parsed).length > 0 ? parsed : undefined;
+}
+
 function parseStoredThemeColors(value: unknown, appearance: ThemeAppearance): ThemeColors | null {
   if (!isRecord(value)) return null;
   return { ...getDefaultThemeColors(appearance), ...lenientThemeColorOverrides(value) };
@@ -180,6 +210,7 @@ function parseStoredTheme(value: unknown): ThemeDefinition | null {
   const variants = parseStoredThemeVariants(value.variants, value.appearance);
   if (value.variants !== undefined && variants === null) return null;
   const collection = parseThemeCollection(value.collection);
+  const statusRoles = parseThemeStatusRoles(value.statusRoles);
 
   return {
     id: value.id,
@@ -188,6 +219,7 @@ function parseStoredTheme(value: unknown): ThemeDefinition | null {
     colors,
     ...(variants ? { variants } : {}),
     ...(collection ? { collection } : {}),
+    ...(statusRoles ? { statusRoles } : {}),
     ...(value.managed === true ? { managed: true } : {}),
   };
 }
@@ -756,15 +788,28 @@ export const CALM_STATUS_VARIABLES = {
   alarm: "--calm-status-alarm",
 } as const satisfies Record<ThreadStatusSalience, string>;
 
+export const CALM_DONE_UNREAD_VARIABLE = "--calm-status-done-unread";
+
+/** Surfaces a theme may tint per salience; index.css falls back to the warning, error and accent surfaces. */
+const STATUS_SURFACE_VARIABLES = {
+  attentionSurface: "--status-attention-surface",
+  alarmSurface: "--status-alarm-surface",
+  doneUnreadSurface: "--status-done-unread-surface",
+} as const satisfies Partial<Record<ThemeStatusRole, string>>;
+
 /**
- * Status text and dots sit on the sidebar and its hovered, active and selected rows, on canvas
- * lists and their hovered rows, and on command palette rows (ui/command.tsx tints them with the
- * text color). Themes solve their muted and status colors for the canvas alone, so each calm color
- * is solved here for all of those surfaces, keeping its hue.
+ * Each calm color is solved for every surface status text sits on (rows, lists, palette), keeping
+ * its hue. A theme's status roles replace the base hue; its surface for a role joins that role's.
  */
 export function calmStatusVariables(
   colors: ThemeColors,
-): Readonly<Record<(typeof CALM_STATUS_VARIABLES)[ThreadStatusSalience], string>> {
+  roles: ThemeStatusRoles = {},
+): Readonly<
+  Record<
+    (typeof CALM_STATUS_VARIABLES)[ThreadStatusSalience] | typeof CALM_DONE_UNREAD_VARIABLE,
+    string
+  >
+> {
   const opaque = (value: string, under: ThemeRgbColor, coverage = 1) => {
     const parsed = parseThemeColor(value);
     return parsed
@@ -786,29 +831,55 @@ export function calmStatusVariables(
     opaque(colors.text, popover, 0.09),
     opaque(colors.accentSurface, popover),
   ];
-  const contrastOnSurfaces = (color: ThemeRgbColor) =>
-    Math.min(...surfaces.map((surface) => themeContrastRatio(color, surface)));
-  const blackContrast = contrastOnSurfaces(THEME_BLACK_FOREGROUND);
-  const whiteContrast = contrastOnSurfaces(THEME_WHITE_FOREGROUND);
-  const direction = blackContrast >= whiteContrast ? "darker" : "lighter";
-  const minContrast = Math.min(CALM_STATUS_CONTRAST, Math.max(blackContrast, whiteContrast));
-  const solve = (value: string) => {
+  const contrastOnSurfaces = (color: ThemeRgbColor, on: ReadonlyArray<ThemeRgbColor>) =>
+    Math.min(...on.map((surface) => themeContrastRatio(color, surface)));
+  const solve = (value: string, surfaceRole?: keyof typeof STATUS_SURFACE_VARIABLES) => {
+    const roleSurface = surfaceRole ? roles[surfaceRole] : undefined;
+    const on =
+      roleSurface !== undefined && isThemeColor(roleSurface)
+        ? [...surfaces, opaque(roleSurface, canvas), opaque(roleSurface, sidebar)]
+        : surfaces;
+    const blackContrast = contrastOnSurfaces(THEME_BLACK_FOREGROUND, on);
+    const whiteContrast = contrastOnSurfaces(THEME_WHITE_FOREGROUND, on);
+    const direction = blackContrast >= whiteContrast ? "darker" : "lighter";
+    const minContrast = Math.min(CALM_STATUS_CONTRAST, Math.max(blackContrast, whiteContrast));
     const parsed = parseThemeColor(value);
     const base = parsed?.color ?? themeRgbToOklch(canvas);
-    const solved = solveOklchLightness(base, surfaces, minContrast, direction);
+    const solved = solveOklchLightness(base, on, minContrast, direction);
     return themeRgbToHexColor(themeOklchToRgb(solved));
   };
+  const role = (value: string | undefined, fallback: string) =>
+    value !== undefined && isThemeColor(value) ? value : fallback;
   return {
-    [CALM_STATUS_VARIABLES.calm]: solve(colors.mutedForeground),
-    [CALM_STATUS_VARIABLES.attention]: solve(colors.warningForeground),
-    [CALM_STATUS_VARIABLES.alarm]: solve(colors.errorForeground),
+    [CALM_STATUS_VARIABLES.calm]: solve(role(roles.calmForeground, colors.mutedForeground)),
+    [CALM_STATUS_VARIABLES.attention]: solve(
+      role(roles.attentionForeground, colors.warningForeground),
+      "attentionSurface",
+    ),
+    [CALM_STATUS_VARIABLES.alarm]: solve(
+      role(roles.alarmForeground, colors.errorForeground),
+      "alarmSurface",
+    ),
+    [CALM_DONE_UNREAD_VARIABLE]: solve(
+      role(roles.doneUnreadForeground, role(roles.calmForeground, colors.mutedForeground)),
+      "doneUnreadSurface",
+    ),
   };
 }
 
-function applyStatusVariables(root: HTMLElement, colors: ThemeColors): void {
+function applyStatusVariables(
+  root: HTMLElement,
+  colors: ThemeColors,
+  roles: ThemeStatusRoles | undefined,
+): void {
   applyContextChipVariables(root, colors);
-  for (const [variable, value] of Object.entries(calmStatusVariables(colors))) {
+  for (const [variable, value] of Object.entries(calmStatusVariables(colors, roles))) {
     root.style.setProperty(variable, value);
+  }
+  for (const [role, variable] of Object.entries(STATUS_SURFACE_VARIABLES)) {
+    const value = roles?.[role as keyof typeof STATUS_SURFACE_VARIABLES];
+    if (value !== undefined && isThemeColor(value)) root.style.setProperty(variable, value);
+    else root.style.removeProperty(variable);
   }
 }
 
@@ -1579,6 +1650,7 @@ export function parseThemeFile(value: unknown): ThemeDefinition {
   }
 
   const overrides = parseThemeColorOverrides(rawColors);
+  const statusRoles = parseThemeStatusRoles(value.statusRoles);
   const collection = parseThemeCollection(value.collection);
   if (value.collection !== undefined && !collection) {
     throw new Error(t("Theme collections need a valid id and label."));
@@ -1612,6 +1684,7 @@ export function parseThemeFile(value: unknown): ThemeDefinition {
     colors: { ...fallback, ...overrides },
     ...(Object.keys(variants).length > 0 ? { variants } : {}),
     ...(collection ? { collection } : {}),
+    ...(statusRoles ? { statusRoles } : {}),
     ...(value.managed === true ? { managed: true } : {}),
   };
 }
@@ -1626,6 +1699,7 @@ export function serializeThemeFile(theme: ThemeDefinition): string {
     colors: canonicalTheme.colors,
     ...(canonicalTheme.variants ? { variants: canonicalTheme.variants } : {}),
     ...(canonicalTheme.collection ? { collection: canonicalTheme.collection } : {}),
+    ...(canonicalTheme.statusRoles ? { statusRoles: canonicalTheme.statusRoles } : {}),
     ...(canonicalTheme.managed ? { managed: true } : {}),
   };
   return `${JSON.stringify(file, null, 2)}\n`;
@@ -1712,7 +1786,7 @@ export function applyThemeColorPreview(colors: ThemeColors, appearance: ThemeApp
   for (const [role, value] of Object.entries(colors) as Array<[ThemeColorRole, string]>) {
     if (isThemeColor(value)) root.style.setProperty(APP_THEME_VARIABLES[role], value);
   }
-  applyStatusVariables(root, colors);
+  applyStatusVariables(root, colors, undefined);
   applyTerminalPalette(root, undefined);
   setThemePreviewAppearance(appearance);
 }
@@ -1750,7 +1824,7 @@ export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppe
     for (const [role, value] of Object.entries(colors) as Array<[ThemeColorRole, string]>) {
       root.style.setProperty(APP_THEME_VARIABLES[role], value);
     }
-    applyStatusVariables(root, colors);
+    applyStatusVariables(root, colors, palette.statusRoles?.[mode]);
     applyTerminalPalette(root, palette.terminalPalette?.[mode]);
     return;
   }
@@ -1760,7 +1834,7 @@ export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppe
   for (const variable of Object.values(APP_THEME_VARIABLES)) {
     root.style.removeProperty(variable);
   }
-  applyStatusVariables(root, getStandardPaintedThemeColors(appearance ?? "light"));
+  applyStatusVariables(root, getStandardPaintedThemeColors(appearance ?? "light"), undefined);
 }
 
 export function resolveThemeAppearance(
