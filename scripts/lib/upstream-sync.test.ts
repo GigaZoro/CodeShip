@@ -862,4 +862,82 @@ describe("upstream sync lease", () => {
     });
     expect(repo.originLease()?.paths).toEqual(["contested.txt", "shared.txt"]);
   });
+
+  /** A resolved `conflicted()` run, its lease released as a held land does, and a worktree of its branch to resume in. */
+  function resolvedAndHeld() {
+    const repo = conflicted();
+    begin(repo.sync, START);
+    repo.resolve();
+    expect(release(repo.sync)).toEqual({ status: "released", released: true });
+    const followUp = NodePath.join(NodePath.dirname(repo.sync), "follow-up");
+    git(repo.sync, "worktree", "add", "-q", followUp, "-b", "follow-up", "sync/upstream-x");
+    return { repo, followUp };
+  }
+
+  it("leases a resumed run's earlier resolutions when main has not moved, and land releases it", async () => {
+    const { repo, followUp } = resolvedAndHeld();
+
+    expect(begin(followUp, later(600))).toMatchObject({
+      status: "resumed",
+      conflicts: [],
+      lease: { held: true, expiresAt: expiryFrom(later(600)), paths: 1 },
+    });
+    expect(repo.originLease()?.paths).toEqual(["contested.txt"]);
+
+    passCheck(followUp);
+    expect(await land(followUp, later(610))).toMatchObject({ status: "landed" });
+    expect(repo.originLease()).toBeNull();
+  });
+
+  it("leases a resumed run's earlier resolutions when main merges in cleanly", () => {
+    const { repo, followUp } = resolvedAndHeld();
+    repo.advanceMain({ "later.txt": "later\n" });
+
+    expect(begin(followUp, later(600))).toMatchObject({
+      status: "resumed",
+      conflicts: [],
+      lease: { held: true, paths: 1 },
+    });
+    expect(repo.originLease()?.paths).toEqual(["contested.txt"]);
+  });
+
+  it("leases the files a custom merge driver conflicts on when main merges in", () => {
+    const repo = fixture({
+      seed: {
+        ".gitattributes": "driven.txt merge=refuse\n",
+        "driven.txt": "1\n2\n3\n4\n5\n6\n7\n8\n9\n",
+      },
+    });
+    git(repo.sync, "config", "merge.refuse.driver", "false");
+    git(repo.sync, "commit", "-q", "--allow-empty", "-m", "branch work");
+    const followUp = NodePath.join(NodePath.dirname(repo.sync), "follow-up");
+    begin(repo.sync, START);
+    expect(release(repo.sync)).toEqual({ status: "released", released: false });
+    git(repo.sync, "worktree", "add", "-q", followUp, "-b", "follow-up", "sync/upstream-x");
+    commitFiles(followUp, { "driven.txt": "one\n2\n3\n4\n5\n6\n7\n8\n9\n" }, "ours");
+    repo.advanceMain({ "driven.txt": "1\n2\n3\n4\n5\n6\n7\n8\nnine\n" });
+
+    expect(begin(followUp, later(600))).toMatchObject({
+      status: "resumed",
+      conflicts: ["driven.txt"],
+      lease: { held: true },
+    });
+    expect(repo.originLease()?.paths).toContain("driven.txt");
+  });
+
+  it("releases the lease when land holds on the merge limit", async () => {
+    const repo = conflicted();
+    begin(repo.sync, START);
+    repo.resolve();
+    for (const [index, minutes] of [30, 60].entries()) {
+      repo.advanceMain({ [`main-${index}.txt`]: "main\n" });
+      fastForward(repo.sync, await land(repo.sync, later(minutes)));
+      passCheck(repo.sync);
+    }
+    expect(repo.originLease()).not.toBeNull();
+    repo.advanceMain({ "main-last.txt": "main\n" });
+
+    expect(await land(repo.sync, later(90))).toMatchObject({ reason: "merge-limit" });
+    expect(repo.originLease()).toBeNull();
+  });
 });

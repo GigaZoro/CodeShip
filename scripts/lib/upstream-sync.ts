@@ -458,6 +458,8 @@ export function begin(worktree: string, now: Date): SyncResult {
     }
     // Land held on this main or main moved on; merging it here keeps chats from merging it by hand.
     // The merge stays in the checkout with its conflicts, for the chat to resolve and commit.
+    // Read before the merge: a clean one moves HEAD past the commit the earlier merges end at.
+    const earlier = resumedConflicts(worktree, base);
     const merged = run(worktree, ["merge", "--no-ff", main, "-m", MAIN_MERGE_MESSAGE]);
     const conflicts = merged.ok ? [] : conflictedFiles(worktree);
     if (!merged.ok && conflicts.length === 0) throw new Error(`git merge failed: ${merged.stderr}`);
@@ -466,8 +468,8 @@ export function begin(worktree: string, now: Date): SyncResult {
       base: main,
       attempts: [{ kind: "main", commit: main, at: now.toISOString(), conflicts }],
     });
-    // HEAD is still the commit before this merge, so this covers the earlier merges and current main.
-    const lease = takeLease(worktree, resumedConflicts(worktree, base), now);
+    // Git's own conflicts join merge-tree's: a merge driver can make the two disagree.
+    const lease = takeLease(worktree, [...new Set([...earlier, ...conflicts])], now);
     return { status: "resumed", base: main, upstream: synced, conflicts, ...(lease && { lease }) };
   }
   const short = gitOrThrow(worktree, "rev-parse", "--short", upstream);
