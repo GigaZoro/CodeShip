@@ -184,8 +184,8 @@ function git(cwd, args, { allowFailure = false, timeoutMs, input, trimOutput, ..
   );
   const timedOut =
     result.error?.code === "ETIMEDOUT" || (bounded && result.status === TIMED_OUT_STATUS);
-  // A git that exits before reading its stdin breaks the pipe; its exit and stderr say why.
-  const unreadInput = result.error?.code === "EPIPE" && result.status !== null;
+  // A git that exits before reading its stdin breaks the pipe (EPIPE, or EOF on Windows); its exit and stderr say why.
+  const unreadInput = input !== undefined && result.status !== null;
   if (result.error && !timedOut && !unreadInput) throw result.error;
   const bound = timedOut ? timeoutMs : undefined;
   return gitResult(args, { ...result, timeoutMs: bound, allowFailure, trimOutput });
