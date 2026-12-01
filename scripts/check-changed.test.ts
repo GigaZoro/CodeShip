@@ -5341,13 +5341,16 @@ it("stops before any check when the lockfile does not install", () => {
   expect(project.calls().map(({ args }) => args[0])).toEqual(["install"]);
 });
 
-it("installs Chromium before web browser tests and runs none without it", () => {
+it.each([
+  ["web browser tests", "apps/web/src/view.browser.test.tsx"],
+  ["the render budget", "apps/web/src/view.tsx"],
+])("installs Chromium before %s and runs none without it", (_, changed) => {
   using project = launcherFixture();
-  project.write("apps/web/src/view.browser.test.tsx", "export {};\n");
+  project.write(changed, "export {};\n");
   const result = project.run("exec node apps/web/node_modules/playwright/cli.js install");
   expect(result.status, result.stdout + result.stderr).toBe(1);
   expect(result.stdout + result.stderr).toContain(
-    "check:changed could not install Chromium for the browser tests",
+    "check:changed could not install Chromium for the browser tests and render budget",
   );
   expect(
     project
