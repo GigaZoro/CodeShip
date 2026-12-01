@@ -1263,18 +1263,16 @@ const make = Effect.gen(function* () {
           const owner = thread.modelSelection.quotaAwareAuto
             ? (thread.latestRunModelSelection ?? thread.modelSelection)
             : thread.modelSelection;
-          // Limit recovery names the account it moves a limited thread to.
-          if (
+          // A started thread is never routed again: it stays where it ran unless limit recovery
+          // names the account it moves the thread to.
+          const movedByLimitRecovery =
             command.type === "message.dispatch" &&
             command.automaticContinuationOfRunId !== undefined &&
-            selection.instanceId !== owner.instanceId
-          )
-            return { ...command, modelSelection: pinnedModelSelection(selection) };
-          if (owner.quotaAwareAuto !== true) return { ...command, modelSelection: owner };
-          // Runs saved by the older Auto decode as Auto; their thread stays on the account it ran on.
-          return owner.instanceId === thread.providerInstanceId
-            ? { ...command, modelSelection: pinnedModelSelection(owner) }
-            : command;
+            selection.instanceId !== owner.instanceId;
+          return {
+            ...command,
+            modelSelection: pinnedModelSelection(movedByLimitRecovery ? selection : owner),
+          };
         }
         const autoRoute = yield* quotaRouting.select(destination).pipe(
           Effect.tapError((cause) =>

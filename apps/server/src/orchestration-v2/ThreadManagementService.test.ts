@@ -20,8 +20,7 @@ import type {
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
-import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
@@ -30,7 +29,6 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
-import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -122,8 +120,6 @@ it("stamps authoritative provenance on commands that create threads or messages"
   );
   expect(edit).toMatchObject({ editedBy: { createdBy: "user", creationSource: "mobile" } });
 });
-
-const decodeModelSelection = Schema.decodeSync(ModelSelection);
 
 const layerReceiptsTest = CommandReceiptStore.layer.pipe(
   Layer.provide(SqlitePersistence.layerMemory),
@@ -1038,15 +1034,11 @@ it.effect.each([
 });
 
 it.effect(
-  "a started thread saved with the older Auto pick stays on its account until limit recovery moves it",
+  "a started Auto thread stays on the account it last ran on until limit recovery moves it",
   () => {
     const codexWork = ProviderInstanceId.make("codex_work");
     const codexSpare = ProviderInstanceId.make("codex_spare");
-    const ranOn = decodeModelSelection({
-      instanceId: codexWork,
-      model: "test",
-      autoAccount: true,
-    });
+    const ranOn = { instanceId: codexSpare, model: "test", quotaAwareAuto: true };
     const dispatched: Array<OrchestrationV2ServerCommand> = [];
     const layerTest = layerDispatchChokepointTest(
       ServerSettings.layerTest({
@@ -1057,7 +1049,7 @@ it.effect(
       }),
       {
         started: true,
-        modelSelection: ranOn,
+        modelSelection: { ...ranOn, instanceId: codexWork },
         latestRunModelSelection: ranOn,
         quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
           withAdmission: (effect) => effect,
@@ -1095,7 +1087,7 @@ it.effect(
         threadId: ThreadId.make("thread:thread-management:chokepoint"),
         messageId: MessageId.make("message:thread-management:legacy-auto-failover"),
         automaticContinuationOfRunId: RunId.make("run:thread-management:started"),
-        modelSelection: { ...ranOn, instanceId: codexSpare },
+        modelSelection: { ...ranOn, instanceId: codexWork },
         text: "Continue where you left off.",
         attachments: [],
         dispatchMode: { type: "start_immediately" },
@@ -1103,14 +1095,13 @@ it.effect(
         creationSource: "server",
       });
 
-      expect(ranOn.quotaAwareAuto).toBe(true);
       expect(
         dispatched.map(
           (command) => (command as { readonly modelSelection?: ModelSelection }).modelSelection,
         ),
       ).toEqual([
-        { instanceId: codexWork, model: "test" },
         { instanceId: codexSpare, model: "test" },
+        { instanceId: codexWork, model: "test" },
       ]);
     }).pipe(Effect.provide(layerTest));
   },

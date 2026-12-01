@@ -382,19 +382,6 @@ function usageHolds(
   });
 }
 
-/** Whether a model-scoped refusal still holds `model` on this subscription account. */
-export function modelScopeHolds(
-  provider: ServerProvider,
-  input: Pick<AccountRoutingContext, "recordedLimits" | "nowMs">,
-  model: string,
-): boolean {
-  if (!isSubscriptionAccount(provider)) return false;
-  const scoped = (input.recordedLimits.get(provider.instanceId) ?? []).filter(
-    (refusal) => refusal.modelScope !== undefined,
-  );
-  return refusalEnds(provider, scoped, input.nowMs, canonicalModel(provider, model)).length > 0;
-}
-
 const isBackgroundContext = (input: {
   readonly background?: boolean | undefined;
   readonly scheduled?: boolean | undefined;

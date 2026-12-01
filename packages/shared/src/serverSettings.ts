@@ -143,16 +143,6 @@ const accountFailoverDrivers: ReadonlySet<string> = new Set(ACCOUNT_FAILOVER_DRI
 export const supportsAccountFailover = (driver: ProviderDriverKind): boolean =>
   accountFailoverDrivers.has(driver);
 
-// Their native subagent tools or orchestration capabilities let Auto's coordinator delegate work.
-const AUTO_COORDINATOR_DRIVERS: ReadonlySet<string> = new Set([
-  "codex",
-  "claudeAgent",
-  "antigravity",
-]);
-
-export const supportsAutoCoordinator = (driver: ProviderDriverKind): boolean =>
-  AUTO_COORDINATOR_DRIVERS.has(driver);
-
 /** Saved failover order first, then the instances it does not list in their given order. */
 export function orderProviderInstancesForFailover<
   T extends { readonly instanceId: ProviderInstanceId },
@@ -310,7 +300,7 @@ function fallbackAutoProfiles(
 }
 
 /** A driver without a native profile: its default, else a current model, else a legacy one. */
-export function fallbackAutoProfile(
+function fallbackAutoProfile(
   account: AutoProfileAccount,
   acceptsModel: (slug: string) => boolean,
   required: NonNullable<ModelSelection["options"]> = [],
