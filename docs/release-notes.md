@@ -136,12 +136,6 @@
 - On mobile, long-press a waiting chat in the chat list and choose Show running work to open its background work.
 - The waiting line at the end of a chat lists each subagent and task on its own row, with its own Open and, for subagents, its own Stop; Stop all still stops everything. The mobile background work sheet gets the same per-subagent Stop.
 
-## 2026-11-29 — Child chats nest under their parent across web, desktop, and mobile
-
-- On web, desktop, and mobile, a chat with side chats, subagents, or delegated tasks shows its child count beside the title. Click or tap the count (or press Right Arrow on web and desktop) to expand its children newest first across nested levels; the list remembers which chats you expanded.
-- Opening a child chat expands the chats above it and highlights its row. On web and desktop, a side chat opens beside its parent. Subagents a provider runs on its own, such as Claude's Task tool, stay in the parent's **Agents** list, and archived child chats stay out of the tree.
-- The **Settled** count stays accurate when you expand a chat whose older delegated task runs on another machine or when a nested older delegate is deleted or archived.
-
 ## 2026-11-29 — Landings no longer spend most of their time resetting a kept checkout
 
 - For people who work on T3.CodeShip: before each check, a landing reset its kept checkout with `git clean -x`, which reads every file under each `node_modules` it keeps. On Windows, with a full pnpm install, that one step took longer than the landing allows and kept other landings waiting for the slot. The reset now lists leftovers with `git ls-files --others --directory`, which never enters those folders, and deletes the rest itself.
