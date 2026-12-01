@@ -463,7 +463,8 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, countingSpawner),
         Effect.provide(layerServerConfig),
       );
-      const branches = Array.from({ length: 8 }, (_, index) => `feature/parallel-${index}`);
+      // Three overlapping writers prove the lock; each is serialized, so more only slow Windows CI.
+      const branches = Array.from({ length: 3 }, (_, index) => `feature/parallel-${index}`);
 
       yield* Effect.forEach(
         branches,
