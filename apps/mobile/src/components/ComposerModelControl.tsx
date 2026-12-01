@@ -10,11 +10,15 @@ import { ComposerInlineControl } from "./ComposerToolbar";
 import { ProviderIcon, ProviderInstanceIcon, providerInstanceNameLabel } from "./ProviderIcon";
 import { t } from "../lib/i18n";
 
+const AUTO_ICON = { ios: "sparkles", android: "auto_awesome" } as const;
+
 export function ComposerModelControl(props: {
   readonly modelOption: ModelOption | null;
   readonly selection: ModelSelection | null;
   readonly provider: ProviderDriverKind | undefined;
   readonly reportedSelection?: ModelSelection | null | undefined;
+  /** Set while Auto is on. Auto picks model and effort per turn, so the chip names only the model it chose. */
+  readonly auto?: { readonly modelLabel: string | null } | undefined;
   readonly prompt: string;
   readonly surfaceColor: string;
   readonly disabled?: boolean;
@@ -22,6 +26,24 @@ export function ComposerModelControl(props: {
   readonly iconOnly?: boolean;
   readonly onPress: () => void;
 }) {
+  if (props.auto) {
+    const label = props.auto.modelLabel
+      ? t("Auto · {model}", { model: props.auto.modelLabel })
+      : t("Auto");
+    return (
+      <ComposerInlineControl
+        accessibilityLabel={`${t("Model and reasoning settings")}, ${label}`}
+        size={props.size}
+        disabled={props.disabled}
+        emphasized
+        icon={AUTO_ICON}
+        label={label}
+        iconOnly={props.iconOnly}
+        maxWidth="100%"
+        onPress={props.onPress}
+      />
+    );
+  }
   const descriptors = resolveProviderOptionDescriptors({
     capabilities: props.modelOption?.capabilities,
     selections: props.selection?.options,

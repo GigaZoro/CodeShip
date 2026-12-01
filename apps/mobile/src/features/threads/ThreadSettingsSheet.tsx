@@ -1,6 +1,7 @@
 import { getActiveLanguage } from "@t3tools/shared/i18n";
 import {
   getPromptControlledTraits,
+  autoRouteModel,
   threadAutoRouteDecision,
   getTraitSelectChange,
 } from "@t3tools/client-runtime/model-traits";
@@ -1539,9 +1540,7 @@ export function withAutoSwitch(input: {
     projectId: input.projectId,
   });
   const routedModel = input.routed
-    ? serverConfig.providers
-        .find((provider) => provider.instanceId === input.routed?.selection.instanceId)
-        ?.models.find((model) => model.slug === input.routed?.selection.model)
+    ? autoRouteModel(input.routed, serverConfig.providers)
     : undefined;
   return {
     auto: {

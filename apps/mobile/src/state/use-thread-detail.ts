@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { threadAutoRouteDecision } from "@t3tools/client-runtime/model-traits";
 import type { PendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
 import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentThread } from "@t3tools/client-runtime/state/shell";
@@ -53,6 +54,17 @@ export function useQuietThreadStructure(
 ): EnvironmentThreadStructure | null {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_STRUCTURE_ATOM : environmentThreadDetails.quietThreadAtom(ref),
+  );
+}
+
+const selectAutoRouteDecision = (structure: EnvironmentThreadStructure | null) =>
+  threadAutoRouteDecision(structure?.projection);
+
+/** The route Auto chose for the thread, once it has run. */
+export function useThreadAutoRouteDecision(ref: ScopedThreadRef | null) {
+  return useAtomValue(
+    ref === null ? EMPTY_THREAD_STRUCTURE_ATOM : environmentThreadDetails.quietThreadAtom(ref),
+    selectAutoRouteDecision,
   );
 }
 
