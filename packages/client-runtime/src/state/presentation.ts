@@ -203,23 +203,21 @@ export function createEnvironmentPresentationAtoms<E>(input: {
     return previous !== null && mapsEqual(previous, next) ? previous : next;
   }).pipe(Atom.withLabel("environment-presentations-with-providers"));
 
-  // The device settings profile reaches every server that follows shared settings, so any one's copy
-  // is the user's; ids order the search so every client reads the same one.
+  // The device settings profile reaches every server that follows shared settings, so any connected
+  // one holds the user's current copy; offline servers may hold a stale one. Ids order the search.
   const profileMachineAccentOverridesAtom = Atom.make((get): MachineAccentOverrides => {
     const configs = [...get(serverConfigsAtom)].sort(([left], [right]) =>
       left < right ? -1 : left > right ? 1 : 0,
     );
     let next: MachineAccentOverrides = NO_MACHINE_ACCENT_OVERRIDES;
-    for (const [, config] of configs) {
+    for (const [environmentId, config] of configs) {
       if (config.settings.followSharedSettings !== true) continue;
+      if (get(presentationAtom(environmentId))?.connection.phase !== "connected") continue;
       const decoded = decodeDeviceSettingsProfileValue(
         "machineAccentOverrides",
         config.settings.deviceSettingsProfile ?? {},
       );
-      if (
-        Option.isSome(decoded) &&
-        Object.keys(decoded.value as MachineAccentOverrides).length > 0
-      ) {
+      if (Option.isSome(decoded)) {
         next = decoded.value as MachineAccentOverrides;
         break;
       }

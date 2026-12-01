@@ -191,3 +191,48 @@ describe("connection presentation", () => {
     }
   });
 });
+
+describe("profile machine accent overrides", () => {
+  it("follows the connected servers' profile, so a reset is not undone by an offline copy", () => {
+    const catalog = Atom.make<EnvironmentCatalogState>({
+      isReady: true,
+      entries: new Map([
+        [FIRST, entry(FIRST)],
+        [SECOND, entry(SECOND)],
+      ]),
+    });
+    const profileConfig = (deviceSettingsProfile: Record<string, unknown>) =>
+      ({
+        ...config(),
+        settings: { followSharedSettings: true, deviceSettingsProfile },
+      }) as unknown as ServerConfig;
+    const configs = Atom.family((id: EnvironmentId) =>
+      Atom.make<ServerConfig | null>(
+        id === FIRST
+          ? profileConfig({ machineAccentOverrides: {} })
+          : profileConfig({ machineAccentOverrides: { [FIRST]: "#86198f" } }),
+      ),
+    );
+    const connected = Atom.make(
+      AsyncResult.success({
+        ...AVAILABLE_CONNECTION_STATE,
+        desired: true,
+        phase: "connected" as const,
+      }),
+    );
+    const offline = Atom.make(AsyncResult.success(AVAILABLE_CONNECTION_STATE));
+    const atoms = createEnvironmentPresentationAtoms({
+      catalogValueAtom: catalog,
+      stateAtom: (id) => (id === FIRST ? connected : offline),
+      serverConfigValueAtom: configs,
+    });
+    const registry = AtomRegistry.make();
+    const stop = registry.subscribe(atoms.machineAccentsAtom, () => {});
+    try {
+      expect(registry.get(atoms.machineAccentsAtom).get(FIRST)?.color).not.toBe("#86198f");
+    } finally {
+      stop();
+      registry.dispose();
+    }
+  });
+});

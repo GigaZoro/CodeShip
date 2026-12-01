@@ -1,9 +1,9 @@
 import { ProjectIconColor } from "@t3tools/contracts";
 
 /**
- * Rail colours per hue: Tailwind 600 in light (700 for lime, green and cyan, which miss 3:1 at
- * 600) and 400 in dark. Gray is neutral slate. Red, rose, orange, amber and yellow are the bands
- * status uses, so a project in one of them draws its icon and rail in the nearest hue outside them.
+ * Rail colours per hue, tuned to reach 3:1 on every sidebar surface in every theme
+ * (themeContrast.test.ts). Red, rose, orange, amber and yellow are the bands status uses, so a
+ * project in one of them draws its icon and rail in the nearest hue outside them.
  */
 export const IDENTITY_RAIL_HEX = {
   lime: { light: "#4d7c0f", dark: "#a3e635" },
@@ -23,7 +23,7 @@ export const IDENTITY_RAIL_HEX = {
 
 export type IdentityRailColor = keyof typeof IDENTITY_RAIL_HEX;
 
-export const STATUS_BAND_RAIL_SUBSTITUTE = {
+const STATUS_BAND_RAIL_SUBSTITUTE = {
   red: "pink",
   rose: "pink",
   orange: "lime",
@@ -35,10 +35,6 @@ export function identityRailColorOf(color: ProjectIconColor): IdentityRailColor 
   return color in IDENTITY_RAIL_HEX
     ? (color as IdentityRailColor)
     : STATUS_BAND_RAIL_SUBSTITUTE[color as keyof typeof STATUS_BAND_RAIL_SUBSTITUTE];
-}
-
-export function identityRailHex(color: IdentityRailColor): { light: string; dark: string } {
-  return IDENTITY_RAIL_HEX[color];
 }
 
 export interface ProjectIdentity {

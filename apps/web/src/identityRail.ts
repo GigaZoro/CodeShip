@@ -7,7 +7,7 @@ import {
 import {
   deriveProjectIdentity,
   identityRailColorOf,
-  identityRailHex,
+  IDENTITY_RAIL_HEX,
 } from "@t3tools/client-runtime/project-identity";
 
 export interface IdentityRailColors {
@@ -45,6 +45,6 @@ export function projectIdentityRail(input: {
   const color = identityRailColorOf(
     input.projectIconColor ?? deriveProjectIdentity(input.projectTitle).color,
   );
-  const hex = identityRailHex(color);
+  const hex = IDENTITY_RAIL_HEX[color];
   return { color, ...hex, tag: identityRailTag(input.projectTitle) };
 }
