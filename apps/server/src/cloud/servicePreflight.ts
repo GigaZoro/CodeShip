@@ -9,7 +9,11 @@ import {
   recordedMigrations,
 } from "../persistence/databaseMigrationHead.ts";
 import { reconciledCodeShipMigrationHistory } from "../persistence/reconcileCodeShipMigrationLedger.ts";
-import { skippedV2Migrations } from "../persistence/Migrations.ts";
+import {
+  conflictingCodeShipMigrations,
+  pendingCodeShipMigrations,
+  skippedV2Migrations,
+} from "../persistence/Migrations.ts";
 import { reconciledV2PreviewHistory } from "../persistence/reconcileV2PreviewMigration.ts";
 import type * as ProcessRunner from "../processRunner.ts";
 import {
@@ -94,6 +98,7 @@ export function runServicePreflight(input: {
   const reconciled = reconciledV2PreviewHistory(ledgers.upstream);
   const incompatible = [
     ...ledgers.conflicts,
+    ...conflictingCodeShipMigrations(ledgers.fork),
     ...(reconciled === null
       ? ["an unexpected V2 preview history"]
       : skippedV2Migrations(reconciled)),
@@ -113,7 +118,7 @@ export function runServicePreflight(input: {
     migratesDatabase:
       ledgers.moved.length > 0 ||
       Math.max(0, ...(reconciled ?? []).map(({ id }) => id)) < BUILD_MIGRATION_HEAD ||
-      Math.max(0, ...ledgers.fork.map(({ id }) => id)) < BUILD_CODESHIP_MIGRATION_HEAD,
+      pendingCodeShipMigrations(ledgers.fork).length > 0,
   };
 }
 

@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Ref from "effect/Ref";
 import * as Logger from "effect/Logger";
@@ -30,6 +31,10 @@ import {
   reconcileCodeShipMigrationLedger,
 } from "./reconcileCodeShipMigrationLedger.ts";
 import ScheduledTaskRunHistory from "./CodeShipMigrations/004_ScheduledTaskRunHistory.ts";
+import AutoQuotaObservations from "./CodeShipMigrations/056_AutoQuotaObservations.ts";
+import WorkflowParticipantIndex from "./CodeShipMigrations/057_WorkflowParticipantIndex.ts";
+import AutoQuotaShadow from "./CodeShipMigrations/058_AutoQuotaShadow.ts";
+import AutoQuotaRequestTime from "./CodeShipMigrations/059_AutoQuotaRequestTime.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
@@ -641,6 +646,74 @@ it.effect("moves main's released Auto quota migrations past the sync's own fork 
     assert.deepEqual(
       yield* sql`SELECT migration_id FROM effect_sql_migrations WHERE migration_id >= 78`,
       [],
+    );
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("runs the sync's own fork migrations that main's released history never recorded", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Main's release ran upstream through 77, then every fork migration recorded upstream at 78-134.
+    yield* runMigrations({ toMigrationInclusive: 77, toCodeShipMigrationInclusive: 53 });
+    yield* Migrator.make({})({
+      loader: Migrator.fromRecord({
+        "56_AutoQuotaObservations": AutoQuotaObservations,
+        "57_WorkflowParticipantIndex": WorkflowParticipantIndex,
+        "58_AutoQuotaShadow": AutoQuotaShadow,
+        "59_AutoQuotaRequestTime": AutoQuotaRequestTime,
+      }),
+      table: "codeship_migrations",
+    });
+    yield* sql`INSERT INTO effect_sql_migrations (migration_id, name, created_at)
+      SELECT migration_id + CASE WHEN migration_id < 54 THEN 77 ELSE 75 END, name, created_at
+      FROM codeship_migrations`;
+    yield* sql`DROP TABLE codeship_migrations`;
+    assert.deepEqual(
+      (yield* history).filter(([id]) => id >= 78),
+      legacyCodeShipMigrationNames.map((name, index) => [index + 78, name] as const),
+    );
+    assert.isTrue(yield* hasPendingMigrations());
+
+    const executed = yield* runMigrations();
+
+    assert.includeDeepMembers(executed, [
+      [54, "PayloadIndexesJsonValid"],
+      [55, "RunDemandIndex"],
+    ]);
+    assert.deepEqual(yield* codeShipHistory, codeShipMigrationManifest);
+    const indexes = new Map(
+      (yield* sql<{ readonly name: string; readonly sql: string }>`
+        SELECT name, sql FROM sqlite_master WHERE type = 'index'`).map(({ name, sql }) => [
+        name,
+        sql,
+      ]),
+    );
+    for (const name of [
+      "orchestration_v2_projection_turn_items_usage_limit_hold_end_idx",
+      "orchestration_v2_projection_run_attempts_account_started_idx",
+      "orchestration_v2_projection_threads_active_launched_from_idx",
+      "orchestration_v2_projection_provider_turns_answered_attempt_idx",
+      "orchestration_v2_projection_runs_demand_idx",
+    ]) {
+      assert.include(indexes.get(name), "json_valid(payload_json)", name);
+    }
+    assert.isFalse(yield* hasPendingMigrations());
+    assert.deepEqual(yield* runMigrations(), []);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("refuses to start when a fork ledger id names another migration", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* runMigrations({ toCodeShipMigrationInclusive: 53 });
+    yield* sql`INSERT INTO codeship_migrations (migration_id, name) VALUES (54, 'SomethingElse')`;
+    assert.isTrue(yield* hasPendingMigrations());
+    const exit = yield* Effect.exit(runMigrations());
+    assert.isTrue(Exit.isFailure(exit));
+    assert.include(String(exit), "codeship:54_SomethingElse (this build: PayloadIndexesJsonValid)");
+    assert.deepEqual(
+      (yield* codeShipHistory).filter(([id]) => id >= 54),
+      [[54, "SomethingElse"]],
     );
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

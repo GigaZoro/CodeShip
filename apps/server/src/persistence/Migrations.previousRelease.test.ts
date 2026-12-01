@@ -313,21 +313,20 @@ describe("migrations keep the previous release's schema readable", () => {
         const releasedHead = (released: Manifest) => Math.max(0, ...released.map(([id]) => id));
         const upstreamHead = releasedHead(manifest);
         const codeShipHead = releasedHead(codeShipManifest);
-        // The migrator skips every id up to the highest recorded one, so a released id must
-        // never change and no new migration may take an id at or below the released head.
-        const ledgers: ReadonlyArray<
-          readonly [current: Manifest, released: Manifest, head: number]
-        > = [
-          [migrationManifest, manifest, upstreamHead],
-          [codeShipMigrationManifest, codeShipManifest, codeShipHead],
-        ];
-        for (const [current, released, head] of ledgers) {
-          assert.deepStrictEqual(
-            current.filter(([id]) => id <= head),
-            released,
-            "Released migrations must keep their ids and names, and new ones go above them.",
-          );
-        }
+        // The upstream migrator skips every id up to the highest recorded one, so a released id
+        // must never change and no new upstream migration may take an id at or below the head.
+        assert.deepStrictEqual(
+          migrationManifest.filter(([id]) => id <= upstreamHead),
+          manifest,
+          "Released migrations must keep their ids and names, and new ones go above them.",
+        );
+        // The fork ledger runs every id it has not recorded, so a new fork migration may take an
+        // id the release left free, but a released fork id must keep its name.
+        assert.includeDeepMembers(
+          codeShipMigrationManifest,
+          codeShipManifest,
+          "Released CodeShip migrations must keep their ids and names.",
+        );
         yield* runMigrations({
           toMigrationInclusive: upstreamHead,
           toCodeShipMigrationInclusive: codeShipHead,

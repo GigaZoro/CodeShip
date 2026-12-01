@@ -71,6 +71,21 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
       expect(preflight()).toMatchObject({ status: "ready", migratesDatabase: false });
       expect(databaseMigrationHead(databasePath)).toBe(BUILD_MIGRATION_HEAD);
 
+      // A fork migration missing below the highest recorded fork id still runs at startup.
+      const [gapId, gapName] = codeShipMigrationManifest.at(-2)!;
+      db.prepare("DELETE FROM codeship_migrations WHERE migration_id = ?").run(gapId);
+      expect(preflight()).toMatchObject({ status: "ready", migratesDatabase: true });
+      insertFork.run(gapId, "OtherFork");
+      const forkConflict = preflight();
+      expect(forkConflict.status).toBe("blocked");
+      expect(forkConflict.status === "blocked" ? forkConflict.reason : "").toContain(
+        `codeship:${gapId}_OtherFork (this build: ${gapName})`,
+      );
+      db.prepare("UPDATE codeship_migrations SET name = ? WHERE migration_id = ?").run(
+        gapName,
+        gapId,
+      );
+
       // A build ahead of the database applies migrations; a missing database is built from scratch.
       db.prepare("DELETE FROM effect_sql_migrations WHERE migration_id = ?").run(
         BUILD_MIGRATION_HEAD,

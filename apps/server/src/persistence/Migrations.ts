@@ -389,6 +389,32 @@ export const codeShipMigrationManifest = codeShipMigrationEntries.map(
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
 
+type RecordedMigration = { readonly id: number; readonly name: string };
+
+/** Fork migrations the fork ledger has not recorded, in id order. Unlike the upstream ledger, ids
+ * below the highest recorded one count: main's release recorded fork ids 56-59 before this
+ * build's own 54 and 55 existed, and those must still run. */
+export function pendingCodeShipMigrations(
+  recorded: ReadonlyArray<RecordedMigration>,
+  throughId?: number,
+) {
+  const recordedIds = new Set(recorded.map(({ id }) => id));
+  return codeShipMigrationManifest.filter(
+    ([id]) => !recordedIds.has(id) && (throughId === undefined || id <= throughId),
+  );
+}
+
+/** Fork ledger rows whose id this build gives another migration, which could then never run. */
+export function conflictingCodeShipMigrations(recorded: ReadonlyArray<RecordedMigration>) {
+  const manifestNames = new Map<number, string>(codeShipMigrationManifest);
+  return recorded.flatMap(({ id, name }) => {
+    const expected = manifestNames.get(id);
+    return expected === undefined || expected === name
+      ? []
+      : [`codeship:${id}_${name} (this build: ${expected})`];
+  });
+}
+
 type MigrationEntry = (typeof migrationEntries)[number] | (typeof codeShipMigrationEntries)[number];
 const makeMigrationLoader = (entries: ReadonlyArray<MigrationEntry>, throughId: number) =>
   Migrator.fromRecord(
@@ -463,6 +489,35 @@ const runResumableMigration = Effect.fn("runResumableMigration")(function* (
   }
 });
 
+// The Effect migrator skips every id up to the highest recorded one, so a missing fork migration
+// below it runs here, recorded in the same transaction.
+const runFillingMigration = Effect.fn("runFillingMigration")(function* <E>(
+  id: number,
+  name: string,
+  migration: Effect.Effect<unknown, E, SqlClient.SqlClient>,
+  table: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const recorded = yield* sql`SELECT 1 FROM ${sql(table)} WHERE migration_id = ${id}`;
+      if (recorded.length > 0) return [];
+      yield* migration.pipe(
+        Effect.mapError(
+          (cause) =>
+            new Migrator.MigrationError({
+              cause,
+              kind: "Failed",
+              message: `Migration "${id}_${name}" failed`,
+            }),
+        ),
+      );
+      yield* sql`INSERT INTO ${sql(table)} (migration_id, name) VALUES (${id}, ${name})`;
+      return [[id, name] as const];
+    }),
+  );
+});
+
 const FIRST_V2_MIGRATION_ID = 55;
 
 export function skippedV2Migrations(
@@ -515,7 +570,8 @@ export const hasPendingMigrations = Effect.fn("hasPendingMigrations")(function* 
   return (
     reconciled.moved.length > 0 ||
     Math.max(0, ...reconciled.upstream.map(({ id }) => id)) < migrationManifest.at(-1)![0] ||
-    Math.max(0, ...reconciled.fork.map(({ id }) => id)) < codeShipMigrationManifest.at(-1)![0] ||
+    pendingCodeShipMigrations(reconciled.fork).length > 0 ||
+    conflictingCodeShipMigrations(reconciled.fork).length > 0 ||
     upstream.some(({ id, name }) => name === "OrchestrationV2" && (id === 53 || id === 54))
   );
 });
@@ -551,35 +607,56 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   const report: ReportMigration = (status) =>
     Option.match(progress, { onNone: () => Effect.void, onSome: ({ report }) => report(status) });
   const executedMigrations: Array<readonly [id: number, name: string]> = [...previewMigrations];
-  const planLedger = Effect.fn("planMigrationLedger")(function* (
+  const planLedger = (
     entries: ReadonlyArray<MigrationEntry>,
     table: string,
     progressTable: string,
-    throughId?: number,
-  ) {
-    const recorded = yield* readLedger(table);
-    const latestRecordedId = Math.max(0, ...recorded.map(({ id }) => id));
-    const pending = entries.filter(
-      ([id]) => id > latestRecordedId && (throughId === undefined || id <= throughId),
-    );
-    return { entries, table, progressTable, recorded, latestRecordedId, pending };
+    recorded: ReadonlyArray<RecordedMigration>,
+    pendingIds: ReadonlySet<number>,
+  ) => ({
+    entries,
+    table,
+    progressTable,
+    recorded,
+    latestRecordedId: Math.max(0, ...recorded.map(({ id }) => id)),
+    pending: entries.filter(([id]) => pendingIds.has(id)),
   });
+  const upstreamRecorded = yield* readLedger("effect_sql_migrations");
+  const latestUpstreamId = Math.max(0, ...upstreamRecorded.map(({ id }) => id));
   const plans = [
-    yield* planLedger(
+    planLedger(
       migrationEntries,
       "effect_sql_migrations",
       "migration_progress",
-      toMigrationInclusive,
+      upstreamRecorded,
+      new Set(
+        migrationEntries.flatMap(([id]) =>
+          id > latestUpstreamId &&
+          (toMigrationInclusive === undefined || id <= toMigrationInclusive)
+            ? [id]
+            : [],
+        ),
+      ),
     ),
   ];
   // A bounded upstream run leaves the fork ledger alone unless the caller bounds it too.
   if (toMigrationInclusive === undefined || toCodeShipMigrationInclusive !== undefined) {
+    const forkRecorded = yield* readLedger("codeship_migrations");
+    const conflicts = conflictingCodeShipMigrations(forkRecorded);
+    if (conflicts.length > 0)
+      return yield* new Migrator.MigrationError({
+        kind: "BadState",
+        message: `This database's CodeShip migration history records other migrations at ids this build needs: ${conflicts.join(", ")}. It was probably written by a different build. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
+      });
     plans.push(
-      yield* planLedger(
+      planLedger(
         codeShipMigrationEntries,
         "codeship_migrations",
         "codeship_migration_progress",
-        toCodeShipMigrationInclusive,
+        forkRecorded,
+        new Set(
+          pendingCodeShipMigrations(forkRecorded, toCodeShipMigrationInclusive).map(([id]) => id),
+        ),
       ),
     );
   }
@@ -587,7 +664,7 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   const upgrading = plans.some((plan) => plan.latestRecordedId > 0);
   let current = 0;
   yield* Effect.gen(function* () {
-    for (const { entries, table, progressTable, recorded, pending } of plans) {
+    for (const { entries, table, progressTable, recorded, latestRecordedId, pending } of plans) {
       // Each migration commits separately; resumable migrations also commit their cursor per step.
       for (const [id, name, migration] of pending) {
         current += 1;
@@ -606,6 +683,8 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
         if (isResumableMigration(migration)) {
           yield* runResumableMigration(id, name, migration, report, table, progressTable);
           executedMigrations.push([id, name]);
+        } else if (id < latestRecordedId) {
+          executedMigrations.push(...(yield* runFillingMigration(id, name, migration, table)));
         } else {
           executedMigrations.push(
             ...(yield* run({ loader: makeMigrationLoader(entries, id), table })),
