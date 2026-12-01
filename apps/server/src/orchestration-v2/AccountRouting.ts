@@ -650,14 +650,33 @@ function driverKnowsModelRoom(
   );
 }
 
-/** A disabled API account takes no work, so it must not change how the others are chosen. */
-const hasEnabledApiAccount = (
+/** An API account that cannot take the work must not change how the others are chosen. */
+const hasRunnableApiAccount = (
   providers: ReadonlyArray<ServerProvider>,
   driver: ProviderDriverKind,
+  work: Omit<ModelAdmissionInput, "model">,
 ) =>
   providers.some(
-    (provider) => provider.enabled && provider.driver === driver && isPayPerUseAccount(provider),
+    (provider) =>
+      provider.driver === driver &&
+      isPayPerUseAccount(provider) &&
+      canAccountRun(provider, work.settings, work.projectId, {
+        background: isBackgroundContext(work),
+      }),
   );
+
+/**
+ * Whether billing order places work that names `account`. A named plan account is the caller's
+ * choice and stays. A named API account still leaves paid billing for plan capacity, and Auto
+ * ranks by billing while an API account can take the work.
+ */
+const routesByBilling = (
+  account: ServerProvider,
+  auto: boolean,
+  providers: ReadonlyArray<ServerProvider>,
+  work: Omit<ModelAdmissionInput, "model">,
+) =>
+  isPayPerUseAccount(account) || (auto && hasRunnableApiAccount(providers, account.driver, work));
 
 export function accountsWithRoom(
   input: AccountSearch & McpSignIns,
@@ -704,7 +723,7 @@ export function accountsWithRoom(
       },
     ];
   });
-  const billingPriority = hasEnabledApiAccount(input.providers, input.driver);
+  const billingPriority = hasRunnableApiAccount(input.providers, input.driver, input);
   const needsSignIn = (account: { readonly instanceId: ProviderInstanceId }) =>
     pendingSignIns(input, account.instanceId).length > 0;
   return orderProviderInstancesForFailover(input.settings.providerInstanceFailoverOrder, eligible)
@@ -1030,13 +1049,9 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
   const namedSelection = input.providers.find(
     (provider) => provider.instanceId === input.selection.instanceId,
   );
-  // A named plan account is the caller's choice and stays. A named API account still leaves paid
-  // billing for plan capacity, and Auto ranks by billing while an API account is enabled.
   const billingPriority =
     namedSelection !== undefined &&
-    (isPayPerUseAccount(namedSelection) ||
-      (input.selection.autoAccount === true &&
-        hasEnabledApiAccount(input.providers, namedSelection.driver)));
+    routesByBilling(namedSelection, input.selection.autoAccount === true, input.providers, input);
   if (
     input.selection.quotaAwareAuto === true ||
     (input.selection.autoAccount !== true && !billingPriority)
@@ -3484,8 +3499,10 @@ export const layer = Layer.effect(
           );
           if (namedAccount === undefined) return stay;
           const { driver } = namedAccount;
-          const billingPriority =
-            isPayPerUseAccount(namedAccount) || hasEnabledApiAccount(providers, driver);
+          const billingPriority = routesByBilling(namedAccount, auto, providers, {
+            ...input,
+            settings,
+          });
           const backgroundDisallowed =
             isBackgroundContext(input) &&
             !isProviderInstanceBackgroundAllowed(settings, named.instanceId);

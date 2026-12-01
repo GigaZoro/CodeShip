@@ -1795,7 +1795,8 @@ export function compareAccountUsagePriority(
 }
 
 export type AccountFailoverStatus =
-  | { readonly kind: "off" }
+  /** `expiryOrder`: an API account is enabled, so Auto and API turns still follow billing order. */
+  | { readonly kind: "off"; readonly expiryOrder: boolean }
   /** No account above `active` is limited, so a limited thread moves no further than it. */
   | { readonly kind: "ready"; readonly active: ServerProvider }
   | {
@@ -1877,11 +1878,10 @@ export function accountFailoverStatus(input: {
       ),
     ),
   ];
-  if (accounts.some(isPayPerUseAccount))
-    accounts.sort((a, b) => compareAccountUsagePriority(a, b, input.now));
   if (accounts.length < 2) return null;
-  if (!input.settings.failoverLimitedThreads && !accounts.some(isPayPerUseAccount))
-    return { kind: "off" };
+  const expiryOrder = accounts.some(isPayPerUseAccount);
+  if (!input.settings.failoverLimitedThreads) return { kind: "off", expiryOrder };
+  if (expiryOrder) accounts.sort((a, b) => compareAccountUsagePriority(a, b, input.now));
   const limited: ServerProvider[] = [];
   const returns: Array<string | null> = [];
   for (const account of accounts) {
@@ -1959,9 +1959,11 @@ export function describeAccountFailover(
 ): string {
   switch (status.kind) {
     case "off":
-      return t(
-        "Switching accounts at usage limits is off, so a limited thread waits for its reset.",
-      );
+      return status.expiryOrder
+        ? t(
+            "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on Auto or on a pay-per-use account still use the plan limit or API credit that expires first.",
+          )
+        : t("Switching accounts at usage limits is off, so a limited thread waits for its reset.");
     case "ready":
       return t("Switching accounts at usage limits is on. {account} is first in line.", {
         account: format.accountName(status.active),

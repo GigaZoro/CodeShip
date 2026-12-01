@@ -52,7 +52,10 @@ describe("UsageLimitsPooled ChatGPT usage card", () => {
               environmentId: EnvironmentId.make("desk"),
               environmentLabel: "Desk",
               driver: ProviderDriverKind.make("codex"),
-              status: { kind, active, limited: [active], until: null },
+              status:
+                kind === "off"
+                  ? { kind, expiryOrder: false }
+                  : { kind, active, limited: [active], until: null },
             },
           ]}
           now={Date.parse(checkedAt)}

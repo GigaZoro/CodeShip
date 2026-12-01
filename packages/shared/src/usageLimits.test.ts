@@ -12,6 +12,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   type LimitAccount,
   accountFailoverStatus,
+  describeAccountFailover,
   collectProviderUsageLimits,
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
@@ -2416,6 +2417,7 @@ describe("accountFailoverStatus", () => {
       ? null
       : {
           kind: result.kind,
+          ...("expiryOrder" in result ? { expiryOrder: result.expiryOrder } : {}),
           ...("active" in result ? { active: result.active.instanceId } : {}),
           ...("limited" in result
             ? { limited: result.limited.map((entry) => entry.instanceId) }
@@ -2447,9 +2449,7 @@ describe("accountFailoverStatus", () => {
         spendSource: "metered",
       },
     });
-    expect(
-      status([api, account("plan", { driver })], { failoverLimitedThreads: false }),
-    ).toMatchObject({
+    expect(status([api, account("plan", { driver })])).toMatchObject({
       kind: "ready",
       active: { instanceId: active },
     });
@@ -2464,7 +2464,7 @@ describe("accountFailoverStatus", () => {
       null,
     ],
     [
-      "billing priority remains active with switching off",
+      "switching off beside an API account names no destination",
       [
         account("a", {
           driver: ProviderDriverKind.make("claudeAgent"),
@@ -2487,13 +2487,13 @@ describe("accountFailoverStatus", () => {
         account("b", { driver: ProviderDriverKind.make("claudeAgent") }),
       ],
       { failoverLimitedThreads: false },
-      { kind: "ready", active: "b" },
+      { kind: "off", expiryOrder: true },
     ],
     [
       "switching off",
       [account("a"), account("b")],
       { failoverLimitedThreads: false },
-      { kind: "off" },
+      { kind: "off", expiryOrder: false },
     ],
     [
       "the saved order picks the first account",
@@ -2547,6 +2547,21 @@ describe("accountFailoverStatus", () => {
     ],
   ] as const)("%s", (_name, providers, settings, expected) => {
     expect(ids(status(providers, settings))).toEqual(expected);
+  });
+
+  it.each([
+    [false, "Switching accounts at usage limits is off, so a limited thread waits for its reset."],
+    [
+      true,
+      "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on Auto or on a pay-per-use account still use the plan limit or API credit that expires first.",
+    ],
+  ])("says which threads still move with switching off (expiry order: %s)", (expiryOrder, text) => {
+    expect(
+      describeAccountFailover(
+        { kind: "off", expiryOrder },
+        { accountName: (entry) => entry.instanceId, time: (iso) => iso },
+      ),
+    ).toBe(text);
   });
 
   it("leaves a Claude account usable when only one model's weekly cap is spent", () => {

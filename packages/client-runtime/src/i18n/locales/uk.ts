@@ -12243,6 +12243,8 @@ const catalog: MessageCatalog = {
   "Switches to the current checkout": "Перемикає на поточну копію",
   "Switching accounts at usage limits is off, so a limited thread waits for its reset.":
     "Перемикання облікових записів на лімітах вимкнено, тому чат на ліміті чекає на скидання.",
+  "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on Auto or on a pay-per-use account still use the plan limit or API credit that expires first.":
+    "Перемикання облікових записів на лімітах вимкнено, тому чат на вибраному вами обліковому записі з планом чекає на скидання. Нові репліки на Auto або на обліковому записі з оплатою за використання й надалі використовують той ліміт плану чи API-кредит, що спливає першим.",
   "Switching accounts at usage limits is on. {account} is first in line.":
     "Перемикання облікових записів на лімітах увімкнено. Першим у черзі є {account}.",
   "Switching branch": "Перемикання гілки",

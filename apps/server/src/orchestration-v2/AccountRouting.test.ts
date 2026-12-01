@@ -185,11 +185,11 @@ describe("pay-per-use account priority", () => {
     }
   });
 
-  const plan = (instanceId: ProviderInstanceId, resetsAt: string) =>
+  const plan = (instanceId: ProviderInstanceId, resetsAt: string, usedPercent = 20) =>
     provider(instanceId, {
       usageLimits: {
         ...full,
-        windows: [{ ...full.windows[0]!, usedPercent: 20, resetsAt }],
+        windows: [{ ...full.windows[0]!, usedPercent, resetsAt }],
       },
     });
 
@@ -242,6 +242,100 @@ describe("pay-per-use account priority", () => {
         }
       }
     },
+  );
+
+  it.each([
+    ["is disabled", { enabled: false }, {}],
+    [
+      "is off for the project",
+      {},
+      {
+        projectSettingsOverrides: {
+          [projectId]: { providerInstances: { [primary]: { enabled: false } } },
+        },
+      },
+    ],
+    [
+      "may not take background work",
+      {},
+      {
+        providerInstances: {
+          [primary]: { driver: claude, allowBackground: false },
+          [second]: { driver: claude },
+          [third]: { driver: claude },
+        },
+      },
+    ],
+  ])("ranks plan accounts as usual when the API account %s", (_, account, overrides) => {
+    // Expiry order would pick the third account. Without it, the second has more headroom.
+    const search = input([
+      { ...api("available"), ...account },
+      plan(second, "2026-11-06T12:00:00.000Z"),
+      plan(third, "2026-11-04T12:00:00.000Z", 60),
+    ]);
+    const context = {
+      ...search,
+      settings: { ...search.settings, ...overrides },
+      background: true,
+    };
+    assert.deepEqual(
+      accountsWithRoom(context).map((entry) => entry.instanceId),
+      [second, third],
+    );
+    assert.strictEqual(
+      routeAutoAccount({
+        ...context,
+        selection: { instanceId: second, model: auto.model, autoAccount: true },
+        currentInstanceId: second,
+        started: true,
+      }).instanceId,
+      second,
+    );
+  });
+
+  it.effect("reads no usage to place a launch that names a plan account with switching off", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      let usageReads = 0;
+      const layer = AccountRouting.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({
+              ...settings([primary, second]),
+              failoverLimitedThreads: false,
+            }).pipe(Layer.orDie),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([api("available"), provider(second)]),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getUsageLimitedProviderInstances: () =>
+                Effect.sync(() => {
+                  usageReads += 1;
+                  return new Map();
+                }),
+            }),
+            Layer.mock(ProviderMcp.ProviderMcp)({
+              listLoaded: () => Effect.succeedNone,
+              discover: () => Effect.succeedNone,
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const routing = yield* AccountRouting.AccountRouting;
+        const named = { instanceId: second, model: auto.model };
+        const kept = yield* routing.failoverLaunch({ selection: named, projectId });
+        assert.deepEqual(kept, { selection: named, failover: null });
+        assert.strictEqual(usageReads, 0);
+        // Control: naming the API account still needs a reading, so the count can move.
+        const moved = yield* routing.failoverLaunch({
+          selection: { instanceId: primary, model: auto.model },
+          projectId,
+        });
+        assert.strictEqual(moved.selection.instanceId, second);
+        assert.strictEqual(usageReads, 1);
+      }).pipe(Effect.provide(layer));
+    }),
   );
 
   it("keeps the model and options a selection names when it leaves API billing", () => {
