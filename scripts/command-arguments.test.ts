@@ -8,6 +8,7 @@ import { parseBehaviorArguments } from "./mobile-behavior.ts";
 import { parseE2eArguments } from "./mobile-e2e.ts";
 import { parseShowcaseCliArgs } from "./mobile-showcase.ts";
 import { parseLandingMetricsArguments } from "./landing-metrics.ts";
+import { parseRenderMetricsArguments } from "./render-metrics.ts";
 import { parseCachedTestArguments } from "./test-cached.ts";
 import { isChangedTestScript } from "./lib/cached-tests.ts";
 import {
@@ -238,6 +239,9 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
       "Pass --windows-short-paths at most once.",
     ],
   ],
+  "./render-metrics.ts": [
+    [["compare", "before.json", "after.json", UNREAD], 1, unknownOption(UNREAD)],
+  ],
   "./sign-macos.ts": [
     [["--verify-codex-metadata", "Test.app", "staged", UNREAD], 1, metadataSigningUsage],
     [["--verify-codex-metadata", "Test.app"], 1, metadataSigningUsage],
@@ -270,6 +274,8 @@ const PARSER_CHECKS = {
   "./mobile-e2e.ts": parseE2eArguments,
   "./mobile-showcase.ts": parseShowcaseCliArgs,
   "./landing-metrics.ts": parseLandingMetricsArguments,
+  "./render-metrics.ts": (args: ReadonlyArray<string>) =>
+    parseRenderMetricsArguments(["run", ...args]),
 };
 
 /** Argv readers whose command line is delegated, or whose parser is exercised by its own tests. */
