@@ -116,6 +116,78 @@ describe("SidebarUpdatePill release notes", () => {
   });
 });
 
+describe("SidebarUpdatePill release notes view", () => {
+  const LONG_CHANGE =
+    "Maintainers: while the weekly upstream sync resolves conflicts, other changes to those files, and to the files that import them, wait to land. land and the pre-push check name the time the hold ends; every other change lands as before.";
+
+  async function openNotes() {
+    await userEvent.tab();
+    await vi.waitFor(() => expect(releaseNotes()).not.toBeNull());
+  }
+
+  // regression: one release headed "What's changed", the others a bare version, with times that read "14h ago"
+  it("heads every release with its version and an absolute time", async () => {
+    using _now = vi.spyOn(Date, "now").mockReturnValue(new Date(2026, 11, 1, 21, 0).getTime());
+    setup({
+      ...nightlyUpdate([
+        {
+          version: "2026.1201.10",
+          releasedAt: new Date(2026, 11, 1, 7, 0).toISOString(),
+          items: ["Newer change."],
+          totalItems: 1,
+        },
+        {
+          version: "2026.1130.9",
+          releasedAt: "2026-11-30",
+          items: ["Older change."],
+          totalItems: 1,
+        },
+      ]),
+      availableVersion: "2026.1201.10",
+    });
+    await using _screen = await render(<SidebarUpdatePill />);
+    await openNotes();
+
+    const headings = [...document.querySelectorAll('[aria-label="Update release notes"] h3')].map(
+      (heading) => heading.textContent,
+    );
+    expect(headings).toEqual([
+      expect.stringMatching(/^2026\.1201\.10 · today at .+ · 14h ago$/),
+      "2026.1130.9 · yesterday",
+    ]);
+  });
+
+  it("leaves out the age of a release known only by its build day", async () => {
+    setup({
+      ...nightlyUpdate([
+        { version: "2026.1130.9", releasedAt: "2026-11-30", items: ["A change."], totalItems: 1 },
+      ]),
+      availableVersion: "2026.1130.9",
+    });
+    await using _screen = await render(<SidebarUpdatePill />);
+    await openNotes();
+
+    expect(document.querySelector("h3 span")).toBeNull();
+  });
+
+  // regression: changes were cut at 220 characters ("every other chang...")
+  it("shows a long change in full", async () => {
+    setup(nightlyUpdate([{ version: "0.0.50-nightly.2", items: [LONG_CHANGE], totalItems: 1 }]));
+    await using _screen = await render(<SidebarUpdatePill />);
+    await openNotes();
+
+    await expect.element(page.getByText(LONG_CHANGE, { exact: true })).toBeVisible();
+  });
+
+  it("counts only the changes it dropped as more on GitHub", async () => {
+    setup(nightlyUpdate([{ version: "0.0.50-nightly.2", items: ["One."], totalItems: 3 }]));
+    await using _screen = await render(<SidebarUpdatePill />);
+    await openNotes();
+
+    await expect.element(page.getByText("2 more changes on GitHub")).toBeVisible();
+  });
+});
+
 describe("SidebarUpdatePill visibility", () => {
   it("shows no button until an update is found", async () => {
     setup({ ...nightlyUpdate([]), status: "up-to-date", availableVersion: null });

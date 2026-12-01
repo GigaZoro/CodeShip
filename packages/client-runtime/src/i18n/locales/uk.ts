@@ -1956,7 +1956,6 @@ const catalog: MessageCatalog = {
   "{variable} is set on the server, so it overrides the account chosen here until it is unset.":
     "{variable} задано на сервері, тому вона перевизначає вибраний тут обліковий запис, доки її не скасовано.",
   "{verb} {target}": "{verb} {target}",
-  "{version} · {age}": "{version} · {age}",
   "{version} predates database checks; wait for a newer {channel} release":
     "{version} старіша за перевірки бази даних; дочекайтеся новішого випуску {channel}",
   "{viewed}/{total} viewed": "Переглянуто {viewed}/{total}",
@@ -3314,7 +3313,6 @@ const catalog: MessageCatalog = {
   Changes: "Зміни",
   "Changes apply to {destination}": "Зміни застосовуються до: {destination}",
   "Changes can be cleanly merged.": "Зміни можна злити без конфліктів.",
-  "Changes in {version}": "Зміни у {version}",
   "Changes included in this version of T3.CodeShip.": "Зміни в цій версії T3.CodeShip.",
   "Changes requested": "Запитано зміни",
   "Changing labels needs triage access on this repository":
@@ -3498,6 +3496,7 @@ const catalog: MessageCatalog = {
     "Перевірки: {checks}; автоматичне встановлення: {install}.",
   "Checks: {status}": "Перевірки: {status}",
   "child chat nesting": "вкладення дочірніх чатів",
+  "Child chats": "Дочірні чати",
   "Child process {name}": "Дочірній процес {name}",
   "Child Processes": "Дочірні процеси",
   "Choice label": "Мітка варіанта",
@@ -7661,10 +7660,10 @@ const catalog: MessageCatalog = {
   "Mac mini": "Mac mini",
   machine: "комп’ютер",
   Machine: "Комп’ютер",
-  "Machine folders still list a project under each machine it is on. This decides how it shows in filters and the project picker.":
-    "Папки комп’ютерів, як і раніше, показують проєкт під кожним комп’ютером, де він є. Це визначає, як він відображається у фільтрах і виборі проєкту.",
   "machine colors": "кольори комп’ютерів",
   "Machine colors": "Кольори комп’ютерів",
+  "Machine folders still list a project under each machine it is on. This decides how it shows in filters and the project picker.":
+    "Папки комп’ютерів, як і раніше, показують проєкт під кожним комп’ютером, де він є. Це визначає, як він відображається у фільтрах і виборі проєкту.",
   "Machine load": "Навантаження машини",
   "Machine not in this app": "Комп’ютера немає в цьому застосунку",
   "Machine offline": "Машина офлайн",
@@ -8067,7 +8066,6 @@ const catalog: MessageCatalog = {
   "Negate {name}": "Заперечити {name}",
   "Negate group": "Заперечити групу",
   "Nest child chats": "Вкладати дочірні чати",
-  "Child chats": "Дочірні чати",
   Network: "Мережа",
   "Network access": "Мережевий доступ",
   "Network error": "Помилка мережі",
@@ -13973,6 +13971,7 @@ const catalog: MessageCatalog = {
   Toasts: "Сповіщення",
   today: "сьогодні",
   Today: "Сьогодні",
+  "today at {time}": "сьогодні о {time}",
   Toggle: "Перемкнути",
   "Toggle {host} details": "Перемкнути докладні відомості про {host}",
   "Toggle account email visibility": "Показати або сховати email облікового запису",
@@ -15075,7 +15074,6 @@ const catalog: MessageCatalog = {
     "Що шукає адресний рядок, коли ви вводите текст, який не є URL.",
   "What to try": "Що спробувати",
   "What went wrong?": "Що пішло не так?",
-  "What's changed": "Що змінилося",
   When: "Коли",
   "When a Claude or Codex account's limit is out, claim one of its banked resets, but only if the plan reset is further away than the wait below or the reset would otherwise expire unused.":
     "Коли ліміт облікового запису Claude або Codex вичерпано, використовуйте один із його накопичених скидань, але лише якщо скидання тарифу далі, ніж вказане нижче очікування, або скидання інакше згорить невикористаним.",
@@ -15248,6 +15246,7 @@ const catalog: MessageCatalog = {
   "Xcode is installed, but no iOS Simulator is available. Install a runtime in Xcode Settings → Components.":
     "Xcode встановлено, але симулятор iOS недоступний. Установіть середовище виконання в Xcode Settings → Components.",
   Yellow: "Жовтий",
+  yesterday: "учора",
   "yesterday at {time}": "учора о {time}",
   You: "Ви",
   "You appear to be offline.": "Схоже, ви не в мережі.",

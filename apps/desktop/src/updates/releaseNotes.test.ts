@@ -3,7 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { normalizeDesktopUpdateReleaseNotes } from "./releaseNotes.ts";
 
 describe("normalizeDesktopUpdateReleaseNotes", () => {
-  it("shows the newest changes and counts all real changes", () => {
+  it("keeps every change of a release in the order its author wrote them", () => {
     const result = normalizeDesktopUpdateReleaseNotes(
       [
         "- feat: first change",
@@ -30,20 +30,125 @@ describe("normalizeDesktopUpdateReleaseNotes", () => {
           version: "0.0.36-nightly.20260828.1213",
           releasedAt: "2026-08-28",
           items: [
-            "fix(opencode): handle child approvals, stops, and model catalogs by @human in #8480",
-            "fix(web): keep long task drawers usable on small screens by @human in #8313",
-            "fix: eighth change",
-            "fix: seventh change",
-            "fix: sixth change",
-            "fix: fifth change",
-            "fix: fourth change",
+            "feat: first change",
+            "fix: second change",
             "fix: third change",
+            "fix: fourth change",
+            "fix: fifth change",
+            "fix: sixth change",
+            "fix: seventh change",
+            "fix: eighth change",
+            "fix(web): keep long task drawers usable on small screens by @human in #8313",
+            "fix(opencode): handle child approvals, stops, and model catalogs by @human in #8480",
           ],
           totalItems: 10,
         },
       ],
       omittedReleaseCount: 0,
     });
+  });
+
+  it("keeps the first changes and counts the rest when a release passes the per-release limit", () => {
+    const changes = Array.from({ length: 45 }, (_, index) => `Change ${index + 1}`);
+
+    const [release] = normalizeDesktopUpdateReleaseNotes(
+      changes.map((change) => `- ${change}`).join("\n"),
+      "1.2.3",
+      "latest",
+    ).releaseNotes;
+
+    expect(release?.items).toEqual(changes.slice(0, 40));
+    expect(release?.totalItems).toBe(45);
+  });
+
+  // regression: a hard-wrapped bullet became one item per line and only the last lines survived
+  it("joins a wrapped bullet of a release body into one change", () => {
+    const body = [
+      "## 2026-12-01 — Delegated tasks stay on the Claude account they name",
+      "",
+      "- A delegated task, new thread or scheduled run that names a Claude plan account without Auto now",
+      "  runs on that account. Before, adding any pay-per-use Claude account could",
+      "  silently move it to another account.",
+      "- Leaving a pay-per-use account for plan capacity now keeps the model you chose.",
+      "",
+      "## 2026-12-01 — Provider update tests skip POSIX-only installs on Windows",
+      "",
+      "- Maintainers: five provider update tests no longer run on Windows hosts.",
+      "",
+      "<!-- codeship-publisher-run: 46734327322 -->",
+    ].join("\n");
+
+    const [release] = normalizeDesktopUpdateReleaseNotes(
+      body,
+      "2026.1201.23",
+      "latest",
+    ).releaseNotes;
+
+    expect(release?.items).toEqual([
+      "A delegated task, new thread or scheduled run that names a Claude plan account without Auto now runs on that account. Before, adding any pay-per-use Claude account could silently move it to another account.",
+      "Leaving a pay-per-use account for plan capacity now keeps the model you chose.",
+      "Maintainers: five provider update tests no longer run on Windows hosts.",
+    ]);
+  });
+
+  // regression: GitHub's HTML keeps the source line breaks inside an <li>
+  it("joins a wrapped list item of the feed's HTML into one change", () => {
+    const [release] = normalizeDesktopUpdateReleaseNotes(
+      "<h2>2026-12-01 — Title</h2>\n<ul>\n<li>First change that wraps\nonto a second line.</li>\n<li>Second change.</li>\n</ul>",
+      "2026.1201.23",
+      "latest",
+    ).releaseNotes;
+
+    expect(release?.items).toEqual([
+      "First change that wraps onto a second line.",
+      "Second change.",
+    ]);
+  });
+
+  // regression: every change was cut at 220 characters ("every other chang...")
+  it("does not cut a long change mid-word", () => {
+    const long =
+      "Maintainers: while the weekly upstream sync resolves conflicts, other changes to those files, and to the files that import them, wait to land. land and the pre-push check name the time the hold ends; every other change lands as before, and nothing waits when no sync holds the files.";
+
+    const [release] = normalizeDesktopUpdateReleaseNotes(
+      `- ${long}`,
+      "2026.1201.10",
+      "latest",
+    ).releaseNotes;
+
+    expect(release?.items).toEqual([long]);
+  });
+
+  it("keeps a loose HTML list item on one bullet", () => {
+    const [release] = normalizeDesktopUpdateReleaseNotes(
+      "<ul><li><p>First change</p></li><li><p>Second change</p></li></ul>",
+      "2026.1201.10",
+      "latest",
+    ).releaseNotes;
+
+    expect(release?.items).toEqual(["First change", "Second change"]);
+  });
+
+  it("cuts a change past the safety bound at a word", () => {
+    const long = `Start ${"word ".repeat(400)}`;
+
+    const [release] = normalizeDesktopUpdateReleaseNotes(
+      `- ${long}`,
+      "2026.1201.10",
+      "latest",
+    ).releaseNotes;
+
+    expect(release?.items[0]).toMatch(/word…$/);
+  });
+
+  it("shows inline code without its backticks", () => {
+    const [release] = normalizeDesktopUpdateReleaseNotes(
+      "- Maintainers: `vp run icons:bench` renders candidates.",
+      "2026.1201.4",
+      "latest",
+    ).releaseNotes;
+
+    expect(release?.items).toEqual(["Maintainers: vp run icons:bench renders candidates."]);
   });
 
   it("excludes a GitHub HTML contributor section", () => {
@@ -56,7 +161,7 @@ describe("normalizeDesktopUpdateReleaseNotes", () => {
     );
 
     expect(result).toEqual({
-      releaseNotes: [{ version: "1.2.3", items: ["Newer fix", "Older fix"], totalItems: 2 }],
+      releaseNotes: [{ version: "1.2.3", items: ["Older fix", "Newer fix"], totalItems: 2 }],
       omittedReleaseCount: 0,
     });
   });
@@ -127,8 +232,8 @@ describe("normalizeDesktopUpdateReleaseNotes", () => {
     );
 
     expect(result.releaseNotes).toEqual([
-      { version: "1.2.4", items: changes.toReversed(), totalItems: 8 },
-      { version: "1.2.3", items: changes.toReversed(), totalItems: 8 },
+      { version: "1.2.4", items: changes, totalItems: 8 },
+      { version: "1.2.3", items: changes, totalItems: 8 },
     ]);
   });
 
@@ -140,7 +245,7 @@ describe("normalizeDesktopUpdateReleaseNotes", () => {
     );
 
     expect(result.releaseNotes).toEqual([
-      { version: "1.2.3", items: ["hidden", "Logs", "Newer fix", "Older fix"], totalItems: 4 },
+      { version: "1.2.3", items: ["Older fix", "Newer fix", "Logs", "hidden"], totalItems: 4 },
     ]);
   });
 
@@ -160,6 +265,40 @@ describe("normalizeDesktopUpdateReleaseNotes", () => {
       "2026-09-13",
     ]);
   });
+
+  it("dates releases of the YEAR.MMDD.N scheme by the day in their version", () => {
+    const result = normalizeDesktopUpdateReleaseNotes(
+      [
+        { version: "2026.1201.10", note: "- Change 10" },
+        { version: "2026.1130.9", note: "- Change 9" },
+      ],
+      "2026.1201.10",
+      "latest",
+    );
+
+    expect(result.releaseNotes.map(({ releasedAt }) => releasedAt)).toEqual([
+      "2026-12-01",
+      "2026-11-30",
+    ]);
+  });
+
+  it.each([
+    ["2027.105.1", "2027-01-05"],
+    ["2027.930.2", "2027-09-30"],
+    ["2026.1201.10", "2026-12-01"],
+    ["2026.9999.1", undefined],
+  ])(
+    "dates version %s as %s, since the workflow drops the month's leading zero",
+    (version, day) => {
+      const [release] = normalizeDesktopUpdateReleaseNotes(
+        [{ version, note: "- A change" }],
+        "2030.101.1",
+        "latest",
+      ).releaseNotes;
+
+      expect(release?.releasedAt).toBe(day);
+    },
+  );
 
   it("drops releases from other trains before grouping on nightly", () => {
     const releaseNotes = [
@@ -282,9 +421,9 @@ describe("normalizeDesktopUpdateReleaseNotes", () => {
         {
           version: "0.1.3-nightly.20261023.3592",
           items: [
-            "Full Changelog: links open in the browser in #3",
-            "fix(web): B by @b in #2",
             "fix(web): A by @a in #1",
+            "fix(web): B by @b in #2",
+            "Full Changelog: links open in the browser in #3",
           ],
           releasedAt: "2026-10-23",
           totalItems: 3,

@@ -1,11 +1,13 @@
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { ExternalLinkIcon } from "lucide-react";
 
 import {
   getDesktopUpdateReleaseHistoryUrl,
   getDesktopUpdateReleaseUrl,
 } from "../desktopUpdate.logic";
-import { formatRelativeTimeLabel } from "../../timestampFormat";
+import { useClientSettings } from "../../hooks/useSettings";
+import { formatReleaseTimestamp, formatRelativeTimeLabel } from "../../timestampFormat";
 import { openDesktopUpdateReleaseNotes } from "../desktopUpdate.toast";
 
 import { t, tn } from "~/i18n";
@@ -20,16 +22,29 @@ function keyReleaseNoteItems(items: ReadonlyArray<string>) {
   });
 }
 
-/** Feed times read "3h ago"; build days from a prerelease version read "today" or "2d ago". */
-function formatReleaseAge(releasedAt: string): string {
-  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(releasedAt);
-  if (!day) return formatRelativeTimeLabel(releasedAt);
-  const now = new Date();
-  const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-  const days = Math.round(
-    (today - Date.UTC(Number(day[1]), Number(day[2]) - 1, Number(day[3]))) / 86_400_000,
+/** The absolute time leads; a relative age beside it only for an exact instant, since a build day has no time. */
+function ReleaseHeading({
+  releaseNote,
+  timestampFormat,
+}: {
+  readonly releaseNote: DesktopUpdateState["releaseNotes"][number];
+  readonly timestampFormat: TimestampFormat;
+}) {
+  const { releasedAt, version } = releaseNote;
+  const time = releasedAt ? formatReleaseTimestamp(releasedAt, timestampFormat) : "";
+  const age = releasedAt?.includes("T") ? formatRelativeTimeLabel(releasedAt) : "";
+  return (
+    <h3 className="mb-1.5 text-xs leading-4 font-semibold text-foreground">
+      {releasedAt && time ? (
+        <>
+          {version} · <time dateTime={releasedAt}>{time}</time>
+          {age ? <span className="font-normal text-muted-foreground"> · {age}</span> : null}
+        </>
+      ) : (
+        version
+      )}
+    </h3>
   );
-  return days <= 0 ? t("today") : t("{days}d ago", { days });
 }
 
 function ReleaseLink({
@@ -65,12 +80,14 @@ export function SidebarUpdateReleaseNotes({
   readonly state: DesktopUpdateState;
   readonly tooltip: string;
 }) {
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   if (state.releaseNotes.length === 0) {
     return <>{tooltip}</>;
   }
-  const releasedAt = state.releaseNotes.find(
+  // Every group names its own version and time; the header repeats a version only when no group does.
+  const offeredVersionListed = state.releaseNotes.some(
     (releaseNote) => releaseNote.version === state.availableVersion,
-  )?.releasedAt;
+  );
 
   return (
     <div className="flex max-h-[calc(var(--available-height)-0.5rem)] min-h-0 w-fit max-w-[min(24rem,calc(100vw-2rem))] flex-col text-left text-pretty">
@@ -80,14 +97,9 @@ export function SidebarUpdateReleaseNotes({
             <div className="whitespace-nowrap text-sm leading-5 font-medium">
               {t("Update ready to download")}
             </div>
-            {state.availableVersion ? (
+            {state.availableVersion && !offeredVersionListed ? (
               <div className="mt-0.5 text-xs leading-4 text-muted-foreground">
-                {releasedAt
-                  ? t("{version} · {age}", {
-                      version: state.availableVersion,
-                      age: formatReleaseAge(releasedAt),
-                    })
-                  : state.availableVersion}
+                {state.availableVersion}
               </div>
             ) : null}
           </div>
@@ -98,7 +110,10 @@ export function SidebarUpdateReleaseNotes({
       <div className="min-h-0 max-h-[min(28rem,calc(100vh-6rem))] overflow-y-auto px-1 pt-3 pb-1">
         {state.releaseNotes.map((releaseNote, index) => {
           const releaseUrl = getDesktopUpdateReleaseUrl(releaseNote.version);
-          const omittedItemCount = Math.max(0, releaseNote.totalItems - releaseNote.items.length);
+          const omittedItemCount = Math.max(
+            0,
+            releaseNote.totalItems - releaseNote.items.length - (releaseNote.intro ? 1 : 0),
+          );
           const linkLabel =
             releaseNote.stats ??
             (omittedItemCount === 0
@@ -109,32 +124,15 @@ export function SidebarUpdateReleaseNotes({
                   "{count} more changes on GitHub",
                 ));
 
-          const generated = releaseNote.stats !== undefined || releaseNote.intro !== undefined;
           return (
             <section className={index > 0 ? "mt-4" : undefined} key={releaseNote.version}>
-              {generated ? (
-                releaseNote.version !== state.availableVersion && (
-                  <h3 className="mb-1 text-xs leading-4 font-medium text-muted-foreground">
-                    {releaseNote.releasedAt
-                      ? t("{version} · {age}", {
-                          version: releaseNote.version,
-                          age: formatReleaseAge(releaseNote.releasedAt),
-                        })
-                      : releaseNote.version}
-                  </h3>
-                )
-              ) : (
-                <h3 className="mb-2 text-foreground text-xs leading-4 font-semibold">
-                  {index === 0
-                    ? t("What's changed")
-                    : t("Changes in {version}", { version: releaseNote.version })}
-                </h3>
-              )}
+              <ReleaseHeading releaseNote={releaseNote} timestampFormat={timestampFormat} />
               {releaseNote.intro ? (
-                <p className="break-words text-xs leading-5 text-popover-foreground">
+                <p className="mb-1.5 break-words text-xs leading-5 text-popover-foreground">
                   {releaseNote.intro}
                 </p>
-              ) : releaseNote.items.length > 0 ? (
+              ) : null}
+              {releaseNote.items.length > 0 ? (
                 <ul className="space-y-1.5 pl-4 text-xs leading-5 text-popover-foreground/90">
                   {keyReleaseNoteItems(releaseNote.items).map(({ item, key }) => {
                     const highlight = /^\*\*([^*]+)\*\* (.+)$/.exec(item);
