@@ -20,6 +20,7 @@ import {
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
+import { nestChatRows, type ChatNestingAccessors } from "@t3tools/client-runtime/chat-nesting";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import * as React from "react";
@@ -486,6 +487,21 @@ export function resolveSidebarReorderableThreadKeys(input: {
   }
 
   return { draggableThreadKeys, activeReorderableThreadKeys };
+}
+
+/**
+ * With chats nested, the keys of rows not under a parent. Each list the sidebar draws nests on its
+ * own, so a child whose parent is in another list (a folder, Pinned) is top-level where it shows.
+ */
+export function sidebarTopLevelDropKeys<T>(
+  drawnLists: ReadonlyArray<ReadonlyArray<T>>,
+  accessors: ChatNestingAccessors<T>,
+): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const list of drawnLists) {
+    for (const row of nestChatRows(list, accessors, { openState: new Map() })) keys.add(row.key);
+  }
+  return keys;
 }
 
 export function planSidebarThreadDrop(input: {

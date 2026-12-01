@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { chatFamily, nestChatRows, setChatParentOpen } from "./chatNesting.ts";
+import { chatFamily, nestChatRows } from "./chatNesting.ts";
 
 interface Chat {
   readonly id: string;
@@ -75,7 +75,7 @@ describe("nestChatRows", () => {
     expect(shape(nestChatRows(threads, accessors, { openState }))).toEqual(expected);
   });
 
-  it("opens the ancestors of the revealed row and marks parents and levels", () => {
+  it("shows the path to the revealed row under closed ancestors and marks parents and levels", () => {
     const rows = nestChatRows([chat("a"), chat("b", "a"), chat("c", "b")], accessors, {
       openState: new Map(),
       revealKey: "c",
@@ -83,31 +83,30 @@ describe("nestChatRows", () => {
     expect(
       rows.map(({ key, depth, parentKey, expanded }) => ({ key, depth, parentKey, expanded })),
     ).toEqual([
-      { key: "a", depth: 0, parentKey: null, expanded: true },
-      { key: "b", depth: 1, parentKey: "a", expanded: true },
+      { key: "a", depth: 0, parentKey: null, expanded: false },
+      { key: "b", depth: 1, parentKey: "a", expanded: false },
       { key: "c", depth: 2, parentKey: "b", expanded: false },
     ]);
   });
 
-  it("opens a parent the user closed when its child is the revealed row", () => {
-    const rows = nestChatRows([chat("a"), chat("b", "a")], accessors, {
-      openState: new Map([["a", false]]),
-      revealKey: "b",
-    });
-    expect(shape(rows)).toEqual(["a(1)", "  b"]);
-  });
-
-  it("keeps a parent closed when the user closed it over the revealed row, until another opens", () => {
-    const threads = [chat("a"), chat("b", "a"), chat("c", "a")];
-    const openState = setChatParentOpen(new Map(), "a", false, "b");
-    expect(shape(nestChatRows(threads, accessors, { openState, revealKey: "b" }))).toEqual([
-      "a(2)",
-    ]);
-    expect(shape(nestChatRows(threads, accessors, { openState, revealKey: "c" }))).toEqual([
-      "a(2)",
-      "  b",
-      "  c",
-    ]);
+  it.each([
+    { name: "a closed parent", openState: new Map([["a", false]]), expected: ["a(2)", "  b(1)"] },
+    {
+      name: "an open parent",
+      openState: new Map([["a", true]]),
+      expected: ["a(2)", "  b(1)", "  c"],
+    },
+    {
+      name: "a closed parent over a follower",
+      openState: new Map(),
+      revealKey: "e",
+      expected: ["a(2)", "  b(1)", "    e"],
+    },
+  ])("lists only the revealed row's path under $name", ({ openState, revealKey, expected }) => {
+    const threads = [chat("a"), chat("b", "a"), chat("c", "a"), chat("d", "b"), chat("e", "d")];
+    expect(
+      shape(nestChatRows(threads, accessors, { openState, revealKey: revealKey ?? "b" })),
+    ).toEqual(expected);
   });
 });
 

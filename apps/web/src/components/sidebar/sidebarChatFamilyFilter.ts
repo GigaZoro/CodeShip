@@ -24,26 +24,39 @@ export const SIDEBAR_CHAT_NESTING: ChatNestingAccessors<EnvironmentThreadShell> 
 };
 
 /** A new object per request, so asking for the same chat again starts a fresh filter. */
-interface FamilyFocusRequest {
+export interface FamilyFocusRequest {
   readonly focusKey: string;
 }
 
 const familyFocusRequestAtom = Atom.make<FamilyFocusRequest | null>(null).pipe(Atom.keepAlive);
 
-interface ResolvedFamilyFocus {
+export interface ResolvedFamilyFocus {
   readonly request: FamilyFocusRequest;
   /** Null once the focus chat is gone; the request then stays ended. */
   readonly family: ChatFamily | null;
 }
 
+export function resolveFamilyFocus<T>(
+  request: FamilyFocusRequest | null,
+  previous: ResolvedFamilyFocus | null,
+  threads: ReadonlyArray<T>,
+  accessors: ChatNestingAccessors<T>,
+): ResolvedFamilyFocus | null {
+  if (request === null) return null;
+  // Ending is one-way: a chat that comes back later must not bring the filter back with it.
+  if (previous?.request === request && previous.family === null) return previous;
+  return { request, family: chatFamily(threads, accessors, request.focusKey) };
+}
+
 const resolvedFamilyFocusAtom = Atom.make((get): ResolvedFamilyFocus | null => {
   const request = get(familyFocusRequestAtom);
   if (request === null) return null;
-  const previous = get.self<ResolvedFamilyFocus | null>().pipe(Option.getOrNull);
-  // Ending is one-way: a chat that comes back later must not bring the filter back with it.
-  if (previous?.request === request && previous.family === null) return previous;
-  const threads = get(environmentThreadShells.quietThreadShellsAtom);
-  return { request, family: chatFamily(threads, SIDEBAR_CHAT_NESTING, request.focusKey) };
+  return resolveFamilyFocus(
+    request,
+    get.self<ResolvedFamilyFocus | null>().pipe(Option.getOrNull),
+    get(environmentThreadShells.quietThreadShellsAtom),
+    SIDEBAR_CHAT_NESTING,
+  );
 }).pipe(Atom.keepAlive);
 
 export interface SidebarChatFamilyFocus extends ChatFamily {

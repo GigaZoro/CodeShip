@@ -47,7 +47,6 @@ import {
   useSidebarChatFamilyFocus,
 } from "./sidebar/sidebarChatFamilyFilter";
 import {
-  type ChatParentOpenState,
   chatParentOpenStateAtom,
   type NestedChatRow,
   nestChatRows,
@@ -318,6 +317,7 @@ import {
   type SidebarListItem,
   type SidebarSection,
   resolveSidebarRowThreadId,
+  sidebarTopLevelDropKeys,
 } from "./Sidebar.logic";
 import {
   createSidebarCollisionDetection,
@@ -503,7 +503,6 @@ function threadShellKey(thread: Pick<SidebarThreadSummary, "environmentId" | "id
 }
 
 const NO_DRAGGED_ORDER: readonly string[] = [];
-const NO_OPEN_CHAT_PARENTS: ChatParentOpenState = new Map();
 
 const NO_DRAGGED_ORDERS: {
   readonly settledOrder: readonly string[];
@@ -1125,14 +1124,14 @@ export function useSidebarThreads(input: {
     chatFamilyFiltered,
     nestedRows,
     workingNestedRows,
-    // Every child sits closed here, so only the rows not under a parent list.
     topLevelDropKeys: nestChildChats
-      ? new Set(
-          [partition.pinnedThreads, partition.activeThreads].flatMap((list) =>
-            nestChatRows(list, SIDEBAR_CHAT_NESTING, { openState: NO_OPEN_CHAT_PARENTS }).map(
-              (row) => row.key,
-            ),
-          ),
+      ? sidebarTopLevelDropKeys(
+          [
+            pinnedThreads,
+            activeThreads,
+            ...userFolderSplit.folders.map((folder) => folder.threads),
+          ],
+          SIDEBAR_CHAT_NESTING,
         )
       : undefined,
     settledThreads,
@@ -1887,6 +1886,8 @@ export default function Sidebar({
   const threads = useQuietThreadShells();
   const chatFamilyFocus = useSidebarChatFamilyFocus();
   const setChatParentOpenState = useAtomSet(chatParentOpenStateAtom);
+  const toggleNestedChildren = (threadKey: string, open: boolean) =>
+    setChatParentOpenState((state) => setChatParentOpen(state, threadKey, open));
   const lastActivityOrder = useAtomValue(environmentThreadShells.lastActivityOrderAtom(threadSort));
   const locallyUnreadKeys = useLocallyUnreadThreadKeys(threads);
   const nowMs = useSidebarClock(threads, inboxReturns);
@@ -1909,8 +1910,6 @@ export default function Sidebar({
             ),
           ),
         );
-  const toggleNestedChildren = (threadKey: string, open: boolean) =>
-    setChatParentOpenState((state) => setChatParentOpen(state, threadKey, open, routeRowThreadKey));
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
 
   // History, the palette and links can open a thread the scope hides or the list

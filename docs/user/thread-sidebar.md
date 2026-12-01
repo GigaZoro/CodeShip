@@ -363,8 +363,9 @@ the row's long-press menu.
 Turn on **Settings → General → Nest child chats**, or run **Nest child chats** from the command
 palette, to list forks and launched chats under the chat they came from. On mobile the switch is in
 **Settings → General → Child chats**. A parent starts folded and shows how many chats came straight
-from it; click its chevron, or press Right and Left on the focused row, to unfold and fold it. The
-open chat's parents always unfold, and a child keeps its place under its parent when you reorder the list. Rows nest at most two levels deep. A child nests only when its parent is listed
+from it; click its chevron, or press Right and Left on the focused row, to unfold and fold it. A
+folded parent still shows the open chat under it, and a child keeps its place under its parent when
+you reorder the list. Rows nest at most two levels deep. A child nests only when its parent is listed
 in the same section or folder, so a pinned child, or one in another folder, stays where it is.
 Unfolded parents stay unfolded until you reload. Mobile nests the same way; tap the count to unfold.
 

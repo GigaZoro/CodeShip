@@ -31,6 +31,7 @@ import {
   sortInboxThreadsByReturn,
   resolveSidebarDropTarget,
   planSidebarThreadDrop,
+  sidebarTopLevelDropKeys,
   resolveSidebarReorderableThreadKeys,
   sortPinnedThreadsForSidebar,
   sortProjectsByRecentActivity,
@@ -2174,5 +2175,16 @@ describe("sidebarNestedParentRowId", () => {
     },
   ])("$name", ({ parent, working, expected }) => {
     expect(sidebarNestedParentRowId(parent, working, copies)).toBe(expected);
+  });
+});
+
+describe("sidebarTopLevelDropKeys", () => {
+  it("nests each drawn list on its own, so a child whose parent is in a folder stays top-level", () => {
+    const chat = (key: string, parent: string | null = null) => ({ key, parent });
+    const keys = sidebarTopLevelDropKeys(
+      [[chat("p1")], [chat("c1", "f1"), chat("a1"), chat("a2", "a1")], [chat("f1")]],
+      { keyOf: (thread) => thread.key, parentKeyOf: (thread) => thread.parent },
+    );
+    expect([...keys].toSorted()).toEqual(["a1", "c1", "f1", "p1"]);
   });
 });
