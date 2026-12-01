@@ -13,12 +13,10 @@ const {
   testing: {
     KEPT_CHECKOUTS,
     acquireCheckoutSlot,
-    dirtyMarkerHost,
     isSqliteBusy,
     landingCheckout,
     lockFile,
     machineBudgetSlots,
-    readProcessStarted,
     release,
     resolveWarmLimit,
     runCheck,
@@ -27,6 +25,7 @@ const {
     withPrivateCheckout,
   },
 } = require("./landing-turn.cjs");
+const { dirtyMarkerHost, readProcessStarted } = require("./worktree-lock.cjs");
 const { endGroup } = require("./process-tree.cjs");
 const { checkoutFixture, running } = require("./landing-turn.testkit.cjs");
 

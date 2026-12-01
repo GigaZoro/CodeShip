@@ -98,12 +98,14 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
           cause: forkableSourceRunStatusError(sourceRun),
         });
       }
-      // The remote parent delegated the source thread, not its forks. Stars bookmark the source's
-      // messages, and those past the fork point are not in the fork.
+      // The remote parent delegated the source thread, not its forks, and its scope key names the
+      // source as that work's owner. Stars bookmark the source's messages, and those past the
+      // fork point are not in the fork.
       const {
         delegatedFrom: _delegatedFrom,
         launchedFrom: _launchedFrom,
         repoCapBypass: _repoCapBypass,
+        scopeKey: _scopeKey,
         starredMessageIds: _starredMessageIds,
         workflowRun: _workflowRun,
         ...inherited

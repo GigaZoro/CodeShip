@@ -124,6 +124,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.peerLinksSubscribeThread]: AuthOrchestrationReadScope,
   [WS_METHODS.peerLinksThreadHistoryPage]: AuthOrchestrationReadScope,
   [WS_METHODS.peerLinksThreadItem]: AuthOrchestrationReadScope,
+  [WS_METHODS.listSettlementRequests]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverUpdateSettings]: AuthSettingsWriteScope,
   [WS_METHODS.serverShareSettings]: AuthSettingsWriteScope,
   [WS_METHODS.serverSearchAcpRegistry]: AuthOrchestrationReadScope,

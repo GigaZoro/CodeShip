@@ -645,6 +645,7 @@ export interface ShellSnapshotOptions {
    */
   readonly familyOf?: ThreadId;
   readonly worktreePath?: string;
+  readonly scopeKey?: string;
   readonly threadIds?: ReadonlyArray<ThreadId>;
 }
 
@@ -982,6 +983,16 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadTitles: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<Record<ThreadId, string>, ProjectionStoreV2Error>;
+  /**
+   * Whether another unsettled, visible chat works in this worktree and looks after it. A subagent
+   * or side chat in its parent's worktree leaves that to its parent, so it does not count.
+   */
+  readonly hasOtherLiveWorktreeOwner: (input: {
+    readonly threadId: ThreadId;
+    readonly worktreePath: string;
+    /** Counts only a chat a person wrote in. */
+    readonly requiresPersonWritten?: boolean;
+  }) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly getThreadWorktreePaths: (options?: {
     readonly includeArchived?: boolean;
   }) => Effect.Effect<
@@ -10028,6 +10039,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ),
         );
 
+    // Mirrors typedByPersonInClient: server recoveries, reviews and answers carry createdBy user
+    // too, and a scheduled run's prompt carries its task's creator.
+    const hasPersonWrittenMessage = (threadAlias: string) => sql`EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_messages message
+      WHERE message.thread_id = ${sql.literal(`${threadAlias}.thread_id`)} AND message.role = 'user'
+        AND json_extract(message.payload_json, '$.createdBy') = 'user'
+        AND json_extract(message.payload_json, '$.creationSource') IN ('web', 'mobile')
+        AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
+    )`;
     // Mirror idleCompactionOf, including JavaScript trim whitespace.
     const isIdleCompactionMessage = (alias: string) => {
       const payload = sql.literal(`${alias}.payload_json`);
@@ -10134,6 +10154,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         unsettledOnly = false,
         familyOf,
         worktreePath,
+        scopeKey,
         threadIds,
         listedOnly = false,
         includeDeleted = false,
@@ -10383,6 +10404,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   sql` AND CASE WHEN json_valid(t.payload_json)
                     THEN lower(rtrim(replace(trim(json_extract(t.payload_json, '$.worktreePath')), '\\', '/'), '/'))
                   END = lower(rtrim(replace(trim(${worktreePath}), '\\', '/'), '/'))`
+            }${
+              scopeKey === undefined
+                ? sql``
+                : sql` AND CASE WHEN json_valid(t.payload_json)
+                    THEN json_extract(t.payload_json, '$.scopeKey') END = ${scopeKey}`
             }${threadIds === undefined ? sql`` : sql` AND t.thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))`}
             ORDER BY t.updated_at ASC, t.thread_id ASC
           `;
@@ -10671,15 +10697,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_authored_message_at,
-              -- Mirrors typedByPersonInClient: server recoveries, reviews and answers carry createdBy
-              -- user too, and a scheduled run's prompt carries its task's creator.
-              EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_messages message
-                WHERE message.thread_id = t.thread_id AND message.role = 'user'
-                  AND json_extract(message.payload_json, '$.createdBy') = 'user'
-                  AND json_extract(message.payload_json, '$.creationSource') IN ('web', 'mobile')
-                  AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
-              ) AS has_person_written_message,
+              ${hasPersonWrittenMessage("t")} AS has_person_written_message,
               (${openingUserMessage(
                 SHELL_THREAD_ID,
                 sql`json_type(message.payload_json, '$.scheduledTaskId') IS 'text'
@@ -10986,6 +11004,44 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ),
           );
         },
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
+    // A malformed payload reads as NULL instead of failing the read.
+    const threadPayloadField = (alias: string, path: string) =>
+      sql.literal(
+        `CASE WHEN json_valid(${alias}.payload_json) THEN json_extract(${alias}.payload_json, '${path}') END`,
+      );
+    // The first four terms match orchestration_v2_projection_threads_live_worktree_idx exactly.
+    const hasOtherLiveWorktreeOwner: ProjectionStoreV2Shape["hasOtherLiveWorktreeOwner"] = ({
+      threadId,
+      worktreePath,
+      requiresPersonWritten,
+    }) =>
+      sql<{ readonly shared: number }>`
+        SELECT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_threads t
+          WHERE t.deleted_at IS NULL
+            AND ${threadPayloadField("t", "$.worktreePath")} IS NOT NULL
+            AND ${threadPayloadField("t", "$.archivedAt")} IS NULL
+            AND ${threadPayloadField("t", "$.settledOverride")} IS NOT 'settled'
+            AND ${threadPayloadField("t", "$.worktreePath")} = ${worktreePath}
+            AND t.thread_id <> ${threadId}
+            AND NOT (
+              (
+                ${threadPayloadField("t", "$.lineage.relationshipToParent")} IS 'subagent'
+                OR ${threadPayloadField("t", "$.lineage.sideChat")} IS 1
+              )
+              AND EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_threads parent
+                WHERE parent.thread_id = ${threadPayloadField("t", "$.lineage.parentThreadId")}
+                  AND ${threadPayloadField("parent", "$.worktreePath")} = ${worktreePath}
+              )
+            )
+            ${requiresPersonWritten === true ? sql`AND ${hasPersonWrittenMessage("t")}` : sql``}
+        ) AS shared
+      `.pipe(
+        Effect.map((rows) => rows[0]?.shared === 1),
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
@@ -12053,6 +12109,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
       getThreadTitles: readOnReader(getThreadTitles),
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
+      hasOtherLiveWorktreeOwner: readOnReader(hasOtherLiveWorktreeOwner),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
       getActiveTurnWorkspaces: readOnReader(getActiveTurnWorkspaces),
       getWorktreeThreadsAwaitingWake: readOnReader(getWorktreeThreadsAwaitingWake),

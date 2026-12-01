@@ -3,6 +3,29 @@ import * as Schema from "effect/Schema";
 import { AuthEnvironmentScope, AuthMcpClientAccess } from "./auth.ts";
 import { EnvironmentId, ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
 
+export const SettlementProposal = Schema.Struct({
+  requestId: Schema.String,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  title: Schema.String,
+  callerLabel: Schema.String,
+  linkSessionId: Schema.String,
+  callerThreadId: Schema.NullOr(ThreadId),
+  expiresAt: Schema.Number,
+});
+export type SettlementProposal = typeof SettlementProposal.Type;
+
+export const SettlementDecision = Schema.Struct({
+  requestId: Schema.String,
+  decision: Schema.Literals(["approve", "deny"]),
+});
+export type SettlementDecision = typeof SettlementDecision.Type;
+
+export class SettlementRequestError extends Schema.TaggedError<SettlementRequestError>()(
+  "SettlementRequestError",
+  { message: Schema.String },
+) {}
+
 /**
  * A link from this environment to another one (the peer). This environment
  * signed in to the peer's `/mcp` as an outside agent, with a pairing code from

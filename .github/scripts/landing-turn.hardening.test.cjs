@@ -6,45 +6,41 @@ const os = require("node:os");
 const path = require("node:path");
 
 const {
-  ACTIVE_TOKEN_ENV,
   CHECK_TIMEOUT_ENV,
   LEASE_REF,
   PRE_TURN_TEST_STEP_MAX_SECONDS,
   TEST_STEP_MAX_ENV,
   TURN_ENV,
   TURN_MAX_MS,
-  WORKTREE_LOCK_FILE,
-  WORKTREE_LOCK_MAX_AGE_MS,
   land,
   landRemote,
-  main,
   resolveTestStepMaxSeconds,
   testing: {
     acquireWorktreeLock,
-    checkWorktreeLock,
     gitCommand,
-    inspectWorktreeLock,
-    parseRefTransactionEntries,
-    refTransactionTargetsLockedWorktree,
     release,
     runCheck,
     runFinalize,
     tryAcquire,
     withoutManagedCheckEnv,
-    worktreeLockPath,
     writeJsonAtomic,
   },
 } = require("./landing-turn.cjs");
+const {
+  ACTIVE_TOKEN_ENV,
+  WORKTREE_LOCK_FILE,
+  worktreeLockCheckPath,
+  worktreeLockPath,
+} = require("./worktree-lock.cjs");
 const { recordPass } = require("./check-changed-receipt.cjs");
 const {
   QUEUE_PREFIX,
+  foreignGit,
   gitReportsSymrefUpdates,
   readLandings,
   setup,
   setupGatedRepo,
 } = require("./landing-turn.testkit.cjs");
-
-const FIXED_NOW = Date.parse("2026-11-28T12:00:00Z");
 
 test("AB#7672: resolveTestStepMaxSeconds scales pre-turn budget to TURN_MAX_MS, honors caller overrides, and caps under-turn checks to lease budget", () => {
   assert.equal(PRE_TURN_TEST_STEP_MAX_SECONDS, Math.floor(TURN_MAX_MS / 1000));
@@ -221,6 +217,8 @@ test("AB#7681: worktree active-landing lock tracks HEAD across rebase, blocks co
     assert.equal(fs.existsSync(lockPath), false);
 
     // 1. Failing check cleans up the lock in finally.
+    const copyPath = worktreeLockCheckPath(lockPath);
+    let copyDuringCheck = null;
     let markerDuringCheck = null;
     let concurrentError = null;
     const failed = await land({
@@ -228,6 +226,7 @@ test("AB#7681: worktree active-landing lock tracks HEAD across rebase, blocks co
       remote: origin,
       check: async () => {
         markerDuringCheck = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+        copyDuringCheck = fs.readFileSync(copyPath, "utf8");
         // A second concurrent landing in the same worktree is refused immediately.
         try {
           await land({ cwd: dir, remote: origin, check: () => true });
@@ -246,6 +245,8 @@ test("AB#7681: worktree active-landing lock tracks HEAD across rebase, blocks co
       /refusing to modify worktree while a landing is active/,
     );
     assert.equal(fs.existsSync(lockPath), false, "lock must be removed after check-failed");
+    assert.equal(copyDuringCheck, fs.readFileSync(require.resolve("./worktree-lock.cjs"), "utf8"));
+    assert.equal(fs.existsSync(copyPath), false, "the lock's check goes with it");
 
     // 2. When main moves before wait, land returns { status: "rebased" } and releases the lock
     //    so a follow-up land({ rebased }) acquires cleanly and cleans up on success.
@@ -381,234 +382,6 @@ test("AB#7681: git hooks refuse foreign commits, --no-verify commits, resets, br
   }
 });
 
-test("AB#7681: inspectWorktreeLock auto-clears corrupt, expired, wrong-host, dead-pid, and recycled-pid locks while honoring live locks", () => {
-  const { root, clone } = setup();
-  try {
-    const dir = clone("stale");
-    const lockPath = worktreeLockPath(dir);
-    const writeMarker = (value) =>
-      fs.writeFileSync(lockPath, typeof value === "string" ? value : JSON.stringify(value));
-
-    // 1. Corrupt JSON
-    writeMarker("{not json");
-    assert.deepEqual(inspectWorktreeLock({ cwd: dir, now: () => FIXED_NOW }), {
-      locked: false,
-      lockPath,
-      clearedStale: "corrupt",
-    });
-    assert.equal(fs.existsSync(lockPath), false);
-
-    // 2. Malformed marker (missing token / invalid pid)
-    writeMarker({ pid: -1, token: "" });
-    assert.deepEqual(inspectWorktreeLock({ cwd: dir, now: () => FIXED_NOW }), {
-      locked: false,
-      lockPath,
-      clearedStale: "corrupt",
-    });
-    assert.equal(fs.existsSync(lockPath), false);
-
-    // 3. Expired marker (> WORKTREE_LOCK_MAX_AGE_MS)
-    writeMarker({
-      pid: process.pid,
-      host: "host-a",
-      hostScoped: true,
-      started: "12345",
-      token: "tok-expired",
-      branch: "feat",
-      head: "a".repeat(40),
-      startedAt: new Date(FIXED_NOW - WORKTREE_LOCK_MAX_AGE_MS - 1000).toISOString(),
-    });
-    assert.deepEqual(
-      inspectWorktreeLock({
-        cwd: dir,
-        now: () => FIXED_NOW,
-        readHost: () => "host-a",
-        probePid: () => "alive",
-      }),
-      { locked: false, lockPath, clearedStale: "expired" },
-    );
-    assert.equal(fs.existsSync(lockPath), false);
-
-    // 4. Host / boot mismatch
-    writeMarker({
-      pid: process.pid,
-      host: "host-old-boot",
-      hostScoped: true,
-      started: "12345",
-      token: "tok-host",
-      branch: "feat",
-      head: "a".repeat(40),
-      startedAt: new Date(FIXED_NOW - 1000).toISOString(),
-    });
-    assert.deepEqual(
-      inspectWorktreeLock({
-        cwd: dir,
-        now: () => FIXED_NOW,
-        readHost: () => "host-new-boot",
-        probePid: () => "alive",
-      }),
-      { locked: false, lockPath, clearedStale: "host-changed" },
-    );
-    assert.equal(fs.existsSync(lockPath), false);
-
-    // 5. Dead PID (both mocked probe and real exited child process)
-    writeMarker({
-      pid: 999_999,
-      host: "host-a",
-      hostScoped: true,
-      started: "12345",
-      token: "tok-dead",
-      branch: "feat",
-      head: "a".repeat(40),
-      startedAt: new Date(FIXED_NOW - 1000).toISOString(),
-    });
-    assert.deepEqual(
-      inspectWorktreeLock({
-        cwd: dir,
-        now: () => FIXED_NOW,
-        readHost: () => "host-a",
-        probePid: () => "gone",
-      }),
-      { locked: false, lockPath, clearedStale: "dead-pid" },
-    );
-    assert.equal(fs.existsSync(lockPath), false);
-
-    const exitedChild = spawnSync(
-      process.execPath,
-      ["-e", "process.stdout.write(String(process.pid))"],
-      {
-        encoding: "utf8",
-      },
-    );
-    const deadPid = Number(exitedChild.stdout);
-    writeMarker({
-      pid: deadPid,
-      host: "host-a",
-      hostScoped: false,
-      started: null,
-      token: "tok-real-dead",
-      branch: "feat",
-      head: "a".repeat(40),
-      startedAt: new Date(FIXED_NOW - 1000).toISOString(),
-    });
-    assert.deepEqual(inspectWorktreeLock({ cwd: dir, now: () => FIXED_NOW }), {
-      locked: false,
-      lockPath,
-      clearedStale: "dead-pid",
-    });
-    assert.equal(fs.existsSync(lockPath), false);
-
-    // 6. Recycled PID (alive, but process start time differs)
-    writeMarker({
-      pid: process.pid,
-      host: "host-a",
-      hostScoped: true,
-      started: "old-start-ticks",
-      token: "tok-reused",
-      branch: "feat",
-      head: "a".repeat(40),
-      startedAt: new Date(FIXED_NOW - 1000).toISOString(),
-    });
-    assert.deepEqual(
-      inspectWorktreeLock({
-        cwd: dir,
-        now: () => FIXED_NOW,
-        platform: "linux",
-        readHost: () => "host-a",
-        probePid: () => "alive",
-        readStarted: () => "new-start-ticks",
-      }),
-      { locked: false, lockPath, clearedStale: "pid-reused" },
-    );
-    assert.equal(fs.existsSync(lockPath), false);
-
-    // 7. Live lock stays active and rejects foreign ref transactions on HEAD or branch, while ignoring remote refs.
-    const liveMarker = {
-      pid: process.pid,
-      host: "host-a",
-      hostScoped: true,
-      started: "same-start",
-      token: "tok-live",
-      branch: "feat-x",
-      head: "b".repeat(40),
-      startedAt: new Date(FIXED_NOW - 1000).toISOString(),
-    };
-    writeMarker(liveMarker);
-    const liveState = inspectWorktreeLock({
-      cwd: dir,
-      now: () => FIXED_NOW,
-      platform: "linux",
-      readHost: () => "host-a",
-      probePid: () => "alive",
-      readStarted: () => "same-start",
-    });
-    assert.equal(liveState.locked, true);
-    assert.equal(fs.existsSync(lockPath), true);
-
-    assert.deepEqual(
-      parseRefTransactionEntries("0000 1111 refs/remotes/origin/main\n1111 2222 HEAD\n"),
-      [
-        { oldOid: "0000", newOid: "1111", ref: "refs/remotes/origin/main" },
-        { oldOid: "1111", newOid: "2222", ref: "HEAD" },
-      ],
-    );
-    assert.equal(
-      refTransactionTargetsLockedWorktree(
-        [
-          { oldOid: "0".repeat(40), newOid: "1".repeat(40), ref: "refs/remotes/origin/main" },
-          { oldOid: "0".repeat(40), newOid: "1".repeat(40), ref: "refs/heads/other" },
-        ],
-        liveMarker,
-      ),
-      false,
-    );
-    assert.equal(
-      refTransactionTargetsLockedWorktree(
-        [{ oldOid: "0".repeat(40), newOid: "1".repeat(40), ref: "refs/heads/feat-x" }],
-        liveMarker,
-      ),
-      true,
-    );
-    assert.equal(
-      refTransactionTargetsLockedWorktree(
-        [{ oldOid: "0".repeat(40), newOid: "1".repeat(40), ref: "HEAD" }],
-        liveMarker,
-      ),
-      true,
-    );
-
-    assert.equal(
-      checkWorktreeLock({
-        cwd: dir,
-        now: () => FIXED_NOW,
-        platform: "linux",
-        readHost: () => "host-a",
-        probePid: () => "alive",
-        readStarted: () => "same-start",
-        refTransaction: true,
-        stdin: "0000 1111 refs/remotes/origin/main\n",
-      }).ok,
-      true,
-    );
-    assert.throws(
-      () =>
-        checkWorktreeLock({
-          cwd: dir,
-          now: () => FIXED_NOW,
-          platform: "linux",
-          readHost: () => "host-a",
-          probePid: () => "alive",
-          readStarted: () => "same-start",
-          refTransaction: true,
-          stdin: "0000 1111 refs/heads/feat-x\n",
-        }),
-      /refusing to modify worktree while a landing is active/,
-    );
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("AB#7681: waiter detects worktree HEAD drift early during wait, leaves queue cleanly, and never touches the lease", async () => {
   const { root, origin, git, clone, commit } = setup();
   try {
@@ -704,55 +477,6 @@ test("a waiter stops with head-moved when the checkout switches to a new branch 
   }
 });
 
-test("AB#7681: CLI `check-worktree-lock` enforces lock exit codes and ref-transaction filtering", async (t) => {
-  const { root, git, clone, commit } = setup();
-  try {
-    const dir = clone("cli-lock");
-    commit(dir, "work.txt");
-    const head = git(dir, "rev-parse", "HEAD");
-    const branch = git(dir, "branch", "--show-current");
-    const errors = [];
-    t.mock.method(console, "error", (line) => errors.push(line));
-
-    assert.equal(await main(["check-worktree-lock"], { cwd: dir }), 0);
-    assert.equal(await main(["check-worktree-lock", "--bad-flag"], { cwd: dir }), 2);
-
-    const lock = acquireWorktreeLock({ cwd: dir, branch, head });
-    try {
-      assert.equal(await main(["check-worktree-lock"], { cwd: dir, env: {} }), 1);
-      assert.match(errors.at(-1) ?? "", /refusing to modify worktree while a landing is active/);
-      assert.equal(
-        await main(["check-worktree-lock"], {
-          cwd: dir,
-          env: { [ACTIVE_TOKEN_ENV]: lock.token },
-        }),
-        0,
-      );
-      assert.equal(
-        await main(["check-worktree-lock", "--ref-transaction"], {
-          cwd: dir,
-          env: {},
-          stdin: "0000 1111 refs/remotes/origin/main\n",
-        }),
-        0,
-      );
-      assert.equal(
-        await main(["check-worktree-lock", "--ref-transaction"], {
-          cwd: dir,
-          env: {},
-          stdin: `0000 1111 refs/heads/${branch}\n`,
-        }),
-        1,
-      );
-    } finally {
-      lock.release();
-    }
-    assert.equal(await main(["check-worktree-lock"], { cwd: dir, env: {} }), 0);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("AB#7681: git worktree add (-b and --detach) succeeds from locked primary and linked worktrees while checkout remains refused", () => {
   const { root, git, cloneGated, commitChange } = setupGatedRepo({
     extraHooks: ["pre-commit", "pre-rebase", "reference-transaction"],
@@ -764,14 +488,6 @@ test("AB#7681: git worktree add (-b and --detach) succeeds from locked primary a
     git(primary, "worktree", "add", "-b", "linked-branch", linked);
     commitChange(linked, "l1.txt", "Linked commit");
 
-    const runGitRaw = (cwd, args) => {
-      const env = { ...process.env };
-      for (const key of Object.keys(env)) {
-        if (key.toUpperCase() === ACTIVE_TOKEN_ENV) delete env[key];
-      }
-      return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env });
-    };
-
     const verifyLockedCheckout = (dir, label) => {
       const headBefore = git(dir, "rev-parse", "HEAD");
       const branchBefore = git(dir, "branch", "--show-current");
@@ -779,7 +495,7 @@ test("AB#7681: git worktree add (-b and --detach) succeeds from locked primary a
       try {
         const wtBranch = `wt-branch-${label}`;
         const wtBranchPath = path.join(root, `wt-${label}-b`);
-        const addBranch = runGitRaw(dir, ["worktree", "add", "-b", wtBranch, wtBranchPath]);
+        const addBranch = foreignGit(dir, ["worktree", "add", "-b", wtBranch, wtBranchPath]);
         assert.equal(
           addBranch.status,
           0,
@@ -791,7 +507,7 @@ test("AB#7681: git worktree add (-b and --detach) succeeds from locked primary a
         assert.equal(git(dir, "rev-parse", "HEAD"), headBefore);
 
         const wtDetachPath = path.join(root, `wt-${label}-detach`);
-        const addDetach = runGitRaw(dir, ["worktree", "add", "--detach", wtDetachPath]);
+        const addDetach = foreignGit(dir, ["worktree", "add", "--detach", wtDetachPath]);
         assert.equal(
           addDetach.status,
           0,
@@ -803,7 +519,7 @@ test("AB#7681: git worktree add (-b and --detach) succeeds from locked primary a
         assert.equal(git(dir, "rev-parse", "HEAD"), headBefore);
 
         // Real mutations to the locked worktree's own HEAD remain refused.
-        const detachSelf = runGitRaw(dir, ["checkout", "--detach"]);
+        const detachSelf = foreignGit(dir, ["checkout", "--detach"]);
         assert.notEqual(
           detachSelf.status,
           0,
@@ -814,7 +530,7 @@ test("AB#7681: git worktree add (-b and --detach) succeeds from locked primary a
         assert.equal(git(dir, "rev-parse", "HEAD"), headBefore);
 
         if (gitReportsSymrefUpdates()) {
-          const branchSelf = runGitRaw(dir, ["checkout", "-b", `stray-${label}`]);
+          const branchSelf = foreignGit(dir, ["checkout", "-b", `stray-${label}`]);
           assert.notEqual(
             branchSelf.status,
             0,
@@ -848,14 +564,6 @@ test("AB#7681: git pack-refs --all and git gc succeed while locked, while branch
     git(dir, "worktree", "add", "-b", "pack-linked-branch", linked);
     commitChange(linked, "linked.txt", "Linked commit");
 
-    const runGitRaw = (cwd, args) => {
-      const env = { ...process.env };
-      for (const key of Object.keys(env)) {
-        if (key.toUpperCase() === ACTIVE_TOKEN_ENV) delete env[key];
-      }
-      return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env });
-    };
-
     const verifyPackAndGc = (cwd, label) => {
       const headBefore = git(cwd, "rev-parse", "HEAD");
       const prevCommit = git(cwd, "rev-parse", "HEAD~1");
@@ -865,17 +573,17 @@ test("AB#7681: git pack-refs --all and git gc succeed while locked, while branch
       const lock = acquireWorktreeLock({ cwd, branch, head: headBefore });
       try {
         // Before packing (loose ref): deleting or moving the locked branch is refused.
-        const delLoose = runGitRaw(cwd, ["update-ref", "-d", refName]);
+        const delLoose = foreignGit(cwd, ["update-ref", "-d", refName]);
         assert.notEqual(delLoose.status, 0, `loose delete must be refused (${label})`);
         assert.match(delLoose.stderr, /refusing to modify worktree while a landing is active/);
 
-        const moveLoose = runGitRaw(cwd, ["update-ref", refName, prevCommit]);
+        const moveLoose = foreignGit(cwd, ["update-ref", refName, prevCommit]);
         assert.notEqual(moveLoose.status, 0, `loose move must be refused (${label})`);
         assert.match(moveLoose.stderr, /refusing to modify worktree while a landing is active/);
         assert.equal(git(cwd, "rev-parse", refName), headBefore);
 
         // pack-refs --all succeeds without breaking the lock.
-        const packRes = runGitRaw(cwd, ["pack-refs", "--all"]);
+        const packRes = foreignGit(cwd, ["pack-refs", "--all"]);
         assert.equal(
           packRes.status,
           0,
@@ -885,11 +593,11 @@ test("AB#7681: git pack-refs --all and git gc succeed while locked, while branch
         assert.equal(git(cwd, "rev-parse", refName), headBefore);
 
         // After packing: deleting (with or without old-oid) or moving the locked branch is STILL refused.
-        const delPacked = runGitRaw(cwd, ["update-ref", "-d", refName]);
+        const delPacked = foreignGit(cwd, ["update-ref", "-d", refName]);
         assert.notEqual(delPacked.status, 0, `packed delete must be refused (${label})`);
         assert.match(delPacked.stderr, /refusing to modify worktree while a landing is active/);
 
-        const delPackedOid = runGitRaw(cwd, ["update-ref", "-d", refName, headBefore]);
+        const delPackedOid = foreignGit(cwd, ["update-ref", "-d", refName, headBefore]);
         assert.notEqual(
           delPackedOid.status,
           0,
@@ -897,14 +605,14 @@ test("AB#7681: git pack-refs --all and git gc succeed while locked, while branch
         );
         assert.match(delPackedOid.stderr, /refusing to modify worktree while a landing is active/);
 
-        const movePacked = runGitRaw(cwd, ["update-ref", refName, prevCommit]);
+        const movePacked = foreignGit(cwd, ["update-ref", refName, prevCommit]);
         assert.notEqual(movePacked.status, 0, `packed move must be refused (${label})`);
         assert.match(movePacked.stderr, /refusing to modify worktree while a landing is active/);
         assert.equal(git(cwd, "rev-parse", refName), headBefore);
 
         // git gc succeeds while locked (including repacking a newly created loose branch).
         git(cwd, "branch", `extra-loose-${label}`, prevCommit);
-        const gcRes = runGitRaw(cwd, ["gc"]);
+        const gcRes = foreignGit(cwd, ["gc"]);
         assert.equal(
           gcRes.status,
           0,
@@ -1045,14 +753,6 @@ test("AB#7681: landRemote acquires local worktree lock, refuses foreign mutation
     const tip = git(dir, "rev-parse", "HEAD");
     const lockPath = worktreeLockPath(dir);
 
-    const runGitRaw = (cwd, args) => {
-      const env = { ...process.env };
-      for (const key of Object.keys(env)) {
-        if (key.toUpperCase() === ACTIVE_TOKEN_ENV) delete env[key];
-      }
-      return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env });
-    };
-
     // 1. remote-unavailable holds the lock during probe and releases it before returning so fallback works.
     let lockSeenDuringProbe = false;
     const unavailable = await landRemote({
@@ -1099,14 +799,14 @@ test("AB#7681: landRemote acquires local worktree lock, refuses foreign mutation
         // Foreign commit (--no-verify) refused by reference-transaction hook.
         fs.writeFileSync(path.join(dir, "stray.txt"), "stray\n");
         git(dir, "add", "stray.txt");
-        const commitRes = runGitRaw(dir, ["commit", "--no-verify", "-m", "stray"]);
+        const commitRes = foreignGit(dir, ["commit", "--no-verify", "-m", "stray"]);
         foreignCommitStatus = commitRes.status;
         assert.match(commitRes.stderr, /refusing to modify worktree while a landing is active/);
         git(dir, "reset", "-q", "--", "stray.txt");
         fs.rmSync(path.join(dir, "stray.txt"));
 
         // Foreign reset refused by reference-transaction hook.
-        const resetRes = runGitRaw(dir, ["reset", "--hard", "HEAD~1"]);
+        const resetRes = foreignGit(dir, ["reset", "--hard", "HEAD~1"]);
         foreignResetStatus = resetRes.status;
         assert.match(resetRes.stderr, /refusing to modify worktree while a landing is active/);
         git(dir, "read-tree", "--reset", "-u", "HEAD");

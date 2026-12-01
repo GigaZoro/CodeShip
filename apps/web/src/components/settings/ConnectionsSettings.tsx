@@ -53,10 +53,14 @@ import { ConnectDeviceApprovalSettings } from "./ConnectDeviceApprovalSettings";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { EnvironmentsMap } from "./EnvironmentsMap";
-import { LinkedEnvironmentsSettings } from "./LinkedEnvironmentsSettings";
 import { addEnvironmentPrefillAtom } from "~/state/linkedThreadView";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
+import {
+  LinkedEnvironmentsSettings,
+  SettlementRequestsSection,
+} from "./LinkedEnvironmentsSettings";
+import { reviewsSettlementRequests } from "@t3tools/client-runtime/link-request";
 import { usePeerLinkHosts } from "~/state/peerLinks";
 import { LoadBalancingSettings } from "./LoadBalancingSettings";
 import { PullRequestRoutingSettings } from "./PullRequestRoutingSettings";
@@ -1923,6 +1927,19 @@ function ConnectionsSettingsContent({
             />
           ))}
       <LoadBalancingSettings environments={loadBalancingEnvironments} />
+      {environments
+        .filter(
+          (environment) =>
+            environment.connection.phase === "connected" &&
+            reviewsSettlementRequests(environment.serverConfig),
+        )
+        .map((environment) => (
+          <SettlementRequestsSection
+            key={environment.environmentId}
+            environmentId={environment.environmentId}
+            label={environment.label}
+          />
+        ))}
       <PullRequestRoutingSettings environments={loadBalancingEnvironments} />
       <SettingsSection id="guest-sharing" title={t("Guest sharing")}>
         <GuestLinksSetting />

@@ -144,6 +144,8 @@ export const WS_METHODS = {
   serverDrainForUpdate: "server.drainForUpdate",
   peerLinksList: "peerLinks.list",
   peerLinksNames: "peerLinks.names",
+  listSettlementRequests: "peerLinks.listSettlementRequests",
+  decideSettlementRequest: "peerLinks.decideSettlementRequest",
   peerLinksLink: "peerLinks.link",
   peerLinksUnlink: "peerLinks.unlink",
   peerLinksAnswerRequest: "peerLinks.answerRequest",

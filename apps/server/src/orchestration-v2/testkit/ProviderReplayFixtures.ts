@@ -24,6 +24,7 @@ import {
   runOrchestratorV2ProviderReplayScenario,
   type OrchestratorV2ProviderReplayHarness,
 } from "./ProviderReplayHarness.ts";
+import { assertProviderReceiptCapabilities } from "./ProviderReceiptCapabilities.ts";
 import { materializeReplayTranscriptRuntimeInstructions } from "./ReplayRuntimeInstructions.ts";
 
 // Each driver's fixtures run from its own <Provider>ReplayFixtures.integration.test.ts,
@@ -175,6 +176,7 @@ const runFixtureProvider = Effect.fn("runOrchestratorReplayFixture")(function* <
     ...(!needsRealGitWorkspace ? { inMemoryCheckpoints: true } : {}),
   }).pipe(provideDeterministicTestRuntime);
   input.driver.assertOutput(result, transcript);
+  assertProviderReceiptCapabilities(input.driver.driver, result.projections.values());
   assertProviderNativeSubagentRootTurns(result);
   const expectedAbsentWorkspacePaths = input.driver.expectedAbsentWorkspacePaths;
   if (expectedAbsentWorkspacePaths !== undefined) {

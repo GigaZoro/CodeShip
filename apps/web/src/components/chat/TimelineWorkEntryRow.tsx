@@ -28,6 +28,10 @@ import {
 import { claudeSkillInvocation } from "@t3tools/shared/toolActivity";
 import { memo, use, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
+  commandReceipt,
+  commandReceiptText,
+} from "@t3tools/client-runtime/work-log/command-receipt";
+import {
   workEntryDisplayIndicatesToolFailure,
   workEntrySignalsSevereFailure,
   workLogEntryIsToolLike,
@@ -39,6 +43,7 @@ import { workGroupImageGallery } from "./markdownImageGallery";
 import { McpSignInAction } from "./McpSignInAction";
 import * as DateTime from "effect/DateTime";
 import {
+  CheckIcon,
   ChevronRightIcon,
   CircleAlertIcon,
   ExternalLinkIcon,
@@ -414,6 +419,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       ? { additions: editItem.additions ?? 0, deletions: editItem.deletions ?? 0 }
       : null;
   const editStat = fileStat && hasNonZeroStat(fileStat) ? fileStat : null;
+  const receipt = commandReceipt(workEntry.structuredPayload);
+  const receiptText = receipt ? commandReceiptText(receipt) : "";
   const questionHeading = workEntry.questionAnswer
     ? getQuestionTextPreview(workEntry.questionAnswer)
     : "";
@@ -528,6 +535,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   const accessiblePreview = [
     [threadLabel?.text ?? previewText, answerPreview].filter(Boolean).join(": "),
     editStat ? t("{additions} additions, {deletions} deletions", editStat) : null,
+    receiptText || null,
   ]
     .filter(Boolean)
     .join(", ");
@@ -673,6 +681,14 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               additions={editStat.additions}
               deletions={editStat.deletions}
             />
+          ) : null}
+          {receipt?.status === "succeeded" && !showFailedIndicator ? (
+            <CheckIcon aria-hidden className="size-3 shrink-0 text-icon-muted" />
+          ) : null}
+          {receiptText ? (
+            <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+              {receiptText}
+            </span>
           ) : null}
           {canExpandProjectedItem ? (
             <span className="flex size-4 shrink-0 items-center justify-center" aria-hidden>

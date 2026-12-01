@@ -594,6 +594,9 @@ like any thread you wrote in. Messages T3.CodeShip sends for you, such as the
 automatic "continue" after a network or usage-limit stop, do not count. A
 subagent or side chat working in its parent's worktree leaves that work to the
 parent and settles without this check, and so does a subagent whose parent is done.
+When two of your threads share a worktree, such as a thread and one it launched,
+the first to settle leaves the check to the one still active, which keeps the work
+in view.
 
 You can settle or snooze a thread while its environment is offline. The thread shows
 **Pending** (**Waiting to sync** on mobile), and the change is sent when the environment
@@ -606,7 +609,8 @@ thread settles** for one of the project's actions, or set `"runOnSettle": true` 
 `t3.json` script, for example `cargo clean`. It runs each time a thread in its own
 worktree settles, manually or automatically, even if a terminal there still runs a
 command such as a dev server. Threads in the project's main checkout skip it, and so do
-subagents and side chats working in their parent's worktree. Its terminal closes when the
+subagents and side chats working in their parent's worktree. In a worktree shared by
+several threads it runs only when the last of them settles. Its terminal closes when the
 command succeeds and stays open when it fails.
 
 On web and desktop, press a thread's **Settle** button and drag up or down to

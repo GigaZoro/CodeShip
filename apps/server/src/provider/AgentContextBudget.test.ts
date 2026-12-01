@@ -36,6 +36,7 @@ import { ThreadSearch } from "../orchestration-v2/ThreadSearch.ts";
 import { PeerForwarding } from "../peer/PeerForwarding.ts";
 import { PeerLinkBack } from "../peer/PeerLinkBack.ts";
 import { PeerLinkRequests } from "../peer/PeerLinkRequests.ts";
+import { SettlementRequests } from "../peer/SettlementRequests.ts";
 import { PeerLinks } from "../peer/PeerLinks.ts";
 import { CommandRunner } from "../commandRunner/CommandRunner.ts";
 import { RemoteDelegation } from "../peer/RemoteDelegation.ts";
@@ -86,6 +87,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(OrchestratorV2)({}),
   Layer.mock(PeerForwarding)({}),
   Layer.mock(PeerLinkRequests)({}),
+  Layer.mock(SettlementRequests)({}),
   Layer.mock(PeerLinkBack)({}),
   Layer.mock(PeerLinks)({}),
   Layer.mock(PreviewAutomationBroker)({}),

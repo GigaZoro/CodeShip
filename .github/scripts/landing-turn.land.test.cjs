@@ -539,7 +539,7 @@ test("a landing's git calls leave the event loop free, so its renewals run while
   const { root, origin, git, clone, commit } = setup();
   let renew;
   let renewed = null;
-  // The rebase waits in its pre-rebase hook until the test renewed the lease.
+  // The rebase, which runs no hooks, waits in a checkout filter until the test renewed the lease.
   const signals = await signalServer(root, (name, answer) => {
     if (name !== "rebasing") return;
     const before = git(origin, "rev-parse", LEASE_REF);
@@ -551,16 +551,9 @@ test("a landing's git calls leave the event loop free, so its renewals run while
     const dir = clone("lander");
     commit(dir, "mine.txt");
     const mover = clone("mover");
-    const hooks = path.join(root, "hooks");
-    fs.mkdirSync(hooks);
-    fs.writeFileSync(
-      path.join(hooks, "pre-rebase"),
-      `#!/bin/sh\n${signals.command("rebasing")}\n`,
-      {
-        mode: 0o755,
-      },
-    );
-    git(dir, "config", "core.hooksPath", hooks);
+    fs.writeFileSync(path.join(dir, ".git", "info", "attributes"), "mover.txt filter=pause\n");
+    // Git runs the filter with sh when the rebase checks out the commit main gained.
+    git(dir, "config", "filter.pause.smudge", `${signals.command("rebasing")}; cat`);
     const result = await land({
       cwd: dir,
       remote: origin,

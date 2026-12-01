@@ -9,6 +9,7 @@ const {
   LEASE_REF,
   testing: { checkoutsFolder },
 } = require("./landing-turn.cjs");
+const { ACTIVE_TOKEN_ENV } = require("./worktree-lock.cjs");
 
 // `land` runs git itself, so its rebase needs an identity on a runner without one. A hook exports GIT_DIR
 // and GIT_INDEX_FILE. Git for Windows opens /dev/null, not os.devNull (\\.\nul).
@@ -45,6 +46,15 @@ const LANDING_UPDATES = [
   { localSha: "1".repeat(40), remoteRef: "refs/heads/main" },
   { localSha: ZERO, remoteRef: LEASE_REF },
 ];
+
+/** Git as anyone but the lander runs it: without a landing's token. */
+function foreignGit(cwd, args, extraEnv = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === ACTIVE_TOKEN_ENV) delete env[key];
+  }
+  return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: { ...env, ...extraEnv } });
+}
 
 function setup() {
   // `.native` also writes out a Windows short name (RUNNER~1), as git does in the paths it prints.
@@ -393,7 +403,12 @@ function setupGatedRepo({ extraHooks = [] } = {}) {
   copyLanderScripts(seed);
   const viteHooksTarget = path.join(seed, ".vite-hooks");
   fs.mkdirSync(viteHooksTarget, { recursive: true });
-  for (const hook of ["pre-push", ...extraHooks]) {
+  // The lock hooks run their check through check-landing-lock.
+  for (const hook of [
+    "pre-push",
+    ...extraHooks,
+    ...(extraHooks.length > 0 ? ["check-landing-lock"] : []),
+  ]) {
     const src = path.join(__dirname, "../../.vite-hooks", hook);
     const dst = path.join(viteHooksTarget, hook);
     fs.copyFileSync(src, dst);
@@ -520,6 +535,7 @@ function checkoutFixture() {
 
 module.exports = {
   checkoutFixture,
+  foreignGit,
   gitReportsSymrefUpdates,
   QUEUE_PREFIX,
   ELSEWHERE,

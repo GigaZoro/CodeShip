@@ -11,8 +11,8 @@ import { AppBar } from "../../components/ui/AppBar";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { LocalEnvironmentList } from "./LocalEnvironmentList";
 import { PullRequestRoutingSettings } from "./PullRequestRoutingSettings";
-import { LinkedEnvironmentsSection } from "./LinkedEnvironmentsSection";
 import { LinkSeveralEnvironmentsAction } from "./LinkSeveralEnvironments";
+import { LinkedEnvironmentsSection, SettlementRequestsSection } from "./LinkedEnvironmentsSection";
 
 export function ConnectionsRouteScreen() {
   const {
@@ -66,6 +66,10 @@ export function ConnectionsRouteScreen() {
           .filter((environment) => environment.connectionState === "connected")
           .map((environment) => (
             <Fragment key={environment.environmentId}>
+              <SettlementRequestsSection
+                environmentId={environment.environmentId}
+                label={environment.environmentLabel}
+              />
               <LinkedEnvironmentsSection
                 environmentId={environment.environmentId}
                 environmentLabel={environment.environmentLabel}

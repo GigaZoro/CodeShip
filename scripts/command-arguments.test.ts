@@ -118,6 +118,10 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["holder", UNREAD], 2, landingUsage],
     [["verify", "origin", UNREAD], 2, landingUsage],
   ],
+  "../.github/scripts/worktree-lock.cjs": [
+    [[UNREAD], 2, "usage: worktree-lock.cjs [--ref-transaction]"],
+    [["--ref-transaction", UNREAD], 2, "usage: worktree-lock.cjs [--ref-transaction]"],
+  ],
   "../.github/scripts/release-macos-run.cjs": [
     [
       ["GigaZoro/CodeShip", "1", UNREAD],

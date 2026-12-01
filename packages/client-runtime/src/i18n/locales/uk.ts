@@ -1371,6 +1371,7 @@ const catalog: MessageCatalog = {
   "{domains} and {count} more": "{domains} та ще {count}",
   "{done} of {total} updated": "Оновлено {done} із {total}",
   "{duration} active": "{duration} активно",
+  "{duration} in commands": "{duration} у командах",
   "{duration} lost": "втрачено {duration}",
   "{duration} so far": "минуло {duration}",
   "{enabled} of {total} on": "увімкнено {enabled} із {total}",
@@ -3175,6 +3176,8 @@ const catalog: MessageCatalog = {
   "Approve access in your browser. It then opens a page that may not load: copy that page's address and paste it here.":
     "Схваліть доступ у браузері. Відкриється сторінка, яка може не завантажитися. Скопіюйте її адресу й вставте сюди.",
   "Approve and continue": "Схвалити й продовжити",
+  "Approve once": "Дозволити один раз",
+  "Approve settling {title} once": "Дозволити один раз завершити: {title}",
   "Approve the {kind} command": "Схвалити команду {kind}",
   "Approve the app on GitHub to finish signing in.":
     "Схваліть застосунок на GitHub, щоб завершити вхід.",
@@ -5343,6 +5346,7 @@ const catalog: MessageCatalog = {
   "Could not add the machine to this app": "Не вдалося додати комп’ютер до застосунку",
   "Could not add the route.": "Не вдалося додати маршрут.",
   "Could not add WSL project": "Не вдалося додати проєкт WSL",
+  "Could not answer settlement request": "Не вдалося відповісти на запит про завершення",
   "Could not answer the question": "Не вдалося відповісти на запитання",
   "Could not answer the request. Try again.": "Не вдалося відповісти на запит. Спробуйте ще раз.",
   "Could not apply issue view": "Не вдалося застосувати подання задач",
@@ -5671,6 +5675,7 @@ const catalog: MessageCatalog = {
   "Could not load scheduled tasks: {label}: {error}":
     "Не вдалося завантажити заплановані завдання: {label}: {error}",
   "Could not load server config: {cause}": "Не вдалося завантажити конфігурацію сервера: {cause}",
+  "Could not load settlement requests": "Не вдалося завантажити запити на завершення",
   "Could not load shell: {cause}": "Не вдалося завантажити оболонку: {cause}",
   "Could not load sign-in": "Не вдалося завантажити вхід",
   "Could not load T3 Chat link": "Не вдалося завантажити зв’язок із T3 Chat",
@@ -6786,7 +6791,9 @@ const catalog: MessageCatalog = {
   "Deleting…": "Видалення…",
   Deliveries: "Доставки",
   "Deliveries · {name}": "Доставки · {name}",
+  "Denied settling {title}": "Відхилено завершення: {title}",
   Deny: "Відхилити",
+  "Deny settling {title}": "Відхилити завершення: {title}",
   "Denying…": "Відхилення…",
   Deregister: "Скасувати реєстрацію",
   "Deregister server": "Скасувати реєстрацію сервера",
@@ -10932,6 +10939,7 @@ const catalog: MessageCatalog = {
   "No output.": "Немає виводу.",
   "No pairing links or client sessions.": "Немає посилань сполучення чи сеансів клієнтів.",
   "No patch available for this selection.": "Для цього вибору немає патча.",
+  "No pending settlement requests": "Немає запитів на завершення, що очікують розгляду",
   "no permission": "немає дозволу",
   "No plugins installed yet.": "Плагінів ще не встановлено.",
   "No plugins to install match “{query}”.":
@@ -13511,6 +13519,8 @@ const catalog: MessageCatalog = {
   "Requested a stop for a workflow": "Надіслано запит на зупинку робочого процесу",
   "Requested an interrupt of a T3.CodeShip thread":
     "Надіслано запит на переривання чату T3.CodeShip",
+  "Requested by {caller}": "Запит від {caller}",
+  "Requested cancellation of": "Запитано скасування",
   "Requested cancellation of {count} queued runs": {
     one: "Надіслано запит на скасування запусків у черзі: {count}",
     few: "Надіслано запит на скасування запусків у черзі: {count}",
@@ -14831,6 +14841,7 @@ const catalog: MessageCatalog = {
     other: "Завершено {count} чату",
   },
   "Settled {time}": "Завершено {time}",
+  "Settled {title}": "Завершено: {title}",
   "Settled after handing back its result": "Завершено після передачі результату",
   "Settled after no activity": "Завершено через відсутність активності",
   "Settled by its agent": "Завершено його агентом",
@@ -14842,6 +14853,7 @@ const catalog: MessageCatalog = {
     "Завершено, коли робота, запущена агентом, закінчилася",
   "Settled when its pull request closed": "Завершено після закриття пул-реквесту",
   "Settled: {title}": "Завершено: {title}",
+  "Settlement requests · {name}": "Запити на завершення · {name}",
   setup: "налаштування",
   Setup: "Налаштування",
   "Setup progress": "Перебіг налаштування",

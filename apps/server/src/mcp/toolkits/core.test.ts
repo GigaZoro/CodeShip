@@ -79,6 +79,7 @@ import { ThreadToolkit } from "./thread/tools.ts";
 import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as PeerLinkBack from "../../peer/PeerLinkBack.ts";
 import * as PeerLinkRequests from "../../peer/PeerLinkRequests.ts";
+import { SettlementRequests } from "../../peer/SettlementRequests.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as SharedSettings from "../../sharedSettings/SharedSettings.ts";
 import { MCP_TOOLKITS } from "../toolkits.testkit.ts";
@@ -86,6 +87,7 @@ import { MCP_TOOLKITS } from "../toolkits.testkit.ts";
 const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+  Layer.provide(NodeServices.layer),
 );
 
 const layerOrchestratorMcpServer = ({
@@ -110,6 +112,7 @@ const layerOrchestratorMcpServer = ({
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+        Layer.mock(SettlementRequests)({}),
         Layer.mock(PeerLinkBack.PeerLinkBack)({}),
         Layer.mock(SharedSettings.SharedSettings)({}),
       ),
@@ -182,6 +185,7 @@ const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+      Layer.mock(SettlementRequests)({}),
       Layer.mock(PeerLinkBack.PeerLinkBack)({}),
       Layer.mock(SharedSettings.SharedSettings)({}),
     ),
@@ -191,6 +195,7 @@ const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
   Layer.provide(
     Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
   ),
+  Layer.provide(NodeServices.layer),
 );
 
 const threadId = ThreadId.make("mcp-core-thread");
@@ -1392,6 +1397,7 @@ it.effect("search names the calling thread, so an agent can tell its own match a
         Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+        Layer.provide(Layer.mock(SettlementRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
       ),
     ),
@@ -1873,6 +1879,7 @@ it.effect.each([
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+            Layer.mock(SettlementRequests)({}),
             Layer.mock(PeerLinkBack.PeerLinkBack)({}),
             Layer.mock(SharedSettings.SharedSettings)({}),
           ),
@@ -1917,6 +1924,7 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
         Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+        Layer.provide(Layer.mock(SettlementRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
         Layer.provide(
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({

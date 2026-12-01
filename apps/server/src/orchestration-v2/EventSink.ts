@@ -22,6 +22,7 @@ import {
   OrchestrationV2StoredEvent,
   type OrchestrationV2Subagent,
   OrchestrationV2SubagentJson,
+  type OrchestrationV2SharedWorktreeSettlement,
   type OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
 } from "@t3tools/contracts/orchestrationV2";
@@ -425,6 +426,7 @@ export interface EventSinkV2Shape {
     readonly autoSettleGuard?: ProjectionStore.AutoSettleParentExpectation & {
       readonly snapshotAt: DateTime.Utc;
       readonly agentStarted?: true;
+      readonly sharedWorktree?: OrchestrationV2SharedWorktreeSettlement;
     };
   }) => Effect.Effect<
     {
@@ -1160,6 +1162,12 @@ const layerBase: Layer.Layer<
         if (candidate === undefined || agentStartedSettlementBlockers(candidate).length > 0) {
           return `Thread ${threadId} no longer finished cleanly before automatic settlement.`;
         }
+      }
+      if (
+        guard.sharedWorktree !== undefined &&
+        !(yield* projectionStore.hasOtherLiveWorktreeOwner({ threadId, ...guard.sharedWorktree }))
+      ) {
+        return `Thread ${threadId} became the last live chat in its worktree before automatic settlement.`;
       }
       return null;
     });

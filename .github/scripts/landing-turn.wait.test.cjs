@@ -6,12 +6,11 @@ const os = require("node:os");
 const path = require("node:path");
 
 const {
-  BOOT_ID,
   LEASE_REF,
   LEASE_TTL_MS,
-  processHost,
   testing: { acquire, release, tryAcquire },
 } = require("./landing-turn.cjs");
+const { BOOT_ID, processHost } = require("./worktree-lock.cjs");
 const { setup, stderrOf } = require("./landing-turn.testkit.cjs");
 
 // Only Linux's /proc tells a lander's kernel boot and PID namespace, so only there does a waiter take a lease over.

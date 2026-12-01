@@ -22,6 +22,7 @@ import {
   type OrchestrationV2CreationSource,
   type OrchestrationV2DelegatedFrom,
   type OrchestrationV2LaunchedFrom,
+  type SpawnScopeKey,
   type OrchestrationV2LinkOrigin,
   type OrchestrationV2ProviderThreadNativeMetadata,
   orchestrationV2RunAwaitsMemory,
@@ -154,6 +155,8 @@ export interface ThreadLaunchInput {
   readonly tags?: ReadonlyArray<ThreadTag>;
   /** Why the launch skipped the repository cap, recorded on the new thread. */
   readonly repoCapBypass?: RepoCapBypass;
+  /** The work the launch named, recorded on the new thread. */
+  readonly scopeKey?: SpawnScopeKey;
 }
 
 type PreparationInput = Pick<
@@ -1776,6 +1779,7 @@ const make = Effect.gen(function* () {
                 ...(input.repoCapBypass === undefined
                   ? {}
                   : { repoCapBypass: input.repoCapBypass }),
+                ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
                 createdBy: input.createdBy,
                 creationSource: input.creationSource,
                 // Quota-aware Auto routes and admits the first turn in its own message.dispatch.

@@ -5,7 +5,9 @@ import {
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { GitCommandError } from "@t3tools/contracts/git";
 import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import type { Project } from "@t3tools/contracts/project";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isProviderNativeSubagentThread } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -75,13 +77,27 @@ import * as ReviewAssignmentRegistry from "./ReviewAssignmentRegistry.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinkBack from "../peer/PeerLinkBack.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
+import { SettlementRequests } from "../peer/SettlementRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as SharedSettings from "../sharedSettings/SharedSettings.ts";
 
 const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
-  Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+  // The project root is no repository, so a delegating thread's checkout counts while its folder exists.
+  Layer.provide(
+    Layer.mock(GitVcsDriver.GitVcsDriver)({
+      listWorktreePaths: (cwd) =>
+        Effect.fail(
+          new GitCommandError({
+            operation: "listWorktreePaths",
+            command: "git worktree list",
+            cwd,
+            detail: "not a git repository",
+          }),
+        ),
+    }),
+  ),
 );
 
 /** A task delegated here always has a local child thread. */
@@ -246,6 +262,22 @@ const layerUnusedScheduledTaskStub = Layer.succeed(
   }),
 );
 
+/** A delegation checks its parent's checkout through the parent's project. */
+const layerProjectService = Layer.mock(ProjectService.ProjectService)({
+  workspaceScanDirectory: Effect.succeed,
+  getById: (id) =>
+    Effect.succeedSome({
+      id,
+      title: "MCP orchestrator",
+      workspaceRoot: "/repos/mcp-orchestrator",
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt: "2026-10-05T00:00:00.000Z",
+      updatedAt: "2026-10-05T00:00:00.000Z",
+      deletedAt: null,
+    } as Project),
+});
+
 /** Settings, schedules, peers and processes the toolkit needs but these tests never reach. */
 const layerUnreachedServices = Layer.mergeAll(
   ServerSettings.layerTest(),
@@ -253,10 +285,11 @@ const layerUnreachedServices = Layer.mergeAll(
   layerUnusedScheduledTaskStub,
   Layer.mock(PeerForwarding.PeerForwarding)({}),
   Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+  Layer.mock(SettlementRequests)({}),
   Layer.mock(PeerLinkBack.PeerLinkBack)({}),
   Layer.mock(SharedSettings.SharedSettings)({}),
   Layer.mock(PeerLinks.PeerLinks)({}),
-  Layer.mock(ProjectService.ProjectService)({ workspaceScanDirectory: Effect.succeed }),
+  layerProjectService,
   Layer.mock(RemoteDelegation.RemoteDelegation)({}),
   Layer.mock(CommandRunner.CommandRunner)({}),
   Layer.mock(SecretResolver.SecretResolver)({}),
@@ -662,9 +695,7 @@ describe("orchestrator MCP toolkit", () => {
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
-        Layer.provide(
-          Layer.mock(ProjectService.ProjectService)({ workspaceScanDirectory: Effect.succeed }),
-        ),
+        Layer.provide(layerProjectService),
         Layer.provideMerge(
           SecretRequests.layer.pipe(
             Layer.provide(layerMemorySecretStore),

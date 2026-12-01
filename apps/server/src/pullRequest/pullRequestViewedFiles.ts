@@ -2,7 +2,7 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Semaphore from "effect/Semaphore";
+import { makeKeyedGate } from "../keyedGate.ts";
 import {
   PullRequestOperationError,
   type PullRequestFilesViewedResult,
@@ -225,34 +225,13 @@ export const make = (dependencies: Dependencies) => {
   );
 
   // Serialize presses so slower tick lookups cannot overwrite later unticks.
-  const filesViewedGates = new Map<
-    string,
-    { readonly gate: Semaphore.Semaphore; pending: number }
-  >();
+  const filesViewedGate = makeKeyedGate();
 
   const inFilesViewedOrder = (
     project: SupportedProject,
     number: number,
     write: Effect.Effect<void, PullRequestError>,
-  ) =>
-    // Atomically find, register and queue on gates; yielding during creation lets concurrent presses use separate gates.
-    Effect.suspend(() => {
-      const key = `${project.project.id} ${project.remote} ${number}`;
-      const held = filesViewedGates.get(key);
-      const entry = held ?? { gate: Semaphore.makeUnsafe(1), pending: 0 };
-      if (held === undefined) filesViewedGates.set(key, entry);
-      entry.pending += 1;
-      return entry.gate
-        .withPermits(1)(write)
-        .pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              entry.pending -= 1;
-              if (entry.pending === 0) filesViewedGates.delete(key);
-            }),
-          ),
-        );
-    });
+  ) => filesViewedGate(`${project.project.id} ${project.remote} ${number}`, write);
 
   const environmentSetFilesViewed = Effect.fn("pullRequestViewedFiles.environmentSetFilesViewed")(
     function* (

@@ -48,6 +48,7 @@ import * as PeerLinks from "./PeerLinks.ts";
 import * as SharedSettings from "../sharedSettings/SharedSettings.ts";
 import * as PeerLinkBack from "./PeerLinkBack.ts";
 import * as PeerLinkRequests from "./PeerLinkRequests.ts";
+import { SettlementRequests } from "./SettlementRequests.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
@@ -288,6 +289,7 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
       Layer.provide(
         Layer.mergeAll(
           Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+          Layer.mock(SettlementRequests)({}),
           Layer.mock(PeerLinkBack.PeerLinkBack)({}),
           Layer.mock(SharedSettings.SharedSettings)({}),
         ),
@@ -404,6 +406,7 @@ const makeLaptop = Effect.gen(function* () {
           followUp: (_scope, _environmentId, _request, sent) => Effect.succeed(sent),
         }),
         Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+        Layer.mock(SettlementRequests)({}),
         Layer.mock(PeerLinkBack.PeerLinkBack)({}),
         Layer.mock(SharedSettings.SharedSettings)({}),
       ),

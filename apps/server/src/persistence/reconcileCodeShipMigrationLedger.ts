@@ -63,6 +63,7 @@ export const legacyCodeShipMigrationNames = [
   "AutoQuotaRequestTime",
   "CommandRunReceipts",
   "ApiCreditGrantStop",
+  "LiveWorktreeIndex",
 ] as const;
 
 // Main released ids 131-134 after the upstream sync had taken fork ids 54 and 55 for its own

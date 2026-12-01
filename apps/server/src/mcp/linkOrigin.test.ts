@@ -1,4 +1,5 @@
 import {
+  AuthSessionId,
   CommandId,
   ContextTransferId,
   EnvironmentId,
@@ -8,6 +9,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DocumentText from "../provider/DocumentText.ts";
@@ -18,6 +20,9 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as TestClock from "effect/testing/TestClock";
+import * as DateTime from "effect/DateTime";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
+import * as SettlementRequests from "../peer/SettlementRequests.ts";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { McpSchema, McpServer } from "effect/ai";
@@ -125,6 +130,8 @@ const layerLaunches = Layer.effect(
   }),
 );
 
+let linksEnabled = true;
+
 const layerTools = Layer.mergeAll(
   McpHttpServer.layerOrchestratorToolkit,
   McpHttpServer.layerThreadToolkit,
@@ -133,6 +140,8 @@ const layerTools = Layer.mergeAll(
   Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
   Layer.provide(layerLaunches),
+  Layer.provideMerge(SettlementRequests.layer),
+  Layer.provideMerge(AuthSessions.layer),
   Layer.provide(NodeCrypto.layer),
   Layer.provide(
     Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
@@ -186,26 +195,20 @@ const layerTools = Layer.mergeAll(
   ),
   Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
   Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
-  Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
   Layer.provide(
     Layer.mergeAll(
+      Layer.mock(PeerForwarding.PeerForwarding)({}),
       Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
       Layer.mock(PeerLinkBack.PeerLinkBack)({}),
       Layer.mock(SharedSettings.SharedSettings)({}),
-    ),
-  ),
-  Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
-  Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
-  Layer.provide(
-    Layer.merge(
+      Layer.mock(ThreadSearch.ThreadSearch)({}),
       Layer.mock(RemoteDelegation.RemoteDelegation)({}),
       Layer.mock(CommandRunner.CommandRunner)({}),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/p" }),
+      Layer.mock(GitVcsDriver.GitVcsDriver)({}),
     ),
   ),
-  Layer.provide(
-    Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/p" }),
-  ),
-  Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+  Layer.provide(Layer.mock(PeerLinks.PeerLinks)({ enabled: Effect.sync(() => linksEnabled) })),
   Layer.provide(
     Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
       cloneRepository: (input) =>
@@ -252,6 +255,7 @@ const clientScope = (
 const laptop = clientScope("laptop", true, "auto");
 const desk = clientScope("desk", true, "auto");
 const trusted = clientScope("trusted", true, "full-access");
+const viewer = clientScope("viewer", true, "read-only");
 const claudeCode = clientScope("claude-code", false, "full-access");
 
 const call = (
@@ -463,6 +467,12 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
       // Not the user's own thread, nor another link's.
       assert.equal(failureCode(yield* rename(laptop, users)), "capability_denied");
       assert.equal(failureCode(yield* rename(desk, ownLaunch)), "capability_denied");
+      assert.equal(
+        failureCode(
+          yield* call(laptop, "t3_thread_organize", { threadId: users, action: "settle" }),
+        ),
+        "capability_denied",
+      );
       assert.equal((yield* projections.getThreadShell(users))?.title, "The user's own");
       // An ordinary outside agent is not fenced.
       assert.equal((yield* rename(claudeCode, users)).isError, false);
@@ -488,6 +498,217 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
       // Reads are not fenced.
       const read = yield* call(laptop, "t3_thread_read", { threadId: users });
       assert.equal(read.isError, false);
+    }),
+  );
+
+  it.effect("executes only the user's current one-time settlement decision", () =>
+    Effect.gen(function* () {
+      const requests = yield* SettlementRequests.SettlementRequests;
+      const sessions = yield* AuthSessions.AuthSessionRepository;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const user = {
+        subject: "one-time-token",
+        method: "browser-session-cookie" as const,
+        sessionId: AuthSessionId.make("reviewer"),
+        scopes: [AuthOrchestrationOperateScope] as const,
+      };
+      const peer = {
+        ...user,
+        subject: "mcp-client",
+        sessionId: AuthSessionId.make("laptop"),
+        method: "bearer-access-token" as const,
+      };
+      const createSession = (principal: typeof user | typeof peer) =>
+        sessions.create({
+          ...principal,
+          issuedAt: now,
+          expiresAt: DateTime.add(now, { hours: 1 }),
+          client: {
+            deviceType: "unknown",
+            label: null,
+            browser: null,
+            os: null,
+            ipAddress: null,
+            userAgent: null,
+          },
+        });
+      for (const principal of [user, peer]) yield* createSession(principal);
+      const propose = (threadId: ThreadId, scope = laptop) =>
+        call(scope, "t3_request_settlement", { threadId }).pipe(
+          Effect.map((result) => {
+            assert.equal(result.isError, false, JSON.stringify(result.content));
+            return (result.structuredContent as { requestId: string }).requestId;
+          }),
+        );
+      const refused = (threadId: ThreadId, scope: McpInvocationContext.McpInvocationScope) =>
+        call(scope, "t3_request_settlement", { threadId }).pipe(Effect.map(failureCode));
+      const target = (name: string) => launch(claudeCode, name, { runtimeMode: "auto" });
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const working = yield* launch(laptop, "Linked agent requesting settlement");
+      const startRun = (threadId: ThreadId, name: string) =>
+        threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`start:${name}`),
+          threadId,
+          messageId: MessageId.make(`message:${name}`),
+          text: "Request settlement.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+      yield* startRun(working, "review-caller-1");
+      const agent = {
+        ...laptop,
+        client: undefined,
+        requestNamespace: "thread:review-caller",
+        thread: { threadId: working, providerSessionId: "session", providerInstanceId: instanceId },
+      };
+      const approved = yield* target("approve");
+      const requestId = yield* propose(approved, agent);
+      assert.equal(yield* propose(approved, agent), requestId);
+      const [proposal] = yield* requests.list(user);
+      assert.equal(proposal?.threadId, approved);
+      assert.equal(proposal?.linkSessionId, peer.sessionId);
+      assert.equal(proposal?.callerThreadId, working);
+      assert.isTrue(yield* Effect.isFailure(requests.list(peer)));
+      assert.isNull((yield* projections.getThreadShell(approved))?.settledAt);
+      // The agent ends its turn after asking; the user answers later, and that must still work.
+      const askingRun = (yield* projections.getThreadShell(working))?.activeRunId;
+      assert.isNotNull(askingRun);
+      yield* threads.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("stop:review-caller"),
+        threadId: working,
+        runId: askingRun!,
+      });
+      assert.isNull((yield* projections.getThreadShell(working))?.activeRunId);
+      // The reviewer opening the chat to check it must not make the request stale.
+      yield* threads.dispatch({
+        type: "thread.visit",
+        commandId: CommandId.make("visit:review-target"),
+        threadId: approved,
+        visitedAt: DateTime.formatIso(yield* DateTime.now),
+        opened: true,
+      });
+      const review = { requestId, decision: "approve" as const };
+      assert.isTrue(yield* Effect.isFailure(requests.decide(peer, review)));
+      assert.isTrue(yield* Effect.isFailure(requests.decide({ ...user, scopes: [] }, review)));
+      const other = yield* target("deny");
+      // Two clicks race; the request settles exactly once.
+      const outcomes = yield* Effect.forEach(
+        [review, review],
+        (decision) => Effect.isSuccess(requests.decide(user, decision)),
+        { concurrency: "unbounded" },
+      );
+      assert.equal(outcomes.filter(Boolean).length, 1);
+      assert.isNotNull((yield* projections.getThreadShell(approved))?.settledAt);
+      // A later run of the same chat sees the answer.
+      yield* startRun(working, "review-caller-2");
+      assert.deepEqual(
+        (yield* call(agent, "t3_request_settlement", { threadId: approved })).structuredContent,
+        { requestId, status: "approved" },
+      );
+      assert.isNull((yield* projections.getThreadShell(other))?.settledAt);
+      const denied = yield* propose(other);
+      yield* requests.decide(user, { requestId: denied, decision: "deny" });
+      assert.equal(yield* propose(other), denied);
+      assert.isNull((yield* projections.getThreadShell(other))?.settledAt);
+      assert.isTrue(
+        yield* Effect.isFailure(requests.decide(user, { ...review, requestId: denied })),
+      );
+      const changed = yield* target("stale");
+      const stale = yield* propose(changed);
+      yield* call(claudeCode, "t3_thread_update", {
+        threadId: changed,
+        action: "rename",
+        title: "Changed target",
+      });
+      assert.isTrue(
+        yield* Effect.isFailure(requests.decide(user, { ...review, requestId: stale })),
+      );
+      assert.isNull((yield* projections.getThreadShell(changed))?.settledAt);
+      // A stale request can be asked again.
+      const retried = yield* propose(changed);
+      assert.notEqual(retried, stale);
+      yield* requests.decide(user, { requestId: retried, decision: "deny" });
+      // New activity on the target after the request also makes it stale.
+      const busy = yield* target("busy");
+      const beforeMessage = yield* propose(busy);
+      yield* startRun(busy, "review-target");
+      assert.isTrue(
+        yield* Effect.isFailure(requests.decide(user, { ...review, requestId: beforeMessage })),
+      );
+      assert.isNull((yield* projections.getThreadShell(busy))?.settledAt);
+      // Only a writable, fenced, enabled link may ask, and only about an idle chat outside it
+      // and within its limits.
+      const idle = yield* target("refused");
+      assert.equal(yield* refused(idle, claudeCode), "capability_denied");
+      assert.equal(yield* refused(idle, trusted), "capability_denied");
+      assert.equal(yield* refused(idle, viewer), "capability_denied");
+      const own = yield* launch(laptop, "The laptop's own");
+      assert.equal(yield* refused(own, laptop), "capability_denied");
+      const beyond = yield* launch(claudeCode, "Beyond the link", { runtimeMode: "full-access" });
+      assert.equal(yield* refused(beyond, laptop), "runtime_mode_escalation_denied");
+      linksEnabled = false;
+      assert.equal(yield* refused(idle, laptop), "capability_denied");
+      linksEnabled = true;
+      // A reviewer whose session was revoked cannot answer.
+      const lateReview = yield* propose(idle);
+      const revokedReviewer = { ...user, sessionId: AuthSessionId.make("reviewer-revoked") };
+      yield* createSession(revokedReviewer);
+      yield* sessions.revoke({
+        sessionId: revokedReviewer.sessionId,
+        revokedAt: yield* DateTime.now,
+      });
+      assert.isTrue(
+        yield* Effect.isFailure(
+          requests.decide(revokedReviewer, { ...review, requestId: lateReview }),
+        ),
+      );
+      assert.isNull((yield* projections.getThreadShell(idle))?.settledAt);
+      yield* requests.decide(user, { requestId: lateReview, decision: "deny" });
+      const changedAccess = yield* target("changed caller access");
+      const beforeModeChange = yield* propose(changedAccess, agent);
+      yield* threads.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("narrow:review-caller"),
+        threadId: working,
+        runtimeMode: "approval-required",
+      });
+      assert.isTrue(
+        yield* Effect.isFailure(requests.decide(user, { ...review, requestId: beforeModeChange })),
+      );
+      assert.isNull((yield* projections.getThreadShell(changedAccess))?.settledAt);
+      // Asking again under other modes replaces the waiting request instead of adding one.
+      const narrowTarget = yield* launch(claudeCode, "modes changed", {
+        runtimeMode: "approval-required",
+      });
+      const underNarrow = yield* propose(narrowTarget, agent);
+      yield* threads.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("widen:review-caller"),
+        threadId: working,
+        runtimeMode: "auto-accept-edits",
+      });
+      assert.notEqual(yield* propose(narrowTarget, agent), underNarrow);
+      assert.lengthOf(
+        (yield* requests.list(user)).filter((request) => request.threadId === narrowTarget),
+        1,
+      );
+      const expired = yield* propose(yield* target("expired"));
+      yield* TestClock.adjust("10 minutes");
+      assert.isTrue(
+        yield* Effect.isFailure(requests.decide(user, { ...review, requestId: expired })),
+      );
+      const revoked = yield* propose(yield* target("revoked"));
+      yield* sessions.revoke({ sessionId: peer.sessionId, revokedAt: yield* DateTime.now });
+      // A request whose link is gone is not shown to the reviewer.
+      assert.isEmpty(yield* requests.list(user));
+      assert.isTrue(
+        yield* Effect.isFailure(requests.decide(user, { ...review, requestId: revoked })),
+      );
     }),
   );
 

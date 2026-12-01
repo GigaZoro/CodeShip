@@ -71,6 +71,7 @@ import {
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
   OrchestrationV2LaunchedFrom,
+  SpawnScopeKey,
   ThreadSettledReason,
   OrchestrationV2RunStatus,
   OrchestrationV2TaskCommand,
@@ -356,6 +357,10 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     description: "Mode 'wait' only. At most 45 s. A timeout does not cancel the child.",
   }),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  scopeKey: Schema.optional(SpawnScopeKey).annotate({
+    description:
+      "Names the work, such as a work item id. While a task you started with this key is still running, you get that task back instead of a new one; once it ends, the key starts a new task.",
+  }),
   runtimeMode: Schema.optional(
     OrchestratorMcpRuntimeMode.annotate({
       description:
@@ -457,6 +462,9 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
     description: "True only on the timed-out wait call. The child keeps running.",
   }),
   next: Schema.optional(OrchestratorMcpRunningTaskNext),
+  existingForScopeKey: Schema.optional(Schema.Literal(true)).annotate({
+    description: "This task was already running for your `scopeKey`; `task` was not sent to it.",
+  }),
   /** A review task's round in its parent thread, such as "Review round 2 of 3 in this chat." */
   reviewRound: Schema.optional(Schema.String),
   /** Assignment isolation only: each run's verified session and every read the broker served. */

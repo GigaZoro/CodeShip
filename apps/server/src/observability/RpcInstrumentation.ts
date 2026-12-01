@@ -109,6 +109,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.peerLinksPairClient]: "peerLinks",
   [WS_METHODS.peerLinksPairLink]: "peerLinks",
   [WS_METHODS.serverGetSettings]: "server",
+  [WS_METHODS.listSettlementRequests]: "peerLinks",
+  [WS_METHODS.decideSettlementRequest]: "peerLinks",
   [WS_METHODS.serverUpdateSettings]: "server",
   [WS_METHODS.serverShareSettings]: "server",
   [WS_METHODS.serverUpdateProjectScripts]: "server",

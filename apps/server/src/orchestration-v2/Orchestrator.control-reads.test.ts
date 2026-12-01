@@ -1346,6 +1346,7 @@ it.effect(
         worktreePath: "/repo-worktree",
         tags: ["Brainstorm", "billing"],
         repoCapBypass: "user_requested",
+        scopeKey: "AB#8019",
         createdBy: "user",
         creationSource: "web",
       });
@@ -1406,9 +1407,10 @@ it.effect(
       assert.equal(child.thread.branch, parent.thread.branch);
       assert.equal(child.thread.worktreePath, parent.thread.worktreePath);
       assert.equal(child.thread.lineage.parentThreadId, parentThreadId);
-      // A slot-holding child must not pass as passive, or claim the bypass its parent was given.
+      // A slot-holding child must not pass as passive, or claim the bypass or work its parent was given.
       assert.deepEqual(child.thread.tags, ["billing"]);
       assert.isUndefined(child.thread.repoCapBypass);
+      assert.isUndefined(child.thread.scopeKey);
 
       const childPullRequest = {
         ...parentPullRequest,
@@ -3371,6 +3373,87 @@ it.effect("thread.auto-settle of an agent-started chat rechecks its clean finish
     });
     assert.equal((yield* projections.getThread(launcherThreadId)).settledReason, "agent");
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "thread.auto-settle leaving shared worktree work rejects once no other live chat is there",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const createdAt = yield* DateTime.now;
+      const worktreePath = "/worktrees/shared-settle";
+      const threadIds = ["first", "second", "third"].map((name) =>
+        ThreadId.make(`thread:shared-worktree:${name}`),
+      );
+      for (const threadId of threadIds) {
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`event:shared-worktree-create:${threadId}`),
+              type: "thread.created",
+              threadId,
+              occurredAt: createdAt,
+              payload: {
+                createdBy: "user",
+                creationSource: "web",
+                id: threadId,
+                projectId: ProjectId.make("project:shared-worktree"),
+                title: threadId,
+                providerInstanceId: instanceId,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: "feature/shared",
+                worktreePath,
+                activeProviderThreadId: null,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: threadId,
+                },
+                forkedFrom: null,
+                createdAt,
+                updatedAt: createdAt,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+            },
+          ],
+        });
+      }
+      const [first, second, third] = threadIds as [ThreadId, ThreadId, ThreadId];
+      const settle = (threadId: ThreadId) =>
+        Effect.gen(function* () {
+          const snapshotAt = (yield* projections.getThread(threadId)).updatedAt;
+          return yield* orchestrator.dispatch({
+            type: "thread.auto-settle",
+            commandId: CommandId.make(`shared-worktree-settle:${threadId}`),
+            threadId,
+            snapshotAt,
+            settledAt: createdAt,
+            settledReason: "inactivity",
+            sharedWorktree: { worktreePath, requiresPersonWritten: false },
+          });
+        });
+
+      yield* settle(first);
+      assert.equal((yield* projections.getThread(first)).settledOverride, "settled");
+
+      // The other chat the decision counted on settles before the commit.
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("shared-worktree-settle:manual"),
+        threadId: third,
+      });
+      const rejected = yield* settle(second).pipe(Effect.flip);
+      assert.instanceOf(rejected, Orchestrator.OrchestratorDispatchError);
+      assert.isNull((yield* projections.getThread(second)).settledOverride);
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("thread.create keeps launchedFrom only for an agent's own launch", () =>

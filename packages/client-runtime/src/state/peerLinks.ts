@@ -98,7 +98,18 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       (refresh) => refresh(stream),
     ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-data:peer-links:thread-view:${key}`));
   });
+  const settlements = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:peer-links:settlements",
+    tag: WS_METHODS.listSettlementRequests,
+  });
   return {
+    settlements,
+    decideSettlement: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:peer-links:decide-settlement",
+      tag: WS_METHODS.decideSettlementRequest,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => registry.refresh(settlements({ environmentId, input: {} }))),
+    }),
     list,
     names,
     /**

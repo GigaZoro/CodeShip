@@ -115,6 +115,7 @@ import * as PeerLinkBack from "./peer/PeerLinkBack.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerClientPairingHttp from "./peer/http.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+import * as SettlementRequests from "./peer/SettlementRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as SharedTaskPeerCheck from "./scheduledTasks/SharedTaskPeerCheck.ts";
 import * as SharedTaskPull from "./scheduledTasks/SharedTaskPull.ts";
@@ -1167,12 +1168,12 @@ const layerMakeRoutes = Layer.mergeAll(
     ),
     // delegate_task to a linked environment, from /mcp and the follower above.
     Layer.provide(RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
-    // t3_command_run, from /mcp and the watcher above.
+    // t3_command_run and a command's task_cancel, from /mcp and the watcher above.
     Layer.provide(CommandRunner.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
     // Agents see which accounts a usage limit stopped, and launches onto one fail before they start.
     Layer.provide(layerAccountRouting),
-    // Links agents ask for: shown in a thread from /mcp, answered over WebSocket.
-    Layer.provide(PeerLinkRequests.layer),
+    // Links and settlement requests agents ask for: shown in a thread from /mcp, answered over WebSocket.
+    Layer.provide(Layer.merge(PeerLinkRequests.layer, SettlementRequests.layer)),
     // Linking both ways: asked over WebSocket, and answered when a linked machine asks this one over /mcp.
     Layer.provide(PeerLinkBack.layer),
     // The settings shared with the user's other machines: saved over WebSocket, served to links by /mcp.

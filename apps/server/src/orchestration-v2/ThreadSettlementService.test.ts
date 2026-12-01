@@ -26,6 +26,7 @@ import type {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
+import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { PullRequestSummary } from "@t3tools/contracts/pullRequest";
 import {
@@ -815,6 +816,7 @@ interface HarnessOptions {
   readonly pullRequestSummary?: PullRequestService.PullRequestService["Service"]["summary"];
   readonly existingWorktreePaths?: ReadonlyArray<string>;
   readonly unmergedWork?: VcsUnmergedWorkResult;
+  readonly beforeUnmergedWork?: () => Effect.Effect<void>;
   readonly hasPrimaryRemote?: boolean;
   readonly unreadablePaths?: ReadonlyArray<string>;
   /** Threads only agents or scheduled tasks wrote in; the user wrote in every other thread. */
@@ -978,6 +980,30 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
           ),
         ),
       getScheduledFollowUpThreadIds: () => Ref.get(scheduledFollowUpThreadIds),
+      hasOtherLiveWorktreeOwner: ({ threadId, worktreePath, requiresPersonWritten }) =>
+        Effect.gen(function* () {
+          const autoSettled = new Set(
+            (yield* Ref.get(commands)).map((command) => command.threadId),
+          );
+          const byId = new Map<string, OrchestrationV2AppThread | SettlementShell>();
+          for (const thread of (yield* Ref.get(snapshots)).threads) byId.set(thread.id, thread);
+          for (const thread of options.currentThreads ?? []) byId.set(thread.id, thread);
+          const shared = [...byId.values()].some(
+            (thread) =>
+              thread.id !== threadId &&
+              thread.worktreePath === worktreePath &&
+              thread.archivedAt === null &&
+              thread.settledOverride !== "settled" &&
+              !autoSettled.has(thread.id) &&
+              (requiresPersonWritten !== true ||
+                ("hasPersonWrittenMessage" in thread && thread.hasPersonWrittenMessage)) &&
+              (isListedThreadLineage(thread.lineage) ||
+                byId.get(thread.lineage.parentThreadId ?? "")?.worktreePath !== worktreePath),
+          );
+          // The yield stands in for the read's I/O, which lets another decision run meanwhile.
+          yield* Effect.yieldNow;
+          return shared;
+        }),
       getThread: (threadId) => {
         if (options.projections) return options.projections.getThread(threadId);
         const thread = options.currentThreads?.find((candidate) => candidate.id === threadId);
@@ -1008,8 +1034,10 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     }),
     Layer.mock(GitWorkflowService.GitWorkflowService)({
       unmergedWork: () =>
-        Effect.succeed(
-          options.unmergedWork ?? { refName: null, changedFileCount: 0, unmergedCommitCount: 0 },
+        (options.beforeUnmergedWork?.() ?? Effect.void).pipe(
+          Effect.as(
+            options.unmergedWork ?? { refName: null, changedFileCount: 0, unmergedCommitCount: 0 },
+          ),
         ),
       countUnmergedCommits: ({ baseRef }) =>
         baseRef === UNFETCHED_HEAD
@@ -2645,13 +2673,22 @@ describe("ThreadSettlementServiceV2 worker", () => {
     ),
   );
 
-  it.effect("checks a worktree shared by two threads for unmerged work only once", () =>
+  it.effect("settles one of two chats sharing a dirty worktree and checks it with the other", () =>
     Effect.scoped(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(NOW));
-        const threads = ["shared-a", "shared-b"].map((id) =>
-          makeThread(id, { branch: "feature", worktreePath: "/worktrees/feature" }),
-        );
+        const launcher = makeThread("shared-a", {
+          branch: "feature",
+          worktreePath: "/worktrees/feature",
+        });
+        const threads = [
+          launcher,
+          makeThread("shared-b", {
+            branch: "feature",
+            worktreePath: "/worktrees/feature",
+            launchedFrom: { threadId: launcher.id },
+          }),
+        ];
         const lookups: Array<Parameters<GitManager.GitManager["Service"]["branchPullRequest"]>[1]> =
           [];
         const fixture = yield* makeHarness({
@@ -2674,8 +2711,9 @@ describe("ThreadSettlementServiceV2 worker", () => {
         yield* Effect.gen(function* () {
           const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
           yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          // Whichever decides first leaves the worktree to the other, which stays for its work.
           expect(lookups).toEqual([{ freshGitState: true }]);
-          assert.deepStrictEqual(yield* Ref.get(fixture.commands), []);
+          expect(yield* Ref.get(fixture.commands)).toHaveLength(1);
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),
@@ -2687,7 +2725,6 @@ describe("ThreadSettlementServiceV2 worker", () => {
       Effect.scoped(
         Effect.gen(function* () {
           yield* TestClock.setTime(Date.parse(NOW));
-          // The scheduled run sorts first, so its check runs before the user's thread every sweep.
           const scheduled = makeThread("shared-scheduled", {
             branch: "feature",
             worktreePath: "/worktrees/feature",
@@ -2699,7 +2736,8 @@ describe("ThreadSettlementServiceV2 worker", () => {
             worktreePath: "/worktrees/feature",
           });
           const fixture = yield* makeHarness({
-            snapshot: makeSnapshot([scheduled, written]),
+            // The user's thread decides first, while the scheduled run is still live beside it.
+            snapshot: makeSnapshot([written, scheduled]),
             settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
             existingWorktreePaths: ["/worktrees/feature"],
             unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
@@ -2725,10 +2763,85 @@ describe("ThreadSettlementServiceV2 worker", () => {
               (input) => input.threadId,
             );
             expect(new Set(openedFor)).toEqual(new Set([written.id]));
-            assert.deepStrictEqual(yield* Ref.get(fixture.commands), []);
+            // The scheduled run settles first and leaves its worktree to the user's thread.
+            expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual([
+              scheduled.id,
+            ]);
           }).pipe(Effect.provide(fixture.layer));
         }),
       ),
+  );
+
+  it.effect(
+    "a chat a person wrote in leaves its pull request to another one still live there",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const first = makeThread("shared-first", {
+            branch: "feature",
+            worktreePath: "/worktrees/feature",
+          });
+          const second = makeThread("shared-second", {
+            branch: "feature",
+            worktreePath: "/worktrees/feature",
+          });
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([first, second]),
+            settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+            existingWorktreePaths: ["/worktrees/feature"],
+            unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
+          });
+
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            // The first settles while the second is live; the second, now last, opens the one PR.
+            expect((yield* Ref.get(fixture.stackedActions)).map((input) => input.threadId)).toEqual(
+              [second.id],
+            );
+            expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual([
+              first.id,
+            ]);
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+      ),
+  );
+
+  it.effect("a chat keeps a shared worktree when another one defers to it during its check", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const checking = makeThread("shared-checking", {
+          branch: "feature",
+          worktreePath: "/worktrees/feature",
+        });
+        const deferring = makeThread("shared-deferring", {
+          branch: "feature",
+          worktreePath: "/worktrees/feature",
+          hasPersonWrittenMessage: false,
+        });
+        const deferred = yield* Deferred.make<void>();
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([checking, deferring]),
+          settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+          existingWorktreePaths: ["/worktrees/feature"],
+          // The check reads a clean worktree, but only after the other chat has deferred to it.
+          beforeUnmergedWork: () => Deferred.await(deferred),
+          onDispatch: (command) =>
+            command.threadId === deferring.id ? Deferred.succeed(deferred, undefined) : Effect.void,
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          // The deferring chat may have left work after the check looked, so the checker stays.
+          expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual([
+            deferring.id,
+          ]);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
   );
 
   it.effect("checks a thread nobody wrote in again as soon as the settings change", () =>
@@ -3620,6 +3733,37 @@ describe("ThreadSettlementServiceV2 terminals", () => {
         ),
       );
     }),
+  );
+
+  it.effect("leaves the settle script to the last live chat in a shared worktree", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const launcher = appThread("launcher-thread", "settled", "/worktrees/shared");
+        const launched: OrchestrationV2AppThread = {
+          ...appThread("launched-thread", "active", "/worktrees/shared"),
+          launchedFrom: { threadId: launcher.id },
+        };
+        const marker = appThread("marker-thread", "settled", "/worktrees/marker");
+        const currentThreads = [launcher, launched, marker];
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([]),
+          currentThreads,
+          existingWorktreePaths: ["/worktrees/shared", "/worktrees/marker"],
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          yield* fixture.publishEvent(settledEvent(launcher));
+          yield* fixture.publishEvent(settledEvent(marker));
+          assert.strictEqual((yield* Queue.take(fixture.scriptRuns)).threadId, marker.id);
+          const settledLaunched = appThread("launched-thread", "settled", "/worktrees/shared");
+          currentThreads[1] = settledLaunched;
+          yield* fixture.publishEvent(settledEvent(settledLaunched));
+          assert.strictEqual((yield* Queue.take(fixture.scriptRuns)).threadId, launched.id);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
   );
 
   it.effect.each(["re-engaged", "deleted"] as const)(

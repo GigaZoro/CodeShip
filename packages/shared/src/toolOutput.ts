@@ -353,6 +353,21 @@ export function commandIndicatesFailure(command: {
   );
 }
 
+/** Lines of command output, not counting a trailing line break; 0 for blank output. */
+export function countOutputLines(text: string): number {
+  const end = text.trimEnd().length;
+  if (end === 0) return 0;
+  let lines = 1;
+  for (
+    let index = text.indexOf("\n");
+    index !== -1 && index < end;
+    index = text.indexOf("\n", index + 1)
+  ) {
+    lines += 1;
+  }
+  return lines;
+}
+
 export interface ToolOutputImage {
   readonly mimeType: string;
   readonly data?: string;

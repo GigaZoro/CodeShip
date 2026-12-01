@@ -104,8 +104,14 @@ provider-native subagent runs on its parent's run, so no settle takes it while t
 settle on its result rejects once the task has changed, and the ingestor reopens it when the
 provider resumes it. A
 child working in its parent's worktree leaves that worktree's unmerged work and settle action to the
-parent, as storage cleanup does. Merge notifications invalidate cached PR state
-and trigger a check. A merge outside T3, such as an agent running `gh pr merge`, sends no
+parent, as storage cleanup does. Listed chats sharing a worktree, such as a chat and one it launched,
+leave both to whichever of them is still live: a settle skips the unmerged-work check and the settle
+action while another unsettled, unarchived chat uses that worktree. A chat that would open its own
+pull request defers only to one a person wrote in, which can open it too. Deferrals on one worktree
+run one at a time and the commit rechecks the other chat, so two chats cannot each count on the
+other and settle together. The git checks and pull request creation run outside that lock, so a
+chat another one deferred to during its check stays live until a later sweep checks again. Merge
+notifications invalidate cached PR state and trigger a check. A merge outside T3, such as an agent running `gh pr merge`, sends no
 notification, so the [PR sync reactor](../../apps/server/src/orchestration-v2/PullRequestSyncReactor.ts)
 re-reads a thread's open links when a run that ran a merge or close command ends. Each forge's
 definition names its CLI's commands in `changeRequestCloseCommand`. The guarded

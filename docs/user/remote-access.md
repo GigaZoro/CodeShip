@@ -689,6 +689,8 @@ service on the same machine this way, including its T3 Connect link.
 A session with an open connection stays listed after its access credential
 expires.
 
+A linked agent can use `t3_request_settlement` to propose settling an idle chat outside its link. On the destination, open **Machines & access** (on mobile, **Connections**) and refresh **Settlement requests** for that environment. Check the caller, chat title, destination and exact arguments, then choose **Approve once** or **Deny**. Approval runs that settlement under your existing thread permissions. The request expires after ten minutes or a server restart. The asking agent does not need to keep running, but a change to the target chat, or to the asking chat's link, provider or modes, invalidates the request sooner.
+
 To choose a token's permissions, pass `--scope` once for each scope you want:
 
 ```sh

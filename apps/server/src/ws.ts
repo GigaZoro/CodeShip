@@ -117,6 +117,7 @@ import * as PeerLinkBack from "./peer/PeerLinkBack.ts";
 
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+import * as SettlementRequests from "./peer/SettlementRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 
@@ -1682,6 +1683,7 @@ export const layerWsRpc = (
       const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
       const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
       const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
+      const settlements = yield* SettlementRequests.SettlementRequests;
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
       const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
@@ -3042,6 +3044,8 @@ export const layerWsRpc = (
           peerLinks.list.pipe(Effect.map((links) => ({ links }))),
         [WS_METHODS.peerLinksNames]: (_input) =>
           peerLinks.names.pipe(Effect.map((links) => ({ links }))),
+        [WS_METHODS.listSettlementRequests]: () => settlements.list(currentSession),
+        [WS_METHODS.decideSettlementRequest]: (input) => settlements.decide(currentSession, input),
         [WS_METHODS.peerLinksLink]: (input) =>
           peerLinkBack.link(input, { scopes: currentSession.scopes }),
         [WS_METHODS.peerLinksUnlink]: ({ environmentId }) => peerLinks.unlink(environmentId),
@@ -4059,6 +4063,7 @@ export const layer = Layer.unwrap(
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkBack = yield* PeerLinkBack.PeerLinkBack;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
+    const settlements = yield* SettlementRequests.SettlementRequests;
     const sharedSettings = yield* SharedSettings.SharedSettings;
     const linkedScheduledTasks = yield* LinkedScheduledTasks.LinkedScheduledTasks;
     const scheduledTaskStats = yield* ScheduledTaskStats.ScheduledTaskStats;
@@ -4177,6 +4182,7 @@ export const layer = Layer.unwrap(
                 Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
                 Layer.provide(Layer.succeed(PeerLinkBack.PeerLinkBack, peerLinkBack)),
                 Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
+                Layer.provide(Layer.succeed(SettlementRequests.SettlementRequests, settlements)),
                 Layer.provide(Layer.succeed(SharedSettings.SharedSettings, sharedSettings)),
                 // Server-lifetime: its background refresh and stored lists serve every client.
                 Layer.provide(

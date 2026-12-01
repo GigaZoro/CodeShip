@@ -5297,6 +5297,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {}
         : { launchedFrom: command.launchedFrom }),
       ...(command.repoCapBypass === undefined ? {} : { repoCapBypass: command.repoCapBypass }),
+      ...(command.scopeKey === undefined ? {} : { scopeKey: command.scopeKey }),
       lineage: {
         parentThreadId: null,
         relationshipToParent: null,
@@ -12071,6 +12072,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         modelSelection: command.modelSelection,
         ...(command.degradedReason === undefined ? {} : { degradedReason: command.degradedReason }),
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
+        ...(command.scopeKey === undefined ? {} : { scopeKey: command.scopeKey }),
         ...(review === undefined ? {} : { review }),
         status: "running",
         result: null,
@@ -12584,6 +12586,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // The child's thread is on the other machine, so its effort and options are kept here.
         modelSelection: command.modelSelection,
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
+        ...(command.scopeKey === undefined ? {} : { scopeKey: command.scopeKey }),
         ...(review === undefined ? {} : { review }),
         status: "running",
         result: null,
@@ -19733,6 +19736,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadShell(threadId)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
+      if (
+        limit.validateSettlement !== undefined &&
+        (command.type !== "thread.settle" ||
+          shell === null ||
+          !(yield* limit.validateSettlement(shell)))
+      ) {
+        return yield* new OrchestratorCommandRejectedError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The settlement proposal expired or its target or access changed.",
+        });
+      }
     }
 
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
@@ -19945,6 +19960,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     ...(command.settledReason === "agent_started_complete"
                       ? { agentStarted: true as const }
                       : {}),
+                    ...(command.sharedWorktree === undefined
+                      ? {}
+                      : { sharedWorktree: command.sharedWorktree }),
                   },
                 }
               : {}),

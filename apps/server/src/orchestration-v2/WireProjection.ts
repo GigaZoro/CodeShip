@@ -20,6 +20,7 @@ import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp"
 import {
   commandIndicatesFailure,
   compactDynamicToolOutput,
+  countOutputLines,
   omitToolOutputImageData,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
@@ -171,7 +172,9 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
       return {
         ...projected,
         ...(failed ? { outputIndicatesFailure: true } : {}),
-        ...(output?.trim() ? { outputOmitted: true } : {}),
+        ...(output?.trim()
+          ? { outputOmitted: true, outputLineCount: countOutputLines(output) }
+          : {}),
       };
     }
     case "file_change": {

@@ -20,6 +20,24 @@ const {
   resolveGitHubToken,
   windowsCheckPassed,
 } = require("./windows-check.cjs");
+const {
+  ACTIVE_TOKEN_ENV,
+  OBJECT_ID,
+  TURN_MAX_MS,
+  dirtyMarkerHost,
+  formatWorktreeLockError,
+  inspectWorktreeLock,
+  processHost,
+  readEnvCaseInsensitive,
+  readProcessStarted,
+  removeWorktreeLockIfTokenMatches,
+  serializeLock,
+  worktreeLockCheckPath,
+  worktreeLockPath,
+} = require("./worktree-lock.cjs");
+
+// Read as this process loads, beside the require above: the landing's rebase rewrites the file on disk.
+const WORKTREE_LOCK_CHECK_SOURCE = fs.readFileSync(require.resolve("./worktree-lock.cjs"), "utf8");
 
 const LEASE_REF = "refs/heads/landing-lease/main";
 const CANDIDATE_REF = "refs/heads/landing-lease/candidate";
@@ -48,18 +66,9 @@ const PROBE_OUTPUT_MAX_BYTES = 1024 * 1024;
 const TEST_STEP_MAX_ENV = "CHECK_CHANGED_TEST_STEP_MAX";
 const CHECK_TIMEOUT_ENV = "CHECK_CHANGED_TIMEOUT";
 const CHECK_METRICS_FILE_ENV = "CHECK_CHANGED_METRICS_FILE";
-const WORKTREE_LOCK_FILE = "t3-landing-active.json";
 const WORKTREE_LOCK_ACQUIRE_ATTEMPTS = 5;
-const ACTIVE_TOKEN_ENV = "T3_LANDING_ACTIVE_TOKEN";
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
-const ZERO_OID_RE = /^0{40}(?:0{24})?$/;
-// A check:changed run took 2 hours on a busy day. A turn ends this long after its take, on the wall clock, a holder's
-// sleep included: other machines wait on it.
-const TURN_MAX_MS = 3 * 60 * 60 * 1000;
 const PRE_TURN_TEST_STEP_MAX_SECONDS = Math.floor(TURN_MAX_MS / 1000);
-// Age ceiling after which an uncleaned worktree lock is treated as stale even if PID/boot checks cannot prove it dead.
-const WORKTREE_LOCK_MAX_AGE_MS = TURN_MAX_MS * 2;
 // The holder renews its lease three times per lease, so a holder that dies frees main within LEASE_TTL_MS, and a
 // renewal origin did not answer is tried again before the lease runs out.
 const LEASE_TTL_MS = 10 * 60 * 1000;
@@ -338,27 +347,6 @@ function holderDir(cwd) {
 
 function holderFile(cwd, turn) {
   return path.join(holderDir(cwd), turn);
-}
-
-const BOOT_ID = "/proc/sys/kernel/random/boot_id";
-const BOOT_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-/** What /proc gives where it is missing or locked down: nothing to prove a process gone by, so leases only lapse. */
-const NO_PROC = new Set(["ENOENT", "EACCES", "EPERM"]);
-
-/**
- * This hostname, kernel boot and PID namespace, or null when /proc cannot tell the last two, including a boot id that
- * is not one. A process id recorded under another one says nothing about this one: two machines can share a hostname,
- * a clone and a namespace's inode number.
- */
-function processHost() {
-  try {
-    const boot = fs.readFileSync(BOOT_ID, "utf8").trim();
-    if (!BOOT_UUID.test(boot)) return null;
-    return `${os.hostname()} ${boot} ${fs.readlinkSync("/proc/self/ns/pid")}`;
-  } catch (error) {
-    if (NO_PROC.has(error?.code)) return null;
-    throw error;
-  }
 }
 
 /** `pushing`: the lander's push to main may be in flight, and a git push goes on after its lander dies. */
@@ -1267,16 +1255,6 @@ function checkBudgetSeconds(leftMs, elapsedMs) {
   return Math.max(1, Math.floor((leftMs - LEASE_RESERVE_MS - elapsedMs) / 1000));
 }
 
-function readEnvCaseInsensitive(env, name) {
-  if (!env) return undefined;
-  if (Object.hasOwn(env, name)) return env[name];
-  const upper = name.toUpperCase();
-  for (const [key, value] of Object.entries(env)) {
-    if (key.toUpperCase() === upper) return value;
-  }
-  return undefined;
-}
-
 function parsePositiveIntEnv(env, name) {
   const raw = readEnvCaseInsensitive(env, name);
   if (typeof raw !== "string" && typeof raw !== "number") return null;
@@ -1648,13 +1626,18 @@ async function rebaseOnto(
   const tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
   const state = { ids: new Map(), final: new Map(), tests: new Map() };
   const moves = [];
+  // The rebase rewrites the hooks too, so a conflict in one would leave git unable to run it, even to abort.
+  // The lander holds the worktree's lock, which is all they check.
+  const noHooks = ["core.hooksPath", "/dev/null"];
+  const abort = () =>
+    gitAsync(cwd, ["rebase", "--abort"], { config: [noHooks], allowFailure: true, trackChild });
   let args = ["rebase", base];
   for (;;) {
     try {
       // Main gains tool text while a lander waits; the driver merges it, whatever git config says.
       await gitAsync(cwd, args, {
         // Without autostash the rebase refuses a dirty worktree, so undoing it below cannot lose an edit.
-        config: [...BUDGET_MERGE_CONFIG, ["rebase.autoStash", "false"]],
+        config: [...BUDGET_MERGE_CONFIG, ["rebase.autoStash", "false"], noHooks],
         env: { GIT_EDITOR: "true" },
         signal,
         trackChild,
@@ -1666,7 +1649,7 @@ async function rebaseOnto(
       try {
         if (!signal?.aborted) moved = renumberMigrations(cwd, state);
       } catch (renumberError) {
-        await gitAsync(cwd, ["rebase", "--abort"], { allowFailure: true, trackChild });
+        await abort();
         throw renumberError;
       }
       if (moved) {
@@ -1675,7 +1658,7 @@ async function rebaseOnto(
         continue;
       }
       if (!signal?.aborted) error.landingStatus = "conflict";
-      await gitAsync(cwd, ["rebase", "--abort"], { allowFailure: true, trackChild });
+      await abort();
       throw error;
     }
   }
@@ -2071,72 +2054,6 @@ function ownPgid() {
   });
   const pgid = Number(listing.stdout?.trim());
   return listing.status === 0 && Number.isInteger(pgid) && pgid > 0 ? pgid : null;
-}
-
-/**
- * Boot-scoped host identity for dirty checkout markers, or null when the OS cannot provide one.
- * Never falls back to bare hostname so a reboot or another host never passes as this boot.
- */
-function dirtyMarkerHost({
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests pass platform.
-  platform = process.platform,
-  hostname = os.hostname,
-  readLinuxHost = processHost,
-  spawn = spawnSync,
-} = {}) {
-  if (platform === "linux") return readLinuxHost();
-  if (platform === "darwin") {
-    const result = spawn("sysctl", ["-n", "kern.boottime"], {
-      encoding: "utf8",
-      timeout: 5000,
-      windowsHide: true,
-    });
-    if (result.error || result.status !== 0) return null;
-    const match = /\bsec\s*=\s*(\d+)/.exec(result.stdout ?? "");
-    return match ? `darwin:${hostname()}:${match[1]}` : null;
-  }
-  return null;
-}
-
-/** OS-level start-time token for `pid` (Linux /proc/<pid>/stat field 22; macOS ps lstart in UTC), or null. */
-function readProcessStarted(
-  pid,
-  {
-    // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests pass platform.
-    platform = process.platform,
-    readFileSync = fs.readFileSync,
-    spawn = spawnSync,
-  } = {},
-) {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
-  if (platform === "linux") {
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-      const close = stat.lastIndexOf(")");
-      if (close < 0) return null;
-      const fields = stat
-        .slice(close + 1)
-        .trim()
-        .split(/\s+/);
-      const started = fields[19];
-      return started && /^\d+$/.test(started) ? started : null;
-    } catch (error) {
-      if (NO_PROC.has(error?.code) || error?.code === "ESRCH") return null;
-      throw error;
-    }
-  }
-  if (platform === "darwin") {
-    const result = spawn("ps", ["-p", String(pid), "-o", "lstart="], {
-      encoding: "utf8",
-      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-      timeout: 5000,
-      windowsHide: true,
-    });
-    if (result.error || result.status !== 0) return null;
-    const started = (result.stdout ?? "").trim();
-    return started.length > 0 ? started : null;
-  }
-  return null;
 }
 
 function readDirtyMarker(dirtyPath) {
@@ -2764,22 +2681,6 @@ function checkLocalWorktree(cwd) {
   return null;
 }
 
-function worktreeGitDir(cwd, env = process.env) {
-  const fromEnv = readEnvCaseInsensitive(env, "GIT_DIR");
-  if (typeof fromEnv === "string" && fromEnv.trim().length > 0) {
-    return path.resolve(cwd, fromEnv.trim());
-  }
-  const result = git(cwd, ["rev-parse", "--path-format=absolute", "--git-dir"], {
-    allowFailure: true,
-  });
-  return result.ok && result.stdout ? result.stdout : null;
-}
-
-function worktreeLockPath(cwd, env = process.env) {
-  const gitDir = worktreeGitDir(cwd, env);
-  return gitDir ? path.join(gitDir, WORKTREE_LOCK_FILE) : null;
-}
-
 // Windows refuses to replace a file another process holds open without delete sharing, such as a virus scan
 // of the lock just written; that ends within moments, and a landing failing on it loses its whole check.
 const RENAME_BUSY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
@@ -2801,10 +2702,10 @@ function renameReplacing(from, to, platform = process.platform) {
   }
 }
 
-function writeJsonAtomic(filePath, data) {
+function writeFileAtomic(filePath, content) {
   const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`);
+    fs.writeFileSync(tmp, content);
     renameReplacing(tmp, filePath);
   } catch (error) {
     try {
@@ -2814,6 +2715,10 @@ function writeJsonAtomic(filePath, data) {
     }
     throw error;
   }
+}
+
+function writeJsonAtomic(filePath, data) {
+  writeFileAtomic(filePath, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 const HARDLINK_UNSUPPORTED_CODES = new Set(["EPERM", "EXDEV", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
@@ -2838,273 +2743,6 @@ function writeFileExclusiveAtomic(filePath, content) {
       // Best-effort cleanup of temp staging file.
     }
   }
-}
-
-function removeWorktreeLockIfTokenMatches(lockPath, token) {
-  let raw;
-  try {
-    raw = fs.readFileSync(lockPath, "utf8");
-  } catch (error) {
-    if (error?.code === "ENOENT") return;
-    throw error;
-  }
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed?.token !== token) return;
-  } catch {
-    return;
-  }
-  fs.rmSync(lockPath, { force: true });
-}
-
-function defaultProbePid(pid) {
-  try {
-    // oxlint-disable-next-line t3code/no-raw-process-probe -- standalone CommonJS hook script without package imports
-    process.kill(pid, 0);
-    return "alive";
-  } catch (error) {
-    if (error?.code === "ESRCH") return "gone";
-    if (error?.code === "EPERM") return "eperm";
-    throw error;
-  }
-}
-
-function formatWorktreeLockError(marker) {
-  const branchLabel = marker.branch ? `branch ${marker.branch}` : "detached HEAD";
-  const headLabel = typeof marker.head === "string" ? marker.head.slice(0, 12) : "unknown";
-  return `landing turn: refusing to modify worktree while a landing is active (pid ${marker.pid}, ${branchLabel}, head ${headLabel}, started ${marker.startedAt}). Wait for the landing to finish or stop it before committing or moving HEAD.`;
-}
-
-/**
- * Inspects a worktree's active-landing lock marker, automatically removing stale markers left behind by crashed,
- * killed, recycled, rebooted, or expired landers so a worktree is never permanently wedged.
- */
-function inspectWorktreeLock({
-  cwd,
-  env = process.env,
-  now = Date.now,
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone CommonJS hook script; tests pass platform
-  platform = process.platform,
-  readHost,
-  readStarted,
-  probePid = defaultProbePid,
-}) {
-  const lockPath = worktreeLockPath(cwd, env);
-  if (!lockPath) return { locked: false, lockPath: null };
-  let raw;
-  try {
-    raw = fs.readFileSync(lockPath, "utf8");
-  } catch (error) {
-    if (error?.code === "ENOENT") return { locked: false, lockPath };
-    throw error;
-  }
-  let marker;
-  try {
-    marker = JSON.parse(raw);
-  } catch {
-    fs.rmSync(lockPath, { force: true });
-    return { locked: false, lockPath, clearedStale: "corrupt" };
-  }
-  if (
-    !marker ||
-    typeof marker !== "object" ||
-    !Number.isInteger(marker.pid) ||
-    marker.pid <= 0 ||
-    typeof marker.token !== "string" ||
-    marker.token.length === 0
-  ) {
-    fs.rmSync(lockPath, { force: true });
-    return { locked: false, lockPath, clearedStale: "corrupt" };
-  }
-  const envToken = readEnvCaseInsensitive(env, ACTIVE_TOKEN_ENV);
-  if (typeof envToken === "string" && envToken.length > 0 && envToken === marker.token) {
-    return { locked: false, lockPath, self: true, marker };
-  }
-  const startedMs = typeof marker.startedAt === "string" ? Date.parse(marker.startedAt) : NaN;
-  if (!Number.isFinite(startedMs) || now() - startedMs > WORKTREE_LOCK_MAX_AGE_MS) {
-    removeWorktreeLockIfTokenMatches(lockPath, marker.token);
-    return { locked: false, lockPath, clearedStale: "expired" };
-  }
-  const here = (readHost ?? (() => dirtyMarkerHost({ platform })))();
-  if (
-    here !== null &&
-    marker.hostScoped === true &&
-    typeof marker.host === "string" &&
-    marker.host !== here
-  ) {
-    removeWorktreeLockIfTokenMatches(lockPath, marker.token);
-    return { locked: false, lockPath, clearedStale: "host-changed" };
-  }
-  const state = probePid(marker.pid);
-  if (state === "gone") {
-    removeWorktreeLockIfTokenMatches(lockPath, marker.token);
-    return { locked: false, lockPath, clearedStale: "dead-pid" };
-  }
-  if (
-    (platform === "linux" || platform === "darwin") &&
-    typeof marker.started === "string" &&
-    marker.started.length > 0
-  ) {
-    const currentStarted = (readStarted ?? ((pid) => readProcessStarted(pid, { platform })))(
-      marker.pid,
-    );
-    if (currentStarted !== null && currentStarted !== marker.started) {
-      removeWorktreeLockIfTokenMatches(lockPath, marker.token);
-      return { locked: false, lockPath, clearedStale: "pid-reused" };
-    }
-  }
-  return { locked: true, lockPath, marker };
-}
-
-function isZeroOid(value) {
-  return typeof value === "string" && ZERO_OID_RE.test(value);
-}
-
-function resolveCommonGitDir(cwd, gitDir, env = process.env) {
-  const fromEnv = readEnvCaseInsensitive(env, "GIT_COMMON_DIR");
-  if (typeof fromEnv === "string" && fromEnv.trim().length > 0) {
-    return path.resolve(cwd, fromEnv.trim());
-  }
-  if (!gitDir) return null;
-  try {
-    const rel = fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim();
-    if (rel) return path.resolve(gitDir, rel);
-  } catch (error) {
-    if (error?.code !== "ENOENT") throw error;
-  }
-  return gitDir;
-}
-
-function isFilesRefBackend(gitDir, commonDir) {
-  if (!gitDir) return false;
-  if (fs.existsSync(path.join(gitDir, "reftable"))) return false;
-  if (commonDir && fs.existsSync(path.join(commonDir, "reftable"))) return false;
-  return true;
-}
-
-function readPackedRef(commonDir, refName) {
-  if (!commonDir || !refName) return null;
-  let content;
-  try {
-    content = fs.readFileSync(path.join(commonDir, "packed-refs"), "utf8");
-  } catch (error) {
-    if (error?.code === "ENOENT") return null;
-    throw error;
-  }
-  for (const line of content.split(/\r?\n/)) {
-    if (!line || line[0] === "#" || line[0] === "^") continue;
-    const space = line.indexOf(" ");
-    if (space <= 0) continue;
-    if (line.slice(space + 1) === refName) {
-      const oid = line.slice(0, space);
-      return OBJECT_ID.test(oid) ? oid : null;
-    }
-  }
-  return null;
-}
-
-function readRefOid(commonDir, refName) {
-  if (!commonDir || !refName) return null;
-  try {
-    const loose = fs.readFileSync(path.join(commonDir, refName), "utf8").trim();
-    if (OBJECT_ID.test(loose)) return loose;
-  } catch (error) {
-    if (error?.code !== "ENOENT" && error?.code !== "EISDIR") throw error;
-  }
-  return readPackedRef(commonDir, refName);
-}
-
-function parseRefTransactionEntries(stdin) {
-  if (typeof stdin !== "string" || stdin.trim().length === 0) return [];
-  const entries = [];
-  for (const line of stdin.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parts = trimmed.split(/\s+/);
-    if (parts.length >= 3) {
-      entries.push({ oldOid: parts[0], newOid: parts[1], ref: parts[2] });
-    } else if (parts.length > 0) {
-      entries.push({ oldOid: null, newOid: null, ref: parts.at(-1) });
-    }
-  }
-  return entries;
-}
-
-// An older git, such as 2.43, never passes a symbolic HEAD change to this hook, so `git checkout -b` gets through;
-// runLanding compares the branch as well as the commit, so it stops with head-moved instead of rebasing the new branch.
-function refTransactionTargetsLockedWorktree(entries, marker, context = {}) {
-  const { gitDir = null, commonDir = null } = context;
-  const filesBackend = isFilesRefBackend(gitDir, commonDir);
-  const lockedBranchRef =
-    typeof marker?.branch === "string" && marker.branch.length > 0
-      ? `refs/heads/${marker.branch}`
-      : null;
-  const lockedHead =
-    typeof marker?.head === "string" && OBJECT_ID.test(marker.head) ? marker.head : null;
-
-  for (const rawEntry of entries) {
-    const entry =
-      typeof rawEntry === "string" ? { oldOid: null, newOid: null, ref: rawEntry } : rawEntry;
-    if (!entry || !entry.ref) continue;
-    if (entry.ref === "HEAD") {
-      // `git worktree add` from a locked checkout fires `reference-transaction prepared` with the
-      // invoking checkout's GIT_DIR and `0000... <target> HEAD`, locking only the new worktree's
-      // HEAD.lock. On the `files` backend, any real mutation to the locked worktree's own HEAD
-      // holds `<gitDir>/HEAD.lock` during `prepared`.
-      if (
-        filesBackend &&
-        isZeroOid(entry.oldOid) &&
-        !fs.existsSync(path.join(gitDir, "HEAD.lock"))
-      ) {
-        continue;
-      }
-      return true;
-    }
-    if (lockedBranchRef && entry.ref === lockedBranchRef) {
-      // Allow no-op `git pack-refs --all` / `git gc` packing and loose-ref pruning for the locked
-      // branch while still rejecting real branch deletions or moves.
-      if (filesBackend && commonDir && lockedHead) {
-        const packedRefsLockExists = fs.existsSync(path.join(commonDir, "packed-refs.lock"));
-        if (
-          isZeroOid(entry.oldOid) &&
-          entry.newOid === lockedHead &&
-          (packedRefsLockExists || readRefOid(commonDir, lockedBranchRef) === lockedHead)
-        ) {
-          continue;
-        }
-        if (
-          entry.oldOid === lockedHead &&
-          isZeroOid(entry.newOid) &&
-          !packedRefsLockExists &&
-          readPackedRef(commonDir, lockedBranchRef) === lockedHead
-        ) {
-          continue;
-        }
-      }
-      return true;
-    }
-  }
-  return false;
-}
-
-function checkWorktreeLock({
-  cwd,
-  env = process.env,
-  refTransaction = false,
-  stdin = "",
-  ...rest
-}) {
-  const state = inspectWorktreeLock({ cwd, env, ...rest });
-  if (!state.locked) return { ok: true, ...state };
-  if (refTransaction) {
-    const entries = parseRefTransactionEntries(stdin);
-    const gitDir = state.lockPath ? path.dirname(state.lockPath) : null;
-    const commonDir = resolveCommonGitDir(cwd, gitDir, env);
-    if (!refTransactionTargetsLockedWorktree(entries, state.marker, { gitDir, commonDir })) {
-      return { ok: true, ...state, ignoredRefs: entries.map((entry) => entry.ref) };
-    }
-  }
-  throw new Error(formatWorktreeLockError(state.marker));
 }
 
 function acquireWorktreeLock({
@@ -3135,7 +2773,7 @@ function acquireWorktreeLock({
     startedAt: new Date(now()).toISOString(),
     owner: `pid:${process.pid}`,
   };
-  const payload = `${JSON.stringify(marker, null, 2)}\n`;
+  const payload = serializeLock(marker);
   const inspectEnv = withoutEnvKeys(env, [ACTIVE_TOKEN_ENV]);
   let acquired = false;
   for (let attempt = 0; attempt < WORKTREE_LOCK_ACQUIRE_ATTEMPTS; attempt += 1) {
@@ -3176,6 +2814,12 @@ function acquireWorktreeLock({
       `landing turn: could not acquire worktree lock at ${lockPath} after ${WORKTREE_LOCK_ACQUIRE_ATTEMPTS} attempts.`,
     );
   }
+  try {
+    writeFileAtomic(worktreeLockCheckPath(lockPath), WORKTREE_LOCK_CHECK_SOURCE);
+  } catch (error) {
+    removeWorktreeLockIfTokenMatches(lockPath, marker.token);
+    throw error;
+  }
   const key = normalizeLockKey(cwd);
   const prevToken = activeWorktreeTokens.get(key);
   activeWorktreeTokens.set(key, marker.token);
@@ -3212,7 +2856,7 @@ function acquireWorktreeLock({
     updateHead(nextHead) {
       if (released || !nextHead || marker.head === nextHead) return;
       marker.head = nextHead;
-      writeJsonAtomic(lockPath, marker);
+      writeFileAtomic(lockPath, serializeLock(marker));
     },
     release,
   };
@@ -5301,7 +4945,7 @@ async function landRemote({
 // How many arguments each command takes: an argument `land` does not take, such as a mistyped flag, must not start
 // a real landing.
 const USAGE =
-  "usage: landing-turn.cjs land | land-rebased --base <sha> --head <sha> | push <commit> | holder | verify <remote> | check-worktree-lock [--ref-transaction] | merge-budget <base> <ours> <theirs> | land [--remote <host[,...]>] [--remote-dir <path>] [--local] [--finalize <command>]";
+  "usage: landing-turn.cjs land | land-rebased --base <sha> --head <sha> | push <commit> | holder | verify <remote> | merge-budget <base> <ours> <theirs> | land [--remote <host[,...]>] [--remote-dir <path>] [--local] [--finalize <command>]";
 const ARGUMENTS = { push: 1, holder: 0, verify: 1, "merge-budget": 3 };
 
 function parseLandArgs(command, rest) {
@@ -5383,7 +5027,6 @@ async function main(
     probeHost,
     runRemote,
     probeTimeoutMs,
-    stdin,
     statfs,
   } = {},
 ) {
@@ -5516,21 +5159,6 @@ async function main(
       }
     }
   }
-  if (command === "check-worktree-lock") {
-    if (rest.length > 1 || (rest.length === 1 && rest[0] !== "--ref-transaction")) {
-      console.error(USAGE);
-      return 2;
-    }
-    const refTransaction = rest[0] === "--ref-transaction";
-    const refInput = stdin !== undefined ? stdin : refTransaction ? fs.readFileSync(0, "utf8") : "";
-    try {
-      checkWorktreeLock({ cwd, env, refTransaction, stdin: refInput });
-      return 0;
-    } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error));
-      return 1;
-    }
-  }
   if (!Object.hasOwn(ARGUMENTS, command) || rest.length !== ARGUMENTS[command]) {
     console.error(USAGE);
     return 2;
@@ -5595,7 +5223,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  BOOT_ID,
   LEASE_REF,
   CANDIDATE_REF,
   STAGING_REF_PREFIX,
@@ -5605,9 +5232,6 @@ module.exports = {
   TEST_STEP_MAX_ENV,
   CHECK_TIMEOUT_ENV,
   CHECK_METRICS_FILE_ENV,
-  WORKTREE_LOCK_FILE,
-  ACTIVE_TOKEN_ENV,
-  WORKTREE_LOCK_MAX_AGE_MS,
   PRE_TURN_TEST_STEP_MAX_SECONDS,
   REMOTE_HOST_ENV,
   REMOTE_DIR_ENV,
@@ -5632,7 +5256,6 @@ module.exports = {
   landRemote,
   overlappingWorktrees,
   main,
-  processHost,
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
     rebaseOnto,
@@ -5645,26 +5268,18 @@ module.exports = {
     release,
     runCheck,
     runFinalize,
-    worktreeGitDir,
-    worktreeLockPath,
     writeJsonAtomic,
-    inspectWorktreeLock,
-    checkWorktreeLock,
     acquireWorktreeLock,
     gitCommand,
-    parseRefTransactionEntries,
-    refTransactionTargetsLockedWorktree,
     withoutManagedCheckEnv,
     withPrivateCheckout,
     acquireCheckoutSlot,
     sweepCheckouts,
     checkoutsFolder,
-    dirtyMarkerHost,
     landingCheckout,
     lockFile,
     isSqliteBusy,
     machineBudgetSlots,
-    readProcessStarted,
     resolveWarmLimit,
     stopDirtyGroup,
     KEPT_CHECKOUTS,

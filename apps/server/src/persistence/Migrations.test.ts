@@ -37,6 +37,7 @@ import AutoQuotaShadow from "./CodeShipMigrations/058_AutoQuotaShadow.ts";
 import AutoQuotaRequestTime from "./CodeShipMigrations/059_AutoQuotaRequestTime.ts";
 import CommandRunReceipts from "./CodeShipMigrations/061_CommandRunReceipts.ts";
 import ApiCreditGrantStop from "./CodeShipMigrations/062_ApiCreditGrantStop.ts";
+import LiveWorktreeIndex from "./CodeShipMigrations/063_LiveWorktreeIndex.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
@@ -240,6 +241,8 @@ describe("runMigrations", () => {
           [60, "WorkflowParticipantIndexJsonValid"],
           [61, "CommandRunReceipts"],
           [62, "ApiCreditGrantStop"],
+          [63, "LiveWorktreeIndex"],
+          [64, "LiveWorktreeIndexJsonValid"],
         ]);
         assert.deepEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
@@ -652,6 +655,7 @@ it.effect("moves main's released Auto quota migrations past the sync's own fork 
         { migration_id: 59, name: "AutoQuotaRequestTime" },
         { migration_id: 61, name: "CommandRunReceipts" },
         { migration_id: 62, name: "ApiCreditGrantStop" },
+        { migration_id: 63, name: "LiveWorktreeIndex" },
       ],
     );
     assert.deepEqual(
@@ -664,7 +668,7 @@ it.effect("moves main's released Auto quota migrations past the sync's own fork 
 it.effect("runs the sync's own fork migrations that main's released history never recorded", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    // Main's release ran upstream through 77, then every fork migration recorded upstream at 78-136.
+    // Main's release ran upstream through 77, then every fork migration recorded upstream at 78-137.
     yield* runMigrations({ toMigrationInclusive: 77, toCodeShipMigrationInclusive: 53 });
     yield* Migrator.make({})({
       loader: Migrator.fromRecord({
@@ -674,6 +678,7 @@ it.effect("runs the sync's own fork migrations that main's released history neve
         "59_AutoQuotaRequestTime": AutoQuotaRequestTime,
         "61_CommandRunReceipts": CommandRunReceipts,
         "62_ApiCreditGrantStop": ApiCreditGrantStop,
+        "63_LiveWorktreeIndex": LiveWorktreeIndex,
       }),
       table: "codeship_migrations",
     });
@@ -693,6 +698,7 @@ it.effect("runs the sync's own fork migrations that main's released history neve
       [54, "PayloadIndexesJsonValid"],
       [55, "RunDemandIndex"],
       [60, "WorkflowParticipantIndexJsonValid"],
+      [64, "LiveWorktreeIndexJsonValid"],
     ]);
     assert.deepEqual(yield* codeShipHistory, codeShipMigrationManifest);
     const indexes = new Map(
@@ -708,6 +714,7 @@ it.effect("runs the sync's own fork migrations that main's released history neve
       "orchestration_v2_projection_threads_active_launched_from_idx",
       "orchestration_v2_projection_provider_turns_answered_attempt_idx",
       "orchestration_v2_projection_runs_demand_idx",
+      "orchestration_v2_projection_threads_live_worktree_idx",
     ]) {
       assert.include(indexes.get(name), "json_valid(payload_json)", name);
     }

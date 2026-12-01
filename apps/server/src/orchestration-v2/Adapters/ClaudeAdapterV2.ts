@@ -423,7 +423,6 @@ export function claudeProviderTurnTokenUsage(
     inputTokens,
     cachedInputTokens,
     outputTokens,
-    reasoningOutputTokens: 0,
     ...(promptCacheTtlMs === undefined ? {} : { promptCacheTtlMs }),
     ...claudeAutoCompactThreshold(autoCompactWindow, maxTokens),
     ...(promptCacheExpiresAt === undefined ? {} : { promptCacheExpiresAt }),

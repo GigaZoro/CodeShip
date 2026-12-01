@@ -14,10 +14,12 @@ import {
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2SharedWorktreeSettlement,
   type OrchestrationV2ThreadShell,
   type ThreadAutoSettledReason,
 } from "@t3tools/contracts/orchestrationV2";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -537,6 +539,12 @@ export const make = Effect.gen(function* () {
   const threadsHeldUntilMs = new Map<ThreadId, number>();
   // A worktree another thread or sweep is checking counts as held until that check sets its hold.
   const worktreesBeingChecked = new Set<string>();
+  // Deferring to another live chat in a worktree happens one chat at a time, so two chats that
+  // share it cannot both count on the other to look after its unmerged work and settle together.
+  const worktreeDecisions = yield* KeyedLock.make<string>();
+  // Checks of a worktree's unmerged work running outside its lock, and the chats that deferred to
+  // them meanwhile: such a chat may have left work after the check looked.
+  const worktreeChecks = new Map<string, { checkers: number; deferrals: number }>();
   const holdsUnmergedWork = (cwd: string, nowMs: number) =>
     (unmergedWorkHeldUntilMs.get(cwd) ?? 0) > nowMs || worktreesBeingChecked.has(cwd);
   const holdsThread = (threadId: ThreadId, nowMs: number) =>
@@ -775,84 +783,144 @@ export const make = Effect.gen(function* () {
         let settledAt = deliveredAt;
         // A child settling with its parent has handed its work back like one that delivered it.
         let settledReason: ThreadAutoSettledReason = "delivered";
-        if (!settlesWithParent) {
-          // thread.auto-settle does not recheck settings, so read them per decision; reads are cached.
-          const currentSettings = resolveProjectSettings(
-            yield* settingsService.getSettings,
-            thread.projectId,
-          ).settings;
-          if (deliveredAt === null) {
-            const settlement = resolveAutoSettlement({
-              thread,
-              pullRequest,
-              nowMs: decisionNowMs,
-              autoSettleAfterDays: currentSettings.sidebarAutoSettleAfterDays,
-              autoSettleOnMerge: currentSettings.sidebarAutoSettleOnMerge,
-              autoSettleAgentStartedThreads: currentSettings.sidebarAutoSettleScheduledThreads,
-              autoSettleLegacyRules: automaticSettlementEnabled,
-              autoSettleKeepPullRequests: currentSettings.sidebarAutoSettleKeepPullRequests,
-            });
-            if (settlement === null) return thread;
-            ({ settledAt, reason: settledReason } = settlement);
-          }
-          if (
-            !sharesParentWorktree(thread) &&
-            !(yield* releasesUnmergedWork(
-              thread,
-              currentSettings.sidebarAutoSettleOpensPullRequests,
-              deliveredAt !== null,
-              decisionNowMs,
-            ))
-          ) {
+        const dispatchSettle = Effect.fnUntraced(function* (
+          sharedWorktree?: OrchestrationV2SharedWorktreeSettlement,
+        ) {
+          const uuid = yield* random.uuidV4();
+          // Its own prefix keeps settles on delivery apart from the other rules' settles.
+          const rule = deliveredAt === null ? "auto-settle" : "settle-delivered-child";
+          const snapshotMs = DateTime.toEpochMillis(thread.updatedAt);
+          if (settleSentAtSnapshot.get(thread.id) === snapshotMs) {
             outcome.decided.add(thread.id);
-            // A cached hold answers every full sweep, so only the thread's own sweep logs it.
-            if (threadId !== undefined) {
-              yield* recordDecision({
-                threadId: thread.id,
-                outcome: "held",
-                reason: "unmerged-work",
-                blockers: [],
-              });
-            }
-            return null;
+            return;
           }
-        }
-        const uuid = yield* random.uuidV4();
-        // Its own prefix keeps settles on delivery apart from the other rules' settles.
-        const rule = deliveredAt === null ? "auto-settle" : "settle-delivered-child";
-        const snapshotMs = DateTime.toEpochMillis(thread.updatedAt);
-        if (settleSentAtSnapshot.get(thread.id) === snapshotMs) {
+          settleSentAtSnapshot.set(thread.id, snapshotMs);
+          yield* orchestrator
+            .dispatch({
+              type: "thread.auto-settle",
+              commandId: CommandId.make(`server:${rule}:${thread.id}:${uuid}`),
+              threadId: thread.id,
+              snapshotAt: thread.updatedAt,
+              ...(settledAt === null ? {} : { settledAt }),
+              settledReason,
+              // Without it the recheck needs the parent still done, so a reopened parent keeps the child.
+              ...(deliveredAt === null || settlesWithParent || thread.parentResultAt === null
+                ? {}
+                : { parentResultAt: thread.parentResultAt }),
+              ...(deliveredAt === null || settlesWithParent || thread.parentResultKey === null
+                ? {}
+                : { parentResultKey: thread.parentResultKey }),
+              ...(sharedWorktree === undefined ? {} : { sharedWorktree }),
+            })
+            .pipe(
+              // A settle that failed may be retried from the same snapshot.
+              Effect.onError(() => Effect.sync(() => settleSentAtSnapshot.delete(thread.id))),
+            );
           outcome.decided.add(thread.id);
+          yield* recordDecision({
+            threadId: thread.id,
+            outcome: "settled",
+            reason: settledReason,
+            blockers: [],
+          });
+        });
+        if (settlesWithParent) {
+          yield* dispatchSettle();
           return null;
         }
-        settleSentAtSnapshot.set(thread.id, snapshotMs);
-        yield* orchestrator
-          .dispatch({
-            type: "thread.auto-settle",
-            commandId: CommandId.make(`server:${rule}:${thread.id}:${uuid}`),
-            threadId: thread.id,
-            snapshotAt: thread.updatedAt,
-            ...(settledAt === null ? {} : { settledAt }),
-            settledReason,
-            // Without it the recheck needs the parent still done, so a reopened parent keeps the child.
-            ...(deliveredAt === null || settlesWithParent || thread.parentResultAt === null
-              ? {}
-              : { parentResultAt: thread.parentResultAt }),
-            ...(deliveredAt === null || settlesWithParent || thread.parentResultKey === null
-              ? {}
-              : { parentResultKey: thread.parentResultKey }),
-          })
-          .pipe(
-            // A settle that failed may be retried from the same snapshot.
-            Effect.onError(() => Effect.sync(() => settleSentAtSnapshot.delete(thread.id))),
-          );
-        outcome.decided.add(thread.id);
-        yield* recordDecision({
-          threadId: thread.id,
-          outcome: "settled",
-          reason: settledReason,
-          blockers: [],
+        // thread.auto-settle does not recheck settings, so read them per decision; reads are cached.
+        const currentSettings = resolveProjectSettings(
+          yield* settingsService.getSettings,
+          thread.projectId,
+        ).settings;
+        if (deliveredAt === null) {
+          const settlement = resolveAutoSettlement({
+            thread,
+            pullRequest,
+            nowMs: decisionNowMs,
+            autoSettleAfterDays: currentSettings.sidebarAutoSettleAfterDays,
+            autoSettleOnMerge: currentSettings.sidebarAutoSettleOnMerge,
+            autoSettleAgentStartedThreads: currentSettings.sidebarAutoSettleScheduledThreads,
+            autoSettleLegacyRules: automaticSettlementEnabled,
+            autoSettleKeepPullRequests: currentSettings.sidebarAutoSettleKeepPullRequests,
+          });
+          if (settlement === null) return thread;
+          ({ settledAt, reason: settledReason } = settlement);
+        }
+        const holdForUnmergedWork = Effect.fnUntraced(function* () {
+          outcome.decided.add(thread.id);
+          // A cached hold answers every full sweep, so only the thread's own sweep logs it.
+          if (threadId !== undefined) {
+            yield* recordDecision({
+              threadId: thread.id,
+              outcome: "held",
+              reason: "unmerged-work",
+              blockers: [],
+            });
+          }
         });
+        if (sharesParentWorktree(thread)) {
+          yield* dispatchSettle();
+          return null;
+        }
+        const releases = releasesUnmergedWork(
+          thread,
+          currentSettings.sidebarAutoSettleOpensPullRequests,
+          deliveredAt !== null,
+          decisionNowMs,
+        );
+        if (thread.worktreePath === null) {
+          yield* (yield* releases) ? dispatchSettle() : holdForUnmergedWork();
+          return null;
+        }
+        const worktreePath = thread.worktreePath;
+        // Another live chat in the worktree keeps its unmerged work in view; the last one checks
+        // it. A chat that would open its own pull request defers only to one that would too.
+        const sharedWorktree = {
+          worktreePath,
+          requiresPersonWritten:
+            deliveredAt === null &&
+            currentSettings.sidebarAutoSettleOpensPullRequests &&
+            thread.hasPersonWrittenMessage,
+        };
+        const check = yield* worktreeDecisions.withLock(
+          worktreePath,
+          Effect.gen(function* () {
+            if (
+              yield* projections.hasOtherLiveWorktreeOwner({
+                threadId: thread.id,
+                ...sharedWorktree,
+              })
+            ) {
+              yield* dispatchSettle(sharedWorktree);
+              const running = worktreeChecks.get(worktreePath);
+              if (running !== undefined) running.deferrals += 1;
+              return null;
+            }
+            const running = worktreeChecks.get(worktreePath) ?? { checkers: 0, deferrals: 0 };
+            worktreeChecks.set(worktreePath, running);
+            running.checkers += 1;
+            return { running, deferralsBefore: running.deferrals };
+          }),
+        );
+        if (check === null) return null;
+        yield* Effect.gen(function* () {
+          if (!(yield* releases)) return yield* holdForUnmergedWork();
+          // A chat that deferred to this one during the check stays this one's to check next sweep.
+          yield* worktreeDecisions.withLock(
+            worktreePath,
+            Effect.suspend(() =>
+              check.running.deferrals === check.deferralsBefore ? dispatchSettle() : Effect.void,
+            ),
+          );
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              check.running.checkers -= 1;
+              if (check.running.checkers === 0) worktreeChecks.delete(worktreePath);
+            }),
+          ),
+        );
         return null;
       },
       (effect, thread) =>
@@ -954,7 +1022,8 @@ export const make = Effect.gen(function* () {
         cwd === undefined ? ["missing-project", thread.id] : ["branch", cwd, thread.branch],
       );
     };
-    // A held worktree cannot settle before its hold ends; looking up its branch would only start git.
+    // A held worktree settles no thread of its own before its hold ends, so looking up its branch
+    // would only start git; a chat sharing it with another live one waits for the hold as well.
     const unheldCandidates = lookupCandidates.filter(
       (thread) =>
         thread.worktreePath === null ||
@@ -1259,6 +1328,8 @@ export const make = Effect.gen(function* () {
         }
         return;
       }
+      // The settle action would run under a chat still working there; the last one to settle runs it.
+      if (yield* projections.hasOtherLiveWorktreeOwner({ threadId, worktreePath })) return;
       // Recheck after closing and worktree I/O; only live, settled threads may run scripts.
       const thread = yield* projections.getThread(threadId);
       if (thread.deletedAt !== null || thread.settledOverride !== "settled") return;

@@ -16,6 +16,10 @@ import {
   getQuestionAnswerPreview,
   hasQuestionAnswer,
 } from "@t3tools/client-runtime/work-log/user-input";
+import {
+  commandReceipt,
+  commandReceiptText,
+} from "@t3tools/client-runtime/work-log/command-receipt";
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
 import { type AppSymbolName, SymbolView } from "../../components/ui/AppSymbol";
@@ -1101,6 +1105,11 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   const iconIsDestructive =
     !isSystemNotice && !isUsageLimit && (row.icon === "alert" || row.icon === "warning");
   const failed = row.status === "failure";
+  const receipt = commandReceipt(row.projectedItem.item);
+  const receiptText = receipt ? commandReceiptText(receipt) : "";
+  const accessiblePreviewWithReceipt = receiptText
+    ? `${accessiblePreview}, ${receiptText}`
+    : accessiblePreview;
   const toolIcon = row.workEntry.toolIcon ?? row.workEntry.toolSource?.icon;
   const icon = reasoning ? "brain" : (toolPresentation?.icon ?? workRowSymbolName(row.icon));
 
@@ -1120,10 +1129,10 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
         }
         accessibilityLabel={
           failed
-            ? t("{preview}, tool call failed", { preview: accessiblePreview })
+            ? t("{preview}, tool call failed", { preview: accessiblePreviewWithReceipt })
             : mcpSignInTarget !== null && mcpSignedIn
-              ? t("{preview}, signed in", { preview: accessiblePreview })
-              : accessiblePreview
+              ? t("{preview}, signed in", { preview: accessiblePreviewWithReceipt })
+              : accessiblePreviewWithReceipt
         }
         accessibilityHint={
           notifiedSubagentThreadId !== undefined
@@ -1227,6 +1236,29 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
             >
               {mcpSignedIn ? t("Signed in") : t("Sign in")}
             </Text>
+          ) : null}
+          {receiptText ? (
+            <Text
+              className="pr-1 font-mono text-3xs text-foreground-muted"
+              accessibilityElementsHidden
+              importantForAccessibility="no-hide-descendants"
+            >
+              {receiptText}
+            </Text>
+          ) : null}
+          {receipt?.status === "succeeded" && !failed ? (
+            <View
+              className="h-4 w-4 items-center justify-center"
+              accessibilityElementsHidden
+              importantForAccessibility="no-hide-descendants"
+            >
+              <SymbolView
+                name={{ ios: "checkmark", android: "check" }}
+                size={11}
+                tintColorClassName="accent-icon-muted"
+                type="monochrome"
+              />
+            </View>
           ) : null}
           {failed && toolIcon !== undefined ? (
             <View

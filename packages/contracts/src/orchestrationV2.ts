@@ -206,6 +206,10 @@ export const ThreadSettledReason = Schema.Literals([
 export type ThreadSettledReason = typeof ThreadSettledReason.Type;
 export type OrchestrationV2LaunchedFrom = typeof OrchestrationV2LaunchedFrom.Type;
 
+/** Names the work a spawn is for, such as a work item, so a second spawn for it finds the first. */
+export const SpawnScopeKey = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+export type SpawnScopeKey = typeof SpawnScopeKey.Type;
+
 export const ReviewAssignmentHandle = Schema.String.check(
   Schema.isMaxLength(256),
   Schema.isPattern(/^[A-Za-z0-9_-]+$/),
@@ -600,6 +604,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   /** Why its launch skipped the repository cap; set at creation, never changed. */
   repoCapBypass: Schema.optional(RepoCapBypass),
+  /** The work its launch named; set at creation, never changed. */
+  scopeKey: Schema.optional(SpawnScopeKey),
   reviewAssignment: Schema.optional(OrchestrationV2ReviewAssignment),
   lineage: OrchestrationV2AppThreadLineage,
   forkedFrom: Schema.NullOr(
@@ -1420,6 +1426,8 @@ export const OrchestrationV2Subagent = Schema.Struct({
   executedModel: Schema.optional(Schema.String),
   degradedReason: Schema.optional(AutoRoutingDegradationReason),
   completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
+  /** The work its delegation named; set at creation, never changed. */
+  scopeKey: Schema.optional(SpawnScopeKey),
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   // The run whose unfinished task was cancelled, committed with its Stop.
   cancelledRunId: Schema.optional(RunId),
@@ -2429,6 +2437,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     output: Schema.optional(Schema.String),
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
     outputOmitted: Schema.optional(Schema.Boolean),
+    /** Lines of the withheld output, so a receipt can show its size. */
+    outputLineCount: Schema.optional(NonNegativeInt),
     outputIndicatesFailure: Schema.optional(Schema.Boolean),
     exitCode: Schema.optional(Schema.Int),
     completionWake: Schema.optional(Schema.Literal("always")),
@@ -3424,6 +3434,8 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     output: Schema.optional(Schema.String),
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
     outputOmitted: Schema.optional(Schema.Boolean),
+    /** Lines of the withheld output, so a receipt can show its size. */
+    outputLineCount: Schema.optional(NonNegativeInt),
     outputIndicatesFailure: Schema.optional(Schema.Boolean),
     exitCode: Schema.optional(Schema.Int),
     completionWake: Schema.optional(Schema.Literal("always")),
@@ -3865,6 +3877,14 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
 ]);
 export type OrchestrationV2DomainEventJson = typeof OrchestrationV2DomainEventJson.Type;
 
+export const OrchestrationV2SharedWorktreeSettlement = Schema.Struct({
+  worktreePath: Schema.String,
+  /** Counts only a chat a person wrote in, for a settle that would otherwise open a pull request. */
+  requiresPersonWritten: Schema.Boolean,
+});
+export type OrchestrationV2SharedWorktreeSettlement =
+  typeof OrchestrationV2SharedWorktreeSettlement.Type;
+
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.stop"),
@@ -3902,6 +3922,8 @@ export const OrchestrationV2Command = Schema.Union([
     launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
     /** Only the server sets this, when its admission let the launch past the repository cap. */
     repoCapBypass: Schema.optional(RepoCapBypass),
+    /** Only the server sets this, for an agent's launch that named its work. */
+    scopeKey: Schema.optional(SpawnScopeKey),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({
@@ -3981,6 +4003,8 @@ export const OrchestrationV2Command = Schema.Union([
     parentResultKey: Schema.optional(Schema.String),
     /** `agent_started_complete` also rejects once the chat an agent started no longer finished cleanly. */
     settledReason: ThreadAutoSettledReason,
+    /** Leaves this worktree's unmerged work to another live chat there, so it rejects once none is. */
+    sharedWorktree: Schema.optional(OrchestrationV2SharedWorktreeSettlement),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unsettle"),
@@ -4633,6 +4657,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     remoteChild: OrchestrationV2RemoteTaskChild,
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
     review: Schema.optional(OrchestrationV2DelegatedReviewRequest),
+    scopeKey: Schema.optional(SpawnScopeKey),
   }),
   /**
    * Completes a delegated task that ran in a linked environment, with what its
@@ -4923,6 +4948,8 @@ export type OrchestrationV2ServerCommand =
       readonly reviewAssignment?: OrchestrationV2ReviewAssignment;
       /** Server-only: why the delegated task's admission let it past the repository cap. */
       readonly repoCapBypass?: RepoCapBypass;
+      /** Server-only: the delegate tool's name for the work, which a later delegation matches. */
+      readonly scopeKey?: SpawnScopeKey;
       readonly routingConstraints?: AutoRoutingConstraints;
       readonly degradedReason?: AutoRoutingDegradationReason;
     })

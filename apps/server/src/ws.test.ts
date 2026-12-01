@@ -120,6 +120,7 @@ import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as PeerLinkBack from "./peer/PeerLinkBack.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+import { SettlementRequests } from "./peer/SettlementRequests.ts";
 import * as LinkedScheduledTasks from "./scheduledTasks/LinkedScheduledTasks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
@@ -900,6 +901,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(PairingGrantStore.PairingGrantStore)({}),
   Layer.mock(PeerLinks.PeerLinks)({}),
   Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+  Layer.mock(SettlementRequests)({}),
   Layer.mock(PeerLinkBack.PeerLinkBack)({}),
   Layer.mock(SharedSettings.SharedSettings)({}),
   Layer.mock(LinkedScheduledTasks.LinkedScheduledTasks)({}),
