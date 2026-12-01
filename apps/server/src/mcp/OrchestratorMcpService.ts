@@ -6707,8 +6707,9 @@ const make = Effect.gen(function* () {
               commit.pipe(Effect.withSpan("OrchestratorMcpService.commitDelegation")),
             ),
           );
-          // Only the wait for the gate answers to the caller going away; admission and its
-          // commit keep the mask once this call holds the gate.
+          // Only the gate wait and admission's pre-commit checks answer to the caller going away;
+          // the gate keeps the caller's mask once held, so the commit it returns runs
+          // uninterruptibly.
           const admitted = yield* input.scopeKey === undefined || callerScope.thread === undefined
             ? admission
             : scopedDelegationGate(
