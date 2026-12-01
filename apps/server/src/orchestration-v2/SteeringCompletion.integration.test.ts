@@ -16,6 +16,7 @@ import {
   ProjectId,
   ProviderThreadId,
   ProviderTurnId,
+  RunId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -930,6 +931,125 @@ it.effect("a busy run takes steering only from its own demand", () =>
       }).pipe(Effect.provide(layer));
     }),
   ),
+);
+
+// Chat Doctor restarts a run whose provider went silent from its own thread. That restart must
+// reach the run (queued behind a stalled run it never starts) and read as a recovery, not a steer.
+it.effect.each([
+  { source: "unowned_web", continuation: "none" },
+  { source: "unowned_mcp", continuation: "manual" },
+  { source: "owned_mcp", continuation: "manual" },
+  { source: "unowned_mcp", continuation: "automatic" },
+] as const)(
+  "a restart naming its running run recovers it ($source, $continuation)",
+  ({ source, continuation }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { started, interrupted, layer, startFirstTurnFrom } = yield* nextTurnSelectionHarness(
+          `recovery-restart-${source}-${continuation}`,
+          true,
+        );
+        yield* Effect.gen(function* () {
+          const engine = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const threadId = yield* startFirstTurnFrom(source === "owned_mcp" ? "web" : "mcp");
+          const [stalled] = (yield* engine.getThreadProjection(threadId)).runs;
+          assert.isDefined(stalled);
+          yield* engine.dispatch({
+            type: "message.dispatch",
+            threadId,
+            commandId: CommandId.make("restart-silent"),
+            messageId: MessageId.make("message:restart-silent"),
+            text: "Automatic restart: continue from where you stopped.",
+            attachments: [],
+            dispatchMode: { type: "restart_active", targetRunId: stalled.id },
+            ...(continuation === "manual"
+              ? {
+                  manualContinuationOfRunId: stalled.id,
+                  senderThreadId: ThreadId.make("thread:doctor"),
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                }
+              : continuation === "automatic"
+                ? {
+                    automaticContinuationOfRunId: stalled.id,
+                    createdBy: "user",
+                    creationSource: "server",
+                  }
+                : { createdBy: "user", creationSource: "web" }),
+          });
+          yield* worker.drain();
+          const projection = yield* engine.getThreadProjection(threadId);
+          assert.isFalse(projection.runs.some((run) => run.status === "queued"));
+          assert.lengthOf(interrupted, 1);
+          assert.deepEqual(
+            started.map((turn) => turn.runId),
+            [stalled.id, stalled.id],
+          );
+          assert.deepEqual(
+            projection.attempts.map((attempt) => attempt.reason),
+            ["initial", continuation === "none" ? "steering_restart" : "provider_recovery"],
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+    ),
+);
+
+it.effect.each(["names another run", "its provider turn already completed"] as const)(
+  "a recovery that cannot restart its run is refused, not queued (%s)",
+  (situation) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { interrupted, layer, startFirstTurnFrom } = yield* nextTurnSelectionHarness(
+          `recovery-refused-${situation.replaceAll(" ", "-")}`,
+          true,
+        );
+        yield* Effect.gen(function* () {
+          const engine = yield* Orchestrator.OrchestratorV2;
+          const threadId = yield* startFirstTurnFrom("mcp");
+          const before = yield* engine.getThreadProjection(threadId);
+          const [running] = before.runs;
+          assert.isDefined(running);
+          if (situation === "its provider turn already completed") {
+            const turn = before.providerTurns.findLast(
+              (candidate) => candidate.runAttemptId === running.activeAttemptId,
+            );
+            assert.isDefined(turn);
+            const now = yield* DateTime.now;
+            yield* (yield* EventSink.EventSinkV2).write({
+              events: [
+                {
+                  id: EventId.make("recovery-refused:turn-completed"),
+                  type: "provider-turn.updated",
+                  threadId,
+                  occurredAt: now,
+                  payload: { ...turn, status: "completed", completedAt: now },
+                },
+              ],
+            });
+          }
+          const refusal = yield* engine
+            .dispatch({
+              type: "message.dispatch",
+              threadId,
+              commandId: CommandId.make("restart-refused"),
+              messageId: MessageId.make("message:restart-refused"),
+              text: "continue",
+              attachments: [],
+              dispatchMode: { type: "restart_active", targetRunId: running.id },
+              manualContinuationOfRunId:
+                situation === "names another run" ? RunId.make("run:not-this-one") : running.id,
+              senderThreadId: ThreadId.make("thread:doctor"),
+              createdBy: "agent",
+              creationSource: "mcp",
+            })
+            .pipe(Effect.flip);
+          assert.equal(refusal._tag, "OrchestratorDispatchError");
+          assert.deepEqual(interrupted, []);
+          assert.lengthOf((yield* engine.getThreadProjection(threadId)).runs, 1);
+        }).pipe(Effect.provide(layer));
+      }),
+    ),
 );
 
 it.effect.each([

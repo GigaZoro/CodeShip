@@ -838,7 +838,7 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
     RunId.pipe(
       Schema.annotateEncoded({
         description:
-          "To resume a stopped run: the send fails unless that run is still the thread's latest and it stopped on a usage limit, a network error or an interrupt.",
+          "To resume a stopped run (the thread's latest, stopped on a usage limit, a network error or an interrupt), or with mode 'restart' to recover it while it still runs.",
       }),
     ),
   ),
