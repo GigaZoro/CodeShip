@@ -1,8 +1,3 @@
-## 2026-12-01 — Child chats can nest under their parent
-
-- A new opt-in setting, **Nest child chats** (Settings → General, or the command palette), lists forks and launched chats under the chat they came from, folded by default with a count, up to two levels deep. It works on web, desktop and mobile, and pins and folders still decide where a chat lists.
-- On web and desktop, **Show only this chat's family** in a row's context menu or the command palette shows only the chat that family started from and every chat that came from it, behind a strip that clears the filter.
-
 ## 2026-11-30 — Running tools shimmer without repainting, and streamed text fades in faster
 
 - A running tool's label in the chat now uses the same light sweep as Thinking, which the GPU moves without repainting the text. The old label shine repainted the row on every step for as long as a tool stayed silent. Reduced motion keeps the row still, and calm status colours show its label at full contrast without the sweep.
