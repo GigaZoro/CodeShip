@@ -18,8 +18,8 @@ export function useThreadListV2ShelfPreferences() {
   const chatParentOpenState = useAtomValue(chatParentOpenStateAtom);
   const setChatParentOpenState = useAtomSet(chatParentOpenStateAtom);
   const chatNesting = nestChildChats ? { openState: chatParentOpenState } : null;
-  const setNestedChildrenOpen = (threadKey: string, open: boolean) =>
-    setChatParentOpenState((state) => setChatParentOpen(state, threadKey, open));
+  const setNestedChildrenOpen = (threadKey: string, open: boolean, openChatKey: string | null) =>
+    setChatParentOpenState((state) => setChatParentOpen(state, threadKey, open, openChatKey));
   const workingShelfExpanded =
     loaded && preferencesResult.value.threadListWorkingShelfExpanded === true;
   const grouping: SidebarGrouping = {

@@ -720,7 +720,9 @@ function ThreadNavigationSidebarPane(
             nestDepth={item.item.nestDepth}
             nestedChildCount={item.item.nestedChildCount}
             nestedChildrenExpanded={item.item.nestedChildrenExpanded}
-            onSetNestedChildrenOpen={setNestedChildrenOpen}
+            onSetNestedChildrenOpen={(key, open) =>
+              setNestedChildrenOpen(key, open, props.selectedThreadKey ?? null)
+            }
             environmentLabel={
               Object.keys(savedConnectionsById).length > 1
                 ? (savedConnectionsById[thread.environmentId]?.environmentLabel ?? null)

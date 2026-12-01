@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { chatFamily, nestChatRows } from "./chatNesting.ts";
+import { chatFamily, nestChatRows, setChatParentOpen } from "./chatNesting.ts";
 
 interface Chat {
   readonly id: string;
@@ -95,6 +95,19 @@ describe("nestChatRows", () => {
       revealKey: "b",
     });
     expect(shape(rows)).toEqual(["a(1)", "  b"]);
+  });
+
+  it("keeps a parent closed when the user closed it over the revealed row, until another opens", () => {
+    const threads = [chat("a"), chat("b", "a"), chat("c", "a")];
+    const openState = setChatParentOpen(new Map(), "a", false, "b");
+    expect(shape(nestChatRows(threads, accessors, { openState, revealKey: "b" }))).toEqual([
+      "a(2)",
+    ]);
+    expect(shape(nestChatRows(threads, accessors, { openState, revealKey: "c" }))).toEqual([
+      "a(2)",
+      "  b",
+      "  c",
+    ]);
   });
 });
 

@@ -1887,8 +1887,6 @@ export default function Sidebar({
   const threads = useQuietThreadShells();
   const chatFamilyFocus = useSidebarChatFamilyFocus();
   const setChatParentOpenState = useAtomSet(chatParentOpenStateAtom);
-  const toggleNestedChildren = (threadKey: string, open: boolean) =>
-    setChatParentOpenState((state) => setChatParentOpen(state, threadKey, open));
   const lastActivityOrder = useAtomValue(environmentThreadShells.lastActivityOrderAtom(threadSort));
   const locallyUnreadKeys = useLocallyUnreadThreadKeys(threads);
   const nowMs = useSidebarClock(threads, inboxReturns);
@@ -1911,6 +1909,8 @@ export default function Sidebar({
             ),
           ),
         );
+  const toggleNestedChildren = (threadKey: string, open: boolean) =>
+    setChatParentOpenState((state) => setChatParentOpen(state, threadKey, open, routeRowThreadKey));
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
 
   // History, the palette and links can open a thread the scope hides or the list

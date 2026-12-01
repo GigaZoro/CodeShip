@@ -21,13 +21,16 @@ export interface NestedChatRow<T> {
 
 const NO_PARENT = -1;
 
-/** Rows the user opened (true) or closed (false); any other row starts closed. */
-export type ChatParentOpenState = ReadonlyMap<string, boolean>;
+/**
+ * Rows the user opened (true) or closed; any other row starts closed. A close records the chat
+ * that was open then (or false), so revealing that same chat no longer reopens the row.
+ */
+export type ChatParentOpenState = ReadonlyMap<string, boolean | string>;
 
 /**
  * Lists each chat under its parent when both are in `threads` (one section or folder, in display
- * order), at most 2 deep. Closed rows hide their children, but `revealKey` (the open chat) always
- * opens its ancestors. O(n): each ancestry resolves once, a cycle breaks where it closes.
+ * order), at most 2 deep. Closed rows hide their children, but `revealKey` (the open chat) opens
+ * its ancestors unless the user closed one while that chat was open. O(n): each ancestry resolves once, a cycle breaks where it closes.
  */
 export function nestChatRows<T>(
   threads: ReadonlyArray<T>,
@@ -98,15 +101,18 @@ export function nestChatRows<T>(
   const expanded = new Set<number>();
   for (const [key, open] of options.openState) {
     const index = indexByKey.get(key);
-    if (open && index !== undefined) expanded.add(index);
+    if (open === true && index !== undefined) expanded.add(index);
   }
   const reveal =
     options.revealKey === undefined || options.revealKey === null
       ? undefined
       : indexByKey.get(options.revealKey);
+  const revealAncestor = (index: number) => {
+    if (options.openState.get(keys[index]!) !== options.revealKey) expanded.add(index);
+  };
   if (reveal !== undefined && depth[reveal]! > 0) {
-    expanded.add(rootOf[reveal]!);
-    if (depth[reveal]! > 1) expanded.add(atDepth1[reveal]!);
+    revealAncestor(rootOf[reveal]!);
+    if (depth[reveal]! > 1) revealAncestor(atDepth1[reveal]!);
   }
 
   const rows: NestedChatRow<T>[] = [];
@@ -188,10 +194,12 @@ export const chatParentOpenStateAtom = Atom.make<ChatParentOpenState>(
   new Map<string, boolean>(),
 ).pipe(Atom.keepAlive);
 
+/** `openChatKey` is the chat open when the user acts, so a close sticks while it stays open. */
 export function setChatParentOpen(
   state: ChatParentOpenState,
   key: string,
   open: boolean,
+  openChatKey: string | null = null,
 ): ChatParentOpenState {
-  return new Map(state).set(key, open);
+  return new Map(state).set(key, open || (openChatKey ?? false));
 }

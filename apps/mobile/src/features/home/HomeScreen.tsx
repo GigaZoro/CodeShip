@@ -642,7 +642,7 @@ export function HomeScreen(props: HomeScreenProps) {
         nestDepth={item.item.nestDepth}
         nestedChildCount={item.item.nestedChildCount}
         nestedChildrenExpanded={item.item.nestedChildrenExpanded}
-        onSetNestedChildrenOpen={setNestedChildrenOpen}
+        onSetNestedChildrenOpen={(key, open) => setNestedChildrenOpen(key, open, selectedThreadKey)}
         environmentLabel={
           Object.keys(props.savedConnectionsById).length > 1
             ? (props.savedConnectionsById[thread.environmentId]?.environmentLabel ?? null)
