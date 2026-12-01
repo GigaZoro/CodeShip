@@ -111,15 +111,15 @@ describe("SettingScope", () => {
   ] as const)("keeps the pill when the scoped machine %s", async (_, machine, capability) => {
     await using _screen = await render(
       <SettingsScopeProvider search={{ machine }} onChange={() => {}}>
-        <SettingScope setting="auto-mode" requires={[capability]}>
+        <SettingScope setting="delegated-task-models" requires={[capability]}>
           <SettingsRow
-            {...searchableSetting("auto-mode")}
-            control={<TargetMachines id="auto-mode" />}
+            {...searchableSetting("delegated-task-models")}
+            control={<TargetMachines id="delegated-task-models" />}
           />
         </SettingScope>
       </SettingsScopeProvider>,
     );
-    const title = searchableSetting("auto-mode").title;
+    const title = searchableSetting("delegated-task-models").title;
     await expect
       .element(page.getByText(`Not available on ${machine}.`, { exact: false }))
       .toBeVisible();
@@ -128,7 +128,9 @@ describe("SettingScope", () => {
     await userEvent.click(page.getByRole("button", { name: /^Environment scope:/ }));
     await userEvent.click(page.getByRole("menuitemradio", { name: /^remote/ }));
 
-    await expect.element(page.getByLabelText("auto-mode writes to")).toHaveTextContent("remote");
+    await expect
+      .element(page.getByLabelText("delegated-task-models writes to"))
+      .toHaveTextContent("remote");
   });
 
   it("leaves a page that filters by machine on its own scope", async () => {

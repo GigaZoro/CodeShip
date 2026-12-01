@@ -1275,16 +1275,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
-    id: "auto-mode",
-    title: msg("Auto"),
-    to: "/settings/providers",
-    scope: "environment",
-    searchTerms: [
-      "auto mode model provider account choose allowance usage limit quota reset times",
-    ],
-    providerSettingsOnly: true,
-  },
-  {
     id: "account-failover",
     title: msg("Account order"),
     to: "/settings/providers",

@@ -8,7 +8,6 @@ const MODELS_TAB_TARGETS: ReadonlySet<string> = new Set([
   "last-picked-model",
   "fallback-model",
   "scheduled-task-model",
-  "auto-mode",
   "text-generation-model",
   "thread-title-instructions",
   "source-control-writer-model",

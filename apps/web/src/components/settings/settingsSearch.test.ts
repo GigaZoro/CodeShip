@@ -338,7 +338,6 @@ describe("searchSettings", () => {
       ["Default for new threads", "default-model"],
       ["Use the last picked model", "last-picked-model"],
       ["Fallback model", "fallback-model"],
-      ["Auto mode", "auto-mode"],
       ["Titles and background text", "text-generation-model"],
       ["Commit and pull request writing", "source-control-writing-style"],
       ["Commit and pull request writing model", "source-control-writer-model"],

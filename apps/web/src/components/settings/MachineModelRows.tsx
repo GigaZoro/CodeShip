@@ -180,20 +180,6 @@ function MachineModelControl({
   );
 }
 
-/** Auto: what the model pickers' Auto choice does on this machine. */
-export function AutoModeModelRow() {
-  const machine = use(MachineModelsContext);
-  if (!machine?.supportsQuotaAwareAuto) return null;
-  return (
-    <SettingsRow
-      {...searchableSetting("auto-mode")}
-      description={t(
-        "Auto chooses a provider when work starts, using available allowance and reset times.",
-      )}
-    />
-  );
-}
-
 /** Delegated tasks: the model each role runs when an agent hands off work without naming one. */
 export function DelegatedTaskModelRow() {
   const machine = use(MachineModelsContext);
