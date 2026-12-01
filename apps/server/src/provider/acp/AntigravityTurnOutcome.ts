@@ -28,7 +28,13 @@ const ERROR_STEP_TYPE = 17;
 // The harness error text leads the payload; a Go stack trace follows it.
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 // The Go harness's rendering of a Google API error, as the agent's api_errors.py reads it.
-const API_ERROR = /Error (\d{3}), Message: (.+?), Status: ([A-Z_]+)/s;
+// A body that is not Google's JSON, as from the agent's local proxy, leaves Go the HTTP status line.
+const API_ERROR = /Error (\d{3}), Message: (.+?), Status: ([A-Z_]+|\d{3}(?: [A-Za-z]+)*)/s;
+// The agent's local proxy loses Google mid-reply (it waits 300s for the next bytes) and writes
+// its own status line into the open stream.
+const BROKEN_STREAM = /invalid stream chunk: HTTP\/1\.[01] (\d{3})\b/;
+// The harness's own error line, ahead of the next protobuf field or the stack trace.
+const HARNESS_ERROR_LINE = /agent executor error: ([^\u0000-\u001f\ufffd]+)/;
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
 const QUOTA_MODEL = /\bmetadata:map\[[^\]]*?\bmodel:([^\s\]]+)/;
 const RESET_TIMESTAMP = /\bquotaResetTimeStamp:([^\s\]]+)/;
@@ -97,6 +103,14 @@ function resetAtFrom(text: string, now: DateTime.Utc): string | undefined {
   return delayMs > 0 ? DateTime.formatIso(DateTime.add(now, { milliseconds: delayMs })) : undefined;
 }
 
+/** The harness's first error line, once: it renders a wrapped error as `text: text`. */
+function harnessErrorLine(text: string): string | undefined {
+  const line = HARNESS_ERROR_LINE.exec(text)?.[1]?.trim();
+  if (!line) return undefined;
+  const half = line.slice(0, (line.length - 2) / 2);
+  return line === `${half}: ${half}` ? half : line;
+}
+
 function turnFailure(
   stopReason: EffectAcpSchema.StopReason,
   step: LastStep | undefined,
@@ -128,18 +142,22 @@ function turnFailure(
       modelScope,
     });
   }
-  if (apiError === null) {
+  const line = harnessErrorLine(text);
+  const brokenStream = apiError === null ? BROKEN_STREAM.exec(line ?? "") : null;
+  const httpStatus = apiError?.[1] ?? brokenStream?.[1];
+  if (httpStatus === undefined) {
     return makeProviderFailure({
       class: "provider_error",
-      message: "Antigravity stopped this turn because of an error.",
+      message: line ?? "Antigravity stopped this turn because of an error.",
     });
   }
-  const [, httpStatus, message, status] = apiError;
+  const status = apiError?.[3];
   const rateLimited = httpStatus === "429" || status === "RESOURCE_EXHAUSTED";
   return makeProviderFailure({
     class: rateLimited ? "usage_limit" : "provider_error",
-    message: message!.trim(),
-    code: status ?? null,
+    message: apiError?.[2]!.trim() ?? line!,
+    // A status line in place of Google's status name leaves the HTTP status as the code.
+    code: status === undefined || /^\d/.test(status) ? httpStatus : status,
     retryable: rateLimited || Number(httpStatus) >= 500,
     modelScope: rateLimited ? modelScope : undefined,
   });
