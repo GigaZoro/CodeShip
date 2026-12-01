@@ -1,0 +1,12 @@
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+
+export default Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    CREATE INDEX orchestration_v2_workflow_participants
+    ON orchestration_v2_projection_subagents (
+      thread_id, COALESCE(json_extract(payload_json, '$.workflowParticipation.declaredBy'), subagent_id)
+    ) WHERE json_type(payload_json, '$.workflowParticipation') = 'object'
+  `;
+});

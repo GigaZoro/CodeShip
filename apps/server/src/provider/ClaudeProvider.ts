@@ -1284,7 +1284,8 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
     });
     if (
       capabilities.apiProvider !== "firstParty" ||
-      capabilities.apiKeySource !== "none" ||
+      (capabilities.apiKeySource !== "none" &&
+        !(capabilities.apiKeySource === undefined && capabilities.tokenSource === "claude.ai")) ||
       !(
         ["oauth", "claude.ai", "CLAUDE_CODE_OAUTH_TOKEN"].includes(
           capabilities.tokenSource ?? "",

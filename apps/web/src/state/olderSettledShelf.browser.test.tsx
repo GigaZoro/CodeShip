@@ -109,6 +109,7 @@ describe("useOlderSettledShelf", () => {
         delegatedUnderParent: new Set(),
         hiddenTaskThreadKeys: new Set(),
         routeRowThreadKey: null,
+        familyKeys: null,
         grouping: { projects: null, machines: null },
         nowMs: Date.parse("2026-11-22T00:00:00.000Z"),
       });

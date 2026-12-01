@@ -18,6 +18,16 @@ import { ModelSelection } from "./modelSelection.ts";
 export const ManualStepKind = Schema.Literals(["needs-you", "hands-on"]);
 export type ManualStepKind = typeof ManualStepKind.Type;
 
+/** Why a step needs a person; agents file hands-on steps only for these. */
+export const ManualStepReason = Schema.Literals([
+  "money",
+  "bot-check",
+  "legal",
+  "hardware",
+  "break-glass",
+]);
+export type ManualStepReason = typeof ManualStepReason.Type;
+
 /** A Waiting thread on one machine's pending list in ThreadPage. */
 export const ManualStep = Schema.Struct({
   /** The ThreadPage thread's id; several machines list the same thread under this id. */
@@ -33,6 +43,16 @@ export const ManualStep = Schema.Struct({
   url: Schema.String,
   /** The chat that holds the step, from a `Chat: <t3-thread://v2/…>` line in the description. */
   chat: Schema.optional(ScopedThreadRef),
+  /**
+   * From a `Class: <key> · Reason: … · Probe: … · Blocked by: AB#…` line. Steps of one class share
+   * a root cause, so clients show them as one item.
+   */
+  classKey: Schema.optional(Schema.String),
+  reason: Schema.optional(ManualStepReason),
+  /** The check that closes the step once it passes. */
+  probe: Schema.optional(Schema.String),
+  /** The work item that fixes the root cause, such as `AB#8524`. */
+  blockedBy: Schema.optional(Schema.String),
 });
 export type ManualStep = typeof ManualStep.Type;
 

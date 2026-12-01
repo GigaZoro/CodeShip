@@ -46,7 +46,9 @@ export function ModelSelectionControl({
 }) {
   const entry = entries.find((candidate) => candidate.instanceId === shown.instanceId);
   const save = (next: ModelSelection) => {
-    const reason = disabledReason?.(next.instanceId, next.model) ?? null;
+    const reason = next.quotaAwareAuto
+      ? null
+      : (disabledReason?.(next.instanceId, next.model) ?? null);
     if (reason !== null) {
       toastManager.add({
         type: "error",

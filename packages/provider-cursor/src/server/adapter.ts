@@ -62,7 +62,10 @@ import {
   rewriteCursorSkillMentions,
 } from "./skills.ts";
 import { cursorWorkspaceMcpServers } from "./workspaceMcpServers.ts";
-import { t3OrchestrationPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  activeAutoCoordinatorBlock,
+  t3OrchestrationPrompt,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makeProviderFailure, providerErrorClass } from "@t3tools/provider-core/server/failure";
@@ -2881,6 +2884,17 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           },
           interrupted: string | undefined,
         ) {
+          const coordinator =
+            turnInput.autoModeInstructions === undefined
+              ? undefined
+              : activeAutoCoordinatorBlock(
+                  turnInput.autoModeInstructions,
+                  mcpServers !== undefined &&
+                    !turnInput.message.text.trimStart().startsWith("/") &&
+                    (yield* mcpSessions.read(turnInput.threadId))?.capabilities?.has(
+                      "orchestration",
+                    ) === true,
+                );
           const rawText = turnInput.message.text;
           if (rawText.trim() === "/compress" && turnInput.message.attachments.length === 0) {
             return { message: "/compress", prompt: undefined, runtimeInstructions: undefined };
@@ -2948,11 +2962,13 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           });
           // Resend only on a new/compacted/rewound conversation or when the instructions change.
           const sendRuntimeInstructions = delivered.runtime !== runtimeInstructions;
-          const text = sendRuntimeInstructions
-            ? userText.length === 0
-              ? runtimeInstructions
-              : `${userText}\n\n${runtimeInstructions}`
-            : userText;
+          const text = [
+            userText,
+            coordinator,
+            sendRuntimeInstructions ? runtimeInstructions : undefined,
+          ]
+            .filter((part) => part !== undefined && part.length > 0)
+            .join("\n\n");
           return {
             message: images.length === 0 ? text : ({ text, images } satisfies SDKUserMessage),
             prompt: userText,
@@ -2979,6 +2995,27 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               modelSelection: turnInput.modelSelection,
               runtimePolicy: turnInput.runtimePolicy,
             });
+            const expected = turnInput.expectedExecutionProfile;
+            if (expected !== undefined) {
+              const observed =
+                agent.session.readModel === undefined ? undefined : yield* agent.session.readModel;
+              const native = cursorSdkModelSelection(turnInput.modelSelection);
+              if (
+                observed === undefined ||
+                observed.id !== expected.model ||
+                native.id !== expected.model ||
+                !(native.params ?? []).every((parameter) => {
+                  const matches = observed.params?.filter(({ id }) => id === parameter.id) ?? [];
+                  return matches.length === 1 && matches[0]?.value === parameter.value;
+                })
+              ) {
+                return yield* ProviderAdapter.executionProfileRefusal(
+                  CursorAgentSdk.CURSOR_PROVIDER,
+                  turnInput,
+                  "Cursor did not acknowledge the selected model and options.",
+                );
+              }
+            }
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
             const mcpServers = cursorMcpServers(mcpSession);
             const hasDeviceTools =
@@ -3255,15 +3292,16 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           },
           (effect, turnInput) =>
             effect.pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver: CursorAgentSdk.CURSOR_PROVIDER,
-                    threadId: turnInput.threadId,
-                    providerThreadId: turnInput.providerThread.id,
-                    runId: turnInput.runId,
-                    cause,
-                  }),
+              Effect.mapError((cause) =>
+                ProviderAdapter.isTurnStartError(cause)
+                  ? cause
+                  : new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver: CursorAgentSdk.CURSOR_PROVIDER,
+                      threadId: turnInput.threadId,
+                      providerThreadId: turnInput.providerThread.id,
+                      runId: turnInput.runId,
+                      cause,
+                    }),
               ),
             ),
         );
@@ -3287,6 +3325,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
         yield* Effect.addFinalizer(() => closeSession());
 
         const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+          confirmsExecutionProfile: true,
           instanceId: adapterOptions.instanceId,
           driver: CursorAgentSdk.CURSOR_PROVIDER,
           providerSessionId: input.providerSessionId,

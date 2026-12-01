@@ -144,6 +144,7 @@ import {
   t3AcpPromptWithInstructions,
   type T3AcpInstructionState,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { activeAutoCoordinatorBlock } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -452,6 +453,7 @@ interface AcpPromptOutcomeFailure {
 }
 
 export interface AcpAdapterV2Flavor {
+  readonly requiresAutoModelFunding?: true;
   readonly buildAttachmentPrompt?: (input: {
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -10512,8 +10514,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             deliveredContext,
             isNativeSlashCommand,
           );
+          const coordinator = activeAutoCoordinatorBlock(
+            turnInput.autoModeInstructions,
+            !isNativeSlashCommand && mcpSession?.capabilities?.has("orchestration") === true,
+          );
           const text = t3AcpPromptWithInstructions({
-            prompt: messageText,
+            prompt: coordinator === undefined ? messageText : `${coordinator}\n\n${messageText}`,
             state: instructionState,
             ...(previousInstructionState === undefined || compactionMarker !== undefined
               ? {}
@@ -10938,6 +10944,67 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             );
             const needsSessionActivation =
               (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartAfterInterrupt;
+            yield* Ref.set(lastTurnRoute, {
+              threadId: requestedTurnInput.threadId,
+              providerThreadId: requestedTurnInput.providerThread.id,
+            });
+            yield* Ref.set(suppressPostSettleMonitorPrompt, false);
+            yield* Ref.set(handledBackgroundTaskIdsInActiveTurn, new Set());
+            const {
+              turnInput: delivery,
+              frames,
+              continuationWasRequested,
+            } = yield* continuationPermit.withPermit(
+              Effect.gen(function* () {
+                const message = requestedTurnInput.message;
+                const wasRequested = yield* Ref.get(continuationRequested);
+                const generation = yield* Ref.get(continuationGeneration);
+                const providerWake = acpIsProviderContinuationMessage(message);
+                const wake = providerWake ? acceptedWakes.get(message.messageId) : undefined;
+                if (
+                  !needsSessionActivation &&
+                  wake !== undefined &&
+                  wake.runtimeGeneration === (yield* Ref.get(runtimeCallbackGeneration)) &&
+                  wake.sessionId === requestedSessionId &&
+                  wake.threadId === requestedTurnInput.threadId &&
+                  wake.providerThreadId === requestedTurnInput.providerThread.id
+                ) {
+                  acceptedWakes.delete(message.messageId);
+                  wakeEvidence.attached();
+                  let frames = wake.frames;
+                  const ownsOffer = wake.offerGeneration === generation;
+                  if (ownsOffer) {
+                    frames = frames.concat(
+                      yield* takeWakeFrames(requestedSessionId, wake.promptIds),
+                    );
+                    yield* Ref.update(continuationGeneration, (value) => value + 1);
+                    yield* Ref.set(continuationRequested, false);
+                  }
+                  return {
+                    turnInput: requestedTurnInput,
+                    frames,
+                    continuationWasRequested: ownsOffer && wasRequested,
+                  };
+                }
+                const turnInput = providerWake
+                  ? {
+                      ...requestedTurnInput,
+                      message: { ...message, creationSource: "server" as const },
+                    }
+                  : requestedTurnInput;
+                // An older wake or intervening user turn can prompt while another wake awaits dispatch.
+                if (!wasRequested && !acpIsAppOwnedWakeTurn(turnInput.message)) {
+                  yield* Ref.set(wakeBuffer, []);
+                  if ((yield* Ref.get(runningBackgroundTaskIds)).size === 0)
+                    wakeEvidence.consume(true);
+                }
+                return { turnInput, frames: null, continuationWasRequested: false };
+              }),
+            );
+            const turnInput = yield* ProviderAdapter.resolveBufferedTurnInput(
+              delivery,
+              frames !== null,
+            );
             if (needsSessionActivation) {
               const activated = yield* activateSession(
                 requestedSessionId,
@@ -10957,7 +11024,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 activeInteractionMode,
                 requestedTurnInput.runtimePolicy.interactionMode,
               );
-            } else {
+            } else if (frames === null) {
               const configuredSelection = yield* Ref.get(activeSelection);
               const configuredInteractionMode = yield* Ref.get(activeInteractionMode);
               if (
@@ -11012,60 +11079,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 providerThreadId: requestedTurnInput.providerThread.id,
               });
             }
-            yield* validateModelSelection(requestedTurnInput.modelSelection);
-            yield* Ref.set(lastTurnRoute, {
-              threadId: requestedTurnInput.threadId,
-              providerThreadId: requestedTurnInput.providerThread.id,
-            });
-            yield* Ref.set(suppressPostSettleMonitorPrompt, false);
-            yield* Ref.set(handledBackgroundTaskIdsInActiveTurn, new Set());
-            const { turnInput, frames, continuationWasRequested } =
-              yield* continuationPermit.withPermit(
-                Effect.gen(function* () {
-                  const message = requestedTurnInput.message;
-                  const wasRequested = yield* Ref.get(continuationRequested);
-                  const generation = yield* Ref.get(continuationGeneration);
-                  const providerWake = acpIsProviderContinuationMessage(message);
-                  const wake = providerWake ? acceptedWakes.get(message.messageId) : undefined;
-                  if (
-                    wake !== undefined &&
-                    wake.runtimeGeneration === (yield* Ref.get(runtimeCallbackGeneration)) &&
-                    wake.sessionId === requestedSessionId &&
-                    wake.threadId === requestedTurnInput.threadId &&
-                    wake.providerThreadId === requestedTurnInput.providerThread.id
-                  ) {
-                    acceptedWakes.delete(message.messageId);
-                    wakeEvidence.attached();
-                    let frames = wake.frames;
-                    const ownsOffer = wake.offerGeneration === generation;
-                    if (ownsOffer) {
-                      frames = frames.concat(
-                        yield* takeWakeFrames(requestedSessionId, wake.promptIds),
-                      );
-                      yield* Ref.update(continuationGeneration, (value) => value + 1);
-                      yield* Ref.set(continuationRequested, false);
-                    }
-                    return {
-                      turnInput: requestedTurnInput,
-                      frames,
-                      continuationWasRequested: ownsOffer && wasRequested,
-                    };
-                  }
-                  const turnInput = providerWake
-                    ? {
-                        ...requestedTurnInput,
-                        message: { ...message, creationSource: "server" as const },
-                      }
-                    : requestedTurnInput;
-                  // An older wake or intervening user turn can prompt while another wake awaits dispatch.
-                  if (!wasRequested && !acpIsAppOwnedWakeTurn(turnInput.message)) {
-                    yield* Ref.set(wakeBuffer, []);
-                    if ((yield* Ref.get(runningBackgroundTaskIds)).size === 0)
-                      wakeEvidence.consume(true);
-                  }
-                  return { turnInput, frames: null, continuationWasRequested: false };
-                }),
-              );
+            const expected = turnInput.expectedExecutionProfile;
+            if (expected !== undefined) {
+              const observed =
+                runtime.getExecutionProfile === undefined
+                  ? undefined
+                  : yield* runtime.getExecutionProfile(requestedSessionId);
+              if (
+                observed === undefined ||
+                (flavor.requiresAutoModelFunding && !observed.modelFundingIncluded) ||
+                !ProviderAdapter.executionProfileMatches(expected, observed.model, observed.options)
+              ) {
+                return yield* ProviderAdapter.executionProfileRefusal(
+                  driver,
+                  turnInput,
+                  "ACP did not confirm the selected profile and its required funding in this session.",
+                );
+              }
+            }
+            if (frames === null) yield* validateModelSelection(turnInput.modelSelection);
             if (!acpIsAppOwnedWakeTurn(turnInput.message)) {
               yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
             }
@@ -11361,18 +11393,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           },
           (effect, turnInput) =>
             effect.pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver,
-                    threadId: turnInput.threadId,
-                    providerThreadId: turnInput.providerThread.id,
-                    runId: turnInput.runId,
-                    cause,
-                    // The prompt is sent from a forked fiber, and its failures settle the turn
-                    // instead of reaching here, so no prompt was sent when this fails.
-                    ...(refusedWithSessionIntact(cause) ? { refusedBeforePrompt: true } : {}),
-                  }),
+              Effect.mapError((cause) =>
+                ProviderAdapter.isTurnStartError(cause)
+                  ? cause
+                  : new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver,
+                      threadId: turnInput.threadId,
+                      providerThreadId: turnInput.providerThread.id,
+                      runId: turnInput.runId,
+                      cause,
+                      // The prompt is sent from a forked fiber, and its failures settle the turn
+                      // instead of reaching here, so no prompt was sent when this fails.
+                      ...(refusedWithSessionIntact(cause) ? { refusedBeforePrompt: true } : {}),
+                    }),
               ),
             ),
         );
@@ -11812,6 +11845,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 ),
               ),
           ),
+          resolvesBufferedTurns: true,
+          confirmsExecutionProfile: true,
           startTurn,
           ...(compactsContext
             ? {

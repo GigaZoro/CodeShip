@@ -25,7 +25,10 @@ import {
 } from "./Migrations.ts";
 import { seedLegacyCodeShipDatabase } from "./codeShipMigration.testkit.ts";
 import CompactOrchestrationIds from "./CodeShipMigrations/014_CompactOrchestrationIds.ts";
-import { reconcileCodeShipMigrationLedger } from "./reconcileCodeShipMigrationLedger.ts";
+import {
+  legacyCodeShipMigrationNames,
+  reconcileCodeShipMigrationLedger,
+} from "./reconcileCodeShipMigrationLedger.ts";
 import ScheduledTaskRunHistory from "./CodeShipMigrations/004_ScheduledTaskRunHistory.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
@@ -153,6 +156,79 @@ describe("runMigrations", () => {
       assert.deepEqual(yield* sql`SELECT * FROM scheduled_task_run_conditions`, []);
       assert.deepEqual(yield* runMigrations(), []);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "preserves incremental compaction progress when upgrading to Auto quota reporting",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toCodeShipMigrationInclusive: 36 });
+        yield* sql`INSERT INTO orchestration_v2_event_store_compaction (id, compacted_through_sequence)
+        VALUES (1, 41)`;
+        assert.deepEqual(yield* runMigrations({ toCodeShipMigrationInclusive: 58 }), [
+          [37, "UsageStopReplay"],
+          [38, "UsageStopSteerTargets"],
+          [39, "CommandRunLaterPidHolder"],
+          [40, "UsageLimitRefusals"],
+          [41, "CommandLaunchError"],
+          [42, "CommandResultReported"],
+          [43, "CommandWindowsIdentity"],
+          [44, "CommandExitStatusError"],
+          [45, "CommandStopLeftovers"],
+          [46, "TextGenerationUsage"],
+          [47, "ProviderThreadPinnedSystemInstructions"],
+          [48, "DetachedSessionHosts"],
+          [49, "ApiCreditBalances"],
+          [50, "LaunchedThreadIndex"],
+          [51, "SubagentsDropLaunchedFrom"],
+          [52, "OpeningUserMessageIndex"],
+          [53, "ActiveLaunchedThreadIndex"],
+          [54, "PayloadIndexesJsonValid"],
+          [55, "RunDemandIndex"],
+          [56, "AutoQuotaObservations"],
+          [57, "WorkflowParticipantIndex"],
+          [58, "AutoQuotaShadow"],
+        ]);
+        yield* sql`INSERT INTO auto_quota_shadow
+        (request_key, project_key, work_class, mode, observed_ms, event_cursor, funding_evidence)
+        VALUES ('existing', 'project', 'interactive', 'shadow', 5, 41, 'unknown')`;
+        assert.deepEqual(yield* runMigrations(), [[59, "AutoQuotaRequestTime"]]);
+        assert.deepEqual((yield* codeShipHistory).slice(-24), [
+          [36, "IncrementalEventStoreCompaction"],
+          [37, "UsageStopReplay"],
+          [38, "UsageStopSteerTargets"],
+          [39, "CommandRunLaterPidHolder"],
+          [40, "UsageLimitRefusals"],
+          [41, "CommandLaunchError"],
+          [42, "CommandResultReported"],
+          [43, "CommandWindowsIdentity"],
+          [44, "CommandExitStatusError"],
+          [45, "CommandStopLeftovers"],
+          [46, "TextGenerationUsage"],
+          [47, "ProviderThreadPinnedSystemInstructions"],
+          [48, "DetachedSessionHosts"],
+          [49, "ApiCreditBalances"],
+          [50, "LaunchedThreadIndex"],
+          [51, "SubagentsDropLaunchedFrom"],
+          [52, "OpeningUserMessageIndex"],
+          [53, "ActiveLaunchedThreadIndex"],
+          [54, "PayloadIndexesJsonValid"],
+          [55, "RunDemandIndex"],
+          [56, "AutoQuotaObservations"],
+          [57, "WorkflowParticipantIndex"],
+          [58, "AutoQuotaShadow"],
+          [59, "AutoQuotaRequestTime"],
+        ]);
+        assert.deepEqual(
+          yield* sql`SELECT compacted_through_sequence FROM orchestration_v2_event_store_compaction`,
+          [{ compacted_through_sequence: 41 }],
+        );
+        assert.deepEqual(yield* sql`SELECT request_key, requested_ms FROM auto_quota_shadow`, [
+          { request_key: "existing", requested_ms: null },
+        ]);
+        assert.deepEqual(yield* runMigrations(), []);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
   it.effect("refuses to start when another migration took a V2 id", () =>
@@ -538,6 +614,35 @@ it.effect.each([
         [],
       );
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("moves main's released Auto quota migrations past the sync's own fork migrations", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* runMigrations({ toMigrationInclusive: 77 });
+    let legacyId = 78;
+    for (const name of legacyCodeShipMigrationNames) {
+      yield* sql`INSERT INTO effect_sql_migrations (migration_id, name, created_at)
+        VALUES (${legacyId}, ${name}, '2026-11-28 01:02:03')`;
+      legacyId += 1;
+    }
+    yield* reconcileCodeShipMigrationLedger();
+    assert.deepEqual(
+      yield* sql`SELECT migration_id, name FROM codeship_migrations WHERE migration_id >= 52 ORDER BY migration_id`,
+      [
+        { migration_id: 52, name: "OpeningUserMessageIndex" },
+        { migration_id: 53, name: "ActiveLaunchedThreadIndex" },
+        { migration_id: 56, name: "AutoQuotaObservations" },
+        { migration_id: 57, name: "WorkflowParticipantIndex" },
+        { migration_id: 58, name: "AutoQuotaShadow" },
+        { migration_id: 59, name: "AutoQuotaRequestTime" },
+      ],
+    );
+    assert.deepEqual(
+      yield* sql`SELECT migration_id FROM effect_sql_migrations WHERE migration_id >= 78`,
+      [],
+    );
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
 it.effect("rolls back ledger reconciliation if a destination row conflicts", () =>

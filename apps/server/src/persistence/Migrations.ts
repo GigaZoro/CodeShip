@@ -193,6 +193,10 @@ import CodeShipMigration0052 from "./CodeShipMigrations/052_OpeningUserMessageIn
 import CodeShipMigration0053 from "./CodeShipMigrations/053_ActiveLaunchedThreadIndex.ts";
 import CodeShipMigration0054 from "./CodeShipMigrations/054_PayloadIndexesJsonValid.ts";
 import CodeShipMigration0055 from "./CodeShipMigrations/055_RunDemandIndex.ts";
+import CodeShipMigration0056 from "./CodeShipMigrations/056_AutoQuotaObservations.ts";
+import CodeShipMigration0057 from "./CodeShipMigrations/057_WorkflowParticipantIndex.ts";
+import CodeShipMigration0058 from "./CodeShipMigrations/058_AutoQuotaShadow.ts";
+import CodeShipMigration0059 from "./CodeShipMigrations/059_AutoQuotaRequestTime.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -373,6 +377,10 @@ const codeShipMigrationEntries = [
   [53, "ActiveLaunchedThreadIndex", CodeShipMigration0053],
   [54, "PayloadIndexesJsonValid", CodeShipMigration0054],
   [55, "RunDemandIndex", CodeShipMigration0055],
+  [56, "AutoQuotaObservations", CodeShipMigration0056],
+  [57, "WorkflowParticipantIndex", CodeShipMigration0057],
+  [58, "AutoQuotaShadow", CodeShipMigration0058],
+  [59, "AutoQuotaRequestTime", CodeShipMigration0059],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

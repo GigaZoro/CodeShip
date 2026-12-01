@@ -543,6 +543,7 @@ export interface ChatComposerProps {
     options?: {
       focusComposer?: boolean;
       autoAccount?: boolean;
+      quotaAwareAuto?: boolean;
       modelOptions?: ModelSelection["options"];
     },
   ) => void;
@@ -1152,6 +1153,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ...(quotaAwareAutoSelection ? { quotaAwareAuto: true } : {}),
   };
   const autoPick = autoModeTarget({
+    quotaAwareAuto: supportsQuotaAwareAuto,
     selection: selectedModelSelection,
     settings,
     accounts: providerStatuses,

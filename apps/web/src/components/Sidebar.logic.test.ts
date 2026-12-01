@@ -14,6 +14,7 @@ import {
   keepsSidebarFolderPreviewPlace,
   resolveSidebarSelectableThreads,
   partitionSidebarUserFolders,
+  sidebarNestedParentRowId,
   newThreadAsksForProject,
   ADD_PROJECT_SCOPE_ITEM_VALUE,
   filterSidebarProjectScopeItems,
@@ -34,6 +35,7 @@ import {
   sortInboxThreadsByReturn,
   resolveSidebarDropTarget,
   planSidebarThreadDrop,
+  sidebarDropOrders,
   resolveSidebarReorderableThreadKeys,
   sortPinnedThreadsForSidebar,
   sortProjectsByRecentActivity,
@@ -1317,6 +1319,52 @@ describe("Working shelf (beta)", () => {
       },
     );
 
+    describe("with child chats nested under their parent", () => {
+      const nested: readonly SidebarListItem[] = [
+        marker("pinned-header"),
+        row("p1", "pinned"),
+        marker("pinned-divider"),
+        row("a1", "active"),
+        row("c1", "active"),
+        row("a2", "active"),
+      ];
+      const plan = (activeKey: string, activeSection: SidebarSection, overId: string) =>
+        planSidebarThreadDrop({
+          activeKey,
+          activeSection,
+          target: resolveSidebarDropTarget(nested, activeKey, overId)!,
+          pinnedOrder: ["p1"],
+          pinnedKeysById: new Map([["p1", "m"]]),
+          activeOrder: ["c1", "a1", "a2"],
+          activeKeysById: new Map([
+            ["c1", "c"],
+            ["a1", "f"],
+            ["a2", "t"],
+          ]),
+          topLevelKeys: new Set(["p1", "a1", "a2"]),
+        });
+
+      it.each([
+        ["a top-level row dropped between a parent and its child", "a2", "c1"],
+        ["a child dropped inside its own section", "c1", "a2"],
+      ] as const)("leaves the order alone for %s", (_, activeKey, overId) => {
+        expect(plan(activeKey, "active", overId)).toEqual({ kind: "none" });
+      });
+
+      it("orders top-level rows only, so a child keeps following its parent", () => {
+        const moved = plan("a2", "active", "a1");
+        expect(moved.kind === "move-active" && moved.order).toEqual(["a2", "a1"]);
+        expect(moved.kind === "move-active" && moved.assignments.map(({ id }) => id)).toEqual([
+          "a2",
+        ]);
+      });
+
+      it("still pins a child dragged out of its section", () => {
+        const pinned = plan("c1", "active", "p1");
+        expect(pinned.kind === "pin" && pinned.order).toEqual(["c1", "p1"]);
+      });
+    });
+
     it("arranges the rows it can write when another row's server cannot store an order", () => {
       const plan = planSidebarThreadDrop({
         activeKey: "a2",
@@ -1981,6 +2029,28 @@ describe("partitionSidebarUserFolders", () => {
     ).toEqual([]);
   });
 
+  it("drops a saved or older-named folder with no listed thread when empty folders are not kept", () => {
+    const active = [thread("a1", "Family"), thread("a2")];
+    const result = partitionSidebarUserFolders({
+      saved: ["Machine care", "Family"],
+      older: ["Review loop"],
+      active,
+      folderActive: active,
+      settled: [thread("s1", "Settled family")],
+      keepEmpty: false,
+    });
+    expect(
+      result.folders.map((folder) => [
+        folder.entry.name,
+        folder.threads.length,
+        folder.settled.length,
+      ]),
+    ).toEqual([
+      ["Family", 1, 0],
+      ["Settled family", 0, 1],
+    ]);
+  });
+
   it("lists no folder for a thread outside Active and Settled", () => {
     // Pinned and snoozed threads sit in neither list, so they name no folder here.
     const result = partitionSidebarUserFolders({
@@ -2172,6 +2242,22 @@ describe("capSidebarFolderThreads", () => {
     });
     expect(capSidebarFolderThreads(ids, 1, keep, 4)).toEqual({ visible: ids, overflow: [] });
   });
+
+  it("counts a parent and the chats under it as one row, and pages in chats", () => {
+    // "a1" and "c1" sit under "a", "d1" under "d"; each family moves as one row.
+    const ids = ["a", "a1", "c1", "b", "c", "d", "d1", "e"];
+    const familyOf = (id: string) => (id === "a1" || id === "c1" ? "a" : id === "d1" ? "d" : id);
+    const keep = (id: string) => id === "d1";
+
+    expect(capSidebarFolderThreads(ids, 2, keep, undefined, familyOf)).toEqual({
+      visible: ["a", "a1", "c1", "b", "d", "d1"],
+      overflow: ["c", "e"],
+    });
+    expect(capSidebarFolderThreads(ids, 1, () => false, 4, familyOf)).toEqual({
+      visible: ["a", "a1", "c1", "b"],
+      overflow: ["c", "d", "d1", "e"],
+    });
+  });
 });
 
 describe("resolveSidebarFolderDot", () => {
@@ -2312,5 +2398,46 @@ describe("filterSidebarProjectScopeItems", () => {
 
     expect(filter("")).toEqual([ADD_PROJECT_SCOPE_ITEM_VALUE, "all", "p1"]);
     expect(filter("project")).toEqual(["p1"]);
+  });
+});
+
+describe("sidebarNestedParentRowId", () => {
+  const copies = new Set(["parent-in-folder"]);
+  it.each([
+    {
+      name: "a Working row under a parent copied from a folder",
+      parent: "parent-in-folder",
+      working: true,
+      expected: "copy:parent-in-folder",
+    },
+    {
+      name: "a Working row under a parent only on the shelf",
+      parent: "shelf-parent",
+      working: true,
+      expected: "shelf-parent",
+    },
+    {
+      name: "a folder row under its parent",
+      parent: "parent-in-folder",
+      working: false,
+      expected: "parent-in-folder",
+    },
+  ])("$name", ({ parent, working, expected }) => {
+    expect(sidebarNestedParentRowId(parent, working, copies)).toBe(expected);
+  });
+});
+
+describe("sidebarDropOrders", () => {
+  it("keeps a child whose parent is in another list top-level, and its key in the order", () => {
+    const chat = (key: string, parent: string | null = null) => ({ key, parent });
+    const keyOf = (thread: { key: string }) => thread.key;
+    const orders = sidebarDropOrders(
+      [chat("p1")],
+      [chat("c1", "f1"), chat("a1"), chat("a2", "a1")],
+      { keyOf, parentKeyOf: (thread) => thread.parent },
+      keyOf,
+    );
+    expect(orders.activeKeys).toEqual(["c1", "a1", "a2"]);
+    expect([...orders.topLevelKeys!].toSorted()).toEqual(["a1", "c1", "p1"]);
   });
 });

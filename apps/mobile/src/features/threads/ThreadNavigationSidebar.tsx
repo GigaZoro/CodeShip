@@ -264,6 +264,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,
+    chatNesting,
+    setNestedChildrenOpen,
   } = useThreadListV2ShelfPreferences();
   const connectionStateByEnvironmentId = new Map(
     workspaceEnvironments.map(
@@ -358,6 +360,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     selectedThreadKey,
     grouping,
     chatFolders,
+    chatNesting,
   });
   const moveListedThread = (thread: EnvironmentThreadShell, direction: ThreadMoveDestination) =>
     moveThread(thread, direction, getListedArrangement);
@@ -512,6 +515,10 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             providers={providersByEnvironmentId.get(thread.environmentId)}
             inMachineFolder={item.inMachineFolder}
             inProjectFolder={item.inProjectFolder}
+            nestDepth={item.item.nestDepth}
+            nestedChildCount={item.item.nestedChildCount}
+            nestedChildrenExpanded={item.item.nestedChildrenExpanded}
+            onSetNestedChildrenOpen={setNestedChildrenOpen}
             environmentLabel={
               Object.keys(savedConnectionsById).length > 1
                 ? (savedConnectionsById[thread.environmentId]?.environmentLabel ?? null)

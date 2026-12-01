@@ -151,6 +151,7 @@ const clientLaunchHarness = (input: {
   readonly dispatched?: Array<OrchestrationV2ServerCommand>;
   /** Projection reads beyond usage limits, such as the ones the user exemption makes. */
   readonly projections?: Partial<ProjectionStore.ProjectionStoreV2["Service"]>;
+  readonly previewQuotaRoute?: ThreadManagement.ThreadManagementServiceShape["previewQuotaRoute"];
 }) => {
   const callerThread = input.callerThreads?.[0]?.shell;
   const projectId = ProjectId.make("project:client-target");
@@ -237,6 +238,16 @@ const clientLaunchHarness = (input: {
       capabilities: new Set(["orchestration" as const]),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      previewQuotaRoute:
+        input.previewQuotaRoute ??
+        (() =>
+          Effect.succeed({
+            kind: "ready" as const,
+            selection: modelSelection,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            entitlement: null,
+            onCredits: false,
+          })),
       // A thread exists once a launch started it.
       getThreadShell: (threadId) => {
         const caller = input.callerThreads?.find(({ shell }) => shell.id === threadId);
@@ -717,6 +728,44 @@ it.effect("a launch with a model or option its provider does not advertise creat
   }),
 );
 
+it.effect("a linked route preview runs in the mode the confirmed thread starts in", () =>
+  Effect.gen(function* () {
+    const previewed: Array<RuntimeMode | undefined> = [];
+    const { projectId, dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "full-access",
+      defaultRuntimeMode: "approval-required",
+      client: { linked: true },
+      launched: [],
+      previewQuotaRoute: (request) =>
+        Effect.sync(() => {
+          previewed.push(request.runtimeMode);
+          return { kind: "unknown" as const };
+        }),
+    });
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+      ),
+    );
+    const preview = yield* toolkit
+      .handle("t3_thread_launch", {
+        title: "Review",
+        projectId,
+        launchId: `remote-delegate:${"a".repeat(64)}`,
+        delegatedFrom: laptopParent,
+        auto: JSON.stringify({ quotaAware: "preview" }),
+      })
+      .pipe(
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.provide(dependencies),
+        Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+      );
+    expect(preview.at(-1)?.result).toMatchObject({ code: "provider_unavailable" });
+    expect(previewed).toEqual(["approval-required"]);
+  }),
+);
+
 it.effect(
   "a linked environment's delegated task drops inherited options the model does not offer, also on a retry",
   () =>
@@ -822,18 +871,28 @@ it.effect(
       const launchWith = Effect.fn("test.launchWith")(function* (
         autoModeProvider: ProviderDriverKind | undefined,
         params: {
-          readonly auto?: boolean;
-          readonly modelSelection?: ModelSelection;
+          readonly auto?:
+            | boolean
+            | {
+                readonly quotaAware: true;
+                readonly options?: NonNullable<ModelSelection["options"]>;
+              };
+          // The tool parameters must be JSON; a quota binding's optional role may hold undefined.
+          readonly modelSelection?: Omit<ModelSelection, "quotaBinding">;
           readonly overrideModel?: ModelSelection;
+          readonly previewQuotaRoute?: ThreadManagement.ThreadManagementServiceShape["previewQuotaRoute"];
+          readonly defaultRuntimeMode?: RuntimeMode;
         },
       ) {
-        const { overrideModel, ...input } = params;
+        const { overrideModel, previewQuotaRoute, defaultRuntimeMode, ...input } = params;
         const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
         const { projectId, dependencies } = clientLaunchHarness({
           runtimeModeCeiling: "full-access",
           launched,
           ...(autoModeProvider === undefined ? {} : { autoModeProvider }),
           ...(overrideModel === undefined ? {} : { overrideModel }),
+          ...(previewQuotaRoute === undefined ? {} : { previewQuotaRoute }),
+          ...(defaultRuntimeMode === undefined ? {} : { defaultRuntimeMode }),
         });
         const toolkit = yield* ProjectToolkit.pipe(
           Effect.provide(
@@ -855,9 +914,42 @@ it.effect(
       expect((yield* launchWith(claude, { auto: true })).selections).toEqual([
         { instanceId: "claudeAgent", model: "claude-sonnet", autoAccount: true },
       ]);
+      const canary = yield* launchWith(undefined, { auto: true }).pipe(
+        Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+      );
+      expect(canary.selections).toMatchObject([{ quotaAwareAuto: true }]);
+      const options = [{ id: "effort", value: "xhigh" }];
+      const remote = yield* launchWith(undefined, { auto: { quotaAware: true, options } }).pipe(
+        Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+      );
+      expect(remote.selections).toMatchObject([{ quotaAwareAuto: true, options }]);
+      // The thread commits before its first message routes, so a launch with no route stops first.
+      const previewed: Array<RuntimeMode | undefined> = [];
+      const launchWithoutRoute = (defaultRuntimeMode?: RuntimeMode) =>
+        launchWith(undefined, {
+          auto: true,
+          ...(defaultRuntimeMode === undefined ? {} : { defaultRuntimeMode }),
+          previewQuotaRoute: (request) =>
+            Effect.sync(() => {
+              previewed.push(request.runtimeMode);
+              return { kind: "unknown" as const };
+            }),
+        }).pipe(
+          Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+        );
+      const noRoute = yield* launchWithoutRoute();
+      expect(noRoute.result).toMatchObject({
+        code: "auto_mode_unavailable",
+        message: expect.stringContaining("The thread was not created."),
+      });
+      expect(noRoute.selections).toEqual([]);
+      // A caller-less launch previews the project default mode it would start in.
+      yield* launchWithoutRoute("approval-required");
+      expect(previewed).toEqual(["full-access", "approval-required"]);
 
       for (const [refused, code] of [
         [yield* launchWith(undefined, { auto: true }), "auto_mode_unavailable"],
+        [yield* launchWith(claude, { auto: { quotaAware: true } }), "auto_mode_unavailable"],
         [
           yield* launchWith(claude, {
             auto: true,

@@ -66,6 +66,7 @@ import {
   type AcpSessionModeState,
   type AcpToolCallState,
 } from "./runtimeModel.ts";
+import { flattenSelectChoices } from "./sessionConfig.ts";
 
 const MAX_SHOWN_TOOL_CALL_IDS = 256;
 
@@ -1035,6 +1036,13 @@ function isAcpAuthenticationRequired(error: EffectAcpErrors.AcpError): boolean {
   return error._tag === "AcpRequestError" && error.code === -32000;
 }
 
+interface AcpExecutionProfileObservation {
+  readonly modelFundingIncluded: boolean;
+  readonly sessionId: string;
+  readonly model: string | undefined;
+  readonly options: ReadonlyArray<{ readonly id: string; readonly value: unknown }>;
+}
+
 export interface AcpSessionRuntimeStartResult {
   readonly sessionId: string;
   readonly initializeResult: EffectAcpSchema.InitializeResponse;
@@ -1088,6 +1096,9 @@ export class AcpSessionRuntime extends Context.Service<
     readonly getConfigOptions: Effect.Effect<ReadonlyArray<EffectAcpSchema.SessionConfigOption>>;
     /** The current configuration options, then each later change. */
     readonly configOptionChanges: Stream.Stream<ReadonlyArray<EffectAcpSchema.SessionConfigOption>>;
+    readonly getExecutionProfile?: (
+      sessionId: string,
+    ) => Effect.Effect<AcpExecutionProfileObservation | undefined>;
     readonly loadSession: (
       sessionId: string,
       options?: AcpSessionActivationOptions,
@@ -1251,6 +1262,26 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   );
   const assistantSegmentRef = yield* Ref.make<AcpAssistantSegmentState>({ nextSegmentIndex: 0 });
   const configOptionsRef = yield* SubscriptionRef.make(sessionConfigOptionsFromSetup(undefined));
+  let observedProfile: AcpExecutionProfileObservation | undefined;
+  const observeProfile = (
+    sessionId: string,
+    options: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+    legacy?: EffectAcpSchema.SessionModelState | null,
+  ) => {
+    const selector = findModelConfigOption(options);
+    const current = selector?.currentValue ?? legacy?.currentModelId;
+    const model = typeof current === "string" ? current : undefined;
+    const advertised = selector
+      ? flattenSelectChoices(selector.options).filter((choice) => choice.value === model)
+      : (legacy?.availableModels.filter((choice) => choice.modelId === model) ?? []);
+    observedProfile = {
+      sessionId,
+      model,
+      modelFundingIncluded:
+        advertised.length === 1 && advertised[0]!._meta?.["t3.codes/funding"] === "included",
+      options: options.map(({ id, currentValue }) => ({ id, value: currentValue })),
+    };
+  };
   const initializeStateRef = yield* Ref.make<AcpInitializeState>({ _tag: "NotStarted" });
   const startStateRef = yield* Ref.make<AcpStartState>({ _tag: "NotStarted" });
   const startupMetadataRef = yield* Ref.make<ReadonlyArray<EffectAcpSchema.SessionNotification>>(
@@ -1771,14 +1802,18 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
 
   // Counts applied `config_option_update`s; see setConfigOption.
   const configOptionUpdates = yield* Ref.make(0);
-  const processSessionUpdate = (notification: EffectAcpSchema.SessionNotification) =>
-    (notification.update.sessionUpdate === "config_option_update"
-      ? Ref.update(configOptionUpdates, (count) => count + 1).pipe(
-          Effect.andThen(Ref.update(sessionChangeCountRef, (count) => count + 1)),
-        )
-      : notification.update.sessionUpdate === "current_mode_update"
-        ? Ref.update(sessionChangeCountRef, (count) => count + 1)
-        : Effect.void
+  const processSessionUpdate = (notification: EffectAcpSchema.SessionNotification) => {
+    if (notification.update.sessionUpdate === "config_option_update") {
+      observeProfile(notification.sessionId, notification.update.configOptions);
+    }
+    return (
+      notification.update.sessionUpdate === "config_option_update"
+        ? Ref.update(configOptionUpdates, (count) => count + 1).pipe(
+            Effect.andThen(Ref.update(sessionChangeCountRef, (count) => count + 1)),
+          )
+        : notification.update.sessionUpdate === "current_mode_update"
+          ? Ref.update(sessionChangeCountRef, (count) => count + 1)
+          : Effect.void
     ).pipe(
       Effect.andThen(
         handleSessionUpdate({
@@ -1793,6 +1828,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         }),
       ),
     );
+  };
 
   yield* acp.handleSessionUpdate((notification) =>
     notificationSemaphore.withPermit(
@@ -1998,6 +2034,15 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       !Array.isArray(meta) &&
       (meta as { readonly t3SessionLoadReady?: unknown }).t3SessionLoadReady === "replay_idle";
     const extractedModelConfigId = extractModelConfigId(sessionSetupResult);
+    if (syntheticReplayIdle) {
+      observedProfile = undefined;
+    } else {
+      observeProfile(
+        sessionId,
+        sessionConfigOptionsFromSetup(sessionSetupResult),
+        sessionSetupResult.models,
+      );
+    }
     const nextModelConfigId =
       extractedModelConfigId ?? (syntheticReplayIdle ? current.modelConfigId : undefined);
     const nextModeState = parseSessionModeState(sessionSetupResult);
@@ -2304,7 +2349,15 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
                   Effect.tap((response) =>
                     Ref.get(configOptionUpdates).pipe(
                       Effect.flatMap((updatesNow) =>
-                        updatesNow === updatesBefore ? updateConfigOptions(response) : Effect.void,
+                        updatesNow === updatesBefore
+                          ? Effect.suspend(() => {
+                              observeProfile(
+                                started.sessionId,
+                                sessionConfigOptionsFromSetup(response),
+                              );
+                              return updateConfigOptions(response);
+                            })
+                          : Effect.void,
                       ),
                     ),
                   ),
@@ -2525,6 +2578,11 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     );
 
     yield* Ref.set(modeStateRef, parseSessionModeState(sessionSetupResult));
+    observeProfile(
+      sessionId,
+      sessionConfigOptionsFromSetup(sessionSetupResult),
+      sessionSetupResult.models,
+    );
     yield* SubscriptionRef.set(configOptionsRef, sessionConfigOptionsFromSetup(sessionSetupResult));
 
     const nextState = {
@@ -2706,6 +2764,8 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     getModeState: Ref.get(modeStateRef),
     getConfigOptions: SubscriptionRef.get(configOptionsRef),
     configOptionChanges: SubscriptionRef.changes(configOptionsRef),
+    getExecutionProfile: (sessionId) =>
+      Effect.sync(() => (observedProfile?.sessionId === sessionId ? observedProfile : undefined)),
     loadSession: (sessionId, activationOptions) =>
       start.pipe(
         Effect.flatMap((started) => {
@@ -2996,6 +3056,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             modelId,
             ...(meta === undefined ? {} : { _meta: meta }),
           };
+          observedProfile = undefined;
           return runLoggedSessionWrite(
             "session/set_model",
             payload,

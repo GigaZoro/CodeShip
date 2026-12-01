@@ -1,4 +1,5 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { chatParentOpenStateAtom, setChatParentOpen } from "@t3tools/client-runtime/chat-nesting";
 import type { SidebarGrouping } from "@t3tools/contracts/settings";
 import { AsyncResult } from "effect/reactivity";
 
@@ -14,6 +15,12 @@ export function useThreadListV2ShelfPreferences() {
   const settledShelfExpanded =
     loaded && preferencesResult.value.threadListSettledShelfExpanded === true;
   const workingShelfEnabled = loaded && preferencesResult.value.workingShelfEnabled !== false;
+  const nestChildChats = loaded && preferencesResult.value.nestChildChats === true;
+  const chatParentOpenState = useAtomValue(chatParentOpenStateAtom);
+  const setChatParentOpenState = useAtomSet(chatParentOpenStateAtom);
+  const chatNesting = nestChildChats ? { openState: chatParentOpenState } : null;
+  const setNestedChildrenOpen = (threadKey: string, open: boolean) =>
+    setChatParentOpenState((state) => setChatParentOpen(state, threadKey, open));
   const workingShelfExpanded =
     loaded && preferencesResult.value.threadListWorkingShelfExpanded === true;
   const grouping: SidebarGrouping = {
@@ -84,6 +91,8 @@ export function useThreadListV2ShelfPreferences() {
     snoozedShelfExpanded,
     workingShelfEnabled,
     workingShelfExpanded,
+    chatNesting,
+    setNestedChildrenOpen,
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,

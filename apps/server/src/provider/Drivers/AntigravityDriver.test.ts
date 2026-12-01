@@ -321,7 +321,7 @@ const layerDeps = ServerConfig.layerTest(process.cwd(), {
   Layer.provideMerge(
     Layer.succeed(
       HttpClient.HttpClient,
-      HttpClient.make(() => Effect.die("Unexpected provider update request")),
+      HttpClient.make(() => Effect.die("Unexpected provider HTTP request")),
     ),
   ),
   Layer.provideMerge(ServerSettings.layerTest()),

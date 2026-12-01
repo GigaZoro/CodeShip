@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- a short synchronous digest of a prompt; Effect Crypto is async and the summary is built synchronously.
+import { autoQuotaRollout } from "../orchestration-v2/autoQuotaRollout.ts";
 import {
   CommandId,
   type EnvironmentId,
@@ -11,7 +12,6 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@t3tools/contracts/model";
 import type {
   AutoRoutingConstraints,
   AutoRoutingDegradationReason,
@@ -31,6 +31,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import {
+  mcpAutoRouteEvidence,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   type OrchestratorMcpAskUserInput,
   type OrchestratorMcpAskUserResult,
@@ -81,6 +82,8 @@ import {
   type OrchestratorMcpThreadWaitResult,
   type OrchestratorMcpUpdateScheduledTaskInput,
 } from "@t3tools/contracts/orchestratorMcp";
+import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@t3tools/contracts/model";
+import { workflowParticipant } from "@t3tools/contracts/providerWorkflow";
 import { isProviderAvailable, type ServerProviderModel } from "@t3tools/contracts/provider";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
@@ -119,6 +122,7 @@ import { providerConstraints } from "../provider/providerConstraints.ts";
 import {
   acceptedOptionSelections,
   getProviderOptionCurrentValue,
+  modelSelectionsEqual,
   resolveSelectableModel,
   withAutoAccount,
 } from "@t3tools/shared/model";
@@ -159,6 +163,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
+import { acceptedLinkedSeat, linkedQuotaProof } from "../orchestration-v2/AutoQuotaRouting.ts";
 import {
   applyAutoRoutingConstraints,
   classifyAutoRequestComplexity,
@@ -169,6 +174,7 @@ import {
 import * as ApiCreditUsage from "../provider/ApiCreditUsage.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
+import * as RepoCapTuner from "../peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import { withRepoSlotOrUserRequest } from "../peer/RepoCapUserRequest.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -771,8 +777,15 @@ export const requireAutoModePick = (
   settings: Parameters<typeof autoModePick>[0]["settings"],
   providers: ReadonlyArray<ServerProvider>,
   projectId: ProjectId,
+  quotaAwareAuto = false,
 ) => {
-  const pick = autoModePick({ settings, accounts: providers, projectId, background: true });
+  const pick = autoModePick({
+    settings,
+    accounts: providers,
+    projectId,
+    background: true,
+    quotaAwareAuto,
+  });
   return pick === null
     ? Effect.fail(
         failure(
@@ -947,9 +960,80 @@ export const requireAccountWithRoom = Effect.fn("OrchestratorMcpService.requireA
       /** The thread a delegate is for, whose allowance of prepaid credits then applies. */
       readonly requesterThreadId?: ThreadId;
       readonly routingConstraints?: AutoRoutingConstraints | undefined;
+      readonly runtimeMode?: RuntimeMode;
+      readonly cwd?: string;
+      /**
+       * The thread being launched. Its first message routes as itself, so it is the requester
+       * Auto previews, and a linked Auto profile's proof names it.
+       */
+      readonly threadId?: ThreadId;
     },
     routing: Option.Option<AccountRouting.AccountRouting["Service"]>,
+    // A launch commits its thread before the first message routes, so check the route first.
+    previewQuotaRoute?: ThreadManagementService.ThreadManagementServiceShape["previewQuotaRoute"],
   ) {
+    if (input.selection.quotaAwareAuto) {
+      if (previewQuotaRoute === undefined) return;
+      const { runtimeMode, selection } = input;
+      const binding = selection.quotaBinding;
+      // A launched thread is not its launcher's subagent, so the launcher's allowance stays behind.
+      const requesterThreadId = input.threadId ?? input.requesterThreadId;
+      const route = yield* previewQuotaRoute({
+        projectId: input.projectId,
+        workClass: "delegated",
+        ...(input.background ? { background: true } : {}),
+        ...(requesterThreadId === undefined ? {} : { requesterThreadId }),
+        ...(input.routingConstraints === undefined
+          ? {}
+          : { routingConstraints: input.routingConstraints }),
+        ...(input.selection.options === undefined
+          ? {}
+          : { requiredOptions: input.selection.options }),
+        ...(runtimeMode === undefined ? {} : { runtimeMode }),
+        ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+        ...(binding
+          ? {
+              linkedSeat: acceptedLinkedSeat(binding, selection),
+              ...(binding.role ? { role: binding.role } : {}),
+            }
+          : {}),
+        accepts: (provider, profile) =>
+          (!binding ||
+            (provider.driver === binding.driver && modelSelectionsEqual(selection, profile))) &&
+          (runtimeMode === undefined ||
+            !provider.supportedRuntimeModes?.length ||
+            provider.supportedRuntimeModes.includes(runtimeMode)),
+      }).pipe(
+        Effect.mapError(() =>
+          failure(
+            "auto_mode_unavailable",
+            "Auto could not verify the destination state. Try again.",
+          ),
+        ),
+      );
+      if (route.kind === "ready") {
+        // As ThreadManagementService checks the accepted profile when the first message routes.
+        if (
+          !binding ||
+          (input.threadId !== undefined &&
+            route.entitlement !== null &&
+            route.driver === binding.driver &&
+            modelSelectionsEqual(selection, route.selection) &&
+            linkedQuotaProof(input.projectId, input.threadId, route) === binding.proof)
+        )
+          return;
+        return yield* failure(
+          "auto_mode_unavailable",
+          "The accepted linked Auto profile no longer has the same verified allowance. The thread was not created.",
+        );
+      }
+      return yield* failure(
+        "auto_mode_unavailable",
+        route.kind === "unknown"
+          ? "Auto has no eligible provider for this launch, and the next available time is unknown. The thread was not created."
+          : `Auto has no eligible route now; the earliest ${route.kind} recovery is ${DateTime.formatIso(DateTime.makeUnsafe(route.atMs))}. The thread was not created.`,
+      );
+    }
     if (Option.isNone(routing)) return;
     const limit = yield* routing.value.launchLimit(input);
     if (limit === null) return;
@@ -1060,14 +1144,35 @@ export const resolveLinkedDelegatedTaskModel = Effect.fn(
   readonly projectId: ProjectId;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly adapterIds: ReadonlyArray<ProviderInstanceId>;
+  readonly quotaAware: boolean;
 }) {
   const { role, explicitOptions, auto, settings, projectId, providers, adapterIds } = input;
   const configured = settings.delegatedTaskModelSelections[role];
   if (configured === undefined) return undefined;
+  if (configured.quotaAwareAuto === true && (auto === false || !input.quotaAware)) return undefined;
   const selection =
-    (auto === undefined && configured.autoAccount === true
-      ? autoModePick({ settings, accounts: providers, projectId })
-      : null) ?? configured;
+    configured.quotaAwareAuto === true
+      ? configured
+      : ((auto === undefined && configured.autoAccount === true
+          ? autoModePick({
+              settings,
+              accounts: providers,
+              projectId,
+              background: true,
+              quotaAwareAuto: input.quotaAware,
+            })
+          : null) ?? configured);
+  // Its instance only carries the model; the quota router picks the account, as delegate_task does.
+  if (selection.quotaAwareAuto === true) {
+    return explicitOptions === undefined
+      ? selection
+      : {
+          ...selection,
+          options:
+            (yield* requireOfferedOptions({ ...selection, options: explicitOptions }, undefined)) ??
+            [],
+        };
+  }
   const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
   if (
     provider === undefined ||
@@ -1728,6 +1833,7 @@ function threadRun(
   run: OrchestrationV2Run,
 ): OrchestratorMcpThreadRun {
   return {
+    ...mcpAutoRouteEvidence(run.autoRoute),
     runId: run.id,
     ordinal: run.ordinal,
     status: run.status,
@@ -1962,6 +2068,7 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
+  const quotaAwareAuto = (yield* autoQuotaRollout) === "canary";
   // Optional so test runtimes without provider state refuse no launch on a usage limit.
   const accountRouting = yield* Effect.serviceOption(AccountRouting.AccountRouting);
   const apiCreditUsage = yield* Effect.serviceOption(ApiCreditUsage.ApiCreditUsage);
@@ -1987,6 +2094,7 @@ const make = Effect.gen(function* () {
   const repoConcurrencyAdmission = yield* Effect.serviceOption(
     RepoConcurrencyAdmission.RepoConcurrencyAdmission,
   );
+  const repoCapTuner = yield* Effect.serviceOption(RepoCapTuner.RepoCapTuner);
 
   const readCapacity = () =>
     MachinePlacement.readLocalCapacity({
@@ -1994,6 +2102,7 @@ const make = Effect.gen(function* () {
       memoryAdmission,
       projections,
       projects,
+      repoCapTuner,
     });
 
   /** Everything a restricted review needs that the request alone can show, checked before any reuse or forwarding. */
@@ -3071,6 +3180,7 @@ const make = Effect.gen(function* () {
         ? undefined
         : yield* reviewAssignments.value.evidence(task.childThreadId);
     const result = {
+      ...mcpAutoRouteEvidence(childRun?.autoRoute),
       taskId: task.id,
       childThreadId: task.childThreadId,
       ...(reviewRound === undefined ? {} : { reviewRound }),
@@ -4567,7 +4677,11 @@ const make = Effect.gen(function* () {
       if (reviewAssignment !== undefined) {
         yield* requireRestrictableReview(scope.thread.threadId, input, reviewAssignment);
       }
-      if (input.auto === true && input.target !== undefined) {
+      const namesProvider =
+        input.target?.model !== undefined ||
+        input.target?.driverKind !== undefined ||
+        input.target?.providerInstanceId !== undefined;
+      if (input.auto === true && input.target !== undefined && (!quotaAwareAuto || namesProvider)) {
         return yield* failure("invalid_request", "Pass auto:true or target, not both.");
       }
       const key = yield* requestKey(input.clientRequestId);
@@ -4581,8 +4695,11 @@ const make = Effect.gen(function* () {
       const taskIds = [commandId, legacyCommandId].map((id) =>
         derive.delegatedTaskNode({ commandId: id }),
       );
+      const declaredBy = input.workflowParticipation?.declaredBy;
       const parent = yield* threadManagement
-        .getThreadRecords(scope.thread.threadId, ["runs", "subagents"], { subagentIds: taskIds })
+        .getThreadRecords(scope.thread.threadId, ["runs", "subagents"], {
+          subagentIds: declaredBy ? [...taskIds, declaredBy] : taskIds,
+        })
         .pipe(Effect.mapError(threadManagementFailure));
       if (
         input.role === "review" &&
@@ -4672,6 +4789,16 @@ const make = Effect.gen(function* () {
         return yield* input.mode === "wait"
           ? awaitTask(scope, original.id, parentRun, input.timeoutMs)
           : readTask(scope, original.id, false, parentRun);
+      }
+      if (input.role === undefined && input.workflowParticipation) {
+        const declaration =
+          input.workflowParticipation.rounds ??
+          parent.subagents.find((task) => task.id === declaredBy)?.workflowParticipation?.rounds;
+        const role =
+          original?.workflowRole ??
+          (declaration &&
+            workflowParticipant(declaration, input.workflowParticipation.participant)?.role);
+        if (role !== undefined) input = { ...input, role };
       }
       const delegateToEnvironment = (environmentId: EnvironmentId) =>
         remoteDelegation
@@ -4764,7 +4891,9 @@ const make = Effect.gen(function* () {
                   ),
                   parent.thread.modelSelection.model,
                 ),
-                inheritedAutoAccount: parent.thread.modelSelection.autoAccount === true,
+                inheritedAutoAccount:
+                  parent.thread.modelSelection.autoAccount === true ||
+                  parent.thread.modelSelection.quotaAwareAuto === true,
                 hasRoleSelection: roleSelection !== undefined,
                 input,
                 localCapacity: readCapacity,
@@ -4799,125 +4928,44 @@ const make = Effect.gen(function* () {
             },
             recheckBy,
           );
-        const targetPinsProviderOrModel =
-          input.target?.providerInstanceId !== undefined ||
-          input.target?.driverKind !== undefined ||
-          input.target?.model !== undefined;
-        const optionsOnlyRequired =
-          !targetPinsProviderOrModel && input.target?.options !== undefined
-            ? Array.isArray(input.target.options)
-              ? input.target.options.flatMap((entry) =>
-                  typeof entry?.id === "string" &&
-                  (typeof entry.value === "string" || typeof entry.value === "boolean")
-                    ? [{ id: entry.id, value: entry.value }]
-                    : [],
-                )
-              : Object.entries(input.target.options).flatMap(([id, value]) =>
-                  typeof value === "string" || typeof value === "boolean" ? [{ id, value }] : [],
-                )
-            : undefined;
-        const usesQuotaAwareFreshAuto =
-          committedThread === null &&
-          !isRetryOfAcceptedDelegation &&
-          input.auto !== false &&
-          !targetPinsProviderOrModel &&
-          Option.isSome(accountRouting) &&
-          accountRouting.value.selectFreshAuto !== undefined &&
-          (roleSelection?.quotaAwareAuto === true ||
-            (input.auto === true &&
-              (currentSettings.defaultModelSelection?.quotaAwareAuto === true ||
-                parent.thread.modelSelection.quotaAwareAuto === true)) ||
-            (input.auto === undefined &&
-              roleSelection === undefined &&
-              input.role === "review" &&
-              reviewAssignment === undefined &&
-              parent.thread.modelSelection.autoAccount === true &&
-              currentSettings.defaultModelSelection?.quotaAwareAuto === true));
-        const freshAutoResult = usesQuotaAwareFreshAuto
-          ? yield* Effect.gen(function* () {
-              const baseCapabilities = {
-                ...(optionsOnlyRequired !== undefined && optionsOnlyRequired.length > 0
-                  ? { requiredOptions: optionsOnlyRequired }
-                  : {}),
-                ...(reviewAssignment !== undefined
-                  ? { requiredDrivers: RESTRICTED_REVIEW_DRIVERS }
-                  : {}),
-              };
-              const baseRequest = {
-                ...(roleSelection?.quotaAwareAuto === true ? { selection: roleSelection } : {}),
-                projectId,
-                background: true,
-                discoverMcpSignIns: false,
-                requesterThreadId: parent.thread.id,
-                launchId: commandId,
-                ...(input.routing !== undefined ? { routingConstraints: input.routing } : {}),
-              };
-              const parentDriver = providers.find(
-                (provider) => provider.instanceId === parent.thread.modelSelection.instanceId,
-              )?.driver;
-              const preferOtherProviderForReview =
-                input.role === "review" &&
-                reviewAssignment === undefined &&
-                parentDriver !== undefined &&
-                input.routing?.excludeVendorFamily === undefined;
-              if (preferOtherProviderForReview) {
-                const crossProvider = yield* accountRouting.value.selectFreshAuto!({
-                  ...baseRequest,
-                  capabilities: {
-                    ...baseCapabilities,
-                    excludedDrivers: new Set([parentDriver]),
-                  },
-                });
-                if (crossProvider.status === "selected") {
-                  return crossProvider;
-                }
-              }
-              return yield* accountRouting.value.selectFreshAuto!({
-                ...baseRequest,
-                ...(Object.keys(baseCapabilities).length > 0
-                  ? { capabilities: baseCapabilities }
-                  : {}),
-              });
-            })
-          : undefined;
-        if (freshAutoResult?.status === "no_eligible") {
-          const until =
-            freshAutoResult.recovery === null
-              ? " until an account reports available usage again"
-              : ` until ${freshAutoResult.recovery.resetsAt}`;
-          return yield* failure(
-            "provider_unavailable",
-            `Auto has no eligible provider account${until}. The thread was not created. Retry when usage is available, or name another provider's model.`,
-          );
-        }
-        const freshAutoPick =
-          freshAutoResult?.status === "selected" ? freshAutoResult.selection : undefined;
         // A role's model set to Auto runs where Auto mode starts a new chat, and on its saved model
         // while Auto mode cannot run, as the Settings picker shows it.
         const autoPick =
           committedThread !== null
             ? undefined
-            : freshAutoPick !== undefined
-              ? freshAutoPick
-              : input.auto === true
-                ? yield* requireAutoModePick(currentSettings, providers, projectId)
-                : input.auto === undefined && roleSelection?.autoAccount === true
-                  ? (autoModePick({
-                      settings: currentSettings,
-                      accounts: providers,
-                      projectId,
-                      background: true,
-                    }) ?? undefined)
-                  : undefined;
-        const targetPinsModel = targetPinsProviderOrModel || input.target?.options !== undefined;
+            : input.auto === true ||
+                (quotaAwareAuto &&
+                  reviewAssignment === undefined &&
+                  input.auto === undefined &&
+                  input.role === "review" &&
+                  !roleSelection &&
+                  !namesProvider &&
+                  (parentRun.autoRoute !== undefined ||
+                    parent.thread.autoRouteOwnerRunId !== undefined))
+              ? yield* requireAutoModePick(currentSettings, providers, projectId, quotaAwareAuto)
+              : input.auto === undefined && roleSelection?.autoAccount === true
+                ? (autoModePick({
+                    settings: currentSettings,
+                    accounts: providers,
+                    projectId,
+                    background: true,
+                    quotaAwareAuto,
+                  }) ?? undefined)
+                : undefined;
+        const targetPinsModel =
+          input.target?.providerInstanceId !== undefined ||
+          input.target?.driverKind !== undefined ||
+          input.target?.model !== undefined ||
+          input.target?.options !== undefined;
         const autoRoutingBase =
-          freshAutoPick === undefined &&
           !isRetryOfAcceptedDelegation &&
           committedThread === null &&
           reviewAssignment === undefined &&
           input.routing !== undefined &&
           input.auto !== false &&
-          !targetPinsModel
+          !targetPinsModel &&
+          // Quota-aware Auto applies the constraints when ThreadManagementService routes the task.
+          autoPick?.quotaAwareAuto !== true
             ? (autoPick ??
               (roleSelection === undefined && parent.thread.modelSelection.autoAccount === true
                 ? (autoModePick({
@@ -4925,7 +4973,10 @@ const make = Effect.gen(function* () {
                     accounts: providers,
                     projectId,
                     background: true,
-                  }) ?? parent.thread.modelSelection)
+                  }) ??
+                  (parent.thread.modelSelection.quotaAwareAuto === true
+                    ? undefined
+                    : parent.thread.modelSelection))
                 : undefined))
             : undefined;
         const constrainedRoute =
@@ -4981,7 +5032,15 @@ const make = Effect.gen(function* () {
                   crossProviderFailoverFrom: undefined,
                 }
             : undefined;
-        const standIn = constrainedRoute?.selection ?? autoPick ?? roleSelection;
+        const standIn =
+          constrainedRoute?.selection ??
+          autoPick ??
+          (input.auto === false && roleSelection?.quotaAwareAuto ? undefined : roleSelection);
+        if (standIn?.quotaAwareAuto && !quotaAwareAuto)
+          return yield* failure(
+            "auto_mode_unavailable",
+            "Quota-aware Auto is unavailable on this environment.",
+          );
         let prefailoverCrossProviderFrom: ProviderInstanceId | undefined;
         const resolveParentDelegateTarget = Effect.gen(function* () {
           const settings = yield* readSettings;
@@ -5066,6 +5125,58 @@ const make = Effect.gen(function* () {
           }
           return yield* resolveDelegateTarget(inherited);
         });
+        // Assignment isolation binds one native account of a verified driver. The preview refuses
+        // before any thread exists; dispatch then routes among those drivers in the admission permit.
+        const restrictedQuotaPick = Effect.fn("OrchestratorMcpService.restrictedQuotaPick")(
+          function* (selection: ModelSelection) {
+            const preview = threadManagement.previewQuotaRoute;
+            if (preview === undefined)
+              return yield* failure(
+                "restricted_review_unsupported",
+                "Quota-aware Auto cannot route a restricted review here. Pass target.",
+              );
+            const requiredOptions =
+              input.target?.options === undefined
+                ? selection.options
+                : yield* requireOfferedOptions(
+                    { ...selection, options: input.target.options },
+                    undefined,
+                  );
+            const route = yield* preview({
+              projectId,
+              workClass: "delegated",
+              role: "review",
+              background: true,
+              requesterThreadId: parent.thread.id,
+              runtimeMode: RESTRICTED_REVIEW_RUNTIME_MODE,
+              ...(requiredOptions === undefined ? {} : { requiredOptions }),
+              ...(input.routing === undefined ? {} : { routingConstraints: input.routing }),
+              accepts: (provider) =>
+                RESTRICTED_REVIEW_DRIVERS.has(provider.driver) &&
+                (!provider.supportedRuntimeModes?.length ||
+                  provider.supportedRuntimeModes.includes(RESTRICTED_REVIEW_RUNTIME_MODE)),
+            }).pipe(
+              Effect.mapError(() =>
+                failure(
+                  "auto_mode_unavailable",
+                  "Auto could not verify the destination state. Try again.",
+                ),
+              ),
+            );
+            if (route.kind !== "ready")
+              return yield* failure(
+                "restricted_review_unsupported",
+                `Assignment isolation needs a Claude account, and Auto has none with room now${requiredOptions?.length ? " that offers the requested options" : ""}. Pass target.providerInstanceId to name one.`,
+              );
+            return {
+              modelSelection:
+                requiredOptions === undefined
+                  ? selection
+                  : { ...selection, options: requiredOptions },
+              supportedRuntimeModes: undefined,
+            };
+          },
+        );
         const resolved =
           committedThread !== null
             ? {
@@ -5074,32 +5185,59 @@ const make = Effect.gen(function* () {
                   (provider) => provider.instanceId === committedThread.modelSelection.instanceId,
                 )?.supportedRuntimeModes,
               }
-            : standIn === undefined
-              ? yield* resolveParentDelegateTarget
-              : input.auto === true || constrainedRoute !== undefined
-                ? yield* resolveDelegateTarget(standIn, true)
-                : yield* resolveDelegateTarget(standIn, true).pipe(
-                    // Only a role model that is gone falls back; options it rejects fail as named.
-                    Effect.catchIf(
-                      (cause) =>
-                        cause.code === "provider_unavailable" || cause.code === "model_unavailable",
-                      (cause) =>
-                        Effect.logWarning(
-                          "orchestrator-mcp.delegated-task-role-model-unavailable",
-                          {
-                            role: input.role ?? "general",
-                            instanceId: standIn.instanceId,
-                            cause,
-                          },
-                        ).pipe(Effect.andThen(resolveParentDelegateTarget)),
-                    ),
-                  );
+            : standIn?.quotaAwareAuto === true &&
+                input.auto !== false &&
+                reviewAssignment !== undefined
+              ? yield* restrictedQuotaPick(standIn)
+              : standIn?.quotaAwareAuto === true && input.auto !== false
+                ? {
+                    modelSelection: {
+                      ...standIn,
+                      ...(input.target?.options === undefined
+                        ? {}
+                        : {
+                            options:
+                              (yield* requireOfferedOptions(
+                                { ...standIn, options: input.target.options },
+                                undefined,
+                              )) ?? [],
+                          }),
+                    },
+                    supportedRuntimeModes: undefined,
+                  }
+                : standIn === undefined
+                  ? yield* resolveParentDelegateTarget
+                  : input.auto === true || constrainedRoute !== undefined
+                    ? yield* resolveDelegateTarget(standIn, true)
+                    : yield* resolveDelegateTarget(standIn, true).pipe(
+                        // Only a role model that is gone falls back; options it rejects fail as named.
+                        Effect.catchIf(
+                          (cause) =>
+                            cause.code === "provider_unavailable" ||
+                            cause.code === "model_unavailable",
+                          (cause) =>
+                            Effect.logWarning(
+                              "orchestrator-mcp.delegated-task-role-model-unavailable",
+                              {
+                                role: input.role ?? "general",
+                                instanceId: standIn.instanceId,
+                                cause,
+                              },
+                            ).pipe(Effect.andThen(resolveParentDelegateTarget)),
+                        ),
+                      );
         // The evidence binds one native account, so a restricted review never moves to another.
+        // A quota-aware one is bound when dispatch commits its route.
         const primaryTarget =
-          (input.auto === false || reviewAssignment !== undefined) && committedThread === null
+          (input.auto === false || reviewAssignment !== undefined) &&
+          committedThread === null &&
+          resolved.modelSelection.quotaAwareAuto !== true
             ? { ...resolved, modelSelection: withAutoAccount(resolved.modelSelection, false) }
             : resolved;
-        if (reviewAssignment !== undefined) {
+        if (
+          reviewAssignment !== undefined &&
+          primaryTarget.modelSelection.quotaAwareAuto !== true
+        ) {
           const driver = providers.find(
             (provider) => provider.instanceId === primaryTarget.modelSelection.instanceId,
           )?.driver;
@@ -5111,7 +5249,6 @@ const make = Effect.gen(function* () {
           }
         }
         const route =
-          freshAutoPick !== undefined ||
           constrainedRoute !== undefined ||
           isRetryOfAcceptedDelegation ||
           input.target !== undefined ||
@@ -5131,10 +5268,7 @@ const make = Effect.gen(function* () {
           constrainedRoute?.crossProviderFailoverFrom ??
           routeCrossProviderFailoverFrom ??
           prefailoverCrossProviderFrom;
-        const degradedReason =
-          (freshAutoResult?.status === "selected" ? freshAutoResult.degradedReason : undefined) ??
-          constrainedRoute?.degradedReason ??
-          route?.degradedReason;
+        const degradedReason = constrainedRoute?.degradedReason ?? route?.degradedReason;
         const target =
           route !== null && routeCrossProviderFailoverFrom !== undefined
             ? {
@@ -5144,7 +5278,7 @@ const make = Effect.gen(function* () {
                 )?.supportedRuntimeModes,
               }
             : primaryTarget;
-        if (!isRetryOfAcceptedDelegation && freshAutoPick === undefined) {
+        if (!isRetryOfAcceptedDelegation) {
           yield* requireAccountWithRoom(
             {
               selection: target.modelSelection,
@@ -5226,9 +5360,17 @@ const make = Effect.gen(function* () {
         // ThreadManagementService.dispatch is the chokepoint for this command
         // type's own enablement check, using the same command id and its
         // receipt-replay exemption, so no separate assert runs here.
+        const workflowParticipation = isRetryOfAcceptedDelegation
+          ? original?.workflowParticipation
+          : input.workflowParticipation;
+        const workflowRole = isRetryOfAcceptedDelegation ? original?.workflowRole : input.role;
         const result = yield* threadManagement
           .dispatch({
             type: "delegated_task.request",
+            ...(workflowParticipation ? { workflowParticipation } : {}),
+            ...(workflowRole !== undefined || workflowParticipation
+              ? { role: workflowRole ?? "general" }
+              : {}),
             createdBy: "agent",
             creationSource: "mcp",
             commandId,
@@ -5238,9 +5380,18 @@ const make = Effect.gen(function* () {
             task: taskPrompt(input),
             ...(input.title === undefined ? {} : { title: input.title }),
             modelSelection: target.modelSelection,
-            ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
+            ...(crossProviderFailoverFrom === undefined
+              ? {}
+              : {
+                  crossProviderFailoverFrom,
+                  ...(primaryTarget.modelSelection.autoAccount === true
+                    ? { requestedModelSelection: primaryTarget.modelSelection }
+                    : {}),
+                }),
             ...(degradedReason === undefined ? {} : { degradedReason }),
-            ...(input.routing !== undefined && target.modelSelection.autoAccount === true
+            ...(input.routing !== undefined &&
+            (target.modelSelection.autoAccount === true ||
+              target.modelSelection.quotaAwareAuto === true)
               ? { routingConstraints: input.routing }
               : {}),
             ...(foreignProjectId === undefined ? {} : { projectId: foreignProjectId }),
@@ -5262,10 +5413,12 @@ const make = Effect.gen(function* () {
                 ? threadManagementFailure(error)
                 : error._tag === "OrchestratorReviewRoundLimitError"
                   ? reviewRoundLimitFailure(error)
-                  : failure(
-                      "orchestration_error",
-                      `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                    ),
+                  : error._tag === "OrchestratorAutoRouteUnavailableError"
+                    ? failure("auto_mode_unavailable", error.detail)
+                    : failure(
+                        "orchestration_error",
+                        `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                      ),
             ),
           );
         const taskEvent = result.storedEvents.find(
@@ -5659,7 +5812,11 @@ const make = Effect.gen(function* () {
                   requestKey: key,
                   index,
                 });
-                if (request.auto === true && request.target !== undefined) {
+                if (
+                  request.auto === true &&
+                  request.target !== undefined &&
+                  (!quotaAwareAuto || Object.keys(request.target).some((key) => key !== "options"))
+                ) {
                   return yield* failure(
                     "invalid_request",
                     `Thread ${index + 1}: pass auto:true or target, not both.`,
@@ -5671,43 +5828,15 @@ const make = Effect.gen(function* () {
                       .getThreadShell(threadId)
                       .pipe(Effect.mapError(threadManagementFailure))
                   : null;
-                let autoPick: ModelSelection | undefined = undefined;
-                let autoPickFromFreshSelector = false;
-                if (request.auto === true && committedThread === null) {
-                  const batchSettings = yield* readSettings;
-                  if (
-                    Option.isSome(accountRouting) &&
-                    accountRouting.value.selectFreshAuto !== undefined &&
-                    (batchSettings.defaultModelSelection?.quotaAwareAuto === true ||
-                      parent.thread.modelSelection.quotaAwareAuto === true)
-                  ) {
-                    const selected = yield* accountRouting.value.selectFreshAuto({
-                      projectId: parent.thread.projectId,
-                      background: true,
-                      discoverMcpSignIns: false,
-                      requesterThreadId: parent.thread.id,
-                      launchId: commandId,
-                    });
-                    if (selected.status === "no_eligible") {
-                      const until =
-                        selected.recovery === null
-                          ? " until an account reports available usage again"
-                          : ` until ${selected.recovery.resetsAt}`;
-                      return yield* failure(
-                        "provider_unavailable",
-                        `Auto has no eligible provider account${until}. The thread was not created. Retry when usage is available, or name another provider's model.`,
-                      );
-                    }
-                    autoPick = selected.selection;
-                    autoPickFromFreshSelector = true;
-                  } else {
-                    autoPick = yield* requireAutoModePick(
-                      batchSettings,
-                      providers,
-                      parent.thread.projectId,
-                    );
-                  }
-                }
+                const autoPick =
+                  request.auto === true && committedThread === null
+                    ? yield* requireAutoModePick(
+                        yield* readSettings,
+                        providers,
+                        parent.thread.projectId,
+                        quotaAwareAuto,
+                      )
+                    : undefined;
                 // An accepted entry answers from its committed thread: its provider instance may be gone by now.
                 const resolved: ResolvedTarget =
                   committedThread !== null
@@ -5718,21 +5847,37 @@ const make = Effect.gen(function* () {
                             provider.instanceId === committedThread.modelSelection.instanceId,
                         )?.supportedRuntimeModes,
                       }
-                    : yield* resolveTargetRechecking(
-                        {
-                          parent,
-                          target:
-                            autoPick !== undefined
-                              ? { providerInstanceId: autoPick.instanceId }
-                              : request.target,
-                          providers,
-                          cwd,
-                          skipAgentModeRefusal: isRetryOfAcceptedCreation,
-                        },
-                        recheckBy,
-                      );
+                    : autoPick?.quotaAwareAuto === true
+                      ? {
+                          modelSelection: {
+                            ...autoPick,
+                            ...(request.target?.options === undefined
+                              ? {}
+                              : {
+                                  options:
+                                    (yield* requireOfferedOptions(
+                                      { ...autoPick, options: request.target.options },
+                                      undefined,
+                                    )) ?? [],
+                                }),
+                          },
+                          supportedRuntimeModes: undefined,
+                        }
+                      : yield* resolveTargetRechecking(
+                          {
+                            parent,
+                            target:
+                              autoPick !== undefined
+                                ? { providerInstanceId: autoPick.instanceId }
+                                : request.target,
+                            providers,
+                            cwd,
+                            skipAgentModeRefusal: isRetryOfAcceptedCreation,
+                          },
+                          recheckBy,
+                        );
                 const target =
-                  autoPick !== undefined
+                  autoPick !== undefined && !autoPick.quotaAwareAuto
                     ? { ...resolved, modelSelection: autoPick }
                     : request.auto === false && committedThread === null
                       ? {
@@ -5749,16 +5894,26 @@ const make = Effect.gen(function* () {
                   parent.thread.interactionMode,
                   request.interactionMode,
                 );
-                yield* assertTargetEnabledForProject(parent, commandId, target);
-                if (!isRetryOfAcceptedCreation && !autoPickFromFreshSelector)
+                if (target.modelSelection.quotaAwareAuto !== true)
+                  yield* assertTargetEnabledForProject(parent, commandId, target);
+                if (!isRetryOfAcceptedCreation)
                   yield* requireAccountWithRoom(
                     {
                       selection: target.modelSelection,
                       projectId: parent.thread.projectId,
                       allowFailover: true,
                       background: true,
+                      requesterThreadId: parent.thread.id,
+                      threadId,
+                      runtimeMode,
+                      ...(parent.thread.worktreePath === null
+                        ? {}
+                        : { cwd: parent.thread.worktreePath }),
                     },
                     accountRouting,
+                    target.modelSelection.quotaAwareAuto
+                      ? threadManagement.previewQuotaRoute
+                      : undefined,
                   ).pipe(
                     Effect.mapError((error) =>
                       failure(error.code, `Thread ${index + 1}: ${error.message}`),
@@ -5860,10 +6015,15 @@ const make = Effect.gen(function* () {
                                   : "interaction_mode_escalation_denied",
                                 `Thread ${error.threadId} now runs in ${error.runtimeMode}/${error.interactionMode} mode, above this caller's.`,
                               )
-                            : failure(
-                                "orchestration_error",
-                                `Unable to start thread ${index + 1}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                              ),
+                            : error._tag === "OrchestratorAutoRouteUnavailableError"
+                              ? failure(
+                                  "auto_mode_unavailable",
+                                  `Thread ${index + 1}: ${error.detail}`,
+                                )
+                              : failure(
+                                  "orchestration_error",
+                                  `Unable to start thread ${index + 1}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                                ),
                       ),
                       Effect.catch((error) =>
                         Effect.flatMap(Ref.get(refused), (refusal) =>
@@ -6238,10 +6398,12 @@ const make = Effect.gen(function* () {
           Effect.mapError((error) =>
             isThreadManagementError(error)
               ? threadManagementFailure(error)
-              : failure(
-                  "orchestration_error",
-                  `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                ),
+              : error._tag === "OrchestratorAutoRouteUnavailableError"
+                ? failure("auto_mode_unavailable", error.detail)
+                : failure(
+                    "orchestration_error",
+                    `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                  ),
           ),
         );
       const result = wakesIdleImplementationThread

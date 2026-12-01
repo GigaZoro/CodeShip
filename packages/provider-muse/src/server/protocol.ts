@@ -61,9 +61,15 @@ export const MuseItem = Schema.Struct({
 });
 export type MuseItem = typeof MuseItem.Type;
 
+export const MuseAcceptedCommand = Schema.Struct({
+  commandId: NonEmptyString,
+  status: Schema.Literal("accepted"),
+});
+
 export const MuseSessionResult = Schema.Struct({
   session: Schema.Struct({
     sessionId: NonEmptyString,
+    providerId: Schema.optional(Schema.NullOr(Schema.String)),
     modelId: Schema.optional(Schema.NullOr(Schema.String)),
     activeTurnId: Schema.optional(Schema.NullOr(Schema.String)),
   }),

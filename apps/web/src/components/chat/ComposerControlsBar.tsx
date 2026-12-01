@@ -1,4 +1,5 @@
 import { t } from "~/i18n";
+import { isAutoModePickSelected } from "@t3tools/shared/serverSettings";
 import type { ChatComposerProps } from "./ChatComposer";
 import type { PromptUltrathink } from "./TraitsPicker";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -137,7 +138,7 @@ export function ComposerControlsBar(props: {
   const controlSize = composerControlsCollapsed ? "xs" : "sm";
   // Auto takes its model and options from Settings, including when the chat still reports an older pick.
   const autoSelection =
-    selectedModelSelection.autoAccount === true && multipleModelSelections === null
+    isAutoModePickSelected(selectedModelSelection, autoPick) && multipleModelSelections === null
       ? autoPick
       : null;
   const autoOn = autoSelection !== null;
@@ -173,7 +174,7 @@ export function ComposerControlsBar(props: {
       isComposerOwned
       // The trigger grows away from this edge when its model or effort label changes.
       popupAlign={composerControlsCollapsed ? "start" : "end"}
-      disabled={providerCatalogPending || isSendBusy}
+      disabled={(providerCatalogPending && !autoPick?.quotaAwareAuto) || isSendBusy}
       multipleModelsEnabled={multipleModelsEnabled}
       multipleModelSelections={multipleModelSelections}
       onMultipleModelSelectionsChange={onMultipleModelSelectionsChange}
@@ -205,16 +206,25 @@ export function ComposerControlsBar(props: {
       )}
       triggerSuffix={
         <>
-          {effort.suffix}
+          {autoSelection?.quotaAwareAuto ? null : effort.suffix}
           {runChip.segments.map((segment) => (
             <RunChipSegment key={segment.kind} segment={segment} />
           ))}
         </>
       }
-      triggerDetail={[effort.detail, runChip.accessibleDetail].filter(Boolean).join(", ")}
+      triggerDetail={[
+        autoSelection?.quotaAwareAuto ? null : effort.detail,
+        runChip.accessibleDetail,
+      ]
+        .filter(Boolean)
+        .join(", ")}
       triggerShortcuts="composer.effort composer.mode"
       effortColumn={
-        autoOn ? <ComposerAutoEffortColumn /> : <ComposerEffortColumn traits={traitsInput} />
+        autoSelection?.quotaAwareAuto ? undefined : autoOn ? (
+          <ComposerAutoEffortColumn />
+        ) : (
+          <ComposerEffortColumn traits={traitsInput} />
+        )
       }
       footer={
         <>

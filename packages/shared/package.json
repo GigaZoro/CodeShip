@@ -7,6 +7,10 @@
       "types": "./src/png.ts",
       "import": "./src/png.ts"
     },
+    "./landingMetrics": {
+      "types": "./src/landingMetrics.ts",
+      "import": "./src/landingMetrics.ts"
+    },
     "./windowsJobNode": {
       "types": "./src/windowsJobNode.ts",
       "import": "./src/windowsJobNode.ts"
@@ -834,10 +838,6 @@
     "./i18n": {
       "types": "./src/i18n.ts",
       "import": "./src/i18n.ts"
-    },
-    "./providerWorkflow": {
-      "types": "./src/providerWorkflow.ts",
-      "import": "./src/providerWorkflow.ts"
     }
   },
   "scripts": {

@@ -22,6 +22,7 @@ import {
   autoModePick,
   autoModeTarget,
   canAccountRun,
+  isAutoModePickSelected,
   fallbackTextGenerationModelSelection,
   firstByRank,
   modelPreferencesMigrationPatch,
@@ -1361,6 +1362,27 @@ describe("Auto mode", () => {
     expect(
       autoModePick({ settings: { ...settings, ...overrides }, accounts, projectId: null }),
     ).toBeNull();
+  });
+
+  it("offers destination Auto without an account, catalog or configured primary and keeps old picks distinct", () => {
+    const context = {
+      settings: { ...settings, autoModeProvider: null },
+      accounts: [],
+      projectId: null,
+      quotaAwareAuto: true,
+    };
+    const pick = autoModePick(context);
+    expect(pick).toMatchObject({ quotaAwareAuto: true });
+    expect(isAutoModePickSelected(pick, pick)).toBe(true);
+    expect(isAutoModePickSelected(auto("claude_second"), pick)).toBe(false);
+    expect(isAutoModePickSelected(pick, auto("claude_second"))).toBe(false);
+    const selection = auto("missing");
+    expect(autoModeTarget({ ...context, selection, started: false })).toEqual({
+      instanceId: selection.instanceId,
+      model: selection.model,
+      quotaAwareAuto: true,
+    });
+    expect(autoModeTarget({ ...context, selection, started: true })).toBeNull();
   });
 
   it("leaves explicit and quota-aware picks to their own routing paths", () => {

@@ -1,5 +1,6 @@
 import { formatTimeAgo } from "@t3tools/client-runtime/scheduled-task-pins";
 import {
+  listedManualSteps,
   manualStepChatHost,
   manualStepReviewFailureMessage,
   manualStepShownText,
@@ -351,9 +352,9 @@ export function ManualStepSheet({ route }: StaticScreenProps<{ readonly threadId
   const view = state?.view;
   const step =
     view?.status === "listed"
-      ? (view.groups
-          .flatMap((group) => group.steps)
-          .find((candidate) => candidate.threadId === route.params.threadId) ?? null)
+      ? (listedManualSteps(view).find(
+          (candidate) => candidate.threadId === route.params.threadId,
+        ) ?? null)
       : null;
   const listed = view?.status === "listed";
   const reviewEnvironmentId = view?.status === "listed" ? view.reviewEnvironmentId : null;

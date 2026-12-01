@@ -1,3 +1,4 @@
+import { isAutoModePickSelected } from "@t3tools/shared/serverSettings";
 import type { ModelSelection, ProviderInstanceId } from "@t3tools/contracts";
 import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
 import { createModelSelection } from "@t3tools/shared/model";
@@ -122,6 +123,7 @@ export function ComposerModelPicker({
     options?: {
       focusComposer?: boolean;
       autoAccount?: boolean;
+      quotaAwareAuto?: boolean;
       modelOptions?: ModelSelection["options"];
     },
   ) => void;
@@ -172,13 +174,13 @@ export function ComposerModelPicker({
         ? {
             auto: {
               pick: autoPick,
-              checked: selectedModelSelection.autoAccount === true,
+              checked: isAutoModePickSelected(selectedModelSelection, autoPick),
               onSelect: () => {
                 if (autoPick === null) return;
                 // Auto's own options, never the model's remembered ones.
                 onProviderModelSelect(autoPick.instanceId, autoPick.model, {
                   focusComposer: false,
-                  autoAccount: true,
+                  ...(autoPick.quotaAwareAuto ? { quotaAwareAuto: true } : { autoAccount: true }),
                   modelOptions: autoPick.options ?? [],
                 });
               },

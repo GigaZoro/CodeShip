@@ -4,10 +4,13 @@ import { formatTimeAgo } from "@t3tools/client-runtime/scheduled-task-pins";
 import { useNavigation } from "@react-navigation/native";
 import {
   detectedManualStepText,
+  manualStepClassDetails,
+  manualStepClassName,
   manualStepShownText,
   manualStepsFailureMessage,
   detectedManualStepKey,
   type DetectedManualStepEntry,
+  type ManualStepClass,
   type ManualStepsState,
 } from "@t3tools/client-runtime/state/manualSteps";
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
@@ -15,7 +18,7 @@ import { signInWalkEntries } from "@t3tools/client-runtime/state/manualStepsSign
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ManualStep } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
-import { memo } from "react";
+import { memo, useState } from "react";
 import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -312,6 +315,110 @@ const SignInAllRow = memo(function SignInAllRow(props: {
   );
 });
 
+function SameCauseHeading(props: { readonly pane: "screen" | "sidebar" }) {
+  const theme = useUniwindTheme();
+  const sidebarPane = props.pane === "sidebar";
+  const appearance = getThreadListV2RowAppearance(theme, sidebarPane, false);
+  return (
+    <Text
+      accessibilityRole="header"
+      className={cn(
+        "pb-1 pt-2 text-xs font-t3-medium",
+        sidebarPane ? "px-3" : "px-5",
+        appearance.mutedForegroundClassName,
+      )}
+    >
+      {t("Same cause")}
+    </Text>
+  );
+}
+
+/** Steps that share a root cause: one row that unfolds into its steps. */
+function ManualStepClassRows(props: {
+  readonly entry: ManualStepClass;
+  readonly reviewEnvironmentId: EnvironmentId | null;
+  readonly pane: "screen" | "sidebar";
+  readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
+}) {
+  const { entry } = props;
+  const [expanded, setExpanded] = useState(false);
+  const rowContentClassName = useThreadListRowContentClassName();
+  const theme = useUniwindTheme();
+  const sidebarPane = props.pane === "sidebar";
+  const appearance = getThreadListV2RowAppearance(theme, sidebarPane, false);
+  const money = entry.kind === "needs-you";
+  const name = manualStepClassName(entry.classKey);
+  const details = manualStepClassDetails(entry);
+  const content = (
+    <>
+      <View className="flex-row items-center gap-1.5">
+        <SymbolView
+          name={money ? "dollarsign.circle" : "hand.raised"}
+          size={14}
+          tintColorClassName={
+            money ? "accent-warning-foreground" : appearance.mutedIconTintClassName
+          }
+          type="monochrome"
+        />
+        <Text
+          className={cn("flex-1 text-base font-t3-medium", appearance.foregroundClassName)}
+          numberOfLines={1}
+        >
+          {name}
+        </Text>
+        <SymbolView
+          name={expanded ? "chevron.down" : "chevron.right"}
+          size={12}
+          tintColorClassName={appearance.mutedIconTintClassName}
+          type="monochrome"
+        />
+      </View>
+      <Text className={cn("mt-1 text-xs", appearance.mutedForegroundClassName)} numberOfLines={2}>
+        {details.join(" · ")}
+      </Text>
+    </>
+  );
+  return (
+    <>
+      <View style={appearance.swipeContainerStyle}>
+        <RowPressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          accessibilityLabel={[name, ...details].join(", ")}
+          accessibilityHint={
+            expanded ? t("Folds the steps of this cause.") : t("Shows the steps of this cause.")
+          }
+          className={appearance.className}
+          interactionClassName={appearance.interactionClassName}
+          interactionOpacity={appearance.interactionOpacity}
+          onPress={() => setExpanded((current) => !current)}
+          style={appearance.cardStyle}
+        >
+          {sidebarPane ? (
+            content
+          ) : (
+            <View>
+              <View className={rowContentClassName}>{content}</View>
+              {THREAD_LIST_V2_ROW_DIVIDERS ? <View className="ml-5 h-px bg-border-subtle" /> : null}
+            </View>
+          )}
+        </RowPressable>
+      </View>
+      {expanded
+        ? entry.steps.map((step) => (
+            <ManualStepRow
+              key={step.threadId}
+              step={step}
+              reviewEnvironmentId={props.reviewEnvironmentId}
+              pane={props.pane}
+              onSelectThread={props.onSelectThread}
+            />
+          ))
+        : null}
+    </>
+  );
+}
+
 function useManualStepsExpanded() {
   const preferences = useAtomValue(mobilePreferencesAtom);
   const savePreferences = useAtomCommand(saveMobilePreferences);
@@ -362,6 +469,20 @@ export function ThreadListManualSteps(props: {
             : t("Expands the manual steps."),
         }}
       />
+      {expanded && state.view.status === "listed" && state.view.classes.length > 0 ? (
+        <SameCauseHeading pane={props.pane} />
+      ) : null}
+      {expanded && state.view.status === "listed"
+        ? state.view.classes.map((entry) => (
+            <ManualStepClassRows
+              key={`class:${entry.classKey}`}
+              entry={entry}
+              reviewEnvironmentId={reviewEnvironmentId}
+              pane={props.pane}
+              onSelectThread={props.onSelectThread}
+            />
+          ))
+        : null}
       {expanded && state.view.status === "listed"
         ? state.view.groups.flatMap((group) => [
             ...(signInWalkEntries(group.detected).length >= 2

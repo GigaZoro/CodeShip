@@ -13,6 +13,7 @@ import { createMuseSdkHost, makeMuseEnvironment } from "./sdk.ts";
 import { parseMuseVersion } from "./maintenance.ts";
 import {
   discoverMuseModels,
+  hasMuseApiKey,
   museModelCapabilities,
   resolveMuseStartupTimeoutMs,
 } from "./modelCatalog.ts";
@@ -166,7 +167,7 @@ export const checkMuseProviderStatus = Effect.fn("checkMuseProviderStatus")(func
         "Muse Code SDK could not read the model catalog. Check your Muse installation and run `muse login` on this T3.CodeShip server host.",
     });
   }
-  const { models, live, usage } = catalog.success.value;
+  const { models, live, usage, included } = catalog.success.value;
   const usageLimits = usage === undefined ? undefined : museSubscriptionLimits(usage);
   if (live) yield* onLiveCatalog;
   // MSP reports no login state; a turn Muse refuses for its login marks the account signed out.
@@ -176,10 +177,10 @@ export const checkMuseProviderStatus = Effect.fn("checkMuseProviderStatus")(func
       version,
       auth: {
         status: "unknown",
-        ...(museEnvironment.META_API_KEY
+        ...(hasMuseApiKey(museEnvironment)
           ? { funding: "metered" }
-          : usageLimits
-            ? { funding: "included", label: usageLimits.plan }
+          : included || usageLimits
+            ? { funding: "included", ...(usageLimits ? { label: usageLimits.plan } : {}) }
             : {}),
       },
       ...(usageLimits === undefined ? {} : { usageLimits }),

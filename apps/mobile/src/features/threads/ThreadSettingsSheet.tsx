@@ -9,7 +9,9 @@ import { createV5StackNavigator as createNativeStackNavigator } from "../../nati
 import { useSheetStackOptions } from "../layout/nested-stacks";
 import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
 import {
+  isAutoModePickSelected,
   autoModeTarget,
+  autoModePick,
   modelPreferencesMigrationPatch,
   resolveAutoModelSelection,
   resolveModelPreferences,
@@ -267,6 +269,7 @@ function SwitchRow(props: {
   readonly label: string;
   readonly value: boolean;
   readonly onValueChange: (value: boolean) => void;
+  readonly disabled?: boolean;
   readonly isLast?: boolean;
 }) {
   return (
@@ -279,6 +282,7 @@ function SwitchRow(props: {
       <Text className="text-sm font-t3-medium text-foreground">{props.label}</Text>
       <ThemedSwitch
         accessibilityLabel={props.label}
+        disabled={props.disabled === true}
         onValueChange={props.onValueChange}
         value={props.value}
       />
@@ -1063,6 +1067,7 @@ function ThreadSettingsOptionsItem(props: {
             <SwitchRow
               label={auto.modelLabel ? t("Auto · {model}", { model: auto.modelLabel }) : t("Auto")}
               value={auto.checked}
+              disabled={auto.disabled}
               onValueChange={auto.onCheckedChange}
             />
           </Animated.View>
@@ -1510,6 +1515,7 @@ function ThreadSettingsPickerNavigator(props: ThreadSettingsPickerPresentation) 
 
 type AutoSwitch = {
   readonly modelLabel: string | null;
+  readonly disabled: boolean;
   readonly checked: boolean;
   readonly onCheckedChange: (checked: boolean) => void;
 };
@@ -1523,23 +1529,40 @@ export function withAutoSwitch(input: {
   readonly onChange: (selection: ModelSelection) => void;
 }): { readonly auto?: AutoSwitch } {
   const { serverConfig, selection } = input;
-  if (serverConfig?.environment.capabilities.autoMode !== true || selection === null) return {};
-  const pick = autoModeTarget({
-    selection,
+  if (!serverConfig) return {};
+  const quotaAwareAuto = serverConfig.environment.capabilities.quotaAwareAuto === true;
+  if (!quotaAwareAuto && serverConfig.environment.capabilities.autoMode !== true) return {};
+  const context = {
     settings: serverConfig.settings,
     accounts: serverConfig.providers,
     projectId: input.projectId,
-    started: input.started,
-  });
+    quotaAwareAuto,
+  };
+  const pick = selection
+    ? autoModeTarget({ ...context, selection, started: input.started })
+    : quotaAwareAuto && !input.started
+      ? autoModePick(context)
+      : null;
   if (pick === null) return {};
   const models =
     serverConfig.providers.find((provider) => provider.instanceId === pick.instanceId)?.models ??
     [];
   return {
     auto: {
-      modelLabel: describeModelPick(pick, models),
-      checked: selection.autoAccount === true,
-      onCheckedChange: (value) => input.onChange(value ? pick : withAutoAccount(selection, false)),
+      modelLabel: quotaAwareAuto ? null : describeModelPick(pick, models),
+      checked: isAutoModePickSelected(selection, pick),
+      disabled:
+        selection?.quotaAwareAuto === true &&
+        !serverConfig.providers.some(
+          (provider) =>
+            provider.instanceId === selection.instanceId &&
+            provider.enabled &&
+            provider.models.some((model) => model.slug === selection.model),
+        ),
+      onCheckedChange: (value) => {
+        if (value) input.onChange(pick);
+        else if (selection) input.onChange(withAutoAccount(selection, false));
+      },
     },
   };
 }

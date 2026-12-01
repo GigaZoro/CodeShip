@@ -544,6 +544,7 @@ export interface ProjectionRecordFilter {
   readonly runtimeRequestStatuses?: ReadonlyArray<OrchestrationV2RuntimeRequest["status"]>;
   readonly contextTransferStatuses?: ReadonlyArray<OrchestrationV2ContextTransfer["status"]>;
   readonly subagentIds?: ReadonlyArray<NodeId>;
+  readonly workflowDeclarationId?: NodeId;
   readonly subagentRunIds?: ReadonlyArray<RunId>;
   readonly subagentChildThreadIds?: ReadonlyArray<ThreadId>;
   readonly nodeIds?: ReadonlyArray<NodeId>;
@@ -2416,6 +2417,9 @@ export function threadShellFromProjection(
     title: projection.thread.title,
     providerInstanceId: projection.thread.providerInstanceId,
     modelSelection: projection.thread.modelSelection,
+    ...(projection.thread.autoRouteOwnerRunId
+      ? { autoRouteOwnerRunId: projection.thread.autoRouteOwnerRunId }
+      : {}),
     runtimeMode: projection.thread.runtimeMode,
     interactionMode: projection.thread.interactionMode,
     branch: projection.thread.branch,
@@ -2761,6 +2765,9 @@ function shellFromState(input: {
     title: input.state.thread.title,
     providerInstanceId: input.state.thread.providerInstanceId,
     modelSelection: input.state.thread.modelSelection,
+    ...(input.state.thread.autoRouteOwnerRunId
+      ? { autoRouteOwnerRunId: input.state.thread.autoRouteOwnerRunId }
+      : {}),
     runtimeMode: input.state.thread.runtimeMode,
     interactionMode: input.state.thread.interactionMode,
     branch: input.state.thread.branch,
@@ -4798,8 +4805,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 FROM latest_owner AS owner
               `;
 
+        const thread = yield* decodeThreadPayload(threadRow.payload_json);
         const [
-          thread,
           runRows,
           attemptRows,
           nodeRows,
@@ -4815,7 +4822,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           contextHandoffRows,
           contextTransferRows,
         ] = yield* Effect.all([
-          decodeThreadPayload(threadRow.payload_json),
           (fields !== undefined && !fields.includes("runs")) ||
           (window === undefined &&
             (matchesNothing(filter?.runIds) ||
@@ -4904,6 +4910,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     ? sql`OR run_id = ${presentedShellRunId(sql`${threadId}`)}`
                     : sql``
                 }
+                OR run_id = ${fields === undefined && window.requiredRunId === undefined ? (thread.autoRouteOwnerRunId ?? null) : null}
                 -- Queued or cancelled turns must not hide the latest actual session.
                 OR run_id = ${latestTodoList?.run_id ?? null}
                 OR run_id = (
@@ -5015,6 +5022,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             WHERE ${threadColumn(filter?.subagentIds ?? filter?.subagentChildThreadIds)} = ${threadId}
               ${filter?.subagentIds === undefined ? sql`` : sql`AND subagent_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentIds)}))`}
               ${filter?.subagentChildThreadIds === undefined ? sql`` : sql`AND child_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentChildThreadIds)}))`}
+              ${filter?.workflowDeclarationId === undefined ? sql`` : sql`AND (subagent_id = ${filter.workflowDeclarationId} OR json_extract(payload_json, '$.workflowParticipation.declaredBy') = ${filter.workflowDeclarationId})`}
               ${filter?.subagentRunIds === undefined ? sql`` : sql`AND run_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentRunIds)}))`}
               ${
                 filter?.omitSettledSubagents === true
@@ -6091,6 +6099,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 > julianday(${since})
               AND EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_provider_turns answered
+                INDEXED BY orchestration_v2_projection_provider_turns_answered_attempt_idx
                 WHERE answered.run_attempt_id = answered_attempt.attempt_id
                   AND json_valid(answered.payload_json)
                   AND json_extract(answered.payload_json, '$.tokenUsage') IS NOT NULL
@@ -6294,6 +6303,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     > julianday(limited.refused_at)
                   AND EXISTS (
                     SELECT 1 FROM orchestration_v2_projection_provider_turns answered
+                    INDEXED BY orchestration_v2_projection_provider_turns_answered_attempt_idx
                     WHERE answered.run_attempt_id = answered_attempt.attempt_id
                       AND json_valid(answered.payload_json)
                       AND json_extract(answered.payload_json, '$.tokenUsage') IS NOT NULL

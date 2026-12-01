@@ -32,6 +32,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
+import { AutoQuotaRouting } from "../orchestration-v2/AutoQuotaRouting.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
@@ -959,26 +960,10 @@ it.effect.each([
           Ref.update(launchedOn, (ids) => [...ids, input.modelSelection.instanceId]).pipe(
             Effect.as({ threadId: ThreadId.make("thread-spare"), resumed: false } as never),
           ),
-        Layer.succeed(AccountRouting.AccountRouting, {
+        Layer.mock(AccountRouting.AccountRouting)({
           accountsWithRoom: () => Effect.succeed([]),
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
-          usableAllowances: () =>
-            Effect.succeed({
-              nowMs: 0,
-              accounts: [],
-              usableAccounts: [],
-              distinctEntitlements: [],
-              byDriver: new Map(),
-              overall: {
-                usableNow: false,
-                usableAccountIds: [],
-                earliestReported: null,
-                earliestEstimated: null,
-                unknownRecoveryAccountIds: [],
-                earliestKnown: null,
-              },
-            }),
           threadLimitStand: () => Effect.succeed(null),
           route: (input) => Effect.succeed({ selection: input.selection, move: null }),
           failoverLaunch: (input) =>
@@ -1033,16 +1018,58 @@ it.effect(
       const asked = yield* Ref.make<
         ReadonlyArray<Parameters<AccountRouting.AccountRouting["Service"]["scheduledRunBlock"]>[0]>
       >([]);
+      const snapshots = yield* Queue.unbounded<ReadonlyArray<ServerProvider>>();
+      const cachedChecks = yield* Queue.unbounded<void>();
+      const snapshot = (status: ServerProvider["status"]): ReadonlyArray<ServerProvider> => [
+        {
+          instanceId: ProviderInstanceId.make("codex_main"),
+          driver: codex,
+          enabled: true,
+          installed: true,
+          version: null,
+          status,
+          auth: { status: "authenticated" },
+          checkedAt: "2026-11-10T12:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+        },
+      ];
       const layer = runHistoryLayer(
         (input) =>
           Ref.update(launched, (titles) => [...titles, input.title]).pipe(
             Effect.as({ threadId: ThreadId.make("thread-room"), resumed: false } as never),
           ),
-        Layer.mock(AccountRouting.AccountRouting)({
-          scheduledRunBlock: (input) =>
-            Ref.update(asked, (inputs) => [...inputs, input]).pipe(Effect.andThen(Ref.get(block))),
-          failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
-        }),
+        Layer.mergeAll(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([]),
+            streamChanges: Stream.fromQueue(snapshots),
+          }),
+          Layer.mock(AccountRouting.AccountRouting)({
+            scheduledRunBlock: (input) =>
+              Ref.update(asked, (inputs) => [...inputs, input]).pipe(
+                Effect.andThen(
+                  input.selection?.quotaAwareAuto ? Effect.succeed(null) : Ref.get(block),
+                ),
+              ),
+            failoverLaunch: (input) =>
+              Effect.succeed({ selection: input.selection, failover: null }),
+          }),
+          Layer.mock(AutoQuotaRouting)({
+            availability: (input) =>
+              (input.cachedOnly ? Queue.offer(cachedChecks, undefined) : Effect.void).pipe(
+                Effect.as({
+                  kind: "measured" as const,
+                  selection: {
+                    instanceId: ProviderInstanceId.make("codex_main"),
+                    model: "available-at-reset",
+                  },
+                  driver: codex,
+                  atMs: Date.parse(until),
+                }),
+              ),
+          }),
+        ),
       );
       yield* Effect.gen(function* () {
         const service = yield* ScheduledTaskService.ScheduledTaskService;
@@ -1057,6 +1084,7 @@ it.effect(
         const { task: once } = yield* service.upsert(
           yield* historyTask("Once", {
             schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+            modelSelection: { instanceId: "carrier", model: "placeholder", quotaAwareAuto: true },
           }),
           ScheduledTaskService.CHANGED_IN_APP,
         );
@@ -1096,6 +1124,28 @@ it.effect(
         const listed = (yield* service.list()).tasks;
         expect(byId(listed, task.id)).toMatchObject({ runCount: 0, lastRunAt: null });
 
+        // A provider change re-judges the waiting Auto task as its run would, from cached readings.
+        const deferred = byId(listed, once.id)!;
+        const readmitted = service.subscribeList().pipe(
+          Stream.filter(({ tasks }) => byId(tasks, once.id)?.nextRunAt !== until),
+          Stream.runHead,
+          Effect.as("readmitted" as const),
+        );
+        yield* Queue.offer(snapshots, snapshot("ready"));
+        expect(
+          yield* Effect.raceFirst(
+            Queue.take(cachedChecks).pipe(Effect.as("checked" as const)),
+            readmitted,
+          ),
+        ).toBe("checked");
+        yield* Queue.offer(snapshots, snapshot("warning"));
+        yield* Queue.take(cachedChecks);
+        expect(byId((yield* service.list()).tasks, once.id)).toMatchObject({
+          nextRunAt: until,
+          updatedAt: deferred.updatedAt,
+        });
+        expect((yield* service.listRuns({ id: once.id })).runs).toHaveLength(1);
+
         // Peers read the occurrence from the task row, which history writes may not have reached.
         const sql = yield* SqlClient.SqlClient;
         yield* sql`CREATE TRIGGER no_run_history BEFORE INSERT ON scheduled_task_runs
@@ -1116,8 +1166,14 @@ it.effect(
 it.effect.each([
   { scenario: "configured alternative", explicit: true, codexLimited: false },
   { scenario: "Auto model", explicit: false, codexLimited: false },
+  {
+    scenario: "fresh Auto with an exhausted placeholder",
+    explicit: false,
+    codexLimited: false,
+    fresh: true,
+  },
   { scenario: "all providers limited", explicit: true, codexLimited: true },
-])("routes a scheduled occurrence with $scenario", ({ explicit, codexLimited }) =>
+])("routes a scheduled occurrence with $scenario", ({ explicit, codexLimited, fresh }) =>
   Effect.gen(function* () {
     const start = "2026-11-10T12:00:00.000Z";
     const codexReset = "2026-11-10T14:00:00.000Z";
@@ -1125,6 +1181,7 @@ it.effect.each([
     yield* TestClock.setTime(Date.parse(start));
     const codex = ProviderInstanceId.make("codex_test");
     const claude = ProviderInstanceId.make("claude_primary");
+    const freshSelection = { instanceId: claude, model: "claude-opus-5-5", quotaAwareAuto: true };
     const alternative = {
       instanceId: codex,
       model: "gpt-alternative",
@@ -1190,13 +1247,26 @@ it.effect.each([
         Ref.update(launches, (seen) => [...seen, input]).pipe(
           Effect.as({ threadId: ThreadId.make("thread-codex"), resumed: false } as never),
         ),
-      routing,
+      Layer.merge(
+        routing,
+        Layer.mock(AutoQuotaRouting)({
+          availability: () =>
+            Effect.succeed({
+              kind: "ready",
+              selection: alternative,
+              driver: ProviderDriverKind.make("codex"),
+              entitlement: "included-workspace",
+              onCredits: false,
+            }),
+        }),
+      ),
     );
     yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       const { task } = yield* service.upsert(
         yield* historyTask("Routed occurrence", {
           schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+          ...(fresh ? { modelSelection: freshSelection } : {}),
           ...(explicit ? { fallbackModelSelections: [alternative] } : {}),
         }),
         ScheduledTaskService.CHANGED_IN_APP,
@@ -1226,6 +1296,9 @@ it.effect.each([
             usageLimit: { driver: "codex", until: codexReset },
           },
         ]);
+      } else if (fresh) {
+        expect(sent).toMatchObject([{ modelSelection: freshSelection }]);
+        expect(runs).toMatchObject([{ outcome: "succeeded" }]);
       } else {
         expect(sent).toMatchObject([
           {

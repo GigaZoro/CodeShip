@@ -1,15 +1,19 @@
-import type { autoCoordinatorInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
-import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { autoCoordinatorInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
+import type { RunId, ThreadId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
   isProviderInstanceBackgroundAllowed,
   type ServerSettings,
 } from "@t3tools/contracts/settings";
+import * as Effect from "effect/Effect";
 import {
   CLAUDE_CODE_EFFORT_LEVELS,
   createModelSelection,
+  modelSelectionsEqual,
   offeredOptionSelections,
 } from "@t3tools/shared/model";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
@@ -20,10 +24,17 @@ import {
   firstByRank,
   orderProviderInstancesForFailover,
   quotaAwareAutoProfiles,
+  resolveQuotaAwareAutoProfile,
 } from "@t3tools/shared/serverSettings";
 import { exhaustedModelUsageWindow } from "@t3tools/shared/usageLimits";
 import { providerConstraints } from "../provider/providerConstraints.ts";
-import { modelScopeHolds, modelWithRoom, type AccountRoutingContext } from "./AccountRouting.ts";
+import {
+  automaticAccountEligibility,
+  modelScopeHolds,
+  modelWithRoom,
+  type AccountRouting,
+  type AccountRoutingContext,
+} from "./AccountRouting.ts";
 
 type AutoCoordinatorContext = AccountRoutingContext & {
   readonly settings: Pick<ServerSettings, "delegatedTaskModelSelections">;
@@ -134,8 +145,48 @@ function reviewerOn(input: AutoCoordinatorContext, driver: ProviderDriverKind) {
 }
 
 export function autoCoordinatorBriefInput(
-  input: AutoCoordinatorContext & { readonly selection: ModelSelection },
+  input: AutoCoordinatorContext & {
+    readonly selection: ModelSelection;
+    readonly quotaAware?: boolean;
+  },
 ): Parameters<typeof autoCoordinatorInstructions>[0] {
+  if (input.quotaAware === true) {
+    const peers = orderProviderInstancesForFailover(
+      input.settings.providerInstanceFailoverOrder,
+      input.providers,
+    )
+      .filter(
+        (account) =>
+          account.driver !== input.driver &&
+          providerConstraints(
+            account,
+            input.orchestrationCapableInstanceIds.has(account.instanceId),
+          ).length === 0,
+      )
+      .flatMap((account) => {
+        const profile = resolveQuotaAwareAutoProfile(
+          account,
+          (model) => automaticAccountEligibility(account, { ...input, model }).kind === "eligible",
+        );
+        return profile === null
+          ? []
+          : [
+              {
+                driver: account.driver,
+                providerInstanceId: account.instanceId,
+                model: profile.model,
+                ...(profile.options === undefined ? {} : { options: profile.options }),
+              },
+            ];
+      });
+    return {
+      driver: input.driver,
+      model: input.selection.model,
+      primary: input.selection,
+      models: [],
+      quotaPeers: peers,
+    };
+  }
   const others = autoCoordinatorAccounts(input);
   const own = input.providers.find(
     (provider) => provider.instanceId === input.selection.instanceId,
@@ -192,3 +243,66 @@ export function autoCoordinatorBriefInput(
     })),
   };
 }
+
+export function ownedQuotaRoute(
+  ownerId: RunId | undefined,
+  current: Pick<OrchestrationV2Run, "ordinal" | "modelSelection">,
+  runs: readonly Pick<OrchestrationV2Run, "id" | "ordinal" | "autoRoute">[],
+) {
+  const owner = ownerId && runs.find((candidate) => candidate.id === ownerId);
+  return owner?.autoRoute &&
+    owner.ordinal <= current.ordinal &&
+    modelSelectionsEqual(owner.autoRoute.selection, current.modelSelection)
+    ? owner.autoRoute
+    : null;
+}
+
+export const readQuotaCoordinatorBrief = Effect.fn("AutoCoordinator.readBrief")(function* (input: {
+  readonly routing: Pick<AccountRouting["Service"], "quotaCandidateContext"> | null;
+  readonly driver: ProviderDriverKind;
+  readonly selection: ModelSelection;
+  readonly projectId: ProjectId;
+  readonly requesterThreadId: ThreadId;
+  readonly cwd: string | null;
+  readonly runtimeMode: RuntimeMode;
+  readonly registered: ReadonlySet<ProviderInstanceId>;
+}) {
+  const context = input.routing
+    ? yield* input.routing
+        .quotaCandidateContext({
+          projectId: input.projectId,
+          requesterThreadId: input.requesterThreadId,
+          cwd: input.cwd,
+          registered: input.registered,
+          seats: [],
+          acceptsAccount: (peer) =>
+            peer.driver !== input.driver &&
+            (!peer.supportedRuntimeModes?.length ||
+              peer.supportedRuntimeModes.includes(input.runtimeMode)),
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("orchestration-v2.auto-brief.peer-catalog-unavailable", {
+              cause,
+            }).pipe(Effect.as(null)),
+          ),
+        )
+    : null;
+  return autoCoordinatorInstructions(
+    context
+      ? autoCoordinatorBriefInput({
+          ...context,
+          driver: input.driver,
+          selection: input.selection,
+          quotaAware: true,
+          orchestrationCapableInstanceIds: context.executableInstanceIds,
+        })
+      : {
+          driver: input.driver,
+          model: input.selection.model,
+          primary: input.selection,
+          models: [],
+          quotaPeers: [],
+        },
+  );
+});

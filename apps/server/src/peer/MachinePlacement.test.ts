@@ -540,6 +540,30 @@ describe("MachinePlacement.readLocalCapacity", () => {
         assert.deepEqual(capacity.activeImplementationThreadsByRepo, {});
       }),
   );
+
+  it.effect("publishes the cap tuner's per-repository caps and landing waits", () =>
+    Effect.gen(function* () {
+      const published = {
+        repoImplementationCapByRepo: { "github.com/example/repo": 6, "example/repo": 6 },
+        repoCapDecisionByRepo: {
+          "github.com/example/repo": { cap: 6, decidedDate: "2026-11-29" },
+        },
+        landingWaitForTurnByRepo: {
+          "github.com/example/repo": { date: "2026-11-29", count: 3, p50Ms: 90_000 },
+        },
+      };
+      const capacity = yield* MachinePlacement.readLocalCapacity({
+        hostResources: Option.none(),
+        memoryAdmission: { shortage: Effect.succeed(null) },
+        projections: Option.none(),
+        projects: { getWithRepositoryIdentity: () => Effect.die("unused") },
+        repoCapTuner: Option.some({ published: Effect.succeed(published) }),
+      });
+      assert.deepEqual(capacity.repoImplementationCapByRepo, published.repoImplementationCapByRepo);
+      assert.deepEqual(capacity.landingWaitForTurnByRepo, published.landingWaitForTurnByRepo);
+      assert.deepEqual(capacity.repoCapDecisionByRepo, published.repoCapDecisionByRepo);
+    }),
+  );
 });
 
 describe("MachinePlacement.resolveAutomaticPlacement", () => {

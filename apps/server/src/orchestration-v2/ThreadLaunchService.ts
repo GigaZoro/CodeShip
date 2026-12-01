@@ -100,6 +100,7 @@ export interface ThreadLaunchInitialMessage {
   readonly crossProviderFailoverFrom?: ProviderInstanceId;
   readonly routingConstraints?: AutoRoutingConstraints;
   readonly degradedReason?: AutoRoutingDegradationReason;
+  readonly requestedModelSelection?: ModelSelection;
   readonly senderThreadId?: ThreadId;
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -116,6 +117,7 @@ export interface ThreadLaunchInput {
     threadId: ThreadId,
   ) => Effect.Effect<void>;
   readonly commandId: CommandId;
+  readonly requestedAtMs?: number;
   readonly threadId?: ThreadId;
   readonly reuseExistingThread?: boolean;
   readonly projectId: ProjectId;
@@ -1601,6 +1603,7 @@ const make = Effect.gen(function* () {
 
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
+      const requestedAtMs = request.requestedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =
@@ -1629,15 +1632,16 @@ const make = Effect.gen(function* () {
       }
 
       const launchReceipt = yield* readReceipt(input, input.commandId);
-      yield* threads.assertProviderInstanceEnabled({
-        projectId: input.projectId,
-        commandId: input.commandId,
-        instanceId: input.modelSelection.instanceId,
-        background:
-          input.createdBy === "agent" ||
-          input.initialMessage?.scheduledTaskId !== undefined ||
-          input.delegatedFrom !== undefined,
-      });
+      if (input.modelSelection.quotaAwareAuto !== true)
+        yield* threads.assertProviderInstanceEnabled({
+          projectId: input.projectId,
+          commandId: input.commandId,
+          instanceId: input.modelSelection.instanceId,
+          background:
+            input.createdBy === "agent" ||
+            input.initialMessage?.scheduledTaskId !== undefined ||
+            input.delegatedFrom !== undefined,
+        });
       return yield* Effect.gen(function* () {
         // Recover ids from accepted launch receipts before allocating; retries have no client id and new ids collide with receipts.
         const reusableLaunchReceipt =
@@ -1717,6 +1721,9 @@ const make = Effect.gen(function* () {
                 ...(input.initialMessage.crossProviderFailoverFrom === undefined
                   ? {}
                   : { crossProviderFailoverFrom: input.initialMessage.crossProviderFailoverFrom }),
+                ...(input.initialMessage.requestedModelSelection === undefined
+                  ? {}
+                  : { requestedModelSelection: input.initialMessage.requestedModelSelection }),
                 ...(input.initialMessage.senderThreadId === undefined
                   ? {}
                   : { senderThreadId: input.initialMessage.senderThreadId }),
@@ -1771,7 +1778,8 @@ const make = Effect.gen(function* () {
                   : { repoCapBypass: input.repoCapBypass }),
                 createdBy: input.createdBy,
                 creationSource: input.creationSource,
-                ...(initialMessage === undefined
+                // Quota-aware Auto routes and admits the first turn in its own message.dispatch.
+                ...(initialMessage === undefined || input.modelSelection.quotaAwareAuto === true
                   ? {}
                   : { initialMessage: { ...initialMessage, workspaceStrategy } }),
               });
@@ -1798,24 +1806,29 @@ const make = Effect.gen(function* () {
         let messageSequence: number | undefined;
         let messageWasAlreadyAccepted = false;
         if (initialMessage !== undefined) {
-          // A new thread's claim carries its first message. A reused thread, or a replayed
-          // claim that carried none, takes it in a command of its own.
+          // A new thread's claim carries its first message. A reused thread, a replayed claim
+          // that carried none, or a quota-aware Auto launch (which must route and admit its first
+          // turn) takes it in a command of its own.
           let accepted = claimed;
           if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
             const messageCommandId = CommandId.make(`${input.commandId}:initial-message`);
             const messageReceipt = yield* readReceipt(input, messageCommandId);
             messageWasAlreadyAccepted = Option.isSome(messageReceipt);
             accepted = yield* threads
-              .dispatch({
-                ...initialMessage,
-                type: "message.dispatch",
-                commandId: messageCommandId,
-                threadId,
-                modelSelection: input.modelSelection,
-                dispatchMode: { type: "defer_start", workspaceStrategy },
-                createdBy: input.createdBy,
-                creationSource: input.creationSource,
-              })
+              .dispatch(
+                {
+                  ...initialMessage,
+                  type: "message.dispatch",
+                  commandId: messageCommandId,
+                  threadId,
+                  modelSelection: input.modelSelection,
+                  dispatchMode: { type: "defer_start", workspaceStrategy },
+                  createdBy: input.createdBy,
+                  creationSource: input.creationSource,
+                },
+                undefined,
+                requestedAtMs,
+              )
               .pipe(
                 // An agent's launch can land on a thread that a replay, or a concurrent
                 // launch with the same key, created with broader modes. The orchestrator

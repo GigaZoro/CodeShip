@@ -145,6 +145,7 @@ import {
   resolveThreadListV2RowStatus,
   resolveThreadListV2ProviderDrivers,
   resolveThreadListV2SwipeActions,
+  threadListChatKey,
   type ThreadListV2Folder,
   layoutThreadListV2RowMenuActions,
 } from "./threadListV2";
@@ -1066,6 +1067,8 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
   );
 });
 
+const NESTED_CHAT_INDENT = 16;
+
 export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly thread: EnvironmentThreadShell;
   readonly variant: "card" | "slim";
@@ -1084,6 +1087,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly environmentLabel: string | null;
   readonly inMachineFolder?: boolean;
   readonly inProjectFolder?: boolean;
+  /** Set when the setting nests child chats: the row's depth under its parent chat. */
+  readonly nestDepth?: number | undefined;
+  readonly nestedChildCount?: number | undefined;
+  readonly nestedChildrenExpanded?: boolean | undefined;
+  readonly onSetNestedChildrenOpen?: (threadKey: string, open: boolean) => void;
   /** The thread's machine; while it is unreachable, a live status shows as last known. */
   readonly machineAvailability?: MachineAvailability;
   readonly pane?: "screen" | "sidebar";
@@ -1266,6 +1274,15 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     : null;
   const preferences = useThreadPreferenceMenu(thread);
   const labels = threadPreferenceLabels(thread);
+  const nestedChildCount = props.nestedChildCount ?? 0;
+  const nestedChildrenExpanded = props.nestedChildrenExpanded === true;
+  const nestedChildrenLabel =
+    nestedChildCount > 0 ? tn(nestedChildCount, "{count} child chat", "{count} child chats") : null;
+  const nestedChildrenActionLabel = nestedChildrenExpanded
+    ? t("Hide child chats")
+    : t("Show child chats");
+  const toggleNestedChildren = () =>
+    props.onSetNestedChildrenOpen?.(threadListChatKey(thread), !nestedChildrenExpanded);
   const rowAccessibilityLabel = [
     threadRowAccessibilityLabel(
       variant === "card"
@@ -1310,6 +1327,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           },
     ),
     runningChildThreads.length > 0 ? runningChildrenSummary(runningChildThreads.length) : null,
+    nestedChildrenLabel,
     labels.color,
     labels.notifications,
   ]
@@ -1927,9 +1945,14 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       variant,
     ],
   );
+  const rowAccessibilityActionsWithNesting =
+    nestedChildCount > 0
+      ? [...rowAccessibilityActions, { name: "toggleChildChats", label: nestedChildrenActionLabel }]
+      : rowAccessibilityActions;
   const handleAccessibilityAction = (event: AccessibilityActionEvent) => {
     const name = event.nativeEvent.actionName;
-    if (name === "openPullRequests") handleOpenPullRequests();
+    if (name === "toggleChildChats") toggleNestedChildren();
+    else if (name === "openPullRequests") handleOpenPullRequests();
     else if (name === "dismissWoke") handleAcknowledgeWoke();
     else handleMenuAction({ nativeEvent: { event: name } });
   };
@@ -2064,9 +2087,48 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
 
   const titleTextInset =
     renderedMarkerKind === "project" && props.project ? projectIconSize + 8 : 0;
+  const childDisclosure =
+    nestedChildCount > 0 ? (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${nestedChildrenActionLabel}, ${nestedChildrenLabel}`}
+        accessibilityState={{ expanded: nestedChildrenExpanded }}
+        hitSlop={10}
+        className="flex-row items-center gap-0.5"
+        style={variant === "card" ? { height: titleLineHeight } : undefined}
+        onPress={toggleNestedChildren}
+      >
+        <SymbolView
+          name={nestedChildrenExpanded ? "chevron.down" : "chevron.right"}
+          size={11}
+          tintColorClassName={
+            selected
+              ? selectedThreadRowColors.iconTintClassName
+              : rowAppearance.mutedIconTintClassName
+          }
+          type="monochrome"
+        />
+        <Text
+          className={cn(
+            "text-xs tabular-nums",
+            selected
+              ? selectedThreadRowColors.mutedForegroundClassName
+              : rowAppearance.mutedForegroundClassName,
+          )}
+        >
+          {nestedChildCount}
+        </Text>
+      </Pressable>
+    ) : null;
+  const nestingIndentStyle =
+    props.nestDepth !== undefined && props.nestDepth > 0
+      ? { marginLeft: props.nestDepth * NESTED_CHAT_INDENT }
+      : undefined;
+
   const cardContent = (
     <>
       <View className="flex-row items-start gap-2">
+        {childDisclosure}
         {renderedMarkerKind === "color" ? colorMarker : null}
         {renderedMarkerKind === "project" && props.project ? (
           <View className="justify-center" style={{ height: titleLineHeight }}>
@@ -2393,7 +2455,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         accessibilityLabel={rowAccessibilityLabel}
         accessibilityRole="button"
         accessibilityState={{ selected }}
-        accessibilityActions={rowAccessibilityActions}
+        accessibilityActions={rowAccessibilityActionsWithNesting}
         onAccessibilityAction={handleAccessibilityAction}
         onPress={() => {
           close();
@@ -2421,7 +2483,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         accessibilityLabel={rowAccessibilityLabel}
         accessibilityRole="button"
         accessibilityState={{ selected }}
-        accessibilityActions={rowAccessibilityActions}
+        accessibilityActions={rowAccessibilityActionsWithNesting}
         onAccessibilityAction={handleAccessibilityAction}
         className={rowAppearance.className}
         onPress={() => {
@@ -2438,6 +2500,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             sidebarPane && "px-3",
           )}
         >
+          {childDisclosure}
           {renderedMarkerKind === "project" && props.project ? (
             <View className="opacity-40">
               <ProjectFavicon
@@ -2533,20 +2596,22 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       : readOnlyMenuActions;
   if (!canSwipe)
     return (
-      <View style={rowAppearance.swipeContainerStyle}>
-        <Menu
-          actions={availableMenuActions}
-          onPressAction={handleMenuAction}
-          shouldOpenOnLongPress
-          {...(settledReason === null ? {} : { title: settledReason })}
-        >
-          {rowContent(() => {})}
-        </Menu>
+      <View style={nestingIndentStyle}>
+        <View style={rowAppearance.swipeContainerStyle}>
+          <Menu
+            actions={availableMenuActions}
+            onPressAction={handleMenuAction}
+            shouldOpenOnLongPress
+            {...(settledReason === null ? {} : { title: settledReason })}
+          >
+            {rowContent(() => {})}
+          </Menu>
+        </View>
       </View>
     );
 
   return (
-    <View collapsable={false}>
+    <View collapsable={false} style={nestingIndentStyle}>
       {customSnoozeOpen && (
         <CustomSnoozeSheet onClose={() => setCustomSnoozeOpen(false)} onSnooze={handleSnooze} />
       )}

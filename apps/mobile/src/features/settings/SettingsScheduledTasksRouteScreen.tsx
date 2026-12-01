@@ -1805,13 +1805,15 @@ function TaskForm({
             label={t("Model")}
             borderTop
             value={
-              modelLabel === undefined
-                ? modelOptions.length
-                  ? t("Choose model")
-                  : t("No models available")
-                : autoOn
-                  ? t("Auto · {model}", { model: modelLabel })
-                  : modelLabel
+              taskModel?.quotaAwareAuto && config?.environment.capabilities.quotaAwareAuto
+                ? t("Auto")
+                : modelLabel === undefined
+                  ? modelOptions.length
+                    ? t("Choose model")
+                    : t("No models available")
+                  : autoOn
+                    ? t("Auto · {model}", { model: modelLabel })
+                    : modelLabel
             }
             onPress={() => navigation.navigate("SettingsScheduledTaskModel")}
             // The saved selection only seeds new threads; bound runs ignore it.

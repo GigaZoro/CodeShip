@@ -29,7 +29,18 @@ import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { isProviderInstanceBackgroundAllowed } from "@t3tools/contracts/settings";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import { AccountRouting, creditRefusalMessage, runLiftsScope } from "./AccountRouting.ts";
-import { autoCoordinatorBriefInput } from "./autoCoordinatorAccount.ts";
+import {
+  autoCoordinatorBriefInput,
+  ownedQuotaRoute,
+  readQuotaCoordinatorBrief,
+} from "./autoCoordinatorAccount.ts";
+import {
+  AutoQuotaFundingUnverified,
+  verifyInitializedAutoRoute,
+  retryRefusedAutoRun,
+} from "./autoQuotaRetry.ts";
+import { AutoQuotaRouting } from "./AutoQuotaRouting.ts";
+import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
 
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
@@ -361,7 +372,6 @@ const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapter
 const isProviderAdapterOpenSessionError = Schema.is(
   ProviderAdapter.ProviderAdapterOpenSessionError,
 );
-const isProviderAdapterTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
 const isProviderFailure = Schema.is(OrchestrationV2ProviderFailure);
 
 /** Cap transparent in-run usage-limit retries so a broken fleet never loops. */
@@ -448,8 +458,8 @@ const refusedBeforePrompt = (error: unknown): boolean =>
     error,
     (cause) =>
       PROMPT_REFUSAL_TAGS.some((tag) => Predicate.isTagged(cause, tag)) ||
-      (isProviderAdapterTurnStartError(cause) && cause.refusedBeforePrompt === true) ||
-      (isProviderAdapterTurnStartError(cause) && cause.beforePrompt === true) ||
+      (ProviderAdapter.isTurnStartError(cause) && cause.refusedBeforePrompt === true) ||
+      (ProviderAdapter.isTurnStartError(cause) && cause.beforePrompt === true) ||
       (isProviderAdapterProtocolError(cause) &&
         cause.driver === CLAUDE_PROVIDER &&
         cause.detail === CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL),
@@ -699,11 +709,13 @@ export const layer: Layer.Layer<
     const terminals = yield* TerminalManager.TerminalManager;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
+    const mcpSessions = yield* Effect.serviceOption(McpProviderSessions);
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
     const providerAdapters = yield* Effect.serviceOption(
       ProviderAdapterRegistry.ProviderAdapterRegistryV2,
     );
     const accountRouting = yield* Effect.serviceOption(AccountRouting);
+    const quotaRouting = yield* Effect.serviceOption(AutoQuotaRouting);
     const awakeSinceWake = yield* AwakeSinceWake;
     const MAX_TRACKED_FAILOVER_RUNS = 256;
     interface RunFailoverState {
@@ -1721,10 +1733,26 @@ export const layer: Layer.Layer<
                 ),
               )
           : Effect.void;
-      const settleStartFailure = (failed: Parameters<typeof settleUnstartedRunFailure>[1]) =>
+      const settleStartFailure = (
+        failed: Parameters<typeof settleUnstartedRunFailure>[1],
+        refused = false,
+      ) =>
         Effect.flatMap(input.waitDuringStart, (wait) =>
           releaseSilentSession(failed.error).pipe(
-            Effect.andThen(settleUnstartedRunFailure(unstarted, { ...failed, wait })),
+            Effect.andThen(
+              settleUnstartedRunFailure(
+                refused && run.autoRoute
+                  ? {
+                      ...unstarted,
+                      run: {
+                        ...run,
+                        autoRouteRefusals: [...(run.autoRouteRefusals ?? []), run.autoRoute],
+                      },
+                    }
+                  : unstarted,
+                { ...failed, wait },
+              ),
+            ),
           ),
         );
       if (
@@ -2660,8 +2688,84 @@ export const layer: Layer.Layer<
         },
       );
 
-      const settleWithInitialUsageLimitOr = (fallback: Parameters<typeof settleStartFailure>[0]) =>
-        settleStartFailure(failoverState.initialUsageLimitFailure ?? fallback);
+      const settleWithInitialUsageLimitOr = (
+        fallback: Parameters<typeof settleStartFailure>[0],
+        refused = false,
+      ) => settleStartFailure(failoverState.initialUsageLimitFailure ?? fallback, refused);
+
+      const currentRoute = run.autoRoute;
+      const initializedCwd = resolvedRuntimePolicy.cwd;
+      const retryAutoStart =
+        currentRoute === undefined ||
+        Option.isNone(quotaRouting) ||
+        Option.isNone(providerAdapters) ||
+        run.restartContinuationOfRunId !== undefined ||
+        providerThread.forkedFrom != null ||
+        nativeForkTransfer !== undefined ||
+        (attempt.reason !== "initial" && attempt.reason !== "retry") ||
+        projection.attempts.some((candidate) => candidate.providerTurnId !== null) ||
+        projection.providerTurns.length > 0 ||
+        !initializedCwd
+          ? undefined
+          : Effect.fn("ProviderTurnStartService.retryRefusedAutoStart")(
+              function* (
+                phase: Pick<
+                  Parameters<typeof retryRefusedAutoRun>[0],
+                  "run" | "attempt" | "root" | "previousThread"
+                >,
+              ) {
+                const parentId = projection.thread.lineage.parentThreadId;
+                const delegated = currentRoute.workClass === "delegated";
+                const taskId =
+                  run.delegatedTaskId ??
+                  (projection.thread.lineage.relationshipToParent === "subagent" &&
+                  projection.thread.forkedFrom?.type === "node" &&
+                  run.ordinal === 1
+                    ? projection.thread.forkedFrom.nodeId
+                    : undefined);
+                const owner =
+                  delegated && parentId !== null && taskId !== undefined
+                    ? (yield* projectionStore.getThreadRecords(parentId, ["subagents"], {
+                        subagentIds: [taskId],
+                      })).subagents.find(
+                        (task) =>
+                          task.id === taskId &&
+                          task.childThreadId === projection.thread.id &&
+                          task.origin === "app_owned" &&
+                          !task.remoteChild &&
+                          task.runId !== null &&
+                          task.status !== "cancelled" &&
+                          task.status !== "completed" &&
+                          task.status !== "failed" &&
+                          task.status !== "interrupted",
+                      )
+                    : undefined;
+                if (delegated && owner === undefined) return false;
+                return yield* retryRefusedAutoRun({
+                  ...phase,
+                  ...(owner === undefined ? {} : { parentTask: owner }),
+                  thread: projection.thread,
+                  cwd: initializedCwd,
+                  runtimeMode: resolvedRuntimePolicy.runtimeMode,
+                  ...(owner?.workflowParticipation === undefined
+                    ? {}
+                    : {
+                        workflow: owner.workflowParticipation,
+                        declarationTaskId: owner.workflowParticipation.declaredBy ?? owner.id,
+                      }),
+                  ...(owner?.workflowRole === undefined ? {} : { role: owner.workflowRole }),
+                  routes: quotaRouting.value,
+                  adapters: providerAdapters.value,
+                  sink: eventSink,
+                  ids: idAllocator,
+                });
+              },
+              Effect.catchCause((cause) =>
+                Effect.logError("orchestration-v2.auto-retry-failed", { runId, cause }).pipe(
+                  Effect.as(false),
+                ),
+              ),
+            );
 
       const tryFailoverOnPreSendRejection = Effect.fn(
         "ProviderTurnStartService.tryFailoverOnPreSendRejection",
@@ -2682,16 +2786,6 @@ export const layer: Layer.Layer<
         if (!(yield* isCurrentAttemptInStatus("starting"))) return false;
 
         failoverState.triedInstanceIds.add(activeRun.providerInstanceId);
-        yield* Effect.suspend(() =>
-          accountRouting.value.reconcileAutoLaunch === undefined
-            ? Effect.void
-            : accountRouting.value.reconcileAutoLaunch({
-                runId: run.id,
-                threadId: projection.thread.id,
-                outcome: "superseded_failover",
-              }),
-        ).pipe(Effect.ignoreCause);
-        const failoverLaunchId = `presend-failover:${run.id}:${failoverState.failoverRetries + 1}`;
         const route = yield* Effect.suspend(() =>
           accountRouting.value.failoverLaunch({
             selection: activeRun.modelSelection,
@@ -2700,7 +2794,6 @@ export const layer: Layer.Layer<
             background: true,
             excludedInstanceIds: [...failoverState.triedInstanceIds],
             discoverMcpSignIns: false,
-            launchId: failoverLaunchId,
           }),
         ).pipe(
           catchNonInterrupt((cause) =>
@@ -2819,8 +2912,63 @@ export const layer: Layer.Layer<
       });
 
       const startAttempt = Effect.fn("ProviderTurnStartService.startAttempt")(function* () {
+        const quotaOwnerRoute = ownedQuotaRoute(
+          projection.thread.autoRouteOwnerRunId,
+          activeRun,
+          projection.runs,
+        );
+        const expectedRoute =
+          activeRun.autoRoute !== undefined &&
+          modelSelectionsEqual(activeRun.autoRoute.selection, activeRun.modelSelection)
+            ? activeRun.autoRoute
+            : quotaOwnerRoute;
+        const expectedExecutionProfile =
+          expectedRoute === null
+            ? {}
+            : {
+                expectedExecutionProfile: {
+                  instanceId: expectedRoute.selection.instanceId,
+                  model: expectedRoute.selection.model,
+                  options: expectedRoute.selection.options ?? [],
+                },
+              };
         const existingSessionProjection = projection.providerSessions.find(
           (candidate) => candidate.id === activeProviderSessionId,
+        );
+        const recoverSetupRefusal = Effect.fn("ProviderTurnStartService.recoverSetupRefusal")(
+          function* (error: Error) {
+            if (
+              !retryAutoStart ||
+              activeRun.providerInstanceId !== run.providerInstanceId ||
+              activeProviderThread.nativeThreadRef !== null ||
+              existingSessionProjection !== undefined
+            )
+              return "unproven" as const;
+            const localRefusal =
+              causedBy(
+                error,
+                (cause) =>
+                  PROMPT_REFUSAL_TAGS.some((tag) => Predicate.isTagged(cause, tag)) ||
+                  Predicate.isTagged(cause, "AcpModelSelectionError") ||
+                  Predicate.isTagged(cause, "CursorModelUnavailableError") ||
+                  (Predicate.isTagged(cause, "ProviderSetupError") &&
+                    "instanceId" in cause &&
+                    cause.instanceId === run.providerInstanceId) ||
+                  (ProviderAdapter.isTurnStartError(cause) &&
+                    cause.beforePrompt === true &&
+                    cause.runId === run.id &&
+                    cause.providerThreadId === providerThread.id),
+              ) || isConfirmedPreSendOptionOrModelRejection(error);
+            if (!localRefusal) return "unproven" as const;
+            return (yield* retryAutoStart({
+              run,
+              attempt,
+              root: rootNode,
+              previousThread: providerThread,
+            }))
+              ? ("replaced" as const)
+              : ("refused" as const);
+          },
         );
         // Only a session that was already running can hold output it buffered for a wake.
         const sessionWasLive = yield* providerSessions.isLive(activeProviderSessionId);
@@ -2857,7 +3005,9 @@ export const layer: Layer.Layer<
         );
         if (sessionResult._tag === "Failure") {
           const failure = sessionResult.failure;
-          if (failure._tag !== "ProviderStartStepTimeoutError") {
+          const refusal = yield* recoverSetupRefusal(failure);
+          if (refusal === "replaced") return { _tag: "stop" as const };
+          if (refusal === "unproven" && failure._tag !== "ProviderStartStepTimeoutError") {
             if (
               yield* tryFailoverOnPreSendRejection({
                 error: failure,
@@ -2880,11 +3030,14 @@ export const layer: Layer.Layer<
               return yield* failure;
             }
           }
-          yield* settleWithInitialUsageLimitOr({
-            signal: "provider-session-open-failure",
-            title: "Provider session failed to open",
-            error: sessionResult.failure,
-          });
+          yield* settleWithInitialUsageLimitOr(
+            {
+              signal: "provider-session-open-failure",
+              title: "Provider session failed to open",
+              error: failure,
+            },
+            refusal === "refused",
+          );
           return { _tag: "stop" as const };
         }
         const session = sessionResult.success;
@@ -2999,7 +3152,9 @@ export const layer: Layer.Layer<
           if (loaded._tag === "Success") {
             return { _tag: "loaded" as const, providerThread: loaded.success };
           }
-          if (loaded.failure._tag !== "ProviderStartStepTimeoutError") {
+          const refusal = yield* recoverSetupRefusal(loaded.failure);
+          if (refusal === "replaced") return { _tag: "stop" as const };
+          if (refusal === "unproven" && loaded.failure._tag !== "ProviderStartStepTimeoutError") {
             if (
               yield* tryFailoverOnPreSendRejection({
                 error: loaded.failure,
@@ -3030,11 +3185,14 @@ export const layer: Layer.Layer<
             }
           }
           yield* detachOpenedAlternateSession("Detaching failover session after start failure.");
-          yield* settleWithInitialUsageLimitOr({
-            signal: "provider-thread-load-failure",
-            title: "Provider turn failed to start",
-            error: loaded.failure,
-          });
+          yield* settleWithInitialUsageLimitOr(
+            {
+              signal: "provider-thread-load-failure",
+              title: "Provider turn failed to start",
+              error: loaded.failure,
+            },
+            refusal === "refused",
+          );
           return { _tag: "stop" as const };
         });
         let effectiveHandoffs = handoffs;
@@ -3182,7 +3340,7 @@ export const layer: Layer.Layer<
           .join("\n\n");
         // Every top-level Auto turn carries the brief; adapters also restore it after native compaction.
         const autoBriefed =
-          activeRun.modelSelection.autoAccount === true &&
+          (activeRun.modelSelection.autoAccount === true || quotaOwnerRoute !== null) &&
           !goalCommand &&
           !userText.trimStart().startsWith("/") &&
           isListedThreadLineage(projection.thread.lineage) &&
@@ -3631,6 +3789,7 @@ export const layer: Layer.Layer<
             });
             const loaded = yield* loadFromProvider(
               session.ensureThread({
+                ...expectedExecutionProfile,
                 threadId: projection.thread.id,
                 title: projection.thread.title,
                 modelSelection: activeRun.modelSelection,
@@ -3720,6 +3879,7 @@ export const layer: Layer.Layer<
             // Pass the stored provider row for adoption; adapter-minted duplicates make activeProviderThreadId flap.
             return yield* loadFromProvider(
               session.ensureThread({
+                ...expectedExecutionProfile,
                 threadId: projection.thread.id,
                 title: projection.thread.title,
                 modelSelection: activeRun.modelSelection,
@@ -3847,6 +4007,7 @@ export const layer: Layer.Layer<
                   const loadPerCpu = yield* yield* HostLoadPerCpu;
                   return yield* session
                     .resumeThread({
+                      ...expectedExecutionProfile,
                       providerThread: activeProviderThread,
                       threadId: projection.thread.id,
                       modelSelection: activeRun.modelSelection,
@@ -3978,6 +4139,7 @@ export const layer: Layer.Layer<
           });
           const replacement = yield* loadFromProvider(
             session.ensureThread({
+              ...expectedExecutionProfile,
               threadId: projection.thread.id,
               title: projection.thread.title,
               modelSelection: activeRun.modelSelection,
@@ -4256,6 +4418,9 @@ export const layer: Layer.Layer<
           backgroundWorkNote,
           restartNote,
           autoBriefed,
+          quotaOwnerRoute,
+          expectedRoute,
+          expectedExecutionProfile,
           effectiveHandoffs,
           portableForkFallback,
           failoverHandoff,
@@ -4287,6 +4452,9 @@ export const layer: Layer.Layer<
           backgroundWorkNote,
           restartNote,
           autoBriefed,
+          quotaOwnerRoute,
+          expectedRoute,
+          expectedExecutionProfile,
           effectiveHandoffs,
           portableForkFallback,
           failoverHandoff,
@@ -4564,6 +4732,9 @@ export const layer: Layer.Layer<
           noteContinuation,
           restartNote,
           autoBriefed,
+          quotaOwnerRoute,
+          expectedRoute,
+          expectedExecutionProfile,
           effectiveHandoffs,
           handoffContext,
           retryHandoff,
@@ -4593,6 +4764,9 @@ export const layer: Layer.Layer<
         noteContinuation,
         restartNote,
         autoBriefed,
+        quotaOwnerRoute,
+        expectedRoute,
+        expectedExecutionProfile,
         effectiveHandoffs,
         handoffContext,
         retryHandoff,
@@ -4665,33 +4839,55 @@ export const layer: Layer.Layer<
               : sideChatHandoff.summaryText;
           const selection = turnInput.modelSelection;
           let autoBrief: string | null = null;
-          if (autoBriefed && !compact) {
-            const now = yield* DateTime.now;
-            const providers = Option.isNone(providerRegistry)
-              ? []
-              : yield* providerRegistry.value.getProviders;
-            autoBrief = autoCoordinatorInstructions(
-              autoCoordinatorBriefInput({
-                providers,
-                settings: yield* serverSettings.getSettings,
-                recordedLimits: yield* projectionStore
-                  .getUsageLimitedProviderInstances(now, runLiftsScope(providers))
-                  .pipe(
-                    Effect.catchCause((cause) =>
-                      Effect.logWarning("orchestration-v2.auto-brief.limits-unavailable", {
-                        cause,
-                      }).pipe(Effect.as(new Map())),
-                    ),
-                  ),
+          const canBrief =
+            autoBriefed &&
+            !compact &&
+            (quotaOwnerRoute === null ||
+              (Option.isSome(mcpSessions) &&
+                (yield* mcpSessions.value.read(projection.thread.id))?.capabilities?.has(
+                  "orchestration",
+                ) === true));
+          if (canBrief) {
+            const registered = new Set(
+              Option.isNone(providerAdapters) ? [] : yield* providerAdapters.value.list(),
+            );
+            if (quotaOwnerRoute !== null) {
+              autoBrief = yield* readQuotaCoordinatorBrief({
+                routing: Option.getOrNull(accountRouting),
                 projectId: projection.thread.projectId,
-                orchestrationCapableInstanceIds: new Set(
-                  Option.isNone(providerAdapters) ? [] : yield* providerAdapters.value.list(),
-                ),
-                nowMs: DateTime.toEpochMillis(now),
+                requesterThreadId: projection.thread.id,
+                cwd: activeRuntimePolicy.cwd,
+                registered,
+                runtimeMode: activeRuntimePolicy.runtimeMode,
                 driver: session.driver,
                 selection,
-              }),
-            );
+              });
+            } else {
+              const now = yield* DateTime.now;
+              const providers = Option.isNone(providerRegistry)
+                ? []
+                : yield* providerRegistry.value.getProviders;
+              autoBrief = autoCoordinatorInstructions(
+                autoCoordinatorBriefInput({
+                  providers,
+                  settings: yield* serverSettings.getSettings,
+                  recordedLimits: yield* projectionStore
+                    .getUsageLimitedProviderInstances(now, runLiftsScope(providers))
+                    .pipe(
+                      Effect.catchCause((cause) =>
+                        Effect.logWarning("orchestration-v2.auto-brief.limits-unavailable", {
+                          cause,
+                        }).pipe(Effect.as(new Map())),
+                      ),
+                    ),
+                  projectId: projection.thread.projectId,
+                  orchestrationCapableInstanceIds: registered,
+                  nowMs: DateTime.toEpochMillis(now),
+                  driver: session.driver,
+                  selection,
+                }),
+              );
+            }
           }
           // Record inline handoffs before startTurn so an immediate dropped terminal can restore them.
           inlineDeliveredHandoffs = [
@@ -4734,6 +4930,37 @@ export const layer: Layer.Layer<
           return {
             turnInput: {
               ...(prompted ? contextInput : startInput),
+              ...expectedExecutionProfile,
+              ...(expectedRoute === null
+                ? {}
+                : {
+                    verifyAutoFunding: (Option.isNone(providerRegistry) ||
+                    Option.isNone(accountRouting) ||
+                    Option.isNone(providerAdapters)
+                      ? Effect.fail(
+                          new AutoQuotaFundingUnverified({
+                            message: "Auto could not recheck provider funding.",
+                          }),
+                        )
+                      : providerAdapters.value.list().pipe(
+                          Effect.flatMap((registered) =>
+                            verifyInitializedAutoRoute({
+                              registered: new Set(registered),
+                              decision: expectedRoute,
+                              threadId: projection.thread.id,
+                              projectId: projection.thread.projectId,
+                              cwd: turnInput.runtimePolicy.cwd,
+                              accounts: accountRouting.value,
+                              registry: providerRegistry.value,
+                            }),
+                          ),
+                        )
+                    ).pipe(
+                      Effect.mapError((cause) =>
+                        ProviderAdapter.executionProfileRefusal(session.driver, turnInput, cause),
+                      ),
+                    ),
+                  }),
               message: {
                 ...turnInput.message,
                 text,
@@ -4745,82 +4972,48 @@ export const layer: Layer.Layer<
             },
             // Failed delivery bookkeeping must not stop live ingestion.
             // The provider took the launch even when a terminal dropped its inline prompt.
-            accepted: Effect.andThen(
-              Option.isSome(accountRouting) && activeRun.modelSelection.autoAccount === true
-                ? Effect.suspend(() =>
-                    accountRouting.value.reconcileAutoLaunch === undefined
-                      ? Effect.void
-                      : accountRouting.value.reconcileAutoLaunch({
-                          runId: run.id,
-                          threadId: projection.thread.id,
-                          outcome: "accepted",
-                        }),
-                  ).pipe(Effect.ignoreCause)
-                : Effect.void,
-              inlineDeliveryLock.withPermits(1)(
-                Effect.suspend(() =>
-                  promptDroppedOnTerminal
-                    ? Effect.void
-                    : Effect.forEach(
-                        [
-                          delivery.delivered,
-                          ...(sideChatContext === "" ||
-                          sideChatHandoff === undefined ||
-                          nativeThreadId == null
-                            ? []
-                            : [
-                                persistHandoff({
-                                  ...sideChatHandoff,
-                                  toProviderThreadId: runningProviderThread.id,
-                                  delivery: {
-                                    nativeThreadId,
-                                    status: "inline" as const,
-                                    itemIds: [],
-                                  },
-                                }),
-                              ]),
-                        ],
-                        (record) =>
-                          record.pipe(
-                            Effect.catchCause(() =>
-                              Effect.logWarning(
-                                "Failed to record accepted context handoff delivery",
-                                {
-                                  runId: run.id,
-                                  deliveryStatus: "pending",
+            accepted: inlineDeliveryLock.withPermits(1)(
+              Effect.suspend(() =>
+                promptDroppedOnTerminal
+                  ? Effect.void
+                  : Effect.forEach(
+                      [
+                        delivery.delivered,
+                        ...(sideChatContext === "" ||
+                        sideChatHandoff === undefined ||
+                        nativeThreadId == null
+                          ? []
+                          : [
+                              persistHandoff({
+                                ...sideChatHandoff,
+                                toProviderThreadId: runningProviderThread.id,
+                                delivery: {
+                                  nativeThreadId,
+                                  status: "inline" as const,
+                                  itemIds: [],
                                 },
-                              ),
+                              }),
+                            ]),
+                      ],
+                      (record) =>
+                        record.pipe(
+                          Effect.catchCause(() =>
+                            Effect.logWarning(
+                              "Failed to record accepted context handoff delivery",
+                              {
+                                runId: run.id,
+                                deliveryStatus: "pending",
+                              },
                             ),
                           ),
-                        { discard: true },
-                      ),
-                ),
+                        ),
+                      { discard: true },
+                    ),
               ),
             ),
             // Clear pending handoff markers for a prompt never sent so the next turn retains the native session.
-            notAccepted: (error) => {
-              const reconcileEffect =
-                Option.isSome(accountRouting) && activeRun.modelSelection.autoAccount === true
-                  ? Effect.suspend(() =>
-                      accountRouting.value.reconcileAutoLaunch === undefined
-                        ? Effect.void
-                        : accountRouting.value.reconcileAutoLaunch({
-                            runId: run.id,
-                            threadId: projection.thread.id,
-                            outcome:
-                              error === undefined
-                                ? "cancelled"
-                                : refusedBeforePrompt(error)
-                                  ? "failed_start"
-                                  : "uncertain_acceptance",
-                          }),
-                    ).pipe(Effect.ignoreCause)
-                  : Effect.void;
-              return Effect.andThen(
-                reconcileEffect,
-                error === undefined || refusedBeforePrompt(error) ? unsent : Effect.void,
-              );
-            },
+            notAccepted: (error) =>
+              error === undefined || refusedBeforePrompt(error) ? unsent : Effect.void,
           } satisfies RunExecutionService.RunExecutionServiceV2PreparedTurn;
         },
         Effect.mapError((cause) =>
@@ -4836,6 +5029,17 @@ export const layer: Layer.Layer<
         ),
       );
       return runExecution.startRootRun({
+        ...(retryAutoStart === undefined || runningRun.providerInstanceId !== run.providerInstanceId
+          ? {}
+          : {
+              retryRefusedAutoStart: () =>
+                retryAutoStart({
+                  run: runningRun,
+                  attempt: runningAttempt,
+                  root: runningRootNode,
+                  previousThread: runningProviderThread,
+                }),
+            }),
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: runningThread,
         providerSessionId: activeProviderSessionId,
@@ -4963,22 +5167,6 @@ export const layer: Layer.Layer<
               }),
             ),
           );
-        if (Option.isSome(accountRouting) && run.modelSelection.autoAccount === true) {
-          yield* Effect.suspend(() =>
-            accountRouting.value.reconcileAutoLaunch === undefined
-              ? Effect.void
-              : accountRouting.value.reconcileAutoLaunch({
-                  runId: run.id,
-                  threadId: projection.thread.id,
-                  outcome: "accepted",
-                  adopted: {
-                    driver: providerThread.driver,
-                    selection: run.modelSelection,
-                    isNativeSubagent: false,
-                  },
-                }),
-          ).pipe(Effect.ignoreCause);
-        }
         const runControls = makeRunControls({
           threadId: projection.thread.id,
           runId: run.id,

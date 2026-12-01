@@ -2957,6 +2957,7 @@ describe("AcpAdapterV2", () => {
           endpoint: "http://127.0.0.1:43123/mcp",
           authorizationHeader: "Bearer instruction-transition-token",
           browserToolsAvailable: false,
+          capabilities: new Set(["orchestration"]),
         });
         const adapter = yield* makeAcpAdapterV2({
           instanceId,
@@ -2997,9 +2998,10 @@ describe("AcpAdapterV2", () => {
           runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
           messageText: string,
           turnModelSelection: ModelSelection = modelSelection,
+          autoModeInstructions?: string,
         ) {
-          yield* runtime.startTurn(
-            makeTurnInput({
+          yield* runtime.startTurn({
+            ...makeTurnInput({
               threadId,
               providerThread,
               instanceId,
@@ -3009,7 +3011,8 @@ describe("AcpAdapterV2", () => {
               messageText,
               modelSelection: turnModelSelection,
             }),
-          );
+            ...(autoModeInstructions === undefined ? {} : { autoModeInstructions }),
+          });
           yield* runtime.events.pipe(
             Stream.takeUntil((event) => event.type === "turn.terminal"),
             Stream.runDrain,
@@ -3048,7 +3051,17 @@ describe("AcpAdapterV2", () => {
         assert.equal(whitespaceCommand.prompt, "  /repro-skill");
         assert.equal(whitespaceCommand.textBlockCount, 1);
         assert.notInclude(whitespaceCommand.prompt, "<t3_code_instructions>");
-        const firstDefault = yield* runTurn(2, defaultPolicy, "First default request.");
+        const firstDefault = yield* runTurn(
+          2,
+          defaultPolicy,
+          "First default request.",
+          modelSelection,
+          "delegate_task to the design and review providers",
+        );
+        assert.include(
+          firstDefault.prompt,
+          "<t3_auto_mode>\ndelegate_task to the design and review providers",
+        );
         assert.equal(firstDefault.textBlockCount, 2);
         assert.include(firstDefault.prompt, "T3.CodeShip interaction mode: Default");
         assert.include(firstDefault.prompt, "## T3.CodeShip browser");
@@ -3489,11 +3502,12 @@ describe("AcpAdapterV2", () => {
         flavor: {
           driver: ACP_TEST_DRIVER,
           capabilities: AcpProviderCapabilitiesV2,
+          requiresAutoModelFunding: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner,
             mockAgentPath,
             protocolEvents,
-            environment: { T3_ACP_FAIL_SET_MODE_CONFIG_OPTION: "1" },
+            environment: { T3_ACP_FAIL_SET_MODE_CONFIG_OPTION: "1", T3_ACP_WORKSPACE_FUNDING: "1" },
           }),
         },
         selfInvocation: yield* resolveSelfInvocation(),
@@ -3532,11 +3546,42 @@ describe("AcpAdapterV2", () => {
           modelSelection,
         });
 
+      const missingOption = {
+        ...selectionA,
+        options: [{ id: "model-specific-effort", value: "xhigh" }],
+      };
+      const refused = yield* Effect.flip(
+        runtime.startTurn({
+          ...turnInput(1, missingOption),
+          expectedExecutionProfile: missingOption,
+        }),
+      );
+      assert.include(refused, { _tag: "ProviderAdapterTurnStartError", beforePrompt: true });
+      const outbound = Array.from(yield* Queue.takeAll(protocolEvents))
+        .filter((frame) => frame.direction === "outgoing")
+        .map(rawProtocolMethod);
+      assert.notInclude(outbound, "session/prompt");
+      const metered = { ...selectionA, model: "composer-2[fast=true]" };
+      const wrongPayer = yield* runtime
+        .startTurn({
+          ...turnInput(1, metered),
+          expectedExecutionProfile: { ...metered, options: [] },
+        })
+        .pipe(Effect.result);
+      assert.isTrue(
+        wrongPayer._tag === "Failure",
+        "the project session reports metered funding for this model",
+      );
+      if (wrongPayer._tag === "Failure")
+        assert.strictEqual(wrongPayer.failure._tag, "ProviderAdapterTurnStartError");
       const switchToB = yield* Effect.exit(runtime.startTurn(turnInput(1, selectionB)));
       assert.isTrue(Exit.isFailure(switchToB), "the agent rejected B's mode step");
       yield* Queue.clear(protocolEvents);
 
-      yield* runtime.startTurn(turnInput(2, selectionA));
+      yield* runtime.startTurn({
+        ...turnInput(2, selectionA),
+        expectedExecutionProfile: { ...selectionA, options: [] },
+      });
       yield* runtime.events.pipe(
         Stream.takeUntil((event) => event.type === "turn.terminal"),
         Stream.runDrain,

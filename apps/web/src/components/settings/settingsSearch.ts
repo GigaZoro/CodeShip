@@ -559,6 +559,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["hide fold running monitoring threads inbox sidebar shelf"],
   },
   {
+    id: "nest-child-chats",
+    title: msg("Nest child chats"),
+    to: "/settings/general",
+    searchTerms: ["tree indent fork launched parent children family sidebar group"],
+  },
+  {
     id: "sidebar-grouping",
     title: msg("Group threads"),
     to: "/settings/general",

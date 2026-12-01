@@ -11,7 +11,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import { AsyncResult } from "effect/reactivity";
-import { describe, expect, it } from "vite-plus/test";
+import { assert, describe, expect, it } from "vite-plus/test";
 
 import {
   beginManualStepStart,
@@ -41,7 +41,9 @@ it("explains how to start a manual step when its machine cannot run quota-aware 
 const step = (
   threadId: string,
   machine: string,
-  fields: Partial<Pick<ManualStep, "kind" | "updatedAt" | "title">> = {},
+  fields: Partial<
+    Pick<ManualStep, "kind" | "updatedAt" | "title" | "classKey" | "reason" | "blockedBy">
+  > = {},
 ): ManualStep => ({
   threadId,
   title: fields.title ?? threadId,
@@ -50,6 +52,9 @@ const step = (
   machine,
   updatedAt: fields.updatedAt ?? "2026-11-07T20:00:00.000Z",
   url: `https://thread.page/app/threads/${threadId}`,
+  ...(fields.classKey === undefined ? {} : { classKey: fields.classKey }),
+  ...(fields.reason === undefined ? {} : { reason: fields.reason }),
+  ...(fields.blockedBy === undefined ? {} : { blockedBy: fields.blockedBy }),
 });
 
 describe("combineManualSteps", () => {
@@ -105,7 +110,14 @@ describe("combineManualSteps", () => {
         { status: "failed", reason: "offline" },
         { status: "listed", steps: [] },
       ],
-      { status: "listed", groups: [], count: 0, reviewEnvironmentId: null, chatHosts: [] },
+      {
+        status: "listed",
+        groups: [],
+        classes: [],
+        count: 0,
+        reviewEnvironmentId: null,
+        chatHosts: [],
+      },
     ],
     [
       // The lowest id reviews every step, whatever order the sources arrive in.
@@ -117,6 +129,7 @@ describe("combineManualSteps", () => {
       {
         status: "listed",
         groups: [],
+        classes: [],
         count: 0,
         reviewEnvironmentId: EnvironmentId.make("env-b"),
         chatHosts: [],
@@ -124,6 +137,54 @@ describe("combineManualSteps", () => {
     ],
   ] as const)("shows %j as %j", (sources, view) => {
     expect(combineManualSteps(sources)).toEqual(view);
+  });
+
+  it("collapses the steps of one class from every machine into one item under its root cause", () => {
+    const view = combineManualSteps([
+      {
+        status: "listed",
+        steps: [
+          step("reboot-mac", "Mac", { classKey: "host-admin", reason: "break-glass" }),
+          step("reboot-vps", "Zoro-VPS", {
+            classKey: "host-admin",
+            reason: "break-glass",
+            blockedBy: "AB#8524",
+            updatedAt: "2026-11-07T22:00:00.000Z",
+          }),
+          step("sudo-vps", "Zoro-VPS", { classKey: "host-admin" }),
+          // A class of one stays with its machine: there is nothing to collapse.
+          step("gpu", "Mac", { classKey: "hardware", reason: "hardware" }),
+          step("tray", "Zoro-PC"),
+        ],
+      },
+      // Another machine lists the same thread: it is still one step, not a class of two.
+      {
+        status: "listed",
+        steps: [step("gpu", "Mac", { classKey: "hardware", reason: "hardware" })],
+      },
+    ]);
+    assert(view.status === "listed");
+    expect(view.classes).toEqual([
+      {
+        classKey: "host-admin",
+        kind: "hands-on",
+        reason: "break-glass",
+        blockedBy: "AB#8524",
+        machines: ["Mac", "Zoro-VPS"],
+        steps: [
+          expect.objectContaining({ threadId: "reboot-vps" }),
+          expect.objectContaining({ threadId: "reboot-mac" }),
+          expect.objectContaining({ threadId: "sudo-vps" }),
+        ],
+      },
+    ]);
+    expect(
+      view.groups.map((group) => [group.machine, group.steps.map((entry) => entry.threadId)]),
+    ).toEqual([
+      ["Mac", ["gpu"]],
+      ["Zoro-PC", ["tray"]],
+    ]);
+    expect(view.count).toBe(3);
   });
 });
 

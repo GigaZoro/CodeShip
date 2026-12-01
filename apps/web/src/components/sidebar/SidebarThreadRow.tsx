@@ -73,6 +73,7 @@ import {
   ArrowRightLeftIcon,
   CalendarClockIcon,
   CheckIcon,
+  ChevronRightIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
@@ -984,8 +985,20 @@ const dropVerbBadge = (verb: SidebarDropVerb): ReactNode => {
   }
 };
 
+// Narrower by the indent, so time, actions and Settle line up with top-level rows.
+const NESTING_INDENT_CLASS_NAMES = [
+  "",
+  "ms-4 w-[calc(100%-1rem)]",
+  "ms-8 w-[calc(100%-2rem)]",
+] as const;
+
 type SidebarThreadRowProps = {
   thread: SidebarThreadSummary;
+  // "Nest child chats": the row's depth in its chat tree and the rows listed under it.
+  nestDepth?: number | undefined;
+  nestedChildCount?: number | undefined;
+  nestedChildrenExpanded?: boolean | undefined;
+  onToggleNestedChildren?: ((threadKey: string, open: boolean) => void) | undefined;
   // "folder" is a one-line row inside a sidebar folder;
   // "folder-multiline" adds the card's branch and PR line under it.
   // "line" is a folder row outside any folder, unindented and with its project icon.
@@ -1462,6 +1475,35 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   const runningChildrenMenuOpen = runningChildrenMenuOpenRaw && showsRunningChildrenChip;
   const runningChildrenLabel =
     runningChildThreads.length > 0 ? runningChildrenSummary(runningChildThreads.length) : null;
+  const nestedChildCount = props.nestedChildCount ?? 0;
+  const onToggleNestedChildren = props.onToggleNestedChildren;
+  const nestingParent =
+    nestedChildCount > 0 && onToggleNestedChildren !== undefined
+      ? { expanded: props.nestedChildrenExpanded === true, childCount: nestedChildCount }
+      : null;
+  const childChatsLabel = nestingParent
+    ? tn(nestingParent.childCount, "{count} child chat", "{count} child chats")
+    : null;
+  const nestingIndentClassName = NESTING_INDENT_CLASS_NAMES[props.nestDepth ?? 0];
+  const childDisclosure = nestingParent ? (
+    <button
+      type="button"
+      data-sidebar-expander
+      aria-expanded={nestingParent.expanded}
+      aria-label={nestingParent.expanded ? t("Hide child chats") : t("Show child chats")}
+      onClick={(event) => {
+        event.stopPropagation();
+        onToggleNestedChildren?.(threadKey, !nestingParent.expanded);
+      }}
+      className="-ms-1 inline-flex h-6 min-w-6 shrink-0 cursor-pointer items-center justify-center gap-0.5 rounded-sm px-0.5 text-muted-foreground text-xs tabular-nums outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+    >
+      <ChevronRightIcon
+        aria-hidden
+        className={cn("size-3.5", nestingParent.expanded && "rotate-90")}
+      />
+      {nestingParent.childCount}
+    </button>
+  ) : null;
   // The React Compiler caches render results on their inputs, so a clock read
   // here would stay frozen until `thread` changes and a queued-turn gate would
   // never reopen. The gate's clock is state, reset with the thread.
@@ -2015,8 +2057,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               tabIndex={0}
               data-sidebar-row={rowId}
               data-sidebar-parent={props.navigationParent}
+              aria-expanded={nestingParent ? nestingParent.expanded : undefined}
               aria-label={[
                 accessibility.label,
+                childChatsLabel,
                 runningChildrenLabel,
                 preferenceLabels.color,
                 preferenceLabels.notifications,
@@ -2035,6 +2079,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                   : "flex h-(--sidebar-thread-row-height) items-center gap-2.5 px-2.5",
                 // Lines titles up with the folder name, past its chevron and icon.
                 indented && (props.inMachineFolder && props.inProjectFolder ? "ps-15.5" : "ps-9"),
+                nestingIndentClassName,
               )}
               onClick={handleClick}
               onDoubleClick={handleDoubleClick}
@@ -2048,6 +2093,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
         >
           {/* `contents` keeps one-line rows a single flex row. */}
           <div className={multiline ? "flex h-6 min-w-0 items-center gap-2.5" : "contents"}>
+            {childDisclosure}
             {renderedMarkerKind === "project" ? renderPrimaryMarker("project", "inline") : null}
             {title}
             {renderedMarkerKind !== null && renderedMarkerKind !== "project"
@@ -2246,8 +2292,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             tabIndex={0}
             data-sidebar-row={rowId}
             data-sidebar-parent={props.navigationParent}
+            aria-expanded={nestingParent ? nestingParent.expanded : undefined}
             aria-label={[
               accessibility.label,
+              childChatsLabel,
               runningChildrenLabel,
               preferenceLabels.color,
               preferenceLabels.notifications,
@@ -2257,7 +2305,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             aria-current={accessibility.current}
             data-testid="sidebar-row-card"
             aria-busy={isRegeneratingTitle || undefined}
-            className={rowSurfaceClassName}
+            className={cn(rowSurfaceClassName, nestingIndentClassName)}
             onClick={handleClick}
             onDoubleClick={handleDoubleClick}
             onKeyDown={handleKeyDown}
@@ -2275,6 +2323,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
           )}
         >
           <div className="flex h-5 min-w-0 items-center gap-1.5">
+            {childDisclosure}
             {renderedMarkerKind !== null ? (
               <span className="flex min-w-0 flex-1 items-center">
                 {renderPrimaryMarker(renderedMarkerKind, "card")}

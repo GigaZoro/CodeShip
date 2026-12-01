@@ -57,7 +57,19 @@ export const legacyCodeShipMigrationNames = [
   "SubagentsDropLaunchedFrom",
   "OpeningUserMessageIndex",
   "ActiveLaunchedThreadIndex",
+  "AutoQuotaObservations",
+  "WorkflowParticipantIndex",
+  "AutoQuotaShadow",
+  "AutoQuotaRequestTime",
 ] as const;
+
+// Main released ids 131-134 after the upstream sync had taken fork ids 54 and 55 for its own
+// migrations, so those released migrations move past them.
+const FIRST_LEGACY_ID_AFTER_SYNC_FORK_MIGRATIONS = 131;
+
+/** The fork ledger id that a released fork migration recorded upstream at `legacyId` moves to. */
+export const codeShipMigrationIdForLegacyId = (legacyId: number) =>
+  legacyId - (legacyId < FIRST_LEGACY_ID_AFTER_SYNC_FORK_MIGRATIONS ? 77 : 75);
 
 /** Resumable fork migrations whose cursor released builds kept in `migration_progress`. */
 const legacyResumableCodeShipMigrationIds = [91, 97, 100] as const;
@@ -74,7 +86,7 @@ export function reconciledCodeShipMigrationHistory<Row extends MigrationRow>(
   const byId = new Map(fork.map((row) => [row.id, row]));
   const conflicts: string[] = [];
   for (const row of moved) {
-    const id = row.id - 77;
+    const id = codeShipMigrationIdForLegacyId(row.id);
     const existing = byId.get(id);
     if (existing !== undefined && existing.name !== row.name) {
       conflicts.push(`${id}_${row.name} (recorded: ${existing.name})`);
@@ -122,7 +134,7 @@ export const reconcileCodeShipMigrationLedger = Effect.fn("reconcileCodeShipMigr
       )`;
           for (const row of reconciled.moved) {
             yield* sql`INSERT INTO codeship_migrations (migration_id, name, created_at)
-          VALUES (${row.id - 77}, ${row.name}, ${row.created_at})
+          VALUES (${codeShipMigrationIdForLegacyId(row.id)}, ${row.name}, ${row.created_at})
           ON CONFLICT (migration_id) DO UPDATE SET created_at = excluded.created_at`;
             yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id = ${row.id} AND name = ${row.name}`;
           }
@@ -142,7 +154,7 @@ export const reconcileCodeShipMigrationLedger = Effect.fn("reconcileCodeShipMigr
         `;
             const cursor = cursors[0];
             if (cursor === undefined) continue;
-            const forkId = legacyId - 77;
+            const forkId = codeShipMigrationIdForLegacyId(legacyId);
             yield* sql`CREATE TABLE IF NOT EXISTS codeship_migration_progress (
           migration_id INTEGER PRIMARY KEY NOT NULL, cursor_json TEXT NOT NULL
         )`;

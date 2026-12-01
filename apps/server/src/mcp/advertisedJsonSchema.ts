@@ -98,6 +98,12 @@ const mergeTaggedObjects = (branches: ReadonlyArray<Json>): JsonObject | undefin
   return { type: "object", properties, required: [tag, ...requiredByAll] };
 };
 
+const isReadOnly = (value: Json) =>
+  Predicate.isObject(value) &&
+  (value.readOnly === true ||
+    (Array.isArray(value.allOf) &&
+      value.allOf.some((part) => Predicate.isObject(part) && part.readOnly === true)));
+
 const compact = (schema: Json, optional: boolean): Json => {
   if (Array.isArray(schema)) return schema.map((item) => compact(item, false));
   if (!Predicate.isObject(schema)) return schema;
@@ -110,10 +116,9 @@ const compact = (schema: Json, optional: boolean): Json => {
     result[key] =
       key === "properties" && Predicate.isObject(value)
         ? Object.fromEntries(
-            Object.entries(value).map(([name, property]) => [
-              name,
-              compact(property, !required.has(name)),
-            ]),
+            Object.entries(value)
+              .filter(([name, property]) => required.has(name) || !isReadOnly(property))
+              .map(([name, property]) => [name, compact(property, !required.has(name))]),
           )
         : compact(value, false);
   }
@@ -123,7 +128,34 @@ const compact = (schema: Json, optional: boolean): Json => {
       .filter((branch) => !(optional && isNullSchema(branch)) && !isJsonStringSchema(branch));
     const { anyOf: _anyOf, ...rest } = result;
     const only = branches.length === 1 ? branches[0] : mergeTaggedObjects(branches);
-    result = Predicate.isObject(only) ? { ...only, ...rest } : { ...rest, anyOf: branches };
+    if (Predicate.isObject(only)) result = { ...only, ...rest };
+    else if (
+      branches.length &&
+      branches.every(
+        (b) => Predicate.isObject(b) && typeof b.type === "string" && Object.keys(b).length === 1,
+      )
+    )
+      result = { ...rest, type: branches.map((b) => b.type) };
+    else result = { ...rest, anyOf: branches };
+  }
+  if (
+    Array.isArray(result.prefixItems) &&
+    result.items !== undefined &&
+    result.prefixItems.every((item) => JSON.stringify(item) === JSON.stringify(result.items))
+  ) {
+    delete result.prefixItems;
+  }
+  if (optional && Array.isArray(result.type)) {
+    const types = result.type.filter((type) => type !== "null");
+    if (types.length) result.type = types.length === 1 ? types[0] : types;
+  }
+  if (
+    ["string", "number", "boolean"].includes(String(result.type)) &&
+    Array.isArray(result.enum) &&
+    result.enum.length > 0 &&
+    result.enum.every((value) => typeof value === result.type)
+  ) {
+    delete result.type;
   }
   return result;
 };
@@ -152,9 +184,9 @@ const alternatives = (schema: Json): ReadonlyArray<JsonObject> => {
 };
 
 const takes = (shape: JsonObject, type: string) =>
-  shape.type === undefined ||
-  shape.type === type ||
-  (Array.isArray(shape.type) && shape.type.includes(type));
+  shape.type === undefined
+    ? !Array.isArray(shape.enum) || shape.enum.some((value) => typeof value === type)
+    : shape.type === type || (Array.isArray(shape.type) && shape.type.includes(type));
 
 const OPEN_KEYWORDS = ["patternProperties", "propertyNames", "allOf", "anyOf", "oneOf", "$ref"];
 

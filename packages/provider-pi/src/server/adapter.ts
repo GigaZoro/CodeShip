@@ -1,4 +1,5 @@
 import type { MessageId } from "@t3tools/contracts/baseSchemas";
+import { activeAutoCoordinatorBlock } from "@t3tools/provider-core/server/orchestrationInstructions";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
@@ -3451,6 +3452,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       });
 
       const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+        resolvesBufferedTurns: true,
+        confirmsExecutionProfile: true,
         instanceId: options.instanceId,
         driver: PI_PROVIDER,
         providerSessionId: input.providerSessionId,
@@ -3546,7 +3549,32 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               turnInput.message.createdBy === "agent" &&
               turnInput.message.creationSource === "provider" &&
               (pendingWake?.state === state || state.dispatchedWakes > 0);
+            turnInput = yield* ProviderAdapter.resolveBufferedTurnInput(turnInput, continuation);
             if (!continuation) yield* applySelection(turnInput.modelSelection);
+            const expected = turnInput.expectedExecutionProfile;
+            if (expected !== undefined) {
+              const state = yield* request({ type: "get_state" }).pipe(
+                Effect.mapError((cause) =>
+                  ProviderAdapter.executionProfileRefusal(PI_PROVIDER, turnInput, cause),
+                ),
+              );
+              const model = recordField(state, "model");
+              const provider = recordString(model, "provider");
+              const id = recordString(model, "id");
+              const slug =
+                provider !== undefined && id !== undefined ? `${provider}/${id}` : undefined;
+              if (
+                !ProviderAdapter.executionProfileMatches(expected, slug, [
+                  { id: "thinking", value: recordString(state, "thinkingLevel") },
+                ])
+              ) {
+                return yield* ProviderAdapter.executionProfileRefusal(
+                  PI_PROVIDER,
+                  turnInput,
+                  "Pi did not acknowledge the selected model and options.",
+                );
+              }
+            }
             if (turnInput.appThread.title !== appliedSessionName) {
               yield* request({
                 type: "set_session_name",
@@ -3565,7 +3593,19 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               : parsePiCompactCommand(turnInput.message.text);
             const payload =
               !continuation && compactCommand === null
-                ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
+                ? yield* resolvePromptPayload(
+                    [
+                      activeAutoCoordinatorBlock(
+                        turnInput.autoModeInstructions,
+                        mcpSession?.capabilities?.has("orchestration") === true &&
+                          !turnInput.message.text.trimStart().startsWith("/"),
+                      ),
+                      turnInput.message.text,
+                    ]
+                      .filter((part) => part !== undefined)
+                      .join("\n\n"),
+                    turnInput.message.attachments,
+                  )
                 : null;
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
@@ -3707,15 +3747,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           },
           (effect, turnInput) =>
             effect.pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver: PI_PROVIDER,
-                    threadId: turnInput.threadId,
-                    providerThreadId: turnInput.providerThread.id,
-                    runId: turnInput.runId,
-                    cause,
-                  }),
+              Effect.mapError((cause) =>
+                ProviderAdapter.isTurnStartError(cause)
+                  ? cause
+                  : new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver: PI_PROVIDER,
+                      threadId: turnInput.threadId,
+                      providerThreadId: turnInput.providerThread.id,
+                      runId: turnInput.runId,
+                      cause,
+                    }),
               ),
             ),
         ),

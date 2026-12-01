@@ -241,7 +241,13 @@ function configOptions(): ReadonlyArray<AcpSchema.SessionConfigOption> {
         currentValue: currentModelId,
         options: [
           { value: "default", name: "Auto" },
-          { value: "composer-2", name: "Composer 2" },
+          {
+            value: "composer-2",
+            name: "Composer 2",
+            ...(process.env.T3_ACP_WORKSPACE_FUNDING
+              ? { _meta: { "t3.codes/funding": "included" } }
+              : {}),
+          },
           { value: "gpt-5.4", name: "GPT-5.4" },
           { value: "claude-opus-4-6", name: "Opus 4.6" },
         ],
@@ -369,8 +375,20 @@ function configOptions(): ReadonlyArray<AcpSchema.SessionConfigOption> {
       currentValue: currentModelId,
       options: [
         { value: "default", name: "Auto" },
-        { value: "composer-2", name: "Composer 2" },
-        { value: "composer-2[fast=true]", name: "Composer 2 Fast" },
+        {
+          value: "composer-2",
+          name: "Composer 2",
+          ...(process.env.T3_ACP_WORKSPACE_FUNDING
+            ? { _meta: { "t3.codes/funding": "included" } }
+            : {}),
+        },
+        {
+          value: "composer-2[fast=true]",
+          name: "Composer 2 Fast",
+          ...(process.env.T3_ACP_WORKSPACE_FUNDING
+            ? { _meta: { "t3.codes/funding": "metered" } }
+            : {}),
+        },
         { value: "gpt-5.3-codex[reasoning=medium,fast=false]", name: "Codex 5.3" },
       ],
     },
@@ -396,7 +414,13 @@ function availableModels(): ReadonlyArray<{
 }> {
   return [
     { value: "default", name: "Auto" },
-    { value: "composer-2", name: "Composer 2" },
+    {
+      value: "composer-2",
+      name: "Composer 2",
+      ...(process.env.T3_ACP_WORKSPACE_FUNDING
+        ? { _meta: { "t3.codes/funding": "included" } }
+        : {}),
+    },
     { value: "gpt-5.4", name: "GPT-5.4" },
     { value: "claude-opus-4-6", name: "Opus 4.6" },
   ].map((model) => ({

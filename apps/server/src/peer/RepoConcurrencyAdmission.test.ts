@@ -31,6 +31,8 @@ import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
+import * as RepoCapTuner from "./RepoCapTuner.ts";
+import * as RepoCapTuning from "./RepoCapTuning.ts";
 import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
 
 const GIB = 1024 ** 3;
@@ -204,16 +206,6 @@ function makeAdmissionLayer(input: {
 }
 
 describe("RepoConcurrencyAdmission helpers", () => {
-  it("parses positive integer cap overrides and falls back to 4 otherwise", () => {
-    assert.equal(RepoConcurrencyAdmission.parseRepoImplementationCap(undefined), 4);
-    assert.equal(RepoConcurrencyAdmission.parseRepoImplementationCap("2"), 2);
-    assert.equal(RepoConcurrencyAdmission.parseRepoImplementationCap(" 6 "), 6);
-    assert.equal(RepoConcurrencyAdmission.parseRepoImplementationCap("0"), 4);
-    assert.equal(RepoConcurrencyAdmission.parseRepoImplementationCap("-1"), 4);
-    assert.equal(RepoConcurrencyAdmission.parseRepoImplementationCap("2.5"), 4);
-    assert.equal(RepoConcurrencyAdmission.parseRepoImplementationCap("abc"), 4);
-  });
-
   it("takes per-machine max across alias keys without double-counting", () => {
     assert.equal(
       RepoConcurrencyAdmission.maxRepoCountForKeys(
@@ -841,7 +833,7 @@ describe("RepoConcurrencyAdmission.check", () => {
               Layer.provide(
                 ConfigProvider.layer(
                   ConfigProvider.fromEnv({
-                    env: { [RepoConcurrencyAdmission.REPO_IMPLEMENTATION_CAP_ENV]: "2" },
+                    env: { [RepoCapTuning.REPO_IMPLEMENTATION_CAP_ENV]: "2" },
                   }),
                 ),
               ),
@@ -850,6 +842,75 @@ describe("RepoConcurrencyAdmission.check", () => {
         );
         assert.equal(envBlocked.limit, 2);
         assert.equal(envBlocked.allowed, false);
+      }),
+  );
+
+  it.effect(
+    "takes the tuned cap and gives the tuner the free check slots of here and answering peers",
+    () =>
+      Effect.gen(function* () {
+        const implementation = {
+          projectId: TARGET_PROJECT_ID,
+          interactionMode: "default",
+          archivedAt: null,
+        } as unknown as OrchestrationV2AppThread;
+        const threadIds = [1, 2, 3, 4].map((index) => ThreadId.make(`thread:tuned-${index}`));
+        const yesterday = { date: "2026-11-29", count: 2, p50Ms: 120_000 };
+        const decision = { cap: 5, decidedDate: "2026-11-29" };
+        const stepInputs: Array<RepoCapTuner.RepoCapStepInput> = [];
+        const tuner = (cap: number) =>
+          Layer.succeed(RepoCapTuner.RepoCapTuner, {
+            capFor: () => Effect.succeed(cap),
+            stepIfDue: (input) => Effect.sync(() => (stepInputs.push(input), cap)),
+            published: Effect.die("not read by admission"),
+          });
+        const admissionWith = (cap: number) =>
+          RepoConcurrencyAdmission.layerLive().pipe(
+            Layer.provide(tuner(cap)),
+            Layer.provide(
+              makeAdmissionDependencies({
+                activeWorkspaces: threadIds.map((threadId) => ({
+                  threadId,
+                  projectId: TARGET_PROJECT_ID,
+                  worktreePath: null,
+                })),
+                threads: new Map(threadIds.map((threadId) => [threadId, implementation])),
+                peerLinks: [makeLink(PEER_A_ID), makeLink(PEER_B_ID)],
+                onPeerCallIfAvailable: (environmentId) =>
+                  environmentId === PEER_A_ID
+                    ? Effect.succeedSome({
+                        capacity: {
+                          activeImplementationThreadsByRepo: {},
+                          freeCheckSlots: 3,
+                          landingWaitForTurnByRepo: { [REPO_IDENTITY.canonicalKey]: yesterday },
+                          repoCapDecisionByRepo: { [REPO_IDENTITY.canonicalKey]: decision },
+                        },
+                      })
+                    : Effect.fail(
+                        new OrchestratorMcpFailure({ code: "unreachable", message: "offline" }),
+                      ),
+              }),
+            ),
+          );
+        const checkTarget = Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          return yield* admission.check({ projectId: TARGET_PROJECT_ID });
+        });
+
+        const atDefault = yield* checkTarget.pipe(Effect.provide(admissionWith(4)));
+        const tuned = yield* checkTarget.pipe(Effect.provide(admissionWith(5)));
+
+        assert.isFalse(atDefault.allowed);
+        assert.isTrue(tuned.allowed);
+        assert.equal(tuned.limit, 5);
+        // 8 cores and 24 GiB give 4 free slots here; peer B did not answer, so only peer A's 3 add.
+        assert.deepStrictEqual(
+          stepInputs.map((input) => input.fleetFreeCheckSlots),
+          [7, 7],
+        );
+        assert.deepStrictEqual(stepInputs[0]?.peerDays, [yesterday]);
+        assert.deepStrictEqual(stepInputs[0]?.peerDecisions, [decision]);
+        assert.equal(stepInputs[0]?.workspaceRoot, `/workspace/${TARGET_PROJECT_ID}`);
       }),
   );
 });

@@ -1647,10 +1647,11 @@ it.effect(
             now,
             nativeThreadId: `native-${threadId}`,
           });
-        const startTurn = (threadId: ThreadId) =>
+        const startTurn = (threadId: ThreadId, compact = false) =>
           Effect.gen(function* () {
             const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
-            return yield* runtime.startTurn({
+            const send = compact ? runtime.compactThread! : runtime.startTurn;
+            return yield* send({
               appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
               threadId,
               runId,
@@ -1681,6 +1682,7 @@ it.effect(
           Effect.gen(function* () {
             assert.isTrue(yield* manager.reserveIdleCredentialBinding(aliases));
             assert.isTrue(Exit.isFailure(yield* startTurn(threadB).pipe(Effect.exit)));
+            assert.isTrue(Exit.isFailure(yield* startTurn(threadB, true).pipe(Effect.exit)));
             assert.isTrue(
               Exit.isFailure(
                 yield* manager
@@ -1694,7 +1696,7 @@ it.effect(
         assert.isFalse(yield* manager.reserveIdleCredentialBinding(aliases).pipe(Effect.scoped));
 
         yield* Ref.set(holdStart, true);
-        const startingA = yield* startTurn(threadA).pipe(Effect.forkChild);
+        const startingA = yield* startTurn(threadA, true).pipe(Effect.forkChild);
         yield* Deferred.await(startHeld);
         yield* Fiber.interrupt(startingA);
 

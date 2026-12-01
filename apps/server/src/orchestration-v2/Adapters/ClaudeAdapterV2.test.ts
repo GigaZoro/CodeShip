@@ -4977,6 +4977,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ) => Effect.Effect<void>;
     readonly renameSession?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["renameSession"];
     readonly applyFlagSettings?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["applyFlagSettings"];
+    readonly readExecutionProfile?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["readExecutionProfile"];
+    readonly readWorkspaceFunding?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["readWorkspaceFunding"];
+    readonly failAfterPromptQueued?: boolean;
     readonly stopTask?: (
       taskId: string,
     ) => Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
@@ -5167,12 +5170,28 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               return {
                 messages,
                 ...(options?.inspect === undefined ? {} : { inspect: options.inspect }),
+                ...(options?.readWorkspaceFunding === undefined
+                  ? {}
+                  : { readWorkspaceFunding: options.readWorkspaceFunding }),
+                ...(options?.readExecutionProfile === undefined
+                  ? {}
+                  : { readExecutionProfile: options.readExecutionProfile }),
                 offer: (message) =>
                   Effect.sync(() => {
                     offeredMessages.push(message);
                   }).pipe(
                     Effect.andThen(changes.notify),
                     Effect.andThen(options?.offer?.(message) ?? Effect.void),
+                    Effect.andThen(() =>
+                      options?.failAfterPromptQueued === true
+                        ? Effect.fail(
+                            new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                              method: "offer",
+                              cause: "lost acknowledgement",
+                            }),
+                          )
+                        : Effect.void,
+                    ),
                   ),
                 setModel: (model) =>
                   Effect.sync(() => {
@@ -10388,6 +10407,155 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       ),
     ),
+  );
+
+  it.effect.each([
+    { observed: "xhigh", failAfterPromptQueued: false, prompts: 0 },
+    { observed: null, failAfterPromptQueued: false, prompts: 0 },
+    { observed: "max", failAfterPromptQueued: false, prompts: 1 },
+    { observed: "max", failAfterPromptQueued: true, prompts: 1 },
+    {
+      observed: "max",
+      failAfterPromptQueued: false,
+      prompts: 0,
+      livePayer: "different@example.test",
+    },
+    {
+      observed: "max",
+      failAfterPromptQueued: false,
+      prompts: 1,
+      livePayer: "verified@example.test",
+    },
+    {
+      observed: "max",
+      failAfterPromptQueued: false,
+      prompts: 0,
+      livePayer: "verified@example.test",
+      extraUsage: true,
+    },
+    {
+      observed: "max",
+      failAfterPromptQueued: false,
+      prompts: 1,
+      livePayer: "verified@example.test",
+      openedOrganization: "second",
+      currentOrganization: "second",
+    },
+    {
+      observed: "max",
+      failAfterPromptQueued: false,
+      prompts: 0,
+      livePayer: "verified@example.test",
+      openedOrganization: "first",
+      currentOrganization: "second",
+    },
+    {
+      observed: "max",
+      failAfterPromptQueued: false,
+      prompts: 0,
+      livePayer: "verified@example.test",
+      openedOrganization: "second",
+      currentOrganization: "first",
+    },
+  ])(
+    "confirms Claude's applied effort before offering the prompt, $observed / $failAfterPromptQueued",
+    (row) =>
+      Effect.gen(function* () {
+        const model = "claude-opus-4-8";
+        const harness = yield* makeWakeHarnessWithOptions({
+          readExecutionProfile: Effect.promise(() =>
+            ClaudeAdapterV2.readClaudeExecutionProfile({
+              getSettings: async () => ({
+                settings: { effortLevel: "max" },
+                applied: { effort: row.observed },
+              }),
+              getContextUsage: async () => ({ model }),
+            }),
+          ),
+          ...("livePayer" in row
+            ? {
+                readWorkspaceFunding: (expected) =>
+                  Effect.promise(() =>
+                    ClaudeAdapterV2.readClaudeSessionFunding(
+                      {
+                        initializationResult: async () => ({
+                          account: {
+                            email: row.livePayer,
+                            apiProvider: "firstParty",
+                            organization: "Shared display name",
+                            tokenSource: "claude.ai",
+                          },
+                        }),
+                        getSettings: async () => ({ effective: {}, sources: [] }),
+                        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
+                          rate_limits_available: true,
+                          rate_limits: { extra_usage: { is_enabled: "extraUsage" in row } },
+                        }),
+                      },
+                      {},
+                      expected,
+                      "openedOrganization" in row
+                        ? {
+                            opened: { workspaceId: row.openedOrganization, accountKey: undefined },
+                            current: {
+                              workspaceId: row.currentOrganization,
+                              accountKey: undefined,
+                            },
+                          }
+                        : undefined,
+                    ),
+                  ),
+              }
+            : {}),
+          failAfterPromptQueued: row.failAfterPromptQueued,
+        });
+        const profile = {
+          instanceId: harness.runtime.instanceId,
+          model,
+          options: [{ id: "effort", value: "max" }],
+        };
+        const turn = harness.runtime.startTurn({
+          ...makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-confirm-applied"),
+            text: "Work.",
+            attachments: [],
+            modelSelection: profile,
+          }),
+          expectedExecutionProfile: profile,
+          ...("livePayer" in row
+            ? {
+                workspaceFundingAccount: {
+                  auth: {
+                    status: "authenticated" as const,
+                    email: "verified@example.test",
+                    ...("openedOrganization" in row ? { workspaceId: "second" } : {}),
+                  },
+                  checkedAt: "2026-11-01T00:00:00Z",
+                },
+              }
+            : {}),
+        });
+        if (row.prompts === 0 || row.failAfterPromptQueued) {
+          const error = yield* Effect.flip(turn);
+          assert.equal(error._tag, "ProviderAdapterTurnStartError");
+          assert.equal("beforePrompt" in error && error.beforePrompt === true, row.prompts === 0);
+        } else {
+          yield* turn;
+        }
+        assert.lengthOf(harness.offeredMessages, row.prompts);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   it.effect("refuses app requests Claude Code could route to an overlapping server", () =>
@@ -24403,18 +24571,33 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       );
 
-      yield* harness.runtime.startTurn(
-        makeClaudeTestTurnInput({
-          threadId: harness.threadId,
-          providerThread: harness.providerThread,
-          now,
-          attemptId: RunAttemptId.make("attempt-claude-wake-4c"),
-          text: "Background task completed.",
-          attachments: [],
-          providerTurnOrdinal: 3,
-          messageCreatedBy: "agent",
-          messageCreationSource: "provider",
-        }),
+      const wake = makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now,
+        attemptId: RunAttemptId.make("attempt-claude-wake-4c"),
+        text: "Background task completed.",
+        attachments: [],
+        providerTurnOrdinal: 3,
+        messageCreatedBy: "agent",
+        messageCreationSource: "provider",
+      });
+      const guarded = {
+        ...wake,
+        expectedExecutionProfile: {
+          ...wake.modelSelection,
+          options: wake.modelSelection.options ?? [],
+        },
+        verifyAutoFunding: Effect.fail(
+          ProviderAdapter.executionProfileRefusal(harness.runtime.driver, wake, "Login changed."),
+        ),
+      };
+      yield* ProviderAdapter.dispatchProviderTurn(harness.runtime, guarded);
+      assert.include(
+        yield* Effect.flip(ProviderAdapter.dispatchProviderTurn(harness.runtime, guarded)),
+        {
+          beforePrompt: true,
+        },
       );
       yield* harness.awaitTerminal(3);
       assert.equal(harness.terminalEvents()[2]?.status, "completed");

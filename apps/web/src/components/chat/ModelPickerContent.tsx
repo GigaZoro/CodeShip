@@ -280,6 +280,7 @@ function ModelPickerProviderNotices({
 /** With `auto` null, Auto mode is off and the note says how to turn it on. */
 function AutoModeNote(props: {
   auto: {
+    readonly quotaAware?: boolean;
     readonly providerName: string;
     readonly coordinates: boolean;
     readonly switchesAccounts: boolean;
@@ -287,6 +288,12 @@ function AutoModeNote(props: {
   onRequestClose: (() => void) | undefined;
 }) {
   const navigate = useNavigate();
+  if (props.auto?.quotaAware)
+    return (
+      <p className="shrink-0 border-t border-border/70 px-3 py-2 text-xs leading-snug text-muted-foreground">
+        {t("Auto chooses a provider when work starts, using available allowance and reset times.")}
+      </p>
+    );
   return (
     <p className="shrink-0 border-t border-border/70 px-3 py-2 text-xs leading-snug text-muted-foreground">
       {props.auto === null
@@ -422,6 +429,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   auto?: {
     /** What Auto runs here, such as "Claude Opus 5.5 · Max". */
     readonly detail: string;
+    readonly quotaAware?: boolean;
     readonly providerName: string;
     /** Its coordinator hands routine work to cheaper models of the provider. */
     readonly coordinates: boolean;

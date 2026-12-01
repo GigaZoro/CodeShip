@@ -138,12 +138,24 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     options?: {
       focusComposer?: boolean;
       autoAccount?: boolean;
+      quotaAwareAuto?: boolean;
       /** The effort to pick with, such as the Auto model's, instead of the model's remembered one. */
       modelOptions?: ModelSelection["options"];
     },
   ) => {
     if (!activeThread) return;
     cancelHeldComposerSend(composerTargetKey(composerDraftTarget));
+    if (options?.quotaAwareAuto && lockedProvider === null) {
+      const selection = { instanceId, model, quotaAwareAuto: true };
+      setComposerDraftModelSelection(composerDraftTarget, selection, {
+        explicit: true,
+        replaceOptions: true,
+      });
+      setStickyComposerModelSelection(selection);
+      if (!isLocalDraftThread) applyThreadModelPick(composerDraftTarget);
+      if (options.focusComposer !== false) scheduleComposerFocus();
+      return;
+    }
     const entry = providerStatuses.find((snapshot) => snapshot.instanceId === instanceId);
     const resolvedDriverKind = entry?.driver ?? null;
     if (
@@ -222,7 +234,11 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       instanceId,
       model: resolvedModel,
       ...(pickOptions !== undefined && pickOptions.length > 0 ? { options: [...pickOptions] } : {}),
-      ...(options?.autoAccount ? { autoAccount: true } : {}),
+      ...(options?.quotaAwareAuto
+        ? { quotaAwareAuto: true }
+        : options?.autoAccount
+          ? { autoAccount: true }
+          : {}),
     };
     const modelChangeBlockReason = getStartedThreadModelChangeBlockReason({
       hasStartedSession: activeRuntime !== null,

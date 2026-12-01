@@ -21,6 +21,7 @@ import { readAgentActivityPublishingActive } from "../cloud/config.ts";
 import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
+import { autoQuotaRollout } from "../orchestration-v2/autoQuotaRollout.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { isSpeechPlatformSupported } from "../speech/platform.ts";
@@ -258,6 +259,7 @@ export const make = Effect.gen(function* () {
       usageLimitAccountFailover: true,
       usageResetRedeemer: true,
       autoMode: true,
+      ...((yield* autoQuotaRollout) === "canary" ? { quotaAwareAuto: true } : {}),
       lastPickedModel: true,
       providerSkillCopy: true,
       scheduledTaskDefaultModel: true,

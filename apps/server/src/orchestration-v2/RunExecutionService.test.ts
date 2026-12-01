@@ -1549,6 +1549,162 @@ it.effect("fails the run when its ownership check cannot be read before calling 
   }),
 );
 
+it.effect.each([
+  { beforePrompt: true, auto: true, established: false, retry: true },
+  { beforePrompt: false, auto: true, established: false, retry: false },
+  { beforePrompt: false, auto: true, established: false, retry: true, optionRefusal: true },
+  { beforePrompt: true, auto: true, established: false, retry: true, failedOver: true },
+  { beforePrompt: true, auto: true, established: true, retry: false },
+  { beforePrompt: true, auto: false, established: false, retry: false },
+])(
+  "reroutes only a fresh Auto provider-confirmed pre-prompt refusal ($beforePrompt, $auto, $established, $optionRefusal, $failedOver)",
+  ({ beforePrompt, auto, established, retry, optionRefusal, failedOver }) =>
+    Effect.gen(function* () {
+      const retried = yield* Ref.make(0);
+      const sentProfile = yield* Ref.make<unknown>(undefined);
+      const providerStarts = yield* Ref.make(0);
+      const writes = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
+      const threadId = ThreadId.make("thread:run-execution-start-guard-read");
+      const runId = RunId.make("run:run-execution-start-guard-read");
+      const attemptId = RunAttemptId.make("attempt:run-execution-start-guard-read");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const layerTest = RunExecutionService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ThreadCommandExecutor.layer,
+            McpAppModelContext.layerEmpty,
+            PreviewAgentActivity.layer,
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              captureBaseline: () => Effect.void,
+            }),
+            layerTurnItemPositionsTest,
+            Layer.mock(EventSink.EventSinkV2)({
+              writeIfRunCurrent: (input) =>
+                Ref.update(writes, (current) => [...current, ...input.events]).pipe(
+                  Effect.as({ committed: true, storedEvents: [] }),
+                ),
+            }),
+            IdAllocator.layer,
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+              ingestNormalized: () => Effect.succeed([]),
+            }),
+            ServerSettings.layerTest(),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+        yield* runExecution.startRootRun({
+          commandId: CommandId.make("command:run-execution-start-guard-read"),
+          appThread: rootAppThread(threadId),
+          providerSessionId: ProviderSessionId.make("session:run-execution-start-guard-read"),
+          session: {
+            events: Stream.never,
+            startTurn: (turn: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+              Ref.update(providerStarts, (count) => count + 1).pipe(
+                Effect.andThen(Ref.set(sentProfile, turn.expectedExecutionProfile)),
+                Effect.andThen(
+                  Effect.fail(
+                    new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver,
+                      threadId,
+                      runId,
+                      providerThreadId: ProviderThreadId.make(
+                        "provider-thread:run-execution-start-guard-read",
+                      ),
+                      ...(beforePrompt ? { beforePrompt: true } : {}),
+                      cause: optionRefusal
+                        ? { _tag: "ProviderOptionSelectionError" }
+                        : "send response unavailable",
+                    }),
+                  ),
+                ),
+              ),
+          } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+          run: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId,
+            // A usage-limit failover keeps the Auto decision but runs another model.
+            modelSelection: {
+              instanceId: providerInstanceId,
+              model: failedOver ? "gpt-5.5" : "gpt-5.4",
+            },
+            ...(auto
+              ? {
+                  autoRoute: {
+                    version: 1,
+                    driver,
+                    selection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+                    entitlement: null,
+                    workClass: "interactive",
+                    reason: "only_available",
+                    decidedAt: "2026-11-01T00:00:00Z",
+                    alternative: null,
+                    observedAt: null,
+                    resetsAt: null,
+                    inventory: "unknown",
+                  },
+                }
+              : {}),
+          } as OrchestrationV2Run,
+          rootNode: {
+            id: NodeId.make("node:run-execution-start-guard-read"),
+          } as OrchestrationV2ExecutionNode,
+          checkpointScope: {
+            id: CheckpointScopeId.make("checkpoint-scope:run-execution-start-guard-read"),
+          } as OrchestrationV2CheckpointScope,
+          providerThread: {
+            id: ProviderThreadId.make("provider-thread:run-execution-start-guard-read"),
+            driver,
+          } as OrchestrationV2ProviderThread,
+          attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
+          attemptId,
+          providerTurnOrdinal: 1,
+          startFailure: recordStartFailure,
+          retryRefusedAutoStart: () =>
+            Ref.update(retried, (count) => count + 1).pipe(Effect.as(true)),
+          nativeThreadHasTurns: established,
+          message: {
+            messageId: MessageId.make("message:run-execution-start-guard-read"),
+            text: "Start while the store is down.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+            approvalPolicy: "never",
+            sandboxPolicy: {
+              type: "readOnly",
+              access: { type: "fullAccess" },
+              networkAccess: false,
+            },
+          },
+        });
+      }).pipe(Effect.provide(layerTest));
+
+      assert.equal(yield* Ref.get(retried), retry ? 1 : 0);
+      assert.equal(yield* Ref.get(providerStarts), 1);
+      assert.deepStrictEqual(
+        yield* Ref.get(sentProfile),
+        auto && !failedOver
+          ? { instanceId: providerInstanceId, model: "gpt-5.4", options: [] }
+          : undefined,
+      );
+      const runUpdate = (yield* Ref.get(writes)).find((event) => event.type === "run.updated");
+      assert.equal(
+        runUpdate?.type === "run.updated" ? runUpdate.payload.status : undefined,
+        retry ? undefined : "failed",
+      );
+    }),
+);
+
 it.effect(
   "dispatches only attachment-free compact commands through the native compaction path",
   () =>

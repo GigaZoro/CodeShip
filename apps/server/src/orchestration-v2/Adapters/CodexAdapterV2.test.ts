@@ -2322,6 +2322,156 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     return { notify: PubSub.publish(changes, undefined), until };
   });
 
+  it.effect.each([
+    { reportedEffort: "high", requestedEffort: "xhigh", email: undefined, accepted: false },
+    { reportedEffort: null, requestedEffort: "xhigh", email: undefined, accepted: false },
+    { reportedEffort: "xhigh", requestedEffort: "xhigh", email: undefined, accepted: true },
+    { reportedEffort: "high", requestedEffort: "high", email: undefined, accepted: true },
+    {
+      reportedEffort: "xhigh",
+      requestedEffort: "xhigh",
+      email: "other@example.test",
+      accepted: false,
+    },
+    {
+      reportedEffort: "xhigh",
+      requestedEffort: "xhigh",
+      email: "verified@example.test",
+      accepted: true,
+    },
+  ] as const)(
+    "checks the loaded Codex thread's native effort $reportedEffort for requested $requestedEffort and login $email before sending the prompt",
+    ({ reportedEffort, requestedEffort, email, accepted }) =>
+      Effect.gen(function* () {
+        const nativeThreadId = "thread-profile-read";
+        const prompt = "Start the selected run.";
+        const methods: string[] = [];
+        const workspaceBilling = email !== undefined;
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "profile-read",
+            entries: codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId: "turn-profile-read",
+              prompt,
+              effort: requestedEffort,
+            }),
+          }),
+          () => Effect.void,
+          (method) =>
+            Effect.sync(() => {
+              methods.push(method);
+            }),
+          undefined,
+          (method) => {
+            if (method === "thread/read")
+              return Effect.succeed({
+                thread: {
+                  id: nativeThreadId,
+                  status: { type: "idle" },
+                  model: CODEX_TEST_MODEL_SELECTION.model,
+                  cwd: "/workspace",
+                  modelProvider: "openai",
+                  reasoningEffort: reportedEffort,
+                },
+              });
+            if (!workspaceBilling) return undefined;
+            if (method === "thread/compact/start") return Effect.succeed({});
+            // Only the payer check's read, which follows thread/read, is answered here; the thread's
+            // MCP-server read and the turn's reasoning-summary read stay in the transcript.
+            if (
+              method === "config/read" &&
+              methods.filter((recorded) => recorded !== "config/read").at(-1) === "thread/read"
+            )
+              return Effect.succeed({ config: {} });
+            if (method === "account/read")
+              return Effect.succeed({
+                account: {
+                  type: "chatgpt",
+                  email,
+                },
+                requiresOpenaiAuth: true,
+              });
+            if (method === "account/rateLimits/read")
+              return Effect.succeed({
+                accountId: "verified",
+                rateLimits: {
+                  planType: "plus",
+                  primary: { usedPercent: 1, windowDurationMins: 300 },
+                },
+              });
+            return undefined;
+          },
+        );
+        const profile = {
+          ...CODEX_TEST_MODEL_SELECTION,
+          options: [{ id: "reasoningEffort", value: requestedEffort }],
+        };
+        const input = {
+          ...makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-profile-read"),
+            text: prompt,
+          }),
+          modelSelection: profile,
+          expectedExecutionProfile: profile,
+          ...(workspaceBilling
+            ? {
+                workspaceFundingAccount: {
+                  auth: {
+                    status: "authenticated" as const,
+                    type: "chatgpt",
+                    email: "verified@example.test",
+                    workspaceId: "verified",
+                  },
+                  checkedAt: "2026-11-01T00:00:00Z",
+                },
+              }
+            : {}),
+        };
+        if (workspaceBilling) {
+          const compact = harness.runtime.compactThread!(input);
+          if (!accepted) {
+            assert.include(yield* Effect.flip(compact), { beforePrompt: true });
+            assert.notInclude(methods, "thread/compact/start");
+            assert.notInclude(methods, "turn/start");
+          } else {
+            yield* compact;
+            assert.include(methods, "thread/compact/start");
+          }
+          assert.include(methods, "account/read");
+          methods.length = 0;
+        }
+        const turn = harness.runtime.startTurn(input);
+        if (accepted) {
+          yield* turn;
+          assert.deepEqual(
+            methods.filter((method) => method === "thread/read" || method === "turn/start"),
+            ["thread/read", "turn/start"],
+          );
+        } else {
+          assert.include(yield* Effect.flip(turn), {
+            _tag: "ProviderAdapterTurnStartError",
+            beforePrompt: true,
+          });
+          assert.notInclude(methods, "turn/start");
+          if (workspaceBilling) assert.include(methods, "account/read");
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+        Effect.scoped,
+      ),
+  );
+
   const makeCodexReplayHarness = (
     transcript: CodexReplay.CodexAppServerReplayTranscript,
     onEvent: (event: ProviderAdapter.ProviderAdapterV2Event) => Effect.Effect<unknown> = () =>

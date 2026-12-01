@@ -3825,7 +3825,7 @@ describe("usageLimitTone", () => {
         }
         if (/\busageLimitTone\(|\.tone === "error"/.test(source)) renderers.push(file);
         // A remaining share compared with its own percentage drifts from the shared threshold.
-        if (/\b(?:remaining\w*|left)\s*[<>]=?\s*[1-9]\d?\b(?!\.)/.test(source))
+        if (/\b(?:remaining\w*|left|percent)\s*[<>]=?\s*[1-9]\d?\b(?!\.)/.test(source))
           ownThresholds.push(file);
       }
     }

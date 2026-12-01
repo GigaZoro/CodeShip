@@ -1,3 +1,5 @@
+import { ProviderWorkflowParticipation } from "./providerWorkflow.ts";
+import { DelegatedTaskRole } from "./delegatedTaskRole.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import * as DateTime from "effect/DateTime";
@@ -70,8 +72,10 @@ import {
   AutoRoutingConstraints,
   AutoRoutingDegradationReason,
   ModelSelection,
+  QuotaProfileBinding,
 } from "./modelSelection.ts";
 import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.ts";
+import { ProviderOptionSelection } from "./model.ts";
 import {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
@@ -566,6 +570,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   title: TrimmedNonEmptyString,
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
+  autoRouteOwnerRunId: Schema.optional(RunId),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(GitRefName),
@@ -1000,6 +1005,47 @@ export type OrchestrationV2RunOutput = typeof OrchestrationV2RunOutput.Type;
 /** The original demand a piece of work serves, shared by everything done for it. */
 export const DemandId = Schema.String.check(Schema.isPattern(/^demand:[0-9a-f]{64}$/));
 
+export const AutoRouteDecision = Schema.Struct({
+  version: Schema.Literal(1),
+  linkedBinding: Schema.optional(QuotaProfileBinding),
+  driver: ProviderDriverKind,
+  selection: ModelSelection,
+  entitlement: Schema.NullOr(Schema.String),
+  /** Private execution identity. Earlier decisions omitted it; anonymous routes explicitly store null. */
+  accountBinding: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  decidedAt: IsoDateTime,
+  workClass: Schema.Literals(["interactive", "scheduled", "delegated", "text"]),
+  requiredOptions: Schema.optional(Schema.Array(ProviderOptionSelection)),
+  reviewOfInstanceId: Schema.optional(ProviderInstanceId),
+  runtimeMode: Schema.optional(RuntimeMode),
+  routingConstraints: Schema.optional(AutoRoutingConstraints),
+  role: Schema.optional(DelegatedTaskRole),
+  pool: Schema.optional(Schema.String),
+  poolScope: Schema.optional(Schema.Literals(["account", "model", "shared"])),
+  comparisonUnavailable: Schema.optional(Schema.Literal(true)),
+  poolMinutes: Schema.optional(PositiveInt),
+  effort: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
+  onCredits: Schema.optional(Schema.Boolean),
+  protectedTurns: Schema.optional(Schema.Finite),
+  reason: Schema.Literals([
+    "only_available",
+    "ordinary_allowance",
+    "tools_available",
+    "workflow_required",
+    "independent_review",
+    "workflow_headroom",
+    "available_capacity",
+    "upcoming_reset",
+    "depletion_balance",
+    "provider_rotation",
+  ]),
+  alternative: Schema.NullOr(ProviderDriverKind),
+  resetsAt: Schema.NullOr(IsoDateTime),
+  observedAt: Schema.NullOr(IsoDateTime),
+  inventory: Schema.Literals(["measured", "partial", "unknown"]),
+});
+export type AutoRouteDecision = typeof AutoRouteDecision.Type;
+
 export const OrchestrationV2Run = Schema.Struct({
   /** The original demand for this work. Historical runs can omit it. */
   demandId: Schema.optional(Schema.NullOr(DemandId)),
@@ -1008,6 +1054,8 @@ export const OrchestrationV2Run = Schema.Struct({
   ordinal: PositiveInt,
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
+  autoRoute: Schema.optional(AutoRouteDecision),
+  autoRouteRefusals: Schema.optional(Schema.Array(AutoRouteDecision)),
   crossProviderFailoverFrom: Schema.optional(ProviderInstanceId),
   providerThreadId: Schema.NullOr(ProviderThreadId),
   userMessageId: MessageId,
@@ -1334,6 +1382,8 @@ export const OrchestrationV2SubagentReview = Schema.Struct({
 export type OrchestrationV2SubagentReview = typeof OrchestrationV2SubagentReview.Type;
 
 export const OrchestrationV2Subagent = Schema.Struct({
+  workflowParticipation: Schema.optional(ProviderWorkflowParticipation),
+  workflowRole: Schema.optional(DelegatedTaskRole),
   /** Accounting owner: the parent run's demand when the task was accepted. */
   demandId: OrchestrationV2Run.fields.demandId,
   id: NodeId,
@@ -2814,6 +2864,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   title: Schema.String,
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
+  autoRouteOwnerRunId: Schema.optional(RunId),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(GitRefName),
@@ -4355,6 +4406,8 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.request"),
+    workflowParticipation: Schema.optional(ProviderWorkflowParticipation),
+    role: Schema.optional(DelegatedTaskRole),
     ...OrchestrationV2CreationFields,
     commandId: CommandId,
     parentThreadId: ThreadId,
@@ -4544,6 +4597,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
    */
   Schema.Struct({
     type: Schema.Literal("delegated_task.remote.request"),
+    workflowParticipation: Schema.optional(ProviderWorkflowParticipation),
+    role: Schema.optional(DelegatedTaskRole),
     commandId: CommandId,
     parentThreadId: ThreadId,
     parentRunId: RunId,
@@ -4839,6 +4894,7 @@ export type OrchestrationV2ServerCommand =
         readonly notice: string;
       };
       readonly requestedModelSelection?: ModelSelection;
+      readonly autoRoute?: AutoRouteDecision;
       readonly launchAlreadyRouted?: true;
       /** Server-only: the delegate tool validated it, so a client cannot start a restricted child. */
       readonly reviewAssignment?: OrchestrationV2ReviewAssignment;

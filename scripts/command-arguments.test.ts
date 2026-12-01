@@ -157,6 +157,19 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
   "../evals/mcp-tool-use/regrade.ts": [[[UNREAD], 1, unknownOption(UNREAD)]],
   "../evals/pr-content/run.ts": [[[UNREAD], 1, unknownOption(UNREAD)]],
   "../evals/voice-cleanup/run.ts": [[[UNREAD], 1, unknownOption(UNREAD)]],
+  "../apps/server/scripts/auto-quota-report.ts": [
+    [
+      ["statev2.sqlite", "2026-11-26T00:00:00Z", UNREAD],
+      2,
+      "Usage: node apps/server/scripts/auto-quota-report.ts <statev2.sqlite> [since-ISO]",
+    ],
+    [
+      ["statev2.sqlite", UNREAD],
+      2,
+      "Usage: node apps/server/scripts/auto-quota-report.ts <statev2.sqlite> [since-ISO]",
+    ],
+    [[], 2, "Usage: node apps/server/scripts/auto-quota-report.ts <statev2.sqlite> [since-ISO]"],
+  ],
   "../apps/server/scripts/run-replay-recorder.ts": [
     [["invalid-recorder"], 1, "Usage: run-replay-recorder.ts codex|claude [recorder arguments]"],
   ],

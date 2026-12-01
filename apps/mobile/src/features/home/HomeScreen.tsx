@@ -415,6 +415,8 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,
+    chatNesting,
+    setNestedChildrenOpen,
   } = useThreadListV2ShelfPreferences();
   const grouping = buildHomeThreadListGrouping({
     grouping: groupBy,
@@ -498,6 +500,7 @@ export function HomeScreen(props: HomeScreenProps) {
     selectedThreadKey,
     grouping,
     chatFolders,
+    chatNesting,
   });
   const handleMoveThread = (thread: EnvironmentThreadShell, direction: ThreadMoveDestination) =>
     props.onMoveThread(thread, direction, getListedArrangement);
@@ -656,6 +659,10 @@ export function HomeScreen(props: HomeScreenProps) {
         providers={providersByEnvironmentId.get(thread.environmentId)}
         inMachineFolder={item.inMachineFolder}
         inProjectFolder={item.inProjectFolder}
+        nestDepth={item.item.nestDepth}
+        nestedChildCount={item.item.nestedChildCount}
+        nestedChildrenExpanded={item.item.nestedChildrenExpanded}
+        onSetNestedChildrenOpen={setNestedChildrenOpen}
         environmentLabel={
           Object.keys(props.savedConnectionsById).length > 1
             ? (props.savedConnectionsById[thread.environmentId]?.environmentLabel ?? null)

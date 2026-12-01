@@ -64,7 +64,7 @@ row shows its role, the model and effort it runs, and an editor right there:
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | **Default for new threads**         | The model new threads start on, with **Use the last picked model** and a **Fallback model** under it. |
 | **Scheduled tasks**                 | The model scheduled tasks use by default.                                                             |
-| **Auto mode**                       | Auto's primary provider and the coordinator model each provider runs.                                 |
+| **Auto mode**                       | How this machine chooses providers from their available allowance and reset times.                    |
 | **Titles and background text**      | Thread titles and other generated text.                                                               |
 | **Commit and pull request writing** | Commit messages, pull request text, and branch or bookmark names.                                     |
 | **Review guides**                   | The model that reads a pull request to write its review guide.                                        |
@@ -74,8 +74,7 @@ A role you have not set shows the role it follows instead of a duplicate model: 
 for scheduled tasks, **Same as titles** for commit and pull request writing, and **Same as writing**
 (or **Same as titles**, while writing is also unset) for review guides. Delegated tasks show **Same
 as the thread**. Reset a row to return it to following. Titles and background text always has a model;
-its reset restores the built-in one. Auto mode and Delegated tasks belong to one
-machine's providers and accounts, so select a machine to edit them. The other rows follow the settings
+its reset restores the built-in one. Select a machine to see its Auto mode and edit Delegated tasks. Machines using the earlier Auto mode also let you configure its primary provider and coordinator models. The other rows follow the settings
 scope picker: select a project to give it its own default model, titles, commit and pull request
 writing, and review guide models. Scheduled tasks, Auto mode and Delegated tasks apply to
 the whole machine.

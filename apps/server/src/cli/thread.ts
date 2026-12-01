@@ -945,7 +945,7 @@ const threadStartCommand = Command.make("start", {
     Flag.optional,
   ),
   auto: Flag.Boolean("auto").pipe(
-    Flag.withDescription("Run in Auto mode, as set in Settings > Providers. Not with --model."),
+    Flag.withDescription("Let Auto select the provider and model on the destination server."),
     Flag.withDefault(false),
   ),
   option: Flag.String("option").pipe(

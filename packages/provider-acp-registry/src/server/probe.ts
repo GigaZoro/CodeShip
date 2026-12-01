@@ -553,7 +553,7 @@ const isolateDeepSeekProbeHistory = Effect.fn("AcpRegistryProbe.isolateDeepSeekP
 );
 
 export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeConfiguration")(
-  function* (input: AcpRegistryConfigurationProbeInput) {
+  function* (input: AcpRegistryConfigurationProbeInput & { readonly catalogOnly?: true }) {
     const catalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
     const probeTimeoutMs = resolveProviderProbeTimeoutMs(
       "acp_registry",
@@ -593,8 +593,8 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
           spawn,
           cwd: input.cwd,
           clientCapabilities: {
-            auth: { terminal: Option.isSome(pty) },
-            elicitation: { url: {} },
+            auth: { terminal: !input.catalogOnly && Option.isSome(pty) },
+            ...(input.catalogOnly ? {} : { elicitation: { url: {} } }),
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
@@ -632,6 +632,7 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
       yield* runtime.handleElicitation((request) =>
         Effect.gen(function* () {
           if (
+            input.catalogOnly ||
             request.mode !== "url" ||
             !("url" in request) ||
             !("elicitationId" in request) ||
@@ -706,9 +707,12 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
             : Deferred.await(modelsAdvertised).pipe(
                 Effect.timeoutOption(MODEL_ADVERTISEMENT_GRACE),
               ),
-          Deferred.await(commandsAdvertised).pipe(
-            Effect.timeoutOption(COMMAND_ADVERTISEMENT_GRACE),
-          ),
+          // A catalog-only probe needs models, not the agent's commands.
+          input.catalogOnly
+            ? Effect.void
+            : Deferred.await(commandsAdvertised).pipe(
+                Effect.timeoutOption(COMMAND_ADVERTISEMENT_GRACE),
+              ),
         ],
         { concurrency: "unbounded" },
       );

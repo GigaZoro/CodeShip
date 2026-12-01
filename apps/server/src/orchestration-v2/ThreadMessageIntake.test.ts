@@ -32,6 +32,7 @@ import {
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  OrchestratorAutoRouteUnavailableError,
   OrchestratorCommandPreviouslyRejectedError,
   OrchestratorDispatchError,
 } from "./Orchestrator.ts";
@@ -244,54 +245,66 @@ it.effect("retains claimed copies when dispatch failure may have been accepted",
   }).pipe(Effect.provide(layerIntakeTest)),
 );
 
-it.effect("releases claimed copies when the command was already rejected", () =>
+it.effect("releases claimed copies when the command was refused before it committed", () =>
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    const pendingId = ChatAttachmentId.make(createPendingAttachmentId()!);
-    NodeFS.writeFileSync(
-      NodePath.join(config.attachmentsDir, `${pendingId}.png`),
-      new Uint8Array([1, 2, 3]),
-    );
-    const result = yield* dispatchCommand({
-      type: "runtime-request.respond",
-      commandId: CommandId.make("answer-rejected"),
-      threadId: ThreadId.make("thread-rejected"),
-      requestId: RuntimeRequestId.make("request-rejected"),
-      answers: { q: ["one"] },
-      attachmentsByQuestionId: {
-        q: [
-          {
-            type: "image",
-            id: pendingId,
-            name: "screen.png",
-            mimeType: "image/png",
-            sizeBytes: 3,
-          },
-        ],
-      },
-    }).pipe(
-      Effect.provide(
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
-          getThreadRecords: noPendingRuntimeRequests,
-          dispatch: (command) =>
-            Effect.fail(
-              new OrchestratorCommandPreviouslyRejectedError({
-                commandId: command.commandId,
-                commandType: command.type,
-                detail: "rejected earlier",
-              }),
-            ),
+    const refusals = [
+      (command: OrchestrationV2ServerCommand) =>
+        new OrchestratorCommandPreviouslyRejectedError({
+          commandId: command.commandId,
+          commandType: command.type,
+          detail: "rejected earlier",
         }),
-      ),
-      Effect.result,
-    );
-    expect(result._tag).toBe("Failure");
-    expect(
-      NodeFS.readdirSync(config.attachmentsDir).filter((entry) =>
-        entry.startsWith("thread-rejected-"),
-      ),
-    ).toEqual([]);
-    expect(NodeFS.existsSync(NodePath.join(config.attachmentsDir, `${pendingId}.png`))).toBe(true);
+      // Quota-aware Auto refuses a first message before its command commits.
+      (command: OrchestrationV2ServerCommand) =>
+        new OrchestratorAutoRouteUnavailableError({
+          commandId: command.commandId,
+          detail: "No eligible route.",
+        }),
+    ];
+    for (const [index, refusal] of refusals.entries()) {
+      const pendingId = ChatAttachmentId.make(createPendingAttachmentId()!);
+      NodeFS.writeFileSync(
+        NodePath.join(config.attachmentsDir, `${pendingId}.png`),
+        new Uint8Array([1, 2, 3]),
+      );
+      const threadId = `thread-refused${index}`;
+      const result = yield* dispatchCommand({
+        type: "runtime-request.respond",
+        commandId: CommandId.make(`answer-refused-${index}`),
+        threadId: ThreadId.make(threadId),
+        requestId: RuntimeRequestId.make("request-refused"),
+        answers: { q: ["one"] },
+        attachmentsByQuestionId: {
+          q: [
+            {
+              type: "image",
+              id: pendingId,
+              name: "screen.png",
+              mimeType: "image/png",
+              sizeBytes: 3,
+            },
+          ],
+        },
+      }).pipe(
+        Effect.provide(
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadRecords: noPendingRuntimeRequests,
+            dispatch: (command) => Effect.fail(refusal(command)),
+          }),
+        ),
+        Effect.result,
+      );
+      expect(result._tag).toBe("Failure");
+      expect(
+        NodeFS.readdirSync(config.attachmentsDir).filter((entry) =>
+          entry.startsWith(`${threadId}-`),
+        ),
+      ).toEqual([]);
+      expect(NodeFS.existsSync(NodePath.join(config.attachmentsDir, `${pendingId}.png`))).toBe(
+        true,
+      );
+    }
   }).pipe(Effect.provide(layerIntakeTest)),
 );
 

@@ -1274,6 +1274,15 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           ),
         )
         .pipe(Effect.andThen(hasRegistryAgent ? catalog.invalidateIndex() : Effect.void)),
+      autoCatalogForCwd: (cwd) =>
+        provideAcpManagementServices(
+          checkAcpRegistryProviderStatus({ ...readinessInput, cwd }, (input) =>
+            probeAcpRegistryConfiguration({ ...input, catalogOnly: true }),
+          ).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          ),
+        ),
       orchestrationAdapter,
       textGeneration: yield* makeAcpRegistryTextGeneration({
         instanceId,

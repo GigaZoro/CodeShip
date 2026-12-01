@@ -1,3 +1,4 @@
+import { linkedQuotaProof } from "../../../orchestration-v2/AutoQuotaRouting.ts";
 import {
   CommandId,
   MessageId,
@@ -24,13 +25,18 @@ import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
+import {
+  OrchestratorAutoRouteUnavailableError,
+  OrchestratorRuntimeModeAboveCeilingError,
+} from "../../../orchestration-v2/Orchestrator.ts";
 import * as AccountRouting from "../../../orchestration-v2/AccountRouting.ts";
+import { autoQuotaRollout } from "../../../orchestration-v2/autoQuotaRollout.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../../../resourceTelemetry/MemoryAdmission.ts";
 import { outputRequestProblem } from "../../../orchestration-v2/runOutput.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as MachinePlacement from "../../../peer/MachinePlacement.ts";
+import * as RepoCapTuner from "../../../peer/RepoCapTuner.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
@@ -80,6 +86,7 @@ import {
 } from "../../threadAccess.ts";
 import { type LaunchWorkspaceStrategy, ProjectToolkit } from "./tools.ts";
 
+const isAutoRouteUnavailable = Schema.is(OrchestratorAutoRouteUnavailableError);
 const isAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
 
 /** What a caller can do about a base ref, by the lookup that found it unusable. */
@@ -361,6 +368,7 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
   const hostResources = yield* Effect.serviceOption(HostResources.HostResources);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const git = yield* GitVcsDriver.GitVcsDriver;
+  const repoCapTuner = yield* Effect.serviceOption(RepoCapTuner.RepoCapTuner);
   const resolve = MachinePlacement.resolveLaunchPlacement({
     scope: input.scope,
     projectId: input.projectId,
@@ -370,7 +378,13 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
     runtimeMode: input.runtimeMode,
     hasAttachments: input.hasAttachments,
     localCapacity: () =>
-      MachinePlacement.readLocalCapacity({ hostResources, memoryAdmission, projections, projects }),
+      MachinePlacement.readLocalCapacity({
+        hostResources,
+        memoryAdmission,
+        projections,
+        projects,
+        repoCapTuner,
+      }),
     peerLinks: peerLinks.value,
     peerForwarding: forwarding.value,
     projects,
@@ -517,6 +531,17 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           delegatedFrom !== undefined && input.launchId !== undefined
             ? ThreadId.make(input.launchId)
             : ThreadId.make(commandId);
+        const phase = typeof input.auto === "object" ? input.auto : undefined;
+        if (phase && phase.quotaAware !== true && (!delegatedFrom || !input.launchId))
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Only a linked delegation can preview or confirm a workflow profile.",
+          });
+        if (phase?.quotaAware === "preview" && (input.message || input.attachments?.length))
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "A route preview does not accept a prompt.",
+          });
         const messageId = MessageId.make(commandId);
         const attachments = input.attachments ?? [];
         if (input.generateTitle === true && !input.message?.trim() && attachments.length === 0)
@@ -598,12 +623,94 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
               }
             : input.workspaceStrategy;
-        if (input.auto === true && input.modelSelection !== undefined)
+        const projectSettings =
+          replaying || project === undefined
+            ? undefined
+            : yield* ServerSettings.ServerSettingsService.pipe(
+                Effect.flatMap((settings) => settings.getSettings),
+                Effect.mapError(unavailable),
+                Effect.map(
+                  (settings) => resolveProjectSettings(settings, projectId, project).settings,
+                ),
+              );
+        // A caller outside a thread has nothing to inherit, so it starts with the
+        // project's effective defaults, as the composer does. Its mode stays
+        // within the ceiling it was approved with.
+        const projectDefaults = caller === undefined ? projectSettings : undefined;
+        // A route preview, its confirmation and the started thread all run in this mode.
+        const launchRuntimeMode =
+          projectDefaults !== undefined && input.runtimeMode === undefined
+            ? yield* resolveRuntimeMode(runtimeMode, projectDefaults.defaultRuntimeMode).pipe(
+                Effect.orElseSucceed(() => runtimeMode),
+              )
+            : runtimeMode;
+        const strictAuto = typeof input.auto === "object" ? input.auto : undefined;
+        const useAuto = input.auto === true || strictAuto !== undefined;
+        const quotaAware = (yield* autoQuotaRollout) === "canary";
+        if (phase?.quotaAware === "preview") {
+          const preview = context.threads.previewQuotaRoute;
+          if (!quotaAware || !preview)
+            return yield* new OrchestratorMcpFailure({
+              code: "auto_mode_unavailable",
+              message: "The destination cannot preview quota-aware Auto.",
+            });
+          const mode = input.runtimeMode ?? launchRuntimeMode;
+          const ready = yield* preview({
+            projectId,
+            workClass: "delegated",
+            runtimeMode: mode,
+            ...(workspaceStrategy?.type === "existing_worktree"
+              ? { cwd: workspaceStrategy.worktreePath }
+              : {}),
+            linkedSeat: phase.seat ?? {
+              participant: { id: "delegate" },
+              assignments: [],
+              excludedDrivers: [],
+            },
+            ...(phase.seat?.participant.role ? { role: phase.seat.participant.role } : {}),
+            ...(phase.options ? { requiredOptions: phase.options } : {}),
+            accepts: (provider) =>
+              !provider.supportedRuntimeModes?.length ||
+              provider.supportedRuntimeModes.includes(mode),
+          }).pipe(Effect.mapError(unavailable));
+          if (ready.kind !== "ready" || ready.entitlement === null)
+            return yield* new OrchestratorMcpFailure({
+              code: "provider_unavailable",
+              message: "The destination has no eligible Auto profile for this participant.",
+            });
+          return {
+            threadId,
+            projectId,
+            modelSelection: ready.selection,
+            runId: null,
+            status: null,
+            quotaBinding: {
+              driver: ready.driver,
+              proof: linkedQuotaProof(projectId, threadId, ready),
+              ...(phase.seat?.participant.role ? { role: phase.seat.participant.role } : {}),
+            },
+          };
+        }
+        if (!replaying && strictAuto && !quotaAware)
+          return yield* new OrchestratorMcpFailure({
+            code: "auto_mode_unavailable",
+            message: "Quota-aware Auto is unavailable on this environment.",
+          });
+        if (useAuto && input.modelSelection !== undefined)
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
             message: "Pass auto:true or modelSelection, not both.",
           });
-        const delegatedRole = delegatedFrom === undefined ? undefined : input.delegatedTaskRole;
+        if (!replaying && input.modelSelection?.quotaAwareAuto && input.auto !== false)
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Pass auto:true to select Auto at the destination.",
+          });
+        // A quota-aware Auto request or its confirmed profile is not replaced by the role's model.
+        const delegatedRole =
+          delegatedFrom === undefined || strictAuto !== undefined
+            ? undefined
+            : input.delegatedTaskRole;
         const roleSelection =
           replaying || delegatedRole === undefined
             ? undefined
@@ -619,6 +726,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 providers: yield* (yield* ProviderRegistry.ProviderRegistry).getProviders,
                 adapterIds:
                   yield* (yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2).list(),
+                quotaAware,
               });
         let namedSelection =
           replaying || roleSelection !== undefined ? undefined : input.modelSelection;
@@ -682,7 +790,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               );
         }
         const autoPick =
-          replaying || roleSelection !== undefined || input.auto !== true
+          replaying || roleSelection !== undefined || !useAuto || phase?.quotaAware === "confirm"
             ? undefined
             : yield* OrchestrationMcp.requireAutoModePick(
                 yield* ServerSettings.ServerSettingsService.pipe(
@@ -691,16 +799,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
                 yield* (yield* ProviderRegistry.ProviderRegistry).getProviders,
                 projectId,
-              );
-        const projectSettings =
-          replaying || project === undefined
-            ? undefined
-            : yield* ServerSettings.ServerSettingsService.pipe(
-                Effect.flatMap((settings) => settings.getSettings),
-                Effect.mapError(unavailable),
-                Effect.map(
-                  (settings) => resolveProjectSettings(settings, projectId, project).settings,
-                ),
+                quotaAware,
               );
         // An outside caller that names no workspace follows the new-threads-in-a-worktree
         // default, as the composer does.
@@ -753,15 +852,16 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 }),
             ),
           );
-        // A caller outside a thread has nothing to inherit, so it starts with the
-        // project's effective defaults, as the composer does. Its mode stays
-        // within the ceiling it was approved with.
-        const projectDefaults = caller === undefined ? projectSettings : undefined;
         const startingSelection =
           launchedModel ??
           roleSelection ??
           namedSelection ??
-          autoPick ??
+          (phase?.quotaAware === "confirm"
+            ? { ...phase.selection, quotaAwareAuto: true, quotaBinding: phase.binding }
+            : undefined) ??
+          (autoPick && strictAuto?.quotaAware === true && strictAuto.options
+            ? { ...autoPick, options: strictAuto.options }
+            : autoPick) ??
           caller?.modelSelection ??
           (projectDefaults
             ? resolveNewThreadModelSelection({
@@ -840,7 +940,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             .pipe(Effect.tapError(placement.forget));
           return { ...launchedThere, environmentId: placement.environmentId };
         }
-        const routingService = yield* Effect.serviceOption(AccountRouting.AccountRouting);
         if (!replaying)
           yield* OrchestrationMcp.requireAccountWithRoom(
             {
@@ -848,35 +947,16 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               projectId,
               allowFailover: delegatedFrom === undefined,
               background: true,
+              ...(caller === undefined ? {} : { requesterThreadId: caller.id }),
+              runtimeMode: input.runtimeMode ?? launchRuntimeMode,
+              threadId,
+              ...(workspaceStrategy?.type === "existing_worktree"
+                ? { cwd: workspaceStrategy.worktreePath }
+                : {}),
             },
-            routingService,
+            yield* Effect.serviceOption(AccountRouting.AccountRouting),
+            modelSelection.quotaAwareAuto ? context.threads.previewQuotaRoute : undefined,
           );
-        let resolvedModelSelection = modelSelection;
-        if (
-          !replaying &&
-          modelSelection.quotaAwareAuto === true &&
-          Option.isSome(routingService) &&
-          routingService.value.selectFreshAuto !== undefined
-        ) {
-          const selected = yield* routingService.value.selectFreshAuto({
-            selection: modelSelection,
-            projectId,
-            background: true,
-            discoverMcpSignIns: false,
-            launchId: commandId,
-          });
-          if (selected.status === "no_eligible") {
-            const until =
-              selected.recovery === null
-                ? " until an account reports available usage again"
-                : ` until ${selected.recovery.resetsAt}`;
-            return yield* new OrchestratorMcpFailure({
-              code: "provider_unavailable",
-              message: `Auto has no eligible provider account${until}. The thread was not created. Retry when usage is available, or name a provider model.`,
-            });
-          }
-          resolvedModelSelection = selected.selection;
-        }
         // Another machine's delegate_task child: judged by this machine's memory, which runs it.
         if (!replaying && delegatedFrom !== undefined)
           yield* OrchestrationMcp.requireMemoryForDelegation(
@@ -898,14 +978,11 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const performLaunch = Effect.fn("mcp.performThreadLaunch")(function* (
           repoCapBypass: RepoCapBypass | undefined,
         ) {
-          let startedRuntimeMode =
-            projectDefaults !== undefined && input.runtimeMode === undefined
-              ? yield* resolveRuntimeMode(runtimeMode, projectDefaults.defaultRuntimeMode).pipe(
-                  Effect.orElseSucceed(() => runtimeMode),
-                )
-              : runtimeMode;
+          let startedRuntimeMode = launchRuntimeMode;
           if (!replaying) {
-            const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+            const providers = modelSelection.quotaAwareAuto
+              ? []
+              : yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
             if (input.modelSelection === undefined) {
               const cwd =
                 workspaceStrategy?.type === "existing_worktree"
@@ -926,9 +1003,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               });
             }
             startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
-              modelSelection: resolvedModelSelection,
+              modelSelection,
               supportedRuntimeModes: providers.find(
-                (provider) => provider.instanceId === resolvedModelSelection.instanceId,
+                (provider) => provider.instanceId === modelSelection.instanceId,
               )?.supportedRuntimeModes,
             });
           }
@@ -946,7 +1023,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   ? {}
                   : { generateTitle: input.generateTitle }),
                 ...(input.generateTitle === true ? {} : { titleRenamed: true }),
-                modelSelection: resolvedModelSelection,
+                modelSelection,
                 runtimeMode: startedRuntimeMode,
                 interactionMode,
                 workspaceStrategy: strategy ?? { type: "root" },
@@ -1000,6 +1077,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                       message: error.message,
                     });
                   }
+                  if (error._tag === "ThreadLaunchError" && isAutoRouteUnavailable(error.cause)) {
+                    return new OrchestratorMcpFailure({
+                      code: "auto_mode_unavailable",
+                      message: error.cause.detail,
+                    });
+                  }
                   // The administrator's ceiling refuses the mode; say so rather than "unavailable".
                   if (error._tag === "ThreadLaunchError" && isAboveCeilingError(error.cause)) {
                     return new OrchestratorMcpFailure({
@@ -1042,10 +1125,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           threadId: thread.id,
           link: McpInvocationContext.threadLinkFor(scope, thread.id, thread.title),
           projectId: thread.projectId,
-          modelSelection:
-            delegatedFrom === undefined
-              ? thread.modelSelection
-              : (run?.modelSelection ?? thread.modelSelection),
+          modelSelection: run?.modelSelection ?? thread.modelSelection,
           runId: run?.id ?? null,
           status: run?.status ?? null,
         };

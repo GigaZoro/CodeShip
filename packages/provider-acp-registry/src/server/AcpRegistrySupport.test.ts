@@ -1353,7 +1353,7 @@ describe("AcpRegistrySupport", () => {
   );
 
   // Shells out to the PATH `tar`: Git for Windows' GNU tar reads a `C:` drive path as a remote host,
-  // and the 240-character entry names exceed MAX_PATH when extracted on Windows.
+  // and the long entry paths exceed MAX_PATH when extracted on Windows.
   it.effect.skipIf(isWindowsHost)(
     "installs a tar archive with a root entry and a listing larger than 1 MiB",
     () => {
@@ -1370,18 +1370,28 @@ describe("AcpRegistrySupport", () => {
         const source = `${cacheDir}/source`;
         yield* fileSystem.makeDirectory(source);
         yield* fileSystem.writeFileString(`${source}/agent`, "#!/bin/sh\necho managed\n");
-        // 5,000 long names list past the generic 1 MiB command output cap.
-        const entries = `${source}/entries`;
-        yield* fileSystem.makeDirectory(entries);
+        // The listing must pass the generic 1 MiB command output cap. Long nested paths reach it
+        // with few files: every file costs a create, archive and extract on a slow disk.
+        const nested = ["d", "e", "f"].map((letter) => letter.repeat(200)).join("/");
+        const entries = `${source}/${nested}`;
+        yield* fileSystem.makeDirectory(entries, { recursive: true });
+        const names = Array.from({ length: 1_450 }, (_, index) => `${index}-${"g".repeat(140)}`);
+        expect(
+          names.reduce((bytes, name) => bytes + nested.length + name.length, 0),
+        ).toBeGreaterThan(1024 * 1024);
         yield* Effect.forEach(
-          Array.from({ length: 5_000 }, (_, index) => index),
-          (index) => fileSystem.writeFileString(`${entries}/${index}-${"e".repeat(240)}`, ""),
+          names,
+          (name) => fileSystem.writeFileString(`${entries}/${name}`, ""),
           { concurrency: 16 },
         );
         const archivePath = `${cacheDir}/agent.tar.gz`;
         const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const tar = yield* spawner.spawn(
-          ChildProcess.make("tar", ["-czf", archivePath, "-C", source, "."]),
+          // macOS bsdtar reads Mac metadata per file, which takes 40s+ for this fixture.
+          ChildProcess.make("tar", ["-czf", archivePath, "-C", source, "."], {
+            env: { COPYFILE_DISABLE: "1" },
+            extendEnv: true,
+          }),
         );
         expect(yield* tar.exitCode).toBe(0);
         const archive = yield* fileSystem.readFile(archivePath);

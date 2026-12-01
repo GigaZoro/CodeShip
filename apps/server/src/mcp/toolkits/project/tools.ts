@@ -1,4 +1,10 @@
 import {
+  QuotaProfileBinding,
+  CanonicalModelSelection,
+  ModelSelection,
+} from "@t3tools/contracts/modelSelection";
+import { LinkedWorkflowSeat } from "@t3tools/contracts/providerWorkflow";
+import {
   clampedPositiveInt,
   EnvironmentId,
   NonNegativeInt,
@@ -9,21 +15,20 @@ import {
   TrimmedNonEmptyString,
 } from "@t3tools/contracts/baseSchemas";
 import { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
-import { ProviderOptionSelection } from "@t3tools/contracts/model";
-import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   OrchestrationV2DelegatedFrom,
   OrchestrationV2RunStatus,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
   OrchestrationV2WorkflowOrigin,
 } from "@t3tools/contracts/orchestrationV2";
+import { RuntimeMode, ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
+import { ProviderOptionSelection } from "@t3tools/contracts/model";
+import { Project, ProjectCreatePayload, ProjectUpdatePayload } from "@t3tools/contracts/project";
 import {
   OrchestratorMcpClientRequestId,
   OrchestratorMcpFailure,
   OrchestratorMcpThreadIntent,
 } from "@t3tools/contracts/orchestratorMcp";
-import { Project, ProjectCreatePayload, ProjectUpdatePayload } from "@t3tools/contracts/project";
-import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { RepoCapExemption } from "@t3tools/contracts/repoCap";
 import {
   SourceControlCloneRepositoryInput,
@@ -162,7 +167,7 @@ const REMOTE_DELEGATE_THREAD_ID = /^remote-delegate:[0-9a-f]{64}$/;
 const ThreadLaunchTool = Tool.make("t3_thread_launch", {
   ...shared,
   description:
-    "Create a top-level thread in its workspace before starting. Task in `message`. Omit `projectId`, model and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. On error or lost reply, reuse `clientRequestId`. Follow it with `t3_thread_read` or `t3_thread_wait`. Mention it with its `link`.",
+    "Start a top-level thread in its workspace with `message`. Project, model and modes default to yours. Outside a thread pass `projectId` or `scratch`. Your modes are the ceiling. Retry with the same `clientRequestId`. Use `t3_thread_read` or `t3_thread_wait` and share its `link`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: Schema.optional(ProjectId),
@@ -178,9 +183,30 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
       description: "Explicit model and options; autoAccount is ignored.",
     }),
     auto: Schema.optional(
-      Schema.Boolean.annotate({
+      Schema.Union([
+        Schema.Boolean,
+        // Only linked environments exchange these phases. Older boolean/object-only peers reject them.
+        Schema.fromJsonString(
+          Schema.Union([
+            Schema.Struct({
+              quotaAware: Schema.Literal("preview"),
+              seat: Schema.optional(LinkedWorkflowSeat),
+              options: Schema.optional(Schema.Array(ProviderOptionSelection)),
+            }),
+            Schema.Struct({
+              quotaAware: Schema.Literal("confirm"),
+              selection: CanonicalModelSelection,
+              binding: QuotaProfileBinding,
+            }),
+          ]),
+        ),
+        Schema.Struct({
+          quotaAware: Schema.Literal(true),
+          options: Schema.optional(Schema.Array(ProviderOptionSelection)),
+        }),
+      ]).annotate({
         description:
-          "true: Auto mode, on the model and account Settings pick. Not with `modelSelection`. Omit both to inherit.",
+          "Omit to inherit. true uses destination Auto. {quotaAware:true} requires quota-aware Auto.",
       }),
     ),
     runtimeMode: Schema.optional(RuntimeMode),
@@ -189,7 +215,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     workspaceStrategy: Schema.optional(
       LaunchWorkspaceStrategy.annotate({
         description:
-          "'worktree': new checkout from `baseRef`. Honor a requested base. Otherwise, independent work uses the default branch as `remote/branch` (e.g. `origin/main`) with `startFromOrigin: true`; with no remote, use the local default branch. Required unpublished commits and dependent or stacked work use their local base with `startFromOrigin: false`. 'existing_worktree': bind `worktreePath`, a project worktree. 'root': project checkout, the default, not your worktree. Uncommitted edits are not copied.",
+          "'root' (default) uses the project checkout. 'worktree' creates a clean checkout from `baseRef`: honor a requested base, else the default branch as `remote/branch` (e.g. `origin/main`) with `startFromOrigin: true`, or the local default branch without a remote. Stacked or dependent work, or required unpublished commits: local base with `startFromOrigin: false`. 'existing_worktree' binds a project `worktreePath`.",
       }),
     ),
     message: Schema.optional(
@@ -230,6 +256,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     ),
   }),
   success: Schema.Struct({
+    quotaBinding: Schema.optional(QuotaProfileBinding),
     threadId: ThreadId,
     link: Schema.optional(Schema.String),
     projectId: ProjectId,

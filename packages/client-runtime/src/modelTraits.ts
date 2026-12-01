@@ -1,5 +1,9 @@
-import { t, msg } from "@t3tools/shared/i18n";
+import { getFormattingLocale, msg, t, type Message } from "@t3tools/shared/i18n";
+import { formatDuration } from "@t3tools/shared/usageLimits";
 import {
+  type AutoRouteDecision,
+  type ServerProvider,
+  PROVIDER_DISPLAY_NAMES,
   type ModelCapabilities,
   type ModelSelection,
   type ProviderOptionDescriptor,
@@ -50,6 +54,123 @@ export function describeModelPick(
     : undefined;
   const level = getProviderOptionCurrentLabel(reasoning, selection);
   return [model?.name ?? selection.model, level].filter(Boolean).join(" · ");
+}
+
+const AUTO_ROUTE_REASONS = {
+  only_available: msg("Only available route"),
+  ordinary_allowance: msg("Uses included allowance"),
+  tools_available: msg("Required tools are available"),
+  independent_review: msg("Chooses a different provider for independent review"),
+  workflow_required: msg("Preserves allowance for required workflow rounds"),
+  workflow_headroom: msg("Preserves allowance for cross-provider work"),
+  available_capacity: msg("Has room for this turn"),
+  upcoming_reset: msg("Uses allowance before it resets"),
+  depletion_balance: msg("Balances allowance across providers"),
+  provider_rotation: msg("Rotates across available providers"),
+} satisfies Record<AutoRouteDecision["reason"], Message>;
+
+export function threadAutoRouteDecision(
+  projection:
+    | {
+        readonly thread: { readonly autoRouteOwnerRunId?: string | undefined };
+        readonly runs: readonly {
+          readonly id: string;
+          readonly autoRoute?: AutoRouteDecision | undefined;
+        }[];
+      }
+    | null
+    | undefined,
+) {
+  const ownerId = projection?.thread.autoRouteOwnerRunId;
+  return ownerId ? projection?.runs.find((run) => run.id === ownerId)?.autoRoute : undefined;
+}
+
+export function describeAutoRoute(
+  decision: AutoRouteDecision,
+  providers: readonly ServerProvider[],
+): string {
+  const provider = providers.find(
+    (entry) =>
+      entry.instanceId === decision.selection.instanceId && entry.driver === decision.driver,
+  );
+  const model = provider?.models.find((entry) => entry.slug === decision.selection.model);
+  const descriptor = model?.capabilities?.optionDescriptors?.find(isReasoningSelect);
+  const option = decision.selection.options?.find(
+    (o) => o.id === descriptor?.id || REASONING_EFFORT_OPTION_IDS.includes(o.id),
+  );
+  const advertised =
+    descriptor?.id === option?.id
+      ? descriptor?.options.find((choice) => choice.id === option?.value)?.label
+      : undefined;
+  const legacy =
+    typeof option?.value === "string" &&
+    /^(?:none|minimal|low|medium|high|xhigh|max|ultra)$/u.test(option.value)
+      ? option.value
+      : undefined;
+  const level = decision.effort ?? advertised ?? legacy;
+  const selected = [
+    PROVIDER_DISPLAY_NAMES[decision.driver] ?? decision.driver,
+    model?.name ?? decision.selection.model,
+    level,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const detail = [
+    t("Auto selected {route}", { route: selected }),
+    decision.reason === "provider_rotation" && decision.comparisonUnavailable
+      ? t("Rotates because available usage cannot yet be compared")
+      : t(AUTO_ROUTE_REASONS[decision.reason]),
+  ];
+  if (decision.alternative && decision.alternative !== decision.driver)
+    detail.push(
+      t("Also considered {provider}", {
+        provider: PROVIDER_DISPLAY_NAMES[decision.alternative] ?? decision.alternative,
+      }),
+    );
+  if (decision.poolScope) {
+    const pool =
+      decision.poolScope === "account"
+        ? t("Account allowance")
+        : decision.poolScope === "model"
+          ? t("Model allowance")
+          : t("Shared allowance");
+    detail.push(
+      decision.poolMinutes
+        ? pool + " (" + formatDuration(decision.poolMinutes * 60_000) + ")"
+        : pool,
+    );
+  }
+  if (decision.onCredits) detail.push(t("Uses authorized credits"));
+  if (
+    (decision.protectedTurns ?? 0) > 0 &&
+    decision.reason !== "workflow_required" &&
+    decision.reason !== "workflow_headroom"
+  )
+    detail.push(t("Some capacity is reserved for upcoming work"));
+  if (decision.resetsAt) {
+    const delta = Date.parse(decision.resetsAt) - Date.parse(decision.decidedAt);
+    const reset = new Intl.DateTimeFormat(getFormattingLocale(), {
+      dateStyle: "medium",
+      timeStyle: "long",
+    }).format(Date.parse(decision.resetsAt));
+    detail.push(
+      delta > 0
+        ? t("Reset {reset} ({duration} after selection)", {
+            reset,
+            duration: formatDuration(delta),
+          })
+        : t("Reset {reset}", { reset }),
+    );
+  }
+  if (decision.observedAt) {
+    const age = Date.parse(decision.decidedAt) - Date.parse(decision.observedAt);
+    if (age >= 60_000)
+      detail.push(t("Reading was {duration} old at selection", { duration: formatDuration(age) }));
+  }
+  if (decision.inventory !== "measured") {
+    detail.push(decision.inventory === "partial" ? t("Partial quota reading") : t("Quota unknown"));
+  }
+  return detail.join(" · ");
 }
 
 export function replaceDescriptorCurrentValue(
