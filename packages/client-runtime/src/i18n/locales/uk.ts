@@ -561,6 +561,12 @@ const catalog: MessageCatalog = {
     other: "{count} мови",
   },
   "{count} limited": "{count} через ліміт",
+  "{count} lines": {
+    one: "{count} рядок",
+    few: "{count} рядки",
+    many: "{count} рядків",
+    other: "{count} рядка",
+  },
   "{count} lines selected": "Вибрано рядків: {count}",
   "{count} linked {plural}, overall {state}": {
     one: "{count} прикріплений {singular}, загальний стан: {state}",
@@ -3222,13 +3228,13 @@ const catalog: MessageCatalog = {
   "Archive project": "Архівувати проєкт",
   "Archive thread": "Архівувати чат",
   'Archive thread "{title}"?': "Архівувати чат «{title}»?",
-  archived: "архівовані",
   "Archive while {count} child chats are still running?": {
     one: "Архівувати, поки {count} дочірній чат ще працює?",
     few: "Архівувати, поки {count} дочірні чати ще працюють?",
     many: "Архівувати, поки {count} дочірніх чатів ще працює?",
     other: "Архівувати, поки {count} дочірнього чату ще працює?",
   },
+  archived: "архівовані",
   Archived: "Архів",
   "Archived {archived}": "Архівовано {archived}",
   "Archived {count}": {
@@ -3446,9 +3452,9 @@ const catalog: MessageCatalog = {
   "Auto runs the model and effort set for each provider in Settings › Providers.":
     "Авто запускає модель і зусилля, задані для кожного провайдера в Налаштування › Провайдери.",
   "Auto runs this model.": "Auto використовує цю модель.",
+  "Auto selected {route}": "Автоматично вибрано {route}",
   "Auto uses the environment’s GPU when it has one.":
     "Auto використовує GPU середовища, якщо він є.",
-  "Auto selected {route}": "Автоматично вибрано {route}",
   "Auto-accept edits": "Автоприйняття змін",
   "Auto-approve edits, ask before other actions.":
     "Автоматично схвалювати зміни, питати перед іншими діями.",
@@ -4258,6 +4264,7 @@ const catalog: MessageCatalog = {
     "Перевірки: {checks}; автоматичне встановлення: {install}.",
   "Checks: {summary}": "Перевірки: {summary}",
   "child chat nesting": "вкладення дочірніх чатів",
+  "Child chats": "Дочірні чати",
   "Child process {name}": "Дочірній процес {name}",
   "Child Processes": "Дочірні процеси",
   "Choice label": "Мітка варіанта",
@@ -4419,12 +4426,12 @@ const catalog: MessageCatalog = {
     "Виберіть власну конфігурацію, а не системну чи типову для Omarchy.",
   "Choose your shortcut": "Виберіть скорочення",
   "Choose: {solution}": "Вибрати: {solution}",
+  "Chooses a different provider for independent review":
+    "Обирає іншого провайдера для незалежного рецензування",
   "Chooses the repositories the new worktree holds": "Вибір репозиторіїв для нового worktree",
   "Choosing an option in the preview browser": "Вибір параметра в браузері попереднього перегляду",
   "Chose an option in the preview browser": "Вибрано параметр у браузері попереднього перегляду",
   "Chosen environment (unavailable)": "Обране середовище (недоступне)",
-  "Chooses a different provider for independent review":
-    "Обирає іншого провайдера для незалежного рецензування",
   Cite: "Цитувати",
   "Cite selection in composer": "Цитувати виділене в полі повідомлення",
   claude: "claude",
@@ -4741,9 +4748,9 @@ const catalog: MessageCatalog = {
   "Closed without sending": "Закрито без надсилання",
   closes: "закриває",
   "Closes this issue": "Закриває цю задачу",
+  "Closes when {probe} passes": "Закриється, коли {probe} пройде",
   "Closing a device": "Закриття пристрою",
   "Closing a preview tab": "Закриття вкладки попереднього перегляду",
-  "Closes when {probe} passes": "Закриється, коли {probe} пройде",
   "Closing the window hides it in the notification area, so agents and scheduled tasks keep running. Quit from the tray icon or the File menu.":
     "Закрите вікно ховається в область сповіщень, тож агенти й заплановані завдання продовжують працювати. Вийти можна через значок у треї або меню «Файл».",
   "Closing...": "Закриття...",
@@ -9658,14 +9665,14 @@ const catalog: MessageCatalog = {
   "Liquid Glass": "Liquid Glass",
   List: "Список",
   "List active threads together.": "Показувати активні чати разом.",
+  "List forks and launched chats under the chat they came from. Children start folded.":
+    "Показувати відгалуження та запущені чати під чатом, з якого вони походять. Дочірні чати спочатку згорнуті.",
   "List issues": "Отримати список задач",
   "List item {n}": "Пункт списку {n}",
   "List linked environments": "Отримати список пов’язаних середовищ",
   "List pending questions": "Отримати список запитань без відповіді",
   "List preview tabs": "Отримати список вкладок попереднього перегляду",
   "List projects": "Отримати список проєктів",
-  "List forks and launched chats under the chat they came from. Children start folded.":
-    "Показувати відгалуження та запущені чати під чатом, з якого вони походять. Дочірні чати спочатку згорнуті.",
   "List providers": "Показати провайдерів",
   "List pull requests": "Отримати список пул-реквестів",
   "List queued messages": "Отримати список повідомлень у черзі",
@@ -10552,11 +10559,10 @@ const catalog: MessageCatalog = {
   "Needs you box": "Блок «Потрібні ви»",
   "Negate {name}": "Заперечити {name}",
   "Negate group": "Заперечити групу",
+  "Nest child chats": "Вкладати дочірні чати",
   "Nested blockquote": "Вкладений блок цитати",
   "Nested bullet point": "Вкладений пункт маркованого списку",
   "Nested list item {n}": "Вкладений пункт списку {n}",
-  "Nest child chats": "Вкладати дочірні чати",
-  "Child chats": "Дочірні чати",
   Network: "Мережа",
   "Network access": "Мережевий доступ",
   "Network error": "Помилка мережі",
@@ -11256,14 +11262,14 @@ const catalog: MessageCatalog = {
   "Off · {url}": "Вимкнено · {url}",
   "Off by default. Sends the transcript and nearby draft text, never audio, to the cleanup model.":
     "Типово вимкнено. Надсилає моделі очищення транскрипт і сусідній текст чернетки, але ніколи не аудіо.",
+  "Off keeps panels and indicators still. Calm animates panels briefly and loops indicators only in the chat in front of you. Expressive animates everything.":
+    "«Вимкнено» залишає панелі й індикатори нерухомими. «Спокійні» коротко анімують панелі й повторюють індикатори лише в чаті, який перед вами. «Виразні» анімують усе.",
   "Offer {label} when adding or publishing a project":
     "Пропонувати {label} під час додавання або публікації проєкту",
   "Offer {provider} when adding or publishing a project":
     "Пропонувати {provider} під час додавання або публікації проєкту",
   "Offer when adding or publishing a project":
     "Пропонувати під час додавання або публікації проєкту",
-  "Off keeps panels and indicators still. Calm animates panels briefly and loops indicators only in the chat in front of you. Expressive animates everything.":
-    "«Вимкнено» залишає панелі й індикатори нерухомими. «Спокійні» коротко анімують панелі й повторюють індикатори лише в чаті, який перед вами. «Виразні» анімують усе.",
   offline: "офлайн",
   Offline: "Не в мережі",
   "Offline · last seen {when}": "Офлайн · востаннє в мережі {when}",
@@ -11959,7 +11965,6 @@ const catalog: MessageCatalog = {
   "Pairing URL is missing its token.": "В URL сполучення бракує токена.",
   "Pairing with this environment": "Сполучення із цим середовищем",
   "Pairing...": "Сполучення...",
-
   "Parent folder": "Батьківська папка",
   "Parent thread": "Батьківський чат",
   "Parse Errors": "Помилки розбору",
@@ -13520,7 +13525,6 @@ const catalog: MessageCatalog = {
   "Requested an interrupt of a T3.CodeShip thread":
     "Надіслано запит на переривання чату T3.CodeShip",
   "Requested by {caller}": "Запит від {caller}",
-  "Requested cancellation of": "Запитано скасування",
   "Requested cancellation of {count} queued runs": {
     one: "Надіслано запит на скасування запусків у черзі: {count}",
     few: "Надіслано запит на скасування запусків у черзі: {count}",
@@ -13595,10 +13599,10 @@ const catalog: MessageCatalog = {
   Reset: "Скинути",
   "Reset {date}.": "Скидання: {date}.",
   "Reset {label} to default": "Скинути {label} до значення за замовчуванням",
-  "Reset {time}": "Скидання: {time}",
   "Reset {reset}": "Поновлення {reset}",
   "Reset {reset} ({duration} after selection)":
     "Поновлення {reset} (через {duration} після вибору)",
+  "Reset {time}": "Скидання: {time}",
   "Reset all": "Скинути все",
   "Reset all settings": "Скинути всі налаштування",
   "Reset applied. Your windows have cleared.": "Скидання застосовано. Ваші вікна очищено.",
@@ -13757,8 +13761,8 @@ const catalog: MessageCatalog = {
   "Resume agent-owned conversations as T3.CodeShip threads.":
     "Відновіть розмови агента як чати T3.CodeShip.",
   "Resume at reset": "Відновити після скидання",
-  "Resume goal": "Продовжити роботу над ціллю",
   "Resume continuous indicators": "Відновити безперервні індикатори",
+  "Resume goal": "Продовжити роботу над ціллю",
   "Resume group": "Відновити групу",
   "Resume group “{group}”?": "Відновити групу «{group}»?",
   "Resume group {group}": "Відновити групу {group}",
@@ -15124,9 +15128,9 @@ const catalog: MessageCatalog = {
   "Shown in the provider list.": "Показується в списку провайдерів.",
   "Shows dictation controls": "Показує елементи керування диктуванням",
   "Shows the full Pi status": "Показує повний статус Pi",
+  "Shows the steps of this cause.": "Показує кроки цієї причини.",
   "Shows words in your draft as you speak, before the recording finishes.":
     "Показує слова в чернетці, поки ви говорите, до завершення запису.",
-  "Shows the steps of this cause.": "Показує кроки цієї причини.",
   "Shrinks {size} a day": "Зменшується на {size} за день",
   "Shut down device": "Вимкнути пристрій",
   "Shutting down…": "Вимкнення…",
@@ -15735,6 +15739,8 @@ const catalog: MessageCatalog = {
   "Stop entire workflow": "Зупинити весь робочий процес",
   "Stop forwarding": "Припинити переспрямування",
   "Stop forwarding localhost:{port}": "Припинити переспрямування localhost:{port}",
+  "Stop it and archive": "Зупинити його і архівувати",
+  "Stop it and settle": "Зупинити його і завершити",
   "Stop localhost:{port}": "Зупинити localhost:{port}",
   "Stop nesting child chats": "Не вкладати дочірні чати",
   "Stop recording": "Зупинити запис",
@@ -15760,13 +15766,11 @@ const catalog: MessageCatalog = {
   "Stop the current turn to switch worktrees.": "Зупиніть поточний хід, щоб переключити worktree.",
   "Stop the provider from automatically merging this {term}.":
     "Вимкнути автоматичне злиття провайдером: {term}.",
+  "Stop them and archive": "Зупинити їх і архівувати",
+  "Stop them and settle": "Зупинити їх і завершити",
   "Stop this action when the thread settles": "Зупиняти цю дію, коли чат завершується",
   "Stop using your {name} file; the file stays on disk":
     "Припинити використання вашого файлу {name}; файл залишається на диску",
-  "Stop it and archive": "Зупинити його і архівувати",
-  "Stop it and settle": "Зупинити його і завершити",
-  "Stop them and archive": "Зупинити їх і архівувати",
-  "Stop them and settle": "Зупинити їх і завершити",
   "Stop waiting": "Не чекати",
   "Stop watching": "Припинити стеження",
   "Stop watching #{number}": "Припинити стеження за #{number}",
@@ -19868,11 +19872,11 @@ const catalog: MessageCatalog = {
   "Uses authorized credits": "Використовує дозволені кредити",
   "Uses custom intervals. Shared policy: {policy}.":
     "Використовує власні інтервали. Спільна політика: {policy}.",
+  "Uses included allowance": "Використовує квоту тарифного плану",
   "Uses the API key saved on {environment}. This choice applies only to this device.":
     "Використовує ключ API, збережений у {environment}. Цей вибір стосується лише цього пристрою.",
   "Uses the API key saved on this environment. The model choice applies only to this device.":
     "Використовує ключ API, збережений у цьому середовищі. Вибір моделі стосується лише цього пристрою.",
-  "Uses included allowance": "Використовує квоту тарифного плану",
   "Uses the clock on {name}.": "Використовує годинник на {name}.",
   "Uses the custom binary path below. Installation keeps that path.":
     "Використовує власний шлях до бінарного файлу нижче. Встановлення зберігає цей шлях.",

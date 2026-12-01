@@ -30,7 +30,7 @@ export const findProjectWorktree = Effect.fn("findProjectWorktree")(function* (
  * is a worktree whose directory is there, "unlisted" is not one, and "unknown" means the root
  * lists no worktrees.
  */
-export const projectWorktreeStatus = Effect.fn("projectWorktreeStatus")(function* (
+const projectWorktreeStatus = Effect.fn("projectWorktreeStatus")(function* (
   git: GitVcsDriver.GitVcsDriver["Service"],
   fileSystem: FileSystem.FileSystem,
   workspaceRoot: string,
