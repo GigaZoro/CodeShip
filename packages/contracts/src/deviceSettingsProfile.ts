@@ -59,6 +59,7 @@ export const DEVICE_SETTINGS_PROFILE_KEYS = [
   "mathRenderingEnabled",
   "foldFinishedWork",
   "notificationMode",
+  "notificationSounds",
   "inAppNotificationsEnabled",
 ] as const satisfies ReadonlyArray<keyof ClientSettings>;
 

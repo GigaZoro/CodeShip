@@ -102,3 +102,14 @@ describe("playNotificationSound", () => {
     expect(audio.started).toBe(1);
   });
 });
+
+describe("notificationSoundEvent", () => {
+  it("maps completion to done, failure to failed and every other input to needsYou", async () => {
+    const { notificationSoundEvent } = await import("./threadNotifications");
+    expect(notificationSoundEvent("completion", "done")).toBe("done");
+    expect(notificationSoundEvent("input", "failed")).toBe("failed");
+    for (const status of ["input", "approval", "request", "limited"]) {
+      expect(notificationSoundEvent("input", status)).toBe("needsYou");
+    }
+  });
+});

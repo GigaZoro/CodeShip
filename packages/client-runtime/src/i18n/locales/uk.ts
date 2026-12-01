@@ -1465,6 +1465,8 @@ const catalog: MessageCatalog = {
   "{error} The project is in {path}.": "{error} Проєкт розташований у {path}.",
   "{error} Use Publish Repository in the Git menu to try again.":
     "{error} Скористайтеся пунктом «Опублікувати репозиторій» у меню Git, щоб повторити.",
+  "{event} sound": "Звук: {event}",
+  "{event} volume": "Гучність: {event}",
   "{failed} failed": "невдач: {failed}",
   "{failed} failed, {count} prompts": {
     one: "невдало: {failed}, {count} запит",
@@ -7010,6 +7012,7 @@ const catalog: MessageCatalog = {
   "Differences between machines": "Відмінності між комп’ютерами",
   "Different actions across checkouts": "Різні дії в робочих копіях",
   "Different actions across environments": "Різні дії в різних середовищах",
+  "Different sound for each event": "Окремий звук для кожної події",
   "Differs on {machines}": "Інакше на: {machines}",
   diffs: "зміни",
   Diffs: "Зміни",
@@ -12328,6 +12331,7 @@ const catalog: MessageCatalog = {
   Preview: "Попередній перегляд",
   "Preview · {title}": "Попередній перегляд · {title}",
   "preview · desktop only": "попередній перегляд · лише на комп’ютері",
+  "Preview {event} sound": "Прослухати звук: {event}",
   "Preview {name}": "Попередній перегляд {name}",
   "Preview {path}": "Попередній перегляд {path}",
   "Preview & diff": "Перегляд і зміни",

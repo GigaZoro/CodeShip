@@ -386,6 +386,21 @@ describe("ClientSettings notifications", () => {
     expect(decodeClientSettingsPatch({})).not.toHaveProperty("inAppNotificationsEnabled");
     expect(decodeClientSettingsPatch({})).not.toHaveProperty("notificationMode");
   });
+
+  it("keeps per-event sounds off by default and rejects a volume above 1", () => {
+    expect(decodeClientSettings({}).notificationSounds).toEqual({
+      perEvent: false,
+      done: { enabled: true, volume: 0.8 },
+      needsYou: { enabled: true, volume: 0.8 },
+      failed: { enabled: true, volume: 0.8 },
+    });
+    expect(decodeClientSettingsPatch({})).not.toHaveProperty("notificationSounds");
+    expect(() =>
+      decodeClientSettings({
+        notificationSounds: { done: { volume: 1.5 } },
+      }),
+    ).toThrow();
+  });
 });
 
 describe("ClientSettings density and accent", () => {
