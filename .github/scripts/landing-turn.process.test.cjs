@@ -94,7 +94,7 @@ test("a lost turn stops its check with every process the check started before th
 
     assert.equal(passed, false);
     assert.ok(step > 0, "the check never started its step");
-    assert.equal(probeProcess(step).state, "gone", "the check's step outlived it");
+    assert.equal(running(step), false, "the check's step outlived it");
   } finally {
     killIfAlive(step);
     fs.rmSync(root, { recursive: true, force: true });
@@ -137,7 +137,7 @@ test(
 
       assert.equal(passed, false);
       assert.ok(worker > 0, "the middle process never started the worker");
-      assert.equal(probeProcess(worker).state, "gone", "the worker outlived the check");
+      assert.equal(running(worker), false, "the worker outlived the check");
     } finally {
       killIfAlive(worker);
       fs.rmSync(root, { recursive: true, force: true });
@@ -173,11 +173,7 @@ test(
 
       assert.equal(passed, false);
       assert.ok(worker > 0, "the check never started the worker");
-      assert.equal(
-        probeProcess(worker).state,
-        "gone",
-        "the worker in its own group outlived the check",
-      );
+      assert.equal(running(worker), false, "the worker in its own group outlived the check");
     } finally {
       killIfAlive(worker);
       fs.rmSync(root, { recursive: true, force: true });
@@ -207,7 +203,7 @@ test(
 
       assert.equal(passed, true);
       assert.ok(worker > 0, "the check never started the worker");
-      assert.equal(probeProcess(worker).state, "gone", "the worker outlived the check");
+      assert.equal(running(worker), false, "the worker outlived the check");
     } finally {
       killIfAlive(worker);
       fs.rmSync(root, { recursive: true, force: true });
@@ -251,8 +247,9 @@ test(
         }),
         /ps failed: no process table/,
       );
+      process.env.PATH = searchPath;
       assert.ok(worker > 0, "the check never started the worker");
-      assert.equal(probeProcess(worker).state, "gone", "the worker outlived the failed stop");
+      assert.equal(running(worker), false, "the worker outlived the failed stop");
     } finally {
       process.env.PATH = searchPath;
       killIfAlive(worker);

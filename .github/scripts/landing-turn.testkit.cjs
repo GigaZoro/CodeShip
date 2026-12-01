@@ -33,6 +33,8 @@ Object.assign(process.env, {
   GIT_AUTHOR_EMAIL: "fixture@example.invalid",
   GIT_COMMITTER_NAME: "Fixture",
   GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  // The fixtures' landings are small, so the host's free space decides nothing about them.
+  T3_LANDING_MIN_FREE_BYTES: "0",
 });
 
 const QUEUE_PREFIX = "refs/heads/landing-lease/queue/";
@@ -325,7 +327,8 @@ function running(pid) {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- a plain node test, with no Effect runtime
   if (process.platform === "win32") return true;
   const state = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout;
-  return !/^\s*(Z|$)/.test(state);
+  // macOS flags a killed process that left its group but is still exiting with E.
+  return !/^\s*(Z|$)|E/.test(state);
 }
 
 /** Copies the lander's record when origin receives its push to main, which is what a waiter reads then. */

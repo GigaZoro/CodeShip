@@ -170,7 +170,9 @@ test("a landing below the free-space floor ends at once, naming the volume and i
     fs.mkdirSync(cache);
     const statfs = (folder) => ({ bavail: (folder === cache ? 5.7 : 50) * 1024 ** 2, bsize: 1024 });
     const cacheBefore = process.env.XDG_CACHE_HOME;
+    const floorBefore = process.env.T3_LANDING_MIN_FREE_BYTES;
     process.env.XDG_CACHE_HOME = cache;
+    delete process.env.T3_LANDING_MIN_FREE_BYTES;
     let code;
     try {
       code = await main(["land", "--local"], {
@@ -181,6 +183,8 @@ test("a landing below the free-space floor ends at once, naming the volume and i
     } finally {
       if (cacheBefore === undefined) delete process.env.XDG_CACHE_HOME;
       else process.env.XDG_CACHE_HOME = cacheBefore;
+      if (floorBefore === undefined) delete process.env.T3_LANDING_MIN_FREE_BYTES;
+      else process.env.T3_LANDING_MIN_FREE_BYTES = floorBefore;
     }
 
     assert.equal(code, 1);
@@ -317,6 +321,8 @@ test("a partial clone fetches the file versions its rebase merges before the reb
       pathToFileURL(origin).href,
       lander,
     );
+    // An unpushed commit's file version is the lander's alone, so origin refuses a fetch that asks for it.
+    edit(lander, "shared.txt", (lines) => (lines[5] = "local"));
 
     git(seed, "reset", "-q", "--hard", "origin/main");
     // The rebase compares each topic change with main's changes to the same files, so it reads both of main's.
@@ -337,14 +343,14 @@ test("a partial clone fetches the file versions its rebase merges before the reb
       delete process.env.GIT_NO_LAZY_FETCH;
     }
 
-    assert.equal(git(lander, "rev-parse", "HEAD~4"), base);
+    assert.equal(git(lander, "rev-parse", "HEAD~5"), base);
     const lines = (file) => {
       const text = fs.readFileSync(path.join(lander, file), "utf8").split("\n");
-      return [text[0], text[11]];
+      return [text[0], text[5], text[11]];
     };
-    assert.deepEqual(lines("shared.txt"), ["topic", "main"]);
-    assert.deepEqual(lines("reverted.txt"), ["reverted.txt line 0", "main"]);
-    assert.deepEqual(lines("renamed.txt"), ["topic", "main"]);
+    assert.deepEqual(lines("shared.txt"), ["topic", "local", "main"]);
+    assert.deepEqual(lines("reverted.txt"), ["reverted.txt line 0", "reverted.txt line 5", "main"]);
+    assert.deepEqual(lines("renamed.txt"), ["topic", "moved.txt line 5", "main"]);
     assert.equal(fs.existsSync(path.join(lander, "moved.txt")), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

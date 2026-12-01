@@ -1511,6 +1511,36 @@ function promisorRemote(cwd, remote) {
 }
 
 /**
+ * The objects of `wanted` the checkout lacks. Apple's git 2.39 ends `cat-file --batch-check` at the first object it
+ * may not fetch instead of reporting it missing, so the check resumes after it. Asking origin for an object only the
+ * checkout has, such as an unpushed commit's, makes it refuse the whole fetch.
+ */
+async function missingObjects(cwd, wanted, bounded) {
+  const missing = [];
+  let rest = [...wanted];
+  while (rest.length > 0) {
+    const listed = await gitAsync(cwd, ["cat-file", "--batch-check=%(objectname)"], {
+      ...bounded,
+      allowFailure: true,
+      env: { GIT_NO_LAZY_FETCH: "1" },
+      input: `${rest.join("\n")}\n`,
+    });
+    const lines = listed.stdout.split("\n").filter(Boolean);
+    for (const line of lines) {
+      if (line.endsWith(" missing")) missing.push(line.slice(0, -" missing".length));
+    }
+    if (listed.ok) return missing;
+    const stoppedAt = rest[lines.length];
+    if (listed.timedOut || stoppedAt === undefined || !listed.stderr.includes(stoppedAt)) {
+      throw new Error(`git cat-file failed: ${listed.stderr}`);
+    }
+    missing.push(stoppedAt);
+    rest = rest.slice(lines.length + 1);
+  }
+  return missing;
+}
+
+/**
  * A partial clone fetches the file versions a rebase needs while it runs, and one such fetch once asked origin for a
  * blob the rebase had just merged and was refused (AB#7170). Fetching them first leaves the rebase none to fetch:
  * main's version of each file the two tips differ in, both sides of every change the rebase replays, and both sides of
@@ -1539,15 +1569,7 @@ async function prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild }) {
         for (const oid of change.blobs) wanted.add(oid);
     }
     if (wanted.size === 0) return;
-    const present = await gitAsync(cwd, ["cat-file", "--batch-check=%(objectname)"], {
-      ...bounded,
-      env: { GIT_NO_LAZY_FETCH: "1" },
-      input: `${[...wanted].join("\n")}\n`,
-    });
-    const missing = present.stdout
-      .split("\n")
-      .filter((line) => line.endsWith(" missing"))
-      .map((line) => line.slice(0, -" missing".length));
+    const missing = await missingObjects(cwd, wanted, bounded);
     if (missing.length === 0) return;
     await gitAsync(
       cwd,
@@ -2002,8 +2024,13 @@ function checkoutsFolder(common) {
 // A landing writes a checkout, its node_modules and git objects; running out halfway lost a landing's status (AB#6941).
 const MIN_FREE_BYTES = 10 * 1024 ** 3;
 
-/** The first of `folders` whose volume has less than the floor free, with what it has, or null. */
-function lowDiskSpace(folders, { statfs = fs.statfsSync, minFree = MIN_FREE_BYTES } = {}) {
+/**
+ * The first of `folders` whose volume has less than the floor free, with what it has, or null.
+ * `T3_LANDING_MIN_FREE_BYTES` sets another floor, for a volume that is not the landing's to fill, as the tests' is.
+ */
+function lowDiskSpace(folders, { statfs = fs.statfsSync } = {}) {
+  const floor = process.env.T3_LANDING_MIN_FREE_BYTES ?? "";
+  const minFree = /^\d+$/.test(floor) ? Number(floor) : MIN_FREE_BYTES;
   for (const folder of folders) {
     let existing = path.resolve(folder);
     while (!fs.existsSync(existing) && path.dirname(existing) !== existing)
