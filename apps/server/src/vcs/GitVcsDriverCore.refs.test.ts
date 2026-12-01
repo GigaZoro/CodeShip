@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { VcsRef, VcsListRefsResult } from "@t3tools/contracts/git";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { defaultWorktreeStrategy } from "./defaultWorktreeStrategy.ts";
 import { makeGitVcsDriverCore } from "./GitVcsDriverCore.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
@@ -671,6 +672,49 @@ it.layer(layerTest)("Git remote worktree bases", (it) => {
         assert.include(error.detail, "could not access the remote repository");
         assert.notInclude(error.detail, missing);
         assert.match(error.diagnostics ?? "", /^Remote broken: Phases: /);
+      }),
+  );
+
+  // Azure DevOps names the missing object in its own words. The script stands in for its server:
+  // it prints what Git printed when asked Azure DevOps for a commit nobody had pushed.
+  it.effect.skipIf(isWindowsHost)(
+    "reads Azure DevOps's missing-object reply as a lacking remote",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const server = yield* makeTmpDir("git-azure-");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* initRepoWithCommit(cwd);
+        yield* git(cwd, ["remote", "add", "origin", server]);
+        const sha = "1234567890abcdef1234567890abcdef12345678";
+        const answerWith = (object: string) =>
+          Effect.gen(function* () {
+            const script = path.join(server, "upload-pack.sh");
+            yield* fileSystem.writeFileString(
+              script,
+              [
+                "#!/bin/sh",
+                `echo "fatal: git fetch-pack: expected ACK/NAK, got '?TF401035: The object '${object}' does not exist.'" >&2`,
+                'echo "fatal: the remote end hung up unexpectedly" >&2',
+                "exit 128",
+                "",
+              ].join("\n"),
+            );
+            yield* fileSystem.chmod(script, 0o755);
+            yield* git(cwd, ["config", "remote.origin.uploadpack", script]);
+          });
+
+        yield* answerWith(sha);
+        assert.deepEqual(yield* driver.fetchCommit({ cwd, commitSha: sha }), {
+          fetchedFrom: null,
+          remoteNames: ["origin"],
+        });
+        // A reply about another object says nothing about the one asked for.
+        yield* answerWith("abcdefabcdefabcdefabcdefabcdefabcdefabcd");
+        const error = yield* driver.fetchCommit({ cwd, commitSha: sha }).pipe(Effect.flip);
+        assert.match(error.diagnostics ?? "", /^Remote origin: /);
       }),
   );
 

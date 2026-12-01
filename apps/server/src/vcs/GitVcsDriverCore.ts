@@ -134,8 +134,13 @@ export const NON_INTERACTIVE_GIT_ENV = Object.freeze({
 } satisfies NodeJS.ProcessEnv);
 const DEFAULT_BASE_BRANCH_CANDIDATES = ["main", "master"] as const;
 
-/** What `git fetch <remote> <sha>` prints when the remote does not have that object. */
-const REMOTE_LACKS_OBJECT = /upload-pack: not our ref [0-9a-f]+/;
+/**
+ * What `git fetch <remote> <sha>` prints when the remote does not have that object: GitHub's
+ * reply, then Azure DevOps's, whose other TF401035 replies name some other object.
+ */
+const remoteLacksObject = (stderr: string, sha: string) =>
+  /upload-pack: not our ref [0-9a-f]+/.test(stderr) ||
+  stderr.toLowerCase().includes(`tf401035: the object '${sha.toLowerCase()}' does not exist`);
 /**
  * What a protocol v0 server without uploadpack.allow*SHA1InWant prints for every SHA it does not
  * advertise, whether it has the object or not.
@@ -5243,7 +5248,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       };
       const result = yield* runRemote(fetchInput);
       if (result.exitCode === 0) return { fetchedFrom: remoteName, remoteNames: ordered };
-      if (REMOTE_LACKS_OBJECT.test(result.stderr)) continue;
+      if (remoteLacksObject(result.stderr, input.commitSha)) continue;
       const fetched = REMOTE_REFUSES_UNADVERTISED_OBJECT.test(result.stderr)
         ? yield* Effect.result(
             fetchObjectThroughAdvertisedRefs(input.cwd, remoteName, input.commitSha),
