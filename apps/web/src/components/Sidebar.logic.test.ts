@@ -31,7 +31,7 @@ import {
   sortInboxThreadsByReturn,
   resolveSidebarDropTarget,
   planSidebarThreadDrop,
-  sidebarTopLevelDropKeys,
+  sidebarDropOrders,
   resolveSidebarReorderableThreadKeys,
   sortPinnedThreadsForSidebar,
   sortProjectsByRecentActivity,
@@ -2178,13 +2178,17 @@ describe("sidebarNestedParentRowId", () => {
   });
 });
 
-describe("sidebarTopLevelDropKeys", () => {
-  it("nests each drawn list on its own, so a child whose parent is in a folder stays top-level", () => {
+describe("sidebarDropOrders", () => {
+  it("keeps a child whose parent is in another list top-level, and its key in the order", () => {
     const chat = (key: string, parent: string | null = null) => ({ key, parent });
-    const keys = sidebarTopLevelDropKeys(
-      [[chat("p1")], [chat("c1", "f1"), chat("a1"), chat("a2", "a1")], [chat("f1")]],
-      { keyOf: (thread) => thread.key, parentKeyOf: (thread) => thread.parent },
+    const keyOf = (thread: { key: string }) => thread.key;
+    const orders = sidebarDropOrders(
+      [chat("p1")],
+      [chat("c1", "f1"), chat("a1"), chat("a2", "a1")],
+      { keyOf, parentKeyOf: (thread) => thread.parent },
+      keyOf,
     );
-    expect([...keys].toSorted()).toEqual(["a1", "c1", "f1", "p1"]);
+    expect(orders.activeKeys).toEqual(["c1", "a1", "a2"]);
+    expect([...orders.topLevelKeys!].toSorted()).toEqual(["a1", "c1", "p1"]);
   });
 });

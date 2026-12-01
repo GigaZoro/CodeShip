@@ -27,7 +27,8 @@ export type ChatParentOpenState = ReadonlyMap<string, boolean>;
 /**
  * Lists each chat under its parent when both are in `threads` (one section or folder, in display
  * order), at most 2 deep. Closed rows hide their children, except the path down to `revealKey`
- * (the open chat), which shows under its closed ancestors the way a closed shelf shows it. O(n): each ancestry resolves once, a cycle breaks where it closes.
+ * (the open chat), which shows under its closed ancestors the way a closed shelf shows it.
+ * O(n): each ancestry resolves once, a cycle breaks where it closes.
  */
 export function nestChatRows<T>(
   threads: ReadonlyArray<T>,
@@ -105,7 +106,10 @@ export function nestChatRows<T>(
       ? undefined
       : indexByKey.get(options.revealKey);
   const revealPath = new Set<number>();
-  if (reveal !== undefined) revealPath.add(reveal).add(atDepth1[reveal]!);
+  if (reveal !== undefined) {
+    revealPath.add(reveal);
+    if (atDepth1[reveal] !== NO_PARENT) revealPath.add(atDepth1[reveal]!);
+  }
   const shows = (parent: number, index: number) => expanded.has(parent) || revealPath.has(index);
 
   const rows: NestedChatRow<T>[] = [];

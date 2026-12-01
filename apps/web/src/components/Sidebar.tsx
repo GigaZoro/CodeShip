@@ -317,7 +317,7 @@ import {
   type SidebarListItem,
   type SidebarSection,
   resolveSidebarRowThreadId,
-  sidebarTopLevelDropKeys,
+  sidebarDropOrders,
 } from "./Sidebar.logic";
 import {
   createSidebarCollisionDetection,
@@ -1116,6 +1116,12 @@ export function useSidebarThreads(input: {
   ] as const) {
     for (const thread of list) sectionByThreadKey.set(threadShellKey(thread), section);
   }
+  const { topLevelKeys: topLevelDropKeys, ...dropOrders } = sidebarDropOrders(
+    pinnedThreads,
+    activeThreads,
+    nestChildChats ? SIDEBAR_CHAT_NESTING : null,
+    threadShellKey,
+  );
   return {
     ...partition,
     // The lists the sidebar draws outside user folders; the partition's own lists hold every thread.
@@ -1124,16 +1130,7 @@ export function useSidebarThreads(input: {
     chatFamilyFiltered,
     nestedRows,
     workingNestedRows,
-    topLevelDropKeys: nestChildChats
-      ? sidebarTopLevelDropKeys(
-          [
-            pinnedThreads,
-            activeThreads,
-            ...userFolderSplit.folders.map((folder) => folder.threads),
-          ],
-          SIDEBAR_CHAT_NESTING,
-        )
-      : undefined,
+    topLevelDropKeys,
     settledThreads,
     userFolders,
     allFolderList,
@@ -1270,8 +1267,7 @@ export function useSidebarThreads(input: {
     ),
     snoozedThreadKeys: new Set(snoozedThreads.map(threadShellKey)),
     sectionByThreadKey,
-    pinnedKeys: pinnedThreads.map(threadShellKey),
-    activeKeys: activeThreads.map(threadShellKey),
+    ...dropOrders,
     pinnedKeysById: new Map(
       threads.map((thread) => [threadShellKey(thread), thread.pinOrderKey ?? null] as const),
     ),

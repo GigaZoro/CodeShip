@@ -490,18 +490,28 @@ export function resolveSidebarReorderableThreadKeys(input: {
 }
 
 /**
- * With chats nested, the keys of rows not under a parent. Each list the sidebar draws nests on its
- * own, so a child whose parent is in another list (a folder, Pinned) is top-level where it shows.
+ * The orders drops plan against, from the Pinned and Active lists the sidebar draws. With chats
+ * nested (`nesting` set), `topLevelKeys` holds the rows not under a parent in their own list.
  */
-export function sidebarTopLevelDropKeys<T>(
-  drawnLists: ReadonlyArray<ReadonlyArray<T>>,
-  accessors: ChatNestingAccessors<T>,
-): ReadonlySet<string> {
-  const keys = new Set<string>();
-  for (const list of drawnLists) {
-    for (const row of nestChatRows(list, accessors, { openState: new Map() })) keys.add(row.key);
-  }
-  return keys;
+export function sidebarDropOrders<T>(
+  pinned: ReadonlyArray<T>,
+  active: ReadonlyArray<T>,
+  nesting: ChatNestingAccessors<T> | null,
+  keyOf: (thread: T) => string,
+): {
+  readonly pinnedKeys: string[];
+  readonly activeKeys: string[];
+  readonly topLevelKeys: ReadonlySet<string> | undefined;
+} {
+  const topLevelKeys =
+    nesting === null
+      ? undefined
+      : new Set(
+          [pinned, active].flatMap((list) =>
+            nestChatRows(list, nesting, { openState: new Map() }).map((row) => row.key),
+          ),
+        );
+  return { pinnedKeys: pinned.map(keyOf), activeKeys: active.map(keyOf), topLevelKeys };
 }
 
 export function planSidebarThreadDrop(input: {
