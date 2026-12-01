@@ -210,9 +210,10 @@ it("app-stream-assistant-turn", async () => {
       .element(page.getByText(`word${STREAM_DELTAS - 1}`, { exact: false }))
       .toBeVisible();
   });
-  // Only the streaming row changes. The timeline renders for the new item and its layout, not
-  // per delta, and history rows not at all.
-  expect(counted.components.ConversationTimeline).toBeLessThanOrEqual(3);
+  // Only the streaming row changes. The timeline renders once for the new item, not per delta,
+  // and history rows not at all. The scroll the stream drives (the new turn's anchor animation
+  // and the follow) reaches the minimap's own store, so its frame timing adds no timeline render.
+  expect(counted.components.ConversationTimeline).toBe(1);
   expect(counted.components.UserTimelineRow).toBeUndefined();
   expect(counted.components.AssistantTimelineRow).toBe(STREAM_DELTAS);
   // Each delta adds a paragraph block, and only that block renders; finished blocks keep theirs.

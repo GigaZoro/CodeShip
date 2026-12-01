@@ -123,7 +123,7 @@ import { type HandoffTimelineRun } from "./V2LifecycleRow";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
 
 import { forwardWheelToTimeline } from "./timelineMinimapWheel";
-import { TimelineMinimap } from "./TimelineMinimap";
+import { createTimelineMinimapPositionStore, TimelineMinimap } from "./TimelineMinimap";
 import {
   attachTimelineOutline,
   publishTimelineOutline,
@@ -972,8 +972,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
           ...(alwaysRenderKeys.length === 0 ? {} : { keys: alwaysRenderKeys }),
         };
   const [minimapHitStrip, setMinimapHitStrip] = useState({ left: 0, width: 0 });
-  const [minimapCurrentIndex, setMinimapCurrentIndex] = useState<number | null>(null);
-  const [minimapAtEnd, setMinimapAtEnd] = useState(false);
+  const [minimapPosition] = useState(createTimelineMinimapPositionStore);
   const handleAnchorReady = (info: { anchorIndex: number | undefined }) => {
     if (anchorMessageId !== null && info.anchorIndex !== undefined) {
       onAnchorReady(anchorMessageId, info.anchorIndex);
@@ -1054,15 +1053,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
       visibleEnd: currentRange.end,
       rowIndices: minimapPromptRowIndices,
     });
-    setMinimapCurrentIndex((current) =>
-      current === nextCurrentIndex ? current : nextCurrentIndex,
-    );
     // The exact bottom, not the follow re-arm zone: Next can still scroll inside that zone.
     const viewport = listRef.current?.getScrollableNode() ?? undefined;
-    setMinimapAtEnd(
-      viewport !== undefined &&
+    minimapPosition.write({
+      currentPromptIndex: nextCurrentIndex,
+      atEnd:
+        viewport !== undefined &&
         viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 1,
-    );
+    });
   });
 
   const minimapRefreshFrameRef = useRef<number | null>(null);
@@ -1587,15 +1585,18 @@ const ConversationTimeline = memo(function ConversationTimeline({
       }),
     [listIdentityKey, revealOutlinePrompt, stepPrompt, revealStarred, nextStarred],
   );
-  // The index still points into the previous thread until the restore settles.
-  const outlineCurrentId =
-    restoringThreadPosition || minimapCurrentIndex === null
-      ? null
-      : (minimapPrompts[minimapCurrentIndex]?.id ?? null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors the prompts and the one on screen into the outline store; it skips unchanged writes
   useEffect(() => {
-    publishTimelineOutline(listIdentityKey, minimapPrompts, outlineCurrentId);
-  }, [listIdentityKey, minimapPrompts, outlineCurrentId]);
+    const publish = () => {
+      const index = minimapPosition.read().currentPromptIndex;
+      // The index still points into the previous thread until the restore settles.
+      const currentId =
+        restoringThreadPosition || index === null ? null : (minimapPrompts[index]?.id ?? null);
+      publishTimelineOutline(listIdentityKey, minimapPrompts, currentId);
+    };
+    publish();
+    return minimapPosition.subscribe(publish);
+  }, [listIdentityKey, minimapPosition, minimapPrompts, restoringThreadPosition]);
 
   useThreadFindPositionReader({
     threadKey: listIdentityKey,
@@ -1809,8 +1810,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
               promptItems={minimapPrompts}
               hasPersistentGutter={minimapHasPersistentGutter}
               hitStrip={minimapHitStrip}
-              currentPromptIndex={minimapCurrentIndex}
-              atEnd={minimapAtEnd}
+              position={minimapPosition}
               stripMap={minimapStripMap}
               unseenTopPercent={minimapUnseenPercent}
               onWheel={forwardMinimapWheel}

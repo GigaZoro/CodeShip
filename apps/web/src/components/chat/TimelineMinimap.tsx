@@ -1,6 +1,6 @@
 import { t } from "~/i18n";
 import { resolveTimelineMinimapPreview, type TimelineMinimapItem } from "./timelineMinimapItems";
-import { useRef, useState, type MouseEvent } from "react";
+import { useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { ChevronDownIcon, ChevronUpIcon, StarIcon } from "lucide-react";
 import { Button } from "../ui/button";
@@ -32,12 +32,50 @@ function onMouseButtonsReleased(onRelease: () => void): () => void {
   return stop;
 }
 
+export interface TimelineMinimapPosition {
+  /** The prompt on screen, as an index into the minimap's prompts. */
+  readonly currentPromptIndex: number | null;
+  /** Whether the list sits at its exact bottom. */
+  readonly atEnd: boolean;
+}
+
+/**
+ * Where the viewport sits, sampled once a frame while the timeline scrolls or lays out. It is
+ * a store rather than timeline state, so scrolling past a turn re-renders the minimap's
+ * buttons instead of the whole conversation timeline.
+ */
+export function createTimelineMinimapPositionStore() {
+  let position: TimelineMinimapPosition = { currentPromptIndex: null, atEnd: false };
+  const listeners = new Set<() => void>();
+  return {
+    read: () => position,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    /** Notifies only when the prompt or the end state changed. */
+    write: (next: TimelineMinimapPosition) => {
+      if (
+        next.currentPromptIndex === position.currentPromptIndex &&
+        next.atEnd === position.atEnd
+      ) {
+        return;
+      }
+      position = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+export type TimelineMinimapPositionStore = ReturnType<typeof createTimelineMinimapPositionStore>;
+
 export function TimelineMinimap({
   threadDetailRef,
   hasPersistentGutter,
   hitStrip: { left: hitStripLeft, width: hitStripWidth },
-  currentPromptIndex,
-  atEnd,
+  position,
   items,
   promptItems,
   stripMap,
@@ -48,8 +86,7 @@ export function TimelineMinimap({
   threadDetailRef: ScopedThreadRef | null;
   hasPersistentGutter: boolean;
   hitStrip: { left: number; width: number };
-  currentPromptIndex: number | null;
-  atEnd: boolean;
+  position: TimelineMinimapPositionStore;
   items: ReadonlyArray<TimelineMinimapItem>;
   promptItems: ReadonlyArray<TimelineMinimapItem>;
   stripMap: Map<string, HTMLSpanElement>;
@@ -59,6 +96,7 @@ export function TimelineMinimap({
   onSelect: (item: TimelineMinimapItem) => void;
 }) {
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const { currentPromptIndex, atEnd } = useSyncExternalStore(position.subscribe, position.read);
   const wheelTargetRef = (node: HTMLDivElement | null) => {
     if (!node) return;
     node.addEventListener("wheel", onWheel, { passive: false });
