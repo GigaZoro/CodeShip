@@ -10,6 +10,7 @@ export function claimSyncLease(options: {
   cwd: string;
   remote: string;
   upstream: string;
+  run: string;
   paths: ReadonlyArray<string>;
   blockAll?: boolean;
   now?: () => number;
@@ -18,4 +19,5 @@ export function releaseSyncLease(options: {
   cwd: string;
   remote: string;
   upstream: string;
+  run: string;
 }): boolean;

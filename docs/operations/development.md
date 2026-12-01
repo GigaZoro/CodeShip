@@ -385,8 +385,9 @@ A lander also records the turn it takes in its clone's Git folder, so on Linux a
 `node .github/scripts/landing-turn.cjs holder` prints the current lease and, when a worktree of this clone took it, the checkout and process that hold it.
 
 The weekly [upstream sync](../../automations/upstream-sync.md) goes before other landers on the files it resolves, since every change to them on main is another merge for it.
-While it has files to resolve, it holds a sync lease at `refs/heads/landing-lease/sync` on origin: its tranche's upstream commit, those files and the ones that import them directly, and an expiry 90 minutes after its last renewal.
-While that lease is live, `land` and `.vite-hooks/pre-push` refuse a push to `main` that changes a leased path, or every push when the lease sets `block_all`, naming the expiry; other pushes land.
+While it has files to resolve, it holds a sync lease at `refs/heads/landing-lease/sync` on origin: its tranche's upstream commit and run, those files and the ones that import them directly (except for a file more than 50 import, such as a barrel), and an expiry 90 minutes after its last renewal.
+While that lease is live, `land` and `.vite-hooks/pre-push` refuse a push to `main` that changes a leased path, or every push when the run's state file sets `blockAll`, naming the expiry; other pushes land.
+A lease expiring more than 100 minutes ahead came from a wrong clock and blocks nothing.
 A push that holds the lease's upstream commit, the sync's own or any made on top of it once landed, passes.
 The sync releases the lease when it lands or holds, and one it stops renewing blocks nothing once it expires, so nobody removes it by hand.
 `git fetch origin refs/heads/landing-lease/sync && git show -s --format=%B FETCH_HEAD` prints it.

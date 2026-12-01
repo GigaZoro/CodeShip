@@ -58,10 +58,19 @@ interface SyncState {
   readonly checked?: CheckedCommit;
   /** What the run's sync lease keeps other pushes to main off: absent without one, and once released. */
   readonly leased?: ReadonlyArray<string>;
+  /** Conflicted files with more importers than SYNC_LEASE_IMPORTER_CAP, whose importers the lease leaves out. */
+  readonly wide?: ReadonlyArray<string>;
+  /** Set by hand in the state file: the lease then holds main against every other push. */
+  readonly blockAll?: boolean;
 }
 
 type SyncLeaseReport =
-  | { readonly held: true; readonly expiresAt: string; readonly paths: number }
+  | {
+      readonly held: true;
+      readonly expiresAt: string;
+      readonly paths: number;
+      readonly wide?: ReadonlyArray<string>;
+    }
   | { readonly held: false; readonly reason: string };
 
 type SyncResult =
@@ -190,9 +199,14 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 
 /** Forgets the run's leased paths, so no later command takes them again, and deletes its lease on origin. */
 function releaseLease(worktree: string): boolean {
-  const { leased: _, ...state } = readState(worktree);
+  const { leased: _leased, wide: _wide, ...state } = readState(worktree);
   writeState(worktree, state);
-  return releaseSyncLease({ cwd: worktree, remote: "origin", upstream: state.upstream });
+  return releaseSyncLease({
+    cwd: worktree,
+    remote: "origin",
+    upstream: state.upstream,
+    run: state.startedAt,
+  });
 }
 
 /**
@@ -211,11 +225,19 @@ function keepLease(worktree: string, now: Date): SyncLeaseReport | null {
       cwd: worktree,
       remote: "origin",
       upstream: state.upstream,
+      run: state.startedAt,
       paths: state.leased,
+      blockAll: state.blockAll === true,
       now: () => now.getTime(),
     });
     if (claim.held) {
-      return { held: true, expiresAt: claim.expiresAt, paths: state.leased.length };
+      const { wide } = state;
+      return {
+        held: true,
+        expiresAt: claim.expiresAt,
+        paths: state.leased.length,
+        ...(wide?.length ? { wide } : {}),
+      };
     }
     return {
       held: false,
@@ -273,15 +295,19 @@ const IMPORTING_CODE = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"].ma
   (extension) => `*.${extension}`,
 );
 
+// A barrel such as packages/contracts/src/index.ts has thousands of importers: leasing them would
+// keep most feature pushes off main for a whole sync, to guard files no merge conflict touches.
+const SYNC_LEASE_IMPORTER_CAP = 50;
+
 /**
- * The files of `commit` whose own text imports one of `targets`: direct importers only, a barrel
- * that re-exports one included, found line by line so the scan reads no file whole.
+ * The files of `commit` whose own text imports each of `targets`, by target: direct importers only,
+ * a barrel that re-exports one included, found line by line so the scan reads no file whole.
  */
 function importingFiles(
   worktree: string,
   commit: string,
   targets: ReadonlySet<string>,
-): ReadonlyArray<string> {
+): ReadonlyMap<string, ReadonlySet<string>> {
   const files = new Set(
     gitPaths(
       gitBytesOrThrow(worktree, "ls-tree", "-r", "-z", "--name-only", "--full-tree", commit),
@@ -318,10 +344,9 @@ function importingFiles(
     ":(exclude).repos",
   ]);
   if (!grep.ok && grep.status !== 1) throw new Error(`git grep failed: ${grep.stderr}`);
-  const importers = new Set<string>();
+  const importers = new Map<string, Set<string>>();
   for (const [, file = "", line = ""] of grep.stdout.toString().matchAll(/([^\0]*)\0([^\n]*)\n/g)) {
     const importer = file.slice(commit.length + 1);
-    if (importers.has(importer)) continue;
     const imported = [
       ...Array.from(line.matchAll(RELATIVE_REFERENCE), ([, path = ""]) =>
         resolvePath(NodePath.posix.join(NodePath.posix.dirname(importer), path)),
@@ -333,9 +358,13 @@ function importingFiles(
           : resolvePackage(specifier),
       ),
     ].flat();
-    if (imported.some((target) => targets.has(target))) importers.add(importer);
+    for (const target of imported) {
+      if (!targets.has(target)) continue;
+      const found = importers.get(target) ?? new Set();
+      importers.set(target, found.add(importer));
+    }
   }
-  return [...importers];
+  return importers;
 }
 
 /**
@@ -348,14 +377,20 @@ function takeLease(
   now: Date,
 ): SyncLeaseReport | null {
   if (conflicts.length === 0) return null;
-  const state = readState(worktree);
+  const { wide: _wide, ...state } = readState(worktree);
   // Recorded first: should the scan fail, `status` still leases the conflicts.
   writeState(worktree, { ...state, leased: conflicts.toSorted() });
-  const paths = new Set([
-    ...conflicts,
-    ...importingFiles(worktree, state.base, new Set(conflicts)),
-  ]);
-  writeState(worktree, { ...state, leased: [...paths].toSorted() });
+  const paths = new Set(conflicts);
+  const wide: string[] = [];
+  for (const [target, importers] of importingFiles(worktree, state.base, new Set(conflicts))) {
+    if (importers.size > SYNC_LEASE_IMPORTER_CAP) wide.push(target);
+    else for (const importer of importers) paths.add(importer);
+  }
+  writeState(worktree, {
+    ...state,
+    leased: [...paths].toSorted(),
+    ...(wide.length > 0 ? { wide: wide.toSorted() } : {}),
+  });
   return keepLease(worktree, now);
 }
 
@@ -637,6 +672,7 @@ export async function land(
   worktree: string,
   now: Date,
   push: (options: Parameters<typeof pushChecked>[0]) => boolean | Promise<boolean> = pushChecked,
+  report: (text: string) => void = (text) => process.stderr.write(`${text}\n`),
 ): Promise<SyncResult> {
   const state = readState(worktree);
   const hold = (reason: "conflicts" | "merge-limit" | "time-limit", from = state): SyncResult =>
@@ -649,7 +685,10 @@ export async function land(
   }
   if (outOfTime(state, now)) return hold("time-limit");
   // The push below waits for main's turn, so the lease starts its whole TTL again first.
-  keepLease(worktree, now);
+  const renewal = keepLease(worktree, now);
+  if (renewal?.held === false) {
+    report(`upstream-sync: the sync lease was not renewed: ${renewal.reason}`);
+  }
   // As `check` required: a change beside the commit would not land with it.
   let head = cleanHead(worktree);
   if (checked === null || head !== checked) return { status: "unchecked", head, checked };

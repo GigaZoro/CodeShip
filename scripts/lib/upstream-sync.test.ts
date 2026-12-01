@@ -577,8 +577,15 @@ describe("upstream sync lease", () => {
     return { ...repo, resolve };
   }
 
-  it("leases the files begin leaves to resolve and the files that import them", () => {
-    const conflicts = ["apps/web/src/lib/view.ts", "packages/shared/src/thing.ts"];
+  it("leases the files begin leaves to resolve and the files that import them, unless too many do", () => {
+    const wide = "packages/shared/src/wide.ts";
+    const conflicts = ["apps/web/src/lib/view.ts", "packages/shared/src/thing.ts", wide];
+    const wideImporters = Object.fromEntries(
+      Array.from({ length: 51 }, (_, index) => [
+        `packages/shared/src/uses-wide-${index}.ts`,
+        'import "./wide";\n',
+      ]),
+    );
     const both = (content: string) => Object.fromEntries(conflicts.map((file) => [file, content]));
     const importers = {
       "apps/web/src/relative.ts": 'import { view } from "./lib/view";\n',
@@ -589,6 +596,7 @@ describe("upstream sync lease", () => {
       seed: {
         ...both("seed\n"),
         ...importers,
+        ...wideImporters,
         "packages/shared/package.json": JSON.stringify({
           name: "@t3tools/shared",
           exports: { "./thing": "./src/thing.ts" },
@@ -607,7 +615,7 @@ describe("upstream sync lease", () => {
     expect(begun).toMatchObject({
       status: "conflicts",
       conflicts,
-      lease: { held: true, expiresAt: expiryFrom(START), paths: paths.length },
+      lease: { held: true, expiresAt: expiryFrom(START), paths: paths.length, wide: [wide] },
     });
     expect(repo.originLease()).toMatchObject({ expires_at: expiryFrom(START), paths });
   });
@@ -739,6 +747,7 @@ describe("upstream sync lease", () => {
       cwd: repo.sync,
       remote: "origin",
       upstream: "a".repeat(40),
+      run: "another run",
       paths: ["elsewhere.txt"],
       now: () => START.getTime(),
     });
@@ -747,6 +756,24 @@ describe("upstream sync lease", () => {
       lease: { held: false, reason: expect.stringContaining(other.expiresAt ?? "no expiry") },
     });
     expect(repo.originLease()?.paths).toEqual(["elsewhere.txt"]);
+  });
+
+  it("leaves a live lease that another run took for the same tranche alone", () => {
+    const repo = conflicted();
+    const begun = begin(repo.sync, START);
+    if (begun.status !== "conflicts") throw new Error(`begin: ${begun.status}`);
+
+    const other = claimSyncLease({
+      cwd: repo.sync,
+      remote: "origin",
+      upstream: begun.upstream,
+      run: "another run",
+      paths: [],
+      now: () => later(5).getTime(),
+    });
+
+    expect(other).toEqual({ held: false, expiresAt: expiryFrom(START) });
+    expect(repo.originLease()?.paths).toEqual(["contested.txt"]);
   });
 
   it("leases a resumed run's earlier resolutions and what main conflicts with now", async () => {

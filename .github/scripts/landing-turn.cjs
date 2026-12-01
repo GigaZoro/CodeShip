@@ -45,6 +45,8 @@ const CANDIDATE_REF = "refs/heads/landing-lease/candidate";
 const SYNC_LEASE_REF = "refs/heads/landing-lease/sync";
 // The sync renews between its steps; one that dies frees those paths this long after its last renewal.
 const SYNC_LEASE_TTL_MS = 90 * 60 * 1000;
+// How far a claimant's clock may run ahead: a lease expiring later than a fresh one would came from a wrong clock.
+const SYNC_LEASE_SKEW_MS = 10 * 60 * 1000;
 // Staging refs live outside refs/heads/landing-lease/ so lease/queue scans stay strictly scoped.
 const STAGING_REF_PREFIX = "refs/heads/landing-staging/";
 // Temporary branch pushed for pre-push Windows check:changed runs; deleted as soon as the check settles.
@@ -1231,30 +1233,43 @@ async function pushChecked({ cwd, remote, head, ...options }) {
   return releaseConfirmed;
 }
 
-/** Whether sync lease data `holder` still holds main's paths; anything else, an unreadable lease included, holds none. */
+/**
+ * Whether sync lease data `holder` still holds main's paths; anything else, an unreadable lease or one expiring further
+ * ahead than a lease taken now would included, holds none.
+ */
 function liveSyncLease(holder, now) {
+  const expires = Date.parse(holder?.expires_at);
+  const time = now();
   return (
     OBJECT_ID.test(holder?.upstream ?? "") &&
     Array.isArray(holder.paths) &&
-    Date.parse(holder.expires_at) > now()
+    expires > time &&
+    expires <= time + SYNC_LEASE_TTL_MS + SYNC_LEASE_SKEW_MS
   );
 }
 
+/** Whether sync lease data `holder` is the one run `run` took for the tranche merging `upstream`. */
+function ownSyncLease(holder, { upstream, run }) {
+  return holder?.upstream === upstream && holder?.run === run;
+}
+
 /**
- * Takes or renews the upstream sync's lease for the tranche merging `upstream`: until SYNC_LEASE_TTL_MS from now, a
+ * Takes or renews run `run`'s sync lease for the tranche merging `upstream`: until SYNC_LEASE_TTL_MS from now, a
  * push to main that does not carry that commit leaves `paths` alone, or waits altogether with `blockAll`. A renewal
- * that names no `blockAll` keeps the lease's. `held` is false while another tranche's lease is live, or when another
+ * that names no `blockAll` keeps the lease's. `held` is false while another run's lease is live, or when another
  * writer moved the lease first.
  */
-function claimSyncLease({ upstream, paths, blockAll, now = Date.now, ...lease }) {
+function claimSyncLease({ upstream, run, paths, blockAll, now = Date.now, ...lease }) {
   if (!OBJECT_ID.test(upstream)) throw new Error(`sync lease: not a commit id: ${upstream}`);
+  if (typeof run !== "string" || run === "") throw new Error("sync lease: no run named");
   const held = remoteRef(lease, SYNC_LEASE_REF);
   const holder = held === null ? null : readHolder(lease, held);
-  const own = holder?.upstream === upstream;
+  const own = ownSyncLease(holder, { upstream, run });
   if (!own && liveSyncLease(holder, now)) return { held: false, expiresAt: holder.expires_at };
   const time = now();
   const data = {
     upstream,
+    run,
     host: machineTag(),
     block_all: blockAll ?? (own && holder.block_all === true),
     renewed_at: new Date(time).toISOString(),
@@ -1268,10 +1283,10 @@ function claimSyncLease({ upstream, paths, blockAll, now = Date.now, ...lease })
     : { held: false, expiresAt: null };
 }
 
-/** Deletes the sync lease when it is the tranche's that merges `upstream`; false when origin holds none of its own. */
-function releaseSyncLease({ upstream, ...lease }) {
+/** Deletes run `run`'s sync lease for the tranche merging `upstream`; false when origin holds none of its own. */
+function releaseSyncLease({ upstream, run, ...lease }) {
   const held = remoteRef(lease, SYNC_LEASE_REF);
-  if (held === null || readHolder(lease, held)?.upstream !== upstream) return false;
+  if (held === null || !ownSyncLease(readHolder(lease, held), { upstream, run })) return false;
   return moveLease(lease, held, null, SYNC_LEASE_REF);
 }
 

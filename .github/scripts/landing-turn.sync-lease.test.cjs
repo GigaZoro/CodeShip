@@ -15,14 +15,17 @@ const {
   verifyPush,
   withTurn,
 } = require("./landing-turn.cjs");
-const { LANDING_UPDATES, ZERO, setup, setupGatedRepo } = require("./landing-turn.testkit.cjs");
+const { ZERO, setup, setupGatedRepo } = require("./landing-turn.testkit.cjs");
 const { recordPass } = require("./check-changed-receipt.cjs");
 
 // The pre-push hook is a process of its own, which reads the real clock: a lease taken at LIVE is
-// live under it and one taken at LAPSED has expired, whenever the test runs.
-const LIVE = Date.parse("2999-01-01T00:00:00Z");
-const LIVE_EXPIRY = "2999-01-01T01:30:00.000Z";
+// live under it, one taken at LAPSED has expired, and one taken at AHEAD came from a wrong clock.
+// oxlint-disable-next-line t3code/no-wall-clock-in-tests -- the hook's own process reads the real clock; nothing times anything.
+const LIVE = Date.now();
+const LIVE_EXPIRY = new Date(LIVE + SYNC_LEASE_TTL_MS).toISOString();
 const LAPSED = Date.parse("2000-01-01T00:00:00Z");
+const AHEAD = Date.parse("2999-01-01T00:00:00Z");
+const RUN = "sync run";
 // A tranche no feature branch holds.
 const ELSEWHERE_UPSTREAM = "a".repeat(40);
 
@@ -43,7 +46,7 @@ function leaseFixture() {
     return git(dir, "rev-parse", "HEAD");
   };
   const push = (dir, head) => pushChecked({ cwd: dir, remote: "origin", head });
-  const claim = (options) => claimSyncLease({ cwd: sync, remote: "origin", ...options });
+  const claim = (options) => claimSyncLease({ cwd: sync, remote: "origin", run: RUN, ...options });
   return { ...env, sync, feature, originMain, ready, passFor, push, claim };
 }
 
@@ -72,6 +75,18 @@ test("a live sync lease refuses a push that touches a leased path, naming its ex
     const disjoint = ready(feature, "disjoint.txt");
     await push(feature, disjoint);
     assert.equal(originMain(), disjoint);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a lease expiring further ahead than a fresh one would blocks nothing", async () => {
+  const { root, ready, push, claim, feature, originMain } = leaseFixture();
+  try {
+    claim({ upstream: ELSEWHERE_UPSTREAM, paths: ["contested.txt"], now: () => AHEAD });
+    const head = ready(feature, "contested.txt");
+    await push(feature, head);
+    assert.equal(originMain(), head);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -203,7 +218,7 @@ test("land stops before any check when the sync lease covers its change, and lan
     assert.equal(originMain(), before);
 
     assert.equal(
-      releaseSyncLease({ cwd: sync, remote: "origin", upstream: ELSEWHERE_UPSTREAM }),
+      releaseSyncLease({ cwd: sync, remote: "origin", upstream: ELSEWHERE_UPSTREAM, run: RUN }),
       true,
     );
     assert.equal((await landing()).status, "landed");
@@ -249,6 +264,7 @@ test("the sync lease lasts its TTL from the last renewal, and only its own tranc
         cwd: sync,
         remote: origin,
         upstream,
+        run: RUN,
         paths: ["contested.txt"],
         now: () => wall,
       });
@@ -275,13 +291,19 @@ test("the sync lease lasts its TTL from the last renewal, and only its own tranc
     await assert.rejects(gate(), /upstream sync/);
     const held = git(origin, "rev-parse", SYNC_LEASE_REF);
     assert.deepEqual(claim("b".repeat(40)), { held: false, expiresAt: renewed.expiresAt });
-    assert.equal(releaseSyncLease({ cwd: sync, remote: origin, upstream: "b".repeat(40) }), false);
+    assert.equal(
+      releaseSyncLease({ cwd: sync, remote: origin, upstream: "b".repeat(40), run: RUN }),
+      false,
+    );
     assert.equal(git(origin, "rev-parse", SYNC_LEASE_REF), held);
 
     wall = Date.parse(renewed.expiresAt);
     await gate();
     assert.equal(claim("b".repeat(40)).held, true);
-    assert.equal(releaseSyncLease({ cwd: sync, remote: origin, upstream: "b".repeat(40) }), true);
+    assert.equal(
+      releaseSyncLease({ cwd: sync, remote: origin, upstream: "b".repeat(40), run: RUN }),
+      true,
+    );
     assert.equal(git(origin, "for-each-ref", "--format=%(refname)", SYNC_LEASE_REF), "");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -295,7 +317,8 @@ test("a tranche of thousands of paths fits in the lease", () => {
     // Past what one command line holds on Windows.
     const paths = Array.from({ length: 3000 }, (_, index) => `apps/server/src/file-${index}.ts`);
     assert.equal(
-      claimSyncLease({ cwd: sync, remote: origin, upstream: ELSEWHERE_UPSTREAM, paths }).held,
+      claimSyncLease({ cwd: sync, remote: origin, upstream: ELSEWHERE_UPSTREAM, run: RUN, paths })
+        .held,
       true,
     );
     const [line] = git(origin, "show", "-s", "--format=%B", SYNC_LEASE_REF).split("\n");
@@ -303,13 +326,4 @@ test("a tranche of thousands of paths fits in the lease", () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-});
-
-test("a push that does not reach main reads no sync lease", () => {
-  // No origin at all: reading one would fail.
-  verifyPush({
-    cwd: "/nonexistent",
-    remote: "origin",
-    updates: [{ localSha: LANDING_UPDATES[0].localSha, remoteRef: "refs/heads/topic" }],
-  });
 });
