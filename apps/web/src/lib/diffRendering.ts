@@ -319,28 +319,25 @@ export const DIFF_SURFACE_THEME_UNSAFE_CSS = `
   --diffs-bg-buffer-override: color-mix(in srgb, var(--code-background) 90%, var(--code-foreground));
 
   --diffs-bg-addition-override: var(--diff-role-added-surface, ${diffSurfaceFallback("--diff-addition")});
-  --diffs-bg-addition-number-override: light-dark(
-    color-mix(in srgb, var(--code-background) 35%, var(--diff-addition)),
-    color-mix(in srgb, var(--code-background) 60%, var(--diff-addition))
-  );
+  --diffs-bg-addition-number-override: var(--diffs-bg-addition-override);
   --diffs-bg-addition-emphasis-override: ${diffEmphasis("--diff-addition")};
 
   --diffs-bg-deletion-override: var(--diff-role-removed-surface, ${diffSurfaceFallback("--diff-deletion")});
-  --diffs-bg-deletion-number-override: light-dark(
-    color-mix(in srgb, var(--code-background) 35%, var(--diff-deletion)),
-    color-mix(in srgb, var(--code-background) 60%, var(--diff-deletion))
-  );
+  --diffs-bg-deletion-number-override: var(--diffs-bg-deletion-override);
   --diffs-bg-deletion-emphasis-override: ${diffEmphasis("--diff-deletion")};
 
   background-color: var(--diffs-bg) !important;
   color: var(--code-foreground) !important;
 }
 
-/* The library mixes a row's background override into the code background again (88%/80%).
-   Added and removed rows paint their override as is, so the theme's colour is what shows. */
+/* The library mixes a row's and a gutter cell's background override into the code background
+   again (88%/80%, 91%/85%). Changed rows and their gutter paint the override as is, so the
+   theme's colour is what shows and the number column matches its row. */
 :is([data-line-type="change-addition"], [data-line-type="change-deletion"]):is(
     [data-line],
-    [data-no-newline]
+    [data-no-newline],
+    [data-column-number],
+    [data-gutter-buffer]
   ) {
   --mix-light: 0%;
   --mix-dark: 0%;

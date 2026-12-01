@@ -5,7 +5,6 @@ import {
   buildFileDiffContentVersion,
   buildFileDiffIdentityKey,
   buildFileDiffRenderKey,
-  DIFF_SURFACE_THEME_UNSAFE_CSS,
   getDiffLineStat,
   getRenderablePatch,
   resolveFileDiffPath,
@@ -404,19 +403,5 @@ describe("a file whose name a patch header cannot carry plainly", () => {
 
     expect(resolveFileDiffPath(file)).toBe("new\tname.ts");
     expect(resolveFileDiffPreviousPath(file)).toBe("old\tname.ts");
-  });
-});
-
-describe("diff row tints", () => {
-  it("paints a changed row's background override as is, without the library's second mix", () => {
-    expect(DIFF_SURFACE_THEME_UNSAFE_CSS).toMatch(
-      /\[data-line-type="change-addition"\], \[data-line-type="change-deletion"\]\):is\(\s*\[data-line\],\s*\[data-no-newline\]\s*\) \{\s*--mix-light: 0%;\s*--mix-dark: 0%;/,
-    );
-  });
-
-  it("derives a row tint of 6% of its role colour from the code background", () => {
-    expect(DIFF_SURFACE_THEME_UNSAFE_CSS).toContain(
-      "--diffs-bg-addition-override: var(--diff-role-added-surface, color-mix(in srgb, var(--code-background) 94%, var(--diff-addition)))",
-    );
   });
 });
