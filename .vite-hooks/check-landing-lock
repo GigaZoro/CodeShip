@@ -1,0 +1,17 @@
+#!/bin/sh
+# The lock hooks' shared check, run when the git dir ($1) holds a landing's lock. The check itself is the copy the
+# lander writes beside that lock: the checkout's scripts may hold conflict markers while its rebase is stopped.
+git_dir=$1
+shift
+lock="$git_dir/t3-landing-active.json"
+# The lander's own git passes without Node, also when its lander is too old to leave the check below.
+if [ -n "$T3_LANDING_ACTIVE_TOKEN" ] && grep -qsF "\"token\": \"$T3_LANDING_ACTIVE_TOKEN\"" "$lock"; then
+  exit 0
+fi
+check="$git_dir/t3-landing-check.cjs"
+if [ ! -f "$check" ]; then
+  [ -f "$lock" ] || exit 0
+  echo "landing turn: refusing to modify worktree: $lock exists, but not the check its lander writes beside it ($check). If no landing is running in this worktree, delete $lock." >&2
+  exit 1
+fi
+exec node "$check" "$@"

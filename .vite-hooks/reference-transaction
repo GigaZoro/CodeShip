@@ -11,7 +11,4 @@ else
   git_dir=$(git rev-parse --git-dir 2>/dev/null) || exit 0
 fi
 [ -n "$git_dir" ] && [ -f "$git_dir/t3-landing-active.json" ] || exit 0
-hook_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-script="$hook_dir/../.github/scripts/landing-turn.cjs"
-[ -f "$script" ] || exit 0
-exec node "$script" check-worktree-lock --ref-transaction
+exec sh "$(dirname -- "$0")/check-landing-lock" "$git_dir" --ref-transaction
