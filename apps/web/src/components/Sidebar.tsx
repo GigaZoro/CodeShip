@@ -1944,13 +1944,12 @@ export default function Sidebar({
   // The open thread's row, or its nearest ancestor's while a collapsed row hides it.
   let activeRowKey = routeRowThreadKey;
   for (let index = 1; index < routePath.length && isTreeExpanded(routePath[index - 1]!); index++) {
+    const childKey = routePath[index]!;
     if (
-      !treeChildren
-        .get(routePath[index - 1]!)
-        ?.some((child) => threadShellKey(child) === routePath[index])
+      !treeChildren.get(routePath[index - 1]!)?.some((child) => threadShellKey(child) === childKey)
     )
       break;
-    activeRowKey = routePath[index]!;
+    activeRowKey = childKey;
   }
   const showProjectEnvironments = projectGroupsSpanEnvironments(projectGroups);
   const scratchMachineLabelFor = (
