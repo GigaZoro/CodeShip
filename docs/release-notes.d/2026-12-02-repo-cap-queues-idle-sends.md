@@ -1,0 +1,4 @@
+## 2026-12-02 — A send to an idle thread at the repository cap now waits instead of failing
+
+- When an agent or a linked machine sends a message or attachments to an idle implementation thread and its repository is at the concurrency limit, the send is no longer refused with `repo_capacity_full`. It is queued on the thread, held, and the result says `delivery: "queued"` with a `queuedReason`. The thread starts by itself, oldest send first, when a slot frees; the limit still never goes over. Later agent sends to that thread join the same line in order. Your own messages from the app still start at once and release what waits.
+- Maintainers: `RepoCapWakeQueue` admits the held sends through the same reservation a fresh wake takes. It rechecks every 30 seconds and when a run ends or a thread is archived, deleted or settled.

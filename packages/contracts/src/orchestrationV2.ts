@@ -1091,6 +1091,12 @@ export const OrchestrationV2Run = Schema.Struct({
   /** The sender asked for a separate turn; it is not an ordering barrier for a later auto send. */
   explicitQueue: Schema.optional(Schema.Literal(true)),
   steerWhenReadyRunId: Schema.optional(RunId),
+  /**
+   * Held by the repository concurrency cap, not a person: an agent woke an idle implementation
+   * thread while its repository was full. The repo-cap queue releases it, in order, when a slot
+   * frees; a person's message or Send now still starts it at once.
+   */
+  queueHeldByRepoCap: Schema.optional(Schema.Boolean),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -4284,6 +4290,12 @@ export const OrchestrationV2Command = Schema.Union([
     steerFollowUpOfRunId: Schema.optional(RunId),
     steerFollowUpAfterRunOrdinal: Schema.optional(NonNegativeInt),
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
+    /**
+     * An agent's send that woke an idle implementation thread at its repository's cap: the run is
+     * queued held instead of started, and starts when the repo-cap queue admits it. Ignored when
+     * the thread already has a run, whose slot the message then queues behind.
+     */
+    holdForRepoCap: Schema.optional(Schema.Boolean),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
     explicitQueue: Schema.optional(Schema.Literal(true)),
     delegatedCompletion: Schema.optional(
@@ -4887,6 +4899,13 @@ const OrchestrationV2InternalCommand = Schema.Union([
   /** Starts an automatic start that waits for memory; nothing when it no longer waits. */
   Schema.Struct({
     type: Schema.Literal("run.memory-admit"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+  }),
+  /** Releases a send held by the repository cap and starts it; nothing when it is no longer held. */
+  Schema.Struct({
+    type: Schema.Literal("run.repo-cap-admit"),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,

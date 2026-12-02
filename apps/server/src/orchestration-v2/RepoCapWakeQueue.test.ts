@@ -1,0 +1,951 @@
+import { assert, it } from "@effect/vitest";
+import { CommandId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as TestClock from "effect/testing/TestClock";
+
+import * as UpdateDrain from "../cloud/updateDrain.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as RepoCapWakeQueue from "./RepoCapWakeQueue.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+
+const instanceId = ProviderInstanceId.make("codex");
+const driver = ProviderDriverKind.make("codex");
+const modelSelection = { instanceId, model: "gpt-5.4" };
+const projectId = ProjectId.make("project:repo-cap-queue");
+const adapter = {
+  instanceId,
+  driver,
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+  openSession: () => Effect.die("No provider process needed for repo-cap queue tests"),
+} as ProviderAdapter.ProviderAdapterV2["Service"];
+
+const layerDatabase = SqlitePersistence.layerMemory;
+const layerReplay = ProviderReplayHarness.layerWithRegistry(
+  { name: "repo-cap-wake-queue" },
+  ProviderAdapterRegistry.layerFromAdapters([adapter]),
+  { databaseLayer: layerDatabase, runEffectWorker: false },
+);
+const layerTest = Layer.mergeAll(
+  layerDatabase,
+  ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+  layerReplay,
+).pipe(Layer.provideMerge(UpdateDrain.layer));
+
+const createIdleThread = Effect.fn("test.repoCapWakeQueue.createIdleThread")(function* (
+  name: string,
+  worktreePath: string | null = null,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const threadId = ThreadId.make(`thread:${name}`);
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    createdBy: "user",
+    creationSource: "web",
+    commandId: CommandId.make(`command:create:${name}`),
+    threadId,
+    projectId,
+    title: name,
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath,
+  });
+  return threadId;
+});
+
+/** An agent's send to an idle thread, as `t3_thread_send` makes it. */
+const agentSend = Effect.fn("test.repoCapWakeQueue.agentSend")(function* (
+  threadId: ThreadId,
+  name: string,
+  holdForRepoCap: boolean,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make(`command:msg:${name}`),
+    threadId,
+    messageId: MessageId.make(`message:${name}`),
+    text: `Handoff ${name}`,
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "agent",
+    creationSource: "mcp",
+    modelSelection,
+    ...(holdForRepoCap ? { holdForRepoCap: true } : {}),
+  });
+  const { runs } = yield* orchestrator.getThreadProjection(threadId);
+  return runs.filter((run) => run.userMessageId === MessageId.make(`message:${name}`));
+});
+
+const runsOf = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    return (yield* orchestrator.getThreadProjection(threadId)).runs;
+  });
+
+it.effect("an agent's send to an idle thread at the cap waits held instead of starting", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* createIdleThread("held-at-cap");
+
+    const [held] = yield* agentSend(threadId, "held-at-cap", true);
+    assert.equal(held?.status, "queued");
+    assert.equal(held?.queueHeld, true);
+    assert.equal(held?.queueHeldByRepoCap, true);
+
+    // Only the repo-cap queue starts it: a later completed run's release of unattended holds,
+    // which reads the thread's held runs, never sees it.
+    assert.deepEqual(yield* projections.getHeldQueuedRuns(threadId), []);
+    const line = yield* projections.getRepoCapHeldRuns();
+    assert.deepEqual(
+      line.map((run) => run.id),
+      [held?.id],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a send that is not held starts at once when no send waits in the line", () =>
+  Effect.gen(function* () {
+    const threadId = yield* createIdleThread("free-slot");
+    const [run] = yield* agentSend(threadId, "free-slot", false);
+    assert.notEqual(run?.status, "queued");
+    assert.notEqual(run?.queueHeld, true);
+    assert.equal(run?.queueHeldByRepoCap, undefined);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("only an agent's MCP send joins the line; a server message starts as it always did", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = yield* createIdleThread("server-message");
+    yield* agentSend(threadId, "server-message-held", true);
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("command:msg:server-message"),
+      threadId,
+      messageId: MessageId.make("message:server-message"),
+      text: "Compact now",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "server",
+      modelSelection,
+    });
+    const run = (yield* runsOf(threadId)).find(
+      (candidate) => candidate.userMessageId === MessageId.make("message:server-message"),
+    );
+    assert.equal(run?.queueHeldByRepoCap, undefined);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("Stop takes over a send waiting for a slot: the queue no longer starts it", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* createIdleThread("stopped");
+    const [held] = yield* agentSend(threadId, "stopped", true);
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("command:stop:stopped"),
+      threadId,
+    });
+    const run = (yield* runsOf(threadId)).find((candidate) => candidate.id === held?.id);
+    // Still queued and held, now by the person's Stop alone: only they release it.
+    assert.equal(run?.status, "queued");
+    assert.equal(run?.queueHeld, true);
+    assert.equal(run?.queueHeldByRepoCap, undefined);
+    assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a later agent send joins the line behind the held one instead of starting first", () =>
+  Effect.gen(function* () {
+    const threadId = yield* createIdleThread("joins-line");
+    const [first] = yield* agentSend(threadId, "joins-line-1", true);
+    // The slot has since freed, so the sender does not ask to hold; the older send still goes first.
+    const [second] = yield* agentSend(threadId, "joins-line-2", false);
+    assert.equal(first?.queueHeldByRepoCap, true);
+    assert.equal(second?.status, "queued");
+    assert.equal(second?.queueHeldByRepoCap, true);
+    assert.isTrue((second?.ordinal ?? 0) > (first?.ordinal ?? 0));
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("run.repo-cap-admit lifts the hold and starts the run; a second one is a no-op", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = yield* createIdleThread("admit");
+    const [held] = yield* agentSend(threadId, "admit", true);
+    const admit = (suffix: string) =>
+      orchestrator.dispatch({
+        type: "run.repo-cap-admit",
+        commandId: CommandId.make(`command:repo-cap-admit:${suffix}`),
+        threadId,
+        runId: held!.id,
+      });
+
+    yield* admit("1");
+    const started = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
+    assert.notEqual(started?.status, "queued");
+    assert.notEqual(started?.queueHeld, true);
+    assert.equal(started?.queueHeldByRepoCap, undefined);
+
+    const before = yield* runsOf(threadId);
+    yield* admit("2");
+    assert.deepEqual(yield* runsOf(threadId), before);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+/** An admission that has room for `slots.free` more starts, as a repository near its cap does. */
+const layerAdmission = (slots: { free: number }, attempts: Array<ThreadId | undefined>) =>
+  RepoConcurrencyAdmission.layerTest({
+    withReservation: (input, use) =>
+      Effect.gen(function* () {
+        attempts.push(input.wakeThreadId);
+        const decision = {
+          allowed: slots.free > 0,
+          activeCount: 4 - slots.free,
+          requestedCount: 1,
+          limit: 4,
+          repoKey: "github.com/gigazoro/codeship",
+          breakdown: [],
+        };
+        if (slots.free <= 0) return { admitted: false as const, decision };
+        slots.free -= 1;
+        return { admitted: true as const, decision, value: yield* use(decision) };
+      }),
+  });
+
+it.effect(
+  "the queue starts held sends oldest first, one per free slot, and none while full",
+  () => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const threadA = yield* createIdleThread("line-a");
+      const threadB = yield* createIdleThread("line-b");
+      const [runA] = yield* agentSend(threadA, "line-a", true);
+      const [runB] = yield* agentSend(threadB, "line-b", true);
+      const queue = yield* RepoCapWakeQueue.make;
+
+      // Full: the oldest is refused, and the newer one waits behind it without a try of its own.
+      yield* queue.queueChanged;
+      assert.deepEqual(attempts, [threadA]);
+      assert.equal((yield* runsOf(threadA))[0]?.status, "queued");
+      assert.equal((yield* runsOf(threadB))[0]?.status, "queued");
+      assert.isTrue(yield* queue.isWaiting);
+
+      // One slot frees: only the oldest starts; the cap is never exceeded.
+      slots.free = 1;
+      yield* queue.queueChanged;
+      assert.notEqual(
+        (yield* runsOf(threadA)).find((run) => run.id === runA?.id)?.status,
+        "queued",
+      );
+      assert.equal((yield* runsOf(threadB)).find((run) => run.id === runB?.id)?.status, "queued");
+      assert.equal(slots.free, 0);
+
+      // The next slot starts the next one, and the line is empty.
+      slots.free = 1;
+      yield* queue.queueChanged;
+      assert.notEqual(
+        (yield* runsOf(threadB)).find((run) => run.id === runB?.id)?.status,
+        "queued",
+      );
+      assert.isFalse(yield* queue.isWaiting);
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
+
+it.effect("without an admission service the queue starts every held send", () =>
+  Effect.gen(function* () {
+    const threadId = yield* createIdleThread("no-admission");
+    const [held] = yield* agentSend(threadId, "no-admission", true);
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+    assert.notEqual((yield* runsOf(threadId)).find((run) => run.id === held?.id)?.status, "queued");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a person's own send starts the held one: app messages are never held back", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = yield* createIdleThread("person-first");
+    const [held] = yield* agentSend(threadId, "person-first-agent", true);
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("command:msg:person-first-user"),
+      threadId,
+      messageId: MessageId.make("message:person-first-user"),
+      text: "Go ahead",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "user",
+      creationSource: "web",
+      modelSelection,
+    });
+    const run = (yield* runsOf(threadId)).find((candidate) => candidate.id === held?.id);
+    assert.equal(run?.queueHeldByRepoCap, undefined);
+    assert.notEqual(run?.queueHeld, true);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a provider failure takes over a waiting repo-cap send so the queue does not start it",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* createIdleThread("provider-fail", "/tmp/worktree-provider-fail");
+      const [held] = yield* agentSend(threadId, "provider-fail-r2", true);
+      assert.equal(held?.queueHeldByRepoCap, true);
+
+      // A server run starts on the thread while the agent handoff waits for a repo-cap slot.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:provider-fail-r1"),
+        threadId,
+        messageId: MessageId.make("message:provider-fail-r1"),
+        text: "Server run",
+        attachments: [],
+        dispatchMode: {
+          type: "defer_start",
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        },
+        createdBy: "agent",
+        creationSource: "server",
+        modelSelection,
+      });
+      const r1 = (yield* runsOf(threadId)).find(
+        (run) => run.userMessageId === MessageId.make("message:provider-fail-r1"),
+      )!;
+      assert.equal(
+        (yield* runsOf(threadId)).find((run) => run.id === held?.id)?.queueHeldByRepoCap,
+        true,
+      );
+
+      yield* orchestrator.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make("command:fail:provider-fail-r1"),
+        threadId,
+        runId: r1.id,
+        failure: {
+          class: "transport_error",
+          message: "Provider connection lost.",
+          code: null,
+          retryable: false,
+        },
+      });
+
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      const after = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
+      assert.equal(after?.status, "queued");
+      assert.equal(after?.queueHeld, true);
+      assert.equal(after?.queueHeldByRepoCap, undefined);
+      assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a failed worktree setup takes over a waiting repo-cap send even on a validation error",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      // worktreePath is null, so failing a worktree-preparation run leaves worktreeMissing = true.
+      const threadId = yield* createIdleThread("worktree-fail", null);
+      const [held] = yield* agentSend(threadId, "worktree-fail-r2", true);
+      assert.equal(held?.queueHeldByRepoCap, true);
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:worktree-fail-r1"),
+        threadId,
+        messageId: MessageId.make("message:worktree-fail-r1"),
+        text: "Server run",
+        attachments: [],
+        dispatchMode: {
+          type: "defer_start",
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        },
+        createdBy: "agent",
+        creationSource: "server",
+        modelSelection,
+      });
+      const r1 = (yield* runsOf(threadId)).find(
+        (run) => run.userMessageId === MessageId.make("message:worktree-fail-r1"),
+      )!;
+
+      yield* orchestrator.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make("command:fail:worktree-fail-r1"),
+        threadId,
+        runId: r1.id,
+        failure: {
+          class: "validation_error",
+          message: "Worktree base ref missing.",
+          code: null,
+          retryable: false,
+        },
+      });
+
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      const after = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
+      assert.equal(after?.status, "queued");
+      assert.equal(after?.queueHeld, true);
+      assert.equal(after?.queueHeldByRepoCap, undefined);
+      assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a newer held send on the same thread never jumps ahead of an older backed-off send",
+  () => {
+    const slots = { free: 10 };
+    const attempts: Array<ThreadId | undefined> = [];
+    const admittedRunIds: Array<string> = [];
+    let blockFirstRun = true;
+    return Effect.gen(function* () {
+      const baseOrchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = yield* createIdleThread("same-thread-fifo");
+      const [first] = yield* agentSend(threadId, "fifo-1", true);
+      const [second] = yield* agentSend(threadId, "fifo-2", true);
+      const queue = yield* RepoCapWakeQueue.make.pipe(
+        Effect.provideService(Orchestrator.OrchestratorV2, {
+          ...baseOrchestrator,
+          dispatch: (command) => {
+            if (command.type === "run.repo-cap-admit") {
+              admittedRunIds.push(command.runId);
+              if (blockFirstRun) {
+                blockFirstRun = false;
+                // Simulate a 0-event no-op admit (e.g. usage limit or mode ceiling) so R1 enters backoff.
+                return Effect.succeed({
+                  commandId: command.commandId,
+                  status: "accepted" as const,
+                  replayed: false,
+                  storedEvents: [],
+                });
+              }
+            }
+            return baseOrchestrator.dispatch(command);
+          },
+        }),
+      );
+
+      // Sweep 1: R1 fails to lift and enters backoff; R2 on the same thread must NOT be probed or admitted.
+      yield* queue.queueChanged;
+      assert.deepEqual(admittedRunIds, [first!.id]);
+      assert.deepEqual(attempts, [threadId]);
+
+      // Sweep 2 (R1 is still in backoff, and the block has since cleared): R2 must still wait behind R1.
+      yield* queue.queueChanged;
+      assert.deepEqual(admittedRunIds, [first!.id]);
+      assert.deepEqual(attempts, [threadId]);
+      assert.equal((yield* runsOf(threadId)).find((r) => r.id === first?.id)?.status, "queued");
+      assert.equal((yield* runsOf(threadId)).find((r) => r.id === second?.id)?.status, "queued");
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
+
+it.effect("replaying a 0-event run.repo-cap-admit receipt does not start a stopped run", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = yield* createIdleThread("replay-noop");
+    const [held] = yield* agentSend(threadId, "replay-noop", true);
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("command:stop:replay-noop"),
+      threadId,
+    });
+    const cmd = {
+      type: "run.repo-cap-admit" as const,
+      commandId: CommandId.make("command:repo-cap-admit:replay-noop-same-id"),
+      threadId,
+      runId: held!.id,
+    };
+    const firstResult = yield* orchestrator.dispatch(cmd);
+    assert.deepEqual(firstResult.storedEvents, []);
+    // Re-dispatching the exact same commandId replays the 0-event receipt.
+    const replayedResult = yield* orchestrator.dispatch(cmd);
+    assert.equal(replayedResult.replayed, true);
+    assert.deepEqual(replayedResult.storedEvents, []);
+    const run = (yield* runsOf(threadId)).find((candidate) => candidate.id === held?.id);
+    assert.equal(run?.status, "queued");
+    assert.equal(run?.queueHeld, true);
+    assert.equal(run?.queueHeldByRepoCap, undefined);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "the queue skips a thread that already has an active run and stops mid-sweep if UpdateDrain starts",
+  () => {
+    const slots = { free: 4 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const busyThread = yield* createIdleThread("busy-skip");
+      yield* agentSend(busyThread, "busy-held", true);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:busy-active"),
+        threadId: busyThread,
+        messageId: MessageId.make("message:busy-active"),
+        text: "Active server run",
+        attachments: [],
+        dispatchMode: {
+          type: "defer_start",
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        },
+        createdBy: "agent",
+        creationSource: "server",
+        modelSelection,
+      });
+
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      assert.deepEqual(attempts, []);
+      assert.isTrue(yield* queue.isWaiting);
+
+      // Now verify mid-loop UpdateDrain halts probing of later threads.
+      const threadA = yield* createIdleThread("drain-a");
+      const threadB = yield* createIdleThread("drain-b");
+      yield* agentSend(threadA, "drain-a", true);
+      yield* agentSend(threadB, "drain-b", true);
+      const drainAttempts: Array<ThreadId | undefined> = [];
+      const drainQueue = yield* RepoCapWakeQueue.make.pipe(
+        Effect.provideService(
+          RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+          RepoConcurrencyAdmission.RepoConcurrencyAdmission.of({
+            check: () => Effect.die("unused"),
+            withReservation: (input, use) =>
+              Effect.gen(function* () {
+                drainAttempts.push(input.wakeThreadId);
+                yield* SubscriptionRef.update(drain, (state) => ({
+                  ...state,
+                  holders: state.holders + 1,
+                }));
+                const decision = {
+                  allowed: true,
+                  activeCount: 1,
+                  requestedCount: 1,
+                  limit: 4,
+                  repoKey: "github.com/gigazoro/codeship",
+                  breakdown: [],
+                };
+                return { admitted: true as const, decision, value: yield* use(decision) };
+              }),
+          }),
+        ),
+      );
+      yield* drainQueue.queueChanged;
+      assert.deepEqual(drainAttempts, [threadA]);
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
+
+it.effect(
+  "a fresh repo-cap held send to an idle thread whose earlier run failed still starts when a slot frees",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = yield* createIdleThread("fresh-after-old-fail");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:old-fail-r1"),
+        threadId,
+        messageId: MessageId.make("message:old-fail-r1"),
+        text: "Earlier run",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "agent",
+        creationSource: "server",
+        modelSelection,
+      });
+      const r1 = (yield* runsOf(threadId))[0]!;
+      yield* orchestrator.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make("command:fail:old-fail-r1"),
+        threadId,
+        runId: r1.id,
+        failure: {
+          class: "transport_error",
+          message: "Earlier provider failure.",
+          code: null,
+          retryable: false,
+        },
+      });
+      // Advance the clock past the failure without waiting for handleRunUpdate first:
+      // a fresh post-failure send arriving before settlement must not be hijacked into a failure hold.
+      yield* TestClock.adjust("1 millis");
+      const [fresh] = yield* agentSend(threadId, "fresh-after-fail", true);
+      // Now let handleRunUpdate settle the earlier failure while the fresh send is already queued.
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      const beforeSweep = (yield* runsOf(threadId)).find((run) => run.id === fresh?.id);
+      assert.equal(beforeSweep?.queueHeldByRepoCap, true);
+
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      const after = (yield* runsOf(threadId)).find((run) => run.id === fresh?.id);
+      assert.equal(after?.queueHeldByRepoCap, undefined);
+      assert.equal(after?.queueHeld, false);
+      assert.notEqual(after?.status, "queued");
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a second failure after an in-place prepared-run.retry still takes over a repo-cap send even if admit beats settlement",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* createIdleThread("retry-second-fail", "/tmp/worktree-retry-fail");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:retry-r1"),
+        threadId,
+        messageId: MessageId.make("message:retry-r1"),
+        text: "Prepared run to retry",
+        attachments: [],
+        dispatchMode: {
+          type: "defer_start",
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        },
+        createdBy: "agent",
+        creationSource: "server",
+        modelSelection,
+      });
+      const r1 = (yield* runsOf(threadId))[0]!;
+
+      // Failure #1 settles while no repo-cap hold exists, populating lastSettledFailureRunByThread.
+      yield* orchestrator.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make("command:fail-1:retry-r1"),
+        threadId,
+        runId: r1.id,
+        failure: {
+          class: "transport_error",
+          message: "First failure.",
+          code: null,
+          retryable: true,
+        },
+      });
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+
+      // Queue a repo-cap held send while idle, then retry r1 in place (same run id) and fail it again.
+      yield* TestClock.adjust("1 seconds");
+      const [held] = yield* agentSend(threadId, "retry-held", true);
+      assert.equal(held?.queueHeldByRepoCap, true);
+
+      yield* orchestrator.dispatch({
+        type: "prepared-run.retry",
+        commandId: CommandId.make("command:retry:retry-r1"),
+        threadId,
+        runId: r1.id,
+      });
+      yield* TestClock.adjust("1 seconds");
+      yield* orchestrator.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make("command:fail-2:retry-r1"),
+        threadId,
+        runId: r1.id,
+        failure: {
+          class: "transport_error",
+          message: "Second failure after retry.",
+          code: null,
+          retryable: false,
+        },
+      });
+
+      // Dispatch run.repo-cap-admit immediately (beating handleRunUpdate) and replay the same receipt.
+      const admitCmd = {
+        type: "run.repo-cap-admit" as const,
+        commandId: CommandId.make("command:repo-cap-admit:retry-second-fail"),
+        threadId,
+        runId: held!.id,
+      };
+      yield* orchestrator.dispatch(admitCmd);
+      const replayed = yield* orchestrator.dispatch(admitCmd);
+      assert.equal(replayed.replayed, true);
+
+      const after = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
+      assert.equal(after?.status, "queued");
+      assert.equal(after?.queueHeld, true);
+      assert.equal(after?.queueHeldByRepoCap, undefined);
+      assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "settlement takes over a waiting repo-cap send on provider failure even before the queue sweeps",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* createIdleThread("settle-only-fail", "/tmp/worktree-settle-only");
+      const [held] = yield* agentSend(threadId, "settle-only-held", true);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:settle-only-r1"),
+        threadId,
+        messageId: MessageId.make("message:settle-only-r1"),
+        text: "Server run",
+        attachments: [],
+        dispatchMode: {
+          type: "defer_start",
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        },
+        createdBy: "agent",
+        creationSource: "server",
+        modelSelection,
+      });
+      const r1 = (yield* runsOf(threadId)).find(
+        (run) => run.userMessageId === MessageId.make("message:settle-only-r1"),
+      )!;
+      yield* orchestrator.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make("command:fail:settle-only-r1"),
+        threadId,
+        runId: r1.id,
+        failure: {
+          class: "transport_error",
+          message: "Provider connection lost.",
+          code: null,
+          retryable: false,
+        },
+      });
+      // Allow handleRunUpdate to settle without running RepoCapWakeQueue at all.
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+
+      const after = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
+      assert.equal(after?.status, "queued");
+      assert.equal(after?.queueHeld, true);
+      assert.equal(after?.queueHeldByRepoCap, undefined);
+      assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "getRepoCapHeldRuns breaks same-millisecond ties by numeric ordinal rather than lexicographic run_id",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* createIdleThread("numeric-ordinal-tiebreak");
+      for (let i = 1; i <= 10; i++) {
+        yield* agentSend(threadId, `tiebreak-${i}`, true);
+      }
+      const line = yield* projections.getRepoCapHeldRuns();
+      assert.deepEqual(
+        line.map((run) => run.ordinal),
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a fresh repo-cap send arriving immediately after a provider failure (before settlement) is not hijacked into a failure hold",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = yield* createIdleThread("fresh-race-before-settle");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:race-fail-r1"),
+        threadId,
+        messageId: MessageId.make("message:race-fail-r1"),
+        text: "Earlier run",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "agent",
+        creationSource: "server",
+        modelSelection,
+      });
+      const r1 = (yield* runsOf(threadId))[0]!;
+      yield* orchestrator.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make("command:fail:race-fail-r1"),
+        threadId,
+        runId: r1.id,
+        failure: {
+          class: "transport_error",
+          message: "Earlier provider failure.",
+          code: null,
+          retryable: false,
+        },
+      });
+      // Immediately send a fresh repo-cap message with NO yield so handleRunUpdate settles afterward.
+      const [fresh] = yield* agentSend(threadId, "fresh-before-settle", true);
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+
+      const beforeSweep = (yield* runsOf(threadId)).find((run) => run.id === fresh?.id);
+      assert.equal(beforeSweep?.queueHeldByRepoCap, true);
+
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      const after = (yield* runsOf(threadId)).find((run) => run.id === fresh?.id);
+      assert.equal(after?.queueHeldByRepoCap, undefined);
+      assert.equal(after?.queueHeld, false);
+      assert.notEqual(after?.status, "queued");
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a stale failure update arriving after prepared-run.retry does not poison a second failure takeover",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* createIdleThread("stale-retry-poison", "/tmp/worktree-stale-retry");
+      const [held] = yield* agentSend(threadId, "stale-retry-held", true);
+      assert.equal(held?.queueHeldByRepoCap, true);
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:stale-retry-r1"),
+        threadId,
+        messageId: MessageId.make("message:stale-retry-r1"),
+        text: "Prepared run to retry",
+        attachments: [],
+        dispatchMode: {
+          type: "defer_start",
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        },
+        createdBy: "agent",
+        creationSource: "server",
+        modelSelection,
+      });
+      const r1 = (yield* runsOf(threadId)).find(
+        (run) => run.userMessageId === MessageId.make("message:stale-retry-r1"),
+      )!;
+
+      // Fail #1 (validation_error) and retry immediately so stale fail-1 settles while r1 is preparing.
+      yield* orchestrator.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make("command:fail-1:stale-retry-r1"),
+        threadId,
+        runId: r1.id,
+        failure: {
+          class: "validation_error",
+          message: "Transient validation failure.",
+          code: null,
+          retryable: true,
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "prepared-run.retry",
+        commandId: CommandId.make("command:retry:stale-retry-r1"),
+        threadId,
+        runId: r1.id,
+      });
+      // Drain the stale fail-1 event while r1 is preparing.
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+
+      yield* TestClock.adjust("1 seconds");
+      yield* orchestrator.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make("command:fail-2:stale-retry-r1"),
+        threadId,
+        runId: r1.id,
+        failure: {
+          class: "transport_error",
+          message: "Second failure after stale fail-1.",
+          code: null,
+          retryable: false,
+        },
+      });
+
+      yield* orchestrator.dispatch({
+        type: "run.repo-cap-admit",
+        commandId: CommandId.make("command:repo-cap-admit:stale-retry-poison"),
+        threadId,
+        runId: held!.id,
+      });
+
+      const after = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
+      assert.equal(after?.status, "queued");
+      assert.equal(after?.queueHeld, true);
+      assert.equal(after?.queueHeldByRepoCap, undefined);
+      assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a stale worktree-missing failure update arriving mid-retry does not strip queueHeldByRepoCap",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = yield* createIdleThread("stale-retry-worktree", null);
+      const [held] = yield* agentSend(threadId, "stale-wt-held", true);
+      assert.equal(held?.queueHeldByRepoCap, true);
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:stale-wt-r1"),
+        threadId,
+        messageId: MessageId.make("message:stale-wt-r1"),
+        text: "Worktree setup run",
+        attachments: [],
+        dispatchMode: {
+          type: "defer_start",
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        },
+        createdBy: "agent",
+        creationSource: "server",
+        modelSelection,
+      });
+      const r1 = (yield* runsOf(threadId)).find(
+        (run) => run.userMessageId === MessageId.make("message:stale-wt-r1"),
+      )!;
+
+      // Fail without yielding, then retry immediately so handleRunUpdate(fail-1) runs while preparing.
+      yield* orchestrator.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make("command:fail-1:stale-wt-r1"),
+        threadId,
+        runId: r1.id,
+        failure: {
+          class: "transport_error",
+          message: "Worktree setup failed.",
+          code: null,
+          retryable: true,
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "prepared-run.retry",
+        commandId: CommandId.make("command:retry:stale-wt-r1"),
+        threadId,
+        runId: r1.id,
+      });
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+
+      const after = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
+      assert.equal(after?.status, "queued");
+      assert.equal(after?.queueHeld, true);
+      assert.equal(after?.queueHeldByRepoCap, true);
+    }).pipe(Effect.provide(layerTest)),
+);

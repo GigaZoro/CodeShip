@@ -1,7 +1,10 @@
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import { repositoryKeysOf } from "@t3tools/contracts/environment";
-import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
 import {
   OrchestratorMcpFailure,
   OrchestratorMcpImplementationSlotHolder,
@@ -198,10 +201,8 @@ function repoHoldersForKeys(
   return key === undefined ? [] : (holders?.[key] ?? []);
 }
 
-export function formatRepoConcurrencyFailure(
-  decision: RepoConcurrencyDecision,
-  request: "launch" | "wake" = "launch",
-): OrchestratorMcpFailure {
+/** The cap reached, with its counts, as the start of a refusal or of a queued send's reason. */
+function describeRepoConcurrencyFull(decision: RepoConcurrencyDecision): string {
   const details = decision.breakdown
     .filter((entry) => entry.count > 0)
     .map((entry) => `${entry.label}: ${entry.count}`)
@@ -210,6 +211,12 @@ export function formatRepoConcurrencyFailure(
   const where = details.length > 0 ? ` (${details})` : "";
   const requesting =
     decision.requestedCount > 1 ? ` while requesting ${decision.requestedCount} more` : "";
+  return `Repository concurrency limit reached for ${repoLabel}: ${decision.activeCount}/${decision.limit} active or landing implementation threads${where}${requesting}.`;
+}
+
+export function formatRepoConcurrencyFailure(
+  decision: RepoConcurrencyDecision,
+): OrchestratorMcpFailure {
   const holders = decision.breakdown.flatMap((entry) => {
     if (entry.count === 0) return [];
     const known = (entry.holders ?? []).map((holder) => {
@@ -243,15 +250,21 @@ export function formatRepoConcurrencyFailure(
   });
   const holderDetails = holders.length === 0 ? "" : `\nSlot holders:\n${holders.join("\n")}`;
   const next =
-    request === "wake"
-      ? "Free a slot before waking this idle thread."
-      : 'Free a slot before starting another implementation. Work that will not land takes no slot: pass a passive intent (research, review, plan, design or brainstorm). Pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.';
+    'Free a slot before starting another implementation. Work that will not land takes no slot: pass a passive intent (research, review, plan, design or brainstorm). Pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.';
   const release =
     "Wait for running work to finish, land idle work, or settle or archive an abandoned thread. Retry after a pending worktree check has finished.";
   return new OrchestratorMcpFailure({
     code: "repo_capacity_full",
-    message: `Repository concurrency limit reached for ${repoLabel}: ${decision.activeCount}/${decision.limit} active or landing implementation threads${where}${requesting}. ${next} ${release}${holderDetails}`,
+    message: `${describeRepoConcurrencyFull(decision)} ${next} ${release}${holderDetails}`,
   });
+}
+
+const REPO_CAP_QUEUED_ADVICE =
+  "The message is queued on the idle thread and starts by itself, in order, when a slot frees; do not resend or resume it.";
+
+/** Why a send to an idle implementation thread was queued instead of started. */
+export function formatRepoCapQueuedReason(decision: RepoConcurrencyDecision): string {
+  return `${describeRepoConcurrencyFull(decision)} ${REPO_CAP_QUEUED_ADVICE}`;
 }
 
 const fallbackOnNonInterrupt = <A, E, R>(
@@ -316,7 +329,6 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
   readonly admission: Option.Option<RepoConcurrencyAdmission["Service"]>;
   readonly projectId: ProjectId;
   readonly requestedCount?: number;
-  readonly wakeThreadId?: ThreadId;
   readonly delegatingThreadId?: ThreadId;
   readonly use: (decision: RepoConcurrencyDecision | undefined) => Effect.Effect<A, E, R>;
 }): Effect.Effect<A, E | OrchestratorMcpFailure, R> => {
@@ -326,7 +338,6 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
       {
         projectId: input.projectId,
         ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
-        ...(input.wakeThreadId === undefined ? {} : { wakeThreadId: input.wakeThreadId }),
         ...(input.delegatingThreadId === undefined
           ? {}
           : { delegatingThreadId: input.delegatingThreadId }),
@@ -337,15 +348,67 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
       Effect.flatMap((result) =>
         result.admitted
           ? Effect.succeed(result.value)
-          : Effect.fail(
-              formatRepoConcurrencyFailure(
-                result.decision,
-                input.wakeThreadId === undefined ? "launch" : "wake",
-              ),
+          : Effect.fail(formatRepoConcurrencyFailure(result.decision)),
+      ),
+    );
+};
+
+/** What a wake of an idle implementation thread did: started in a free slot, or held behind the cap. */
+export type RepoWakeOutcome<A> =
+  | { readonly queued: false; readonly value: A }
+  | { readonly queued: true; readonly value: A; readonly reason: string };
+
+/**
+ * Runs `use(false)` in a repository slot for waking `wakeThreadId`. At a full cap it runs
+ * `use(true)` instead, which must leave the work held (a run with `holdForRepoCap`) for the
+ * repo-cap queue to start when a slot frees. A send that wakes an idle thread is never refused:
+ * its sender, often the only thread that hands work to a landing chat, would drop the handoff.
+ */
+export const withRepoSlotOrHold = <A, E, R>(input: {
+  readonly admission: Option.Option<RepoConcurrencyAdmission["Service"]>;
+  /** Whether this send wakes an idle implementation thread; any other send just runs. */
+  readonly wakesIdleThread: boolean;
+  readonly projectId: ProjectId;
+  readonly wakeThreadId: ThreadId;
+  readonly use: (hold: boolean) => Effect.Effect<A, E, R>;
+}): Effect.Effect<RepoWakeOutcome<A>, E, R> => {
+  const start = input
+    .use(false)
+    .pipe(Effect.map((value): RepoWakeOutcome<A> => ({ queued: false, value })));
+  if (!input.wakesIdleThread || Option.isNone(input.admission)) return start;
+  return input.admission.value
+    .withReservation({ projectId: input.projectId, wakeThreadId: input.wakeThreadId }, () =>
+      input.use(false),
+    )
+    .pipe(
+      Effect.flatMap((result) =>
+        result.admitted
+          ? Effect.succeed<RepoWakeOutcome<A>>({ queued: false, value: result.value })
+          : input.use(true).pipe(
+              Effect.map((value): RepoWakeOutcome<A> => ({
+                queued: true,
+                value,
+                reason: formatRepoCapQueuedReason(result.decision),
+              })),
             ),
       ),
     );
 };
+
+/**
+ * The reason a send waits for a repository slot, read from the run itself: a send that found a
+ * free slot still joins the line when an older send waits in it, and a retried send finds its
+ * first attempt's run.
+ */
+export const repoCapQueuedReason = (
+  run: Pick<OrchestrationV2Run, "queueHeldByRepoCap">,
+  sent: RepoWakeOutcome<unknown>,
+): string | undefined =>
+  run.queueHeldByRepoCap !== true
+    ? undefined
+    : sent.queued
+      ? sent.reason
+      : `Older messages wait for a repository slot on this thread. ${REPO_CAP_QUEUED_ADVICE}`;
 
 const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   options: RepoConcurrencyAdmissionOptions = {},

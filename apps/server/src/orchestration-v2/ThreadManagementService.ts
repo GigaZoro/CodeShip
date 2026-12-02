@@ -211,6 +211,8 @@ export interface ThreadManagementSendInput {
   readonly freshContext?: boolean;
   /** Ask the run for a result as data matching this JSON Schema; it is queued, never steered. */
   readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
+  /** Queue the message held when the thread is idle: its repository is full (see `holdForRepoCap`). */
+  readonly holdForRepoCap?: boolean;
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }
@@ -1786,6 +1788,7 @@ const make = Effect.gen(function* () {
           ...(input.freshContext ? { freshContext: true } : {}),
           ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
           ...(mode === "queue" ? { explicitQueue: true as const } : {}),
+          ...(input.holdForRepoCap === true ? { holdForRepoCap: true } : {}),
           dispatchMode,
           ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
           createdBy: input.createdBy,

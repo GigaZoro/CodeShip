@@ -482,6 +482,21 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     writesThread((input) =>
       Effect.gen(function* () {
         if (input.action === "resume") {
+          // Starting a message that waits for a repository slot by hand would exceed the cap; the
+          // repo-cap queue starts it when a slot frees.
+          const { projection } = yield* readThread(input.threadId, ["runs", "messages"]);
+          const waitingForSlot = queuedRunsInDeliveryOrder(projection).filter(
+            (run) => run.queueHeldByRepoCap === true,
+          );
+          if (waitingForSlot.length > 0) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                waitingForSlot.length === 1
+                  ? "A queued message waits for a repository slot and starts by itself when one frees. Resuming starts every queued message of the thread, so resume after it has started."
+                  : `${waitingForSlot.length} queued messages wait for a repository slot and start by themselves when one frees. Resuming starts every queued message of the thread, so resume after they have started.`,
+            });
+          }
           return yield* dispatch(input.threadId, (common) =>
             input.queuedRunId === undefined
               ? { ...common, type: "queue.resume" }

@@ -1,0 +1,249 @@
+import {
+  CommandId,
+  type ProjectId,
+  type RunId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import * as UpdateDrain from "../cloud/updateDrain.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import * as DueHint from "../scheduling/DueHint.ts";
+import * as Scheduler from "../scheduling/Scheduler.ts";
+import { forkParked } from "../serverActivation.ts";
+import * as EventSink from "./EventSink.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import { isActiveRun } from "./ThreadManagementService.ts";
+
+/**
+ * How long a full repository waits before the queue looks again. A slot frees when a thread's turn
+ * ends, lands or is settled, which the events below wake on, but a thread can also leave the count
+ * without an event of its own (its worktree merged elsewhere), so the queue never trusts events
+ * alone.
+ */
+const REPO_CAP_RECHECK_MS = 30_000;
+
+/**
+ * How long a send waits before another try after its thread could not start it (a usage limit, a
+ * mode above this server's ceiling). Each try is a command with a receipt, and those states end in
+ * minutes or hours, so the 30 s recheck would only fill the receipts.
+ */
+const REPO_CAP_BLOCKED_RETRY_MS = 5 * 60_000;
+
+// A run waiting on a person still holds its slot, so only leaving these statuses frees one.
+const unfinishedStatuses: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
+  "queued",
+  "preparing",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+const isHeldByRepoCap = (run: OrchestrationV2Run) => run.queueHeldByRepoCap === true;
+
+// A change to the held line, or one that can free a slot while the line is waiting.
+const affectsQueue = (event: OrchestrationV2DomainEvent, waiting: boolean) => {
+  if (event.type === "run.created" || event.type === "run.updated") {
+    return (
+      isHeldByRepoCap(event.payload) || (waiting && !unfinishedStatuses.has(event.payload.status))
+    );
+  }
+  return (
+    waiting &&
+    (event.type === "thread.archived" ||
+      event.type === "thread.deleted" ||
+      event.type === "thread.settled")
+  );
+};
+
+/**
+ * Starts the messages agents sent to idle implementation threads while their repository was at
+ * its cap. Each waits, held, on its thread; this queue admits them oldest first, each through the
+ * same reservation a fresh wake takes, so the cap is never exceeded.
+ */
+export const make = Effect.gen(function* () {
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  // Optional like every other caller: without it nothing counts threads, so nothing is capped.
+  const admission = yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission);
+  const due = DueHint.make();
+  const permit = yield* Semaphore.make(1);
+  // Whether the last sweep left sends waiting: only then does a slot freeing matter to wake for.
+  let waiting = false;
+  let attempts = 0;
+  const blockedUntilMs = new Map<RunId, number>();
+
+  const threadRuns = (threadId: ThreadId) =>
+    projections.getThreadRecords(threadId, ["runs"]).pipe(
+      Effect.map(({ runs }) => runs),
+      NodeSqliteClient.inBackground,
+    );
+
+  /**
+   * Whether the run left the line. A run the thread cannot start yet (a usage limit, a mode above
+   * this server's ceiling) stays held, and the next sweep looks again.
+   */
+  const admit = Effect.fn("RepoCapWakeQueue.admit")(function* (
+    run: OrchestrationV2Run,
+    nowMs: number,
+  ) {
+    return yield* Effect.gen(function* () {
+      yield* orchestrator.dispatch({
+        type: "run.repo-cap-admit",
+        commandId: CommandId.make(`command:repo-cap-admit:${run.id}:${nowMs}:${++attempts}`),
+        threadId: run.threadId,
+        runId: run.id,
+      });
+      const lifted = !(yield* threadRuns(run.threadId)).some(
+        (candidate) => candidate.id === run.id && candidate.queueHeldByRepoCap === true,
+      );
+      if (lifted) blockedUntilMs.delete(run.id);
+      else blockedUntilMs.set(run.id, nowMs + REPO_CAP_BLOCKED_RETRY_MS);
+      return lifted;
+    }).pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterruptsOnly(cause),
+        (cause) =>
+          Effect.logError("orchestration-v2.repo-cap-queue.dispatch-failed", {
+            threadId: run.threadId,
+            runId: run.id,
+            cause,
+          }).pipe(Effect.as(false)),
+      ),
+    );
+  });
+
+  const projectOf = (threadId: ThreadId) =>
+    projections.getThread(threadId).pipe(
+      Effect.map((thread) => (thread === null ? null : thread.projectId)),
+      NodeSqliteClient.inBackground,
+    );
+
+  const sweepDue = Effect.fn("RepoCapWakeQueue.sweep")(function* () {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    if (yield* due.isIdle(nowMs)) return;
+    const readVersion = yield* due.version;
+    const held = yield* projections.getRepoCapHeldRuns().pipe(NodeSqliteClient.inBackground);
+    if (held.length === 0) {
+      blockedUntilMs.clear();
+    } else {
+      const heldIds = new Set(held.map((run) => run.id));
+      for (const runId of blockedUntilMs.keys()) {
+        if (!heldIds.has(runId)) blockedUntilMs.delete(runId);
+      }
+    }
+    waiting = held.length > 0;
+    // A held send is a start like any other: a draining server starts none, and its end wakes us.
+    if (held.length === 0 || (yield* UpdateDrain.isDraining())) {
+      yield* due.record(readVersion, Infinity, nowMs);
+      return;
+    }
+    // Once a repository refuses its oldest send, later ones for it wait behind that one.
+    const refused = new Set<ProjectId>();
+    // Once a thread's oldest held send is seen in this sweep, later sends on it wait behind it.
+    const seenThreads = new Set<ThreadId>();
+    let stillWaiting = false;
+    for (const run of held) {
+      // A drain that began mid-sweep starts nothing; its end wakes the queue.
+      if (yield* UpdateDrain.isDraining()) {
+        stillWaiting = true;
+        break;
+      }
+      const projectId = yield* projectOf(run.threadId);
+      if (projectId === null) continue;
+      if (refused.has(projectId) || seenThreads.has(run.threadId)) {
+        stillWaiting = true;
+        continue;
+      }
+      seenThreads.add(run.threadId);
+      if ((blockedUntilMs.get(run.id) ?? 0) > nowMs) {
+        stillWaiting = true;
+        continue;
+      }
+      // A thread that is busy again takes nothing new; its run ending wakes the queue.
+      if ((yield* threadRuns(run.threadId)).some(isActiveRun)) {
+        stillWaiting = true;
+        continue;
+      }
+      if (Option.isNone(admission)) {
+        if (!(yield* admit(run, nowMs))) stillWaiting = true;
+        continue;
+      }
+      const result = yield* admission.value.withReservation(
+        { projectId, wakeThreadId: run.threadId },
+        () => admit(run, nowMs),
+      );
+      if (!result.admitted) {
+        refused.add(projectId);
+        stillWaiting = true;
+      } else if (!result.value) {
+        stillWaiting = true;
+      }
+    }
+    waiting = stillWaiting;
+    yield* due.record(readVersion, stillWaiting ? nowMs + REPO_CAP_RECHECK_MS : Infinity, nowMs);
+  });
+  // A change during an older read must get its own sweep, even before the next scheduler tick.
+  const sweep = permit.withPermit(sweepDue());
+  return {
+    /** Sweeps when the last sweep left something to recheck by now. */
+    sweep,
+    /** Sweeps at once, for a change to the line or to what frees a slot. */
+    queueChanged: due.invalidate.pipe(Effect.andThen(sweep)),
+    /** Whether the line has sends waiting, as the last sweep saw it. */
+    isWaiting: Effect.sync(() => waiting),
+  };
+});
+
+export const layer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const queue = yield* make;
+    const scheduler = yield* Scheduler.Scheduler;
+    const sink = yield* EventSink.EventSinkV2;
+    // The first sweep can finish before the subscription opens. Replay changes from before that read.
+    const afterSequence = yield* sink.latestSequence().pipe(Effect.orDie);
+    yield* scheduler.register("repo-cap-wake", queue.sweep);
+    // A sweep reads the whole line. One pending wake covers every change since its last read.
+    const wakes = yield* Queue.dropping<void>(1);
+    const sweepOnWake = queue.queueChanged.pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterruptsOnly(cause),
+        (cause) => Effect.logWarning("orchestration-v2.repo-cap-queue.sweep-failed", { cause }),
+      ),
+    );
+    yield* forkParked(Queue.take(wakes).pipe(Effect.andThen(sweepOnWake), Effect.forever));
+    yield* forkParked(
+      UpdateDrain.watchDraining.pipe(
+        Stream.zipWithPrevious,
+        Stream.filter(
+          ([previous, current]) => Option.isSome(previous) && previous.value && !current,
+        ),
+        Stream.runForEach(() => Queue.offer(wakes, undefined)),
+      ),
+    );
+    yield* forkParked(
+      sink.stream({ afterSequence }).pipe(
+        Stream.runForEachArray((events) =>
+          Effect.gen(function* () {
+            const lineWaiting = yield* queue.isWaiting;
+            if (events.some(({ event }) => affectsQueue(event, lineWaiting))) {
+              yield* Queue.offer(wakes, undefined);
+            }
+          }),
+        ),
+      ),
+    );
+  }),
+);

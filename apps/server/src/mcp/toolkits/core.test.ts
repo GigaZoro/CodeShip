@@ -510,6 +510,66 @@ it.effect("a pending question read keeps option previews", () => {
   );
 });
 
+it.effect("t3_queue refuses to resume a message waiting for a repository slot", () => {
+  const heldThreadId = ThreadId.make("repo-cap-queue-thread");
+  const shell = McpToolAccessTestkit.liveThreadShell(heldThreadId, { activeRunId: null });
+  const waitingRunId = RunId.make("waiting-run");
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const queue = (args: Record<string, unknown>) =>
+      server
+        .callTool({ name: "t3_queue", arguments: { threadId: heldThreadId, ...args } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    for (const args of [{ action: "resume" }, { action: "resume", queuedRunId: waitingRunId }]) {
+      expect(declaredFailure(yield* queue(args))).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("starts by itself"),
+      });
+    }
+    expect(dispatched).toEqual([]);
+  }).pipe(
+    Effect.provide(
+      layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            ...McpToolAccessTestkit.threadRecordsFromShell((id) =>
+              Effect.succeed(
+                id === heldThreadId ? shell : McpToolAccessTestkit.liveThreadShell(id),
+              ),
+            ),
+            getProjectThreadRecords: () =>
+              Effect.succeed({
+                ...McpToolAccessTestkit.idleThreadProjection(shell),
+                runs: [
+                  {
+                    id: waitingRunId,
+                    ordinal: 2,
+                    status: "queued",
+                    queueHeld: true,
+                    queueHeldByRepoCap: true,
+                    userMessageId: "waiting-message",
+                  } as never,
+                ],
+                messages: [{ id: "waiting-message", text: "Handoff." } as never],
+              }),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command);
+                return { sequence: 3, storedEvents: [] };
+              }),
+          }),
+        ),
+      ),
+    ),
+  );
+});
+
 it("bounds public command rejections and redacts internal dispatch causes", () => {
   const command = { commandId: CommandId.make("mcp-core-command"), commandType: "thread.settle" };
   expect(
@@ -1119,6 +1179,84 @@ it.effect("sending attachments copies one from the caller's thread into the targ
                 return {
                   message: { attachments: input.attachments },
                   run: { id: RunId.make("run:sent"), status: "queued" },
+                  delivery: "started",
+                } as never;
+              }),
+          }),
+        ),
+        Layer.provideMerge(DocumentText.layer),
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-forward-" })),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  );
+});
+
+it.effect("sending attachments to an idle thread at the repository cap queues them held", () => {
+  const target = ThreadId.make("thread-target");
+  const owned = ChatImageAttachment.make({
+    type: "image",
+    id: "thread-target-00000000-0000-4000-8000-000000000004",
+    name: "owned.png",
+    mimeType: "image/png",
+    sizeBytes: 5,
+  });
+  const sent: Array<ThreadManagement.ThreadManagementSendInput> = [];
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const result = yield* server
+      .callTool({
+        name: "t3_thread_send_attachments",
+        arguments: { threadId: target, attachments: [{ id: owned.id }] },
+      })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+    // A full repository no longer refuses the handoff: it waits on the thread and says why.
+    expect(result.isError).toBe(false);
+    expect(result.structuredContent).toMatchObject({ delivery: "queued" });
+    expect((result.structuredContent as { readonly queuedReason?: string }).queuedReason).toContain(
+      "starts by itself",
+    );
+    expect(sent.map((input) => input.holdForRepoCap)).toEqual([true]);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerAttachmentToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
+        Layer.provide(
+          RepoConcurrencyAdmission.layerTest(() =>
+            Effect.succeed({
+              allowed: false,
+              activeCount: 4,
+              requestedCount: 1,
+              limit: 4,
+              repoKey: null,
+              breakdown: [],
+            }),
+          ),
+        ),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+            getThreadRecords: () => Effect.succeed({ messages: [] } as never),
+            getProjectThreadRecords: () =>
+              Effect.succeed({
+                thread: { ...McpToolAccessTestkit.liveThreadShell(target), archivedAt: null },
+                messages: [{ attachments: [owned] }],
+              } as never),
+            sendToThread: (input) =>
+              Effect.sync(() => {
+                sent.push(input);
+                return {
+                  message: { attachments: input.attachments },
+                  run: {
+                    id: RunId.make("run:sent"),
+                    status: "queued",
+                    ...(input.holdForRepoCap === true ? { queueHeldByRepoCap: true } : {}),
+                  },
+                  delivery: input.holdForRepoCap === true ? "queued" : "started",
                 } as never;
               }),
           }),
@@ -1194,6 +1332,7 @@ it.effect("attachments a client outside any thread sends serve a demand", () => 
                 return {
                   message: { attachments: input.attachments },
                   run: { id: RunId.make("run:sent"), status: "queued" },
+                  delivery: "started",
                 } as never;
               }),
           }),

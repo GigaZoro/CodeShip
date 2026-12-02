@@ -252,6 +252,147 @@ describe("RepoConcurrencyAdmission helpers", () => {
     assert.include(failure.message, "while requesting 2 more");
     assert.include(failure.message, 'capExemption: "broken_main" or "incident"');
   });
+
+  it("describes the cap in a queued reason without refusing or telling the sender to resend", () => {
+    const reason = RepoConcurrencyAdmission.formatRepoCapQueuedReason({
+      allowed: false,
+      activeCount: 4,
+      requestedCount: 1,
+      limit: 4,
+      repoKey: "github.com/pingdotgg/t3code",
+      breakdown: [{ environmentId: LOCAL_ENV_ID, label: "local", count: 4 }],
+    });
+    assert.include(reason, "github.com/pingdotgg/t3code");
+    assert.include(reason, "4/4");
+    assert.include(reason, "do not resend");
+    assert.notInclude(reason, "Wait for an active");
+  });
+});
+
+describe("repoCapQueuedReason", () => {
+  const held = { queueHeldByRepoCap: true as const };
+  const decision = {
+    allowed: false,
+    activeCount: 4,
+    requestedCount: 1,
+    limit: 4,
+    repoKey: "github.com/gigazoro/codeship",
+    breakdown: [],
+  };
+
+  it("gives a send held at the cap the cap's reason", () => {
+    const reason = RepoConcurrencyAdmission.formatRepoCapQueuedReason(decision);
+    assert.equal(
+      RepoConcurrencyAdmission.repoCapQueuedReason(held, { queued: true, value: 1, reason }),
+      reason,
+    );
+  });
+
+  it("explains a send that joined the line, or was retried, from its run alone", () => {
+    const reason = RepoConcurrencyAdmission.repoCapQueuedReason(held, { queued: false, value: 1 });
+    assert.include(reason, "do not resend or resume it");
+  });
+
+  it("says nothing for a send that is not waiting for a slot", () => {
+    assert.isUndefined(
+      RepoConcurrencyAdmission.repoCapQueuedReason({}, { queued: false, value: 1 }),
+    );
+  });
+
+  it("says nothing when a race steered or started the run despite a full probe", () => {
+    const reason = RepoConcurrencyAdmission.formatRepoCapQueuedReason(decision);
+    assert.isUndefined(
+      RepoConcurrencyAdmission.repoCapQueuedReason({}, { queued: true, value: 1, reason }),
+    );
+  });
+});
+
+describe("withRepoSlotOrHold", () => {
+  const full: RepoConcurrencyAdmission.RepoConcurrencyDecision = {
+    allowed: false,
+    activeCount: 4,
+    requestedCount: 1,
+    limit: 4,
+    repoKey: "github.com/pingdotgg/t3code",
+    breakdown: [{ environmentId: LOCAL_ENV_ID, label: "local", count: 4 }],
+  };
+  const projectId = ProjectId.make("project:cap");
+  const threadId = ThreadId.make("thread:idle");
+  const run = (
+    admission: Option.Option<RepoConcurrencyAdmission.RepoConcurrencyAdmission["Service"]>,
+    wakesIdleThread = true,
+  ) => {
+    const uses: Array<boolean> = [];
+    return {
+      uses,
+      outcome: RepoConcurrencyAdmission.withRepoSlotOrHold({
+        admission,
+        wakesIdleThread,
+        projectId,
+        wakeThreadId: threadId,
+        use: (hold) => Effect.sync(() => (uses.push(hold), hold ? "held" : "started")),
+      }),
+    };
+  };
+
+  it.effect("holds the send at a full cap instead of failing, and says why", () =>
+    Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const { uses, outcome } = run(Option.some(admission));
+      const result = yield* outcome;
+      assert.deepEqual(uses, [true]);
+      assert.equal(result.value, "held");
+      assert.isTrue(result.queued);
+      if (!result.queued) return;
+      assert.include(result.reason, "4/4 active or landing implementation threads");
+      assert.include(result.reason, "starts by itself");
+      assert.notInclude(result.reason, "repo_capacity_full");
+    }).pipe(Effect.provide(RepoConcurrencyAdmission.layerTest(() => Effect.succeed(full)))),
+  );
+
+  it.effect("starts the send in a free slot, checking for the woken thread", () => {
+    const checks: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
+    return Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const { uses, outcome } = run(Option.some(admission));
+      const result = yield* outcome;
+      assert.deepEqual(uses, [false]);
+      assert.deepEqual(result, { queued: false, value: "started" });
+      assert.deepEqual(checks, [{ projectId, wakeThreadId: threadId }]);
+    }).pipe(
+      Effect.provide(
+        RepoConcurrencyAdmission.layerTest((input) =>
+          Effect.sync(() => {
+            checks.push(input);
+            return { ...full, allowed: true, activeCount: 1 };
+          }),
+        ),
+      ),
+    );
+  });
+
+  it.effect("runs a send that wakes no idle thread without asking the cap", () =>
+    Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const { uses, outcome } = run(Option.some(admission), false);
+      assert.deepEqual(yield* outcome, { queued: false, value: "started" });
+      assert.deepEqual(uses, [false]);
+    }).pipe(
+      Effect.provide(
+        RepoConcurrencyAdmission.layerTest(() =>
+          Effect.die("a send that wakes nothing must not be checked against the cap"),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("starts the send when no admission service is present", () =>
+    Effect.gen(function* () {
+      const { uses, outcome } = run(Option.none());
+      assert.deepEqual(yield* outcome, { queued: false, value: "started" });
+      assert.deepEqual(uses, [false]);
+    }),
+  );
 });
 
 describe("wakesIdleImplementationThread", () => {

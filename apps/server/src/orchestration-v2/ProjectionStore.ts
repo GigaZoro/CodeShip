@@ -1210,9 +1210,18 @@ export interface ProjectionStoreV2Shape {
   readonly canStartQueuedRun: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  /** The thread's held queued runs a later completed run may release; not the repo-cap queue's. */
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
+  /**
+   * The runs held for the repository cap, across threads, oldest request first, so the repo-cap
+   * queue starts them in the order they were sent.
+   */
+  readonly getRepoCapHeldRuns: () => Effect.Effect<
+    ReadonlyArray<OrchestrationV2Run>,
+    ProjectionStoreV2Error
+  >;
   /** The turns running or waiting on the user on these accounts, in chats not deleted. */
   readonly getRunsUnderwayOn: (
     instanceIds: ReadonlyArray<ProviderInstanceId>,
@@ -2017,6 +2026,8 @@ function booleanInt(value: boolean): 0 | 1 {
 const MEMORY_ADMISSION_QUEUE_LIMIT = 200;
 // More turns than a machine runs at once.
 const RUNS_UNDERWAY_LIMIT = 200;
+/** Sends waiting on the repository cap, across threads; far beyond any real backlog. */
+const REPO_CAP_HELD_RUNS_LIMIT = 500;
 
 const decodeRows =
   <A, E>(decode: (json: string) => Effect.Effect<A, E>, threadId: ThreadId) =>
@@ -8229,11 +8240,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         SELECT payload_json FROM orchestration_v2_projection_runs
         WHERE thread_id = ${threadId} AND status = 'queued'
           AND json_extract(payload_json, '$.queueHeld') IS 1
+          AND json_extract(payload_json, '$.queueHeldByRepoCap') IS NOT 1
         ORDER BY ordinal ASC
       `.pipe(
         Effect.flatMap(decodeRows(decodeRunPayload, threadId)),
         Effect.mapError(controlReadError(threadId)),
       );
+
+    const getRepoCapHeldRuns = Effect.fn("ProjectionStore.getRepoCapHeldRuns")(
+      function* () {
+        // The first status term is the recovery index's own condition (see getMemoryAdmissionQueue).
+        const rows = yield* sql<PayloadRow>`
+          SELECT run.payload_json FROM orchestration_v2_projection_runs AS run
+          JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
+          WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+            AND run.status = 'queued'
+            AND json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
+            AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
+          ORDER BY run.requested_at, run.ordinal, run.run_id
+          LIMIT ${REPO_CAP_HELD_RUNS_LIMIT}
+        `;
+        return yield* Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json));
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
 
     const getRunsUnderwayOn = Effect.fn("ProjectionStore.getRunsUnderwayOn")(
       function* (instanceIds: ReadonlyArray<ProviderInstanceId>) {
@@ -12185,6 +12215,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThreadOrigin: readOnReader(getThreadOrigin),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
+      getRepoCapHeldRuns: readOnReader(getRepoCapHeldRuns),
       getMemoryAdmissionQueue: readOnReader(getMemoryAdmissionQueue),
       getRunsUnderwayOn: readOnReader(getRunsUnderwayOn),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),

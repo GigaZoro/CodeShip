@@ -6499,50 +6499,55 @@ const make = Effect.gen(function* () {
           mode,
         }) &&
         !(yield* threadManagement.hasReceipt(commandId));
-      const send = threadManagement
-        .sendToThread({
-          projectId: target.thread.projectId,
-          commandId,
-          threadId: input.threadId,
-          ...(parent === undefined
-            ? { demandId: demandWithoutCaller(scope, "thread-send", input.threadId, messageId) }
-            : { senderThreadId: parent.thread.id }),
-          // A linked environment's agent has no thread here; the link names it.
-          ...(parent === undefined && scope.client?.senderThread !== undefined
-            ? { linkedSender: scope.client.senderThread }
-            : {}),
-          messageId,
-          text: input.message,
-          attachments: [],
-          mode,
-          ...(input.continuationOfRunId === undefined
-            ? {}
-            : { manualContinuationOfRunId: input.continuationOfRunId }),
-          ...(input.freshContext ? { freshContext: true } : {}),
-          ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
-          createdBy: "agent",
-          creationSource: "mcp",
-        })
-        .pipe(
-          Effect.mapError((error) =>
-            isThreadManagementError(error)
-              ? threadManagementFailure(error)
-              : error._tag === "OrchestratorAutoRouteUnavailableError"
-                ? failure("auto_mode_unavailable", error.detail)
-                : failure(
-                    "orchestration_error",
-                    `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                  ),
-          ),
-        );
-      const result = wakesIdleImplementationThread
-        ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-            admission: repoConcurrencyAdmission,
+      const send = (holdForRepoCap: boolean) =>
+        threadManagement
+          .sendToThread({
             projectId: target.thread.projectId,
-            wakeThreadId: target.thread.id,
-            use: () => send,
+            commandId,
+            threadId: input.threadId,
+            ...(parent === undefined
+              ? { demandId: demandWithoutCaller(scope, "thread-send", input.threadId, messageId) }
+              : { senderThreadId: parent.thread.id }),
+            // A linked environment's agent has no thread here; the link names it.
+            ...(parent === undefined && scope.client?.senderThread !== undefined
+              ? { linkedSender: scope.client.senderThread }
+              : {}),
+            messageId,
+            text: input.message,
+            attachments: [],
+            mode,
+            ...(input.continuationOfRunId === undefined
+              ? {}
+              : { manualContinuationOfRunId: input.continuationOfRunId }),
+            ...(input.freshContext ? { freshContext: true } : {}),
+            ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
+            ...(holdForRepoCap ? { holdForRepoCap: true } : {}),
+            createdBy: "agent",
+            creationSource: "mcp",
           })
-        : yield* send;
+          .pipe(
+            Effect.mapError((error) =>
+              isThreadManagementError(error)
+                ? threadManagementFailure(error)
+                : error._tag === "OrchestratorAutoRouteUnavailableError"
+                  ? failure("auto_mode_unavailable", error.detail)
+                  : failure(
+                      "orchestration_error",
+                      `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                    ),
+            ),
+          );
+      // A wake at a full cap is queued held for the repo-cap queue, never refused: a refused send
+      // is a handoff its sender drops.
+      const sent = yield* RepoConcurrencyAdmission.withRepoSlotOrHold({
+        admission: repoConcurrencyAdmission,
+        wakesIdleThread: wakesIdleImplementationThread,
+        projectId: target.thread.projectId,
+        wakeThreadId: target.thread.id,
+        use: send,
+      });
+      const result = sent.value;
+      const queuedReason = RepoConcurrencyAdmission.repoCapQueuedReason(result.run, sent);
       return {
         threadId: input.threadId,
         link: threadLinkFor(scope, input.threadId, target.thread.title),
@@ -6551,6 +6556,7 @@ const make = Effect.gen(function* () {
         ...(result.run.delegatedTaskId === undefined ? {} : { taskId: result.run.delegatedTaskId }),
         status: result.run.status,
         delivery: result.delivery,
+        ...(queuedReason === undefined ? {} : { queuedReason }),
       } satisfies OrchestratorMcpThreadSendResult;
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {

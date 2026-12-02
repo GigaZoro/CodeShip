@@ -1741,7 +1741,8 @@ it("requestSecret delivers a fields card as one file per field", async () => {
     });
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });
-it("an agent waking an idle implementation thread takes a repository slot", async () => {
+
+it("an agent waking an idle implementation thread takes a repository slot, or queues at the cap", async () => {
   const idleThreadId = ThreadId.make("thread-mcp-orchestrator-idle");
   const projection = (
     threadId: ThreadId,
@@ -1772,6 +1773,8 @@ it("an agent waking an idle implementation thread takes a repository slot", asyn
   let replayed = false;
   const checks: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
   const sends: Array<ThreadId> = [];
+  const holds: Array<boolean | undefined> = [];
+  let full = true;
 
   const layer = layerOrchestratorService.pipe(
     Layer.provide(
@@ -1790,9 +1793,14 @@ it("an agent waking an idle implementation thread takes a repository slot", asyn
           sendToThread: (input) =>
             Effect.sync(() => {
               sends.push(input.threadId);
+              holds.push(input.holdForRepoCap);
               return {
-                run: { id: "run-woken", status: "queued" },
-                delivery: "started",
+                run: {
+                  id: "run-woken",
+                  status: "queued",
+                  ...(input.holdForRepoCap === true ? { queueHeldByRepoCap: true } : {}),
+                },
+                delivery: input.holdForRepoCap === true ? "queued" : "started",
               } as unknown as ThreadManagementService.ThreadManagementSendResult;
             }),
         } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
@@ -1800,12 +1808,12 @@ it("an agent waking an idle implementation thread takes a repository slot", asyn
           Effect.sync(() => {
             checks.push(input);
             return {
-              allowed: false,
-              activeCount: 4,
+              allowed: !full,
+              activeCount: full ? 4 : 0,
               requestedCount: 1,
               limit: 4,
               repoKey: "github.com/gigazoro/codeship",
-              breakdown: [{ environmentId, label: "local", count: 4 }],
+              breakdown: [{ environmentId, label: "local", count: full ? 4 : 0 }],
             };
           }),
         ),
@@ -1828,12 +1836,30 @@ it("an agent waking an idle implementation thread takes a repository slot", asyn
     const service = yield* OrchestratorMcpService.OrchestratorMcpService;
     const wake = () => service.sendToThread(makeScope(), { threadId: idleThreadId, message: "go" });
 
-    const refused = yield* wake().pipe(Effect.flip);
-    expect(refused.code).toBe("repo_capacity_full");
-    expect(refused.message).toContain("Free a slot before waking this idle thread.");
-    expect(refused.message).toContain("land idle work, or settle or archive an abandoned thread");
+    // At the cap the send is not refused: it queues on the idle thread, held for the repo-cap
+    // queue, and says why. Refusing it dropped every handoff to a landing chat in a full repository.
+    const queued = yield* wake();
+    expect(queued.delivery).toBe("queued");
+    expect(queued.queuedReason).toContain("4/4 active or landing implementation threads");
+    expect(queued.queuedReason).toContain("starts by itself");
     expect(checks).toEqual([{ projectId, wakeThreadId: idleThreadId }]);
-    expect(sends).toEqual([]);
+    expect(sends).toEqual([idleThreadId]);
+    expect(holds).toEqual([true]);
+
+    // With a slot free the same send starts at once and is not held.
+    full = false;
+    checks.length = 0;
+    sends.length = 0;
+    holds.length = 0;
+    const started = yield* wake();
+    expect(started.delivery).toBe("started");
+    expect(started.queuedReason).toBeUndefined();
+    expect(checks).toEqual([{ projectId, wakeThreadId: idleThreadId }]);
+    expect(holds).toEqual([undefined]);
+    full = true;
+    checks.length = 0;
+    sends.length = 0;
+    holds.length = 0;
 
     replayed = true;
     yield* wake();
@@ -1847,7 +1873,8 @@ it("an agent waking an idle implementation thread takes a repository slot", asyn
     target = projection(idleThreadId, { thread: { tags: ["review"] } });
     yield* wake();
 
-    expect(checks).toHaveLength(1);
+    expect(checks).toHaveLength(0);
     expect(sends).toEqual([idleThreadId, idleThreadId, idleThreadId, idleThreadId]);
+    expect(holds).toEqual([undefined, undefined, undefined, undefined]);
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });

@@ -63,6 +63,9 @@ const AttachmentSendTool = Tool.make("t3_thread_send_attachments", {
     messageId: MessageId,
     runId: RunId,
     status: OrchestrationV2RunStatus,
+    delivery: Schema.Literals(["started", "queued", "steered", "restarted"]),
+    /** Why a queued send has not started: its repository is at the concurrency cap. It starts by itself when a slot frees. */
+    queuedReason: Schema.optional(Schema.String),
   }),
 })
   .annotate(Tool.Destructive, true)
