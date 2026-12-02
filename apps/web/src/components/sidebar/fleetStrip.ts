@@ -14,11 +14,19 @@ import { resolveThreadRowStatus, type ThreadRowStatus } from "./threadRowStatus"
 
 export const MAX_FLEET_STRIP_VISIBLE = 12;
 export const DEFAULT_FLEET_STRIP_CAPACITY = 5;
+export const DEFAULT_ROOT_FONT_SIZE_PX = 16;
 
-const FLEET_STRIP_BUTTON_PX = 24;
-const FLEET_STRIP_GAP_PX = 2;
-const FLEET_STRIP_PADDING_PX = 16;
-const FLEET_STRIP_BADGE_RESERVE_PX = 32;
+// Matches FleetStripView Tailwind geometry: `px-2` (1rem total), `gap-0.5` (0.125rem), `size-6` (1.5rem).
+const FLEET_STRIP_PADDING_REM = 1;
+const FLEET_STRIP_GAP_REM = 0.125;
+const FLEET_STRIP_BUTTON_REM = 1.5;
+
+// Matches overflow badge `ms-0.5 px-1 text-xs tabular-nums` plus a safety margin across sans fonts.
+const FLEET_STRIP_BADGE_MARGIN_START_REM = 0.125;
+const FLEET_STRIP_BADGE_PADDING_REM = 0.5;
+const FLEET_STRIP_BADGE_FONT_SIZE_REM = 0.75;
+const FLEET_STRIP_BADGE_GLYPH_WIDTH_EM = 0.64;
+const FLEET_STRIP_BADGE_SAFETY_REM = 0.25;
 
 export type FleetStripStatus = Exclude<ThreadStatus, "ready">;
 
@@ -33,25 +41,55 @@ export interface FleetStripEntry {
   readonly accessibleLabel: string;
 }
 
-function clampFleetStripCapacity(count: number): number {
-  return Math.max(1, Math.min(MAX_FLEET_STRIP_VISIBLE, count));
+function normalizeRootFontSizePx(rootFontSizePx: number): number {
+  return Number.isFinite(rootFontSizePx) && rootFontSizePx > 0
+    ? rootFontSizePx
+    : DEFAULT_ROOT_FONT_SIZE_PX;
 }
 
-export function computeFleetStripCapacity(inlineWidthPx: number, totalCount: number): number {
+export function overflowBadgeWidthPx(
+  overflowCount: number,
+  rootFontSizePx = DEFAULT_ROOT_FONT_SIZE_PX,
+): number {
+  const remPx = normalizeRootFontSizePx(rootFontSizePx);
+  const normalizedOverflow = Number.isFinite(overflowCount)
+    ? Math.max(1, Math.trunc(overflowCount))
+    : 1;
+  const charCount = String(normalizedOverflow).length + 1;
+  const widthRem =
+    FLEET_STRIP_BADGE_MARGIN_START_REM +
+    FLEET_STRIP_BADGE_PADDING_REM +
+    charCount * FLEET_STRIP_BADGE_FONT_SIZE_REM * FLEET_STRIP_BADGE_GLYPH_WIDTH_EM +
+    FLEET_STRIP_BADGE_SAFETY_REM;
+  return widthRem * remPx;
+}
+
+export function computeFleetStripCapacity(
+  inlineWidthPx: number,
+  totalCount: number,
+  rootFontSizePx = DEFAULT_ROOT_FONT_SIZE_PX,
+): number {
   if (!Number.isFinite(inlineWidthPx) || inlineWidthPx <= 0) {
     return DEFAULT_FLEET_STRIP_CAPACITY;
   }
-  const availablePx = inlineWidthPx - FLEET_STRIP_PADDING_PX;
-  const stridePx = FLEET_STRIP_BUTTON_PX + FLEET_STRIP_GAP_PX;
-  const maxFitWithoutBadge = clampFleetStripCapacity(
-    Math.floor((availablePx + FLEET_STRIP_GAP_PX) / stridePx),
-  );
-  if (totalCount <= maxFitWithoutBadge) {
-    return maxFitWithoutBadge;
+  const remPx = normalizeRootFontSizePx(rootFontSizePx);
+  const availablePx = inlineWidthPx - FLEET_STRIP_PADDING_REM * remPx;
+  const buttonPx = FLEET_STRIP_BUTTON_REM * remPx;
+  const gapPx = FLEET_STRIP_GAP_REM * remPx;
+  const normalizedTotal = Number.isFinite(totalCount) ? Math.max(0, Math.trunc(totalCount)) : 0;
+  const maxCandidate = Math.min(MAX_FLEET_STRIP_VISIBLE, Math.max(1, normalizedTotal));
+
+  for (let k = maxCandidate; k >= 1; k -= 1) {
+    const requiredPx =
+      k >= normalizedTotal
+        ? k * buttonPx + (k - 1) * gapPx
+        : k * buttonPx + k * gapPx + overflowBadgeWidthPx(normalizedTotal - k, remPx);
+    if (requiredPx <= availablePx) {
+      return k;
+    }
   }
-  return clampFleetStripCapacity(
-    Math.floor((availablePx - FLEET_STRIP_BADGE_RESERVE_PX + FLEET_STRIP_GAP_PX) / stridePx),
-  );
+
+  return 1;
 }
 
 function fleetStripStatusPriority(status: FleetStripStatus, stalled: boolean): number {

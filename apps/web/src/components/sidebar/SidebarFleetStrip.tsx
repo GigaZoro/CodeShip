@@ -21,6 +21,7 @@ import { useSidebar } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import {
   DEFAULT_FLEET_STRIP_CAPACITY,
+  DEFAULT_ROOT_FONT_SIZE_PX,
   computeFleetStripCapacity,
   selectFleetStripEntries,
   sliceFleetStripEntries,
@@ -30,6 +31,13 @@ import { THREAD_ROW_STATUS_ICONS } from "./threadRowStatus";
 import { useSidebarMachines } from "./useSidebarMachines";
 import { t, tn } from "~/i18n";
 import { observeResize } from "~/lib/observeResize";
+
+function readRootFontSizePx(doc: Document | undefined): number {
+  const root = doc?.documentElement;
+  if (!root) return DEFAULT_ROOT_FONT_SIZE_PX;
+  const parsed = Number.parseFloat(getComputedStyle(root).fontSize);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_ROOT_FONT_SIZE_PX;
+}
 
 export interface FleetStripViewProps {
   readonly entries: readonly FleetStripEntry[];
@@ -42,7 +50,13 @@ export const FleetStripView = memo(function FleetStripView({
   currentThreadKey,
   onOpen,
 }: FleetStripViewProps) {
-  const [inlineWidthPx, setInlineWidthPx] = useState<number | null>(null);
+  const [stripMetrics, setStripMetrics] = useState<{
+    readonly inlineWidthPx: number | null;
+    readonly rootFontSizePx: number;
+  }>(() => ({
+    inlineWidthPx: null,
+    rootFontSizePx: readRootFontSizePx(typeof document === "undefined" ? undefined : document),
+  }));
   const [focusState, setFocusState] = useState<{
     readonly key: string;
     readonly index: number;
@@ -54,23 +68,56 @@ export const FleetStripView = memo(function FleetStripView({
   const observeStripRef = (element: HTMLDivElement | null) => {
     toolbarRef.current = element;
     if (!element) return;
-    const initialWidth = element.getBoundingClientRect().width || element.offsetWidth;
-    if (initialWidth > 0) {
-      setInlineWidthPx((prev) => (prev === initialWidth ? prev : initialWidth));
-    }
-    return observeResize(element, ([entry]) => {
+    const doc = element.ownerDocument;
+    const syncStripMetrics = (measuredWidthPx?: number) => {
+      const widthCandidate =
+        measuredWidthPx ?? (element.getBoundingClientRect().width || element.offsetWidth);
+      const nextRootFontSizePx = readRootFontSizePx(doc);
+      setStripMetrics((prev) => {
+        const nextInlineWidthPx = widthCandidate > 0 ? widthCandidate : prev.inlineWidthPx;
+        if (
+          prev.inlineWidthPx === nextInlineWidthPx &&
+          prev.rootFontSizePx === nextRootFontSizePx
+        ) {
+          return prev;
+        }
+        return {
+          inlineWidthPx: nextInlineWidthPx,
+          rootFontSizePx: nextRootFontSizePx,
+        };
+      });
+    };
+
+    syncStripMetrics();
+    const stopResize = observeResize(element, ([entry]) => {
       if (!entry) return;
-      const nextWidth = entry.borderBoxSize[0]?.inlineSize ?? element.offsetWidth;
-      if (nextWidth > 0) {
-        setInlineWidthPx((prev) => (prev === nextWidth ? prev : nextWidth));
-      }
+      syncStripMetrics(entry.borderBoxSize[0]?.inlineSize ?? element.offsetWidth);
     });
+    const root = doc.documentElement;
+    if (!root) {
+      return stopResize;
+    }
+    const rootObserver = new MutationObserver(() => {
+      syncStripMetrics();
+    });
+    rootObserver.observe(root, {
+      attributes: true,
+      attributeFilter: ["style", "class"],
+    });
+    return () => {
+      stopResize();
+      rootObserver.disconnect();
+    };
   };
 
   const maxVisible =
-    inlineWidthPx === null
+    stripMetrics.inlineWidthPx === null
       ? DEFAULT_FLEET_STRIP_CAPACITY
-      : computeFleetStripCapacity(inlineWidthPx, entries.length);
+      : computeFleetStripCapacity(
+          stripMetrics.inlineWidthPx,
+          entries.length,
+          stripMetrics.rootFontSizePx,
+        );
   const { visibleEntries, overflowCount } = sliceFleetStripEntries(entries, maxVisible);
 
   const matchedIndex =
@@ -149,7 +196,7 @@ export const FleetStripView = memo(function FleetStripView({
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const buttons = toolbarRef.current
       ? Array.from(
           toolbarRef.current.querySelectorAll<HTMLButtonElement>("button[data-fleet-strip-item]"),

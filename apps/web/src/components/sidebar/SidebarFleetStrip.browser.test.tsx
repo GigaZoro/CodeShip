@@ -228,7 +228,34 @@ describe("FleetStripView", () => {
     await userEvent.tab();
     expect(document.activeElement).toBe(buttons[0]);
 
-    // Modified navigation keys (Alt/Ctrl/Meta + Arrow) must not hijack browser shortcuts.
+    const keyEvents: Array<{ key: string; shiftKey: boolean; defaultPrevented: boolean }> = [];
+    const listenerAbort = new AbortController();
+    using _disposeKeyListener = {
+      [Symbol.dispose]() {
+        listenerAbort.abort();
+      },
+    };
+    window.addEventListener(
+      "keydown",
+      (event) => {
+        if (
+          event.key === "Shift" ||
+          event.key === "Alt" ||
+          event.key === "Control" ||
+          event.key === "Meta"
+        ) {
+          return;
+        }
+        keyEvents.push({
+          key: event.key,
+          shiftKey: event.shiftKey,
+          defaultPrevented: event.defaultPrevented,
+        });
+      },
+      { signal: listenerAbort.signal },
+    );
+
+    // Modified navigation keys (Alt/Ctrl/Meta/Shift + Arrow/End) must not hijack browser shortcuts or preventDefault.
     await userEvent.keyboard("{Alt>}{ArrowRight}{/Alt}");
     expect(document.activeElement).toBe(buttons[0]);
     await userEvent.keyboard("{Control>}{ArrowRight}{/Control}");
@@ -236,12 +263,26 @@ describe("FleetStripView", () => {
     await userEvent.keyboard("{Meta>}{ArrowRight}{/Meta}");
     expect(document.activeElement).toBe(buttons[0]);
 
+    keyEvents.length = 0;
+    await userEvent.keyboard("{Shift>}{ArrowRight}{/Shift}");
+    expect(document.activeElement).toBe(buttons[0]);
+    expect(buttons.map((button) => button.tabIndex)).toEqual([0, -1, -1]);
+    await userEvent.keyboard("{Shift>}{End}{/Shift}");
+    expect(document.activeElement).toBe(buttons[0]);
+    expect(buttons.map((button) => button.tabIndex)).toEqual([0, -1, -1]);
+    expect(keyEvents).toEqual([
+      { key: "ArrowRight", shiftKey: true, defaultPrevented: false },
+      { key: "End", shiftKey: true, defaultPrevented: false },
+    ]);
+
     await userEvent.keyboard("{ArrowLeft}");
     expect(document.activeElement).toBe(buttons[0]);
 
+    keyEvents.length = 0;
     await userEvent.keyboard("{ArrowRight}");
     expect(document.activeElement).toBe(buttons[1]);
     expect(buttons.map((button) => button.tabIndex)).toEqual([-1, 0, -1]);
+    expect(keyEvents).toEqual([{ key: "ArrowRight", shiftKey: false, defaultPrevented: true }]);
 
     await userEvent.keyboard("{End}");
     expect(document.activeElement).toBe(buttons[2]);
@@ -406,20 +447,22 @@ describe("FleetStripView", () => {
 
     const expectNoHorizontalClipping = () => {
       const { strip, rect: stripRect } = readStripBox();
+      expect(strip.scrollWidth).toBeLessThanOrEqual(strip.clientWidth);
       const buttons = Array.from(strip.querySelectorAll("button"));
       expect(buttons.length).toBeGreaterThan(0);
       for (const button of buttons) {
         const rect = button.getBoundingClientRect();
-        expect(rect.left).toBeGreaterThanOrEqual(stripRect.left - 0.5);
-        expect(rect.right).toBeLessThanOrEqual(stripRect.right + 0.5);
+        expect(rect.left).toBeGreaterThanOrEqual(stripRect.left);
+        expect(rect.right).toBeLessThanOrEqual(stripRect.right);
       }
       const overflowBadge = strip.lastElementChild;
       expect(overflowBadge?.tagName).toBe("SPAN");
-      if (overflowBadge instanceof HTMLElement) {
-        const badgeRect = overflowBadge.getBoundingClientRect();
-        expect(badgeRect.left).toBeGreaterThanOrEqual(stripRect.left - 0.5);
-        expect(badgeRect.right).toBeLessThanOrEqual(stripRect.right + 0.5);
+      if (!(overflowBadge instanceof HTMLElement)) {
+        throw new Error("Expected overflow badge span");
       }
+      const badgeRect = overflowBadge.getBoundingClientRect();
+      expect(badgeRect.left).toBeGreaterThanOrEqual(stripRect.left);
+      expect(badgeRect.right).toBeLessThanOrEqual(stripRect.right);
     };
 
     await expect.element(screen.getByText("No active chats")).toBeVisible();
@@ -491,5 +534,105 @@ describe("FleetStripView", () => {
     expect(oneBox.height).toBe(emptyBox.height);
     expect(oneBox.width).toBe(emptyBox.width);
     expect(oneBox.strip.getAnimations({ subtree: true })).toEqual([]);
+  });
+
+  it("keeps buttons and +N inside the strip at 20px root font size and with 4-digit overflow counts", async () => {
+    const previousRootFontSize = document.documentElement.style.fontSize;
+    using _restoreRootFontSize = {
+      [Symbol.dispose]() {
+        document.documentElement.style.fontSize = previousRootFontSize;
+      },
+    };
+
+    const machine = makeMachine();
+    const thousandSevenEntries = selectFleetStripEntries(
+      [machine],
+      Array.from({ length: 1007 }, (_, index) =>
+        makeThreadShell({
+          id: `t-${String(index).padStart(4, "0")}`,
+          title: `Chat ${String(index).padStart(4, "0")}`,
+          status: "running",
+          activeRunId: RunId.make(`run-${index}`),
+        }),
+      ),
+      NOW_MS,
+    );
+    const fourteenEntries = thousandSevenEntries.slice(0, 14);
+
+    const onOpen = vi.fn();
+    await using screen = await render(
+      <div style={{ width: "228px" }}>
+        <FleetStripView entries={thousandSevenEntries} currentThreadKey={null} onOpen={onOpen} />
+      </div>,
+      // FleetStripView takes onOpen directly and reads no router hooks.
+      { router: false },
+    );
+
+    const expectStripContainsAllItems = () => {
+      const strip = screen.container.firstElementChild?.firstElementChild;
+      if (!(strip instanceof HTMLElement)) {
+        throw new Error("Expected strip root element");
+      }
+      const stripRect = strip.getBoundingClientRect();
+      expect(strip.scrollWidth).toBeLessThanOrEqual(strip.clientWidth);
+      const buttons = Array.from(strip.querySelectorAll("button"));
+      expect(buttons.length).toBeGreaterThan(0);
+      for (const button of buttons) {
+        const rect = button.getBoundingClientRect();
+        expect(rect.left).toBeGreaterThanOrEqual(stripRect.left);
+        expect(rect.right).toBeLessThanOrEqual(stripRect.right);
+      }
+      const overflowBadge = strip.lastElementChild;
+      if (!(overflowBadge instanceof HTMLElement) || overflowBadge.tagName !== "SPAN") {
+        throw new Error("Expected overflow badge span");
+      }
+      const badgeRect = overflowBadge.getBoundingClientRect();
+      expect(badgeRect.left).toBeGreaterThanOrEqual(stripRect.left);
+      expect(badgeRect.right).toBeLessThanOrEqual(stripRect.right);
+      return { strip, stripRect, buttons };
+    };
+
+    // At 228px (16px root) with 1,007 active chats, capacity drops to 6 so "+1001" fits inside.
+    await vi.waitFor(() => {
+      expect(screen.container.querySelectorAll("button")).toHaveLength(6);
+    });
+    await expect.element(screen.getByText("+1001")).toBeVisible();
+    const wideBadgeCheck = expectStripContainsAllItems();
+    expect(wideBadgeCheck.stripRect.width).toBe(228);
+
+    // Rerender at 13rem with 14 chats: at 16px root, 13rem = 208px -> 6 buttons + "+8".
+    // At 260px with 16px root -> 8 buttons + "+6"; switching root font size live to 20px shrinks to 6 + "+8".
+    await screen.rerender(
+      <div style={{ width: "260px" }}>
+        <FleetStripView entries={fourteenEntries} currentThreadKey={null} onOpen={onOpen} />
+      </div>,
+    );
+    await vi.waitFor(() => {
+      expect(screen.container.querySelectorAll("button")).toHaveLength(8);
+    });
+    document.documentElement.style.fontSize = "20px";
+    await vi.waitFor(() => {
+      expect(screen.container.querySelectorAll("button")).toHaveLength(6);
+    });
+    await expect.element(screen.getByText("+8")).toBeVisible();
+    expectStripContainsAllItems();
+
+    // Also verify a 13rem (260px @ 20px root) container rendered with 20px root font size active.
+    await screen.rerender(
+      <div style={{ width: "13rem" }}>
+        <FleetStripView entries={fourteenEntries} currentThreadKey={null} onOpen={onOpen} />
+      </div>,
+    );
+    await vi.waitFor(() => {
+      expect(screen.container.querySelectorAll("button")).toHaveLength(6);
+    });
+    await expect.element(screen.getByText("+8")).toBeVisible();
+    const largeFontCheck = expectStripContainsAllItems();
+    expect(largeFontCheck.stripRect.width).toBe(260);
+    for (const button of largeFontCheck.buttons) {
+      const rect = button.getBoundingClientRect();
+      expect(rect.width).toBe(30);
+      expect(rect.height).toBe(30);
+    }
   });
 });
