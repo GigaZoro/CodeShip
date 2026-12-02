@@ -8635,6 +8635,7 @@ const catalog: MessageCatalog = {
   "Hide file explorer": "Сховати провідник файлів",
   "Hide file navigator": "Сховати навігатор файлів",
   "Hide file tree": "Сховати дерево файлів",
+  "Hide fleet status strip": "Сховати смужку стану чатів",
   "Hide limited threads until the limit resets":
     "Приховувати чати з вичерпаним лімітом до його скидання",
   "Hide location of {name}": "Приховати розташування {name}",
@@ -15042,6 +15043,7 @@ const catalog: MessageCatalog = {
   "Show file navigator": "Показати навігатор файлів",
   "Show file tree": "Показати дерево файлів",
   "Show finished paragraphs": "Показувати завершені абзаци",
+  "Show fleet status strip": "Показати смужку стану чатів",
   "Show formatted Markdown as you type.": "Показувати відформатований Markdown під час введення.",
   "Show full comment": "Показати весь коментар",
   "Show full error": "Показати повну помилку",

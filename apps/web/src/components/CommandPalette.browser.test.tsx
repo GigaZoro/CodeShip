@@ -446,4 +446,19 @@ describe("CommandPalette open intents", () => {
       notificationMode: "notifications-and-sound",
     });
   });
+
+  it("toggles sidebarFleetStripEnabled between Show and Hide fleet status strip", async () => {
+    using _cleanup = setup();
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+
+    expect(getClientSettings().sidebarFleetStripEnabled).toBe(false);
+
+    openCommandPalette({ query: "> fleet status strip" });
+    await userEvent.click(page.getByText("Show fleet status strip"));
+    expect(getClientSettings().sidebarFleetStripEnabled).toBe(true);
+
+    openCommandPalette({ query: "> fleet status strip" });
+    await userEvent.click(page.getByText("Hide fleet status strip"));
+    expect(getClientSettings().sidebarFleetStripEnabled).toBe(false);
+  });
 });
