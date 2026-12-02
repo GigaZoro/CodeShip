@@ -1,6 +1,6 @@
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
-import { ModelPick, ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ModelPick } from "@t3tools/contracts/modelSelection";
 import { ProjectScript } from "@t3tools/contracts/project";
 import {
   type ProviderInstanceConfig,

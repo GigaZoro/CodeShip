@@ -1119,6 +1119,7 @@ const make = Effect.gen(function* () {
     const message = command.initialMessage;
     if (
       message === undefined ||
+      command.modelSelection.quotaAwareAuto === true ||
       message.launchAlreadyRouted === true ||
       message.crossProviderFailoverFrom !== undefined ||
       command.delegatedFrom !== undefined ||
@@ -1136,6 +1137,7 @@ const make = Effect.gen(function* () {
       projectId: command.projectId,
       scheduled,
       discoverMcpSignIns: false,
+      requesterThreadId: command.threadId,
     });
     if (launch.failover?.reason === "usageLimit") {
       const from = launch.failover.crossProviderFrom;
@@ -1147,17 +1149,14 @@ const make = Effect.gen(function* () {
           : { initialMessage: { ...message, crossProviderFailoverFrom: from } }),
       };
     }
-    if (command.modelSelection.autoAccount !== true) return command;
-    const routeResult = yield* routing.route({
+    const routed = yield* routing.route({
       selection: command.modelSelection,
       projectId: command.projectId,
       currentInstanceId: null,
-      started: false,
       scheduled,
+      requesterThreadId: command.threadId,
     });
-    return routeResult.selection === command.modelSelection
-      ? command
-      : { ...command, modelSelection: routeResult.selection };
+    return routed === command.modelSelection ? command : { ...command, modelSelection: routed };
   });
 
   /** Routes the first turn or an Auto turn before anything checks its target. */

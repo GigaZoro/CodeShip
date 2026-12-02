@@ -10,7 +10,7 @@ import { ComposerInlineControl } from "./ComposerToolbar";
 import { ProviderIcon, ProviderInstanceIcon, providerInstanceNameLabel } from "./ProviderIcon";
 import { t } from "../lib/i18n";
 
-const AUTO_ICON = { ios: "sparkles", android: "auto_awesome" } as const;
+const AUTO_ICON = "point.bottomleft.forward.to.point.topright.scurvepath" as const;
 
 export function ComposerModelControl(props: {
   readonly modelOption: ModelOption | null;

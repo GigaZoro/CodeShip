@@ -686,11 +686,10 @@ describe("pickedScheduledTaskModel", () => {
     expect(pickedScheduledTaskModel(plain, instanceId, "gpt-5.4")).toBeNull();
   });
 
-  it.each([
-    ["an Auto account pick", { autoAccount: true }],
-    ["a quota-aware Auto pick", { quotaAwareAuto: true }],
-  ] as const)("turns %s on the same model into that plain model", (_label, auto) => {
-    expect(pickedScheduledTaskModel({ ...plain, ...auto }, instanceId, "gpt-5.4")).toEqual({
+  it("turns an Auto pick on the same model into that plain model", () => {
+    expect(
+      pickedScheduledTaskModel({ ...plain, quotaAwareAuto: true }, instanceId, "gpt-5.4"),
+    ).toEqual({
       instanceId,
       model: "gpt-5.4",
     });
