@@ -764,6 +764,40 @@ describe("check:changed", () => {
     }),
   );
 
+  it.effect("caps workers per run while preserving the shared budget", () =>
+    Effect.gen(function* () {
+      let active = 0;
+      let peak = 0;
+      const allocations: number[] = [];
+      const step = (name: string, workers: number): Step<never> => ({
+        name,
+        workers,
+        run: (slots) =>
+          Effect.gen(function* () {
+            allocations.push(slots);
+            active += slots;
+            peak = Math.max(peak, active);
+            yield* Effect.sleep("1 second");
+            active -= slots;
+            return { ok: true, output: "" };
+          }),
+      });
+      const run = yield* runSteps([step("a", 3), step("b", 1)], {
+        concurrency: 4,
+        maxWorkers: 2,
+        timeoutSeconds: 60,
+        slotDirectory: yield* slotDirectory,
+      }).pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      assert.deepStrictEqual(
+        (yield* Fiber.join(run)).map((result) => result.outcome),
+        ["pass", "pass"],
+      );
+      assert.deepStrictEqual(allocations, [2, 1]);
+      assert.strictEqual(peak, 2);
+    }),
+  );
+
   it.effect(
     "gives the next free slot to the run holding the landing turn ahead of an earlier waiter",
     () =>
@@ -3772,6 +3806,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     ".github/scripts/process-tree.cjs",
     ".github/scripts/worktree-lock.cjs",
     "packages/shared/src/windowsProcessTreeScript.ts",
+    "packages/shared/src/machineCheckPolicy.ts",
     ".github/scripts/lease-queue.cjs",
     ".github/scripts/release-notes.cjs",
     ".github/scripts/git-history.cjs",
@@ -3933,6 +3968,8 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   // `vp run check:changed` puts the checkout's bin folder first.
   const checkEnv = (checkout: string, extraEnv: Record<string, string> = {}) => ({
     ...withoutCallerSettings({ ...env, ...caller }),
+    HOME: host,
+    USERPROFILE: host,
     TEMP: NodeOS.tmpdir(),
     [pathKey]: [
       NodePath.join(checkout, "node_modules/.bin"),

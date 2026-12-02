@@ -3,6 +3,11 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./machineCheckPolicy": {
+      "types": "./src/machineCheckPolicy.ts",
+      "import": "./src/machineCheckPolicy.ts",
+      "require": "./src/machineCheckPolicy.ts"
+    },
     "./png": {
       "types": "./src/png.ts",
       "import": "./src/png.ts"

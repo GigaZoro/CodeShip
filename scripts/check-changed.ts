@@ -37,6 +37,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
+import { readMachineCheckPolicy } from "@t3tools/shared/machineCheckPolicy";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -636,6 +637,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   steps: ReadonlyArray<Step<R>>,
   options: {
     readonly concurrency: number;
+    readonly maxWorkers?: number;
     readonly timeoutSeconds: number;
     // An existing directory holding the machine's budget slots; every run given the same one shares them.
     readonly slotDirectory: string;
@@ -658,6 +660,9 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   // Steps claim budget one at a time, in order, so a step later in the list
   // never starts ahead of one still waiting for a slot.
   const admission = yield* Semaphore.make(1);
+  const maxWorkers = Math.min(options.concurrency, options.maxWorkers ?? Infinity);
+  const workerLimit =
+    options.maxWorkers === undefined ? undefined : yield* Semaphore.make(maxWorkers);
   const serial = yield* Semaphore.make(1);
   const hasSlowTests = steps.some((candidate) => candidate.slowTest);
   const stopSignalFor = (step: Step<R>) =>
@@ -727,8 +732,20 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
       });
       const limited = Effect.scoped(
         Effect.gen(function* () {
+          const requested = Math.min(step.workers ?? 1, maxWorkers);
           const slots = yield* untilStopped(
-            admission.withPermit(budget.take(Math.min(step.workers ?? 1, options.concurrency))),
+            admission.withPermit(
+              Effect.gen(function* () {
+                if (workerLimit !== undefined) {
+                  yield* Effect.acquireRelease(
+                    workerLimit.take(requested),
+                    () => workerLimit.release(requested),
+                    { interruptible: true },
+                  );
+                }
+                return yield* budget.take(requested);
+              }),
+            ),
           );
           // A step whose slots came as the run stopped does not start.
           if (Option.isNone(slots) || (yield* isStopped)) return stoppedResult();
@@ -2177,6 +2194,12 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         platform === "darwin" ? NodeOS.totalmem() : process.availableMemory(),
       ),
   );
+  const home = yield* HostProcess.HomeDirectory;
+  const hostname = yield* HostProcess.Hostname;
+  const { settings: checkPolicy } = yield* Effect.sync(() =>
+    readMachineCheckPolicy(home, hostname),
+  );
+  const workerOptions = checkPolicy !== null ? { maxWorkers: checkPolicy.max_workers } : {};
   const timeoutOverride = yield* override("timeout", input.timeout, "CHECK_CHANGED_TIMEOUT");
   const explicitTimeout = Option.isSome(timeoutOverride);
   const timeoutSeconds = Option.getOrElse(timeoutOverride, () => 900);
@@ -2212,6 +2235,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       ),
       {
         concurrency,
+        ...workerOptions,
         timeoutSeconds: explicitTimeout ? timeoutSeconds : TEST_STEP_MAX_SECONDS,
         slotDirectory: yield* budgetDirectory(root),
         landing,
@@ -2946,6 +2970,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         : steps;
   const results = yield* runSteps(stepsToRun, {
     concurrency,
+    ...workerOptions,
     timeoutSeconds,
     slotDirectory,
     landing,

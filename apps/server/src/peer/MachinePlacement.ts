@@ -20,9 +20,19 @@ import { isCommitSha } from "../orchestration-v2/ThreadLaunchService.ts";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  checkMemoryAvailable,
+  checkMemoryFloor,
+  countBusyLandingCheckouts,
+  landingCheckoutsRoot,
+  landingCheckPolicyProblem,
+  landingCheckSlots,
+  readMachineCheckPolicy,
+} from "@t3tools/shared/machineCheckPolicy";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import type * as Tool from "effect/ai/Tool";
 
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
@@ -35,11 +45,17 @@ import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type * as PeerForwarding from "./PeerForwarding.ts";
 import type * as PeerLinks from "./PeerLinks.ts";
 import type * as RepoCapTuner from "./RepoCapTuner.ts";
-import { isLandingOrCheckCommand, isNonImplementationThread } from "./ThreadIntent.ts";
+import {
+  isCheckOrTestCommand,
+  isLandingOrCheckCommand,
+  isNonImplementationThread,
+} from "./ThreadIntent.ts";
 
-const GIB = 1024 ** 3;
-const CHECK_SLOT_MEMORY_GIB = 6;
 const PEER_PLACEMENT_PROBE_TIMEOUT = Duration.seconds(5);
+class LandingCheckoutProbeError extends Schema.TaggedError<LandingCheckoutProbeError>()(
+  "LandingCheckoutProbeError",
+  { cause: Schema.Defect() },
+) {}
 /** Implementation children that share their landing chat's repo slot; the next one takes its own. */
 export const LANDING_UNIT_SHARED_CHILDREN = 3;
 // Bounds the walk up delegated-child links; real delegation chains are one or two deep.
@@ -105,15 +121,6 @@ const fallbackOnNonInterrupt = <A, E, R>(
     Effect.orElseSucceed(fallback),
     Effect.catchDefect(() => Effect.sync(fallback)),
   );
-
-function computeCheckSlots(cpuCores: number, availableMemoryBytes: number | null): number {
-  const cpuBudget = Math.floor(Math.max(0, cpuCores) / 2);
-  const memoryBudget =
-    availableMemoryBytes !== null
-      ? Math.floor(Math.max(0, availableMemoryBytes) / (CHECK_SLOT_MEMORY_GIB * GIB))
-      : cpuBudget;
-  return Math.max(1, Math.min(cpuBudget, memoryBudget));
-}
 
 function effectiveLoadPressure(capacity: OrchestratorMcpMachineCapacity): number {
   return (
@@ -249,6 +256,25 @@ export interface LocalCapacityWithUnits {
 export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalCapacityWithUnits")(
   function* (deps: ReadLocalCapacityDeps): Effect.fn.Return<LocalCapacityWithUnits> {
     const platform = yield* HostProcess.Platform;
+    const home = yield* HostProcess.HomeDirectory;
+    const hostname = yield* HostProcess.Hostname;
+    const env = yield* HostProcess.Environment;
+    const policy = yield* Effect.sync(() => readMachineCheckPolicy(home, hostname));
+    const policyProblem = landingCheckPolicyProblem(policy);
+    if (policyProblem !== undefined) {
+      yield* Effect.logWarning("machine-placement.check-policy-disabled", {
+        reason: policyProblem,
+      });
+    }
+    const busyLandingCheckouts = Effect.try({
+      try: () => countBusyLandingCheckouts(landingCheckoutsRoot(home, env, platform)),
+      catch: (cause) => new LandingCheckoutProbeError({ cause }),
+    }).pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("machine-placement.checkout-probe-failed", { cause }),
+      ),
+      Effect.orElseSucceed(() => null),
+    );
 
     const readHostMetrics = Option.isSome(deps.hostResources)
       ? fallbackOnNonInterrupt(
@@ -298,7 +324,13 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       const landingCommands = openCommands.filter(
         (task) => task.threadClosed === null && isLandingOrCheckCommand(task.command),
       );
-      activeLandingCommands = landingCommands.length;
+      // A lander waiting for its turn holds no checkout. Its live lock accounts for its check.
+      activeLandingCommands = openCommands.filter(
+        ({ threadClosed, command }) =>
+          threadClosed === null &&
+          !isLandCommand(command) &&
+          (isLandingOrCheckCommand(command) || isCheckOrTestCommand(command)),
+      ).length;
 
       const activeThreadIds = new Set<ThreadId>();
       for (const workspace of activeWorkspaces) {
@@ -406,13 +438,21 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       };
     });
 
-    const [hostMetrics, shortage, projectionCounts] = yield* Effect.all(
-      [readHostMetrics, readShortage, readProjectionCounts],
+    const [hostMetrics, shortage, projectionCounts, busyCheckouts] = yield* Effect.all(
+      [readHostMetrics, readShortage, readProjectionCounts, busyLandingCheckouts],
       { concurrency: "unbounded" },
     );
 
-    const checkSlots = computeCheckSlots(hostMetrics.cpuCores, hostMetrics.availableMemoryBytes);
-    const freeCheckSlots = Math.max(0, checkSlots - projectionCounts.activeLandingCommands);
+    const checkSlots = landingCheckSlots(policy, env);
+    const memoryShort = !checkMemoryAvailable(
+      hostMetrics.availableMemoryBytes,
+      shortage !== null,
+      checkMemoryFloor(policy.settings),
+    );
+    // Count occupancy across local clones. Admission still enforces the warm limit per clone.
+    const activeLandingCommands =
+      projectionCounts.activeLandingCommands + (busyCheckouts ?? checkSlots);
+    const freeCheckSlots = memoryShort ? 0 : Math.max(0, checkSlots - activeLandingCommands);
     const loadPerCore = hostMetrics.loadAverage1m / Math.max(1, hostMetrics.cpuCores);
 
     return {
@@ -421,12 +461,12 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         cpuCores: hostMetrics.cpuCores,
         loadPerCore,
         activeThreads: projectionCounts.activeThreads,
-        activeLandingCommands: projectionCounts.activeLandingCommands,
+        activeLandingCommands,
         checkSlots,
         freeCheckSlots,
         availableMemoryBytes: hostMetrics.availableMemoryBytes,
         totalMemoryBytes: hostMetrics.totalMemoryBytes,
-        memoryShort: shortage !== null,
+        memoryShort,
         activeImplementationThreadsByRepo: projectionCounts.activeImplementationThreadsByRepo,
       },
       unitChildrenByHead: projectionCounts.unitChildrenByHead,
@@ -745,7 +785,10 @@ const placeOnLeastLoadedPeer = Effect.fn("MachinePlacement.placeOnLeastLoadedPee
     function* (link: PeerLinkSummary) {
       const capabilities = yield* peerForwarding.readCapabilities(scope, link.environmentId);
       const capacity = capabilities.capacity;
-      if (capacity === undefined || capacity.memoryShort) {
+      if (
+        capacity === undefined ||
+        !checkMemoryAvailable(capacity.availableMemoryBytes, capacity.memoryShort)
+      ) {
         return Option.none<PeerCandidate>();
       }
       if (!params.peerAccepts(capabilities.providers)) return Option.none<PeerCandidate>();

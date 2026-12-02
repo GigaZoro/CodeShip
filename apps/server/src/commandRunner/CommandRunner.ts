@@ -59,7 +59,12 @@ import * as ServerConfig from "../config.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import { isLandingOrCheckCommand, isNonImplementationThread } from "../peer/ThreadIntent.ts";
+import {
+  isCheckOrTestCommand,
+  isLandingOrCheckCommand,
+  isNonImplementationThread,
+} from "../peer/ThreadIntent.ts";
+import { checkNicePrefix, readMachineCheckPolicy } from "@t3tools/shared/machineCheckPolicy";
 import * as PortScanner from "../preview/PortScanner.ts";
 import { escapePowerShellStringLiteral } from "../process/externalLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -704,6 +709,8 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const { logsDir } = yield* ServerConfig.ServerConfig;
   const platform = yield* HostProcess.Platform;
+  const home = yield* HostProcess.HomeDirectory;
+  const hostname = yield* HostProcess.Hostname;
   const windowsJobHost = yield* WindowsJobHost;
   const windows = platform === "win32";
   const hostEnv = yield* HostProcess.Environment;
@@ -2372,6 +2379,9 @@ const make = Effect.gen(function* () {
     }
     if (!windows) {
       const { env, prefix } = posixLaunchEnvironment(hostCommandEnv, commandEnv);
+      const nice = isCheckOrTestCommand(command)
+        ? checkNicePrefix(readMachineCheckPolicy(home, hostname).settings, platform)
+        : [];
       const wrapper = {
         command: "/bin/sh",
         args: [
@@ -2382,6 +2392,7 @@ const make = Effect.gen(function* () {
           statusPath,
           path.join(directory, PID_FILE),
           ...prefix,
+          ...nice,
           resolveCommandShell(platform, env, shell ?? undefined).path,
           "-c",
           command,

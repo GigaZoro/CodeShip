@@ -9,6 +9,17 @@ const { isIP } = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { StringDecoder } = require("node:string_decoder");
+const {
+  CHECKOUTS_FOLDER,
+  DEFAULT_WARM_CHECKOUTS: KEPT_CHECKOUTS,
+  WARM_CHECKOUTS_ENV,
+  checkNicePrefix,
+  landingCheckoutsRoot,
+  landingCheckPolicyProblem,
+  landingCheckSlots,
+  machineBudgetSlots,
+  readMachineCheckPolicy,
+} = require("../../packages/shared/src/machineCheckPolicy.ts");
 const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
 const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
 const { failedChecksOf, startLandingRecord } = require("./landing-record.cjs");
@@ -1866,15 +1877,9 @@ function formatOverlaps(overlaps) {
   return lines.join("\n");
 }
 
-const GiB = 1024 ** 3;
-// Maximum warm checkouts a clone keeps between landings, so their node_modules, Vite+ task cache and Vitest module
-// cache outlive a check; bounded further by the machine's check budget so low-memory/core hosts do not thrash.
-const KEPT_CHECKOUTS = 2;
-const WARM_CHECKOUTS_ENV = "T3_LANDING_WARM_CHECKOUTS";
 const LOCAL_SLOT_POLL_MS = 250;
 const CLEANUP_GIT_TIMEOUT_MS = 15 * 1000;
 const RM_OPTIONS = { recursive: true, force: true, maxRetries: 3, retryDelay: 100 };
-const CHECKOUTS_FOLDER = "t3-landing-checkouts";
 const QUEUE_FOLDER = "queue";
 const QUEUE_TICKET = /^wait-(\d+)-[0-9a-f-]+\.lock$/;
 // Unique name for transient under-turn overflow slots so unlinked lockfiles never collide on inode reuse.
@@ -1913,16 +1918,9 @@ function isTransientWin32CantOpen(
   );
 }
 
-/** Matches scripts/check-changed.ts's defaultConcurrency(cores, totalMemBytes). */
-function machineBudgetSlots(cores = os.availableParallelism(), totalMemBytes = os.totalmem()) {
-  return Math.max(1, Math.min(Math.floor(cores / 2), Math.floor(totalMemBytes / (6 * GiB))));
-}
-
-function resolveWarmLimit(warmLimit) {
+function resolveWarmLimit(warmLimit, policy = readMachineCheckPolicy()) {
   if (Number.isInteger(warmLimit) && warmLimit >= 1) return warmLimit;
-  const fromEnv = Number(process.env[WARM_CHECKOUTS_ENV]);
-  if (Number.isInteger(fromEnv) && fromEnv >= 1) return fromEnv;
-  return Math.max(1, Math.min(KEPT_CHECKOUTS, machineBudgetSlots()));
+  return landingCheckSlots(policy, process.env);
 }
 
 /**
@@ -2007,18 +2005,9 @@ function lockCheckout(folder, slotName, options) {
  * dependency the commit lacks.
  */
 function checkoutsFolder(common) {
-  const home = os.homedir();
-  const platformCache = {
-    darwin: path.join(home, "Library", "Caches"),
-    win32: process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"),
-  };
-  const cache =
-    process.env.XDG_CACHE_HOME ||
-    // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests set XDG_CACHE_HOME.
-    platformCache[process.platform] ||
-    path.join(home, ".cache");
   const clone = createHash("sha256").update(common).digest("hex").slice(0, 16);
-  return path.join(cache, CHECKOUTS_FOLDER, clone);
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
+  return path.join(landingCheckoutsRoot(os.homedir(), process.env, process.platform), clone);
 }
 
 // A landing writes a checkout, its node_modules and git objects; running out halfway lost a landing's status (AB#6941).
@@ -2480,6 +2469,7 @@ async function acquireCheckoutSlot({
   cwd,
   role = "preWait",
   warmLimit,
+  policy = readMachineCheckPolicy(),
   now = Date.now,
   waitSlot = defaultWaitSlot,
   localSlotPollMs = LOCAL_SLOT_POLL_MS,
@@ -2490,10 +2480,11 @@ async function acquireCheckoutSlot({
     throw new Error(`landing: unknown checkout slot role "${role}"`);
   }
   throwIfAborted(signal);
+  const limit = resolveWarmLimit(warmLimit, policy);
+  if (limit === 0) throw new Error(`landing: ${landingCheckPolicyProblem(policy)}`);
   const common = fs.realpathSync.native(commonGitDir(cwd));
   const folder = checkoutsFolder(common);
   fs.mkdirSync(folder, { recursive: true });
-  const limit = resolveWarmLimit(warmLimit);
 
   const tryLockWarm = () => {
     for (let index = 0; index < limit; index += 1) {
@@ -3910,15 +3901,20 @@ async function refreshRebasedDependencies(
 
 async function runTreeCommand(
   command,
-  { cwd, stdio, env, signal, onSpawn, trackChild, isStopping },
+  { cwd, stdio, env, signal, onSpawn, trackChild, isStopping, nicePrefix = [] },
 ) {
   if (signal?.aborted || isStopping?.()) return { ok: false, stopped: true };
-  const { child, stop, done, group } = spawnTree(command, [], {
-    cwd,
-    shell: true,
-    stdio,
-    env,
-  });
+  const [nice, ...niceArgs] = nicePrefix;
+  const { child, stop, done, group } = spawnTree(
+    nice ?? command,
+    nice ? [...niceArgs, "/bin/sh", "-c", command] : [],
+    {
+      cwd,
+      shell: nice === undefined,
+      stdio,
+      env,
+    },
+  );
   const untrack = trackChild ? trackChild({ stop, done, group }) : () => {};
   onSpawn(child);
   signal?.addEventListener("abort", stop, { once: true });
@@ -3975,8 +3971,11 @@ async function runCheck(
     trackChild,
     isStopping,
     env: sourceEnv = process.env,
+    policy = readMachineCheckPolicy(),
   } = {},
 ) {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
+  const nicePrefix = checkNicePrefix(policy.settings, process.platform);
   const testStepMaxSeconds = resolveTestStepMaxSeconds(budgetSeconds, sourceEnv);
   const env = {
     ...withoutManagedCheckEnv(sourceEnv),
@@ -3993,6 +3992,7 @@ async function runCheck(
       onSpawn,
       trackChild,
       isStopping,
+      nicePrefix,
     });
   const runMeasuredCheck = async (step) => {
     const metricsDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-check-metrics-"));

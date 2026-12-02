@@ -1,0 +1,257 @@
+// @effect-diagnostics nodeBuiltinImport:off - Shared with standalone landing tooling.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+
+const CHECK_MEMORY_FLOOR = 6 * 1024 ** 3;
+export const DEFAULT_WARM_CHECKOUTS = 2;
+export const WARM_CHECKOUTS_ENV = "T3_LANDING_WARM_CHECKOUTS";
+export const CHECKOUTS_FOLDER = "t3-landing-checkouts";
+
+interface CheckPolicy {
+  readonly slots: number;
+  readonly nice: number;
+  readonly max_workers: number;
+  readonly min_available_memory_gib: number;
+  readonly workloads: ReadonlyArray<string>;
+}
+
+interface MachinePolicy {
+  readonly settings: CheckPolicy | null;
+  readonly disabledReason?: string;
+}
+const unmanaged: MachinePolicy = { settings: null };
+const disabled = (disabledReason: string): MachinePolicy => ({ settings: null, disabledReason });
+
+const workloads = [
+  "node",
+  "ts",
+  "vitest",
+  "agent-config",
+  "linux",
+  "docker",
+  "dotnet",
+  "testcontainers",
+];
+const policyKeys = ["slots", "nice", "max_workers", "min_available_memory_gib", "workloads"];
+const hostKey = (name: string) => name.trim().toLowerCase().split(".")[0];
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const record = (value: unknown): Record<string, unknown> => (isRecord(value) ? value : {});
+
+const integerIn = (value: unknown, min: number, max: number): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+
+function decodePolicy(value: unknown, machine: Record<string, unknown>): MachinePolicy {
+  if (value === undefined) return unmanaged;
+  if (!isRecord(value)) return disabled("check_slots must be an object");
+  const { slots, nice, max_workers, min_available_memory_gib, workloads: allowed } = value;
+  const mac = machine.os === "macos";
+  const linuxServer = machine.os === "linux" && machine.category === "personal-server";
+  const maxSlots = mac ? 4 : 16;
+  const minNice = mac ? 10 : 0;
+  const maxWorkers = mac ? 4 : 16;
+  if (Object.keys(value).some((key) => !policyKeys.includes(key))) {
+    return disabled("check_slots has an unknown setting");
+  }
+  if (!integerIn(slots, 1, maxSlots)) return disabled(`check_slots.slots must be 1–${maxSlots}`);
+  if (!integerIn(nice, minNice, 19)) return disabled(`check_slots.nice must be ${minNice}–19`);
+  if (!integerIn(max_workers, 1, maxWorkers)) {
+    return disabled(`check_slots.max_workers must be 1–${maxWorkers}`);
+  }
+  if (
+    typeof min_available_memory_gib !== "number" ||
+    !Number.isFinite(min_available_memory_gib) ||
+    min_available_memory_gib < 6
+  ) {
+    return disabled("check_slots.min_available_memory_gib must be at least 6");
+  }
+  if (
+    !Array.isArray(allowed) ||
+    allowed.length === 0 ||
+    new Set(allowed).size !== allowed.length ||
+    !allowed.every(
+      (kind: unknown): kind is string => typeof kind === "string" && workloads.includes(kind),
+    )
+  ) {
+    return disabled(
+      "check_slots.workloads must be nonempty and contain unique, supported workloads",
+    );
+  }
+  if (
+    !linuxServer &&
+    allowed.some((kind) => ["linux", "docker", "testcontainers"].includes(kind))
+  ) {
+    return disabled(
+      "check_slots.workloads may include linux, docker or testcontainers only on a Linux personal server",
+    );
+  }
+  return { settings: { slots, nice, max_workers, min_available_memory_gib, workloads: allowed } };
+}
+
+export function readMachineCheckPolicy(
+  home = NodeOS.homedir(),
+  hostname = NodeOS.hostname(),
+): MachinePolicy {
+  const agentConfig = NodePath.join(home, ".agents");
+  let reading = "fleet.json";
+  const read = (file: string): Record<string, unknown> => {
+    reading = file;
+    const value: unknown = JSON.parse(
+      NodeFS.readFileSync(NodePath.join(agentConfig, file), "utf8").replace(/^\uFEFF/, ""),
+    );
+    if (!isRecord(value) || !isRecord(value.machines)) throw new SyntaxError();
+    return value;
+  };
+  try {
+    const fleet = Object.entries(record(read("fleet.json").machines));
+    const key = hostKey(hostname);
+    const match =
+      fleet.find(([name]) => hostKey(name) === key) ??
+      fleet.find(([, entry]) => {
+        const { aliases } = record(entry);
+        return (
+          Array.isArray(aliases) &&
+          aliases.some((alias: unknown) => typeof alias === "string" && hostKey(alias) === key)
+        );
+      });
+    if (match === undefined) return unmanaged;
+    const [name, entry] = match;
+    const machine = record(entry);
+    if (machine.category === "corporate-work" || record(machine.traits).work === true) {
+      return disabled("fleet.json identifies this host as a job machine");
+    }
+    const manifest = Object.entries(record(read("machine-config.json").machines));
+    const keys = [name, ...(Array.isArray(machine.aliases) ? machine.aliases : [])]
+      .filter((alias): alias is string => typeof alias === "string")
+      .map(hostKey);
+    const policy = manifest.find(([host]) => keys.includes(hostKey(host)))?.[1];
+    return decodePolicy(record(policy).check_slots, machine);
+  } catch (error) {
+    const code = record(error).code;
+    if (code === "ENOENT") return unmanaged;
+    if (error instanceof SyntaxError) return disabled(`~/.agents/${reading} is malformed`);
+    return disabled(
+      `could not read ~/.agents/${reading}${typeof code === "string" ? ` (${code})` : ""}`,
+    );
+  }
+}
+
+export function machineBudgetSlots(
+  cores = NodeOS.availableParallelism(),
+  totalBytes = NodeOS.totalmem(),
+) {
+  return Math.max(1, Math.min(Math.floor(cores / 2), Math.floor(totalBytes / CHECK_MEMORY_FLOOR)));
+}
+
+export function landingCheckPolicyProblem(policy: MachinePolicy): string | undefined {
+  if (policy.disabledReason !== undefined) return policy.disabledReason;
+  if (policy.settings !== null) {
+    const missing = ["node", "ts", "vitest"].filter(
+      (kind) => !policy.settings?.workloads.includes(kind),
+    );
+    if (missing.length > 0)
+      return `check_slots.workloads lacks ${missing.join(", ")} for CodeShip checks`;
+  }
+  return undefined;
+}
+
+export function landingCheckSlots(
+  policy: MachinePolicy,
+  env: NodeJS.ProcessEnv,
+  cores?: number,
+  totalBytes?: number,
+): number {
+  if (landingCheckPolicyProblem(policy) !== undefined) return 0;
+  if (policy.settings !== null) return policy.settings.slots;
+  const override = Object.entries(env).find(([key]) => key.toUpperCase() === WARM_CHECKOUTS_ENV);
+  const slots = Number(override?.[1]);
+  return integerIn(slots, 1, Number.MAX_SAFE_INTEGER)
+    ? slots
+    : Math.min(DEFAULT_WARM_CHECKOUTS, machineBudgetSlots(cores, totalBytes));
+}
+
+export function checkMemoryFloor(settings: CheckPolicy | null): number {
+  return (settings?.min_available_memory_gib ?? 6) * 1024 ** 3;
+}
+
+export function checkMemoryAvailable(
+  availableBytes: number | null,
+  memoryShort: boolean,
+  floor = CHECK_MEMORY_FLOOR,
+): boolean {
+  return (
+    memoryShort === false &&
+    availableBytes !== null &&
+    Number.isFinite(availableBytes) &&
+    availableBytes >= floor
+  );
+}
+
+export function checkNicePrefix(
+  policy: CheckPolicy | null,
+  platform: NodeJS.Platform,
+  readPriority = NodeOS.getPriority,
+): string[] {
+  if (policy === null || policy.nice === 0 || (platform !== "linux" && platform !== "darwin"))
+    return [];
+  const delta = Math.min(policy.nice, Math.max(0, 19 - readPriority()));
+  return delta > 0 ? ["/usr/bin/nice", "-n", String(delta)] : [];
+}
+
+export function landingCheckoutsRoot(
+  home: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string {
+  const platformCache = {
+    darwin: NodePath.join(home, "Library", "Caches"),
+    win32: env.LOCALAPPDATA || NodePath.join(home, "AppData", "Local"),
+  };
+  return NodePath.join(
+    env.XDG_CACHE_HOME ||
+      platformCache[platform as keyof typeof platformCache] ||
+      NodePath.join(home, ".cache"),
+    CHECKOUTS_FOLDER,
+  );
+}
+
+/** Read-only lock probes also see landers launched outside the server, including over SSH. */
+export function countBusyLandingCheckouts(root: string): number {
+  const entries = (folder: string) => {
+    try {
+      return NodeFS.readdirSync(folder, { withFileTypes: true });
+    } catch (error) {
+      if (record(error).code === "ENOENT") return [];
+      throw error;
+    }
+  };
+
+  let count = 0;
+  for (const clone of entries(root)) {
+    if (!clone.isDirectory() || !/^[0-9a-f]{16}$/.test(clone.name)) continue;
+    const folder = NodePath.join(root, clone.name);
+    for (const file of entries(folder)) {
+      if (!file.isFile() || !/^(?:\d+|extra-[0-9a-f-]{36})\.lock$/.test(file.name)) continue;
+      const lockPath = NodePath.join(folder, file.name);
+      let db: NodeSqlite.DatabaseSync | undefined;
+      try {
+        db = new NodeSqlite.DatabaseSync(lockPath, { readOnly: true });
+        db.prepare("SELECT count(*) FROM sqlite_schema").get();
+      } catch (error) {
+        const code = record(error).errcode;
+        if (typeof code === "number" && (code & 0xff) === 5) count += 1;
+        else if (
+          typeof code !== "number" ||
+          (code & 0xff) !== 14 ||
+          NodeFS.statSync(lockPath, { throwIfNoEntry: false }) !== undefined
+        )
+          throw error;
+      } finally {
+        db?.close();
+      }
+    }
+  }
+  return count;
+}

@@ -6,13 +6,15 @@ import {
   type OrchestratorMcpCapabilitiesResult,
   type OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpFailure,
-  type OrchestratorMcpMachineCapacity,
+  OrchestratorMcpMachineCapacity,
   type OrchestratorMcpProviderCapability,
 } from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -28,6 +30,8 @@ import {
   ProjectionStoreThreadNotFoundError,
 } from "../orchestration-v2/ProjectionStore.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
+import { machineCheckTestHome, withIsolatedMachineChecks } from "./MachinePlacement.testkit.ts";
+import { isCheckOrTestCommand } from "./ThreadIntent.ts";
 
 const GIB = 1024 ** 3;
 const LOCAL_ENV_ID = EnvironmentId.make("env:local");
@@ -468,17 +472,17 @@ describe("MachinePlacement.readLocalCapacity", () => {
                   : Option.none(),
               ),
           },
-        });
+        }).pipe(withIsolatedMachineChecks);
 
         assert.equal(capacity.loadAverage1m, 0);
         assert.equal(capacity.cpuCores, 16);
         assert.equal(capacity.loadPerCore, 0);
         // 5 live active turn threads + 2 landing-only threads (archived + deleted excluded)
         assert.equal(capacity.activeThreads, 7);
-        assert.equal(capacity.activeLandingCommands, 3);
-        // min(floor(16/2)=8, floor(24GiB/6GiB)=4) = 4
-        assert.equal(capacity.checkSlots, 4);
-        assert.equal(capacity.freeCheckSlots, 1);
+        assert.equal(capacity.activeLandingCommands, 2);
+        // The default warm-checkout limit is two per clone, even on a large host.
+        assert.equal(capacity.checkSlots, 2);
+        assert.equal(capacity.freeCheckSlots, 0);
         assert.equal(capacity.availableMemoryBytes, 24 * GIB);
         assert.equal(capacity.totalMemoryBytes, 64 * GIB);
         assert.equal(capacity.memoryShort, false);
@@ -511,10 +515,10 @@ describe("MachinePlacement.readLocalCapacity", () => {
           projects: {
             getWithRepositoryIdentity: () => Effect.die("unused"),
           },
-        });
+        }).pipe(withIsolatedMachineChecks);
         assert.equal(nonFiniteCapacity.cpuCores, 0);
         assert.equal(nonFiniteCapacity.loadAverage1m, 0);
-        assert.equal(nonFiniteCapacity.checkSlots, 1);
+        assert.equal(nonFiniteCapacity.checkSlots, 2);
 
         const capacity = yield* MachinePlacement.readLocalCapacity({
           hostResources: Option.none(),
@@ -531,7 +535,7 @@ describe("MachinePlacement.readLocalCapacity", () => {
             getWithRepositoryIdentity: () =>
               Effect.die("should not be called when no active threads"),
           },
-        });
+        }).pipe(withIsolatedMachineChecks);
         assert.isTrue(capacity.cpuCores >= 0);
         assert.isTrue(capacity.checkSlots >= 1);
         assert.equal(capacity.activeThreads, 0);
@@ -539,6 +543,73 @@ describe("MachinePlacement.readLocalCapacity", () => {
         assert.equal(capacity.memoryShort, true);
         assert.deepEqual(capacity.activeImplementationThreadsByRepo, {});
       }),
+  );
+
+  it.effect("publishes the fleet policy and closes its free slots below the memory floor", () =>
+    Effect.gen(function* () {
+      const { home, write } = yield* machineCheckTestHome;
+      yield* write("fleet.json", {
+        machines: { Laptop: { os: "macos", category: "personal-dev", aliases: ["workstation"] } },
+      });
+      yield* write("machine-config.json", {
+        machines: {
+          Laptop: {
+            check_slots: {
+              slots: 3,
+              nice: 10,
+              max_workers: 4,
+              min_available_memory_gib: 8,
+              workloads: ["node", "ts", "vitest", "agent-config"],
+            },
+          },
+        },
+      });
+
+      // The decoded fields are the input to agent-config's tools/check-placement.mjs.
+      const decode = Schema.decodeUnknownEffect(OrchestratorMcpMachineCapacity);
+      for (const [availableMemoryBytes, memoryShort] of [
+        [8 * GIB, false],
+        [8 * GIB - 1, true],
+      ] as const) {
+        const capacity = yield* decode(
+          yield* MachinePlacement.readLocalCapacity({
+            hostResources: Option.some({
+              read: Effect.succeed({
+                sampledAt: 1_000,
+                cpuUtilization: 0,
+                cpuCount: 12,
+                availableMemoryBytes,
+                totalMemoryBytes: 24 * GIB,
+                loadAverage: null,
+              }),
+            }),
+            memoryAdmission: { shortage: Effect.succeed(null) },
+            projections: Option.none(),
+            projects: { getWithRepositoryIdentity: () => Effect.die("unused") },
+          }).pipe(
+            Effect.provideService(HostProcess.HomeDirectory, home),
+            Effect.provideService(HostProcess.Hostname, "WORKSTATION.local"),
+            Effect.provideService(HostProcess.Environment, { T3_LANDING_WARM_CHECKOUTS: "9" }),
+          ),
+        );
+        assert.deepEqual(
+          {
+            availableMemoryBytes: capacity.availableMemoryBytes,
+            memoryShort: capacity.memoryShort,
+            activeLandingCommands: capacity.activeLandingCommands,
+            checkSlots: capacity.checkSlots,
+            freeCheckSlots: capacity.freeCheckSlots,
+          },
+          {
+            availableMemoryBytes,
+            memoryShort,
+            activeLandingCommands: 0,
+            checkSlots: 3,
+            freeCheckSlots: memoryShort ? 0 : 3,
+          },
+        );
+      }
+    }),
   );
 
   it.effect("publishes the cap tuner's per-repository caps and landing waits", () =>
@@ -558,12 +629,32 @@ describe("MachinePlacement.readLocalCapacity", () => {
         projections: Option.none(),
         projects: { getWithRepositoryIdentity: () => Effect.die("unused") },
         repoCapTuner: Option.some({ published: Effect.succeed(published) }),
-      });
+      }).pipe(withIsolatedMachineChecks);
       assert.deepEqual(capacity.repoImplementationCapByRepo, published.repoImplementationCapByRepo);
       assert.deepEqual(capacity.landingWaitForTurnByRepo, published.landingWaitForTurnByRepo);
       assert.deepEqual(capacity.repoCapDecisionByRepo, published.repoCapDecisionByRepo);
     }),
   );
+});
+
+describe("heavy check command detection", () => {
+  it.each([
+    ["CI=1 vp test run something.test.ts", true],
+    ["timeout 900 vp test", true],
+    ["(cd x && vp run --filter t3 test)", true],
+    ["vp check", true],
+    ["pnpm test", true],
+    ["dotnet test", true],
+    ["node scripts/check-changed.ts", true],
+    ["node --test check.test.cjs", true],
+    ["vp run test:cached", true],
+    ["vp run docs", false],
+    ["node .github/scripts/landing-turn.cjs land", false],
+    ["git log --grep='vp test'", false],
+    ["pnpm install", false],
+  ] as const)("classifies %s", (command, expected) => {
+    assert.equal(isCheckOrTestCommand(command), expected);
+  });
 });
 
 describe("MachinePlacement.resolveAutomaticPlacement", () => {
@@ -1011,6 +1102,8 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
         const envTimedOut = EnvironmentId.make("env:timed-out");
         const envOldPeer = EnvironmentId.make("env:old");
         const envMemShort = EnvironmentId.make("env:mem-short");
+        const envLowMemory = EnvironmentId.make("env:low-memory");
+        const envUnknownMemory = EnvironmentId.make("env:unknown-memory");
         const envNoRepo = EnvironmentId.make("env:no-repo");
         const envAmbiguous = EnvironmentId.make("env:ambiguous");
         const envWrongProvider = EnvironmentId.make("env:wrong-provider");
@@ -1038,6 +1131,8 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
               makeLink(envTimedOut),
               makeLink(envOldPeer),
               makeLink(envMemShort),
+              makeLink(envLowMemory),
+              makeLink(envUnknownMemory),
               makeLink(envNoRepo),
               makeLink(envAmbiguous),
               makeLink(envWrongProvider),
@@ -1048,10 +1143,20 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
             readCapabilities: (_scope, envId) => {
               if (envId === envTimedOut) return Deferred.await(stalled);
               if (envId === envOldPeer) return Effect.succeed(makeCapabilities());
-              if (envId === envMemShort) {
+              if (envId === envMemShort || envId === envLowMemory || envId === envUnknownMemory) {
                 return Effect.succeed(
                   makeCapabilities({
-                    capacity: makeCapacity({ memoryShort: true, activeThreads: 0, loadPerCore: 0 }),
+                    capacity: makeCapacity({
+                      memoryShort: envId === envMemShort,
+                      availableMemoryBytes:
+                        envId === envUnknownMemory
+                          ? null
+                          : envId === envLowMemory
+                            ? 6 * GIB - 1
+                            : 24 * GIB,
+                      activeThreads: 0,
+                      loadPerCore: 0,
+                    }),
                     providers: [
                       makeProvider({
                         providerInstanceId: ProviderInstanceId.make("claude"),

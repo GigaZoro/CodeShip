@@ -22,6 +22,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { withIsolatedMachineChecks } from "../../../peer/MachinePlacement.testkit.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Cause from "effect/Cause";
@@ -139,7 +140,7 @@ const clientLaunchHarness = (input: {
     readonly forwarding: Partial<PeerForwarding.PeerForwarding["Service"]>;
     readonly repositoryIdentity: RepositoryIdentity;
     /** Open landing turns here, each taking a check slot. */
-    readonly localLandingCommands: () => number;
+    readonly localCheckCommands: () => number;
   };
   /** A thread calls instead of a client: the first shell, whose parents follow it. */
   readonly callerThreads?: ReadonlyArray<{
@@ -377,9 +378,9 @@ const clientLaunchHarness = (input: {
       getUsageLimitedProviderInstances: () => Effect.succeed(input.limited ?? new Map()),
       getActiveTurnWorkspaces: () => Effect.succeed([]),
       getOpenCommandTasks: Effect.sync(() =>
-        Array.from({ length: input.peers?.localLandingCommands() ?? 0 }, () => ({
+        Array.from({ length: input.peers?.localCheckCommands() ?? 0 }, () => ({
           threadClosed: null,
-          command: "node .github/scripts/landing-turn.cjs land",
+          command: "vp run check:changed",
           parentThreadId: ThreadId.make("thread:landing"),
         })),
       ) as never,
@@ -2115,7 +2116,7 @@ it.effect(
         totalMemoryBytes: 64 * 1024 ** 3,
         memoryShort: false,
       };
-      const local = { landingCommands: 1 };
+      const local = { checkCommands: 2 };
       const forwardedLaunches: Array<Record<string, unknown>> = [];
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
       const { projectId, dependencies } = clientLaunchHarness({
@@ -2124,7 +2125,7 @@ it.effect(
         workspaceRoot: repo,
         peers: {
           repositoryIdentity,
-          localLandingCommands: () => local.landingCommands,
+          localCheckCommands: () => local.checkCommands,
           links: [
             {
               environmentId: peerId,
@@ -2258,7 +2259,7 @@ it.effect(
 
       // A retry after a lost reply goes back to the same machine, even once this one is free.
       yield* launch({ clientRequestId: "placed-once" });
-      local.landingCommands = 0;
+      local.checkCommands = 0;
       yield* launch({ clientRequestId: "placed-once" });
       expect(forwardedLaunches.map((forwarded) => forwarded.environmentId)).toEqual([
         peerId,
@@ -2272,7 +2273,7 @@ it.effect(
       expect(yield* launch({})).toMatchObject({ projectId });
       expect(launched).toHaveLength(4);
       expect(forwardedLaunches).toHaveLength(5);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    }).pipe(withIsolatedMachineChecks, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("a retried worktree launch replays after its base ref is gone", () =>

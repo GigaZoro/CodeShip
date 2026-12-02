@@ -64,6 +64,7 @@ const fixture = (root) => {
     ".github/scripts/process-tree.cjs",
     ".github/scripts/worktree-lock.cjs",
     "packages/shared/src/windowsProcessTreeScript.ts",
+    "packages/shared/src/machineCheckPolicy.ts",
   ]) {
     write(file, fs.readFileSync(path.join(repoRoot, file), "utf8"));
   }

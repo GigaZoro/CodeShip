@@ -68,6 +68,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as ServerSettings from "../serverSettings.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import { machineCheckTestHome } from "../peer/MachinePlacement.testkit.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -1555,6 +1556,52 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
   );
 
   describe.skipIf(isWindowsHost)("POSIX shell and process groups", () => {
+    it.effect("starts heavy checks at the machine policy's lower priority", () =>
+      Effect.gen(function* () {
+        const { home, write } = yield* machineCheckTestHome;
+        yield* write("fleet.json", {
+          machines: { Fixture: { os: "macos", category: "personal-dev" } },
+        });
+        yield* write("machine-config.json", {
+          machines: {
+            Fixture: {
+              check_slots: {
+                slots: 3,
+                nice: 10,
+                max_workers: 4,
+                min_available_memory_gib: 6,
+                workloads: ["node", "ts", "vitest"],
+              },
+            },
+          },
+        });
+        const chat = yield* liveChat("command-check-nice");
+        NodeFS.writeFileSync(
+          NodePath.join(chat.workspace, "check.test.cjs"),
+          "console.log('priority=' + require('node:os').getPriority());",
+        );
+        const started = yield* withServer((runner) =>
+          runner
+            .run(
+              callerOf(chat.threadId),
+              keyed({
+                command: `node --test check.test.cjs`,
+              }),
+            )
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        ).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provideService(HostProcess.Hostname, "Fixture"),
+        );
+        const task = yield* taskOf(chat.threadId, started.taskId);
+        assert.equal(task?.status, "completed");
+        assert.include(
+          NodeFS.readFileSync(started.logPath, "utf8"),
+          `priority=${Math.min(19, NodeOS.getPriority() + 10)}`,
+        );
+      }),
+    );
+
     describe.skipIf(!holdsGroups)(
       "where a holder keeps the number of a group its wrapper left",
       () => {

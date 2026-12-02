@@ -27,6 +27,12 @@ const {
 } = require("./landing-turn.cjs");
 const { dirtyMarkerHost, readProcessStarted } = require("./worktree-lock.cjs");
 const { endGroup } = require("./process-tree.cjs");
+const {
+  checkNicePrefix,
+  countBusyLandingCheckouts,
+  landingCheckSlots,
+  readMachineCheckPolicy,
+} = require("../../packages/shared/src/machineCheckPolicy.ts");
 const { checkoutFixture, running } = require("./landing-turn.testkit.cjs");
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- a plain node test, with no Effect runtime
@@ -514,6 +520,7 @@ test("a kept checkout left dirty by a SIGKILLed holder rebuilds cleanly instead 
     let used;
     try {
       used = await holder.directory;
+      assert.equal(countBusyLandingCheckouts(path.dirname(path.dirname(used))), 1);
       // The holder died in a checkout: index half-updated, file half-written, git lock left, node_modules potentially poisoned.
       fs.mkdirSync(path.join(used, "node_modules"));
       fs.writeFileSync(path.join(used, "node_modules/marker"), "");
@@ -525,6 +532,7 @@ test("a kept checkout left dirty by a SIGKILLed holder rebuilds cleanly instead 
       holder.child.kill("SIGKILL");
       await holder.exited;
     }
+    assert.equal(countBusyLandingCheckouts(path.dirname(path.dirname(used))), 0);
 
     const check = () =>
       withPrivateCheckout({ cwd: dir, commit: second, warmLimit: 1 }, (directory, context) => {
@@ -1234,6 +1242,27 @@ test("SQLITE_BUSY/win32 SQLITE_CANTOPEN, boot host & process start parsing, mach
   assert.equal(machineBudgetSlots(16, 64 * GiB), 8);
   assert.equal(resolveWarmLimit(1), 1);
   assert.equal(resolveWarmLimit(3), 3);
+  const policy = {
+    slots: 3,
+    nice: 10,
+    max_workers: 4,
+    min_available_memory_gib: 6,
+    workloads: ["node", "ts", "vitest"],
+  };
+  assert.equal(resolveWarmLimit(undefined, { settings: policy }), 3);
+  assert.equal(
+    resolveWarmLimit(undefined, { settings: policy }),
+    landingCheckSlots({ settings: policy }, {}, 12, 24 * GiB),
+  );
+  assert.equal(resolveWarmLimit(undefined, { settings: { ...policy, workloads: ["dotnet"] } }), 0);
+  assert.deepEqual(
+    checkNicePrefix(policy, "linux", () => 15),
+    ["/usr/bin/nice", "-n", "4"],
+  );
+  assert.deepEqual(
+    checkNicePrefix(policy, "darwin", () => 19),
+    [],
+  );
 
   // Tightened landingCheckout validation requires 16-hex clone folder and numeric or extra-<uuid> slot basename.
   assert.equal(landingCheckout("/cache/t3-landing-checkouts/0123456789abcdef/0"), true);
@@ -1247,6 +1276,60 @@ test("SQLITE_BUSY/win32 SQLITE_CANTOPEN, boot host & process start parsing, mach
   assert.equal(landingCheckout("/cache/t3-landing-checkouts/0123456789abcdef/feature"), false);
   assert.equal(landingCheckout(`/tmp/t3-landing-${randomUUID()}`), true);
   assert.equal(landingCheckout("/home/user/worktrees/my-branch"), false);
+});
+
+test("refuses a checkout with the reason its declared check policy cannot run it", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "t3-check-policy-"));
+  const agents = path.join(home, ".agents");
+  const fleet = (category = "personal-dev") => ({
+    machines: { Laptop: { os: "macos", category, aliases: ["workstation"] } },
+  });
+  const settings = {
+    slots: 3,
+    nice: 10,
+    max_workers: 4,
+    min_available_memory_gib: 6,
+    workloads: ["node", "ts", "vitest"],
+  };
+  const manifest = path.join(agents, "machine-config.json");
+  const writeFleet = (value) =>
+    fs.writeFileSync(path.join(agents, "fleet.json"), JSON.stringify(value));
+  const writePolicy = (value) =>
+    fs.writeFileSync(
+      manifest,
+      JSON.stringify({
+        machines: { Laptop: { check_slots: value } },
+      }),
+    );
+  const read = () => readMachineCheckPolicy(home, "WORKSTATION.local");
+
+  try {
+    fs.mkdirSync(agents);
+    writeFleet(fleet());
+    assert.equal(read().settings, null);
+    writePolicy(settings);
+    assert.deepEqual(read().settings, settings);
+    for (const [invalid, detail] of [
+      [{ ...settings, tuning: 1 }, /unknown setting/],
+      [{ ...settings, slots: 5 }, /check_slots.slots must be 1–4/],
+      [{ ...settings, nice: 5 }, /check_slots.nice must be 10–19/],
+      [{ ...settings, max_workers: 5 }, /check_slots.max_workers must be 1–4/],
+      [{ ...settings, workloads: [...settings.workloads, "docker"] }, /Linux personal server/],
+      [{ ...settings, workloads: ["node", "ts"] }, /lacks vitest/],
+    ]) {
+      writePolicy(invalid);
+      await assert.rejects(acquireCheckoutSlot({ cwd: home, policy: read() }), detail);
+    }
+    fs.writeFileSync(manifest, "{ invalid");
+    await assert.rejects(
+      acquireCheckoutSlot({ cwd: home, policy: read() }),
+      /machine-config.json is malformed/,
+    );
+    writeFleet(fleet("corporate-work"));
+    await assert.rejects(acquireCheckoutSlot({ cwd: home, policy: read() }), /job machine/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("runCheck skips spawning checkCommand when checkout teardown starts right after install", async () => {

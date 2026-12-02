@@ -29,6 +29,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
+import { withIsolatedMachineChecks } from "./MachinePlacement.testkit.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as RepoCapTuner from "./RepoCapTuner.ts";
@@ -895,7 +896,7 @@ describe("RepoConcurrencyAdmission.check", () => {
         const checkTarget = Effect.gen(function* () {
           const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
           return yield* admission.check({ projectId: TARGET_PROJECT_ID });
-        });
+        }).pipe(withIsolatedMachineChecks);
 
         const atDefault = yield* checkTarget.pipe(Effect.provide(admissionWith(4)));
         const tuned = yield* checkTarget.pipe(Effect.provide(admissionWith(5)));
@@ -903,10 +904,10 @@ describe("RepoConcurrencyAdmission.check", () => {
         assert.isFalse(atDefault.allowed);
         assert.isTrue(tuned.allowed);
         assert.equal(tuned.limit, 5);
-        // 8 cores and 24 GiB give 4 free slots here; peer B did not answer, so only peer A's 3 add.
+        // Two local landing slots and three slots on the answering peer.
         assert.deepStrictEqual(
           stepInputs.map((input) => input.fleetFreeCheckSlots),
-          [7, 7],
+          [5, 5],
         );
         assert.deepStrictEqual(stepInputs[0]?.peerDays, [yesterday]);
         assert.deepStrictEqual(stepInputs[0]?.peerDecisions, [decision]);
@@ -995,7 +996,7 @@ describe("RepoConcurrencyAdmission.withReservation", () => {
             memoryAdmission,
             projections: Option.some(projections),
             projects,
-          });
+          }).pipe(withIsolatedMachineChecks);
           assert.equal(
             RepoConcurrencyAdmission.maxRepoCountForKeys(
               localCapacity.activeImplementationThreadsByRepo,

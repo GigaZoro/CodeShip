@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Vite configs load this before any Effect runtime exists.
 import * as NodeOS from "node:os";
+import { readMachineCheckPolicy } from "@t3tools/shared/machineCheckPolicy";
 
 // Every vitest config takes its worker cap from here. Vitest defaults to about one worker per core,
 // and a machine runs several worktrees' test runs at once, so the default multiplies by the number
@@ -15,4 +16,8 @@ export function resolveTestMaxWorkers(
   return env.CI ? cores : Math.min(LOCAL_TEST_WORKERS, cores);
 }
 
-export const TEST_MAX_WORKERS = resolveTestMaxWorkers();
+const { settings } = readMachineCheckPolicy();
+export const TEST_MAX_WORKERS = Math.min(
+  resolveTestMaxWorkers(),
+  settings?.max_workers ?? Infinity,
+);

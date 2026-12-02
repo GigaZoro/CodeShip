@@ -104,6 +104,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as CommandRunner from "../commandRunner/CommandRunner.ts";
 import * as MachinePlacement from "../peer/MachinePlacement.ts";
+import { withIsolatedMachineChecks } from "../peer/MachinePlacement.testkit.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
@@ -12080,15 +12081,18 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.equal(result.capacity?.cpuCores, 12);
         assert.equal(result.capacity?.loadAverage1m, 3.0);
         assert.equal(result.capacity?.loadPerCore, 0.25);
-        assert.equal(result.capacity?.checkSlots, 5);
-        assert.equal(result.capacity?.freeCheckSlots, 4);
-        assert.equal(result.capacity?.activeLandingCommands, 1);
+        assert.equal(result.capacity?.checkSlots, 2);
+        assert.equal(result.capacity?.freeCheckSlots, 2);
+        assert.equal(result.capacity?.activeLandingCommands, 0);
         assert.equal(result.capacity?.activeThreads, 2);
         assert.equal(result.capacity?.memoryShort, false);
         assert.deepEqual(result.capacity?.activeImplementationThreadsByRepo, {
           "github.com/gigazoro/codeship": 1,
         });
-      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }).pipe(
+        Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))),
+        withIsolatedMachineChecks,
+      );
     }),
   );
 
@@ -12302,7 +12306,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                   ...(input.delegateTarget === undefined ? {} : { target: input.delegateTarget }),
                 })
                 .pipe(Effect.result);
-            }).pipe(Effect.provide(layer));
+            }).pipe(Effect.provide(layer), withIsolatedMachineChecks);
 
             return {
               outcome,
@@ -13160,7 +13164,10 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               getWithRepositoryIdentity: (id: ProjectId) =>
                 Effect.succeed(id === projectId ? Option.some(projectRecord) : Option.none()),
             } as unknown as ProjectService.ProjectService["Service"],
-          }).pipe(Effect.provideService(HostProcess.Platform, "linux" as NodeJS.Platform));
+          }).pipe(
+            Effect.provideService(HostProcess.Platform, "linux" as NodeJS.Platform),
+            withIsolatedMachineChecks,
+          );
           assert.equal(
             RepoConcurrencyAdmission.maxRepoCountForKeys(
               capacity.activeImplementationThreadsByRepo,
