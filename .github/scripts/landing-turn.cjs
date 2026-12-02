@@ -5472,6 +5472,33 @@ function parseLandArgs(command, rest) {
   return null;
 }
 
+/**
+ * Runs the landing again from its rebased copy of this script, as a child that a stop of this process reaches too:
+ * the stop would otherwise end only this process and leave the relaunched landing and its check running.
+ */
+function relaunchLanding(cwd, args, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [__filename, ...args], { cwd, stdio: "inherit", env });
+    let stopped = false;
+    const forward = (stopSignal) => {
+      stopped = true;
+      child.kill(stopSignal);
+    };
+    const stopForwarding = () => {
+      for (const stopSignal of STOP_SIGNALS) process.removeListener(stopSignal, forward);
+    };
+    for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, forward);
+    child.on("error", (error) => {
+      stopForwarding();
+      reject(error);
+    });
+    child.on("exit", (status, signal) => {
+      stopForwarding();
+      resolve({ status, signal, stopped });
+    });
+  });
+}
+
 async function main(
   argv,
   {
@@ -5578,12 +5605,17 @@ async function main(
               ...checkoutContext,
               env,
             })),
+      }).catch((error) => {
+        // A conflict ends with a result line like every other outcome, so a caller (a remote landing's included)
+        // reads it as a conflict to resolve, not as a failure to run again.
+        if (error?.landingStatus !== "conflict") throw error;
+        console.error(error.message);
+        return { status: "conflict" };
       });
       if (result.status === "rebased") {
-        const relaunch = spawnSync(
-          process.execPath,
+        const relaunch = await relaunchLanding(
+          cwd,
           [
-            __filename,
             "land-rebased",
             "--base",
             result.base,
@@ -5591,13 +5623,9 @@ async function main(
             result.head,
             ...(finalizeCommand ? ["--finalize", finalizeCommand] : []),
           ],
-          {
-            cwd,
-            stdio: "inherit",
-            env: { ...process.env, [RECORD_ENV]: carry },
-          },
+          { ...process.env, [RECORD_ENV]: carry },
         );
-        if (relaunch.status === 0 || relaunch.signal) staysForWork = false;
+        if (relaunch.status === 0 || relaunch.signal || relaunch.stopped) staysForWork = false;
         return relaunch.status ?? 1;
       }
       console.log(JSON.stringify(result));

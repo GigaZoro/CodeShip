@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { execFileSync, spawnSync } = require("node:child_process");
+const { execFileSync, spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -16,7 +16,10 @@ const {
   testing: { rebaseOnto, release, runCheck, tryAcquire, withPrivateCheckout },
 } = require("./landing-turn.cjs");
 const { startLandingRecord } = require("./landing-record.cjs");
-const { setup, watchPushRecord } = require("./landing-turn.testkit.cjs");
+const { copyLanderScripts, setup, watchPushRecord } = require("./landing-turn.testkit.cjs");
+
+// oxlint-disable-next-line t3code/no-global-process-runtime -- plain CommonJS node:test script
+const POSIX_ONLY = { skip: process.platform === "win32" };
 
 /** The landing records in the lander's Git folder, oldest first; `file` names the current or the rotated one. */
 function recordsOf(lander, file = "landings.jsonl") {
@@ -570,7 +573,7 @@ test("a landing refuses a third check:changed of code that failed it twice, nami
   }
 });
 
-test("a landing that rebases before its wait and its relaunch record one line between them, a conflict one of its own", async (t) => {
+test("a landing that rebases before its wait and its relaunch record one line between them, a conflict one of its own and its result line", async (t) => {
   const { root, git, clone, commit } = setup();
   try {
     const dir = clone("lander");
@@ -595,7 +598,9 @@ test("a landing that rebases before its wait and its relaunch record one line be
 
     // As the first process starts the relaunch: its record's state in the environment, which no check may inherit.
     process.env[RECORD_ENV] = carried;
-    t.mock.method(console, "log", () => {});
+    const logs = [];
+    t.mock.method(console, "log", (line) => logs.push(String(line)));
+    t.mock.method(console, "error", () => {});
     const code = await main(["land-rebased", "--base", rebased.base, "--head", rebased.head], {
       cwd: dir,
       check: () => !(RECORD_ENV in process.env),
@@ -639,11 +644,107 @@ test("a landing that rebases before its wait and its relaunch record one line be
       [recordsOf(dir).length, conflict.status, conflict.stage, Object.keys(conflict.phases)],
       [2, "conflict", "before-wait", ["rebase"]],
     );
+    // A caller, a remote landing's included, reads the conflict from the result line, as every other outcome.
+    assert.equal(
+      await main(["land", "--local"], { cwd: dir, check: () => assert.fail("checked") }),
+      1,
+    );
+    assert.deepEqual(JSON.parse(logs.at(-1)), { status: "conflict" });
   } finally {
     delete process.env[RECORD_ENV];
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test(
+  "a stop sent to a landing alone ends the landing it relaunched after its rebase",
+  POSIX_ONLY,
+  async () => {
+    const { root, origin, git, clone, commit } = setup();
+    const pids = path.join(root, "check-pids");
+    try {
+      const seed = clone("seed-relaunch");
+      copyLanderScripts(seed);
+      git(seed, "add", ".");
+      git(seed, "commit", "-qm", "add landing scripts");
+      git(seed, "push", "-q", "origin", "HEAD:main");
+      const local = clone("local-relaunch");
+      git(local, "switch", "-q", "-c", "cs/relaunch");
+      commit(local, "relaunch.txt");
+      const mover = clone("mover-relaunch");
+      commit(mover, "newer.txt");
+      git(mover, "push", "-q", "origin", "HEAD:main");
+      const moved = git(origin, "rev-parse", "main");
+
+      const bin = path.join(root, "bin");
+      const finished = path.join(root, "check-finished");
+      fs.mkdirSync(bin);
+      // A check the stop misses outlives its sleep and lands; one it ends never writes the marker.
+      fs.writeFileSync(
+        path.join(bin, "vp"),
+        [
+          "#!/bin/sh",
+          'case "$*" in *check:changed*)',
+          "  sleep 120 & SLEEPER=$!",
+          '  printf "%s %s\\n" "$$" "$SLEEPER" > "$CHECK_PIDS"; echo VP-CHECK-WAITING; wait "$SLEEPER"',
+          '  : > "$CHECK_FINISHED"',
+          "  ;; esac",
+          "exit 0",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const lander = spawn(
+        process.execPath,
+        [path.join(local, ".github", "scripts", "landing-turn.cjs"), "land", "--local"],
+        {
+          cwd: local,
+          env: {
+            ...process.env,
+            PATH: `${bin}:${path.dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+            CHECK_PIDS: pids,
+            CHECK_FINISHED: finished,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      // The check inherits the lander's output, so it closes only once every process of the check is gone.
+      const closed = new Promise((resolve) => lander.on("close", (code) => resolve(code)));
+      let output = "";
+      await new Promise((resolve, reject) => {
+        const watch = (chunk) => {
+          output += chunk.toString("utf8");
+          if (output.includes("VP-CHECK-WAITING")) resolve();
+        };
+        lander.stdout.on("data", watch);
+        lander.stderr.on("data", watch);
+        lander.on("exit", () =>
+          reject(new Error(`the landing ended before its check ran:\n${output}`)),
+        );
+      });
+
+      lander.kill("SIGTERM");
+      assert.notEqual(await closed, 0);
+      assert.equal(
+        fs.existsSync(finished),
+        false,
+        "the relaunched landing's check ran on after the stop",
+      );
+      assert.equal(git(origin, "rev-parse", "main"), moved);
+    } finally {
+      if (fs.existsSync(pids)) {
+        for (const pid of fs.readFileSync(pids, "utf8").trim().split(" ").map(Number)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch (error) {
+            if (error.code !== "ESRCH") throw error;
+          }
+        }
+      }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
 
 test("a record that cannot be written warns once and leaves the landing's outcome as it was", async (t) => {
   const { root, origin, git, clone, commit } = setup();
