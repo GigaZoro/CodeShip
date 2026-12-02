@@ -11,9 +11,10 @@ project:
     iteration_path: CodeShip
 delivery:
   tier: active
-  # The engine accepts only pull_request outside agent-config, while CodeShip ships finished work straight to main
-  # (AGENTS.md "Ship finished work"); SimpleTrading AB#9214 tracks letting it name that landing.
-  landing: pull_request
+  landing: ship-skill
+  workflows:
+    autopilot:
+      mode: scheduled
 verify:
   commands:
     - node ~/.agents/tools/secret-scan.mjs --ref HEAD --base origin/main --repo-dir .
