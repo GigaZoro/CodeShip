@@ -152,6 +152,27 @@ The server tunes the per-repository implementation cap from yesterday's `waitFor
 
 The tuner makes one decision per completed UTC day and keeps the automatic cap between 3 and 8. An estimated fleet median wait (the landing-count-weighted median of each machine's p50) under 2 minutes, with at least 4 free check slots at every sample that day, raises the cap by two. A wait under 10 minutes with at least 2 free slots at every sample raises it by one when the two-slot criteria are unmet. An estimated median wait over 60 minutes lowers the cap by two, and a wait over 30 minutes through 60 minutes lowers it by one.
 
+## Repository capacity replay
+
+Run the replay on each machine that recorded skips. Take a consistent SQLite backup of its `statev2.sqlite` with the SQLite backup API. Copy `scheduled-task-launches.ndjson`, `boot-service.log`, and their `.1` rotations from the same server's logs directory. Use the same exclusive UTC end time on each machine, at or before snapshot capture.
+
+```sh
+node scripts/repo-capacity-replay.ts --db /path/to/backup.sqlite --logs /path/to/copied/logs --until 2026-12-02T23:08:27Z
+```
+
+The report defaults to seven rolling days and reads landing records from the registered Git checkouts on the machine. Run it where those checkouts and their logs still exist. It combines matching run and journal entries and counts consecutive two-minute deferrals for a task as one opportunity, using the first refusal seen in the window. Evidence on later retries is counted separately. Aligned deferrals with the same task and scheduled time count once. Compare represented attempts for current tasks with the daily SQLite counters for complete UTC days. The report lists journal entries for removed tasks separately because removing a task clears its counters. Log rotation can hide older attempts.
+
+The coverage denominator includes unknowns. The replay allows two minutes for a standalone landing command to finish after a push and for a parent to receive a terminal child’s result. It assigns the zombie bucket when distinct recovered stale slots match or exceed the shortfall against the recorded cap. Competing work on a delegate’s parent disqualifies that holder. Shared landing units and ambiguous shell commands can remain unknown. An active-count/cap pair alone cannot establish that every active slot is doing live work. Current peer or provider status is unsuitable for historical decisions.
+
+If a contemporaneous source retained decision evidence, pass `--observations <path>` with a JSON array keyed by `taskId` and ISO `scheduledFor` on that machine. Supply only observed facts. Omit fields when evidence is missing.
+
+- `quota` is `blocked` when all eligible provider routes lacked allowance, or `available` when one had allowance.
+- `otherRepos` is `open` when another eligible repository had a slot, or `full` when all were checked and none had room.
+- `placement` is `sent-to-server` when the same opening went to the server while the reporting machine was idle and eligible, or `no-opening` when placement could not help.
+- `liveSlots` and `limit` are the verified live slot count and cap for the target repository. A truly-full classification also requires available quota, full alternate repositories, and no placement opening.
+
+When several positive causes apply, quota comes first, then a zombie holder, spillover, and placement. For truly full opportunities, the report samples the first landing in the same repository in the next hour and shows the mean recorded wait for the landing turn. The recheck share uses landings with observable phases.
+
 ## Every push to `main` releases
 
 Every push to `main` on the fork publishes a signed desktop release (`.github/workflows/release-fork.yml`) so installed apps offer it through the update button. Add no path filters, approval steps or other conditions that let a push skip it; a manual `workflow_dispatch` run is only an extra way to set a version.
