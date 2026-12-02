@@ -717,6 +717,65 @@ describe("ProcessRunner.layer", () => {
         expect(second).toBe(first);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "reads each branch's own ambient ChildProcessSpawner on POSIX instead of memoizing an earlier branch's",
+    () => {
+      class FirstRunner extends Context.Service<
+        FirstRunner,
+        ProcessRunner.ProcessRunner["Service"]
+      >()("t3/processRunner.test/FirstRunner") {}
+      class SecondRunner extends Context.Service<
+        SecondRunner,
+        ProcessRunner.ProcessRunner["Service"]
+      >()("t3/processRunner.test/SecondRunner") {}
+
+      const calls: Array<string> = [];
+      const fakeSpawner = (label: string) =>
+        ChildProcessSpawner.make(() => {
+          calls.push(label);
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(1),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              stdin: Sink.drain,
+              stdout: Stream.empty,
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void),
+            }),
+          );
+        });
+
+      const firstBranch = Layer.effect(FirstRunner, ProcessRunner.ProcessRunner).pipe(
+        Layer.provide(ProcessRunner.layer),
+        Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, fakeSpawner("first"))),
+      );
+      const secondBranch = Layer.effect(SecondRunner, ProcessRunner.ProcessRunner).pipe(
+        Layer.provide(ProcessRunner.layer),
+        Layer.provide(
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, fakeSpawner("second")),
+        ),
+      );
+
+      return Effect.gen(function* () {
+        yield* (yield* FirstRunner).run({ command: "echo", args: ["a"] });
+        yield* (yield* SecondRunner).run({ command: "echo", args: ["b"] });
+        expect(calls).toEqual(["first", "second"]);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(firstBranch, secondBranch).pipe(
+            Layer.provide(NodeServices.layer),
+            Layer.provide(Layer.succeed(HostProcess.Platform, "darwin")),
+          ),
+        ),
+      );
+    },
+  );
 });
 
 describe("isWindowsCommandNotFound", () => {

@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
@@ -409,6 +410,22 @@ export const make = Effect.fn("ProcessRunner.make")(function* () {
   });
 });
 
-export const layer = Layer.effect(ProcessRunner, make()).pipe(
-  Layer.provide(WorkerProcessSpawner.layerCommands),
+/**
+ * Built with `Layer.fromBuild` (unmemoized) so each layer branch captures its own ambient
+ * `ChildProcessSpawner` on POSIX rather than reusing a runner memoized under an earlier sibling
+ * branch (e.g. a test harness wired with raw `NodeServices.layer`). On Windows
+ * `WorkerProcessSpawner.layerCommands` still shares the memoized worker through `memoMap`.
+ */
+export const layer: Layer.Layer<
+  ProcessRunner,
+  never,
+  FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
+> = Layer.fromBuild((memoMap, scope) =>
+  Effect.flatMap(
+    Layer.buildWithMemoMap(WorkerProcessSpawner.layerCommands, memoMap, scope),
+    (spawnerContext) =>
+      Effect.map(make().pipe(Effect.provide(spawnerContext)), (runner) =>
+        Context.make(ProcessRunner, runner),
+      ),
+  ),
 );

@@ -15,6 +15,7 @@ import { leaderLeavingChild, processPipe } from "@t3tools/shared/testing/leftove
 import { windowsFrameworkCompiler, WindowsJobHost } from "@t3tools/shared/windowsJob";
 import { WINDOWS_JOB_START_TIMEOUT_SECONDS } from "@t3tools/shared/windowsJobSpawner";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -629,4 +630,45 @@ describe("WorkerProcessSpawner", () => {
         }).pipe(Effect.scoped, Effect.provide(layer)),
     );
   });
+
+  it.effect(
+    "layerCommands reads each branch's own ambient ChildProcessSpawner on POSIX instead of memoizing an earlier branch's",
+    () => {
+      class FirstConsumer extends Context.Service<
+        FirstConsumer,
+        ChildProcessSpawner.ChildProcessSpawner["Service"]
+      >()("t3/process/WorkerProcessSpawner.test/FirstConsumer") {}
+      class SecondConsumer extends Context.Service<
+        SecondConsumer,
+        ChildProcessSpawner.ChildProcessSpawner["Service"]
+      >()("t3/process/WorkerProcessSpawner.test/SecondConsumer") {}
+
+      const firstSpawner = ChildProcessSpawner.make(() => Effect.die("first"));
+      const secondSpawner = ChildProcessSpawner.make(() => Effect.die("second"));
+
+      const firstLayer = Layer.effect(FirstConsumer, ChildProcessSpawner.ChildProcessSpawner).pipe(
+        Layer.provide(WorkerProcessSpawner.layerCommands),
+        Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, firstSpawner)),
+      );
+      const secondLayer = Layer.effect(
+        SecondConsumer,
+        ChildProcessSpawner.ChildProcessSpawner,
+      ).pipe(
+        Layer.provide(WorkerProcessSpawner.layerCommands),
+        Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, secondSpawner)),
+      );
+
+      return Effect.gen(function* () {
+        assert.strictEqual(yield* FirstConsumer, firstSpawner);
+        assert.strictEqual(yield* SecondConsumer, secondSpawner);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(firstLayer, secondLayer).pipe(
+            Layer.provide(NodeServices.layer),
+            Layer.provide(Layer.succeed(HostProcess.Platform, "darwin")),
+          ),
+        ),
+      );
+    },
+  );
 });
