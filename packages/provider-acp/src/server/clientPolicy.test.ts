@@ -1,10 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import {
@@ -16,6 +18,11 @@ import {
   mergeAcpChangedPaths,
   type AcpRuntimePolicy,
 } from "./clientPolicy.ts";
+
+function linkDirectory(target: string, link: string) {
+  // Junctions exercise directory links on Windows without symlink privileges.
+  return Effect.sync(() => NodeFS.symlinkSync(target, link, isWindowsHost ? "junction" : "dir"));
+}
 
 function permissionRequest(
   kind: NonNullable<EffectAcpSchema.RequestPermissionRequest["toolCall"]["kind"]>,
@@ -168,7 +175,7 @@ describe("acpPermissionDisposition", () => {
       const outside = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "t3-acp-permission-outside-",
       });
-      yield* fileSystem.symlink(outside, path.join(workspace, "linked-directory"));
+      yield* linkDirectory(outside, path.join(workspace, "linked-directory"));
       yield* fileSystem.makeDirectory(path.join(workspace, "src"));
       const autoAcceptEdits: AcpRuntimePolicy = {
         runtimeMode: "auto-accept-edits",
@@ -193,10 +200,12 @@ describe("acpPermissionDisposition", () => {
       const outside = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "t3-acp-permission-outside-",
       });
-      // Two different files on POSIX: `target` stays in the folder, `target ` leads out of it.
       yield* fileSystem.writeFileString(path.join(workspace, "target"), "");
-      yield* fileSystem.symlink(path.join(outside, "file"), path.join(workspace, "target "));
-      yield* fileSystem.symlink(outside, path.join(workspace, " linked"));
+      // Only POSIX lets a trailing space distinguish these two names.
+      if (!isWindowsHost) {
+        yield* fileSystem.symlink(path.join(outside, "file"), path.join(workspace, "target "));
+      }
+      yield* linkDirectory(outside, path.join(workspace, " linked"));
       yield* fileSystem.makeDirectory(path.join(workspace, "linked"));
       const disposition = (sandboxPolicy: AcpRuntimePolicy["sandboxPolicy"], target: string) =>
         acpPermissionDisposition(
@@ -214,9 +223,10 @@ describe("acpPermissionDisposition", () => {
         assert.equal(disposition(sandboxPolicy, path.join(workspace, "target")), "allow");
         assert.equal(disposition(sandboxPolicy, "target"), "allow");
         assert.equal(disposition(sandboxPolicy, "linked/new.ts"), "allow");
-        if (NodePath.sep !== "/") continue;
-        assert.equal(disposition(sandboxPolicy, path.join(workspace, "target ")), refused);
-        assert.equal(disposition(sandboxPolicy, "target "), refused);
+        if (!isWindowsHost) {
+          assert.equal(disposition(sandboxPolicy, path.join(workspace, "target ")), refused);
+          assert.equal(disposition(sandboxPolicy, "target "), refused);
+        }
         assert.equal(disposition(sandboxPolicy, " linked/new.ts"), refused);
       }
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -359,8 +369,11 @@ describe("acpPermissionDisposition", () => {
       });
       const outsideFile = path.join(outside, "existing.ts");
       yield* fileSystem.writeFileString(outsideFile, "outside");
-      yield* fileSystem.symlink(outsideFile, path.join(workspace, "linked-file.ts"));
-      yield* fileSystem.symlink(outside, path.join(workspace, "linked-directory"));
+      yield* fileSystem.makeDirectory(path.join(workspace, "src"));
+      yield* linkDirectory(outside, path.join(workspace, "linked-directory"));
+      if (!isWindowsHost) {
+        yield* fileSystem.symlink(outsideFile, path.join(workspace, "linked-file.ts"));
+      }
 
       const realPolicy: AcpRuntimePolicy = {
         runtimeMode: "full-access",
@@ -376,7 +389,9 @@ describe("acpPermissionDisposition", () => {
       assert.equal(
         acpPermissionDisposition(
           realPolicy,
-          permissionRequest("edit", [{ path: "linked-file.ts" }]),
+          permissionRequest("edit", [
+            { path: isWindowsHost ? "linked-directory/existing.ts" : "linked-file.ts" },
+          ]),
         ),
         "deny",
       );
@@ -388,14 +403,16 @@ describe("acpPermissionDisposition", () => {
         "deny",
         "a missing leaf below an escaping directory symlink must not be auto-approved",
       );
-      assert.equal(
-        acpPermissionDisposition(
-          realPolicy,
-          permissionRequest("edit", [{ path: "linked-directory/../escaped-file.ts" }]),
-        ),
-        "deny",
-        "physical symlink traversal must be resolved before parent segments",
-      );
+      for (const target of [
+        "linked-directory/../escaped-file.ts",
+        "src/../linked-directory/../escaped-file.ts",
+      ]) {
+        assert.equal(
+          acpPermissionDisposition(realPolicy, permissionRequest("edit", [{ path: target }])),
+          "deny",
+          "physical symlink traversal must be resolved before parent segments",
+        );
+      }
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -412,7 +429,7 @@ describe("acpPermissionDisposition", () => {
       const workspaceLink = path.join(workspaceLinkParent, "workspace-link");
       yield* fileSystem.makeDirectory(path.join(workspace, "src"), { recursive: true });
       yield* fileSystem.writeFileString(path.join(workspace, "src", "existing.ts"), "existing");
-      yield* fileSystem.symlink(workspace, workspaceLink);
+      yield* linkDirectory(workspace, workspaceLink);
 
       const realPolicy: AcpRuntimePolicy = {
         runtimeMode: "full-access",
@@ -425,13 +442,19 @@ describe("acpPermissionDisposition", () => {
         },
       };
 
-      assert.equal(
-        acpPermissionDisposition(
-          realPolicy,
-          permissionRequest("edit", [{ path: "src/existing.ts" }]),
-        ),
-        "allow",
-      );
+      for (const target of ["src/existing.ts", "src/../src/../src/existing.ts"]) {
+        assert.equal(
+          acpPermissionDisposition(realPolicy, permissionRequest("edit", [{ path: target }])),
+          "allow",
+        );
+      }
+      if (isWindowsHost) {
+        const target = "src/../".repeat(65) + "src/existing.ts";
+        assert.equal(
+          acpPermissionDisposition(realPolicy, permissionRequest("edit", [{ path: target }])),
+          "deny",
+        );
+      }
       assert.equal(
         acpPermissionDisposition(
           realPolicy,

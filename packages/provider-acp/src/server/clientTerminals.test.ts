@@ -155,7 +155,7 @@ describe("AcpClientTerminals", () => {
     ),
   );
 
-  it.live("runs Devin shell source with arguments, pipes, and session fallback variables", () =>
+  it.live("runs Devin shell source with pipes and session fallback variables", () =>
     Effect.gen(function* () {
       const terminals = yield* makeAcpClientTerminals({
         defaultCwd: process.cwd(),
@@ -163,11 +163,12 @@ describe("AcpClientTerminals", () => {
         environmentForSession: () => ({ T3_ACP_MCP_NODE: "mailbox-probe" }),
       });
       yield* Effect.addFinalizer(() => terminals.disposeAll);
+      const node = process.execPath.replaceAll("\\", "/");
       const terminal = yield* terminals.create({
         sessionId: "devin",
-        // Shell source runs in the host's shell: cmd.exe on Windows, sh elsewhere.
+        // Windows uses Git Bash when available and cmd.exe otherwise.
         command: isWindowsHost
-          ? `echo %T3_ACP_MCP_NODE%| "${process.execPath}" -e "process.stdin.on('data', (data) => process.stdout.write(String(data).toUpperCase()))"`
+          ? `"${node}" -e "console.log(process.env.T3_ACP_MCP_NODE)" | "${node}" -e "process.stdin.on('data', (data) => process.stdout.write(String(data).toUpperCase()))"`
           : 'printf "%s\\n" "$T3_ACP_MCP_NODE" | tr a-z A-Z',
       });
       const exit = yield* terminals.waitForExit({ sessionId: "devin", ...terminal });
