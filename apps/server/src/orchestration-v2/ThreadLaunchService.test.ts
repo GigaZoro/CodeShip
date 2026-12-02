@@ -15,6 +15,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS, ServerSettingsError } from "@t3tools/contracts/settings";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -2320,11 +2321,14 @@ it.effect.each(["stable", "upstream/release"])(
   (baseRef) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
       const git = yield* GitVcsDriver.GitVcsDriver;
-      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "launch-remote-base-" });
-      const cwd = `${directory}/repo`;
-      const remote = `${directory}/remote.git`;
-      const worktreePath = `${directory}/worktree`;
+      const directory = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "launch-remote-base-" }),
+      );
+      const cwd = path.join(directory, "repo");
+      const remote = path.join(directory, "remote.git");
+      const worktreePath = path.join(directory, "worktree");
       yield* fs.makeDirectory(cwd);
       const command = (at: string, args: string[]) =>
         git.execute({ operation: "launch-test", cwd: at, args });
@@ -4197,11 +4201,19 @@ const withLayoutProject = <A, E>(
     ]) {
       yield* git.execute({ operation: "launch-test", cwd: shop, args });
     }
+    if (isWindowsHost) {
+      yield* fileSystem.writeFileString(
+        path.join(shop, "test-layout.cmd"),
+        `@echo off\r\necho create>>"${ran}"\r\ngit worktree add -q -b "%T3_WORKTREE_BRANCH%" "%T3_WORKTREE_PROJECT_PATH%"\r\n`,
+      );
+    }
     yield* fileSystem.writeFileString(
       path.join(shop, "t3.json"),
       JSON.stringify({
         worktreeLayout: {
-          create: `echo create >> "${ran}" && git worktree add -q -b "$T3_WORKTREE_BRANCH" "$T3_WORKTREE_PROJECT_PATH"`,
+          create: isWindowsHost
+            ? String.raw`.\test-layout.cmd`
+            : `echo create >> "${ran}" && git worktree add -q -b "$T3_WORKTREE_BRANCH" "$T3_WORKTREE_PROJECT_PATH"`,
         },
       }),
     );
@@ -4214,7 +4226,10 @@ const withLayoutProject = <A, E>(
         taskFolders: Layer.succeed(TaskFolders.TaskFolders, yield* TaskFolders.TaskFolders),
       });
       return yield* test({
-        ran: fileSystem.readFileString(ran).pipe(Effect.orElseSucceed(() => "")),
+        ran: fileSystem.readFileString(ran).pipe(
+          Effect.map((contents) => contents.replaceAll("\r\n", "\n")),
+          Effect.orElseSucceed(() => ""),
+        ),
         harness,
       }).pipe(Effect.provide(harness.layer));
     }).pipe(Effect.provide(layerTaskFolders));
@@ -4306,7 +4321,11 @@ it.live(
         assert.equal(yield* ran, "");
 
         const full = yield* launch("full", "full-access");
-        assert.equal(full.runs[0]?.status, "starting");
+        assert.equal(
+          full.runs[0]?.status,
+          "starting",
+          full.turnItems.find((item) => item.type === "error")?.failure.message,
+        );
         assert.equal(yield* ran, "create\n");
       }),
     ),
@@ -4400,7 +4419,11 @@ it.live(
 
         // A Full access thread may start a narrower one in a worktree.
         const above = yield* launch("above", "auto", yield* asker("above", "full-access"));
-        assert.equal(above.runs[0]?.status, "starting");
+        assert.equal(
+          above.runs[0]?.status,
+          "starting",
+          above.turnItems.find((item) => item.type === "error")?.failure.message,
+        );
         assert.equal(yield* ran, "create\n");
       }),
     ),

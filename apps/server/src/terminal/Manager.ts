@@ -2,6 +2,8 @@
 import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- an aborted executable probe must not wait for the child to exit a stalled mount.
 import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Shell lookup uses POSIX path rules even when the host platform is simulated.
+import * as NodePath from "node:path";
 
 import { withWorkspaceLease, withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -2958,10 +2960,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const searchDirectories = (spawnEnv.PATH ?? spawnEnv.Path ?? spawnEnv.path ?? "")
       .split(":")
       // An empty entry means the working directory, which resolve("") yields.
-      .map((entry) => path.resolve(session.cwd, entry.replace(/^"+|"+$/g, "")));
+      .map((entry) => NodePath.posix.resolve(session.cwd, entry.replace(/^"+|"+$/g, "")));
     // POSIX node-pty can return a PTY before exec fails, so validate before accepting a candidate.
     const shellCommand = candidate.shell.includes("/")
-      ? path.resolve(session.cwd, candidate.shell)
+      ? NodePath.posix.resolve(session.cwd, candidate.shell)
       : candidate.shell;
     const explicitPath = shellCommand.includes("/") || shellCommand.includes("\\");
     const lookup =
@@ -2973,7 +2975,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
               ? probeShellExecutable(
                   explicitPath
                     ? [shellCommand]
-                    : searchDirectories.map((directory) => path.join(directory, shellCommand)),
+                    : searchDirectories.map((directory) =>
+                        NodePath.posix.join(directory, shellCommand),
+                      ),
                 )
               : Effect.promise(async () =>
                   resolveExecutable(shellCommand, platform, {
