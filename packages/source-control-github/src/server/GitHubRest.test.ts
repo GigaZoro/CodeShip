@@ -11,6 +11,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -137,14 +138,17 @@ describe("GitHubRest", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  it.live("routes REST and GraphQL through gh's plain HTTP Unix socket", () =>
+  it.live("routes REST and GraphQL through the plain HTTP socket configured in gh", () =>
     Effect.gen(function* () {
       const directory = yield* Effect.acquireRelease(
         Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "gh-"))),
         (directory) =>
           Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true })),
       );
-      const socketPath = NodePath.join(directory, "api.sock");
+      // Node exposes Windows IPC as named pipes, so only Unix hosts bind an AF_UNIX socket.
+      const socketPath = isWindowsHost
+        ? String.raw`\\.\pipe\t3-${NodePath.basename(directory)}`
+        : NodePath.join(directory, "api.sock");
       const requests: Array<{
         method: string | undefined;
         path: string | undefined;
@@ -220,6 +224,12 @@ describe("GitHubRest", () => {
           ),
         );
       });
+      const closeServer = Effect.promise(
+        () =>
+          new Promise<void>((resolve, reject) =>
+            server.close((error) => (error ? reject(error) : resolve())),
+          ),
+      );
       yield* Effect.acquireRelease(
         Effect.promise(
           () =>
@@ -228,13 +238,7 @@ describe("GitHubRest", () => {
               server.listen(socketPath, resolve);
             }),
         ),
-        () =>
-          Effect.promise(
-            () =>
-              new Promise<void>((resolve, reject) =>
-                server.close((error) => (error ? reject(error) : resolve())),
-              ),
-          ),
+        () => (server.listening ? closeServer : Effect.void),
       );
       const directRequests: Array<string> = [];
       const fallback = Layer.succeed(
@@ -374,7 +378,7 @@ describe("GitHubRest", () => {
         expect(requests.at(-1)?.body).toContain("query PullRequestByNumber");
         expect(yield* instance.isRepositoryStarred!("github.com", "acme/web")).toBe(true);
         expect(requests.at(-1)?.path).toBe("/user/starred/acme/web");
-        yield* Effect.promise(() => NodeFSP.unlink(socketPath));
+        yield* closeServer;
         const error = yield* Effect.flip(
           rest.rest({ host: "github.com", operation: "user", path: "user" }),
         );
