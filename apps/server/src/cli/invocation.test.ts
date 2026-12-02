@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Runs the rendered command through the real Windows PowerShell.
+import * as NodeChildProcess from "node:child_process";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -52,26 +55,29 @@ it.layer(NodeServices.layer)("root CLI commands", (it) => {
     return bin;
   });
 
-  it.effect("keeps a user-installed Node reachable when the command runs under sudo", () =>
-    Effect.gen(function* () {
-      const npx = "/home/theo/.npm/_npx/abc/node_modules/t3/dist/bin.mjs";
-      expect(yield* rootCommand({ node: "/usr/bin/node", entry: npx })).toBe(
-        "sudo npx t3 browser setup",
-      );
-      expect(
-        yield* rootCommand({ node: "/home/theo/.nvm/versions/node/v24/bin/node", entry: npx }),
-      ).toBe('sudo env "PATH=$PATH" npx t3 browser setup');
-      expect(
-        yield* rootCommand({
-          node: "/home/theo/.local/node/bin/node",
-          entry: "/home/theo/.local/lib/node_modules/t3/dist/bin.mjs",
-          path: yield* pathWithT3,
-        }),
-      ).toBe('sudo env "PATH=$PATH" t3 browser setup');
-    }),
+  // `sudo` is POSIX, and Windows temp paths are relative here, so the command names the absolute launcher.
+  it.effect.skipIf(isWindows)(
+    "keeps a user-installed Node reachable when the command runs under sudo",
+    () =>
+      Effect.gen(function* () {
+        const npx = "/home/theo/.npm/_npx/abc/node_modules/t3/dist/bin.mjs";
+        expect(yield* rootCommand({ node: "/usr/bin/node", entry: npx })).toBe(
+          "sudo npx t3 browser setup",
+        );
+        expect(
+          yield* rootCommand({ node: "/home/theo/.nvm/versions/node/v24/bin/node", entry: npx }),
+        ).toBe('sudo env "PATH=$PATH" npx t3 browser setup');
+        expect(
+          yield* rootCommand({
+            node: "/home/theo/.local/node/bin/node",
+            entry: "/home/theo/.local/lib/node_modules/t3/dist/bin.mjs",
+            path: yield* pathWithT3,
+          }),
+        ).toBe('sudo env "PATH=$PATH" t3 browser setup');
+      }),
   );
 
-  it.effect("keeps the arguments, so root runs setup on the same T3 home", () =>
+  it.effect.skipIf(isWindows)("keeps the arguments, so root runs setup on the same T3 home", () =>
     Effect.gen(function* () {
       const args = ["--base-dir", "/srv/t3 home"];
       expect(
@@ -138,7 +144,7 @@ it.layer(NodeServices.layer)("root CLI commands", (it) => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect.skipIf(!symlinksSupported)(
+  it.effect.skipIf(isWindows || !symlinksSupported)(
     "uses t3 on PATH when a global npm launcher started the downloaded executable",
     () =>
       Effect.gen(function* () {
@@ -167,7 +173,7 @@ it.layer(NodeServices.layer)("root CLI commands", (it) => {
       }).pipe(Effect.scoped),
   );
 
-  it.effect.skipIf(!symlinksSupported)(
+  it.effect.skipIf(isWindows || !symlinksSupported)(
     "uses t3 on PATH when it links to the desktop launcher",
     () =>
       Effect.gen(function* () {
@@ -181,6 +187,51 @@ it.layer(NodeServices.layer)("root CLI commands", (it) => {
         );
       }).pipe(Effect.scoped),
   );
+});
+
+it.each([
+  ["--base-dir", "--base-dir"],
+  ["C:\\Users\\runneradmin\\Temp\\t3-x", "C:\\Users\\runneradmin\\Temp\\t3-x"],
+  ["C:\\Users\\Jane Doe\\.t3", '"C:\\Users\\Jane Doe\\.t3"'],
+  ["C:\\Users\\Jane Doe\\", '"C:\\Users\\Jane Doe\\\\"'],
+  ["\\\\server\\share", '"\\\\server\\share"'],
+  ["\\\\server\\share\\", '"\\\\server\\share\\"'],
+  ["C:\\Dir\uFEFFx\\", '"C:\\Dir\uFEFFx\\"'],
+  ["-cache.dev", '"-cache.dev"'],
+  ["-cache:blue", '"-cache:blue"'],
+  ["1,2", '"1,2"'],
+  ["0x10", '"0x10"'],
+  ["$HOME", '"`$HOME"'],
+] as const)("hostShellWord on win32 renders %s as %s", (value, expected) => {
+  expect(hostShellWord("win32", value)).toBe(expected);
+});
+
+it.runIf(isWindows)("Windows PowerShell hands each rendered word to a program unchanged", () => {
+  const words = [
+    "--base-dir",
+    "C:\\Users\\Jane Doe\\",
+    "--other",
+    "-cache.dev",
+    "1,2",
+    "$HOME",
+    "C:\\Users\\Jane Doe\\.t3",
+    "\\\\server\\share\\",
+    "tail",
+  ];
+  const command = [
+    "&",
+    hostShellWord("win32", process.execPath),
+    "-e",
+    '"console.log(JSON.stringify(process.argv.slice(1)))"',
+    "--",
+    ...words.map((word) => hostShellWord("win32", word)),
+  ].join(" ");
+  const output = NodeChildProcess.execFileSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", command],
+    { encoding: "utf8" },
+  );
+  expect(JSON.parse(output)).toEqual(words);
 });
 
 it.layer(NodeServices.layer)("host CLI commands", (it) => {
@@ -206,10 +257,10 @@ it.layer(NodeServices.layer)("host CLI commands", (it) => {
           Effect.provideService(HostProcess.Environment, { PATH: "", ...env }),
         );
       expect((yield* hostCommand("win32", { T3CODE_CLI_PATH: shim })).command).toBe(
-        `& "${shim}" doctor "--base-dir" "C:\\Users\\Jane Doe\\.t3"`,
+        `& ${hostShellWord("win32", shim)} doctor --base-dir "C:\\Users\\Jane Doe\\.t3"`,
       );
       expect((yield* hostCommand("win32", {})).command).toBe(
-        't3 doctor "--base-dir" "C:\\Users\\Jane Doe\\.t3"',
+        't3 doctor --base-dir "C:\\Users\\Jane Doe\\.t3"',
       );
       expect(
         (yield* resolveHostCliCommand("doctor", ["--base-dir", "C:\\T3\\\u201CArchive\u201D"]).pipe(
@@ -219,7 +270,7 @@ it.layer(NodeServices.layer)("host CLI commands", (it) => {
           Effect.provideService(HostProcess.Arguments, ["C:\\t3.exe", "C:\\bin.mjs"]),
           Effect.provideService(HostProcess.IsExecutable, false),
         )).command,
-      ).toBe('t3 doctor "--base-dir" "C:\\T3\\\u201C\u201CArchive\u201D\u201D"');
+      ).toBe('t3 doctor --base-dir "C:\\T3\\\u201C\u201CArchive\u201D\u201D"');
       expect((yield* hostCommand("linux", { T3CODE_CLI_PATH: shim })).command).toMatch(
         / doctor --base-dir 'C:\\Users\\Jane Doe\\\.t3'$/,
       );
@@ -369,7 +420,8 @@ it.layer(NodeServices.layer)("manual server installation ownership", (it) => {
       }),
   );
 
-  it.effect("names the launcher that started a downloaded runtime", () =>
+  // The fixture injects a POSIX layout that a Windows filesystem's backslash paths never match.
+  it.effect.skipIf(isWindows)("names the launcher that started a downloaded runtime", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;

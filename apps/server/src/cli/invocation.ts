@@ -153,12 +153,30 @@ export const resolveCliCommand = (subcommand: string) =>
 const shellWord = (value: string) =>
   /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'"'"'`)}'`;
 
-/** PowerShell also treats typographic quotes as delimiters; escape them and suppress expansion. */
-const powershellWord = (value: string) =>
-  `"${value
+/**
+ * Long flags and drive paths stay bare, as in `shellWord`. Anything PowerShell would reinterpret
+ * is quoted: numbers, comma lists, UNC paths, `@`, `%`, and single-dash words, which PowerShell
+ * splits at a `.` or `:` (`-cache.dev` arrives as `-cache` and `.dev`).
+ */
+const POWERSHELL_BARE_WORD = /^(?:--[A-Za-z][\w-]*|[A-Za-z_][\w.\\/:+-]*)$/;
+
+/** .NET's `char.IsWhiteSpace`, which decides whether PowerShell quotes a native argument; JS `\s` adds U+FEFF. */
+const DOTNET_WHITESPACE = /[\t-\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/;
+
+/**
+ * Typographic quotes also delimit in PowerShell; escape them and suppress expansion. Windows
+ * PowerShell 5.1 re-quotes only whitespace-bearing words for native programs, which read `\"` as
+ * a literal quote: double trailing backslashes there, not in a UNC path. PowerShell 7 passes the
+ * extra backslash through, which Windows paths tolerate.
+ */
+const powershellWord = (value: string) => {
+  if (POWERSHELL_BARE_WORD.test(value)) return value;
+  const escaped = value
     .replaceAll("`", "``")
     .replaceAll("$", "`$")
-    .replace(/["\u201C\u201D\u201E]/g, "$&$&")}"`;
+    .replace(/["\u201C\u201D\u201E]/g, "$&$&");
+  return `"${DOTNET_WHITESPACE.test(value) ? escaped.replace(/\\+$/, "$&$&") : escaped}"`;
+};
 
 export const hostShellWord = (platform: NodeJS.Platform, value: string) =>
   platform === "win32" ? powershellWord(value) : shellWord(value);

@@ -29,6 +29,16 @@ import { matchAgentAnswer, pickAgent } from "./triage.ts";
 
 const cliPath = NodeURL.fileURLToPath(new URL("../bin.ts", import.meta.url));
 
+// Test runs may lack ComSpec, so Node looks cmd.exe up on PATH: keep System32 on it.
+const withSystem32 = (searchPath: string) => {
+  const systemRoot = Object.entries(process.env).find(
+    ([name]) => name.toUpperCase() === "SYSTEMROOT",
+  )?.[1];
+  return isWindowsHost && systemRoot
+    ? `${searchPath};${NodePath.join(systemRoot, "System32")}`
+    : searchPath;
+};
+
 async function fixture(commands: ReadonlyArray<string>) {
   const root = await NodeFSP.realpath(
     await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-triage-")),
@@ -64,7 +74,7 @@ async function fixture(commands: ReadonlyArray<string>) {
           {
             env: {
               ...process.env,
-              PATH: bin,
+              PATH: withSystem32(bin),
               TRIAGE_TEST_RECORD: record,
             },
             stdio: ["ignore", "pipe", "pipe"],
@@ -217,7 +227,7 @@ it.live("a failed agent launch points at the prompt it could not run", () =>
     yield* Effect.acquireRelease(
       // PATH holds only the fake agent, so a broken fixture can never fall through to a real codex.
       Effect.sync(() => {
-        vi.stubEnv("PATH", binDir);
+        vi.stubEnv("PATH", withSystem32(binDir));
         vi.stubEnv("CODEX_HOME", codexHome);
       }),
       () => Effect.sync(() => vi.unstubAllEnvs()),
@@ -268,17 +278,7 @@ it.effect("checks and launches the requested triage agent from the session direc
       isWindowsHost ? "@echo off\r\ncd > observed-cwd\r\n" : "#!/bin/sh\npwd > observed-cwd\n",
     );
     if (!isWindowsHost) yield* fs.chmod(executable, 0o755);
-    // Test runs may lack ComSpec, so Node looks cmd.exe up on PATH: keep System32 on it.
-    const systemRoot = Object.entries(process.env).find(
-      ([name]) => name.toUpperCase() === "SYSTEMROOT",
-    )?.[1];
-    const fixturePath = path.join("..", "..", "fixture-tools");
-    vi.stubEnv(
-      "PATH",
-      isWindowsHost && systemRoot
-        ? `${fixturePath};${path.join(systemRoot, "System32")}`
-        : fixturePath,
-    );
+    vi.stubEnv("PATH", withSystem32(path.join("..", "..", "fixture-tools")));
     onTestFinished(() => {
       vi.unstubAllEnvs();
     });

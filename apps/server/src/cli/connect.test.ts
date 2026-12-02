@@ -15,6 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { makeCli } from "../binCli.ts";
 import { CLOUD_CLI_DESIRED_LINK_SECRET } from "../cloud/CliState.ts";
@@ -288,11 +289,27 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-connect-link-test-" });
         const relayClientPath = `${baseDir}/bin/cloudflared`;
         yield* fs.makeDirectory(`${baseDir}/bin`, { recursive: true });
-        yield* fs.writeFileString(
-          relayClientPath,
-          `#!/bin/sh\necho "cloudflared version ${RelayClient.CLOUDFLARED_VERSION}"\n`,
-        );
+        yield* fs.writeFileString(relayClientPath, "cloudflared");
         yield* fs.chmod(relayClientPath, 0o755);
+        const nativeSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        // Windows cannot exec a `#!/bin/sh` script, so a node child answers the version probe.
+        const spawner = ChildProcessSpawner.make((command) =>
+          ChildProcess.isStandardCommand(command) &&
+          command.command === relayClientPath &&
+          command.args[0] === "version"
+            ? nativeSpawner.spawn(
+                ChildProcess.make(
+                  process.execPath,
+                  [
+                    "-e",
+                    "process.stdout.write(process.argv[1])",
+                    `cloudflared version ${RelayClient.CLOUDFLARED_VERSION}`,
+                  ],
+                  { stdin: "ignore", stderr: "ignore" },
+                ),
+              )
+            : nativeSpawner.spawn(command),
+        );
         yield* fs.makeDirectory(`${baseDir}/userdata/secrets`, { recursive: true });
         yield* fs.writeFileString(
           `${baseDir}/userdata/secrets/cloud-cli-oauth-token.bin`,
@@ -319,6 +336,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
           "--base-dir",
           baseDir,
         ]).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provide(
             ConfigProvider.layer(
               ConfigProvider.fromEnv({ env: { T3CODE_CLOUDFLARED_PATH: relayClientPath } }),
