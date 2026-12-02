@@ -65,7 +65,7 @@ export function resolveBundleFontPreloadHrefs(
   return hrefs;
 }
 
-export function fontPreloadTags(hrefs: ReadonlyArray<string>): HtmlTagDescriptor[] {
+function fontPreloadTags(hrefs: ReadonlyArray<string>): HtmlTagDescriptor[] {
   return hrefs.map((href) => ({
     tag: "link",
     attrs: {

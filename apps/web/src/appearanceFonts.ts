@@ -22,12 +22,105 @@ const INTERNAL_FALLBACK_FAMILIES = new Set([
   "JetBrains Mono Variable Fallback",
 ]);
 
-function hasRegisteredFontFace(family: string): boolean {
-  if (typeof document === "undefined" || !("fonts" in document)) return false;
-  for (const face of document.fonts) {
-    if (face.family.trim().replace(/^(['"])(.*)\1$/, "$2") === family) return true;
+const WEBFONT_SAMPLE_TEXT = "AaBbCc0123";
+
+function parseUnicodeRangeToken(token: string): readonly [start: number, end: number] | null {
+  const match = /^[uU]\+([0-9a-fA-F?]{1,6})(?:-([0-9a-fA-F]{1,6}))?$/.exec(token.trim());
+  if (!match) return null;
+  const [, first, second] = match;
+  if (!first) return null;
+  if (first.includes("?")) {
+    if (second !== undefined || !/^[0-9a-fA-F]*\?+$/.test(first)) return null;
+    const start = Number.parseInt(first.replaceAll("?", "0"), 16);
+    const end = Number.parseInt(first.replaceAll("?", "f"), 16);
+    return start <= end && end <= 0x10ffff ? [start, end] : null;
+  }
+  const start = Number.parseInt(first, 16);
+  const end = second !== undefined ? Number.parseInt(second, 16) : start;
+  return start <= end && end <= 0x10ffff ? [start, end] : null;
+}
+
+function unicodeRangeCoversCodePoint(unicodeRange: string, codePoint: number): boolean {
+  const trimmed = unicodeRange.trim();
+  if (trimmed.length === 0) return true;
+  for (const token of trimmed.split(",")) {
+    const range = parseUnicodeRangeToken(token);
+    if (range !== null && codePoint >= range[0] && codePoint <= range[1]) {
+      return true;
+    }
   }
   return false;
+}
+
+function isDefaultStyleAndWeightFace(face: Pick<FontFace, "style" | "weight">): boolean {
+  const style = (face.style ?? "").trim().toLowerCase();
+  if (style !== "" && style !== "normal" && !style.startsWith("oblique 0deg")) {
+    return false;
+  }
+  const weight = (face.weight ?? "").trim().toLowerCase();
+  if (weight === "" || weight === "normal" || weight === "auto" || weight === "400") {
+    return true;
+  }
+  const bounds = weight.split(/\s+/).map(Number);
+  if (bounds.length === 1 && bounds[0] !== undefined && Number.isFinite(bounds[0])) {
+    return bounds[0] === 400;
+  }
+  if (
+    bounds.length === 2 &&
+    bounds[0] !== undefined &&
+    bounds[1] !== undefined &&
+    Number.isFinite(bounds[0]) &&
+    Number.isFinite(bounds[1])
+  ) {
+    return bounds[0] <= 400 && 400 <= bounds[1];
+  }
+  return true;
+}
+
+/**
+ * Returns `true` if `document.fonts` registers usable normal-weight faces covering ASCII UI text,
+ * `false` if `@font-face` owns `family` but lacks or failed to load its Latin subset, or `null`
+ * if `family` is not registered in `document.fonts` at all.
+ */
+function checkWebfontFamilyUsable(
+  family: string,
+  sampleText: string = WEBFONT_SAMPLE_TEXT,
+): boolean | null {
+  if (typeof document === "undefined" || !("fonts" in document)) return null;
+  const matchingFaces: FontFace[] = [];
+  for (const face of document.fonts) {
+    if (face.family.trim().replace(/^(['"])(.*)\1$/, "$2") === family) {
+      matchingFaces.push(face);
+    }
+  }
+  if (matchingFaces.length === 0) return null;
+
+  const candidateFaces = matchingFaces.filter(isDefaultStyleAndWeightFace);
+  if (candidateFaces.length === 0) return false;
+
+  let allCodePointsLoaded = true;
+  for (const char of sampleText) {
+    const codePoint = char.codePointAt(0);
+    if (codePoint === undefined) continue;
+    const coveringFaces = candidateFaces.filter((face) =>
+      unicodeRangeCoversCodePoint(face.unicodeRange ?? "", codePoint),
+    );
+    if (coveringFaces.length === 0) return false;
+    if (coveringFaces.some((face) => face.status === "loaded")) continue;
+    allCodePointsLoaded = false;
+    if (coveringFaces.some((face) => face.status === "error")) return false;
+    if (!coveringFaces.some((face) => face.status === "unloaded" || face.status === "loading")) {
+      return false;
+    }
+  }
+
+  if (allCodePointsLoaded && typeof document.fonts.check === "function") {
+    const quoted = `"${family.replaceAll('"', "")}"`;
+    if (!document.fonts.check(`16px ${quoted}`, sampleText)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export const TYPOGRAPHY_ADVANCED_STORAGE_KEY = "t3code:typography-advanced";
@@ -314,7 +407,9 @@ export function resolveDefaultFamilyLabel(stack: string): string | null {
       if (resolved !== null) return resolved;
       continue;
     }
-    if (hasRegisteredFontFace(family) || isFontFamilyAvailable(family)) return family;
+    const webfontUsable = checkWebfontFamilyUsable(family);
+    if (webfontUsable === true) return family;
+    if (webfontUsable === null && isFontFamilyAvailable(family)) return family;
   }
   return null;
 }

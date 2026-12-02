@@ -1,6 +1,6 @@
 import { t } from "~/i18n";
 import type { ReactNode } from "react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import {
   DEFAULT_UNIFIED_SETTINGS,
   MAX_CODE_FONT_SIZE,
@@ -44,38 +44,33 @@ import {
   searchableSetting,
 } from "./settingsSearch";
 
-type ResolvedFontFamilies = { readonly sans: string | null; readonly code: string | null };
-
-let resolvedFontFamilies: ResolvedFontFamilies | undefined;
-
-function resolveFontDefaultFamilies() {
-  if (resolvedFontFamilies === undefined) {
-    const families = {
-      sans: resolveDefaultFamilyLabel(DEFAULT_SANS_FONT_STACK),
-      code: resolveDefaultFamilyLabel(DEFAULT_CODE_FONT_STACK),
-    };
-    if (document.fonts.status !== "loaded") {
-      return {
-        sans: families.sans ?? t("System default"),
-        code: families.code ?? t("System monospace"),
-      };
-    }
-    resolvedFontFamilies = families;
-  }
-  // The fallback labels are translated per call so a language change is not frozen into the cache.
-  return {
-    sans: resolvedFontFamilies.sans ?? t("System default"),
-    code: resolvedFontFamilies.code ?? t("System monospace"),
+function subscribeDocumentFonts(onStoreChange: () => void): () => void {
+  if (typeof document === "undefined" || !("fonts" in document)) return () => {};
+  const fontSet = document.fonts;
+  fontSet.addEventListener("loadingdone", onStoreChange);
+  fontSet.addEventListener("loadingerror", onStoreChange);
+  return () => {
+    fontSet.removeEventListener("loadingdone", onStoreChange);
+    fontSet.removeEventListener("loadingerror", onStoreChange);
   };
 }
 
+const getDefaultSansSnapshot = () => resolveDefaultFamilyLabel(DEFAULT_SANS_FONT_STACK);
+const getDefaultCodeSnapshot = () => resolveDefaultFamilyLabel(DEFAULT_CODE_FONT_STACK);
+const getServerFontSnapshot = () => null;
+
 function useFontDefaultFamilies() {
   const settings = useScopedSettings();
-  const [defaults] = useState(resolveFontDefaultFamilies);
+  const sans =
+    useSyncExternalStore(subscribeDocumentFonts, getDefaultSansSnapshot, getServerFontSnapshot) ??
+    t("System default");
+  const code =
+    useSyncExternalStore(subscribeDocumentFonts, getDefaultCodeSnapshot, getServerFontSnapshot) ??
+    t("System monospace");
   return {
-    sans: defaults.sans,
-    code: defaults.code,
-    interfaceFamily: settings.fontFamilySans.trim() || defaults.sans,
+    sans,
+    code,
+    interfaceFamily: settings.fontFamilySans.trim() || sans,
   };
 }
 
