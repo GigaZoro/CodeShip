@@ -195,14 +195,41 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   );
 }
 
+/* Metric-compatible fallbacks prevent layout shift before the bundled webfonts finish loading. */
+@font-face {
+  font-family: "Inter Variable Fallback";
+  font-style: normal;
+  font-weight: 100 900;
+  src: local("Arial"), local("Helvetica Neue"), local("Liberation Sans"), local("DejaVu Sans");
+  size-adjust: 107.5%;
+  ascent-override: 90.12%;
+  descent-override: 22.44%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "JetBrains Mono Variable Fallback";
+  font-style: normal;
+  font-weight: 100 800;
+  src:
+    local("Menlo"), local("Courier New"), local("Liberation Mono"), local("DejaVu Sans Mono"),
+    local("Consolas");
+  size-adjust: 100%;
+  ascent-override: 102%;
+  descent-override: 30%;
+  line-gap-override: 0%;
+}
+
 /* The font tokens are declared outside the inline theme so utilities reference
    the variables and Settings -> Appearance can override them at runtime. The
    default stacks are mirrored in `appearanceFonts.ts`. */
 @theme {
   --font-sans:
-    -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
+    "Inter Variable", "Inter Variable Fallback", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    system-ui, sans-serif;
   --font-mono:
-    ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+    "JetBrains Mono Variable", "JetBrains Mono Variable Fallback", "SF Mono", "SFMono-Regular",
+    Menlo, Consolas, "Liberation Mono", monospace;
 }
 
 @theme inline {

@@ -22,6 +22,7 @@ import {
   shippedThirdPartyLicenses,
   thirdPartyLicensesPlugin,
 } from "../../scripts/lib/third-party-licenses";
+import { fontPreloadPlugin } from "./vite/fontPreload";
 import { releaseNotesPlugin } from "./vite/releaseNotes";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
@@ -336,6 +337,7 @@ export default defineConfig(({ command }) => {
       bootstrapTitlePlugin(),
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
+      fontPreloadPlugin(),
       releaseNotesPlugin(),
       builtDev
         ? undefined

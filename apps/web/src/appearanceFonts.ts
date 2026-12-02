@@ -11,11 +11,24 @@ import {
 } from "@t3tools/contracts";
 
 export const DEFAULT_SANS_FONT_STACK =
-  '-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif';
+  '"Inter Variable", "Inter Variable Fallback", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif';
 
 // Some engines map `ui-monospace` to a proportional font, so prefer concrete names.
 export const DEFAULT_CODE_FONT_STACK =
-  '"SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace';
+  '"JetBrains Mono Variable", "JetBrains Mono Variable Fallback", "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace';
+
+const INTERNAL_FALLBACK_FAMILIES = new Set([
+  "Inter Variable Fallback",
+  "JetBrains Mono Variable Fallback",
+]);
+
+function hasRegisteredFontFace(family: string): boolean {
+  if (typeof document === "undefined" || !("fonts" in document)) return false;
+  for (const face of document.fonts) {
+    if (face.family.trim().replace(/^(['"])(.*)\1$/, "$2") === family) return true;
+  }
+  return false;
+}
 
 export const TYPOGRAPHY_ADVANCED_STORAGE_KEY = "t3code:typography-advanced";
 
@@ -291,7 +304,7 @@ export function displayFontFamily(family: string): string {
 export function resolveDefaultFamilyLabel(stack: string): string | null {
   for (const raw of stack.split(",")) {
     const family = raw.trim().replace(/^(['"])(.*)\1$/, "$2");
-    if (family.length === 0) continue;
+    if (family.length === 0 || INTERNAL_FALLBACK_FAMILIES.has(family)) continue;
     if (
       /^(system-ui|sans-serif|serif|monospace|ui-monospace|-apple-system|BlinkMacSystemFont)$/i.test(
         family,
@@ -301,7 +314,7 @@ export function resolveDefaultFamilyLabel(stack: string): string | null {
       if (resolved !== null) return resolved;
       continue;
     }
-    if (isFontFamilyAvailable(family)) return family;
+    if (hasRegisteredFontFace(family) || isFontFamilyAvailable(family)) return family;
   }
   return null;
 }

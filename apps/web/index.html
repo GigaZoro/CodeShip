@@ -436,6 +436,31 @@
       })();
     </script>
     <style>
+      @font-face {
+        font-family: "Inter Variable Fallback";
+        font-style: normal;
+        font-weight: 100 900;
+        src:
+          local("Arial"), local("Helvetica Neue"), local("Liberation Sans"), local("DejaVu Sans");
+        size-adjust: 107.5%;
+        ascent-override: 90.12%;
+        descent-override: 22.44%;
+        line-gap-override: 0%;
+      }
+
+      @font-face {
+        font-family: "JetBrains Mono Variable Fallback";
+        font-style: normal;
+        font-weight: 100 800;
+        src:
+          local("Menlo"), local("Courier New"), local("Liberation Mono"), local("DejaVu Sans Mono"),
+          local("Consolas");
+        size-adjust: 100%;
+        ascent-override: 102%;
+        descent-override: 30%;
+        line-gap-override: 0%;
+      }
+
       html,
       body,
       #root {
@@ -448,7 +473,8 @@
         background: #ffffff;
         color: #262626;
         font-family:
-          -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
+          "Inter Variable", "Inter Variable Fallback", -apple-system, BlinkMacSystemFont,
+          "Segoe UI", system-ui, sans-serif;
       }
 
       html.dark body {
@@ -544,7 +570,9 @@
 
       #boot-error code,
       #boot-error pre {
-        font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+        font-family:
+          "JetBrains Mono Variable", "JetBrains Mono Variable Fallback", "SF Mono",
+          "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
         font-size: 12px;
         overflow-wrap: anywhere;
       }
