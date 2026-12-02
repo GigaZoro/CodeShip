@@ -19,6 +19,10 @@
       "types": "./src/replayWorkspace.ts",
       "import": "./src/replayWorkspace.ts"
     },
+    "./twinProvider": {
+      "types": "./src/twinProvider.ts",
+      "import": "./src/twinProvider.ts"
+    },
     "./TestProviderHost": {
       "types": "./src/TestProviderHost.ts",
       "import": "./src/TestProviderHost.ts"

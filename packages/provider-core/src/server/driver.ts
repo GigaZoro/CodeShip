@@ -6,6 +6,7 @@ import type {
   AcpRegistrySetProviderInput,
 } from "@t3tools/contracts/acpRegistry";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2NativeChildWork } from "@t3tools/contracts/orchestrationV2";
 import type {
   ProviderDriverKind,
   ProviderInstanceId,
@@ -83,6 +84,20 @@ export interface ProviderConsumeResetCreditRequest {
   readonly accountKey?: string;
 }
 
+/** What a provider's own records are asked about one native subagent batch. */
+export interface ProviderNativeChildWorkRequest {
+  /** The provider session the batch ran in. */
+  readonly rootSessionId: string;
+  readonly nativeTaskId: string;
+  readonly launch: { readonly title: string | null; readonly prompt: string };
+  /** The thread's other native batches from this instance, only those that ran in `rootSessionId`. */
+  readonly siblings: ReadonlyArray<{
+    readonly nativeTaskId: string;
+    readonly title: string | null;
+    readonly prompt: string;
+  }>;
+}
+
 export interface ProviderInstance {
   readonly instanceId: ProviderInstanceId;
   readonly driverKind: ProviderDriverKind;
@@ -131,6 +146,14 @@ export interface ProviderInstance {
     request?: ProviderConsumeResetCreditRequest,
   ) => Effect.Effect<ProviderConsumeResetCreditResult, ProviderDriverError>;
   readonly orchestrationAdapter: ProviderAdapter.ProviderAdapterV2["Service"];
+  /**
+   * What a provider-native subagent's children did, proven by the provider's own records. Only
+   * drivers whose subagents run children T3 cannot stream as sessions set it; an empty list means
+   * the records do not prove which children the batch launched.
+   */
+  readonly readNativeChildWork?: (
+    request: ProviderNativeChildWorkRequest,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2NativeChildWork>, ProviderDriverError>;
   readonly textGeneration: ProviderTextGeneration;
   readonly auth?: ProviderAuthController;
   /** A login kept beside `auth` only to read this account's usage limits; see ProviderAuthPurpose. */

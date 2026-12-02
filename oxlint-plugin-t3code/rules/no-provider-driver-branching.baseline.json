@@ -20,7 +20,6 @@
   "apps/server/src/orchestration-v2/autoCoordinatorAccount.ts": 3,
   "apps/server/src/orchestration-v2/IdleCompaction.ts": 1,
   "apps/server/src/orchestration-v2/IdleCompactionService.ts": 2,
-  "apps/server/src/orchestration-v2/NativeChildWorkQuery.ts": 2,
   "apps/server/src/orchestration-v2/Orchestrator.ts": 7,
   "apps/server/src/orchestration-v2/ProviderTurnStartService.ts": 3,
   "apps/server/src/orchestration-v2/RestartBackgroundNote.ts": 1,

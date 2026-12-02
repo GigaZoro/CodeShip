@@ -39,6 +39,7 @@ import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
+import { readAntigravityChildWork } from "../acp/AntigravityChildWork.ts";
 import {
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
@@ -894,6 +895,18 @@ export const AntigravityDriver: ProviderDriver<
               ),
             ),
       orchestrationAdapter,
+      readNativeChildWork: (request) =>
+        readAntigravityChildWork({ profileDirectory: directories.profile, ...request }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderDriverError({
+                driver: DRIVER,
+                instanceId,
+                detail: "Could not read the Antigravity subagent's work.",
+                cause,
+              }),
+          ),
+        ),
       textGeneration,
       auth: authFlow.controller,
       refreshModels,

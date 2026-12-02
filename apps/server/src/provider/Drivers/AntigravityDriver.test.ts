@@ -44,6 +44,14 @@ import {
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
   resolveAntigravityInstanceDirectories,
 } from "../antigravityAuthSupport.ts";
+import { describeAntigravitySubagentLaunches } from "../acp/AntigravityChildWork.ts";
+import {
+  CHILD,
+  invokeStep,
+  LAUNCH,
+  makeProfile,
+  ROOT,
+} from "../acp/AntigravityChildWork.testkit.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -315,7 +323,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
 });
 
 const layerDeps = ServerConfig.layerTest(process.cwd(), {
-  prefix: "t3-antigravity-driver-config-",
+  // Short: Antigravity's database below it must fit Windows MAX_PATH.
+  prefix: "t3-agy-drv-",
 }).pipe(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   Layer.provideMerge(
@@ -1215,6 +1224,48 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
       getUserInfoCalls: () => userInfoCalls,
     };
   };
+
+  it.effect("reads a subagent batch's children from the instance's own profile", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-ncw-" });
+      const installation = yield* makeManagedAntigravityInstallation(baseDir);
+      const fake = makeQuotaSpawner(() => ({}));
+      const instanceId = ProviderInstanceId.make("agy-child-work");
+      const config = yield* ServerConfig.ServerConfig;
+      const { profile } = yield* resolveAntigravityInstanceDirectories(config.stateDir, instanceId);
+      yield* makeProfile({
+        profile,
+        steps: (logUri) => [
+          [
+            2,
+            127,
+            invokeStep({ callId: "x", launches: [LAUNCH], children: [{ id: CHILD, logUri }] }),
+          ],
+        ],
+      });
+      const instance = yield* AntigravityDriver.create({
+        instanceId,
+        displayName: "Child work account",
+        enabled: true,
+        config: AntigravityDriver.defaultConfig(),
+        environment: [],
+      }).pipe(
+        Effect.provideService(AntigravityInstallation.AntigravityInstallation, installation),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner),
+        Effect.provideService(HttpClient.HttpClient, makeGoogleIdentityHttpClient({}).client),
+      );
+
+      const children = yield* instance.readNativeChildWork!({
+        rootSessionId: ROOT,
+        nativeTaskId: "35bea692fa95447fbdae6333fec5515f",
+        launch: describeAntigravitySubagentLaunches([LAUNCH]),
+        siblings: [],
+      });
+
+      expect(children.map((child) => child.conversationId)).toEqual([CHILD]);
+    }).pipe(Effect.scoped),
+  );
 
   it.effect(
     "does not cache timed-out quota probes and retries immediately on the next refresh",
