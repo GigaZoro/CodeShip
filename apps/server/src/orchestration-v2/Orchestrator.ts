@@ -4829,6 +4829,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // work in startNextQueuedRun, so RepoCapWakeQueue never starts them behind the person's back.
   const adoptRepoCapHoldsOnFailure = Effect.fn("Orchestrator.adoptRepoCapHoldsOnFailure")(
     function* (threadId: ThreadId, endedRun: OrchestrationV2Run) {
+      if (endedRun.status !== "failed" && endedRun.workspacePreparation?.type !== "worktree") {
+        return;
+      }
       const { thread, runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
       if (!sameRunCompletion(latestExecutedRun(runs), endedRun)) return;
       const isWorktreeMissing =
@@ -20958,7 +20961,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ? adoptRestartHolds(threadId, run).pipe(
                     Effect.andThen(adoptRepoCapHoldsOnFailure(threadId, run)),
                   )
-                : run.status === "interrupted"
+                : run.status === "interrupted" && run.workspacePreparation?.type === "worktree"
                   ? adoptRepoCapHoldsOnFailure(threadId, run)
                   : Effect.void
             ).pipe(
