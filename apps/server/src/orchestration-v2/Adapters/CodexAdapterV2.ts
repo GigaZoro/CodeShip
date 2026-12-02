@@ -71,6 +71,7 @@ import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts"
 import { isChatGptTokenRevoked, isCodexLoginRejected } from "../../provider/CodexLoginRejected.ts";
 import {
   buildCodexInitializeParams,
+  CODEX_KNOWN_REASONING_EFFORTS,
   codexAppServerEnvironment,
   codexDefaultReasoningEffortOverride,
   codexWorkspaceFunding,
@@ -94,7 +95,12 @@ import {
   dynamicToolSurface,
   dynamicToolTitle,
 } from "@t3tools/shared/toolActivity";
-import { getModelSelectionStringOptionValue, modelSelectionsEqual } from "@t3tools/shared/model";
+import {
+  codexModelFamily,
+  getModelSelectionStringOptionValue,
+  modelSelectionsEqual,
+  resolveSelectableModel,
+} from "@t3tools/shared/model";
 import { appendGeneratedImageEmbeds } from "@t3tools/shared/generatedImageMarkdown";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { mcpToolResultOutput } from "@t3tools/shared/toolOutput";
@@ -1021,21 +1027,44 @@ const decodeTurnReasoningEffort = Schema.decodeUnknownEffect(
   Schema.Union([CodexSchema.V2TurnStartParams__ReasoningEffort, Schema.Null]),
 );
 
+function advertisedCodexReasoningEfforts(
+  model: string,
+  discoveredModels?: ReadonlyArray<ServerProviderModel>,
+): ReadonlyArray<string> | undefined {
+  if (!discoveredModels || discoveredModels.length === 0) {
+    return undefined;
+  }
+  const resolvedSlug = resolveSelectableModel(CODEX_PROVIDER, model, discoveredModels);
+  const matched =
+    (resolvedSlug !== null
+      ? discoveredModels.find((candidate) => candidate.slug === resolvedSlug)
+      : undefined) ??
+    discoveredModels.find(
+      (candidate) => codexModelFamily(candidate.slug) === codexModelFamily(model.trim()),
+    );
+  const descriptors = matched?.capabilities?.optionDescriptors;
+  if (descriptors === undefined) {
+    return undefined;
+  }
+  const reasoningDescriptor = descriptors.find(
+    (descriptor) => descriptor.id === "reasoningEffort" && descriptor.type === "select",
+  );
+  return reasoningDescriptor?.type === "select"
+    ? reasoningDescriptor.options.map((option) => option.id)
+    : [];
+}
+
 /**
  * Verifies an explicitly requested Codex reasoning effort before opening a session or sending a turn.
- * Selections without an explicit effort option remain eligible without restriction.
+ * Validates against the live discovered model capabilities when available and falls back to the
+ * known Codex effort set when the catalog has not loaded the model yet. Selections without an
+ * explicit effort option remain eligible without restriction.
  */
-const CODEX_VALID_REASONING_EFFORTS = new Set([
-  "none",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-]);
-
 export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexModelSelection")(
-  function* (modelSelection: ModelSelection) {
+  function* (
+    modelSelection: ModelSelection,
+    discoveredModels?: ReadonlyArray<ServerProviderModel>,
+  ) {
     const explicitEffort =
       getModelSelectionStringOptionValue(modelSelection, "reasoningEffort") ??
       getModelSelectionStringOptionValue(modelSelection, "effort");
@@ -1043,7 +1072,15 @@ export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexMo
       return undefined;
     }
     const normalized = explicitEffort.trim();
-    if (!CODEX_VALID_REASONING_EFFORTS.has(normalized)) {
+    const advertisedEfforts = advertisedCodexReasoningEfforts(
+      modelSelection.model,
+      discoveredModels,
+    );
+    const supported =
+      advertisedEfforts !== undefined
+        ? advertisedEfforts.includes(normalized)
+        : CODEX_KNOWN_REASONING_EFFORTS.has(normalized);
+    if (!supported) {
       return yield* new ProviderOptionSelectionError({
         model: modelSelection.model,
         optionId: "reasoningEffort",
@@ -1153,6 +1190,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
     readonly configuredReasoningSummary?: CodexSchema.V2TurnStartParams__ReasoningSummary;
+    readonly discoveredModels?: ReadonlyArray<ServerProviderModel>;
   }) {
     const runtimeModeDefaults = codexRuntimeModeTurnDefaults(input.runtimePolicy.runtimeMode);
     const approvalPolicy =
@@ -1173,7 +1211,10 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
             ],
           }
         : baseSandboxPolicy;
-    const verifiedExplicitEffort = yield* verifyCodexModelSelection(input.modelSelection);
+    const verifiedExplicitEffort = yield* verifyCodexModelSelection(
+      input.modelSelection,
+      input.discoveredModels,
+    );
     const defaultEffort =
       verifiedExplicitEffort === undefined
         ? codexDefaultReasoningEffortOverride(input.modelSelection.model)
@@ -2546,7 +2587,7 @@ export interface CodexAdapterV2Options {
   readonly onAuthenticationFailed?: Effect.Effect<void>;
   /** True once this account's saved sign-in is gone, so a session or turn that fails then is a sign-out. */
   readonly readSignedOut?: Effect.Effect<boolean>;
-  /** The provider's published models, read per turn for catalog defaults. */
+  /** The provider's published models, read for catalog defaults and pre-send reasoning effort verification. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   readonly resolveRuntime?: Effect.Effect<CodexEffectiveRuntime, ProviderSetupError, Scope.Scope>;
   /** The program a session starts when no runtime is resolved; absent, `settings.binaryPath`. */
@@ -2699,7 +2740,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const onUsageLimits = adapterOptions.bindUsageLimits
           ? yield* adapterOptions.bindUsageLimits
           : undefined;
-        yield* verifyCodexModelSelection(input.modelSelection).pipe(
+        const discoveredModels = adapterOptions.models ? yield* adapterOptions.models : undefined;
+        yield* verifyCodexModelSelection(input.modelSelection, discoveredModels).pipe(
           Effect.mapError(
             (cause) =>
               new ProviderAdapter.ProviderAdapterOpenSessionError({
@@ -8854,6 +8896,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ? {}
                 : { autoModeInstructions: turnInput.autoModeInstructions }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
+              ...(models.length === 0 ? {} : { discoveredModels: models }),
             });
             const pendingTurn = { turnInput, hasPrompt: codexInput.length > 0 };
             yield* Ref.update(pendingRootTurns, (current) => {

@@ -257,6 +257,11 @@ const REASONING_EFFORT_LABELS: Readonly<Record<string, string>> = {
   ultra: "Ultra",
 };
 
+/** Fallback effort allowlist when a model is not yet in the live Codex catalog snapshot. */
+export const CODEX_KNOWN_REASONING_EFFORTS: ReadonlySet<string> = new Set(
+  Object.keys(REASONING_EFFORT_LABELS),
+);
+
 const DEFAULT_SERVICE_TIER_ID = "default";
 
 const SERVICE_TIER_DESCRIPTIONS: Readonly<Record<string, string>> = {
