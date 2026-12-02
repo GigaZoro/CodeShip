@@ -122,7 +122,7 @@ const runLinkingBothWays = Effect.fn("environment.runLinkingBothWays")(function*
   return yield* PeerLinkBack.PeerLinkBack.pipe(
     Effect.flatMap(run),
     Effect.provide(
-      PeerLinkBack.layer.pipe(
+      PeerLinkBack.layerWithoutManagedTunnel.pipe(
         Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(peerLinks))),
         Layer.provide(noDirectEndpoints),
         Layer.provide(EnvironmentAuth.layerRuntime),

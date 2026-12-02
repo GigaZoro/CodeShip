@@ -28,9 +28,11 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { rpcAuthorizationError } from "../auth/RpcAuthorization.ts";
+import { CloudManagedEndpointRuntime } from "../cloud/ManagedEndpointRuntime.ts";
 import * as DirectEndpoints from "../environment/DirectEndpoints.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -79,25 +81,38 @@ const toFailure = (error: PeerLinkError) =>
     message: error.message,
   });
 
-const make = Effect.gen(function* () {
+const make = Effect.fn("PeerLinkBack.make")(function* (
+  tunnelHostname: Effect.Effect<string | null>,
+) {
   const peerLinks = yield* PeerLinks.PeerLinks;
   const peerMcp = yield* PeerMcpClient.PeerMcpClient;
   const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const directEndpoints = yield* DirectEndpoints.DirectEndpoints;
+  const isOwnLoopback = yield* PeerLinks.LoopbackHost;
 
-  /** Where the other environment may try to reach this one: the caller's hints, then this machine's own. */
-  const ownUrls = (reverse: PeerLinkReverseRequest) =>
-    directEndpoints
-      .resolve()
-      .pipe(
-        Effect.map((endpoints) => [
-          ...new Set([
-            ...(reverse.urls ?? []),
-            ...endpoints.map((endpoint) => endpoint.httpBaseUrl),
-          ]),
-        ]),
-      );
+  const ownUrls = Effect.fn("PeerLinkBack.ownUrls")(function* (reverse: PeerLinkReverseRequest) {
+    const [hostname, endpoints] = yield* Effect.all([tunnelHostname, directEndpoints.resolve()], {
+      concurrency: 2,
+    });
+    const candidates = [
+      ...(reverse.urls ?? []),
+      ...(hostname === null ? [] : [`https://${hostname}`]),
+      ...endpoints.map((endpoint) => endpoint.httpBaseUrl),
+    ];
+    const checked = yield* Effect.forEach(candidates, (url) =>
+      PeerLinks.peerOrigin(url).pipe(Effect.option),
+    );
+    const origins = new Set(
+      checked.flatMap((origin) =>
+        Option.isSome(origin) && !isOwnLoopback(new URL(origin.value).hostname)
+          ? [origin.value]
+          : [],
+      ),
+    );
+    const https = (origin: string) => origin.startsWith("https:");
+    return [...origins].sort((a, b) => Number(https(b)) - Number(https(a)));
+  });
 
   const askToLinkBack = Effect.fn("PeerLinkBack.askToLinkBack")(function* (
     forward: PeerLink,
@@ -200,4 +215,10 @@ const make = Effect.gen(function* () {
   return PeerLinkBack.of({ link, accept });
 });
 
-export const layer = Layer.effect(PeerLinkBack, make);
+export const layer = Layer.effect(
+  PeerLinkBack,
+  Effect.flatMap(CloudManagedEndpointRuntime, (runtime) =>
+    make(runtime.inspectConnector.pipe(Effect.map((connector) => connector?.hostname ?? null))),
+  ),
+);
+export const layerWithoutManagedTunnel = Layer.effect(PeerLinkBack, make(Effect.succeed(null)));

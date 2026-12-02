@@ -46,7 +46,6 @@ export class DirectEndpoints extends Context.Service<
 >()("t3/environment/DirectEndpoints") {}
 
 // Credentials travel over HTTP; public IPs leak them and hostnames can resolve differently per client.
-// Wildcard binds stay IPv4: the private-network listener check accepts only IPv4 peers.
 const isAdvertisableAddress = (address: string): boolean =>
   NodeNet.isIPv4(address) && !address.startsWith("127.") && isPrivateNetworkAddress(address);
 
@@ -83,9 +82,12 @@ export function resolveBoundEndpoints(input: {
         .filter(
           (entry) =>
             !entry.internal &&
-            entry.family === "IPv4" &&
-            isAdvertisableAddress(entry.address) &&
-            !(input.platform === "win32" && WINDOWS_HOST_ADAPTER_MAC.test(entry.mac)),
+            ((entry.family === "IPv4" &&
+              isAdvertisableAddress(entry.address) &&
+              !(input.platform === "win32" && WINDOWS_HOST_ADAPTER_MAC.test(entry.mac))) ||
+              (input.host !== "0.0.0.0" &&
+                entry.family === "IPv6" &&
+                isTailnetHost(entry.address))),
         )
         .map((entry) => entry.address)
     : [input.host!].filter(

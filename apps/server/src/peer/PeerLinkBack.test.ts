@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts/auth";
 import {
   OrchestratorMcpFailure,
+  OrchestratorMcpLinkBackInput,
   OrchestratorMcpLinkBackResult,
 } from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLink } from "@t3tools/contracts/peerLink";
@@ -25,9 +26,11 @@ import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ManagedEndpointRuntime from "../cloud/ManagedEndpointRuntime.ts";
 import * as ServerConfig from "../config.ts";
 import * as DirectEndpoints from "../environment/DirectEndpoints.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -66,6 +69,7 @@ const box = descriptorOf("environment-box", "Box");
 const desk = descriptorOf("environment-desk", "Desk");
 
 const limits = { runtimeMode: "full-access", interactionMode: "default" } as const;
+const decodeLinkBackInput = Schema.decodeUnknownEffect(OrchestratorMcpLinkBackInput);
 /** Whoever links from this machine's own Settings: its owner. */
 const owner = { scopes: AuthStandardClientScopes };
 
@@ -78,10 +82,16 @@ const layerBack = <E, R>(
   linking: LinkingContext,
   auth: Layer.Layer<EnvironmentAuth.EnvironmentAuth, E, R>,
   addresses: ReadonlyArray<string>,
+  inspectConnector: ManagedEndpointRuntime.CloudManagedEndpointRuntime["Service"]["inspectConnector"] = Effect.succeed(
+    null,
+  ),
 ) =>
   PeerLinkBack.layer.pipe(
     Layer.provide(Layer.succeedContext(linking)),
     Layer.provide(auth),
+    Layer.provide(
+      Layer.mock(ManagedEndpointRuntime.CloudManagedEndpointRuntime)({ inspectConnector }),
+    ),
     Layer.provide(
       Layer.succeed(DirectEndpoints.DirectEndpoints, {
         resolveAvailable: Effect.fn("test.availableDirectEndpoints")(() =>
@@ -164,7 +174,9 @@ const makeLaptop = Effect.gen(function* () {
         ),
   });
   const back = yield* Layer.build(
-    layerBack(linking, Layer.succeed(EnvironmentAuth.EnvironmentAuth, auth), [served.url]),
+    layerBack(linking, Layer.succeed(EnvironmentAuth.EnvironmentAuth, auth), [served.url]).pipe(
+      Layer.provide(Layer.succeed(PeerLinks.LoopbackHost, (host) => host === "localhost")),
+    ),
   );
   return {
     served,
@@ -263,6 +275,148 @@ it.effect("does not ask Box to link back below full access, and makes no code", 
       expect(yield* b.links.get(laptop.environmentId)).toEqual(Option.none());
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+const cloudInterfaces = {
+  tailscale0: [
+    {
+      family: "IPv4" as const,
+      address: "100.90.40.7",
+      netmask: "255.255.255.255",
+      mac: "00:00:00:00:00:00",
+      internal: false,
+      cidr: "100.90.40.7/32",
+    },
+    {
+      family: "IPv6" as const,
+      address: "fd7a:115c:a1e0::7",
+      netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      mac: "00:00:00:00:00:00",
+      internal: false,
+      cidr: "fd7a:115c:a1e0::7/128",
+      scopeid: 0,
+    },
+  ],
+};
+
+it.effect.each([
+  {
+    name: "uses the VPS's HTTPS tunnel on an IPv4 listener",
+    host: "0.0.0.0",
+    relay: "vps.t3coderelay.com",
+    hints: [],
+    expected: ["https://vps.t3coderelay.com"],
+  },
+  {
+    name: "prefers HTTPS and keeps reachable Tailscale IPv6 and MagicDNS origins",
+    host: "::",
+    relay: "vps.t3coderelay.com",
+    hints: ["http://vps.example.ts.net:3773/", "https://vps.t3coderelay.com/"],
+    expected: [
+      "https://vps.t3coderelay.com",
+      "http://vps.example.ts.net:3773",
+      "http://[fd7a:115c:a1e0::7]:3773",
+    ],
+  },
+  {
+    name: "reports no reachable address for CGNAT alone without minting a code",
+    host: "0.0.0.0",
+    relay: null,
+    hints: ["http://127.0.0.1:3773/", "http://192.168.1.7:3773/"],
+    expected: [],
+  },
+])("$name", ({ host, relay, hints, expected }) =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const forward: PeerLink = {
+      environmentId: box.environmentId,
+      label: box.label,
+      urls: ["https://box.example.ts.net"],
+      access: "full-access",
+      linkedAt: now,
+      expiresAt: DateTime.add(now, { days: 30 }),
+      lastReachedAt: now,
+      lastError: null,
+    };
+    const advertised = yield* Ref.make<ReadonlyArray<string>>([]);
+    const minted = yield* Ref.make(0);
+    const linking = yield* Layer.build(
+      Layer.mergeAll(
+        Layer.mock(PeerLinks.PeerLinks)({ link: () => Effect.succeed(forward) }),
+        Layer.mock(PeerMcpClient.PeerMcpClient)({
+          call: Effect.fn("test.recordLinkBack")(function* (input) {
+            const { urls } = yield* decodeLinkBackInput(input.arguments).pipe(Effect.orDie);
+            yield* Ref.set(advertised, urls);
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Recorded link-back addresses",
+            });
+          }),
+        }),
+        Layer.succeed(ServerEnvironment.ServerEnvironment, {
+          getEnvironmentId: Effect.succeed(laptop.environmentId),
+          getDescriptor: Effect.succeed(laptop),
+        }),
+      ),
+    );
+    const endpoints = DirectEndpoints.resolveBoundEndpoints({
+      host,
+      onCloudVm: true,
+      platform: "linux",
+      port: 3773,
+      interfaces: cloudInterfaces,
+    });
+    const layer = layerBack(
+      linking,
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+        createPairingLink: () =>
+          Ref.update(minted, (count) => count + 1).pipe(
+            Effect.as({
+              id: "code-1",
+              credential: "secret-code",
+              scopes: mcpClientScopes("auto"),
+              subject: "one-time-token",
+              createdAt: now,
+              expiresAt: DateTime.add(now, { minutes: 2 }),
+            }),
+          ),
+        revokePairingLink: () => Effect.succeed(true),
+      }),
+      endpoints.map(({ httpBaseUrl }) => httpBaseUrl),
+      Effect.succeed(
+        relay === null
+          ? null
+          : {
+              hostname: relay,
+              origin: "http://127.0.0.1:3773",
+              pid: 1,
+              readyConnections: 1,
+              protocol: null,
+            },
+      ),
+    );
+    const back = yield* PeerLinkBack.PeerLinkBack.pipe(Effect.provide(layer));
+    const result = yield* back.link(
+      {
+        url: forward.urls[0]!,
+        pairingCode: "box-code",
+        access: "full-access",
+        reverse: { access: "auto", urls: hints },
+      },
+      owner,
+    );
+
+    const urls = yield* Ref.get(advertised);
+    expect(urls).toEqual(expected);
+    expect(yield* Effect.forEach(urls, PeerLinks.peerOrigin)).toEqual(urls);
+    expect(yield* Ref.get(minted)).toBe(expected.length === 0 ? 0 : 1);
+    if (expected.length === 0) {
+      expect(result.back).toMatchObject({
+        status: "not_linked",
+        message: expect.stringContaining("This machine has no address that Box could reach it at"),
+      });
+    }
+  }).pipe(Effect.scoped),
 );
 
 it.effect("still names where it signed in from after the link renews", () =>
@@ -473,7 +627,7 @@ it.effect("revokes the code when the call carrying it is interrupted", () =>
     const calling = yield* Deferred.make<void>();
     const revoked = yield* Ref.make<ReadonlyArray<string>>([]);
     const back = yield* Layer.build(
-      PeerLinkBack.layer.pipe(
+      PeerLinkBack.layerWithoutManagedTunnel.pipe(
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(PeerLinks.PeerLinks)({ link: () => Effect.succeed(forward) }),
