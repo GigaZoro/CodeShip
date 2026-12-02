@@ -15,31 +15,62 @@ const day = (
 });
 
 describe("RepoCapTuning.stepRepoCap", () => {
-  it("replays a week of records within 3-8, one step at most per day", () => {
+  it("replays a week of records with one decision per day and a cap within 3-8", () => {
     // Each completed day is offered several times, as a server that decides on every admission would.
     const week = [
-      day("2026-11-20", 4, 3), // fast, room: 4 -> 5
-      day("2026-11-21", 6, 2), // fast, room: 5 -> 6
-      day("2026-11-22", 8, 1), // fast, no room: stays 6
-      day("2026-11-23", 20, 5), // between thresholds: stays 6
-      day("2026-11-24", 45, 4), // slow: 6 -> 5
+      day("2026-11-20", 1, 4), // idle: 4 -> 6
+      day("2026-11-21", 6, 2), // fast, room: 6 -> 7
+      day("2026-11-22", 8, 1), // fast, no room: stays 7
+      day("2026-11-23", 20, 5), // between thresholds: stays 7
+      day("2026-11-24", 61, 4), // backed up: 7 -> 5
       day("2026-11-25", 50, 0), // slow: 5 -> 4
       day("2026-11-26", 35, 6), // slow: 4 -> 3
     ];
     const caps: Array<number> = [];
     let state = RepoCapTuning.initialRepoCapState;
     for (const record of week) {
-      const before = state.cap;
       for (let offered = 0; offered < 3; offered += 1) {
         state = RepoCapTuning.stepRepoCap(state, record, "2026-11-27");
       }
-      assert.isAtMost(Math.abs(state.cap - before), 1);
       assert.isAtLeast(state.cap, RepoCapTuning.REPO_CAP_MIN);
       assert.isAtMost(state.cap, RepoCapTuning.REPO_CAP_MAX);
       caps.push(state.cap);
     }
-    assert.deepStrictEqual(caps, [5, 6, 6, 6, 5, 4, 3]);
+    assert.deepStrictEqual(caps, [6, 7, 7, 7, 5, 4, 3]);
     assert.strictEqual(state.decidedDate, "2026-11-26");
+  });
+
+  it.each([
+    {
+      name: "raises by two when landing is idle and four check slots are free",
+      cap: 4,
+      wait: 1.99,
+      slots: 4,
+      expected: 6,
+    },
+    { name: "raises by one at a two-minute wait", cap: 4, wait: 2, slots: 4, expected: 5 },
+    { name: "raises by one with two free check slots", cap: 4, wait: 1, slots: 2, expected: 5 },
+    { name: "raises by one with three free check slots", cap: 4, wait: 1, slots: 3, expected: 5 },
+    { name: "lowers by one between 30 and 60 minutes", cap: 6, wait: 45, slots: 4, expected: 5 },
+    { name: "lowers by one at a 60-minute wait", cap: 6, wait: 60, slots: 4, expected: 5 },
+    {
+      name: "lowers by two above 60 minutes without a check-slot sample",
+      cap: 6,
+      wait: 61,
+      slots: null,
+      expected: 4,
+    },
+    { name: "clamps a two-slot raise to eight", cap: 7, wait: 1, slots: 4, expected: 8 },
+    { name: "clamps a two-slot reduction to three", cap: 4, wait: 61, slots: null, expected: 3 },
+  ])("$name", ({ cap, wait, slots, expected }) => {
+    assert.strictEqual(
+      RepoCapTuning.stepRepoCap(
+        { cap, decidedDate: null },
+        day("2026-11-26", wait, slots),
+        "2026-11-27",
+      ).cap,
+      expected,
+    );
   });
 
   it("stays within the bounds over a long run of fast or slow days", () => {
@@ -63,7 +94,11 @@ describe("RepoCapTuning.stepRepoCap", () => {
     assert.deepStrictEqual(today, RepoCapTuning.initialRepoCapState);
 
     const decided = RepoCapTuning.stepRepoCap(today, day("2026-11-27", 1, 5), "2026-11-28");
-    assert.deepStrictEqual(decided, { cap: 5, decidedDate: "2026-11-27" });
+    assert.deepStrictEqual(decided, { cap: 6, decidedDate: "2026-11-27" });
+    assert.deepStrictEqual(
+      RepoCapTuning.stepRepoCap(decided, day("2026-11-27", 61, 0), "2026-11-28"),
+      decided,
+    );
     // A late record for an earlier day, e.g. from a peer that was offline, does not step again.
     assert.deepStrictEqual(
       RepoCapTuning.stepRepoCap(decided, day("2026-11-26", 1, 5), "2026-11-28"),
@@ -133,7 +168,7 @@ describe("RepoCapTuning.adoptFleetDecision", () => {
       { cap: 5, decidedDate: "2026-11-23" },
     ]);
     assert.deepStrictEqual(adopted, { cap: 5, decidedDate: "2026-11-23" });
-    // Having adopted the 23rd, it decides only the 24th itself: still one step a day.
+    // The adopted decision prevents tuning the 23rd again.
     assert.deepStrictEqual(
       RepoCapTuning.stepRepoCap(adopted, day("2026-11-23", 50, 0), "2026-11-25"),
       adopted,

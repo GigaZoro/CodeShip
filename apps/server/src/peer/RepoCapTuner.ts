@@ -62,8 +62,8 @@ export interface RepoCapPublication {
 }
 
 /**
- * Tunes the per-repository implementation cap from the fleet's landing-turn waits, one step a day
- * at most, and persists it so a restart keeps it. `T3CODE_REPO_IMPLEMENTATION_CAP` overrides it.
+ * Tunes the per-repository implementation cap once per completed day from fleet landing-turn waits
+ * and spare check slots. The cap survives restarts, and `T3CODE_REPO_IMPLEMENTATION_CAP` overrides it.
  */
 export class RepoCapTuner extends Context.Service<
   RepoCapTuner,

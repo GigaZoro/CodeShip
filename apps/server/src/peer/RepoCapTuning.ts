@@ -10,6 +10,11 @@ export const REPO_IMPLEMENTATION_CAP_ENV = "T3CODE_REPO_IMPLEMENTATION_CAP";
 const RAISE_BELOW_WAIT_FOR_TURN_MS = 10 * 60_000;
 const LOWER_ABOVE_WAIT_FOR_TURN_MS = 30 * 60_000;
 const RAISE_MIN_FREE_CHECK_SLOTS = 2;
+// Move faster when sustained spare capacity or a long queue makes the daily signal clear.
+const FAST_RAISE_BELOW_WAIT_FOR_TURN_MS = 2 * 60_000;
+const FAST_RAISE_MIN_FREE_CHECK_SLOTS = 4;
+const FAST_LOWER_ABOVE_WAIT_FOR_TURN_MS = 60 * 60_000;
+const FAST_STEP = 2;
 
 /** One completed UTC day of fleet landing numbers. */
 export interface RepoCapDay {
@@ -23,7 +28,7 @@ export interface RepoCapDay {
 
 export interface RepoCapState {
   readonly cap: number;
-  /** The newest day already decided. A day is decided once, so the cap moves one step a day at most. */
+  /** The newest day already decided. Each completed UTC day can adjust the cap once, by up to two slots. */
   readonly decidedDate: string | null;
 }
 
@@ -41,21 +46,29 @@ export function parseRepoCapOverride(raw: string | undefined): number | null {
 }
 
 /**
- * Decides `day` once it has ended (`day.date < today`, both UTC YYYY-MM-DD): one step up when the fleet barely
- * waited for the landing turn and had check slots to spare all day, one step down when it waited long.
+ * Decides `day` once it has ended (`day.date < today`, both UTC YYYY-MM-DD). Raises the cap when waits are
+ * short and check slots stayed free all day, and lowers it when waits are long. Stronger signals move two slots.
  */
 export function stepRepoCap(state: RepoCapState, day: RepoCapDay, today: string): RepoCapState {
   if (day.date >= today) return state;
   if (state.decidedDate !== null && day.date <= state.decidedDate) return state;
   const cap = clampRepoCap(state.cap);
   const wait = day.waitForTurnP50Ms;
-  const raise =
+  const slots = day.freeCheckSlots;
+  let next = cap;
+  if (
     wait !== null &&
     wait < RAISE_BELOW_WAIT_FOR_TURN_MS &&
-    day.freeCheckSlots !== null &&
-    day.freeCheckSlots >= RAISE_MIN_FREE_CHECK_SLOTS;
-  const lower = wait !== null && wait > LOWER_ABOVE_WAIT_FOR_TURN_MS;
-  const next = raise ? cap + 1 : lower ? cap - 1 : cap;
+    slots !== null &&
+    slots >= RAISE_MIN_FREE_CHECK_SLOTS
+  ) {
+    next +=
+      wait < FAST_RAISE_BELOW_WAIT_FOR_TURN_MS && slots >= FAST_RAISE_MIN_FREE_CHECK_SLOTS
+        ? FAST_STEP
+        : 1;
+  } else if (wait !== null && wait > LOWER_ABOVE_WAIT_FOR_TURN_MS) {
+    next -= wait > FAST_LOWER_ABOVE_WAIT_FOR_TURN_MS ? FAST_STEP : 1;
+  }
   return { cap: clampRepoCap(next), decidedDate: day.date };
 }
 

@@ -70,7 +70,7 @@ const makeFixture = Effect.fn("RepoCapTunerTest.makeFixture")(function* (
 });
 
 it.layer(NodeServices.layer)("RepoCapTuner", (it) => {
-  it.effect("replays a week of landings: one step a day within 3-8, kept across a restart", () =>
+  it.effect("replays a week of landings with daily decisions kept across a restart", () =>
     Effect.scoped(
       Effect.gen(function* () {
         // [day, local waitForTurn p50 minutes, fewest free check slots sampled that day]
