@@ -13,7 +13,7 @@ import { orchestrationV2RunAwaitsMemory } from "@t3tools/contracts/orchestration
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -2004,6 +2004,171 @@ it.effect(
         "run A must admit on the next slot without bogus backoff",
       );
       assert.equal(t1AfterSecond.find((run) => run.id === runA.id)?.queueHeldByRepoCap, undefined);
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
+
+it.effect(
+  "a capability lookup error when admitting a reordered repo-cap send fails the selected run instead of an unrelated unheld run",
+  () => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    let failCapabilities = false;
+    const flakyAdapter = {
+      ...adapter,
+      getCapabilities: () =>
+        failCapabilities
+          ? Effect.fail(new ProviderAdapter.ProviderAdapterCapabilitiesError({ driver }))
+          : Effect.succeed(CodexProviderCapabilitiesV2),
+    } as ProviderAdapter.ProviderAdapterV2["Service"];
+    const layerDb = SqlitePersistence.layerMemory;
+    const layerRep = ProviderReplayHarness.layerWithRegistry(
+      { name: "repo-cap-capability-error" },
+      ProviderAdapterRegistry.layerFromAdapters([flakyAdapter]),
+      { databaseLayer: layerDb, runEffectWorker: false },
+    );
+    const layerFlaky = Layer.mergeAll(
+      layerDb,
+      ProjectionStore.layer.pipe(Layer.provide(layerDb)),
+      layerRep,
+      layerAdmission(slots, attempts),
+    ).pipe(Layer.provideMerge(UpdateDrain.layer));
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const queue = yield* RepoCapWakeQueue.make;
+
+      const threadId = yield* createIdleThread("reorder-capability-error");
+      const [runA] = yield* agentSend(threadId, "cap-err-a", true);
+      yield* TestClock.adjust("1 second");
+      const [runB] = yield* agentSend(threadId, "cap-err-b", true);
+      yield* TestClock.adjust("1 second");
+      const [runUnheld] = yield* agentSend(threadId, "cap-err-unheld", true);
+      assert.isDefined(runA);
+      assert.isDefined(runB);
+      assert.isDefined(runUnheld);
+
+      // Make runUnheld an unrelated unheld queued run at the back of the queue, and reorder B ahead of A.
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:cap-err:unhold-third"),
+            type: "run.updated",
+            threadId,
+            runId: runUnheld.id,
+            providerInstanceId: runUnheld.providerInstanceId,
+            occurredAt: yield* DateTime.now,
+            payload: (() => {
+              const { queueHeldByRepoCap: _drop, ...rest } = runUnheld;
+              return { ...rest, queueHeld: false };
+            })(),
+          },
+        ],
+      });
+      yield* orchestrator.dispatch({
+        type: "queued-run.reorder",
+        commandId: CommandId.make("command:reorder:cap-err-b-before-a"),
+        threadId,
+        runId: runB.id,
+        beforeRunId: runA.id,
+      });
+
+      // Force capability lookup failure during admission of reordered B.
+      failCapabilities = true;
+      slots.free = 1;
+      yield* queue.queueChanged;
+
+      const afterError = yield* runsOf(threadId);
+      assert.equal(
+        afterError.find((run) => run.id === runB.id)?.status,
+        "failed",
+        "reordered run B must be marked failed when its start errors",
+      );
+      assert.equal(afterError.find((run) => run.id === runB.id)?.queueHeldByRepoCap, undefined);
+      assert.equal(
+        afterError.find((run) => run.id === runUnheld.id)?.status,
+        "queued",
+        "unrelated unheld queued run must not be marked failed",
+      );
+      assert.equal(afterError.find((run) => run.id === runA.id)?.status, "queued");
+    }).pipe(Effect.provide(layerFlaky));
+  },
+);
+
+it.effect(
+  "a reordered run that finishes between dispatch and the wake queue read does not put the older held send into backoff",
+  () => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const realOrchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = yield* createIdleThread("reorder-fast-finish-race");
+
+      const [runA] = yield* agentSend(threadId, "fast-race-a", true);
+      yield* TestClock.adjust("1 second");
+      const [runB] = yield* agentSend(threadId, "fast-race-b", true);
+      assert.isDefined(runA);
+      assert.isDefined(runB);
+
+      yield* realOrchestrator.dispatch({
+        type: "queued-run.reorder",
+        commandId: CommandId.make("command:reorder:fast-race-b-before-a"),
+        threadId,
+        runId: runB.id,
+        beforeRunId: runA.id,
+      });
+
+      // Intercept the first run.repo-cap-admit and interrupt B immediately after dispatch returns,
+      // before RepoCapWakeQueue.admit reads threadRuns.
+      let intercepted = false;
+      const racingOrchestrator: Orchestrator.OrchestratorV2["Service"] = {
+        ...realOrchestrator,
+        dispatch: (command) =>
+          Effect.gen(function* () {
+            const result = yield* realOrchestrator.dispatch(command);
+            if (
+              !intercepted &&
+              command.type === "run.repo-cap-admit" &&
+              command.threadId === threadId
+            ) {
+              intercepted = true;
+              yield* realOrchestrator.dispatch({
+                type: "run.interrupt",
+                commandId: CommandId.make("command:interrupt:fast-race-b-mid-admit"),
+                threadId,
+                runId: runB.id,
+              });
+            }
+            return result;
+          }),
+      };
+
+      const queue = yield* RepoCapWakeQueue.make.pipe(
+        Effect.provideService(Orchestrator.OrchestratorV2, racingOrchestrator),
+      );
+
+      // First sweep admits reordered B, which finishes before admit reads threadRuns.
+      slots.free = 1;
+      yield* queue.queueChanged;
+      assert.isTrue(intercepted);
+
+      const afterFirst = yield* runsOf(threadId);
+      assert.equal(afterFirst.find((run) => run.id === runB.id)?.status, "interrupted");
+      assert.equal(afterFirst.find((run) => run.id === runA.id)?.status, "queued");
+      assert.equal(afterFirst.find((run) => run.id === runA.id)?.queueHeldByRepoCap, true);
+
+      // Immediate second sweep (without advancing TestClock 5 minutes) must admit A with no backoff.
+      slots.free = 1;
+      yield* queue.queueChanged;
+
+      const afterSecond = yield* runsOf(threadId);
+      assert.equal(
+        afterSecond.find((run) => run.id === runA.id)?.status,
+        "starting",
+        "run A must not be put into 5-minute backoff when reordered run B finished before admit read projection",
+      );
+      assert.equal(afterSecond.find((run) => run.id === runA.id)?.queueHeldByRepoCap, undefined);
     }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
   },
 );

@@ -108,6 +108,7 @@ export const make = Effect.gen(function* () {
       });
       const runsAfter = yield* threadRuns(run.threadId);
       const lifted =
+        dispatched.repoCapAdmitted === true ||
         runsAfter.some(isActiveRun) ||
         !runsAfter.some(
           (candidate) => candidate.id === run.id && candidate.queueHeldByRepoCap === true,
