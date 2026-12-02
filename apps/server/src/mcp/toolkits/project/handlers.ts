@@ -40,11 +40,13 @@ import * as RepoCapTuner from "../../../peer/RepoCapTuner.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
+import { delegatedRoleTag } from "../../../peer/ThreadIntent.ts";
 import { withRepoSlotOrUserRequest } from "../../../peer/RepoCapUserRequest.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import { latestActiveRun } from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as Project from "../../../project/ProjectService.ts";
+import * as ProjectEnrichmentService from "../../../project/ProjectEnrichmentService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
@@ -363,6 +365,9 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
     ),
   };
   const projects = yield* Project.ProjectService;
+  const projectEnrichment = yield* Effect.serviceOption(
+    ProjectEnrichmentService.ProjectEnrichmentService,
+  );
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
   const hostResources = yield* Effect.serviceOption(HostResources.HostResources);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
@@ -382,6 +387,7 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
         memoryAdmission,
         projections,
         projects,
+        readRepositoryIdentity: Option.getOrUndefined(projectEnrichment)?.readRepositoryIdentity,
         repoCapTuner,
       }),
     peerLinks: peerLinks.value,
@@ -1004,7 +1010,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const passiveIntent = passiveIntentOf(input.intent);
         const tags = [
           ...new Set(
-            [nonImplementationDelegatedRole, passiveIntent].filter((tag) => tag !== undefined),
+            [
+              nonImplementationDelegatedRole === undefined
+                ? undefined
+                : delegatedRoleTag(nonImplementationDelegatedRole),
+              passiveIntent,
+            ].filter((tag) => tag !== undefined),
           ),
         ];
         const needsRepoSlot =

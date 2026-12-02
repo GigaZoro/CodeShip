@@ -226,6 +226,8 @@ describe("RepoConcurrencyAdmission helpers", () => {
     assert.isTrue(RepoConcurrencyAdmission.isNonImplementationRole("review"));
     assert.isTrue(RepoConcurrencyAdmission.isNonImplementationRole("research"));
     assert.isTrue(RepoConcurrencyAdmission.isNonImplementationRole("design"));
+    assert.isTrue(RepoConcurrencyAdmission.isNonImplementationRole("test"));
+    assert.isTrue(RepoConcurrencyAdmission.isNonImplementationRole("general"));
     assert.isFalse(RepoConcurrencyAdmission.isNonImplementationRole("implementation"));
     assert.isFalse(RepoConcurrencyAdmission.isNonImplementationRole(undefined));
   });

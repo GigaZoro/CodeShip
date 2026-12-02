@@ -17,6 +17,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { isActiveRun } from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
@@ -48,11 +49,13 @@ type PeerProbeOutcome =
 const TRANSIENT_MISS: PeerProbeOutcome = { _tag: "missed", transient: true };
 const DEFINITE_MISS: PeerProbeOutcome = { _tag: "missed", transient: false };
 
-export type NonImplementationDelegatedRole = "review" | "research" | "design";
+export type NonImplementationDelegatedRole = Exclude<DelegatedTaskRole, "implementation">;
 const NON_IMPLEMENTATION_ROLES: ReadonlySet<string> = new Set<NonImplementationDelegatedRole>([
   "review",
   "research",
   "design",
+  "test",
+  "general",
 ]);
 
 const decodePeerCapacity = Schema.decodeUnknownOption(
@@ -290,6 +293,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
 ) {
   const platform = yield* HostProcess.Platform;
   const projects = yield* ProjectService.ProjectService;
+  const projectEnrichment = yield* Effect.serviceOption(
+    ProjectEnrichmentService.ProjectEnrichmentService,
+  );
+  const readRepositoryIdentity = Option.getOrUndefined(projectEnrichment)?.readRepositoryIdentity;
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
   const hostResources = yield* Effect.serviceOption(HostResources.HostResources);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
@@ -465,19 +472,21 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     return acquireAll(0);
   };
 
-  const resolveTarget = (
+  const resolveTarget = Effect.fn("RepoConcurrencyAdmission.resolveTarget")(function* (
     projectId: ProjectId,
-  ): Effect.Effect<{ readonly keys: ReadonlyArray<string>; readonly workspaceRoot: string }> =>
-    fallbackOnNonInterrupt(projects.getWithRepositoryIdentity(projectId), () => Option.none()).pipe(
-      Effect.map((project) =>
-        Option.isNone(project) || project.value.repositoryIdentity == null
-          ? { keys: [], workspaceRoot: "" }
-          : {
-              keys: repositoryKeysOf(project.value.repositoryIdentity),
-              workspaceRoot: project.value.workspaceRoot,
-            },
-      ),
+    wakeThreadId: ThreadId | undefined,
+  ) {
+    const thread =
+      wakeThreadId === undefined || Option.isNone(projections)
+        ? null
+        : yield* fallbackOnNonInterrupt(projections.value.getThread(wakeThreadId), () => null);
+    const { identity, workspaceRoot } = yield* MachinePlacement.resolveSlotRepository(
+      { projects, readRepositoryIdentity },
+      thread?.projectId ?? projectId,
+      thread?.worktreePath,
     );
+    return { keys: identity === null ? [] : repositoryKeysOf(identity), workspaceRoot };
+  });
 
   const probePeer = (
     client: PeerMcpClient.PeerMcpClient["Service"],
@@ -576,6 +585,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       memoryAdmission,
       projections,
       projects,
+      readRepositoryIdentity,
       wakeThreadId,
     }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
@@ -697,7 +707,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     "RepoConcurrencyAdmission.check",
   )(function* (input) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
-    const target = yield* resolveTarget(input.projectId);
+    const target = yield* resolveTarget(input.projectId, input.wakeThreadId);
     if (target.keys.length === 0) {
       return {
         allowed: true,
@@ -728,7 +738,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     use: (decision: RepoConcurrencyDecision) => Effect.Effect<A, E, R>,
   ) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
-    const { keys: targetKeys, workspaceRoot } = yield* resolveTarget(input.projectId);
+    const { keys: targetKeys, workspaceRoot } = yield* resolveTarget(
+      input.projectId,
+      input.wakeThreadId,
+    );
     const unitHead =
       requestedCount === 1 && targetKeys.length > 0
         ? yield* resolveUnitHead(input.delegatingThreadId, input.projectId)

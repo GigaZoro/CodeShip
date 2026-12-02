@@ -28,6 +28,7 @@ import {
   ProjectionStoreThreadNotFoundError,
 } from "../orchestration-v2/ProjectionStore.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
+import { delegatedRoleTag } from "./ThreadIntent.ts";
 
 const GIB = 1024 ** 3;
 const LOCAL_ENV_ID = EnvironmentId.make("env:local");
@@ -317,6 +318,7 @@ describe("MachinePlacement.readLocalCapacity", () => {
         const reviewThread = ThreadId.make("thread:review");
         const researchThread = ThreadId.make("thread:research");
         const brainstormThread = ThreadId.make("thread:brainstorm");
+        const generalDelegate = ThreadId.make("thread:general-delegate");
         const switchedMidLanding = ThreadId.make("thread:switched-mid-landing");
         const archivedActiveThread = ThreadId.make("thread:archived-active");
         const deletedActiveThread = ThreadId.make("thread:deleted-active");
@@ -328,6 +330,7 @@ describe("MachinePlacement.readLocalCapacity", () => {
           { threadId: reviewThread, projectId: PARENT_PROJECT_ID, worktreePath: "/wt/3" },
           { threadId: researchThread, projectId: PARENT_PROJECT_ID, worktreePath: "/wt/4" },
           { threadId: brainstormThread, projectId: PARENT_PROJECT_ID, worktreePath: "/wt/7" },
+          { threadId: generalDelegate, projectId: PARENT_PROJECT_ID, worktreePath: null },
           { threadId: archivedActiveThread, projectId: PARENT_PROJECT_ID, worktreePath: "/wt/5" },
           { threadId: deletedActiveThread, projectId: PARENT_PROJECT_ID, worktreePath: "/wt/6" },
         ];
@@ -347,6 +350,7 @@ describe("MachinePlacement.readLocalCapacity", () => {
             threadClosed: null,
             label: "check",
             command: "vp run check:changed origin/main",
+            cwd: "/other/checkout/packages/server",
           },
           {
             parentThreadId: implBoth,
@@ -416,6 +420,15 @@ describe("MachinePlacement.readLocalCapacity", () => {
               archivedAt: null,
             } as unknown as OrchestrationV2AppThread,
           ],
+          [
+            generalDelegate,
+            {
+              projectId: PARENT_PROJECT_ID,
+              interactionMode: "default",
+              tags: [delegatedRoleTag("general")],
+              archivedAt: null,
+            } as unknown as OrchestrationV2AppThread,
+          ],
           ...[brainstormThread, switchedMidLanding].map(
             (threadId) =>
               [
@@ -468,13 +481,19 @@ describe("MachinePlacement.readLocalCapacity", () => {
                   : Option.none(),
               ),
           },
+          readRepositoryIdentity: (cwd: string) =>
+            Effect.succeed(
+              cwd === "/wt/1" || cwd === "/other/checkout/packages/server"
+                ? OTHER_REPO_IDENTITY
+                : null,
+            ),
         });
 
         assert.equal(capacity.loadAverage1m, 0);
         assert.equal(capacity.cpuCores, 16);
         assert.equal(capacity.loadPerCore, 0);
-        // 5 live active turn threads + 2 landing-only threads (archived + deleted excluded)
-        assert.equal(capacity.activeThreads, 7);
+        // 6 live active turn threads + 2 landing-only threads (archived + deleted excluded)
+        assert.equal(capacity.activeThreads, 8);
         assert.equal(capacity.activeLandingCommands, 3);
         // min(floor(16/2)=8, floor(24GiB/6GiB)=4) = 4
         assert.equal(capacity.checkSlots, 4);
@@ -485,8 +504,9 @@ describe("MachinePlacement.readLocalCapacity", () => {
         // Live implementation threads count, and so does a passive thread still landing (archived,
         // deleted, plan, review, research and brainstorm excluded).
         assert.deepEqual(capacity.activeImplementationThreadsByRepo, {
-          "github.com/gigazoro/codeship": 3,
-          "github.com/pingdotgg/t3code": 3,
+          "github.com/gigazoro/codeship": 1,
+          "github.com/pingdotgg/t3code": 1,
+          "github.com/gigazoro/other-repo": 2,
         });
       }),
   );

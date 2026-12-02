@@ -285,6 +285,7 @@ export interface ProjectionOpenCommandTask {
   readonly threadClosed: "archived" | "deleted" | null;
   readonly label: string | null;
   readonly command: string;
+  readonly cwd?: string | null;
 }
 
 /** The latest run of a thread that a lost connection stopped, as network recovery reads it. */
@@ -10961,6 +10962,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       readonly subagent_id: string;
       readonly label: string | null;
       readonly command: string;
+      readonly cwd: string | null;
       readonly thread_title: string | null;
       readonly archived_at: string | null;
       readonly deleted_at: string | null;
@@ -10968,6 +10970,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       SELECT task.thread_id, task.subagent_id,
         json_extract(task.payload_json, '$.title') AS label,
         json_extract(task.payload_json, '$.command.command') AS command,
+        json_extract(task.payload_json, '$.command.cwd') AS cwd,
         thread.title AS thread_title, thread.archived_at, thread.deleted_at
       FROM orchestration_v2_projection_subagents AS task
       LEFT JOIN orchestration_v2_projection_threads AS thread
@@ -10992,6 +10995,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 : null,
           label: row.label,
           command: row.command,
+          cwd: row.cwd,
         })),
       ),
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),

@@ -177,6 +177,7 @@ import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as RepoCapTuner from "../peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import { delegatedRoleTag } from "../peer/ThreadIntent.ts";
 import { withRepoSlotOrUserRequest } from "../peer/RepoCapUserRequest.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
@@ -214,6 +215,7 @@ import { defaultWorktreeStrategy } from "../vcs/defaultWorktreeStrategy.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { occurrenceSlot } from "../scheduledTasks/Schedule.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -2081,6 +2083,9 @@ const make = Effect.gen(function* () {
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const peerLinks = yield* PeerLinks.PeerLinks;
   const projects = yield* ProjectService.ProjectService;
+  const projectEnrichment = yield* Effect.serviceOption(
+    ProjectEnrichmentService.ProjectEnrichmentService,
+  );
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -2106,6 +2111,7 @@ const make = Effect.gen(function* () {
       memoryAdmission,
       projections,
       projects,
+      readRepositoryIdentity: Option.getOrUndefined(projectEnrichment)?.readRepositoryIdentity,
       repoCapTuner,
     });
 
@@ -5514,7 +5520,9 @@ const make = Effect.gen(function* () {
                 completionWake: input.mode === "wait" ? "settled_only" : "always",
                 ...(review === undefined ? {} : { review }),
                 ...(reviewAssignment === undefined ? {} : { reviewAssignment }),
-                ...(nonImplementationRole === undefined ? {} : { tags: [nonImplementationRole] }),
+                ...(nonImplementationRole === undefined
+                  ? {}
+                  : { tags: [delegatedRoleTag(nonImplementationRole)] }),
                 ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
                 ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
               })
