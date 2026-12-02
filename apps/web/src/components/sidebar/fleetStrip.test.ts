@@ -20,6 +20,7 @@ import {
   MAX_FLEET_STRIP_VISIBLE,
   computeFleetStripCapacity,
   formatFleetStripAccessibleLabel,
+  overflowBadgeWidthPx,
   selectFleetStripEntries,
   sliceFleetStripEntries,
 } from "./fleetStrip";
@@ -333,27 +334,41 @@ describe("fleetStrip", () => {
     });
   });
 
-  it("computes inline-width capacity and reserves space for +N whenever entries overflow", () => {
+  it("computes inline-width capacity across root font sizes and scales +N badge reserve by digit count", () => {
     expect(DEFAULT_FLEET_STRIP_CAPACITY).toBe(5);
     expect(computeFleetStripCapacity(0, 10)).toBe(5);
     expect(computeFleetStripCapacity(Number.NaN, 10)).toBe(5);
     expect(computeFleetStripCapacity(24, 10)).toBe(1);
+    expect(computeFleetStripCapacity(208, 8, 0)).toBe(6);
+    expect(computeFleetStripCapacity(208, 8, Number.NaN)).toBe(6);
 
-    // 176px -> 160px content: 6 fit without badge, 5 fit with 32px badge reserve
+    expect(overflowBadgeWidthPx(6, 16)).toBeLessThan(overflowBadgeWidthPx(99, 16));
+    expect(overflowBadgeWidthPx(99, 16)).toBeLessThan(overflowBadgeWidthPx(1001, 16));
+    expect(overflowBadgeWidthPx(8, 20)).toBeCloseTo((overflowBadgeWidthPx(8, 16) * 20) / 16, 5);
+
+    // 176px -> 160px content: 6 fit without badge, 5 fit with +2 badge reserve
     expect(computeFleetStripCapacity(176, 6)).toBe(6);
     expect(computeFleetStripCapacity(176, 7)).toBe(5);
 
-    // 208px (13rem) -> 192px content: 7 fit without badge, 6 fit with 32px badge reserve
+    // 208px (13rem @ 16px) -> 192px content: 7 fit without badge, 6 fit with +2 badge reserve
     expect(computeFleetStripCapacity(208, 7)).toBe(7);
     expect(computeFleetStripCapacity(208, 8)).toBe(6);
 
-    // 240px (15rem) -> 224px content: 8 fit without badge, 7 fit with 32px badge reserve
+    // 228px @ 16px: 7 fit with 1-digit overflow (+7), drops to 6 for 4-digit overflow (+1001)
+    expect(computeFleetStripCapacity(228, 14, 16)).toBe(7);
+    expect(computeFleetStripCapacity(228, 1007, 16)).toBe(6);
+
+    // 240px (15rem @ 16px) -> 224px content: 8 fit without badge, 7 fit with +2 badge reserve
     expect(computeFleetStripCapacity(240, 8)).toBe(8);
     expect(computeFleetStripCapacity(240, 9)).toBe(7);
 
-    // 256px (16rem) -> 240px content: 9 fit without badge, 8 fit with 32px badge reserve
+    // 256px (16rem @ 16px) -> 240px content: 9 fit without badge, 8 fit with +2 badge reserve
     expect(computeFleetStripCapacity(256, 9)).toBe(9);
     expect(computeFleetStripCapacity(256, 10)).toBe(8);
+
+    // 260px @ 20px root (13rem): 30px buttons + 2.5px gaps + 20px padding -> 7 without badge, 6 with +8
+    expect(computeFleetStripCapacity(260, 7, 20)).toBe(7);
+    expect(computeFleetStripCapacity(260, 14, 20)).toBe(6);
 
     // 400px -> 384px content: clamped to MAX_FLEET_STRIP_VISIBLE (12) with or without overflow
     expect(computeFleetStripCapacity(400, 12)).toBe(12);
