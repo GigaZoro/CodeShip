@@ -20,9 +20,11 @@ async function withToolMaintenance(root, operation) {
   const candidate = lock + '.' + nonce;
   const holder = { pid: process.pid };
   const deadline = Date.now() + 30000;
+  let listingError;
+  // Windows briefly refuses to remove a directory another process has open; a later acquirer removes it once empty.
   const removeEmptyLock = () => {
     try { maintenanceFs.rmdirSync(lock); }
-    catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'EPERM'].includes(error.code)) throw error; }
+    catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error; }
   };
   maintenanceFs.mkdirSync(candidate);
   try {
@@ -34,10 +36,14 @@ async function withToolMaintenance(root, operation) {
         break;
       }
       catch (error) {
-        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
         let files = [];
         // Windows refuses to list a lock another process is removing or renaming; this loop retries.
-        try { files = maintenanceFs.readdirSync(lock); } catch (error) { if (!['ENOENT', 'EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error; }
+        try { files = maintenanceFs.readdirSync(lock); listingError = undefined; }
+        catch (error) {
+          if (!['ENOENT', 'EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
+          listingError = error.code === 'ENOENT' ? undefined : error;
+        }
         if (files.length === 1) {
           const previousFile = maintenancePath.join(lock, files[0]);
           let previous;
@@ -50,7 +56,10 @@ async function withToolMaintenance(root, operation) {
         }
         // A concurrent acquirer publishes its owner file with the directory, so this cannot remove it.
         removeEmptyLock();
-        if (Date.now() >= deadline) throw Error('Device tool maintenance is locked. Retry when the other operation finishes.');
+        if (Date.now() >= deadline) {
+          const cause = listingError ? ' The lock could not be read (' + listingError.syscall + ' ' + listingError.code + ').' : '';
+          throw Error('Device tool maintenance is locked. Retry when the other operation finishes.' + cause);
+        }
         await new Promise(resolve => setTimeout(resolve, 50));
       }
     }
