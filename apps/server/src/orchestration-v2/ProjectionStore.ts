@@ -1218,10 +1218,9 @@ export interface ProjectionStoreV2Shape {
    * The runs held for the repository cap, across threads, oldest request first, so the repo-cap
    * queue starts them in the order they were sent.
    */
-  readonly getRepoCapHeldRuns: () => Effect.Effect<
-    ReadonlyArray<OrchestrationV2Run>,
-    ProjectionStoreV2Error
-  >;
+  readonly getRepoCapHeldRuns: (
+    options?: RepoCapHeldRunsPageOptions,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
   /** The turns running or waiting on the user on these accounts, in chats not deleted. */
   readonly getRunsUnderwayOn: (
     instanceIds: ReadonlyArray<ProviderInstanceId>,
@@ -2027,7 +2026,18 @@ const MEMORY_ADMISSION_QUEUE_LIMIT = 200;
 // More turns than a machine runs at once.
 const RUNS_UNDERWAY_LIMIT = 200;
 /** Sends waiting on the repository cap, across threads; far beyond any real backlog. */
-const REPO_CAP_HELD_RUNS_LIMIT = 500;
+export const REPO_CAP_HELD_RUNS_LIMIT = 500;
+
+export interface RepoCapHeldRunsCursor {
+  readonly requestedAt: DateTime.Utc;
+  readonly ordinal: number;
+  readonly runId: RunId;
+}
+
+export interface RepoCapHeldRunsPageOptions {
+  readonly after?: RepoCapHeldRunsCursor | undefined;
+  readonly limit?: number | undefined;
+}
 
 const decodeRows =
   <A, E>(decode: (json: string) => Effect.Effect<A, E>, threadId: ThreadId) =>
@@ -8248,18 +8258,43 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       );
 
     const getRepoCapHeldRuns = Effect.fn("ProjectionStore.getRepoCapHeldRuns")(
-      function* () {
+      function* (options?: RepoCapHeldRunsPageOptions) {
+        const limit = Math.max(
+          1,
+          Math.min(
+            REPO_CAP_HELD_RUNS_LIMIT,
+            Math.trunc(options?.limit ?? REPO_CAP_HELD_RUNS_LIMIT),
+          ),
+        );
+        const after = options?.after;
         // The first status term is the recovery index's own condition (see getMemoryAdmissionQueue).
-        const rows = yield* sql<PayloadRow>`
-          SELECT run.payload_json FROM orchestration_v2_projection_runs AS run
-          JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
-          WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-            AND run.status = 'queued'
-            AND json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
-            AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
-          ORDER BY run.requested_at, run.ordinal, run.run_id
-          LIMIT ${REPO_CAP_HELD_RUNS_LIMIT}
-        `;
+        const rows =
+          after === undefined
+            ? yield* sql<PayloadRow>`
+                SELECT run.payload_json FROM orchestration_v2_projection_runs AS run
+                JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
+                WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                  AND run.status = 'queued'
+                  AND json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
+                  AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
+                ORDER BY run.requested_at, run.ordinal, run.run_id
+                LIMIT ${limit}
+              `
+            : yield* sql<PayloadRow>`
+                SELECT run.payload_json FROM orchestration_v2_projection_runs AS run
+                JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
+                WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                  AND run.status = 'queued'
+                  AND json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
+                  AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
+                  AND (run.requested_at, run.ordinal, run.run_id) > (
+                    ${DateTime.formatIso(after.requestedAt)},
+                    ${after.ordinal},
+                    ${after.runId}
+                  )
+                ORDER BY run.requested_at, run.ordinal, run.run_id
+                LIMIT ${limit}
+              `;
         return yield* Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json));
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),

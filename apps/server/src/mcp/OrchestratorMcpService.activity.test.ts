@@ -1846,6 +1846,51 @@ it("an agent waking an idle implementation thread takes a repository slot, or qu
     expect(sends).toEqual([idleThreadId]);
     expect(holds).toEqual([true]);
 
+    // freshContext / outputSchema turn steer and restart into queue, so they still wake an idle
+    // implementation thread and must go through repo-cap admission rather than bypassing the cap.
+    checks.length = 0;
+    sends.length = 0;
+    holds.length = 0;
+    const freshSteer = yield* service.sendToThread(makeScope(), {
+      threadId: idleThreadId,
+      message: "fresh steer",
+      mode: "steer",
+      freshContext: true,
+    });
+    expect(freshSteer.delivery).toBe("queued");
+    expect(freshSteer.queuedReason).toContain("4/4 active or landing implementation threads");
+    const schemaRestart = yield* service.sendToThread(makeScope(), {
+      threadId: idleThreadId,
+      message: "schema restart",
+      mode: "restart",
+      outputSchema: { type: "object" },
+    });
+    expect(schemaRestart.delivery).toBe("queued");
+    expect(schemaRestart.queuedReason).toContain("4/4 active or landing implementation threads");
+    expect(checks).toEqual([
+      { projectId, wakeThreadId: idleThreadId },
+      { projectId, wakeThreadId: idleThreadId },
+    ]);
+    expect(sends).toEqual([idleThreadId, idleThreadId]);
+    expect(holds).toEqual([true, true]);
+
+    // Plain steer / restart without freshContext or outputSchema cannot wake an idle thread.
+    checks.length = 0;
+    sends.length = 0;
+    holds.length = 0;
+    yield* service.sendToThread(makeScope(), {
+      threadId: idleThreadId,
+      message: "plain steer",
+      mode: "steer",
+    });
+    yield* service.sendToThread(makeScope(), {
+      threadId: idleThreadId,
+      message: "plain restart",
+      mode: "restart",
+    });
+    expect(checks).toEqual([]);
+    expect(holds).toEqual([undefined, undefined]);
+
     // With a slot free the same send starts at once and is not held.
     full = false;
     checks.length = 0;

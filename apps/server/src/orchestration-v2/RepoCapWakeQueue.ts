@@ -110,7 +110,9 @@ export const make = Effect.gen(function* () {
         (candidate) => candidate.id === run.id && candidate.queueHeldByRepoCap === true,
       );
       if (lifted) blockedUntilMs.delete(run.id);
-      else blockedUntilMs.set(run.id, nowMs + REPO_CAP_BLOCKED_RETRY_MS);
+      else if (!(yield* UpdateDrain.isDraining())) {
+        blockedUntilMs.set(run.id, nowMs + REPO_CAP_BLOCKED_RETRY_MS);
+      }
       return lifted;
     }).pipe(
       Effect.catchCauseIf(
@@ -135,18 +137,18 @@ export const make = Effect.gen(function* () {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     if (yield* due.isIdle(nowMs)) return;
     const readVersion = yield* due.version;
-    const held = yield* projections.getRepoCapHeldRuns().pipe(NodeSqliteClient.inBackground);
-    if (held.length === 0) {
+    let page = yield* projections
+      .getRepoCapHeldRuns({ limit: ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT })
+      .pipe(NodeSqliteClient.inBackground);
+    if (page.length === 0) {
       blockedUntilMs.clear();
-    } else {
-      const heldIds = new Set(held.map((run) => run.id));
-      for (const runId of blockedUntilMs.keys()) {
-        if (!heldIds.has(runId)) blockedUntilMs.delete(runId);
-      }
+      waiting = false;
+      yield* due.record(readVersion, Infinity, nowMs);
+      return;
     }
-    waiting = held.length > 0;
+    waiting = true;
     // A held send is a start like any other: a draining server starts none, and its end wakes us.
-    if (held.length === 0 || (yield* UpdateDrain.isDraining())) {
+    if (yield* UpdateDrain.isDraining()) {
       yield* due.record(readVersion, Infinity, nowMs);
       return;
     }
@@ -154,46 +156,69 @@ export const make = Effect.gen(function* () {
     const refused = new Set<ProjectId>();
     // Once a thread's oldest held send is seen in this sweep, later sends on it wait behind it.
     const seenThreads = new Set<ThreadId>();
+    const seenHeldIds = new Set<RunId>();
     let stillWaiting = false;
-    for (const run of held) {
-      // A drain that began mid-sweep starts nothing; its end wakes the queue.
-      if (yield* UpdateDrain.isDraining()) {
-        stillWaiting = true;
-        break;
+    let drainedMidSweep = false;
+    while (page.length > 0) {
+      for (const run of page) {
+        seenHeldIds.add(run.id);
+        // A drain that began mid-sweep starts nothing; its end wakes the queue.
+        if (yield* UpdateDrain.isDraining()) {
+          stillWaiting = true;
+          drainedMidSweep = true;
+          break;
+        }
+        const projectId = yield* projectOf(run.threadId);
+        if (projectId === null) continue;
+        if (refused.has(projectId) || seenThreads.has(run.threadId)) {
+          stillWaiting = true;
+          continue;
+        }
+        seenThreads.add(run.threadId);
+        if ((blockedUntilMs.get(run.id) ?? 0) > nowMs) {
+          stillWaiting = true;
+          continue;
+        }
+        // A thread that is busy again takes nothing new; its run ending wakes the queue.
+        if ((yield* threadRuns(run.threadId)).some(isActiveRun)) {
+          stillWaiting = true;
+          continue;
+        }
+        if (Option.isNone(admission)) {
+          if (!(yield* admit(run, nowMs))) stillWaiting = true;
+          continue;
+        }
+        const result = yield* admission.value.withReservation(
+          { projectId, wakeThreadId: run.threadId },
+          () => admit(run, nowMs),
+        );
+        if (!result.admitted) {
+          refused.add(projectId);
+          stillWaiting = true;
+        } else if (!result.value) {
+          stillWaiting = true;
+        }
       }
-      const projectId = yield* projectOf(run.threadId);
-      if (projectId === null) continue;
-      if (refused.has(projectId) || seenThreads.has(run.threadId)) {
-        stillWaiting = true;
-        continue;
-      }
-      seenThreads.add(run.threadId);
-      if ((blockedUntilMs.get(run.id) ?? 0) > nowMs) {
-        stillWaiting = true;
-        continue;
-      }
-      // A thread that is busy again takes nothing new; its run ending wakes the queue.
-      if ((yield* threadRuns(run.threadId)).some(isActiveRun)) {
-        stillWaiting = true;
-        continue;
-      }
-      if (Option.isNone(admission)) {
-        if (!(yield* admit(run, nowMs))) stillWaiting = true;
-        continue;
-      }
-      const result = yield* admission.value.withReservation(
-        { projectId, wakeThreadId: run.threadId },
-        () => admit(run, nowMs),
-      );
-      if (!result.admitted) {
-        refused.add(projectId);
-        stillWaiting = true;
-      } else if (!result.value) {
-        stillWaiting = true;
+      if (drainedMidSweep || page.length < ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT) break;
+      const last = page.at(-1)!;
+      page = yield* projections
+        .getRepoCapHeldRuns({
+          limit: ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT,
+          after: { requestedAt: last.requestedAt, ordinal: last.ordinal, runId: last.id },
+        })
+        .pipe(NodeSqliteClient.inBackground);
+    }
+    if (!drainedMidSweep) {
+      for (const runId of blockedUntilMs.keys()) {
+        if (!seenHeldIds.has(runId)) blockedUntilMs.delete(runId);
       }
     }
     waiting = stillWaiting;
-    yield* due.record(readVersion, stillWaiting ? nowMs + REPO_CAP_RECHECK_MS : Infinity, nowMs);
+    yield* due.record(
+      readVersion,
+      stillWaiting && !drainedMidSweep ? nowMs + REPO_CAP_RECHECK_MS : Infinity,
+      nowMs,
+    );
   });
   // A change during an older read must get its own sweep, even before the next scheduler tick.
   const sweep = permit.withPermit(sweepDue());

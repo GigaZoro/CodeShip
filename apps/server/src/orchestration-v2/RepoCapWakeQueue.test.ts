@@ -44,6 +44,7 @@ const layerTest = Layer.mergeAll(
 const createIdleThread = Effect.fn("test.repoCapWakeQueue.createIdleThread")(function* (
   name: string,
   worktreePath: string | null = null,
+  targetProjectId: ProjectId = projectId,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const threadId = ThreadId.make(`thread:${name}`);
@@ -53,7 +54,7 @@ const createIdleThread = Effect.fn("test.repoCapWakeQueue.createIdleThread")(fun
     creationSource: "web",
     commandId: CommandId.make(`command:create:${name}`),
     threadId,
-    projectId,
+    projectId: targetProjectId,
     title: name,
     modelSelection,
     runtimeMode: "full-access",
@@ -948,4 +949,158 @@ it.effect(
       assert.equal(after?.queueHeld, true);
       assert.equal(after?.queueHeldByRepoCap, true);
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "an UpdateDrain starting between run.repo-cap-admit and startNextQueuedRun keeps queueHeldByRepoCap intact",
+  () => {
+    let armed = false;
+    let targetThreadId: ThreadId | null = null;
+    let fullReads = 0;
+    let triggerDrain: (() => Effect.Effect<void>) | null = null;
+    const dbLayer = SqlitePersistence.layerMemory;
+    const wrappedReplay = ProviderReplayHarness.layerWithRegistry(
+      { name: "repo-cap-drain-race" },
+      ProviderAdapterRegistry.layerFromAdapters([adapter]),
+      {
+        databaseLayer: dbLayer,
+        runEffectWorker: false,
+        wrapProjectionStore: (store) => ({
+          ...store,
+          getThreadRecords: (threadId, tables, filter) =>
+            store.getThreadRecords(threadId, tables, filter).pipe(
+              Effect.tap(() => {
+                if (
+                  armed &&
+                  threadId === targetThreadId &&
+                  (tables as ReadonlyArray<string>).includes("messages")
+                ) {
+                  fullReads += 1;
+                  // Read #1 is dispatchRunRepoCapAdmit; read #2 is startNextQueuedRunOnce right before tryAdmitStartRef.
+                  if (fullReads === 2 && triggerDrain !== null) {
+                    return triggerDrain();
+                  }
+                }
+                return Effect.void;
+              }),
+            ),
+        }),
+      },
+    );
+    const raceLayer = Layer.mergeAll(dbLayer, wrappedReplay).pipe(
+      Layer.provideMerge(UpdateDrain.layer),
+    );
+    const slots = { free: 1 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const threadId = yield* createIdleThread("drain-mid-admit");
+      const [held] = yield* agentSend(threadId, "drain-mid-admit", true);
+      assert.equal(held?.queueHeldByRepoCap, true);
+
+      targetThreadId = threadId;
+      triggerDrain = () =>
+        SubscriptionRef.update(drain, (state) => ({
+          ...state,
+          holders: state.holders + 1,
+        }));
+      armed = true;
+
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      armed = false;
+      assert.equal(fullReads, 2);
+
+      const afterRace = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
+      assert.equal(afterRace?.status, "queued");
+      assert.equal(afterRace?.queueHeld, true);
+      assert.equal(afterRace?.queueHeldByRepoCap, true);
+      assert.equal(afterRace?.queueHeldByUpdateDrain, undefined);
+      assert.deepEqual(
+        (yield* projections.getRepoCapHeldRuns()).map((run) => run.id),
+        [held!.id],
+      );
+      assert.isTrue(yield* queue.isWaiting);
+
+      // Ending UpdateDrain while the repository is still full must NOT start the run;
+      // once a slot opens, the queue starts it immediately (not delayed by blockedUntilMs).
+      yield* SubscriptionRef.update(drain, (state) => ({
+        ...state,
+        holders: Math.max(0, state.holders - 1),
+      }));
+      slots.free = 0;
+      yield* queue.queueChanged;
+      const stillHeld = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
+      assert.equal(stillHeld?.status, "queued");
+      assert.equal(stillHeld?.queueHeldByRepoCap, true);
+
+      slots.free = 1;
+      yield* queue.queueChanged;
+      const started = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
+      assert.notEqual(started?.status, "queued");
+      assert.equal(started?.queueHeldByRepoCap, undefined);
+    }).pipe(Effect.provide(Layer.merge(raceLayer, layerAdmission(slots, attempts))));
+  },
+);
+
+it.effect(
+  "a full repository with 500 held runs does not starve an unrelated open repository past row 500",
+  () => {
+    const fullProject = ProjectId.make("project:full-500");
+    const openProject = ProjectId.make("project:open-501");
+    const attempts: Array<ProjectId> = [];
+    const perRepoAdmission = RepoConcurrencyAdmission.layerTest({
+      withReservation: (input, use) =>
+        Effect.gen(function* () {
+          attempts.push(input.projectId);
+          const allowed = input.projectId === openProject;
+          const decision = {
+            allowed,
+            activeCount: allowed ? 0 : 4,
+            requestedCount: 1,
+            limit: 4,
+            repoKey: String(input.projectId),
+            breakdown: [],
+          };
+          if (!allowed) return { admitted: false as const, decision };
+          return { admitted: true as const, decision, value: yield* use(decision) };
+        }),
+    });
+    return Effect.gen(function* () {
+      const fullThread = yield* createIdleThread("full-repo-thread", null, fullProject);
+      const openThread = yield* createIdleThread("open-repo-thread", null, openProject);
+      for (let i = 0; i < 500; i += 1) {
+        yield* agentSend(fullThread, `full-${i}`, true);
+      }
+      yield* TestClock.adjust("1 millis");
+      const [openRun] = yield* agentSend(openThread, "open-501", true);
+      assert.equal(openRun?.queueHeldByRepoCap, true);
+
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const firstPage = yield* projections.getRepoCapHeldRuns({ limit: 500 });
+      assert.equal(firstPage.length, 500);
+      const lastOfFirst = firstPage.at(-1)!;
+      const secondPage = yield* projections.getRepoCapHeldRuns({
+        limit: 500,
+        after: {
+          requestedAt: lastOfFirst.requestedAt,
+          ordinal: lastOfFirst.ordinal,
+          runId: lastOfFirst.id,
+        },
+      });
+      assert.deepEqual(
+        secondPage.map((run) => run.id),
+        [openRun!.id],
+      );
+
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      const openAfter = (yield* runsOf(openThread)).find((run) => run.id === openRun?.id);
+      assert.notEqual(openAfter?.status, "queued");
+      assert.equal(openAfter?.queueHeldByRepoCap, undefined);
+      assert.deepEqual(attempts, [fullProject, openProject]);
+    }).pipe(Effect.provide(Layer.merge(layerTest, perRepoAdmission)));
+  },
 );

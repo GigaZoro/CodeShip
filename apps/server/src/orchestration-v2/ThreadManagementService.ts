@@ -111,6 +111,18 @@ import { forkParked } from "../serverActivation.ts";
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
 
+/** A fresh send never joins a running turn, so steer/restart degrades to queue. */
+export function normalizeSendMode(input: {
+  readonly mode: ThreadManagementSendMode;
+  readonly freshContext?: boolean | undefined;
+  readonly outputSchema?: unknown;
+}): ThreadManagementSendMode {
+  return (input.freshContext || input.outputSchema !== undefined) &&
+    (input.mode === "steer" || input.mode === "restart")
+    ? "queue"
+    : input.mode;
+}
+
 export interface ThreadManagementProvenance {
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
@@ -1663,12 +1675,7 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const requestedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
     const target = yield* getProjectThreadRecords(input, ["runs", "providerTurns"]);
-    // A fresh send never joins a running turn, so it needs none to steer or restart.
-    const mode =
-      (input.freshContext || input.outputSchema !== undefined) &&
-      (input.mode === "steer" || input.mode === "restart")
-        ? "queue"
-        : input.mode;
+    const mode = normalizeSendMode(input);
     const receipt = Option.getOrUndefined(
       yield* receipts.getByCommandId(input.commandId).pipe(
         Effect.mapError(

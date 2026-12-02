@@ -6478,7 +6478,11 @@ const make = Effect.gen(function* () {
       yield* assertLiveCallerForOtherThread(scope, parent, target);
       yield* assertTargetWithinLimits(limits, target.thread);
 
-      const mode = input.mode ?? "auto";
+      const mode = ThreadManagementService.normalizeSendMode({
+        mode: input.mode ?? "auto",
+        freshContext: input.freshContext,
+        outputSchema: input.outputSchema,
+      });
       const key = yield* requestKey(input.clientRequestId);
       const messageId = stableOperationMessageId({
         scope,
