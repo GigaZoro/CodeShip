@@ -1,9 +1,13 @@
 import {
+  presentThreadShell,
+  type EnvironmentThreadShell,
+  type PendingSubagentRequest,
+} from "@t3tools/client-runtime/state/models";
+import {
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
   RunId,
-  RuntimeRequestId,
   ThreadId,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
@@ -12,18 +16,23 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type { SidebarMachine } from "./SidebarFolderHeader";
 import {
+  DEFAULT_FLEET_STRIP_CAPACITY,
   MAX_FLEET_STRIP_VISIBLE,
+  computeFleetStripCapacity,
   formatFleetStripAccessibleLabel,
   selectFleetStripEntries,
   sliceFleetStripEntries,
 } from "./fleetStrip";
 
 const NOW = DateTime.makeUnsafe("2026-12-02T05:00:00.000Z");
+const NOW_MS = DateTime.toEpochMillis(NOW);
+const TWO_MINUTES_EARLIER = DateTime.makeUnsafe("2026-12-02T04:58:00.000Z");
 const PROJECT_ID = ProjectId.make("project-1");
 const PROVIDER_ID = ProviderInstanceId.make("codex");
+const DEFAULT_ENV_ID = EnvironmentId.make("env-local");
 
 function makeMachine(overrides: Partial<SidebarMachine> = {}): SidebarMachine {
-  const environmentId = overrides.environmentId ?? EnvironmentId.make("env-local");
+  const environmentId = overrides.environmentId ?? DEFAULT_ENV_ID;
   return {
     environmentId,
     label: "Local",
@@ -36,15 +45,32 @@ function makeMachine(overrides: Partial<SidebarMachine> = {}): SidebarMachine {
   };
 }
 
-function makeRawThread(
-  overrides: Omit<Partial<OrchestrationV2ThreadShell>, "id"> & {
-    readonly id: string;
-    readonly title: string;
-  },
-): OrchestrationV2ThreadShell {
-  const threadId = ThreadId.make(overrides.id);
-  return {
+interface MakeThreadShellInput extends Omit<Partial<OrchestrationV2ThreadShell>, "id" | "title"> {
+  readonly id: string;
+  readonly title: string;
+  readonly environmentId?: EnvironmentId;
+  readonly hasPendingApprovals?: boolean;
+  readonly hasPendingUserInput?: boolean;
+  readonly pendingSubagentRequest?: PendingSubagentRequest | null;
+  readonly stalledAfterMs?: number;
+}
+
+function makeThreadShell(input: MakeThreadShellInput): EnvironmentThreadShell {
+  const {
+    id,
+    title,
+    environmentId = DEFAULT_ENV_ID,
+    hasPendingApprovals,
+    hasPendingUserInput,
+    pendingSubagentRequest = null,
+    stalledAfterMs,
+    ...rawOverrides
+  } = input;
+  const threadId = ThreadId.make(id);
+  const raw: OrchestrationV2ThreadShell = {
+    id: threadId,
     projectId: PROJECT_ID,
+    title,
     providerInstanceId: PROVIDER_ID,
     modelSelection: { instanceId: PROVIDER_ID, model: "gpt-5.4" },
     runtimeMode: "full-access",
@@ -73,31 +99,58 @@ function makeRawThread(
     settledOverride: null,
     settledAt: null,
     deletedAt: null,
-    ...overrides,
-    id: threadId,
+    ...rawOverrides,
+  };
+  const shell = presentThreadShell(environmentId, raw, pendingSubagentRequest);
+  return {
+    ...shell,
+    ...(hasPendingApprovals === undefined ? {} : { hasPendingApprovals }),
+    ...(hasPendingUserInput === undefined ? {} : { hasPendingUserInput }),
+    ...(stalledAfterMs === undefined ? {} : { stalledAfterMs }),
   };
 }
 
 describe("fleetStrip", () => {
-  it("skips ready, archived, and deleted threads", () => {
-    const machine = makeMachine();
-    const threads = [
-      makeRawThread({ id: "t-ready", title: "Ready chat", status: "completed" }),
-      makeRawThread({
+  it("skips ready, archived, deleted, and switched-off machine threads and excludes disabled machines from machineCount", () => {
+    const enabledMachine = makeMachine({ environmentId: DEFAULT_ENV_ID, label: "Laptop" });
+    const disabledEnv = EnvironmentId.make("env-disabled");
+    const disabledMachine = makeMachine({
+      environmentId: disabledEnv,
+      label: "Disabled box",
+      enabled: false,
+    });
+    const unreferencedEnv = EnvironmentId.make("env-unknown");
+
+    const threads: EnvironmentThreadShell[] = [
+      makeThreadShell({ id: "t-ready", title: "Ready chat", status: "completed" }),
+      makeThreadShell({
         id: "t-archived",
         title: "Archived working",
         status: "running",
         activeRunId: RunId.make("run-a"),
         archivedAt: NOW,
       }),
-      makeRawThread({
+      makeThreadShell({
         id: "t-deleted",
         title: "Deleted working",
         status: "running",
         activeRunId: RunId.make("run-d"),
         deletedAt: NOW,
       }),
-      makeRawThread({
+      makeThreadShell({
+        id: "t-disabled",
+        environmentId: disabledEnv,
+        title: "Switched-off machine chat",
+        hasPendingApprovals: true,
+      }),
+      makeThreadShell({
+        id: "t-unknown",
+        environmentId: unreferencedEnv,
+        title: "Unknown machine chat",
+        status: "running",
+        activeRunId: RunId.make("run-u"),
+      }),
+      makeThreadShell({
         id: "t-working",
         title: "Active working",
         status: "running",
@@ -105,111 +158,131 @@ describe("fleetStrip", () => {
       }),
     ];
 
-    const entries = selectFleetStripEntries([machine], [threads]);
+    const entries = selectFleetStripEntries([enabledMachine, disabledMachine], threads, NOW_MS);
     expect(entries.map((entry) => entry.threadId)).toEqual([ThreadId.make("t-working")]);
+    expect(entries[0]?.accessibleLabel).toBe("Active working, Working");
   });
 
-  it("sorts active chats by status priority and deterministic tie-breakers", () => {
+  it("sorts live statuses (including stalled and subagent-blocked) before offline last-known entries", () => {
     const envA = EnvironmentId.make("env-a");
     const envB = EnvironmentId.make("env-b");
+    const envOffline = EnvironmentId.make("env-offline");
     const machineA = makeMachine({ environmentId: envA, label: "Alpha" });
     const machineB = makeMachine({ environmentId: envB, label: "Beta" });
+    const machineOffline = makeMachine({
+      environmentId: envOffline,
+      label: "Mac mini",
+      disconnected: true,
+      availability: "offline",
+    });
 
-    const threadsA: OrchestrationV2ThreadShell[] = [
-      makeRawThread({
+    const threads: EnvironmentThreadShell[] = [
+      makeThreadShell({
+        id: "t-offline-approval",
+        environmentId: envOffline,
+        title: "Offline approval chat",
+        hasPendingApprovals: true,
+      }),
+      makeThreadShell({
+        id: "t-offline-working",
+        environmentId: envOffline,
+        title: "Offline working chat",
+        status: "running",
+        activeRunId: RunId.make("run-off-w"),
+      }),
+      makeThreadShell({
         id: "t-wait",
+        environmentId: envA,
         title: "Waiting chat",
         status: "running",
         activeRunId: RunId.make("run-wait"),
         blockedOnThreadWait: true,
-        pendingBackgroundTasks: [
-          {
-            id: "bg-1",
-            kind: "subagent",
-            label: "Child",
-            status: "running",
-            awaited: true,
-          } as never,
-        ],
+        pendingBackgroundTasks: [{ taskId: "bg-1", kind: "subagent", awaited: true }],
       }),
-      makeRawThread({
+      makeThreadShell({
         id: "t-work-b",
+        environmentId: envA,
         title: "beta task",
         status: "running",
         activeRunId: RunId.make("run-wb"),
       }),
-      makeRawThread({
+      makeThreadShell({
         id: "t-limit",
+        environmentId: envA,
         title: "Limited chat",
         status: "failed",
         lastErrorClass: "usage_limit",
       }),
-      makeRawThread({
+      makeThreadShell({
+        id: "t-stalled",
+        environmentId: envB,
+        title: "Stalled chat",
+        status: "running",
+        activeRunId: RunId.make("run-stalled"),
+        updatedAt: TWO_MINUTES_EARLIER,
+        stalledAfterMs: 60_000,
+      }),
+      makeThreadShell({
         id: "t-req",
+        environmentId: envA,
         title: "Guest request chat",
         pendingGuestMessageCount: 1,
       }),
-      makeRawThread({
+      makeThreadShell({
         id: "t-app",
-        title: "Approval chat",
-        pendingRuntimeRequest: {
-          requestId: RuntimeRequestId.make("req-1"),
-          kind: "command_approval",
-          title: "Run tests",
-        } as never,
+        environmentId: envA,
+        title: "Subagent approval chat",
+        status: "running",
+        activeRunId: RunId.make("run-sub-app"),
+        pendingSubagentRequest: "approval",
       }),
-    ];
-
-    const threadsB: OrchestrationV2ThreadShell[] = [
-      makeRawThread({
+      makeThreadShell({
         id: "t-work-a2",
+        environmentId: envB,
         title: "Alpha task",
         status: "running",
         activeRunId: RunId.make("run-wa2"),
       }),
-      makeRawThread({
+      makeThreadShell({
         id: "t-fail",
+        environmentId: envB,
         title: "Failed chat",
         status: "failed",
       }),
-      makeRawThread({
+      makeThreadShell({
         id: "t-input",
+        environmentId: envB,
         title: "Question chat",
-        pendingRuntimeRequest: {
-          requestId: RuntimeRequestId.make("req-2"),
-          kind: "user_input",
-          title: "Pick an option",
-        } as never,
+        hasPendingUserInput: true,
       }),
-    ];
-
-    const threadsSameTitleA = [
-      ...threadsA,
-      makeRawThread({
+      makeThreadShell({
         id: "t-work-a1",
+        environmentId: envA,
         title: "Alpha task",
         status: "running",
         activeRunId: RunId.make("run-wa1"),
         goal: {
+          objective: "Ship it",
           status: "active",
-          label: "Ship it",
-          updatedAt: NOW,
-        } as never,
+        },
       }),
     ];
 
-    const entries = selectFleetStripEntries([machineA, machineB], [threadsSameTitleA, threadsB]);
+    const entries = selectFleetStripEntries([machineA, machineB, machineOffline], threads, NOW_MS);
 
     expect(entries.map((entry) => [entry.status, entry.threadId, entry.icon])).toEqual([
       ["approval", ThreadId.make("t-app"), "approval"],
       ["input", ThreadId.make("t-input"), "input"],
       ["request", ThreadId.make("t-req"), "request"],
       ["failed", ThreadId.make("t-fail"), "failed"],
+      ["working", ThreadId.make("t-stalled"), "stalled"],
       ["limited", ThreadId.make("t-limit"), "limited"],
       ["working", ThreadId.make("t-work-a1"), "goal"],
       ["working", ThreadId.make("t-work-a2"), "working"],
       ["working", ThreadId.make("t-work-b"), "working"],
       ["waiting", ThreadId.make("t-wait"), "waiting"],
+      ["approval", ThreadId.make("t-offline-approval"), "offline"],
+      ["working", ThreadId.make("t-offline-working"), "offline"],
     ]);
   });
 
@@ -232,9 +305,11 @@ describe("fleetStrip", () => {
       }),
     ).toBe("Fix auth, Approval, on Mac mini");
 
-    const live = makeMachine({ environmentId: EnvironmentId.make("env-1"), label: "Laptop" });
+    const envLive = EnvironmentId.make("env-1");
+    const envOffline = EnvironmentId.make("env-2");
+    const live = makeMachine({ environmentId: envLive, label: "Laptop" });
     const offline = makeMachine({
-      environmentId: EnvironmentId.make("env-2"),
+      environmentId: envOffline,
       label: "Mac mini",
       disconnected: true,
       availability: "offline",
@@ -242,19 +317,14 @@ describe("fleetStrip", () => {
     const [entry] = selectFleetStripEntries(
       [live, offline],
       [
-        [],
-        [
-          makeRawThread({
-            id: "t-offline",
-            title: "Build release",
-            pendingRuntimeRequest: {
-              requestId: RuntimeRequestId.make("req-offline"),
-              kind: "command_approval",
-              title: "Approve",
-            } as never,
-          }),
-        ],
+        makeThreadShell({
+          id: "t-offline",
+          environmentId: envOffline,
+          title: "Build release",
+          hasPendingApprovals: true,
+        }),
       ],
+      NOW_MS,
     );
 
     expect(entry).toMatchObject({
@@ -263,10 +333,37 @@ describe("fleetStrip", () => {
     });
   });
 
-  it("caps visible entries at MAX_FLEET_STRIP_VISIBLE and computes overflowCount", () => {
+  it("computes inline-width capacity and reserves space for +N whenever entries overflow", () => {
+    expect(DEFAULT_FLEET_STRIP_CAPACITY).toBe(5);
+    expect(computeFleetStripCapacity(0, 10)).toBe(5);
+    expect(computeFleetStripCapacity(Number.NaN, 10)).toBe(5);
+    expect(computeFleetStripCapacity(24, 10)).toBe(1);
+
+    // 176px -> 160px content: 6 fit without badge, 5 fit with 32px badge reserve
+    expect(computeFleetStripCapacity(176, 6)).toBe(6);
+    expect(computeFleetStripCapacity(176, 7)).toBe(5);
+
+    // 208px (13rem) -> 192px content: 7 fit without badge, 6 fit with 32px badge reserve
+    expect(computeFleetStripCapacity(208, 7)).toBe(7);
+    expect(computeFleetStripCapacity(208, 8)).toBe(6);
+
+    // 240px (15rem) -> 224px content: 8 fit without badge, 7 fit with 32px badge reserve
+    expect(computeFleetStripCapacity(240, 8)).toBe(8);
+    expect(computeFleetStripCapacity(240, 9)).toBe(7);
+
+    // 256px (16rem) -> 240px content: 9 fit without badge, 8 fit with 32px badge reserve
+    expect(computeFleetStripCapacity(256, 9)).toBe(9);
+    expect(computeFleetStripCapacity(256, 10)).toBe(8);
+
+    // 400px -> 384px content: clamped to MAX_FLEET_STRIP_VISIBLE (12) with or without overflow
+    expect(computeFleetStripCapacity(400, 12)).toBe(12);
+    expect(computeFleetStripCapacity(400, 20)).toBe(12);
+  });
+
+  it("caps visible entries at maxVisible and computes overflowCount", () => {
     const machine = makeMachine();
     const threads = Array.from({ length: MAX_FLEET_STRIP_VISIBLE + 3 }, (_, index) =>
-      makeRawThread({
+      makeThreadShell({
         id: `t-${String(index).padStart(2, "0")}`,
         title: `Thread ${String(index).padStart(2, "0")}`,
         status: "running",
@@ -274,10 +371,14 @@ describe("fleetStrip", () => {
       }),
     );
 
-    const entries = selectFleetStripEntries([machine], [threads]);
-    const { visibleEntries, overflowCount } = sliceFleetStripEntries(entries);
+    const entries = selectFleetStripEntries([machine], threads, NOW_MS);
+    const defaultSlice = sliceFleetStripEntries(entries);
     expect(MAX_FLEET_STRIP_VISIBLE).toBe(12);
-    expect(visibleEntries).toHaveLength(12);
-    expect(overflowCount).toBe(3);
+    expect(defaultSlice.visibleEntries).toHaveLength(12);
+    expect(defaultSlice.overflowCount).toBe(3);
+
+    const narrowSlice = sliceFleetStripEntries(entries, 6);
+    expect(narrowSlice.visibleEntries).toHaveLength(6);
+    expect(narrowSlice.overflowCount).toBe(9);
   });
 });

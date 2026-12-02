@@ -1,11 +1,14 @@
 import "~/index.css";
 
 import {
+  presentThreadShell,
+  type EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/models";
+import {
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
   RunId,
-  RuntimeRequestId,
   ThreadId,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
@@ -19,11 +22,13 @@ import type { SidebarMachine } from "./SidebarFolderHeader";
 import { selectFleetStripEntries } from "./fleetStrip";
 
 const NOW = DateTime.makeUnsafe("2026-12-02T05:00:00.000Z");
+const NOW_MS = DateTime.toEpochMillis(NOW);
 const PROJECT_ID = ProjectId.make("project-1");
 const PROVIDER_ID = ProviderInstanceId.make("codex");
+const DEFAULT_ENV_ID = EnvironmentId.make("env-local");
 
 function makeMachine(overrides: Partial<SidebarMachine> = {}): SidebarMachine {
-  const environmentId = overrides.environmentId ?? EnvironmentId.make("env-local");
+  const environmentId = overrides.environmentId ?? DEFAULT_ENV_ID;
   return {
     environmentId,
     label: "Local",
@@ -36,15 +41,28 @@ function makeMachine(overrides: Partial<SidebarMachine> = {}): SidebarMachine {
   };
 }
 
-function makeRawThread(
-  overrides: Omit<Partial<OrchestrationV2ThreadShell>, "id"> & {
-    readonly id: string;
-    readonly title: string;
-  },
-): OrchestrationV2ThreadShell {
-  const threadId = ThreadId.make(overrides.id);
-  return {
+interface MakeThreadShellInput extends Omit<Partial<OrchestrationV2ThreadShell>, "id" | "title"> {
+  readonly id: string;
+  readonly title: string;
+  readonly environmentId?: EnvironmentId;
+  readonly hasPendingApprovals?: boolean;
+  readonly hasPendingUserInput?: boolean;
+}
+
+function makeThreadShell(input: MakeThreadShellInput): EnvironmentThreadShell {
+  const {
+    id,
+    title,
+    environmentId = DEFAULT_ENV_ID,
+    hasPendingApprovals,
+    hasPendingUserInput,
+    ...rawOverrides
+  } = input;
+  const threadId = ThreadId.make(id);
+  const raw: OrchestrationV2ThreadShell = {
+    id: threadId,
     projectId: PROJECT_ID,
+    title,
     providerInstanceId: PROVIDER_ID,
     modelSelection: { instanceId: PROVIDER_ID, model: "gpt-5.4" },
     runtimeMode: "full-access",
@@ -73,53 +91,58 @@ function makeRawThread(
     settledOverride: null,
     settledAt: null,
     deletedAt: null,
-    ...overrides,
-    id: threadId,
+    ...rawOverrides,
+  };
+  const shell = presentThreadShell(environmentId, raw, null);
+  return {
+    ...shell,
+    ...(hasPendingApprovals === undefined ? {} : { hasPendingApprovals }),
+    ...(hasPendingUserInput === undefined ? {} : { hasPendingUserInput }),
   };
 }
 
 describe("FleetStripView", () => {
   it("renders plain-word accessible names in status order with aria-current on the open chat", async () => {
-    const laptop = makeMachine({ environmentId: EnvironmentId.make("env-1"), label: "Laptop" });
-    const mini = makeMachine({ environmentId: EnvironmentId.make("env-2"), label: "Mac mini" });
+    const envLaptop = EnvironmentId.make("env-1");
+    const envMini = EnvironmentId.make("env-2");
+    const laptop = makeMachine({ environmentId: envLaptop, label: "Laptop" });
+    const mini = makeMachine({ environmentId: envMini, label: "Mac mini" });
 
     const multiEntries = selectFleetStripEntries(
       [laptop, mini],
       [
-        [
-          makeRawThread({
-            id: "t-working",
-            title: "Refactor parser",
-            status: "running",
-            activeRunId: RunId.make("run-w"),
-          }),
-        ],
-        [
-          makeRawThread({
-            id: "t-approval",
-            title: "Deploy prod",
-            pendingRuntimeRequest: {
-              requestId: RuntimeRequestId.make("req-a"),
-              kind: "command_approval",
-              title: "Deploy",
-            } as never,
-          }),
-          makeRawThread({
-            id: "t-failed",
-            title: "Sync schema",
-            status: "failed",
-          }),
-        ],
+        makeThreadShell({
+          id: "t-working",
+          environmentId: envLaptop,
+          title: "Refactor parser",
+          status: "running",
+          activeRunId: RunId.make("run-w"),
+        }),
+        makeThreadShell({
+          id: "t-approval",
+          environmentId: envMini,
+          title: "Deploy prod",
+          hasPendingApprovals: true,
+        }),
+        makeThreadShell({
+          id: "t-failed",
+          environmentId: envMini,
+          title: "Sync schema",
+          status: "failed",
+        }),
       ],
+      NOW_MS,
     );
 
     const onOpen = vi.fn();
     await using screen = await render(
-      <FleetStripView
-        entries={multiEntries}
-        currentThreadKey={multiEntries[1]!.key}
-        onOpen={onOpen}
-      />,
+      <div style={{ width: "260px" }}>
+        <FleetStripView
+          entries={multiEntries}
+          currentThreadKey={multiEntries[1]!.key}
+          onOpen={onOpen}
+        />
+      </div>,
       // FleetStripView takes onOpen directly and reads no router hooks.
       { router: false },
     );
@@ -140,55 +163,54 @@ describe("FleetStripView", () => {
     const singleEntries = selectFleetStripEntries(
       [laptop],
       [
-        [
-          makeRawThread({
-            id: "t-single",
-            title: "Check logs",
-            status: "running",
-            activeRunId: RunId.make("run-s"),
-          }),
-        ],
+        makeThreadShell({
+          id: "t-single",
+          environmentId: envLaptop,
+          title: "Check logs",
+          status: "running",
+          activeRunId: RunId.make("run-s"),
+        }),
       ],
+      NOW_MS,
     );
     await screen.rerender(
-      <FleetStripView entries={singleEntries} currentThreadKey={null} onOpen={onOpen} />,
+      <div style={{ width: "260px" }}>
+        <FleetStripView entries={singleEntries} currentThreadKey={null} onOpen={onOpen} />
+      </div>,
     );
     await expect.element(screen.getByRole("button", { name: "Check logs, Working" })).toBeVisible();
   });
 
-  it("supports roving tabindex, Arrow/Home/End navigation, Enter activation, and 24px targets", async () => {
+  it("supports roving tabindex, Arrow/Home/End navigation, modifier guards, Enter and pointer click activation, and 24px targets", async () => {
     const machine = makeMachine();
     const entries = selectFleetStripEntries(
       [machine],
       [
-        [
-          makeRawThread({
-            id: "t-1",
-            title: "First chat",
-            pendingRuntimeRequest: {
-              requestId: RuntimeRequestId.make("req-1"),
-              kind: "command_approval",
-              title: "Approve",
-            } as never,
-          }),
-          makeRawThread({
-            id: "t-2",
-            title: "Second chat",
-            status: "failed",
-          }),
-          makeRawThread({
-            id: "t-3",
-            title: "Third chat",
-            status: "running",
-            activeRunId: RunId.make("run-3"),
-          }),
-        ],
+        makeThreadShell({
+          id: "t-1",
+          title: "First chat",
+          hasPendingApprovals: true,
+        }),
+        makeThreadShell({
+          id: "t-2",
+          title: "Second chat",
+          status: "failed",
+        }),
+        makeThreadShell({
+          id: "t-3",
+          title: "Third chat",
+          status: "running",
+          activeRunId: RunId.make("run-3"),
+        }),
       ],
+      NOW_MS,
     );
 
     const onOpen = vi.fn();
     await using screen = await render(
-      <FleetStripView entries={entries} currentThreadKey={null} onOpen={onOpen} />,
+      <div style={{ width: "260px" }}>
+        <FleetStripView entries={entries} currentThreadKey={null} onOpen={onOpen} />
+      </div>,
       // FleetStripView takes onOpen directly and reads no router hooks.
       { router: false },
     );
@@ -204,6 +226,14 @@ describe("FleetStripView", () => {
     }
 
     await userEvent.tab();
+    expect(document.activeElement).toBe(buttons[0]);
+
+    // Modified navigation keys (Alt/Ctrl/Meta + Arrow) must not hijack browser shortcuts.
+    await userEvent.keyboard("{Alt>}{ArrowRight}{/Alt}");
+    expect(document.activeElement).toBe(buttons[0]);
+    await userEvent.keyboard("{Control>}{ArrowRight}{/Control}");
+    expect(document.activeElement).toBe(buttons[0]);
+    await userEvent.keyboard("{Meta>}{ArrowRight}{/Meta}");
     expect(document.activeElement).toBe(buttons[0]);
 
     await userEvent.keyboard("{ArrowLeft}");
@@ -224,23 +254,134 @@ describe("FleetStripView", () => {
     await userEvent.keyboard("{ArrowRight}");
     await userEvent.keyboard("{Enter}");
     expect(onOpen).toHaveBeenCalledTimes(1);
-    expect(onOpen).toHaveBeenCalledWith(entries[1]);
+    expect(onOpen).toHaveBeenNthCalledWith(1, entries[1]);
+
+    await userEvent.click(buttons[2]!);
+    expect(onOpen).toHaveBeenCalledTimes(2);
+    expect(onOpen).toHaveBeenNthCalledWith(2, entries[2]);
+    expect(buttons.map((button) => button.tabIndex)).toEqual([-1, -1, 0]);
   });
 
-  it("shows overflow count when more than 12 active chats exist and keeps zero layout shift or animations", async () => {
+  it("recovers focus when the focused button disappears and preserves focus on the tracked thread across reorders", async () => {
+    const machine = makeMachine();
+    const initialEntries = selectFleetStripEntries(
+      [machine],
+      [
+        makeThreadShell({
+          id: "t-1",
+          title: "Alpha chat",
+          hasPendingApprovals: true,
+        }),
+        makeThreadShell({
+          id: "t-2",
+          title: "Bravo chat",
+          status: "failed",
+        }),
+        makeThreadShell({
+          id: "t-3",
+          title: "Charlie chat",
+          status: "running",
+          activeRunId: RunId.make("run-3"),
+        }),
+      ],
+      NOW_MS,
+    );
+
+    const onOpen = vi.fn();
+    await using screen = await render(
+      <div style={{ width: "260px" }}>
+        <FleetStripView entries={initialEntries} currentThreadKey={null} onOpen={onOpen} />
+      </div>,
+      // FleetStripView takes onOpen directly and reads no router hooks.
+      { router: false },
+    );
+
+    const readButtons = () => Array.from(screen.container.querySelectorAll("button"));
+
+    await userEvent.tab();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(document.activeElement).toBe(readButtons()[1]);
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Bravo chat, Failed");
+
+    // Reorder entries so Bravo moves from index 1 to index 2 while Charlie becomes Approval (index 0).
+    const reorderedEntries = selectFleetStripEntries(
+      [machine],
+      [
+        makeThreadShell({
+          id: "t-3",
+          title: "Charlie chat",
+          hasPendingApprovals: true,
+        }),
+        makeThreadShell({
+          id: "t-1",
+          title: "Alpha chat",
+          hasPendingUserInput: true,
+        }),
+        makeThreadShell({
+          id: "t-2",
+          title: "Bravo chat",
+          status: "failed",
+        }),
+      ],
+      NOW_MS,
+    );
+
+    await screen.rerender(
+      <div style={{ width: "260px" }}>
+        <FleetStripView entries={reorderedEntries} currentThreadKey={null} onOpen={onOpen} />
+      </div>,
+    );
+
+    const reorderedButtons = readButtons();
+    expect(reorderedButtons.map((button) => button.tabIndex)).toEqual([-1, -1, 0]);
+    expect(document.activeElement).toBe(reorderedButtons[2]);
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Bravo chat, Failed");
+
+    // Remove the currently focused last item (Bravo, index 2) -> clamps to index 1 (Alpha), not document.body.
+    const withoutBravo = reorderedEntries.slice(0, 2);
+    await screen.rerender(
+      <div style={{ width: "260px" }}>
+        <FleetStripView entries={withoutBravo} currentThreadKey={null} onOpen={onOpen} />
+      </div>,
+    );
+
+    const afterLastRemoved = readButtons();
+    expect(afterLastRemoved).toHaveLength(2);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(afterLastRemoved[1]);
+    expect(afterLastRemoved.map((button) => button.tabIndex)).toEqual([-1, 0]);
+
+    // Move focus to index 0 (Charlie), then remove Charlie -> clamps to index 0 (Alpha).
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(document.activeElement).toBe(afterLastRemoved[0]);
+
+    const onlyAlpha = [withoutBravo[1]!];
+    await screen.rerender(
+      <div style={{ width: "260px" }}>
+        <FleetStripView entries={onlyAlpha} currentThreadKey={null} onOpen={onOpen} />
+      </div>,
+    );
+
+    const afterFirstRemoved = readButtons();
+    expect(afterFirstRemoved).toHaveLength(1);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(afterFirstRemoved[0]);
+    expect(afterFirstRemoved[0]?.tabIndex).toBe(0);
+  });
+
+  it("fits buttons and +N without clipping at 208px and 260px, uses valid overflow ARIA, and keeps zero layout shift or animations", async () => {
     const machine = makeMachine();
     const fourteenEntries = selectFleetStripEntries(
       [machine],
-      [
-        Array.from({ length: 14 }, (_, index) =>
-          makeRawThread({
-            id: `t-${String(index).padStart(2, "0")}`,
-            title: `Chat ${String(index).padStart(2, "0")}`,
-            status: "running",
-            activeRunId: RunId.make(`run-${index}`),
-          }),
-        ),
-      ],
+      Array.from({ length: 14 }, (_, index) =>
+        makeThreadShell({
+          id: `t-${String(index).padStart(2, "0")}`,
+          title: `Chat ${String(index).padStart(2, "0")}`,
+          status: "running",
+          activeRunId: RunId.make(`run-${index}`),
+        }),
+      ),
+      NOW_MS,
     );
     const threeEntries = fourteenEntries.slice(0, 3);
     const oneEntry = fourteenEntries.slice(0, 1);
@@ -260,7 +401,25 @@ describe("FleetStripView", () => {
         throw new Error("Expected strip root element");
       }
       const rect = strip.getBoundingClientRect();
-      return { strip, width: rect.width, height: rect.height };
+      return { strip, rect, width: rect.width, height: rect.height };
+    };
+
+    const expectNoHorizontalClipping = () => {
+      const { strip, rect: stripRect } = readStripBox();
+      const buttons = Array.from(strip.querySelectorAll("button"));
+      expect(buttons.length).toBeGreaterThan(0);
+      for (const button of buttons) {
+        const rect = button.getBoundingClientRect();
+        expect(rect.left).toBeGreaterThanOrEqual(stripRect.left - 0.5);
+        expect(rect.right).toBeLessThanOrEqual(stripRect.right + 0.5);
+      }
+      const overflowBadge = strip.lastElementChild;
+      expect(overflowBadge?.tagName).toBe("SPAN");
+      if (overflowBadge instanceof HTMLElement) {
+        const badgeRect = overflowBadge.getBoundingClientRect();
+        expect(badgeRect.left).toBeGreaterThanOrEqual(stripRect.left - 0.5);
+        expect(badgeRect.right).toBeLessThanOrEqual(stripRect.right + 0.5);
+      }
     };
 
     await expect.element(screen.getByText("No active chats")).toBeVisible();
@@ -278,17 +437,50 @@ describe("FleetStripView", () => {
     expect(threeBox.width).toBe(emptyBox.width);
     expect(threeBox.strip.getAnimations({ subtree: true })).toEqual([]);
 
+    // Default sidebar width (260px): 8 buttons + "+6" fit completely inside the strip.
     await screen.rerender(
       <div style={{ width: "260px" }}>
         <FleetStripView entries={fourteenEntries} currentThreadKey={null} onOpen={onOpen} />
       </div>,
     );
-    await expect.element(screen.getByLabelText("2 more active chats")).toHaveTextContent("+2");
-    expect(screen.container.querySelectorAll("button")).toHaveLength(12);
-    const overflowBox = readStripBox();
-    expect(overflowBox.height).toBe(emptyBox.height);
-    expect(overflowBox.width).toBe(emptyBox.width);
-    expect(overflowBox.strip.getAnimations({ subtree: true })).toEqual([]);
+    expect(screen.container.querySelectorAll("button")).toHaveLength(8);
+    await expect.element(screen.getByText("+6")).toBeVisible();
+    await expect.element(screen.getByText("6 more active chats")).toBeInTheDocument();
+    expect(screen.container.querySelectorAll("span[aria-label]")).toHaveLength(0);
+    expectNoHorizontalClipping();
+    const defaultOverflowBox = readStripBox();
+    expect(defaultOverflowBox.height).toBe(emptyBox.height);
+    expect(defaultOverflowBox.width).toBe(emptyBox.width);
+    expect(defaultOverflowBox.strip.getAnimations({ subtree: true })).toEqual([]);
+
+    // Narrow sidebar width (13rem = 208px): 6 buttons + "+8" fit completely inside the strip.
+    await screen.rerender(
+      <div style={{ width: "208px" }}>
+        <FleetStripView entries={fourteenEntries} currentThreadKey={null} onOpen={onOpen} />
+      </div>,
+    );
+    await vi.waitFor(() => {
+      expect(screen.container.querySelectorAll("button")).toHaveLength(6);
+    });
+    await expect.element(screen.getByText("+8")).toBeVisible();
+    await expect.element(screen.getByText("8 more active chats")).toBeInTheDocument();
+    expectNoHorizontalClipping();
+    const narrowBox = readStripBox();
+    expect(narrowBox.height).toBe(emptyBox.height);
+    expect(narrowBox.width).toBe(208);
+
+    // Wide sidebar width (400px): caps at 12 buttons + "+2".
+    await screen.rerender(
+      <div style={{ width: "400px" }}>
+        <FleetStripView entries={fourteenEntries} currentThreadKey={null} onOpen={onOpen} />
+      </div>,
+    );
+    await vi.waitFor(() => {
+      expect(screen.container.querySelectorAll("button")).toHaveLength(12);
+    });
+    await expect.element(screen.getByText("+2")).toBeVisible();
+    await expect.element(screen.getByText("2 more active chats")).toBeInTheDocument();
+    expectNoHorizontalClipping();
 
     await screen.rerender(
       <div style={{ width: "260px" }}>

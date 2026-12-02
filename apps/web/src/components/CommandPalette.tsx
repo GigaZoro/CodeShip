@@ -613,6 +613,7 @@ function OpenCommandPaletteDialog(props: {
   const agentActionsTarget = useAgentActionsTarget();
   const customAgentActions = useClientSettings((settings) => settings.customAgentActions);
   const nestChildChats = useClientSettings((settings) => settings.sidebarNestChildChats);
+  const fleetStripEnabled = useClientSettings((settings) => settings.sidebarFleetStripEnabled);
   const sidebarFolderControls = useSidebarFolderControls();
   const folderActions = useThreadFolderActions();
   const serverConfigs = useServerConfigs();
@@ -2216,6 +2217,27 @@ function OpenCommandPaletteDialog(props: {
     icon: <ListTreeIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
       updateClientSettings({ sidebarNestChildChats: !nestChildChats });
+    },
+  });
+
+  actionItems.push({
+    kind: "action",
+    value: "action:sidebar-fleet-strip",
+    searchTerms: [
+      "fleet",
+      "status",
+      "strip",
+      "active",
+      "chats",
+      "machines",
+      "icons",
+      "footer",
+      "sidebar",
+    ],
+    title: fleetStripEnabled ? t("Hide fleet status strip") : t("Show fleet status strip"),
+    icon: <ActivityIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      updateClientSettings({ sidebarFleetStripEnabled: !fleetStripEnabled });
     },
   });
 

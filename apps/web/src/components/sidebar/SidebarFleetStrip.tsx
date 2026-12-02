@@ -1,18 +1,27 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { useRouter } from "@tanstack/react-router";
-import { memo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import {
+  memo,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useThreadRouteTarget } from "../../hooks/useThreadRouteTarget";
 import { cn } from "../../lib/utils";
-import { environmentAtomList, environmentIdsKey } from "../../state/environmentAtomList";
 import { environmentThreadShells } from "../../state/threads";
 import { buildThreadRouteParams, resolveActiveThreadRouteRef } from "../../threadRoutes";
+import { useListDeadlineClock } from "../Sidebar.logic";
 import { useSidebar } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import {
+  DEFAULT_FLEET_STRIP_CAPACITY,
+  computeFleetStripCapacity,
   selectFleetStripEntries,
   sliceFleetStripEntries,
   type FleetStripEntry,
@@ -20,11 +29,7 @@ import {
 import { THREAD_ROW_STATUS_ICONS } from "./threadRowStatus";
 import { useSidebarMachines } from "./useSidebarMachines";
 import { t, tn } from "~/i18n";
-
-const fleetStripThreadsAtom = environmentAtomList(
-  "fleetStripThreads",
-  environmentThreadShells.environmentThreadsAtom,
-);
+import { observeResize } from "~/lib/observeResize";
 
 export interface FleetStripViewProps {
   readonly entries: readonly FleetStripEntry[];
@@ -37,13 +42,68 @@ export const FleetStripView = memo(function FleetStripView({
   currentThreadKey,
   onOpen,
 }: FleetStripViewProps) {
-  const { visibleEntries, overflowCount } = sliceFleetStripEntries(entries);
-  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [inlineWidthPx, setInlineWidthPx] = useState<number | null>(null);
+  const [focusState, setFocusState] = useState<{
+    readonly key: string;
+    readonly index: number;
+  } | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const hasFocusWithinRef = useRef(false);
+  const lastActiveIndexRef = useRef(0);
+
+  const observeStripRef = (element: HTMLDivElement | null) => {
+    toolbarRef.current = element;
+    if (!element) return;
+    const initialWidth = element.getBoundingClientRect().width || element.offsetWidth;
+    if (initialWidth > 0) {
+      setInlineWidthPx((prev) => (prev === initialWidth ? prev : initialWidth));
+    }
+    return observeResize(element, ([entry]) => {
+      if (!entry) return;
+      const nextWidth = entry.borderBoxSize[0]?.inlineSize ?? element.offsetWidth;
+      if (nextWidth > 0) {
+        setInlineWidthPx((prev) => (prev === nextWidth ? prev : nextWidth));
+      }
+    });
+  };
+
+  const maxVisible =
+    inlineWidthPx === null
+      ? DEFAULT_FLEET_STRIP_CAPACITY
+      : computeFleetStripCapacity(inlineWidthPx, entries.length);
+  const { visibleEntries, overflowCount } = sliceFleetStripEntries(entries, maxVisible);
+
+  const matchedIndex =
+    focusState !== null ? visibleEntries.findIndex((entry) => entry.key === focusState.key) : -1;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores DOM focus to the clamped roving item when the focused chat leaves or reorders
+  useLayoutEffect(() => {
+    if (visibleEntries.length === 0) {
+      hasFocusWithinRef.current = false;
+      lastActiveIndexRef.current = 0;
+      return;
+    }
+    const nextIndex =
+      matchedIndex >= 0
+        ? matchedIndex
+        : Math.min(lastActiveIndexRef.current, visibleEntries.length - 1);
+    lastActiveIndexRef.current = nextIndex;
+    if (!hasFocusWithinRef.current) return;
+    const toolbar = toolbarRef.current;
+    if (!toolbar) return;
+    const buttons = Array.from(
+      toolbar.querySelectorAll<HTMLButtonElement>("button[data-fleet-strip-item]"),
+    );
+    const targetButton = buttons[nextIndex];
+    if (targetButton && document.activeElement !== targetButton) {
+      targetButton.focus();
+    }
+  }, [matchedIndex, visibleEntries]);
 
   if (visibleEntries.length === 0) {
     return (
       <div
+        ref={observeStripRef}
         role="region"
         aria-label={t("Active chats")}
         className="flex h-8 w-full min-w-0 shrink-0 items-center overflow-hidden px-2"
@@ -55,12 +115,41 @@ export const FleetStripView = memo(function FleetStripView({
     );
   }
 
-  const activeIndex =
-    activeKey !== null ? visibleEntries.findIndex((entry) => entry.key === activeKey) : -1;
-  const effectiveActiveKey =
-    activeIndex >= 0 ? visibleEntries[activeIndex]!.key : visibleEntries[0]!.key;
+  const effectiveIndex =
+    matchedIndex >= 0
+      ? matchedIndex
+      : focusState !== null
+        ? Math.min(focusState.index, visibleEntries.length - 1)
+        : 0;
+  const effectiveActiveKey = visibleEntries[effectiveIndex]!.key;
+
+  const handleToolbarBlur = (event: ReactFocusEvent<HTMLDivElement>) => {
+    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) {
+      return;
+    }
+    if (event.relatedTarget !== null) {
+      hasFocusWithinRef.current = false;
+      return;
+    }
+    // Blink fires focusout with relatedTarget === null before unlinking a removed child;
+    // clear only when the blurred button stayed mounted and focus left the toolbar.
+    const blurredButton =
+      event.target instanceof HTMLElement
+        ? event.target.closest<HTMLButtonElement>("button[data-fleet-strip-item]")
+        : null;
+    queueMicrotask(() => {
+      if (
+        blurredButton &&
+        toolbarRef.current?.contains(blurredButton) &&
+        !toolbarRef.current.contains(document.activeElement)
+      ) {
+        hasFocusWithinRef.current = false;
+      }
+    });
+  };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
     const buttons = toolbarRef.current
       ? Array.from(
           toolbarRef.current.querySelectorAll<HTMLButtonElement>("button[data-fleet-strip-item]"),
@@ -71,8 +160,7 @@ export const FleetStripView = memo(function FleetStripView({
         ? event.target.closest<HTMLButtonElement>("button[data-fleet-strip-item]")
         : null;
     const focusedIndex = targetButton ? buttons.indexOf(targetButton) : -1;
-    const fallbackIndex = visibleEntries.findIndex((entry) => entry.key === effectiveActiveKey);
-    const baseIndex = focusedIndex >= 0 ? focusedIndex : Math.max(0, fallbackIndex);
+    const baseIndex = focusedIndex >= 0 ? focusedIndex : effectiveIndex;
 
     let nextIndex: number | null = null;
     switch (event.key) {
@@ -95,20 +183,23 @@ export const FleetStripView = memo(function FleetStripView({
     event.preventDefault();
     const nextEntry = visibleEntries[nextIndex];
     if (!nextEntry) return;
-    setActiveKey(nextEntry.key);
+    hasFocusWithinRef.current = true;
+    lastActiveIndexRef.current = nextIndex;
+    setFocusState({ key: nextEntry.key, index: nextIndex });
     buttons[nextIndex]?.focus();
   };
 
   return (
     <TooltipProvider delay={150} closeDelay={0} timeout={400}>
       <div
-        ref={toolbarRef}
+        ref={observeStripRef}
         role="toolbar"
         aria-label={t("Active chats")}
+        onBlur={handleToolbarBlur}
         onKeyDown={handleKeyDown}
         className="flex h-8 w-full min-w-0 shrink-0 items-center gap-0.5 overflow-hidden px-2"
       >
-        {visibleEntries.map((entry) => {
+        {visibleEntries.map((entry, index) => {
           const Icon = THREAD_ROW_STATUS_ICONS[entry.icon];
           const isCurrent = currentThreadKey === entry.key;
           const isActive = effectiveActiveKey === entry.key;
@@ -122,11 +213,20 @@ export const FleetStripView = memo(function FleetStripView({
                     aria-label={entry.accessibleLabel}
                     aria-current={isCurrent ? "page" : undefined}
                     tabIndex={isActive ? 0 : -1}
-                    onFocus={() => setActiveKey(entry.key)}
+                    onFocus={() => {
+                      hasFocusWithinRef.current = true;
+                      lastActiveIndexRef.current = index;
+                      setFocusState((prev) =>
+                        prev?.key === entry.key && prev.index === index
+                          ? prev
+                          : { key: entry.key, index },
+                      );
+                    }}
                     onClick={() => onOpen(entry)}
                     className={cn(
-                      "inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                      isCurrent && "bg-sidebar-row-active",
+                      "inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md outline-hidden hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring forced-colors:outline-none forced-colors:focus-visible:outline-2 forced-colors:focus-visible:outline-solid forced-colors:focus-visible:-outline-offset-2 forced-colors:focus-visible:outline-ring",
+                      isCurrent &&
+                        "bg-sidebar-row-active light:ring-1 light:ring-inset light:ring-sidebar-border/70 forced-colors:outline-1 forced-colors:outline-solid forced-colors:-outline-offset-1 forced-colors:outline-ring",
                     )}
                   />
                 }
@@ -138,11 +238,11 @@ export const FleetStripView = memo(function FleetStripView({
           );
         })}
         {overflowCount > 0 ? (
-          <span
-            className="ms-0.5 shrink-0 px-1 text-xs font-medium tabular-nums text-sidebar-muted-foreground"
-            aria-label={tn(overflowCount, "{count} more active chat", "{count} more active chats")}
-          >
-            +{overflowCount}
+          <span className="ms-0.5 shrink-0 px-1 text-xs font-medium tabular-nums text-sidebar-muted-foreground">
+            <span aria-hidden="true">+{overflowCount}</span>
+            <span className="sr-only">
+              {tn(overflowCount, "{count} more active chat", "{count} more active chats")}
+            </span>
           </span>
         ) : null}
       </div>
@@ -152,10 +252,9 @@ export const FleetStripView = memo(function FleetStripView({
 
 function SidebarFleetStripContent() {
   const machines = useSidebarMachines();
-  const threadsByMachine = useAtomValue(
-    fleetStripThreadsAtom(environmentIdsKey(machines.map((machine) => machine.environmentId))),
-  );
-  const entries = selectFleetStripEntries(machines, threadsByMachine);
+  const threads = useAtomValue(environmentThreadShells.listedThreadShellsAtom);
+  const deadlineClock = useListDeadlineClock(threads);
+  const entries = selectFleetStripEntries(machines, threads, deadlineClock);
   const router = useRouter();
   const { isMobile, setOpenMobile } = useSidebar();
   const routeTarget = useThreadRouteTarget();
