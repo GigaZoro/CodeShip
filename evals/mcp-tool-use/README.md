@@ -35,6 +35,7 @@ Cases are JSON lines in `cases/`, one file per area. The case schema in `run.ts`
 - `expect`: the checks, such as `calls`, `callsMustNot`, `maxCalls`, `order`, `shellMust`, `textMust`, `finalTextMust` (the last text, once the turn ended), and `linked`. A call's `args` match partially: `~text` is a case-insensitive substring, `"/regex/"` matches a string by regex, `"<=N"` / `">=N"` bound a number, `null` matches a missing key, and keys may be dotted paths. `shellMustNot` reads only the agent's own shell (Bash, Monitor), where a `t3_command_run` background run is the way out; `shellMust` also reads `t3_command_run` commands. For `calls` and `callsMustNot`, `argsAnyOf` accepts any one of its partial argument objects in addition to `args`. The `re:` prefix also matches a case-sensitive regular expression. Device cases also use `device` to check every child brief, forbid raw UI commands, bound failed device actions per user turn, and require artifact paths in completed final answers. Secrets cases use `secret` (see [Secrets cases](#secrets-cases)).
 
 A `calls` entry with `"success": true` or `"succeeded": true` requires a successful validated call. `callsAnyOf` accepts any listed alternative.
+
 - `finalTextMust` checks evidence in the completed final answer. Earlier planning text and interrupted samples earn no credit for it.
 
 Check that the case builds with `--dry-run --case <id>`. Then run it on the text before your fix, where it must fail, and on the text after, where it must pass.

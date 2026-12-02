@@ -18,7 +18,6 @@ import {
 } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
-  type AutoModeModel,
   globalIdleCompaction,
   type IdleCompactionMode,
   isProviderInstanceBackgroundAllowed,
@@ -33,7 +32,6 @@ import {
   type ServerSettingsPatch,
   textGeneratorForSelection,
   withIdleCompaction,
-  type ModelPreferences,
 } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";

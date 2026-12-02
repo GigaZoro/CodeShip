@@ -7,7 +7,7 @@ import {
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import { SparklesIcon } from "lucide-react";
+import { RouteIcon } from "lucide-react";
 import {
   createContext,
   memo,
@@ -485,7 +485,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               ) : null}
             </span>
           ) : autoChecked && props.triggerLabel === undefined ? (
-            <SparklesIcon
+            <RouteIcon
               data-chat-provider-model-picker-icon
               aria-hidden="true"
               className="size-4 shrink-0 text-muted-foreground"
