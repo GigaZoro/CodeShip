@@ -106,14 +106,20 @@ export const make = Effect.gen(function* () {
         threadId: run.threadId,
         runId: run.id,
       });
-      const lifted = !(yield* threadRuns(run.threadId)).some(
-        (candidate) => candidate.id === run.id && candidate.queueHeldByRepoCap === true,
-      );
+      const runsAfter = yield* threadRuns(run.threadId);
+      const lifted =
+        runsAfter.some(isActiveRun) ||
+        !runsAfter.some(
+          (candidate) => candidate.id === run.id && candidate.queueHeldByRepoCap === true,
+        );
       if (lifted) blockedUntilMs.delete(run.id);
       else if (dispatched.deferredByUpdateDrain !== true && !(yield* UpdateDrain.isDraining())) {
         blockedUntilMs.set(run.id, nowMs + REPO_CAP_BLOCKED_RETRY_MS);
       }
-      return lifted;
+      return {
+        lifted,
+        threadStillHasHeld: runsAfter.some(isHeldByRepoCap),
+      };
     }).pipe(
       Effect.catchCauseIf(
         (cause) => !Cause.hasInterruptsOnly(cause),
@@ -122,7 +128,7 @@ export const make = Effect.gen(function* () {
             threadId: run.threadId,
             runId: run.id,
             cause,
-          }).pipe(Effect.as(false)),
+          }).pipe(Effect.as({ lifted: false, threadStillHasHeld: true })),
       ),
     );
   });
@@ -185,7 +191,8 @@ export const make = Effect.gen(function* () {
           continue;
         }
         if (Option.isNone(admission)) {
-          if (!(yield* admit(run, nowMs))) stillWaiting = true;
+          const admitted = yield* admit(run, nowMs);
+          if (!admitted.lifted || admitted.threadStillHasHeld) stillWaiting = true;
           continue;
         }
         const result = yield* admission.value.withReservation(
@@ -195,7 +202,7 @@ export const make = Effect.gen(function* () {
         if (!result.admitted) {
           refused.add(projectId);
           stillWaiting = true;
-        } else if (!result.value) {
+        } else if (!result.value.lifted || result.value.threadStillHasHeld) {
           stillWaiting = true;
         }
       }

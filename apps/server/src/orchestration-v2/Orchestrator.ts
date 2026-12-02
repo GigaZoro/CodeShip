@@ -1614,6 +1614,12 @@ function nextQueuedRun(
   return queuedRunsInDeliveryOrder(projection).find((run) => run.queueHeld !== true);
 }
 
+function nextRepoCapQueuedRun(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+): OrchestrationV2Run | undefined {
+  return queuedRunsInDeliveryOrder(projection).find((run) => run.queueHeldByRepoCap === true);
+}
+
 // Delegated completions, monitor notifications and queued messages that name no model never choose a
 // model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
 function followsCurrentConversation(
@@ -3541,7 +3547,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       let storedQueuedRun =
         options?.queuedRunId === undefined
-          ? nextQueuedRun(projection)
+          ? options?.admitRepoCapRun === true
+            ? nextRepoCapQueuedRun(projection)
+            : nextQueuedRun(projection)
           : projection.runs.find(
               (run) =>
                 run.id === options.queuedRunId &&
@@ -16236,6 +16244,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       return "skip";
     }
+    if (isRuntimeModeAbove(projection.thread.runtimeMode, runtimeModeCeiling?.maxRuntimeMode)) {
+      return "skip";
+    }
     if (
       yield* reviveLatestRestartCutRun(
         command,
@@ -20590,7 +20601,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           yield* mapDispatchError(command)(
             startNextQueuedRun(command.threadId, {
               userStarted: false,
-              queuedRunId: command.runId,
               admitRepoCapRun: true,
               onUpdateDrainRefused: () => {
                 deferredByUpdateDrain = true;

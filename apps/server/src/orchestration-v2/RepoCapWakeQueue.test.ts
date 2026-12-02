@@ -1801,3 +1801,209 @@ it.effect(
     }).pipe(Effect.provide(layerRestartTest));
   },
 );
+
+it.effect(
+  "a lowered runtime-mode ceiling blocks restart-cut revival on admission and keeps sends held with backoff",
+  () => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    const layerDrain = UpdateDrain.layer;
+    const layerDb = SqlitePersistence.layerMemory;
+    const layerRep = ProviderReplayHarness.layerWithRegistry(
+      { name: "repo-cap-restart-cut-ceiling" },
+      ProviderAdapterRegistry.layerFromAdapters([adapter]),
+      {
+        databaseLayer: layerDb,
+        runEffectWorker: false,
+        managedPolicy: {
+          schemaVersion: 1,
+          organization: "Example Corp",
+          limits: { maxRuntimeMode: "auto-accept-edits" },
+        },
+      },
+    );
+    const layerRecovery = ProviderRuntimeRecoveryService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(layerRep, IdAllocator.layer, ServerSettings.layerTest(), layerDrain),
+      ),
+      Layer.provide(
+        Layer.succeed(ProviderContinuationRequests.ProviderContinuationRequests, {
+          offer: () => Effect.void,
+          take: Effect.never,
+        }),
+      ),
+    );
+    const layerCeilingTest = Layer.mergeAll(
+      layerDb,
+      ProjectionStore.layer.pipe(Layer.provide(layerDb)),
+      layerRep,
+      layerRecovery,
+      layerAdmission(slots, attempts),
+    ).pipe(Layer.provideMerge(layerDrain));
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const queue = yield* RepoCapWakeQueue.make;
+
+      const threadId = ThreadId.make("thread:restart-cut-ceiling");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("command:create:restart-cut-ceiling"),
+        threadId,
+        projectId,
+        title: "restart-cut-ceiling",
+        modelSelection,
+        runtimeMode: "auto-accept-edits",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:ceiling-initial"),
+        threadId,
+        messageId: MessageId.make("message:ceiling-initial"),
+        text: "Initial task cut by restart",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection,
+      });
+      yield* recovery.reconcile("startup");
+      const [cutRun] = yield* runsOf(threadId);
+      assert.equal(cutRun?.status, "cancelled");
+
+      const [held1] = yield* agentSend(threadId, "ceiling-held-1", true);
+      const [held2] = yield* agentSend(threadId, "ceiling-held-2", true);
+      assert.equal(held1?.queueHeldByRepoCap, true);
+      assert.equal(held2?.queueHeldByRepoCap, true);
+
+      // Simulate the thread being above the ceiling (e.g. ceiling lowered after enqueue).
+      const { thread } = yield* orchestrator.getThreadRecords(threadId, []);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:raise-behind-policy:restart-cut-ceiling"),
+            type: "thread.runtime-mode-updated",
+            threadId,
+            occurredAt: yield* DateTime.now,
+            payload: { ...thread, runtimeMode: "full-access" },
+          },
+        ],
+      });
+
+      // Slot opens: ceiling must block revival and leave both sends held with backoff.
+      slots.free = 1;
+      yield* queue.queueChanged;
+      assert.equal(attempts.length, 1);
+
+      const blocked = yield* runsOf(threadId);
+      assert.equal(
+        blocked.find((run) => run.id === cutRun!.id)?.status,
+        "cancelled",
+        "restart-cut run must stay cancelled above runtime-mode ceiling",
+      );
+      assert.equal(blocked.find((run) => run.id === held1!.id)?.queueHeldByRepoCap, true);
+      assert.equal(blocked.find((run) => run.id === held2!.id)?.queueHeldByRepoCap, true);
+
+      // Normal backoff prevents immediately retrying the blocked thread.
+      slots.free = 1;
+      yield* queue.queueChanged;
+      assert.equal(attempts.length, 1);
+
+      // Lowering the thread mode back under the ceiling and advancing past backoff lets revival
+      // proceed and unholds both sends.
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("command:mode:lower-for-ceiling"),
+        threadId,
+        runtimeMode: "auto-accept-edits",
+      });
+      yield* TestClock.adjust("5 minutes");
+      slots.free = 1;
+      yield* queue.queueChanged;
+      assert.equal(attempts.length, 2);
+
+      const afterLower = yield* runsOf(threadId);
+      assert.equal(afterLower.find((run) => run.id === cutRun!.id)?.status, "starting");
+      assert.equal(afterLower.find((run) => run.id === held1!.id)?.queueHeldByRepoCap, undefined);
+      assert.equal(afterLower.find((run) => run.id === held2!.id)?.queueHeldByRepoCap, undefined);
+    }).pipe(Effect.provide(layerCeilingTest));
+  },
+);
+
+it.effect(
+  "slot admission preserves cross-thread oldest-request priority and honors queue reorder within the thread",
+  () => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const queue = yield* RepoCapWakeQueue.make;
+
+      const thread1Id = yield* createIdleThread("reorder-thread-1");
+      const thread2Id = yield* createIdleThread("reorder-thread-2");
+
+      // Send A on thread 1 at t=0, send C on thread 2 at t=1s, send B on thread 1 at t=2s.
+      const [runA] = yield* agentSend(thread1Id, "reorder-a", true);
+      yield* TestClock.adjust("1 second");
+      const [runC] = yield* agentSend(thread2Id, "reorder-c", true);
+      yield* TestClock.adjust("1 second");
+      const [runB] = yield* agentSend(thread1Id, "reorder-b", true);
+      assert.isDefined(runA);
+      assert.isDefined(runB);
+      assert.isDefined(runC);
+
+      // Reorder B ahead of A on thread 1.
+      yield* orchestrator.dispatch({
+        type: "queued-run.reorder",
+        commandId: CommandId.make("command:reorder:b-before-a"),
+        threadId: thread1Id,
+        runId: runB.id,
+        beforeRunId: runA.id,
+      });
+
+      // Open one slot: thread 1 still wins over thread 2 (A is older than C), and within thread 1
+      // B starts instead of A because B was moved first in delivery order.
+      slots.free = 1;
+      yield* queue.queueChanged;
+
+      const t1AfterFirst = yield* runsOf(thread1Id);
+      const t2AfterFirst = yield* runsOf(thread2Id);
+      assert.equal(
+        t1AfterFirst.find((run) => run.id === runB.id)?.status,
+        "starting",
+        "reordered run B must start ahead of run A",
+      );
+      assert.equal(t1AfterFirst.find((run) => run.id === runB.id)?.queueHeldByRepoCap, undefined);
+      assert.equal(t1AfterFirst.find((run) => run.id === runA.id)?.status, "queued");
+      assert.equal(t1AfterFirst.find((run) => run.id === runA.id)?.queueHeldByRepoCap, true);
+      assert.equal(t2AfterFirst.find((run) => run.id === runC.id)?.status, "queued");
+      assert.equal(t2AfterFirst.find((run) => run.id === runC.id)?.queueHeldByRepoCap, true);
+      assert.isTrue(yield* queue.isWaiting);
+
+      // Finish B on thread 1 and open another slot: A must admit immediately (no bogus backoff).
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("command:interrupt:reorder-b"),
+        threadId: thread1Id,
+        runId: runB.id,
+      });
+      slots.free = 1;
+      yield* queue.queueChanged;
+
+      const t1AfterSecond = yield* runsOf(thread1Id);
+      assert.equal(
+        t1AfterSecond.find((run) => run.id === runA.id)?.status,
+        "starting",
+        "run A must admit on the next slot without bogus backoff",
+      );
+      assert.equal(t1AfterSecond.find((run) => run.id === runA.id)?.queueHeldByRepoCap, undefined);
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
