@@ -231,6 +231,8 @@ export const readProcessStartedAt = Effect.fn("serverRuntimeState.readProcessSta
       env: { LC_ALL: "C", TZ: "UTC" },
       timeout,
       maxOutputBytes: 16_384,
+      // A short-lived ps needs no group for the spawner to clean up after it exits.
+      detached: false,
     })
     .pipe(Effect.option);
   if (Option.isNone(result) || result.value.code !== 0) return undefined;
