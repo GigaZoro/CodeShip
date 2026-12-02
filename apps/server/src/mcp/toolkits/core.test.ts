@@ -638,11 +638,15 @@ it.effect(
       });
       const runsAfterStart = (yield* projections.getThreadRecords(raceStartThreadId, ["runs"]))
         .runs;
-      expect(runsAfterStart.find((run) => run.id === ordinaryQueued!.id)).toMatchObject({
+      const queuedAfterStart = runsAfterStart.filter((run) => run.status === "queued");
+      expect(queuedAfterStart).toHaveLength(2);
+      const ordinaryAfterStart = queuedAfterStart.find((run) => run.id === ordinaryQueued!.id);
+      expect(ordinaryAfterStart).toMatchObject({
         status: "queued",
         queueHeld: true,
       });
-      const injectedHeldRun = runsAfterStart.find((run) => run.queueHeldByRepoCap === true);
+      expect(ordinaryAfterStart?.queueHeldByRepoCap).toBeUndefined();
+      const injectedHeldRun = queuedAfterStart.find((run) => run.id !== ordinaryQueued!.id);
       expect(injectedHeldRun).toMatchObject({
         status: "queued",
         queueHeld: true,
