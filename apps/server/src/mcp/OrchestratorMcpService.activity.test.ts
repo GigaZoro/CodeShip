@@ -1771,9 +1771,11 @@ it("an agent waking an idle implementation thread takes a repository slot, or qu
   });
   let target = projection(idleThreadId);
   let replayed = false;
+  let becameIdleBetweenReads = false;
   const checks: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
   const sends: Array<ThreadId> = [];
   const holds: Array<boolean | undefined> = [];
+  const requireActives: Array<boolean | undefined> = [];
   let full = true;
 
   const layer = layerOrchestratorService.pipe(
@@ -1791,17 +1793,26 @@ it("an agent waking an idle implementation thread takes a repository slot, or qu
             ),
           hasReceipt: () => Effect.succeed(replayed),
           sendToThread: (input) =>
-            Effect.sync(() => {
+            Effect.suspend(() => {
               sends.push(input.threadId);
               holds.push(input.holdForRepoCap);
-              return {
+              requireActives.push(input.requireActiveRunForRepoCap);
+              if (becameIdleBetweenReads && input.requireActiveRunForRepoCap === true) {
+                return Effect.fail(
+                  new Orchestrator.OrchestratorRepoCapAdmissionRequiredError({
+                    commandId: input.commandId,
+                    threadId: input.threadId,
+                  }),
+                );
+              }
+              return Effect.succeed({
                 run: {
                   id: "run-woken",
                   status: "queued",
                   ...(input.holdForRepoCap === true ? { queueHeldByRepoCap: true } : {}),
                 },
                 delivery: input.holdForRepoCap === true ? "queued" : "started",
-              } as unknown as ThreadManagementService.ThreadManagementSendResult;
+              } as unknown as ThreadManagementService.ThreadManagementSendResult);
             }),
         } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
         RepoConcurrencyAdmission.layerTest((input) =>
@@ -1921,5 +1932,24 @@ it("an agent waking an idle implementation thread takes a repository slot, or qu
     expect(checks).toHaveLength(0);
     expect(sends).toEqual([idleThreadId, idleThreadId, idleThreadId, idleThreadId]);
     expect(holds).toEqual([undefined, undefined, undefined, undefined]);
+
+    // If the target looked active on read #1 but finished before ThreadManagementService dispatched,
+    // sendToThread refuses with OrchestratorRepoCapAdmissionRequiredError and re-enters admission.
+    checks.length = 0;
+    sends.length = 0;
+    holds.length = 0;
+    requireActives.length = 0;
+    full = true;
+    becameIdleBetweenReads = true;
+    target = projection(idleThreadId, {
+      runs: [makeRun({ id: RunId.make("run-idle-raced"), ordinal: 1, status: "running" })],
+    });
+    const racedHeld = yield* wake();
+    expect(racedHeld.delivery).toBe("queued");
+    expect(racedHeld.queuedReason).toContain("4/4 active or landing implementation threads");
+    expect(checks).toEqual([{ projectId, wakeThreadId: idleThreadId }]);
+    expect(holds).toEqual([undefined, true]);
+    expect(requireActives).toEqual([true, undefined]);
+    becameIdleBetweenReads = false;
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });

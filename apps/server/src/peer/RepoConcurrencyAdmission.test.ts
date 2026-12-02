@@ -393,6 +393,47 @@ describe("withRepoSlotOrHold", () => {
       assert.deepEqual(uses, [false]);
     }),
   );
+
+  it.effect(
+    "re-enters admission once when an unreserved active-thread send refuses because the thread became idle",
+    () => {
+      const calls: Array<{ readonly hold: boolean; readonly requireActive: boolean | undefined }> =
+        [];
+      const checks: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const result = yield* RepoConcurrencyAdmission.withRepoSlotOrHold({
+          admission: Option.some(admission),
+          wakesIdleThread: false,
+          retryAdmissionIfBecameIdle: true,
+          projectId,
+          wakeThreadId: threadId,
+          use: (hold, options) => {
+            calls.push({ hold, requireActive: options?.requireActive });
+            if (options?.requireActive === true) return Effect.fail("admission_required" as const);
+            return Effect.succeed(hold ? "held" : "started");
+          },
+          isAdmissionRequiredError: (error) => error === "admission_required",
+        });
+        assert.deepEqual(calls, [
+          { hold: false, requireActive: true },
+          { hold: true, requireActive: undefined },
+        ]);
+        assert.deepEqual(checks, [{ projectId, wakeThreadId: threadId }]);
+        assert.isTrue(result.queued);
+        assert.equal(result.value, "held");
+      }).pipe(
+        Effect.provide(
+          RepoConcurrencyAdmission.layerTest((input) =>
+            Effect.sync(() => {
+              checks.push(input);
+              return full;
+            }),
+          ),
+        ),
+      );
+    },
+  );
 });
 
 describe("wakesIdleImplementationThread", () => {

@@ -225,6 +225,8 @@ export interface ThreadManagementSendInput {
   readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
   /** Queue the message held when the thread is idle: its repository is full (see `holdForRepoCap`). */
   readonly holdForRepoCap?: boolean;
+  /** Refuse without a receipt if the thread became idle before dispatch so admission can re-run. */
+  readonly requireActiveRunForRepoCap?: boolean;
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }
@@ -1751,6 +1753,18 @@ const make = Effect.gen(function* () {
         };
       }
 
+      if (
+        input.requireActiveRunForRepoCap === true &&
+        receipt === undefined &&
+        !target.runs.some(isActiveRun) &&
+        !target.runs.some((run) => run.status === "queued" && run.queueHeldByRepoCap === true)
+      ) {
+        return yield* new Orchestrator.OrchestratorRepoCapAdmissionRequiredError({
+          commandId: input.commandId,
+          threadId: input.threadId,
+        });
+      }
+
       // Turn start would fail on its own after the send reported success; a recorded rejection
       // replays its answer. A live steer and a receipt replay without a target turn need no workspace.
       if (dispatchMode.type !== "steer_active") {
@@ -1796,6 +1810,9 @@ const make = Effect.gen(function* () {
           ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
           ...(mode === "queue" ? { explicitQueue: true as const } : {}),
           ...(input.holdForRepoCap === true ? { holdForRepoCap: true } : {}),
+          ...(input.requireActiveRunForRepoCap === true
+            ? { requireActiveRunForRepoCap: true }
+            : {}),
           dispatchMode,
           ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
           createdBy: input.createdBy,

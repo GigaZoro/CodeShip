@@ -478,6 +478,15 @@ export class OrchestratorReviewRoundLimitError extends Schema.TaggedError<Orches
   }
 }
 
+export class OrchestratorRepoCapAdmissionRequiredError extends Schema.TaggedError<OrchestratorRepoCapAdmissionRequiredError>()(
+  "OrchestratorRepoCapAdmissionRequiredError",
+  { commandId: CommandId, threadId: ThreadId },
+) {
+  override get message(): string {
+    return `Thread ${this.threadId} became idle before dispatch; re-enter repository admission before starting.`;
+  }
+}
+
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 
 export function isStaleDispatchError(error: unknown): boolean {
@@ -587,6 +596,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorRuntimeModeAboveCeilingError,
   OrchestratorContinuationSnoozedError,
   OrchestratorReviewRoundLimitError,
+  OrchestratorRepoCapAdmissionRequiredError,
 ]);
 export type OrchestratorV2Error = typeof OrchestratorV2Error.Type;
 
@@ -10265,6 +10275,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A restart kept the thread's latest message from its agent. When a person or an agent sends
     // another, that message goes first, in the workspace it asked for, and this one queues behind
     // it. Server and provider messages (wakes, notifications, scheduled runs) bring nothing back.
+    if (
+      command.requireActiveRunForRepoCap === true &&
+      !projection.runs.some(isActiveRun) &&
+      !projection.runs.some((run) => run.status === "queued" && run.queueHeldByRepoCap === true)
+    ) {
+      return yield* new OrchestratorRepoCapAdmissionRequiredError({
+        commandId: command.commandId,
+        threadId: command.threadId,
+      });
+    }
     const bufferedProviderWake =
       command.createdBy === "agent" && command.creationSource === "provider";
     const updateDraining =
@@ -10335,11 +10355,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       dispatchMode.type === "defer_start" ||
       dispatchMode.type === "start_immediately" ||
       dispatchMode.type === "queue_after_active";
-    const queueForUpdateDrain =
-      updateDraining &&
-      queueBehindRun === undefined &&
-      startsOrQueuesRun &&
-      pendingMergeBackTransfers.length === 0;
+    const queueForUpdateDrain = updateDraining && queueBehindRun === undefined && startsOrQueuesRun;
     // An agent woke an idle implementation thread at its repository's cap: the message waits, held,
     // for the repo-cap queue. Behind a run it already waits on that run's slot, so only an idle
     // thread holds it. Once one message waits so, later agent messages join its line, in order,
@@ -20350,6 +20366,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
             cause._tag === "OrchestratorContinuationSnoozedError" ||
             cause._tag === "OrchestratorReviewRoundLimitError" ||
+            cause._tag === "OrchestratorRepoCapAdmissionRequiredError" ||
             (command.type === "message.dispatch" &&
               (command.usageLimitMove !== undefined ||
                 command.expectedHeldAttemptId !== undefined) &&

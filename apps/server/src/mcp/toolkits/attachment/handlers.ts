@@ -79,66 +79,77 @@ export const layer = McpToolAccess.toLayer(
               });
             const commandId = yield* newCommandId();
             const messageId = MessageId.make(commandId);
-            const send = (holdForRepoCap: boolean) =>
-              withResolvedAttachments(
-                {
-                  requested: input.attachments,
-                  owned: projection.messages.flatMap((message) => message.attachments),
-                  context,
-                },
-                (attachments) =>
-                  ThreadMessageIntake.sendToThread({
-                    projectId: projection.thread.projectId,
-                    threadId: projection.thread.id,
-                    commandId,
-                    messageId,
-                    ...(caller === undefined
-                      ? {
-                          demandId: McpInvocationContext.demandWithoutCaller(
-                            context.scope,
-                            "thread-send-attachments",
-                            projection.thread.id,
-                            messageId,
-                          ),
-                        }
-                      : { senderThreadId: caller.id }),
-                    text: input.message ?? "",
-                    attachments,
-                    mode: "auto",
-                    ...(holdForRepoCap ? { holdForRepoCap: true } : {}),
-                    createdBy: "agent",
-                    creationSource: "mcp",
-                  }).pipe(
-                    Effect.mapError((error) =>
-                      error._tag === "AttachmentClaimError"
-                        ? new OrchestratorMcpFailure({
-                            code: "orchestration_error",
-                            message: error.message,
-                          })
-                        : error._tag === "OrchestratorAutoRouteUnavailableError"
-                          ? new OrchestratorMcpFailure({
-                              code: "auto_mode_unavailable",
-                              message: error.detail,
-                            })
-                          : isThreadManagementError(error)
-                            ? threadManagementFailure(error)
-                            : dispatchFailure(error),
-                    ),
-                  ),
-              );
+            const wakeInput = {
+              target: projection,
+              senderThreadId: caller?.id,
+              linkedCaller: context.scope.client?.linked === true,
+              mode: "auto" as const,
+            };
+            const mayWakeImplementationThread =
+              RepoConcurrencyAdmission.mayWakeImplementationThread(wakeInput);
+            const wakesIdleImplementationThread =
+              mayWakeImplementationThread &&
+              RepoConcurrencyAdmission.wakesIdleImplementationThread(wakeInput);
             // A wake at a full cap is queued held for the repo-cap queue, never refused.
-            const sent = yield* RepoConcurrencyAdmission.withRepoSlotOrHold({
-              admission,
-              wakesIdleThread: RepoConcurrencyAdmission.wakesIdleImplementationThread({
-                target: projection,
-                senderThreadId: caller?.id,
-                linkedCaller: context.scope.client?.linked === true,
-                mode: "auto",
-              }),
-              projectId: projection.thread.projectId,
-              wakeThreadId: projection.thread.id,
-              use: send,
-            });
+            const sent = yield* withResolvedAttachments(
+              {
+                requested: input.attachments,
+                owned: projection.messages.flatMap((message) => message.attachments),
+                context,
+              },
+              (attachments) =>
+                RepoConcurrencyAdmission.withRepoSlotOrHold({
+                  admission,
+                  wakesIdleThread: wakesIdleImplementationThread,
+                  retryAdmissionIfBecameIdle: mayWakeImplementationThread,
+                  projectId: projection.thread.projectId,
+                  wakeThreadId: projection.thread.id,
+                  use: (holdForRepoCap, options) =>
+                    ThreadMessageIntake.sendToThread({
+                      projectId: projection.thread.projectId,
+                      threadId: projection.thread.id,
+                      commandId,
+                      messageId,
+                      ...(caller === undefined
+                        ? {
+                            demandId: McpInvocationContext.demandWithoutCaller(
+                              context.scope,
+                              "thread-send-attachments",
+                              projection.thread.id,
+                              messageId,
+                            ),
+                          }
+                        : { senderThreadId: caller.id }),
+                      text: input.message ?? "",
+                      attachments,
+                      mode: "auto",
+                      ...(holdForRepoCap ? { holdForRepoCap: true } : {}),
+                      ...(options?.requireActive === true
+                        ? { requireActiveRunForRepoCap: true }
+                        : {}),
+                      createdBy: "agent",
+                      creationSource: "mcp",
+                    }),
+                  isAdmissionRequiredError: (error) =>
+                    error._tag === "OrchestratorRepoCapAdmissionRequiredError",
+                }).pipe(
+                  Effect.mapError((error) =>
+                    error._tag === "AttachmentClaimError"
+                      ? new OrchestratorMcpFailure({
+                          code: "orchestration_error",
+                          message: error.message,
+                        })
+                      : error._tag === "OrchestratorAutoRouteUnavailableError"
+                        ? new OrchestratorMcpFailure({
+                            code: "auto_mode_unavailable",
+                            message: error.detail,
+                          })
+                        : isThreadManagementError(error)
+                          ? threadManagementFailure(error)
+                          : dispatchFailure(error),
+                  ),
+                ),
+            );
             const result = sent.value;
             const queuedReason = RepoConcurrencyAdmission.repoCapQueuedReason(result.run, sent);
             return {

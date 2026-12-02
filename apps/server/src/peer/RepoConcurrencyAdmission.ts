@@ -297,12 +297,11 @@ export class RepoConcurrencyAdmission extends Context.Service<
 >()("t3/peer/RepoConcurrencyAdmission") {}
 
 /**
- * Whether an agent's or a linked environment's send starts new work in an idle implementation
- * thread, so it takes a repository slot like a launch. People send from the app, not over MCP.
+ * Whether an agent's or a linked environment's send can wake an implementation thread (ignoring
+ * whether the thread is currently active). People send from the app, not over MCP.
  */
-export function wakesIdleImplementationThread(input: {
-  readonly target: Pick<OrchestrationV2ThreadProjection, "thread"> &
-    Partial<Pick<OrchestrationV2ThreadProjection, "runs">>;
+export function mayWakeImplementationThread(input: {
+  readonly target: Pick<OrchestrationV2ThreadProjection, "thread">;
   readonly senderThreadId: ThreadId | undefined;
   readonly linkedCaller: boolean;
   readonly mode: "auto" | "queue" | "steer" | "restart";
@@ -315,9 +314,22 @@ export function wakesIdleImplementationThread(input: {
     // Steer and restart need a running turn and fail on an idle thread.
     input.mode !== "steer" &&
     input.mode !== "restart" &&
-    input.target.runs?.some(isActiveRun) !== true &&
     !isNonImplementationThread(thread)
   );
+}
+
+/**
+ * Whether an agent's or a linked environment's send starts new work in an idle implementation
+ * thread, so it takes a repository slot like a launch. People send from the app, not over MCP.
+ */
+export function wakesIdleImplementationThread(input: {
+  readonly target: Pick<OrchestrationV2ThreadProjection, "thread"> &
+    Partial<Pick<OrchestrationV2ThreadProjection, "runs">>;
+  readonly senderThreadId: ThreadId | undefined;
+  readonly linkedCaller: boolean;
+  readonly mode: "auto" | "queue" | "steer" | "restart";
+}): boolean {
+  return mayWakeImplementationThread(input) && input.target.runs?.some(isActiveRun) !== true;
 }
 
 const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
@@ -368,31 +380,54 @@ export const withRepoSlotOrHold = <A, E, R>(input: {
   readonly admission: Option.Option<RepoConcurrencyAdmission["Service"]>;
   /** Whether this send wakes an idle implementation thread; any other send just runs. */
   readonly wakesIdleThread: boolean;
+  /**
+   * When true and `wakesIdleThread` is false, pass `requireActive: true` on the unreserved path
+   * and re-enter admission once if the thread became idle before dispatch.
+   */
+  readonly retryAdmissionIfBecameIdle?: boolean;
   readonly projectId: ProjectId;
   readonly wakeThreadId: ThreadId;
-  readonly use: (hold: boolean) => Effect.Effect<A, E, R>;
+  readonly use: (
+    hold: boolean,
+    options?: { readonly requireActive?: boolean },
+  ) => Effect.Effect<A, E, R>;
+  readonly isAdmissionRequiredError?: (error: E) => boolean;
 }): Effect.Effect<RepoWakeOutcome<A>, E, R> => {
-  const start = input
+  if (Option.isNone(input.admission)) {
+    return input
+      .use(false)
+      .pipe(Effect.map((value): RepoWakeOutcome<A> => ({ queued: false, value })));
+  }
+  const admissionService = input.admission.value;
+  const runWithAdmission = (): Effect.Effect<RepoWakeOutcome<A>, E, R> =>
+    admissionService
+      .withReservation({ projectId: input.projectId, wakeThreadId: input.wakeThreadId }, () =>
+        input.use(false),
+      )
+      .pipe(
+        Effect.flatMap((result) =>
+          result.admitted
+            ? Effect.succeed<RepoWakeOutcome<A>>({ queued: false, value: result.value })
+            : input.use(true).pipe(
+                Effect.map((value): RepoWakeOutcome<A> => ({
+                  queued: true,
+                  value,
+                  reason: formatRepoCapQueuedReason(result.decision),
+                })),
+              ),
+        ),
+      );
+  if (input.wakesIdleThread) return runWithAdmission();
+  if (input.retryAdmissionIfBecameIdle === true && input.isAdmissionRequiredError !== undefined) {
+    const isAdmissionRequired = input.isAdmissionRequiredError;
+    return input.use(false, { requireActive: true }).pipe(
+      Effect.map((value): RepoWakeOutcome<A> => ({ queued: false, value })),
+      Effect.catchIf(isAdmissionRequired, runWithAdmission),
+    );
+  }
+  return input
     .use(false)
     .pipe(Effect.map((value): RepoWakeOutcome<A> => ({ queued: false, value })));
-  if (!input.wakesIdleThread || Option.isNone(input.admission)) return start;
-  return input.admission.value
-    .withReservation({ projectId: input.projectId, wakeThreadId: input.wakeThreadId }, () =>
-      input.use(false),
-    )
-    .pipe(
-      Effect.flatMap((result) =>
-        result.admitted
-          ? Effect.succeed<RepoWakeOutcome<A>>({ queued: false, value: result.value })
-          : input.use(true).pipe(
-              Effect.map((value): RepoWakeOutcome<A> => ({
-                queued: true,
-                value,
-                reason: formatRepoCapQueuedReason(result.decision),
-              })),
-            ),
-      ),
-    );
 };
 
 /**
