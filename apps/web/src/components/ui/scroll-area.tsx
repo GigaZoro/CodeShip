@@ -19,11 +19,22 @@ function getVirtualizedScrollFadeClassName({ top, bottom }: { top: boolean; bott
   );
 }
 
+function ScrollEdgeShadow({ className }: { className?: string }) {
+  return (
+    <div
+      aria-hidden="true"
+      className={cn("scroll-edge-shadow-top", className)}
+      data-scroll-edge-shadow="top"
+    />
+  );
+}
+
 function ScrollArea({
   className,
   children,
   scrollFade = false,
   scrollFadePadding = true,
+  scrollEdgeShadow = false,
   scrollbarGutter = false,
   hideScrollbars = false,
   chainVerticalScroll = false,
@@ -34,6 +45,7 @@ function ScrollArea({
 }: ScrollAreaPrimitive.Root.Props & {
   scrollFade?: boolean;
   scrollFadePadding?: boolean;
+  scrollEdgeShadow?: boolean;
   scrollbarGutter?: boolean;
   hideScrollbars?: boolean;
   chainVerticalScroll?: boolean;
@@ -46,15 +58,18 @@ function ScrollArea({
       className={cn(
         "relative size-full min-h-0 overflow-hidden",
         radius === "none" ? "rounded-none" : "rounded-[inherit]",
+        scrollEdgeShadow && "scroll-edge-shadow-scope",
         className,
       )}
       {...props}
     >
+      {scrollEdgeShadow ? <ScrollEdgeShadow /> : null}
       <ScrollAreaPrimitive.Viewport
         {...(viewportTabIndex === undefined ? {} : { tabIndex: viewportTabIndex })}
         className={cn(
           "h-full max-h-[inherit] overflow-auto overscroll-contain rounded-[inherit] outline-none transition-shadow focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background data-has-overflow-x:overscroll-x-contain",
           chainVerticalScroll && "overscroll-y-auto",
+          scrollEdgeShadow && "scroll-edge-shadow-target",
           scrollFade &&
             "mask-t-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-y-start)))] mask-b-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-y-end)))] mask-l-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-x-start)))] mask-r-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-x-end)))] focus-visible:mask-none [--fade-size:1.5rem]",
           scrollFade && scrollFadePadding && "scroll-p-[var(--fade-size)]",
@@ -108,4 +123,4 @@ function ScrollBar({
   );
 }
 
-export { getVirtualizedScrollFadeClassName, ScrollArea, ScrollBar };
+export { getVirtualizedScrollFadeClassName, ScrollArea, ScrollBar, ScrollEdgeShadow };

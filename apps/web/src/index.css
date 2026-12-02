@@ -157,6 +157,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --workspace-titlebar-control-size: 1.75rem;
   --workspace-titlebar-control-gap: 0.75rem;
   --workspace-titlebar-scroll-fade-height: 1.5rem;
+  --scroll-edge-shadow-color: rgb(0 0 0 / 8%);
+  --scroll-edge-shadow-line: color-mix(in srgb, var(--contrast-foreground) 8%, transparent);
   --chat-content-max-width: 46rem;
   --html-preview-max-width: var(--chat-content-max-width);
   --thread-details-panel-width: 17.5rem;
@@ -177,6 +179,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     /* Keeps the idle thumb above 3:1 (WCAG 1.4.11) on #000; 35% renders as gray 89, just under. */
     --app-scrollbar-thumb: rgb(255 255 255 / 36%);
     --app-scrollbar-thumb-hover: rgb(255 255 255 / 45%);
+    --scroll-edge-shadow-color: rgb(0 0 0 / 48%);
+    --scroll-edge-shadow-line: color-mix(in srgb, var(--contrast-foreground) 12%, transparent);
     --glass-blur: 16px;
     --glass-saturation: 1.08;
   }
@@ -2990,11 +2994,94 @@ code {
   }
 }
 
+@keyframes cs-scroll-edge-top {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Out-of-flow top edge shadow driven strictly by CSS scroll timelines so masked scrollports
+   (SidebarContent, MessagesTimeline) never clip it and zero JS scroll listeners are needed. */
+.scroll-edge-shadow-top {
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  z-index: 10;
+  height: 0.875rem;
+  pointer-events: none;
+  opacity: 0;
+  contain: layout paint style;
+  box-shadow: inset 0 1px 0 var(--scroll-edge-shadow-line);
+  background-image: linear-gradient(to bottom, var(--scroll-edge-shadow-color), transparent);
+}
+
+@supports (animation-timeline: scroll()) and (timeline-scope: --cs-scroll-edge-y) {
+  .scroll-edge-shadow-scope,
+  [data-scroll-edge-scope="true"] {
+    timeline-scope: --cs-scroll-edge-y;
+  }
+
+  .scroll-edge-shadow-target {
+    scroll-timeline-name: --cs-scroll-edge-y;
+    scroll-timeline-axis: block;
+  }
+
+  .scroll-edge-shadow-top {
+    animation-name: cs-scroll-edge-top;
+    animation-duration: 1ms;
+    animation-timing-function: linear;
+    animation-fill-mode: both;
+    animation-timeline: --cs-scroll-edge-y;
+    animation-range: 0px 24px;
+  }
+}
+
+.sticky-current-prompt-pill {
+  background-color: var(--card);
+  border: 1px solid color-mix(in srgb, var(--contrast-border) 85%, transparent);
+  box-shadow: var(--shadow-composer);
+
+  @variant dark {
+    box-shadow: var(--shadow-composer-dark);
+  }
+
+  &:hover {
+    background-color: color-mix(in srgb, var(--card) 94%, var(--contrast-card-foreground));
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-motion="off"]) & {
+      transition: opacity 120ms ease-out;
+
+      @starting-style {
+        opacity: 0;
+      }
+    }
+  }
+}
+
 /* Forced colours drop background fills, so surfaces drawn only by their fill would lose
    their edges. A transparent outline is repainted in a system colour and takes no layout. */
 @media (forced-colors: active) {
   .bg-message {
     outline: 1px solid transparent;
     outline-offset: -1px;
+  }
+
+  .scroll-edge-shadow-top {
+    display: none;
+    animation: none;
+    opacity: 0;
+  }
+
+  .sticky-current-prompt-pill {
+    background-color: Canvas;
+    color: CanvasText;
+    border: 1px solid ButtonBorder;
+    box-shadow: none;
+    transition: none;
   }
 }

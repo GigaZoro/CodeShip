@@ -1,0 +1,633 @@
+import { RegistryContext } from "@effect/atom-react";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ThreadId,
+  type ClientSettings,
+  type ReviewBranchCommitsResult,
+  type ReviewDiffPreviewResult,
+  type ScopedThreadRef,
+  type VcsListRefsResult,
+  type VcsStatusResult,
+} from "@t3tools/contracts";
+import type { LegendListRef } from "@legendapp/list/react";
+import * as DateTime from "effect/DateTime";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { createRef, type ComponentProps } from "react";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
+
+import "~/index.css";
+
+import { act, render } from "../../../test/render";
+import { useDiffPanelSessionStore, useDiffPanelStore } from "~/diffPanelStore";
+import { makeThreadFixture } from "~/test-fixtures";
+import { MessagesTimeline } from "./MessagesTimeline";
+import { Sidebar, SidebarContent, SidebarGroup, SidebarProvider } from "../ui/sidebar";
+import { ScrollArea } from "../ui/scroll-area";
+
+type ResultAtom<A> = Atom.Atom<AsyncResult.AsyncResult<A, Error>>;
+
+const diffMockState = vi.hoisted(() => ({
+  thread: null as ReturnType<typeof makeThreadFixture> | null,
+  threadRef: null as ScopedThreadRef | null,
+  preview: null as unknown as ResultAtom<ReviewDiffPreviewResult>,
+  config: null as Atom.Atom<null> | null,
+  status: null as unknown as ResultAtom<VcsStatusResult>,
+  localRefs: null as unknown as ResultAtom<VcsListRefsResult>,
+  remoteRefs: null as unknown as ResultAtom<VcsListRefsResult>,
+  commits: null as unknown as ResultAtom<ReviewBranchCommitsResult>,
+}));
+
+vi.mock("~/state/server", async () => {
+  const { Atom } = await import("effect/reactivity");
+  const fallbackConfig = Atom.make(null);
+  return {
+    serverEnvironment: { configValueAtom: () => diffMockState.config ?? fallbackConfig },
+    primaryServerKeybindingsAtom: Atom.make([]),
+  };
+});
+vi.mock("~/state/review", () => ({
+  reviewEnvironment: {
+    diffPreview: () => diffMockState.preview,
+    branchCommits: () => diffMockState.commits,
+    diffFileContents: {},
+  },
+}));
+vi.mock("~/state/vcs", () => ({
+  vcsEnvironment: {
+    status: () => diffMockState.status,
+    listRefs: ({ input }: { input: { refKind: "local" | "remote" } }) =>
+      input.refKind === "local" ? diffMockState.localRefs : diffMockState.remoteRefs,
+  },
+}));
+vi.mock("~/state/entities", () => ({
+  useQuietThreadShell: () => diffMockState.thread,
+  useProject: () => ({ workspaceRoot: "/project", repositoryIdentity: null }),
+  useProjects: () => [],
+  readThreadShell: () => null,
+  useThreadCheckpointSummaries: () => [],
+  useQuietThreadVisibleTurnItems: () => [],
+  useQuietThreadProjection: () => null,
+  useAssistantMessageText: () => null,
+}));
+vi.mock("~/state/filesystem", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("~/state/filesystem")>();
+  return {
+    filesystemEnvironment: actual.filesystemEnvironment,
+    useFilesystemReadAccess: () => ({ canReadFiles: true, isPending: false, error: null }),
+  };
+});
+vi.mock("~/hooks/useThreadRouteTarget", () => ({
+  useThreadRouteRef: () => diffMockState.threadRef,
+}));
+vi.mock("~/hooks/useSettings", () => ({
+  useClientSettings: (select: (settings: ClientSettings) => unknown) =>
+    select({ ...DEFAULT_CLIENT_SETTINGS, diffFilesCollapsed: false }),
+  updateClientSettings: async () => {},
+}));
+vi.mock("~/hooks/useTheme", () => ({
+  getRenderedAppearance: () => "light",
+  subscribeRenderedAppearance: () => () => {},
+  useRenderedAppearance: () => "light",
+}));
+vi.mock("~/state/queries", () => ({
+  useCheckpointDiff: () => ({ data: null, error: null, isPending: false }),
+  useTurnItemDetail: () => ({ data: null, error: null, isPending: false }),
+}));
+vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => async () => {} }));
+vi.mock("~/fileContextMenu", () => ({ useFileContextMenuHandler: () => () => {} }));
+vi.mock("~/browser/useOpenLink", () => ({ useOpenLink: () => async () => {} }));
+vi.mock("../DiffFilePathCopyButton", () => ({ DiffFilePathCopyButton: () => null }));
+
+import DiffPanel from "../DiffPanel";
+
+const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
+const CREATED_AT = "2026-12-02T07:00:00.000Z";
+
+type TimelineProps = ComponentProps<typeof MessagesTimeline>;
+type Entry = TimelineProps["timelineEntries"][number];
+
+function makeTimelineProps(): Omit<TimelineProps, "timelineEntries"> {
+  return {
+    isWorking: false,
+    foldFinishedWork: "never",
+    listRef: createRef<LegendListRef | null>(),
+    latestRun: null,
+    turnDiffSummaries: [],
+    runs: [],
+    threadDetailRef: null,
+    routeThreadKey: `environment-local:thread-${Math.random().toString(36).slice(2)}`,
+    onOpenTurnDiff: () => {},
+    onOpenThread: () => {},
+    onForkFromRun: async () => {},
+    supportsConversationRollback: false,
+    onRevertToTurnCount: () => {},
+    isRevertingCheckpoint: false,
+    onImageExpand: () => {},
+    activeThreadEnvironmentId: ENVIRONMENT_ID,
+    markdownCwd: undefined,
+    resolvedTheme: "light",
+    timestampFormat: "locale",
+    workspaceRoot: undefined,
+    anchorMessageId: null,
+    onAnchorReady: () => {},
+    onAnchorSizeChanged: () => {},
+    contentInsetEndAdjustment: 0,
+    emptyPlaceholderInset: 0,
+    liveFollowEnabled: false,
+    onIsAtEndChange: () => {},
+  };
+}
+
+function makeMessageEntry(id: string, role: "user" | "assistant", text: string): Entry {
+  return {
+    id: `entry-${id}`,
+    kind: "message",
+    createdAt: CREATED_AT,
+    message: {
+      id: MessageId.make(id),
+      role,
+      text,
+      runId: null,
+      createdAt: CREATED_AT,
+      updatedAt: CREATED_AT,
+      streaming: false,
+    },
+  };
+}
+
+function buildUnifiedPatch(lineCount: number): string {
+  const added = Array.from(
+    { length: lineCount },
+    (_, index) => `+export const line${index} = ${index};`,
+  ).join("\n");
+  return `diff --git a/src/feature.ts b/src/feature.ts\nnew file mode 100644\n--- /dev/null\n+++ b/src/feature.ts\n@@ -0,0 +1,${lineCount} @@\n${added}\n`;
+}
+
+function setupDiffPanel(patch: string) {
+  const cwd = "/project-worktree";
+  const reset = () => {
+    useDiffPanelStore.setState({
+      byThreadKey: {},
+      branchBaseRefByThreadKey: {},
+      keepSelectionOnOpenThreadKey: null,
+    });
+    useDiffPanelSessionStore.setState({ collapsedFileKeysByScopeKey: {} });
+  };
+  reset();
+  diffMockState.threadRef = {
+    environmentId: ENVIRONMENT_ID,
+    threadId: ThreadId.make("thread-diff"),
+  };
+  diffMockState.thread = makeThreadFixture({
+    ...diffMockState.threadRef,
+    id: diffMockState.threadRef.threadId,
+    projectId: ProjectId.make("project"),
+    branch: "dev",
+    worktreePath: cwd,
+  });
+  const previewResult: ReviewDiffPreviewResult = {
+    cwd,
+    generatedAt: DateTime.makeUnsafe(CREATED_AT),
+    sources: [
+      {
+        id: "branch",
+        kind: "branch-range",
+        title: "Changes",
+        baseRef: "main",
+        headRef: "dev",
+        diff: patch,
+        diffHash: `hash-${patch.length}`,
+        truncated: false,
+      },
+    ],
+  };
+  diffMockState.preview = Atom.make(AsyncResult.success(previewResult));
+  diffMockState.config = Atom.make(null);
+  diffMockState.status = Atom.make(
+    AsyncResult.success({
+      isRepo: true,
+      hasPrimaryRemote: true,
+      isDefaultRef: false,
+      refName: "dev",
+      hasWorkingTreeChanges: false,
+      workingTree: { rootPath: cwd, files: [], insertions: 0, deletions: 0 },
+      hasUpstream: true,
+      aheadCount: 0,
+      behindCount: 0,
+      pr: null,
+    }),
+  );
+  const emptyRefs: VcsListRefsResult = {
+    isRepo: true,
+    hasPrimaryRemote: true,
+    nextCursor: null,
+    totalCount: 0,
+    refs: [],
+  };
+  diffMockState.localRefs = Atom.make(AsyncResult.success(emptyRefs));
+  diffMockState.remoteRefs = Atom.make(AsyncResult.success(emptyRefs));
+  diffMockState.commits = Atom.make(AsyncResult.success({ commits: [], truncated: false }));
+  const registry = AtomRegistry.make();
+  return {
+    registry,
+    threadRef: diffMockState.threadRef,
+    [Symbol.dispose]() {
+      registry.dispose();
+      reset();
+    },
+  };
+}
+
+function setDarkAppearance(enabled: boolean): Disposable {
+  const root = document.documentElement;
+  const hadDark = root.classList.contains("dark");
+  root.classList.toggle("dark", enabled);
+  return {
+    [Symbol.dispose]() {
+      root.classList.toggle("dark", hadDark);
+    },
+  };
+}
+
+async function emulateForcedColors(): Promise<AsyncDisposable> {
+  const session = cdp();
+  await session.send("Emulation.setEmulatedMedia", {
+    features: [{ name: "forced-colors", value: "active" }],
+  });
+  return {
+    async [Symbol.asyncDispose]() {
+      await session.send("Emulation.setEmulatedMedia", {
+        features: [{ name: "forced-colors", value: "none" }],
+      });
+    },
+  };
+}
+
+function observeCumulativeLayoutShift() {
+  let cls = 0;
+  const observer = new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) {
+      const shift = entry as PerformanceEntry & { hadRecentInput?: boolean; value?: number };
+      if (!shift.hadRecentInput && typeof shift.value === "number") {
+        cls += shift.value;
+      }
+    }
+  });
+  observer.observe({ type: "layout-shift", buffered: false });
+  return {
+    takeScore() {
+      for (const entry of observer.takeRecords()) {
+        const shift = entry as PerformanceEntry & { hadRecentInput?: boolean; value?: number };
+        if (!shift.hadRecentInput && typeof shift.value === "number") {
+          cls += shift.value;
+        }
+      }
+      return cls;
+    },
+    [Symbol.dispose]() {
+      observer.disconnect();
+    },
+  };
+}
+
+function srgbPixel(cssColor: string): [number, number, number, number] {
+  const canvas = document.createElement("canvas");
+  canvas.width = 1;
+  canvas.height = 1;
+  const context = canvas.getContext("2d", { willReadFrequently: true })!;
+  context.fillStyle = cssColor;
+  context.fillRect(0, 0, 1, 1);
+  const data = context.getImageData(0, 0, 1, 1).data;
+  return [data[0]!, data[1]!, data[2]!, data[3]!];
+}
+
+function relativeLuminance([r, g, b]: [number, number, number, number]): number {
+  const channel = (value: number) => {
+    const normalized = value / 255;
+    return normalized <= 0.03928 ? normalized / 12.92 : ((normalized + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+}
+
+function contrastRatio(foregroundCss: string, backgroundCss: string): number {
+  const fg = srgbPixel(foregroundCss);
+  const bg = srgbPixel(backgroundCss);
+  expect(bg[3]).toBe(255);
+  const l1 = Math.max(relativeLuminance(fg), relativeLuminance(bg));
+  const l2 = Math.min(relativeLuminance(fg), relativeLuminance(bg));
+  return (l1 + 0.05) / (l2 + 0.05);
+}
+
+function sizedContainer(height = 320, width = 760): HTMLDivElement {
+  const container = document.createElement("div");
+  container.style.cssText = `height: ${height}px; width: ${width}px; display: flex; flex-direction: column; overflow: hidden;`;
+  return container;
+}
+
+describe("CSS scroll-driven edge shadows", () => {
+  it("drives the sidebar scroll-edge shadow strictly from CSS scroll state without JS scroll listeners", async () => {
+    await page.viewport(1280, 800);
+    // Verify ScrollArea scrollEdgeShadow adds zero JS scroll listeners beyond Base UI's viewport.
+    let baselineScrollListeners = 0;
+    {
+      using baselineSpy = vi.spyOn(EventTarget.prototype, "addEventListener");
+      await using _baseline = await render(
+        <ScrollArea className="h-40 w-60">
+          <div style={{ height: 400 }}>Tall content</div>
+        </ScrollArea>,
+        { container: sizedContainer(160, 240), router: false /* isolated ScrollArea baseline */ },
+      );
+      baselineScrollListeners = baselineSpy.mock.calls.filter(([type]) => type === "scroll").length;
+    }
+    {
+      using edgeSpy = vi.spyOn(EventTarget.prototype, "addEventListener");
+      await using _plainEdge = await render(
+        <ScrollArea scrollEdgeShadow className="h-40 w-60">
+          <div style={{ height: 400 }}>Tall content</div>
+        </ScrollArea>,
+        { container: sizedContainer(160, 240), router: false /* isolated ScrollArea check */ },
+      );
+      const scrollEdgeListeners = edgeSpy.mock.calls.filter(([type]) => type === "scroll").length;
+      expect(scrollEdgeListeners).toBe(baselineScrollListeners);
+    }
+
+    const sidebarTree = (rowCount: number) => (
+      <SidebarProvider defaultOpen className="min-h-0 h-full">
+        <Sidebar collapsible="none" className="h-full">
+          <SidebarContent>
+            <SidebarGroup>
+              {Array.from({ length: rowCount }, (_, index) => (
+                <div key={index} className="h-9 shrink-0 px-2 text-sm">
+                  Thread {index}
+                </div>
+              ))}
+            </SidebarGroup>
+          </SidebarContent>
+        </Sidebar>
+      </SidebarProvider>
+    );
+
+    await using screen = await render(sidebarTree(2), {
+      container: sizedContainer(260, 300),
+      router: false /* isolated sidebar harness */,
+    });
+
+    const shadow = screen.container.querySelector<HTMLElement>('[data-scroll-edge-shadow="top"]');
+    expect(shadow).not.toBeNull();
+    const viewport = screen.container.querySelector<HTMLElement>(
+      '[data-slot="scroll-area-viewport"]',
+    )!;
+
+    // Non-scrollable content keeps opacity strictly 0.
+    expect(viewport.scrollHeight).toBeLessThanOrEqual(viewport.clientHeight);
+    expect(getComputedStyle(shadow!).opacity).toBe("0");
+
+    // Scrollable content at scrollTop === 0 keeps opacity strictly 0.
+    await screen.rerender(sidebarTree(24));
+    await vi.waitFor(() => {
+      expect(viewport.scrollHeight).toBeGreaterThan(viewport.clientHeight + 100);
+      expect(getComputedStyle(shadow!).opacity).toBe("0");
+    });
+
+    // Scrolling past the 24px ramp reveals the shadow via CSS scroll timeline.
+    viewport.scrollTop = 48;
+    await vi.waitFor(() => {
+      expect(Number(getComputedStyle(shadow!).opacity)).toBeGreaterThan(0.9);
+    });
+
+    // Forced-colors mode disables and hides the decorative scroll-edge shadow.
+    await using _forcedColors = await emulateForcedColors();
+    await vi.waitFor(() => {
+      expect(getComputedStyle(shadow!).display).toBe("none");
+    });
+  });
+
+  it("drives the diff pane scroll-edge shadow from CSS scroll state", async () => {
+    await page.viewport(1280, 800);
+    using shortContext = setupDiffPanel(buildUnifiedPatch(2));
+    await using shortScreen = await render(
+      <RegistryContext.Provider value={shortContext.registry}>
+        <DiffPanel
+          mode="embedded"
+          composerDraftTarget={shortContext.threadRef}
+          workspaceMutationId={null}
+          visible
+        />
+      </RegistryContext.Provider>,
+      { container: sizedContainer(360, 720) },
+    );
+
+    await vi.waitFor(() => {
+      const shadow = shortScreen.container.querySelector<HTMLElement>(
+        '[data-scroll-edge-shadow="top"]',
+      );
+      expect(shadow).not.toBeNull();
+      expect(getComputedStyle(shadow!).opacity).toBe("0");
+    });
+
+    using tallContext = setupDiffPanel(buildUnifiedPatch(80));
+    await using tallScreen = await render(
+      <RegistryContext.Provider value={tallContext.registry}>
+        <DiffPanel
+          mode="embedded"
+          composerDraftTarget={tallContext.threadRef}
+          workspaceMutationId={null}
+          visible
+        />
+      </RegistryContext.Provider>,
+      { container: sizedContainer(260, 720) },
+    );
+
+    const scroller = await vi.waitFor(() => {
+      const node = tallScreen.container.querySelector<HTMLElement>(".scroll-edge-shadow-target");
+      expect(node).not.toBeNull();
+      expect(node!.scrollHeight).toBeGreaterThan(node!.clientHeight + 80);
+      return node!;
+    });
+    const shadow = tallScreen.container.querySelector<HTMLElement>(
+      '[data-scroll-edge-shadow="top"]',
+    )!;
+    expect(getComputedStyle(shadow).opacity).toBe("0");
+
+    scroller.scrollTop = 48;
+    await vi.waitFor(() => {
+      expect(Number(getComputedStyle(shadow).opacity)).toBeGreaterThan(0.9);
+    });
+
+    scroller.scrollTop = 0;
+    await vi.waitFor(() => {
+      expect(getComputedStyle(shadow).opacity).toBe("0");
+    });
+  });
+});
+
+describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
+  it("shows the sticky prompt header when scrolled during a long turn, jumps back on click, keeps CLS 0, and meets WCAG AA in light and dark", async () => {
+    await page.viewport(1280, 800);
+    const props = makeTimelineProps();
+    const promptText = "Refactor timeline scroll shadows and add a one-line sticky prompt header";
+    const entries: Entry[] = [
+      makeMessageEntry("user-1", "user", promptText),
+      ...Array.from({ length: 18 }, (_, index) =>
+        makeMessageEntry(
+          `assistant-${index}`,
+          "assistant",
+          `Step ${index + 1}: inspecting layout metrics and verifying scroll range behavior across surfaces.\n\nAdditional details for block ${index + 1} so the timeline overflows comfortably.`,
+        ),
+      ),
+    ];
+
+    let idleScrollListeners = 0;
+    {
+      using addListenerSpy = vi.spyOn(EventTarget.prototype, "addEventListener");
+      await using _idleProbe = await render(
+        <MessagesTimeline {...props} isWorking={false} timelineEntries={entries} />,
+        { container: sizedContainer(300, 760) },
+      );
+      idleScrollListeners = addListenerSpy.mock.calls.filter(([type]) => type === "scroll").length;
+    }
+
+    const workingProps = makeTimelineProps();
+    const renderWorking = (isWorking: boolean, resolvedTheme: "light" | "dark" = "light") => (
+      <MessagesTimeline
+        {...workingProps}
+        isWorking={isWorking}
+        resolvedTheme={resolvedTheme}
+        topFadeEnabled
+        timelineEntries={entries}
+      />
+    );
+
+    using mountSpy = vi.spyOn(EventTarget.prototype, "addEventListener");
+    await using screen = await render(renderWorking(true, "light"), {
+      container: sizedContainer(300, 760),
+    });
+    const workingScrollListeners = mountSpy.mock.calls.filter(([type]) => type === "scroll").length;
+    mountSpy.mockRestore();
+    // Working mode + scroll-edge shadow + sticky prompt add zero extra JS scroll listeners.
+    expect(workingScrollListeners).toBe(idleScrollListeners);
+
+    const scroller = await vi.waitFor(() => {
+      const node = workingProps.listRef.current?.getScrollableNode() as HTMLElement | undefined;
+      expect(node).toBeDefined();
+      expect(node!.scrollHeight).toBeGreaterThan(node!.clientHeight + 200);
+      expect(node!.scrollTop).toBeGreaterThan(100);
+      return node!;
+    });
+    const shadow = screen.container.querySelector<HTMLElement>('[data-scroll-edge-shadow="top"]');
+    expect(shadow).not.toBeNull();
+
+    // Scroll to scrollTop 0 so LegendList measures top rows; verify shadow opacity is 0 and sticky prompt is hidden.
+    await act(() => {
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await vi.waitFor(() => {
+      expect(scroller.scrollTop).toBe(0);
+      expect(getComputedStyle(shadow!).opacity).toBe("0");
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+    });
+
+    using clsObserver = observeCumulativeLayoutShift();
+
+    // Scroll deep into the working turn: both scroll-edge shadow and sticky prompt appear.
+    await act(() => {
+      scroller.scrollTop = 520;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+
+    const stickyButton = await vi.waitFor(() => {
+      expect(Number(getComputedStyle(shadow!).opacity)).toBeGreaterThan(0.9);
+      const button = screen.container.querySelector<HTMLButtonElement>(
+        "[data-sticky-current-prompt] button",
+      );
+      expect(button).not.toBeNull();
+      return button!;
+    });
+
+    expect(stickyButton.textContent).toContain(promptText);
+    const fixedHeight = stickyButton.getBoundingClientRect().height;
+    expect(Math.round(fixedHeight)).toBe(36);
+
+    // WCAG 2.2 AA contrast (>= 4.5:1) in light appearance.
+    const textSpan = stickyButton.querySelector<HTMLElement>("[data-sticky-current-prompt-text]")!;
+    const labelSpan = stickyButton.querySelector<HTMLElement>(
+      "[data-sticky-current-prompt-label]",
+    )!;
+    const lightBg = getComputedStyle(stickyButton).backgroundColor;
+    expect(contrastRatio(getComputedStyle(textSpan).color, lightBg)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(getComputedStyle(labelSpan).color, lightBg)).toBeGreaterThanOrEqual(4.5);
+
+    // WCAG 2.2 AA contrast (>= 4.5:1) in dark appearance, and height never shifts.
+    {
+      using _dark = setDarkAppearance(true);
+      await screen.rerender(renderWorking(true, "dark"));
+      const darkButton = screen.container.querySelector<HTMLButtonElement>(
+        "[data-sticky-current-prompt] button",
+      )!;
+      expect(Math.round(darkButton.getBoundingClientRect().height)).toBe(36);
+      const darkBg = getComputedStyle(darkButton).backgroundColor;
+      const darkText = darkButton.querySelector<HTMLElement>("[data-sticky-current-prompt-text]")!;
+      const darkLabel = darkButton.querySelector<HTMLElement>(
+        "[data-sticky-current-prompt-label]",
+      )!;
+      expect(contrastRatio(getComputedStyle(darkText).color, darkBg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(getComputedStyle(darkLabel).color, darkBg)).toBeGreaterThanOrEqual(4.5);
+    }
+    await screen.rerender(renderWorking(true, "light"));
+
+    // Clicking the sticky header jumps back to the prompt row and hides the header once visible.
+    const activeButton = screen.container.querySelector<HTMLButtonElement>(
+      "[data-sticky-current-prompt] button",
+    )!;
+    await userEvent.click(activeButton);
+    await vi.waitFor(() => {
+      expect(scroller.scrollTop).toBeLessThan(120);
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+    });
+
+    // Scroll back down while working, then finish the turn (isWorking=false): header hides cleanly.
+    await act(() => {
+      scroller.scrollTop = 520;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
+    });
+
+    await screen.rerender(renderWorking(false, "light"));
+    expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+
+    // Cumulative Layout Shift across scroll and sticky header show/hide transitions is strictly 0.
+    expect(clsObserver.takeScore()).toBe(0);
+
+    // Forced-colors mode hides the timeline scroll-edge shadow and keeps the sticky prompt bordered and legible.
+    await screen.rerender(renderWorking(true, "light"));
+    const restoredStickyButton = await vi.waitFor(() => {
+      const button = screen.container.querySelector<HTMLButtonElement>(
+        "[data-sticky-current-prompt] button",
+      );
+      expect(button).not.toBeNull();
+      return button!;
+    });
+    {
+      await using _forcedColors = await emulateForcedColors();
+      await vi.waitFor(() => {
+        expect(getComputedStyle(shadow!).display).toBe("none");
+        expect(getComputedStyle(restoredStickyButton).borderTopStyle).toBe("solid");
+        expect(getComputedStyle(restoredStickyButton).boxShadow).toBe("none");
+      });
+      const forcedBg = getComputedStyle(restoredStickyButton).backgroundColor;
+      const forcedText = restoredStickyButton.querySelector<HTMLElement>(
+        "[data-sticky-current-prompt-text]",
+      )!;
+      expect(contrastRatio(getComputedStyle(forcedText).color, forcedBg)).toBeGreaterThanOrEqual(
+        4.5,
+      );
+    }
+  });
+});

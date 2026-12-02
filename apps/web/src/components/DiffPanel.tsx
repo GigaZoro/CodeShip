@@ -89,6 +89,7 @@ import { FileExplorerPane } from "./files/FileExplorerPane";
 import { diffFileTreeEntries } from "./diffs/diffFileTree.logic";
 import { getDiffHeaderClickAction } from "./diffs/diffHeaderClick";
 import { Button, InlineButton } from "./ui/button";
+import { ScrollEdgeShadow } from "./ui/scroll-area";
 import { ToggleGroup, Toggle } from "./ui/toggle-group";
 import { Switch } from "./ui/switch";
 import {
@@ -1687,23 +1688,26 @@ export default function DiffPanel({
               </div>
             )}
             {!renderablePatch && toolCallPreview && toolCallPreview.content.length > 0 ? (
-              <div className="min-h-0 flex-1 space-y-3 overflow-auto p-3 text-xs">
-                <p className="text-muted-foreground">
-                  {t("The provider recorded file content without a diff.")}
-                </p>
-                {toolCallPreview.content.map(({ label, text }) => (
-                  <div key={label} className="space-y-1">
-                    <p className="text-muted-foreground">{label}</p>
-                    <pre
-                      className={cn(
-                        "overflow-auto font-mono text-2xs",
-                        wordWrap && "whitespace-pre-wrap wrap-break-word",
-                      )}
-                    >
-                      {text === "" ? t("Empty content.") : text}
-                    </pre>
-                  </div>
-                ))}
+              <div className="scroll-edge-shadow-scope relative flex min-h-0 flex-1 flex-col overflow-hidden">
+                <ScrollEdgeShadow />
+                <div className="scroll-edge-shadow-target min-h-0 flex-1 space-y-3 overflow-auto p-3 text-xs">
+                  <p className="text-muted-foreground">
+                    {t("The provider recorded file content without a diff.")}
+                  </p>
+                  {toolCallPreview.content.map(({ label, text }) => (
+                    <div key={label} className="space-y-1">
+                      <p className="text-muted-foreground">{label}</p>
+                      <pre
+                        className={cn(
+                          "overflow-auto font-mono text-2xs",
+                          wordWrap && "whitespace-pre-wrap wrap-break-word",
+                        )}
+                      >
+                        {text === "" ? t("Empty content.") : text}
+                      </pre>
+                    </div>
+                  ))}
+                </div>
               </div>
             ) : !renderablePatch && !lazySource ? (
               isLoadingSelectedPatch ? (
@@ -1739,7 +1743,7 @@ export default function DiffPanel({
             ) : lazySource || renderablePatch?.kind === "files" ? (
               <div className="flex min-h-0 flex-1 overflow-hidden">
                 <div
-                  className="min-h-0 min-w-0 flex-1"
+                  className="scroll-edge-shadow-scope relative min-h-0 min-w-0 flex-1"
                   onClickCapture={(event) => {
                     const action = getDiffHeaderClickAction(event.nativeEvent);
                     if (action?.type === "open") openDiffFile(action.filePath);
@@ -1772,6 +1776,7 @@ export default function DiffPanel({
                     );
                   }}
                 >
+                  <ScrollEdgeShadow />
                   <DiffFileViewedContext value={fileViewedState}>
                     <AnnotatableCodeView
                       key={collapseScopeKey ?? reviewSectionId}
@@ -1780,7 +1785,7 @@ export default function DiffPanel({
                       viewerRef={attachCodeView}
                       onScroll={codeViewScroll.onScroll}
                       codeViewKey={codeViewMountKey}
-                      className="@container h-full min-h-0 overflow-auto"
+                      className="scroll-edge-shadow-target @container h-full min-h-0 overflow-auto"
                       files={codeViewFiles}
                       pendingFiles={pendingFiles}
                       renderCodeViewFooter={renderLoadingBoundary}
@@ -1868,21 +1873,24 @@ export default function DiffPanel({
                 ) : null}
               </div>
             ) : (
-              <div className="min-h-0 flex-1 overflow-auto p-2">
-                <div className="space-y-2">
-                  <p className="text-2xs text-muted-foreground/75">
-                    {renderablePatch?.kind === "raw" ? renderablePatch.reason : null}
-                  </p>
-                  <pre
-                    className={cn(
-                      "max-h-[72vh] rounded-md border border-border/70 bg-background/70 p-3 font-mono text-2xs leading-relaxed text-muted-foreground/90",
-                      wordWrap
-                        ? "overflow-auto whitespace-pre-wrap wrap-break-word"
-                        : "overflow-auto",
-                    )}
-                  >
-                    {renderablePatch?.kind === "raw" ? renderablePatch.text : null}
-                  </pre>
+              <div className="scroll-edge-shadow-scope relative flex min-h-0 flex-1 flex-col overflow-hidden">
+                <ScrollEdgeShadow />
+                <div className="scroll-edge-shadow-target min-h-0 flex-1 overflow-auto p-2">
+                  <div className="space-y-2">
+                    <p className="text-2xs text-muted-foreground/75">
+                      {renderablePatch?.kind === "raw" ? renderablePatch.reason : null}
+                    </p>
+                    <pre
+                      className={cn(
+                        "max-h-[72vh] rounded-md border border-border/70 bg-background/70 p-3 font-mono text-2xs leading-relaxed text-muted-foreground/90",
+                        wordWrap
+                          ? "overflow-auto whitespace-pre-wrap wrap-break-word"
+                          : "overflow-auto",
+                      )}
+                    >
+                      {renderablePatch?.kind === "raw" ? renderablePatch.text : null}
+                    </pre>
+                  </div>
                 </div>
               </div>
             )}

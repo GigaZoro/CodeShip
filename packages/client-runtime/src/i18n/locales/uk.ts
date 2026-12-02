@@ -6400,6 +6400,7 @@ const catalog: MessageCatalog = {
   "Current checkout": "Поточна копія",
   "Current CPU": "Поточне навантаження CPU",
   "Current match": "Поточний збіг",
+  "Current prompt": "Поточний запит",
   "Current thread": "Поточний чат",
   "Current version of the application.": "Поточна версія застосунку.",
   "Current worktree": "Поточний worktree",
@@ -9277,6 +9278,7 @@ const catalog: MessageCatalog = {
   "Join a network it is on, such as its Tailscale network, and try again. You can keep reading here.":
     "Приєднайтеся до тієї самої мережі, наприклад до мережі Tailscale, і повторіть спробу. Поки що ви можете продовжувати читати тут.",
   "Join a shared thread": "Приєднатися до спільного чату",
+  "Jump to current prompt: {prompt}": "Перейти до поточного запиту: {prompt}",
   "Jump to latest": "Перейти до останнього",
   "Jump to message: {text}": "Перейти до повідомлення: {text}",
   "Jump to next prompt": "Перейти до наступного запиту",

@@ -57,6 +57,7 @@ import {
   useEffectEvent,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
   type SyntheticEvent,
 } from "react";
@@ -115,6 +116,13 @@ import { deriveRetryTarget, type RetryTarget } from "./timelineRetry";
 import { type ThreadFindMatch } from "./threadFind";
 import { useThreadFindNavigation } from "./useThreadFindNavigation";
 import { TooltipScrollDismissArea } from "../ui/tooltip";
+import { ScrollEdgeShadow } from "../ui/scroll-area";
+import {
+  createStickyPromptVisibilityStore,
+  deriveStickyCurrentPromptCandidate,
+  isStickyCurrentPromptScrolledOut,
+  type StickyPromptVisibilityStore,
+} from "./stickyCurrentPrompt";
 import { WorktreeSetupCard } from "./WorktreeSetupCard";
 import { useOpenPrLink } from "~/lib/openPullRequestLink";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
@@ -855,6 +863,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const minimapItems = deriveTimelineMinimapItems(rows, starredIds);
   const minimapPrompts = minimapItems.filter((item) => item.role === "user");
   const minimapPromptRowIndices = minimapPrompts.map((item) => item.rowIndex);
+  const stickyPromptCandidate = deriveStickyCurrentPromptCandidate({
+    isWorking,
+    promptItems: minimapPrompts,
+  });
+  const [stickyPromptVisibilityStore] = useState(createStickyPromptVisibilityStore);
+  const currentStickyPromptKey =
+    stickyPromptCandidate === null ? null : `${listIdentityKey}\0${stickyPromptCandidate.id}`;
   const minimapUnseenPercent =
     firstUnseenRowId === null
       ? null
@@ -1018,10 +1033,41 @@ const ConversationTimeline = memo(function ConversationTimeline({
       : state.scroll;
   };
 
+  const refreshStickyPromptVisibility = useStableCallback(
+    (state: ReturnType<LegendListRef["getState"]> | undefined, visibleStart?: number | null) => {
+      if (
+        restoringThreadPosition ||
+        !state ||
+        state.data !== rows ||
+        currentStickyPromptKey === null
+      ) {
+        stickyPromptVisibilityStore.setScrolledOutKey(null);
+        return;
+      }
+      const start =
+        visibleStart !== undefined
+          ? visibleStart
+          : resolveTimelineMinimapVisibleRange({
+              ...state,
+              scroll: readRowSpaceScroll(state),
+            }).start;
+      const nextScrolledOutKey = isStickyCurrentPromptScrolledOut({
+        isWorking,
+        promptRowIndex: stickyPromptCandidate?.rowIndex ?? null,
+        visibleStart: start,
+        scrollTop: listRef.current?.getScrollableNode()?.scrollTop ?? state.scroll,
+      })
+        ? currentStickyPromptKey
+        : null;
+      stickyPromptVisibilityStore.setScrolledOutKey(nextScrolledOutKey);
+    },
+  );
+
   const refreshMinimap = useStableCallback(() => {
     const state = listRef.current?.getState?.();
     if (restoringThreadPosition || state?.data !== rows) return;
     if (!state || minimapItems.length === 0) {
+      stickyPromptVisibilityStore.setScrolledOutKey(null);
       return;
     }
 
@@ -1062,6 +1108,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
         viewport !== undefined &&
         viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 1,
     });
+    refreshStickyPromptVisibility(state, visibleRange.start);
   });
 
   const minimapRefreshFrameRef = useRef<number | null>(null);
@@ -1085,6 +1132,17 @@ const ConversationTimeline = memo(function ConversationTimeline({
   }, [restoringThreadPosition, scheduleMinimapRefresh]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- highlights newly starred markers even when the list has not scrolled or resized
   useEffect(scheduleMinimapRefresh, [scheduleMinimapRefresh, starredIds]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears or measures sticky current-prompt visibility in its leaf store when the active prompt key changes without a scroll
+  useEffect(() => {
+    if (currentStickyPromptKey === null) {
+      stickyPromptVisibilityStore.setScrolledOutKey(null);
+      return;
+    }
+    const frameId = requestAnimationFrame(() => {
+      refreshStickyPromptVisibility(listRef.current?.getState?.());
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [currentStickyPromptKey, listRef, refreshStickyPromptVisibility, stickyPromptVisibilityStore]);
 
   // The measurement the last remember wrote, so a follow release can rewrite
   // it without reading render state from a listener.
@@ -1445,12 +1503,19 @@ const ConversationTimeline = memo(function ConversationTimeline({
 
   const scrollToTimelineRow = (rowIndex: number) => {
     navigateTimeline();
-    return listRef.current?.scrollToIndex({
+    const result = listRef.current?.scrollToIndex({
       index: rowIndex,
-      animated: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+      animated:
+        !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
+        document.documentElement.dataset.motion !== "off",
       viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
     });
+    void result?.then(() => scheduleMinimapRefresh());
+    return result;
   };
+  const handleJumpToCurrentPrompt = useStableCallback((rowIndex: number) => {
+    void scrollToTimelineRow(rowIndex);
+  });
   const [starJump, setStarJump] = useState<{ threadKey: string; target: StarJumpTarget } | null>(
     null,
   );
@@ -1756,7 +1821,18 @@ const ConversationTimeline = memo(function ConversationTimeline({
             ref={attachTimelineViewportElement}
             className="relative h-full min-h-0"
             data-assistant-citation-viewport="true"
+            data-scroll-edge-scope="true"
           >
+            <ScrollEdgeShadow />
+            {currentStickyPromptKey !== null && stickyPromptCandidate !== null && !findActive ? (
+              <StickyCurrentPromptHeader
+                promptKey={currentStickyPromptKey}
+                promptRowIndex={stickyPromptCandidate.rowIndex}
+                promptText={stickyPromptCandidate.text}
+                visibilityStore={stickyPromptVisibilityStore}
+                onJumpToPrompt={handleJumpToCurrentPrompt}
+              />
+            ) : null}
             {onCiteAssistantText && citationThreadRef ? (
               <AssistantSelectionToolbar
                 viewport={timelineViewportElement}
@@ -1807,7 +1883,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
               tabIndex={-1}
               data-workspace-focus-default
               className={cn(
-                "messages-timeline-scroll scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
+                "messages-timeline-scroll scroll-edge-shadow-target scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
                 topFadeEnabled && "topbar-scroll-fade",
               )}
               ListHeaderComponent={listHeader}
@@ -1832,6 +1908,65 @@ const ConversationTimeline = memo(function ConversationTimeline({
         </TimelineRowActivityCtx>
       </MarkdownFindContext>
     </>
+  );
+});
+
+interface StickyCurrentPromptHeaderProps {
+  promptKey: string;
+  promptRowIndex: number;
+  promptText: string;
+  visibilityStore: StickyPromptVisibilityStore;
+  onJumpToPrompt: (rowIndex: number) => void;
+}
+
+const StickyCurrentPromptHeader = memo(function StickyCurrentPromptHeader({
+  promptKey,
+  promptRowIndex,
+  promptText,
+  visibilityStore,
+  onJumpToPrompt,
+}: StickyCurrentPromptHeaderProps) {
+  const scrolledOutKey = useSyncExternalStore(
+    visibilityStore.subscribe,
+    visibilityStore.getScrolledOutKey,
+  );
+  if (scrolledOutKey !== promptKey) {
+    return null;
+  }
+  return (
+    <div
+      className="chat-composer-lane pointer-events-none absolute inset-x-0 top-0 z-20 pt-2"
+      data-sticky-current-prompt="true"
+    >
+      <div className="chat-content-lane">
+        <button
+          type="button"
+          aria-label={t("Jump to current prompt: {prompt}", {
+            prompt: promptText,
+          })}
+          onClick={() => {
+            onJumpToPrompt(promptRowIndex);
+          }}
+          className="sticky-current-prompt-pill pointer-events-auto flex h-9 w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-3 text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <span
+            data-sticky-current-prompt-label="true"
+            className="shrink-0 font-medium text-muted-foreground"
+          >
+            {t("Current prompt")}
+          </span>
+          <span aria-hidden="true" className="shrink-0 text-muted-foreground">
+            ·
+          </span>
+          <span
+            data-sticky-current-prompt-text="true"
+            className="min-w-0 flex-1 truncate text-card-foreground"
+          >
+            {promptText}
+          </span>
+        </button>
+      </div>
+    </div>
   );
 });
 
