@@ -1004,6 +1004,7 @@ export type OrchestrationV2ThreadLaunchWorkspaceStrategy =
  */
 export const OrchestrationV2RunMemoryAdmission = Schema.Struct({
   waitingSince: Schema.DateTimeUtc,
+  shortage: Schema.optional(Schema.String),
   admittedAt: Schema.optional(Schema.DateTimeUtc),
 });
 export type OrchestrationV2RunMemoryAdmission = typeof OrchestrationV2RunMemoryAdmission.Type;
@@ -3213,7 +3214,8 @@ export const OrchestrationV2RunJson = OrchestrationV2Run.mapFields((fields) => (
   completedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   workStartedAt: Schema.optional(Schema.DateTimeUtcFromString),
   memoryAdmission: Schema.optional(
-    OrchestrationV2RunMemoryAdmission.mapFields(() => ({
+    OrchestrationV2RunMemoryAdmission.mapFields((fields) => ({
+      ...fields,
       waitingSince: Schema.DateTimeUtcFromString,
       admittedAt: Schema.optional(Schema.DateTimeUtcFromString),
     })),

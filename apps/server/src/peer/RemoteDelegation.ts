@@ -178,7 +178,7 @@ export class RemoteDelegation extends Context.Service<
     readonly runStatus: (
       scope: ThreadScope,
       task: OrchestrationV2Subagent,
-    ) => Effect.Effect<OrchestratorMcpThreadRun["status"] | null>;
+    ) => Effect.Effect<Pick<OrchestratorMcpThreadRun, "status" | "waitingForMemory"> | null>;
     /**
      * Follows every open remote task until it ends, including after a
      * restart, and a finished one again when a Stop here owes it a stop there.
@@ -1709,7 +1709,7 @@ const make = Effect.gen(function* () {
         remote.environmentId,
         { threadId: remote.threadId, limit: 1, runLimit: 50 },
       );
-      return read.recentRuns?.find((run) => run.runId === remote.runId)?.status ?? null;
+      return read.recentRuns?.find((run) => run.runId === remote.runId) ?? null;
     },
     Effect.orElseSucceed(() => null),
   );

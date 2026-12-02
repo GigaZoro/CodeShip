@@ -131,6 +131,7 @@ import {
 import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
 import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullRequestWatch.ts";
 import { outputRequestProblem } from "./runOutput.ts";
+import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
@@ -2283,6 +2284,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
   const updateDrain = yield* UpdateDrain;
+  const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
   const isUpdateDraining = Effect.gen(function* () {
     const admitted = yield* UpdateDrainAdmission;
     return admitted === undefined ? yield* isDrainingRef(updateDrain) : !admitted;
@@ -4317,21 +4319,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               detail: detachReason,
             },
           })),
-          needsWorkspacePreparation
-            ? {
-                // A restart can return this run to the queue after its previous start effect was cancelled.
-                id: `effect:${commandId}:workspace.prepare:${queuedRun.id}:${yield* idAllocator.allocate.event()}`,
-                commandId,
-                threadId,
-                request: { type: "workspace.prepare" as const, runId: queuedRun.id },
-              }
-            : {
-                // A restart can return this run to the queue after its previous start effect was cancelled.
-                id: `effect:${commandId}:provider-turn.start:${queuedRun.id}:${yield* idAllocator.allocate.event()}`,
-                commandId,
-                threadId,
-                request: { type: "provider-turn.start" as const, runId: queuedRun.id },
-              },
+          ...(orchestrationV2RunAwaitsMemory(startingRun)
+            ? []
+            : [
+                needsWorkspacePreparation
+                  ? {
+                      // A restart can return this run to the queue after its previous start effect was cancelled.
+                      id: `effect:${commandId}:workspace.prepare:${queuedRun.id}:${yield* idAllocator.allocate.event()}`,
+                      commandId,
+                      threadId,
+                      request: { type: "workspace.prepare" as const, runId: queuedRun.id },
+                    }
+                  : {
+                      // A restart can return this run to the queue after its previous start effect was cancelled.
+                      id: `effect:${commandId}:provider-turn.start:${queuedRun.id}:${yield* idAllocator.allocate.event()}`,
+                      commandId,
+                      threadId,
+                      request: { type: "provider-turn.start" as const, runId: queuedRun.id },
+                    },
+              ]),
         ],
       );
     },
@@ -9941,6 +9947,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       startsOrQueuesRun &&
       pendingMergeBackTransfers.length === 0;
     const shouldQueue = (queueBehindRun !== undefined && startsOrQueuesRun) || queueForUpdateDrain;
+    const shortage =
+      startsOrQueuesRun &&
+      projection.runs.length === 0 &&
+      projection.thread.createdBy === "agent" &&
+      command.createdBy === "agent" &&
+      command.creationSource === "mcp"
+        ? yield* memoryAdmission.shortage
+        : null;
+    const memoryWait = (at: DateTime.Utc) =>
+      shortage === null
+        ? {}
+        : {
+            memoryAdmission: {
+              waitingSince: at,
+              shortage: MemoryAdmission.describeMemoryShortage(shortage),
+            },
+          };
     // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
     // restart command that stops the active run goes first, so nothing queued applies before it.
     // Buffered provider wakes drain output their own provider already produced.
@@ -10180,6 +10203,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
         ...readOnlyGuestRun,
+        ...memoryWait(now),
         ...output,
       };
       const attempt: OrchestrationV2RunAttempt = {
@@ -10634,6 +10658,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(dispatchMode.type === "defer_start"
           ? {}
           : memoryAdmissionAfter(projection.runs, automaticSourceRunId, now)),
+        ...memoryWait(now),
         ...output,
       };
       const attempt: OrchestrationV2RunAttempt = {
@@ -15691,7 +15716,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const admitted: OrchestrationV2Run = {
       ...run,
-      memoryAdmission: { waitingSince: run.memoryAdmission?.waitingSince ?? now, admittedAt: now },
+      memoryAdmission: {
+        ...run.memoryAdmission,
+        waitingSince: run.memoryAdmission?.waitingSince ?? now,
+        admittedAt: now,
+      },
     };
     yield* emit(
       events,
@@ -20999,6 +21028,7 @@ export const layer: Layer.Layer<
   | EffectOutbox.EffectOutboxV2
   | EventSinkV2
   | IdAllocator.IdAllocatorV2
+  | MemoryAdmission.MemoryAdmission
   | ProjectStore.ProjectStoreV2
   | ProviderAdapterRegistryV2
   | ProviderSessionManagerV2

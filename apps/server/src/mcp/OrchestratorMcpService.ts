@@ -33,6 +33,7 @@ import {
 import {
   mcpAutoRouteEvidence,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+  mcpRunMemoryWait,
   type OrchestratorMcpAskUserInput,
   type OrchestratorMcpAskUserResult,
   type OrchestratorMcpCapabilitiesInput,
@@ -1057,43 +1058,6 @@ export const requireAccountWithRoom = Effect.fn("OrchestratorMcpService.requireA
   },
 );
 
-/**
- * Refuses a delegated child before anything is created while this machine's memory reads short:
- * an automated start then can push the machine into a kernel panic. A chat the user starts is
- * never held back.
- */
-export const requireMemoryForDelegation = Effect.fn(
-  "OrchestratorMcpService.requireMemoryForDelegation",
-)(function* (
-  admission: MemoryAdmission.MemoryAdmission["Service"],
-  peers?: PeerLinks.PeerLinks["Service"],
-) {
-  const shortage = yield* admission.shortage;
-  if (shortage === null) return;
-  // Heavy work left inline stays on the machine that is out of memory, so name a linked one with room.
-  const linked =
-    peers === undefined
-      ? []
-      : yield* peers.list.pipe(
-          Effect.map((links) =>
-            links.filter((link) => link.status === "reachable" && link.access === "full-access"),
-          ),
-          Effect.orElseSucceed(() => []),
-        );
-  const advice =
-    linked.length > 0
-      ? `Delegate it to a linked machine instead (${linked
-          .map((link) => `${link.label}, environmentId ${link.environmentId}`)
-          .join(
-            "; ",
-          )}): pass target.environmentId, no isolation, on a pushed branch. Another delegation here is refused the same way until memory frees up.`
-      : "Do the work inline in this thread instead; another delegation is refused the same way until memory frees up.";
-  return yield* failure(
-    "memory_short",
-    `Memory is short on the machine that would run the task: ${MemoryAdmission.describeMemoryShortage(shortage)}. The task was not started. ${advice}`,
-  );
-});
-
 /** The selection as its model runs it, with its options checked as requireOfferedOptions does. */
 const requireModelSelection = Effect.fn("OrchestratorMcpService.requireModelSelection")(function* (
   provider: ServerProvider,
@@ -1840,6 +1804,7 @@ function threadRun(
     runId: run.id,
     ordinal: run.ordinal,
     status: run.status,
+    ...mcpRunMemoryWait(run),
     providerInstanceId: run.modelSelection.instanceId,
     model: run.modelSelection.model,
     executedModel: runExecutedModel(projection, run),
@@ -3120,7 +3085,9 @@ const make = Effect.gen(function* () {
       ).text;
     const workState =
       task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
-    const runStatus = taskStatusForRun(taskResultRun ?? childRun);
+    const currentRun = taskResultRun ?? childRun;
+    const { waitingForMemory } = mcpRunMemoryWait(currentRun);
+    const runStatus = waitingForMemory === undefined ? taskStatusForRun(currentRun) : "queued";
     const status =
       task.result !== null
         ? taskStatusForRun(
@@ -3203,7 +3170,7 @@ const make = Effect.gen(function* () {
       executedModel: runExecutedModel(childControls, executionRun),
       options: modelSelection.options ?? [],
       ...(task.degradedReason === undefined ? {} : { degradedReason: task.degradedReason }),
-      summary: derivedResult,
+      summary: derivedResult ?? waitingForMemory ?? null,
       resultContextTransferId,
       latestTerminalRunId: terminalRun?.id ?? null,
       latestTerminalStatus:
@@ -3341,15 +3308,22 @@ const make = Effect.gen(function* () {
     task: OrchestrationV2Subagent,
     waitTimedOut: boolean,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
+    const remoteRun =
+      task.result === null && task.status !== "pending" && task.command === undefined
+        ? yield* remoteDelegation.runStatus(scope, task)
+        : null;
+    const waitingForMemory = remoteRun?.waitingForMemory;
     const status: OrchestratorMcpDelegateTaskResult["status"] =
       task.result === null
         ? task.status === "pending"
           ? "queued"
           : task.command !== undefined
             ? "running"
-            : (yield* remoteDelegation.runStatus(scope, task)) === "starting"
-              ? "starting"
-              : "running"
+            : waitingForMemory !== undefined
+              ? "queued"
+              : remoteRun?.status === "starting"
+                ? "starting"
+                : "running"
         : task.status === "completed" ||
             task.status === "failed" ||
             task.status === "cancelled" ||
@@ -3378,7 +3352,9 @@ const make = Effect.gen(function* () {
       model: task.model,
       executedModel: task.executedModel ?? null,
       ...(task.degradedReason === undefined ? {} : { degradedReason: task.degradedReason }),
-      summary: task.result ?? (status === "queued" ? (task.progress ?? null) : null),
+      summary:
+        task.result ?? waitingForMemory ?? (status === "queued" ? (task.progress ?? null) : null),
+      ...(waitingForMemory === undefined ? {} : { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT }),
       resultContextTransferId: null,
       latestTerminalRunId: null,
       latestTerminalStatus: terminal
@@ -5393,7 +5369,6 @@ const make = Effect.gen(function* () {
                 },
                 accountRouting,
               );
-              yield* requireMemoryForDelegation(memoryAdmission, peerLinks);
             }
             const runtimeMode =
               reviewAssignment === undefined
@@ -5554,7 +5529,8 @@ const make = Effect.gen(function* () {
             const prepareChildRun =
               childThreadId !== null &&
               childRunEvent?.event.type === "run.created" &&
-              childRunEvent.event.payload.workspacePreparation !== undefined
+              childRunEvent.event.payload.workspacePreparation !== undefined &&
+              childRunEvent.event.payload.memoryAdmission === undefined
                 ? threadLaunch.prepareRun({
                     commandId,
                     threadId: childThreadId,
@@ -6200,6 +6176,7 @@ const make = Effect.gen(function* () {
                   ),
                   runId: run?.id ?? null,
                   status: run?.status ?? "idle",
+                  ...mcpRunMemoryWait(run),
                   title: projection.thread.title,
                   createdBy: projection.thread.createdBy,
                   creationSource: projection.thread.creationSource,

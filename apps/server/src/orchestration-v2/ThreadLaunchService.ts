@@ -1872,7 +1872,7 @@ const make = Effect.gen(function* () {
                 .getThreadRecords(threadId, ["runs"], { runIds: [runId] })
                 .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
         const preparingRun = current?.runs.find((run) => run.id === runId);
-        // A run an automatic retry gave to the memory admission prepares once it is admitted.
+        // The memory queue schedules preparation for runs it admits.
         const shouldSchedule =
           runId === null
             ? Option.isNone(launchReceipt)

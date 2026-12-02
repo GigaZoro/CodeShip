@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import { GitCommandError } from "@t3tools/contracts/git";
+import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isLiveSubagentShell,
@@ -73,7 +74,10 @@ import * as Stream from "effect/Stream";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import { originalDemandId } from "../orchestration-v2/demandId.ts";
+import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
+import * as MemoryAdmissionQueue from "../orchestration-v2/MemoryAdmissionQueue.ts";
+import * as ProviderRuntimeRecoveryService from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { linkedQuotaProof } from "../orchestration-v2/AutoQuotaRouting.ts";
@@ -4240,80 +4244,198 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
-  const peer = (status: PeerLinkSummary["status"], access: PeerLinkSummary["access"]) =>
-    ({
-      environmentId: EnvironmentId.make("env-vps"),
-      label: "Zoro-VPS",
-      status,
-      access,
-    }) as PeerLinkSummary;
-
   it.effect.each([
-    {
-      name: "names a reachable full-access linked machine",
-      links: [peer("reachable", "full-access")],
-      includes: ["Zoro-VPS, environmentId env-vps", "target.environmentId"],
-      excludes: ["Do the work inline"],
-    },
-    {
-      name: "advises inline work when no linked machine can take it",
-      links: [peer("unreachable", "full-access"), peer("reachable", "read-only")],
-      includes: ["Do the work inline in this thread instead"],
-      excludes: ["env-vps"],
-    },
-  ])("refuses a delegated task while memory is short and $name", ({ links, includes, excludes }) =>
-    Effect.gen(function* () {
-      const layerDependencies = Layer.mergeAll(
-        NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
-          hasReceipt: () => Effect.succeed(false),
-          getThreadRecords: () => Effect.succeed(parentProjection([])),
-        }),
-        ServerSettings.layerTest(),
-        providerRegistryLayer([
-          providerSnapshot({
+    { isolation: "shared", mode: "async", cancel: false },
+    { isolation: "worktree", mode: "wait", cancel: false },
+    { isolation: "worktree", mode: "async", cancel: true },
+  ] as const)(
+    "queues a $isolation $mode delegation while memory is short (cancel: $cancel)",
+    ({ isolation, mode, cancel }) =>
+      Effect.gen(function* () {
+        const shortage: MemoryShortage = {
+          kind: "available",
+          totalBytes: 8 * 1024 ** 3,
+          availableBytes: 1024 ** 3,
+          reserveBytes: 2 * 1024 ** 3,
+        };
+        const memory = yield* Ref.make<MemoryShortage | null>(shortage);
+        const layerMemory = Layer.succeed(MemoryAdmission.MemoryAdmission, {
+          shortage: Ref.get(memory),
+          shortageOn: () => Ref.get(memory),
+        });
+        const driver = ProviderDriverKind.make("codex");
+        const model = "gpt-5.4";
+        const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
+          {
             instanceId: codexInstanceId,
-            driver: ProviderDriverKind.make("codex"),
-            model: "gpt-5.4",
-          }),
-        ]),
-        adapterRegistryLayer([codexInstanceId]),
-        Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
-        Layer.mock(SecretRequests.SecretRequests)({}),
-        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-        Layer.mock(CommandRunner.CommandRunner)({}),
-        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-      );
-      const shortage = {
-        kind: "available",
-        totalBytes: 8 * 1024 ** 3,
-        availableBytes: 1024 ** 3,
-        reserveBytes: 2 * 1024 ** 3,
-      } as const;
-
-      yield* Effect.gen(function* () {
-        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-        // Nothing that creates a thread is mocked, so a start past the check would die.
-        const refused = yield* service
-          .delegateTask(scope, {
-            task: "Summarize the diff.",
-            target: { providerInstanceId: codexInstanceId },
-            mode: "async",
-            clientRequestId: "delegate-memory-1",
-          })
-          .pipe(Effect.flip);
-        assert.equal(refused.code, "memory_short");
-        assert.include(refused.message, "1 GiB of 8 GiB is available, under the 2 GiB reserve");
-        for (const text of includes) assert.include(refused.message, text);
-        for (const text of excludes) assert.notInclude(refused.message, text);
-      }).pipe(
-        Effect.provide(
-          layerOrchestratorServiceWithGit({}, MemoryAdmission.layerTest(shortage), links).pipe(
-            Layer.provide(layerDependencies),
+            driver,
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: () => Effect.die("The effect worker is off."),
+          },
+        ]);
+        const layerDatabase = SqlitePersistence.layerMemory;
+        const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
+          { name: "mcp-delegate-memory" },
+          layerRegistry,
+          {
+            databaseLayer: layerDatabase,
+            runEffectWorker: false,
+            memoryAdmissionLayer: layerMemory,
+          },
+        );
+        const layerSettings = ServerSettings.layerTest({
+          providerInstances: { [codexInstanceId]: { driver: "codex", enabled: true } },
+        });
+        const layerThreads = ThreadManagementService.layer.pipe(
+          Layer.provideMerge(layerOrchestrator),
+          Layer.provide(
+            LegacyV1ThreadImporter.layer.pipe(
+              Layer.provide(layerOrchestrator),
+              Layer.provide(layerDatabase),
+            ),
           ),
-        ),
-      );
-    }),
+          Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+          Layer.provideMerge(layerSettings),
+        );
+        const layerTest = OrchestratorMcpService.layer.pipe(
+          Layer.provideMerge(layerThreads),
+          Layer.provideMerge(layerMemory),
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              layerRegistry,
+              providerRegistryLayer([
+                providerSnapshot({ instanceId: codexInstanceId, driver, model }),
+              ]),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+                isNonGitProject: () => Effect.succeed(true),
+                prepareRun: () => Effect.die("Workspace preparation must wait for admission."),
+              }),
+              Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+              Layer.mock(PeerLinks.PeerLinks)({ list: Effect.succeed([]) }),
+              Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+              Layer.mock(CommandRunner.CommandRunner)({}),
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("parent:create"),
+            threadId: parentThreadId,
+            projectId,
+            title: "MCP parent",
+            modelSelection: { instanceId: codexInstanceId, model },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("parent:start"),
+            threadId: parentThreadId,
+            messageId: MessageId.make("parent:message"),
+            text: "Review the change.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          assert.deepEqual((yield* projections.getMemoryAdmissionQueue()).waiting, []);
+          const input = {
+            task: "Review the change.",
+            isolation,
+            mode,
+            timeoutMs: 1,
+            scopeKey: "memory-review",
+            clientRequestId: "delegate-memory",
+          };
+          const response = service.delegateTask(scope, input);
+          const accepted = yield* mode === "wait" ? TestClock.withLive(response) : response;
+          assert.equal(accepted.status, "queued");
+          assert.include(accepted.summary ?? "", "waiting for memory");
+          assert.include(
+            accepted.summary ?? "",
+            "1 GiB of 8 GiB is available, under the 2 GiB reserve",
+          );
+          assert.equal(accepted.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
+          assert.equal(accepted.waitTimedOut, mode === "wait");
+          const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+          assert.equal(
+            parent.subagents.find((task) => task.id === accepted.taskId)?.completionWake,
+            "always",
+          );
+          const replay = yield* service.delegateTask(scope, { ...input, mode: "async" });
+          const sameScope = yield* service.delegateTask(scope, {
+            ...input,
+            mode: "async",
+            clientRequestId: "delegate-same-scope",
+          });
+          assert.equal(replay.taskId, accepted.taskId);
+          assert.equal(sameScope.taskId, accepted.taskId);
+          const current = yield* service.taskStatus(scope, accepted.taskId);
+          assert.equal(current.status, "queued");
+          assert.equal(current.summary, accepted.summary);
+          const queuedIds = () =>
+            projections
+              .getMemoryAdmissionQueue()
+              .pipe(Effect.map(({ waiting }) => waiting.map((run) => run.id)));
+          assert.deepEqual(yield* queuedIds(), [accepted.childRunId]);
+          const queue = yield* MemoryAdmissionQueue.make;
+          yield* queue.queueChanged;
+          assert.deepEqual(yield* queuedIds(), [accepted.childRunId]);
+          const childThread = accepted.childThreadId!;
+          const startEffects = outbox.listUnsettled({
+            threadIds: [childThread],
+            effectTypes: ["provider-turn.start", "workspace.prepare"],
+          });
+          assert.deepEqual(yield* startEffects, []);
+          if (cancel) {
+            const cancelled = yield* service.cancelTask(scope, {
+              taskId: accepted.taskId,
+              clientRequestId: "cancel-memory",
+            });
+            assert.equal(cancelled.status, "cancel_requested");
+            assert.deepEqual(yield* queuedIds(), []);
+          } else {
+            const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+            yield* recovery.recover;
+            assert.deepEqual(yield* queuedIds(), [accepted.childRunId]);
+          }
+
+          yield* Ref.set(memory, null);
+          yield* TestClock.adjust(MemoryAdmission.SHORTAGE_RECHECK_MS);
+          yield* queue.sweep;
+          assert.deepEqual(yield* queuedIds(), []);
+          if (cancel) {
+            assert.deepEqual(yield* startEffects, []);
+            assert.equal((yield* service.taskStatus(scope, accepted.taskId)).status, "interrupted");
+          } else {
+            const effects = yield* startEffects;
+            assert.lengthOf(effects, 1);
+            assert.include(
+              effects[0]!,
+              isolation === "worktree" ? ":workspace.prepare:" : ":provider-turn.start:",
+            );
+            assert.equal(
+              (yield* service.taskStatus(scope, accepted.taskId)).status,
+              isolation === "worktree" ? "running" : "starting",
+            );
+          }
+        }).pipe(Effect.provide(layerTest));
+      }),
   );
 
   it.effect.each([
@@ -12513,7 +12635,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               }),
               Layer.mock(SecretRequests.SecretRequests)({}),
               Layer.mock(RemoteDelegation.RemoteDelegation)({
-                runStatus: () => Effect.succeed("running" as const),
+                runStatus: () => Effect.succeed({ status: "running" as const }),
                 delegate: (_scope, _parent, delegateInput) =>
                   Effect.gen(function* () {
                     yield* Ref.update(remoteDelegations, (items) => [
@@ -12703,7 +12825,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           }),
           Layer.mock(SecretRequests.SecretRequests)({}),
           Layer.mock(RemoteDelegation.RemoteDelegation)({
-            runStatus: () => Effect.succeed("running" as const),
+            runStatus: () => Effect.succeed({ status: "running" as const }),
           }),
           Layer.mock(CommandRunner.CommandRunner)({}),
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
@@ -12845,7 +12967,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               }),
               Layer.mock(SecretRequests.SecretRequests)({}),
               Layer.mock(RemoteDelegation.RemoteDelegation)({
-                runStatus: () => Effect.succeed("running" as const),
+                runStatus: () => Effect.succeed({ status: "running" as const }),
               }),
               Layer.mock(CommandRunner.CommandRunner)({}),
               Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
@@ -12973,7 +13095,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           }),
           Layer.mock(SecretRequests.SecretRequests)({}),
           Layer.mock(RemoteDelegation.RemoteDelegation)({
-            runStatus: () => Effect.succeed("running" as const),
+            runStatus: () => Effect.succeed({ status: "running" as const }),
           }),
           Layer.mock(CommandRunner.CommandRunner)({}),
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({

@@ -127,7 +127,7 @@ const DelegateTaskTool = Tool.make("delegate_task", {
 
 const TaskStatusTool = Tool.make("task_status", {
   description:
-    "Read one delegated task you started. Do not call it on a running task before its completion wakes you. `workState`: working, waiting_for_children, result_available. `summary`: final result. Reading it marks it delivered.",
+    "Read a delegated task you started after its completion wakes you. `workState`: working, waiting_for_children, result_available. `summary`: why it is queued, or its final result. Reading a final result marks it delivered.",
   parameters: OrchestratorMcpTaskStatusInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,

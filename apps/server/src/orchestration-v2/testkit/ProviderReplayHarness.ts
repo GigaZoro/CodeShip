@@ -280,11 +280,12 @@ export function layerWithRegistry<Error>(
     readonly recoverOnStartup?: boolean;
     readonly continueThreadsAfterServerUpdate?: boolean;
     /**
-     * Admits held automatic starts as production does, with memory always to spare. On by default
-     * only with an effect worker or a recovery: a test that drives the effect worker itself owns
+     * Admits held automatic starts as production does. On by default only with an effect worker
+     * or a recovery: a test that drives the effect worker itself owns
      * admission too, and may run a memory admission queue of its own.
      */
     readonly runMemoryAdmission?: boolean;
+    readonly memoryAdmissionLayer?: Layer.Layer<MemoryAdmission.MemoryAdmission>;
     /** Lets a test hold a projection read open to order concurrent dispatches. */
     readonly wrapProjectionStore?: (
       store: ProjectionStore.ProjectionStoreV2Shape,
@@ -563,6 +564,7 @@ export function layerWithRegistry<Error>(
       }),
     }),
   );
+  const layerMemoryAdmission = options.memoryAdmissionLayer ?? MemoryAdmission.layerTest();
   const layerOrchestratorProvided = Orchestrator.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -577,6 +579,7 @@ export function layerWithRegistry<Error>(
         layerProviderSwitchServiceProvided,
         layerRunExecutionServiceProvided,
         layerServerSettings,
+        layerMemoryAdmission,
         TaskFolderStore.layer.pipe(Layer.provide(layerDatabase)),
         ThreadForkService.layer,
       ),
@@ -697,7 +700,7 @@ export function layerWithRegistry<Error>(
     (options.runEffectWorker !== false || options.recoverOnStartup === true);
   if (!runMemoryAdmission) return layerRuntimeWithWorker;
   return MemoryAdmissionQueue.layer.pipe(
-    Layer.provide(Layer.merge(Scheduler.layer, MemoryAdmission.layerTest())),
+    Layer.provide(Layer.merge(Scheduler.layer, layerMemoryAdmission)),
     Layer.provideMerge(layerRuntimeWithWorker),
   );
 }

@@ -12,7 +12,7 @@ import type {
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
-import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { OrchestratorMcpFailure, mcpRunMemoryWait } from "@t3tools/contracts/orchestratorMcp";
 import type { Project as ProjectRecord } from "@t3tools/contracts/project";
 import { type RepoCapBypass, passiveIntentOf } from "@t3tools/contracts/repoCap";
 import type { ServerProvider } from "@t3tools/contracts/server";
@@ -991,11 +991,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             yield* Effect.serviceOption(AccountRouting.AccountRouting),
             modelSelection.quotaAwareAuto ? context.threads.previewQuotaRoute : undefined,
           );
-        // Another machine's delegate_task child: judged by this machine's memory, which runs it.
-        if (!replaying && delegatedFrom !== undefined)
-          yield* OrchestrationMcp.requireMemoryForDelegation(
-            yield* MemoryAdmission.MemoryAdmission,
-          );
         const nonImplementationDelegatedRole =
           delegatedFrom !== undefined &&
           RepoConcurrencyAdmission.isNonImplementationRole(input.delegatedRole)
@@ -1163,6 +1158,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           modelSelection: run?.modelSelection ?? thread.modelSelection,
           runId: run?.id ?? null,
           status: run?.status ?? null,
+          ...mcpRunMemoryWait(run),
         };
       });
       return input.scopeKey === undefined ? launch : scopedLaunchGate(input.scopeKey, launch);

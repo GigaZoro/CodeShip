@@ -268,6 +268,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     modelSelection: ModelSelection,
     runId: Schema.NullOr(RunId),
     status: Schema.NullOr(OrchestrationV2RunStatus),
+    waitingForMemory: Schema.optional(Schema.String),
     /** The linked machine a worktree launch that named none was placed on, least loaded. */
     environmentId: Schema.optional(EnvironmentId),
     existingForScopeKey: Schema.optional(Schema.Literal(true)).annotate({

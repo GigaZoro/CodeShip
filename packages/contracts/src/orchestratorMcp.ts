@@ -77,6 +77,8 @@ import {
   OrchestrationV2TaskCommand,
   OrchestrationV2TurnItemStatus,
   ReviewAssignmentHandle,
+  type OrchestrationV2Run,
+  orchestrationV2RunAwaitsMemory,
 } from "./orchestrationV2.ts";
 import { ProviderWorkflowParticipation } from "./providerWorkflow.ts";
 import {
@@ -639,11 +641,34 @@ export const OrchestratorMcpCreatedThreadStatus = Schema.Union([
 ]);
 export type OrchestratorMcpCreatedThreadStatus = typeof OrchestratorMcpCreatedThreadStatus.Type;
 
+export function mcpRunMemoryWait(
+  run: Pick<OrchestrationV2Run, "status" | "memoryAdmission"> | undefined,
+): { readonly waitingForMemory?: string } {
+  if (
+    run === undefined ||
+    !(
+      orchestrationV2RunAwaitsMemory(run) ||
+      (run.status === "queued" &&
+        run.memoryAdmission !== undefined &&
+        run.memoryAdmission.admittedAt === undefined)
+    )
+  )
+    return {};
+  const shortage = run.memoryAdmission?.shortage;
+  return {
+    waitingForMemory:
+      shortage === undefined
+        ? "Queued waiting for memory."
+        : `Queued waiting for memory. ${shortage}.`,
+  };
+}
+
 export const OrchestratorMcpCreatedThread = Schema.Struct({
   threadId: ThreadId,
   link: Schema.optional(Schema.String),
   runId: Schema.NullOr(RunId),
   status: OrchestratorMcpCreatedThreadStatus,
+  waitingForMemory: Schema.optional(Schema.String),
   title: Schema.String,
   createdBy: OrchestrationV2Actor,
   creationSource: OrchestrationV2CreationSource,
@@ -835,6 +860,7 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
   runId: RunId,
   ordinal: PositiveInt,
   status: OrchestrationV2RunStatus,
+  waitingForMemory: Schema.optional(Schema.String),
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
   executedModel: Schema.optional(OrchestratorMcpExecutedModel),
@@ -1934,7 +1960,6 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "orchestration_error",
       "thread_credential_required",
       "target_required",
-      "memory_short",
       /** The repository already reached its per-repo concurrent implementation thread cap across linked machines. */
       "repo_capacity_full",
       /** A thread whose intent holds no repository slot asked to land or run check:changed. */

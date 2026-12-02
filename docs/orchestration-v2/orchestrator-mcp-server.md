@@ -188,6 +188,14 @@ id to pass. Name a new thread parameter by that rule; the contract test in
 
 ## Policy And Idempotency
 
+Agent-started threads queue their first run when the machine that will run it
+is short on memory. Delegations return a task ID, `status: "queued"`, the shortage
+in `summary`, and guidance to end the parent turn. `task_status` reports the same
+queue state. Worktree setup starts after admission. The same queue survives a
+server restart, and `task_cancel` can cancel a waiting delegation. A blocking
+delegation can time out while queued. The child starts when memory frees up, and
+its completion wakes the parent after an asynchronous call or a timed-out wait.
+
 ```text
 capability_denied
 parent_not_active
@@ -205,7 +213,6 @@ invalid_request
 orchestration_error
 thread_credential_required
 target_required
-memory_short
 auto_mode_unavailable
 no_answer
 unreachable

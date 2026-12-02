@@ -33,9 +33,8 @@ const affectsQueue = (event: OrchestrationV2DomainEvent) =>
   event.payload.memoryAdmission !== undefined;
 
 /**
- * Starts the automatic starts the orchestrator held back (restart, network and usage-limit
- * continuations): none while memory is short, then one at a time, each once the one before it
- * has started its provider session, the run that stopped first first.
+ * Admits waiting automatic starts in queue order. Once memory frees up, each start waits for the
+ * preceding run to open its provider session.
  */
 export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
