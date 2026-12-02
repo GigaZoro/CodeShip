@@ -41,18 +41,7 @@ interface KnownIncidentEntry {
 }
 
 /** Open work items that already track a refused option. Remove an entry when its item closes. */
-const KNOWN_INCIDENTS: ReadonlyArray<KnownIncidentEntry> = [
-  {
-    item: 9409,
-    since: "2026-12-02",
-    seenBefore: 4,
-    model: "gpt-6.2-astra",
-    option: "reasoningEffort",
-    values: ["ultra", "max"],
-    workaround: "use reasoningEffort=high",
-    expiresAt: "2026-12-16",
-  },
-];
+const KNOWN_INCIDENTS: ReadonlyArray<KnownIncidentEntry> = [];
 
 export function knownIncidentFor(
   refusal: LaunchRefusal,
