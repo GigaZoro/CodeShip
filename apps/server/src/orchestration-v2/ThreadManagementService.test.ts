@@ -2979,3 +2979,65 @@ it.effect("resolves a later Auto message to a manual pin made after the last run
     expect(dispatched.at(-1)).toMatchObject({ modelSelection: { instanceId, model: "test" } });
   }).pipe(Effect.provide(layer));
 });
+
+describe("stalledWork", () => {
+  const now = DateTime.makeUnsafe("2026-12-02T12:00:00Z");
+  const quietSince = DateTime.subtract(now, { days: 2 });
+  const parentId = ThreadId.make("thread:stalled:parent");
+  const childId = ThreadId.make("thread:stalled:child");
+  const waitingRun = (status: "starting" | "running", memory: boolean) =>
+    ({
+      id: RunId.make(`run:stalled:${status}:${memory}`),
+      status,
+      providerThreadId: null,
+      ...(memory ? { memoryAdmission: { waitingSince: quietSince } } : {}),
+    }) as never;
+  const parentWith = (runs: ReadonlyArray<unknown>, subagents: ReadonlyArray<unknown> = []) =>
+    ({
+      thread: { id: parentId, updatedAt: quietSince, activeProviderThreadId: null },
+      runs,
+      providerThreads: [],
+      subagents,
+    }) as never;
+  const openTask = {
+    status: "running",
+    childThreadId: childId,
+    driver: ProviderDriverKind.make("codex"),
+  };
+  const childRecords = (runs: ReadonlyArray<unknown>) => ({
+    getThreadRecords: () =>
+      Effect.succeed({ thread: { updatedAt: quietSince }, subagents: [], runs } as never),
+  });
+
+  it.effect("flags a long quiet run that works, but not one that waits for memory", () =>
+    Effect.gen(function* () {
+      const records = childRecords([]);
+      const working = yield* ThreadManagementService.stalledWork(
+        records,
+        parentWith([waitingRun("running", false)]),
+        now,
+      );
+      const waiting = yield* ThreadManagementService.stalledWork(
+        records,
+        parentWith([waitingRun("starting", true)]),
+        now,
+      );
+      expect(working).toBeDefined();
+      expect(waiting).toBeUndefined();
+    }),
+  );
+
+  it.effect("does not flag a chat waiting on a delegated child that waits for memory", () =>
+    Effect.gen(function* () {
+      const parent = parentWith([waitingRun("running", false)], [openTask]);
+      const stalled = yield* ThreadManagementService.stalledWork(childRecords([]), parent, now);
+      const held = yield* ThreadManagementService.stalledWork(
+        childRecords([waitingRun("starting", true)]),
+        parent,
+        now,
+      );
+      expect(stalled).toBeDefined();
+      expect(held).toBeUndefined();
+    }),
+  );
+});

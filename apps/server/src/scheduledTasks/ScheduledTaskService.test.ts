@@ -2061,6 +2061,7 @@ const withRunConditions = <A, E>(
                       id: threadId,
                       updatedAt: DateTime.subtract(now, { hours: delegated[index]!.hours }),
                     },
+                    runs: [],
                     subagents: tasksAt(index + 1),
                   } as never;
                 }

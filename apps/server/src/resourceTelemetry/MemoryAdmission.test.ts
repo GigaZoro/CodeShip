@@ -4,6 +4,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { AutomatedStartMemoryGuard } from "@t3tools/contracts/hostMemory";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -12,12 +13,14 @@ import * as ServerSettings from "../serverSettings.ts";
 import { parseVmStat } from "./HostResources.ts";
 import {
   describeMemoryShortage,
+  holdShortage,
   MemoryAdmission,
   type MemorySample,
   MemorySample as MemorySampleSchema,
   layerFromSample,
   memoryShortage,
   SAMPLE_SCRIPT,
+  sharedHeldShortage,
 } from "./MemoryAdmission.ts";
 
 const GIB = 1024 ** 3;
@@ -238,4 +241,49 @@ describe("MemoryAdmission", () => {
       }
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+});
+
+describe("holdShortage", () => {
+  const shortage = {
+    kind: "pressure" as const,
+    pressure: "critical" as const,
+    totalBytes: TOTAL_24_GIB,
+  };
+
+  it.effect(
+    "keeps a shortage until the recheck, reads room every time, and reads again once a clock stepped back",
+    () =>
+      Effect.gen(function* () {
+        const reading = yield* Ref.make<typeof shortage | null>(shortage);
+        let reads = 0;
+        const held = holdShortage(
+          Effect.suspend(() => {
+            reads += 1;
+            return Ref.get(reading);
+          }),
+          1_000,
+        );
+        assert.isNotNull(yield* held(10_000));
+        yield* Ref.set(reading, null);
+        assert.isNotNull(yield* held(10_999));
+        assert.strictEqual(reads, 1);
+        assert.isNull(yield* held(11_000));
+        assert.strictEqual(reads, 2);
+        yield* Ref.set(reading, shortage);
+        assert.isNotNull(yield* held(50_000));
+        yield* Ref.set(reading, null);
+        // A wall clock that steps back must not pin the reading until it catches up.
+        assert.isNull(yield* held(1_000));
+        assert.strictEqual(reads, 4);
+      }),
+  );
+
+  it("shares one reading per admission service", () => {
+    const service = { shortage: Effect.succeed(null) };
+    assert.strictEqual(sharedHeldShortage(service), sharedHeldShortage(service));
+    assert.notStrictEqual(
+      sharedHeldShortage(service),
+      sharedHeldShortage({ shortage: Effect.succeed(null) }),
+    );
+  });
 });

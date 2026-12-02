@@ -26,6 +26,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -154,6 +155,8 @@ const clientLaunchHarness = (input: {
   /** Projection reads beyond usage limits, such as the ones the user exemption makes. */
   readonly projections?: Partial<ProjectionStore.ProjectionStoreV2["Service"]>;
   readonly previewQuotaRoute?: ThreadManagement.ThreadManagementServiceShape["previewQuotaRoute"];
+  /** The first run a launch started, as its result projection holds it. */
+  readonly launchedRun?: (launch: ThreadLaunch.ThreadLaunchInput) => Partial<OrchestrationV2Run>;
 }) => {
   const callerThread = input.callerThreads?.[0]?.shell;
   const projectId = ProjectId.make("project:client-target");
@@ -311,7 +314,7 @@ const clientLaunchHarness = (input: {
             threadId: launch.threadId,
             projection: {
               thread: launchShell(launch, "result"),
-              runs: [],
+              runs: input.launchedRun === undefined ? [] : [input.launchedRun(launch)],
               messages:
                 launch.initialMessage === undefined
                   ? []
@@ -3037,4 +3040,50 @@ it.effect(
         expect(raceLaunched).toHaveLength(1);
       }).pipe(Effect.provide(raceLayer));
     }),
+);
+
+it.effect("a launch whose first run waits for memory says why, and not otherwise", () =>
+  Effect.gen(function* () {
+    const launchWith = Effect.fn("test.launchWithRun")(function* (
+      memoryAdmission: { readonly shortage?: string } | undefined,
+    ) {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const now = yield* DateTime.now;
+      const { projectId, modelSelection, dependencies } = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched,
+        launchedRun: (launch) => ({
+          id: RunId.make("run:memory-launch"),
+          status: "starting",
+          ...(launch.initialMessage === undefined
+            ? {}
+            : { userMessageId: launch.initialMessage.messageId }),
+          modelSelection,
+          ...(memoryAdmission === undefined
+            ? {}
+            : { memoryAdmission: { ...memoryAdmission, waitingSince: now } }),
+        }),
+      });
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      const result = yield* toolkit
+        .handle("t3_thread_launch", { projectId, title: "Fix", message: "Fix the bug" })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      return result.at(-1)?.result;
+    });
+
+    expect(yield* launchWith({ shortage: "1 GiB of 8 GiB is available" })).toMatchObject({
+      status: "starting",
+      waitingForMemory: "Queued waiting for memory. 1 GiB of 8 GiB is available.",
+    });
+    expect(yield* launchWith({})).toMatchObject({
+      waitingForMemory: "Queued behind other starts waiting for memory.",
+    });
+    expect(yield* launchWith(undefined)).not.toHaveProperty("waitingForMemory");
+  }),
 );

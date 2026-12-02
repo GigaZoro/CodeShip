@@ -12865,6 +12865,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  // A delegation queues behind any run already waiting for memory, and the lifecycle tests'
+  // shared database keeps the restart-held runs of earlier tests in that queue, so this one
+  // starts from an empty database.
   it.effect.each(["startup", "shutdown"] as const)(
     "starts a delegated task's prompt again after a %s cut it before the provider accepted it",
     (trigger) =>
@@ -12990,7 +12993,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const admittedBy = yield* admitHeldRun(threadId, run.id, "restart-retry");
         const start = yield* outbox.get(`effect:${admittedBy}:provider-turn.start:${run.id}`);
         assert.equal(Option.getOrUndefined(start)?.status, "pending");
-      }),
+      }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 
   it.effect.each(

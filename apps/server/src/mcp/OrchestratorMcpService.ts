@@ -2046,6 +2046,21 @@ const make = Effect.gen(function* () {
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const peerLinks = yield* PeerLinks.PeerLinks;
   const projects = yield* ProjectService.ProjectService;
+  /** Work held for this machine's memory can run on a reachable linked machine instead. */
+  const withLinkedMachineHint = (waiting: string) =>
+    peerLinks.list.pipe(
+      Effect.map((links) =>
+        links.filter((link) => link.status === "reachable" && link.access === "full-access"),
+      ),
+      Effect.orElseSucceed(() => []),
+      Effect.map((linked) =>
+        linked.length === 0
+          ? waiting
+          : `${waiting} It can instead be delegated to ${linked
+              .map((link) => `${link.label} (environmentId ${link.environmentId})`)
+              .join("; ")} with target.environmentId, no isolation, on a pushed branch.`,
+      ),
+    );
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -3170,7 +3185,9 @@ const make = Effect.gen(function* () {
       executedModel: runExecutedModel(childControls, executionRun),
       options: modelSelection.options ?? [],
       ...(task.degradedReason === undefined ? {} : { degradedReason: task.degradedReason }),
-      summary: derivedResult ?? waitingForMemory ?? null,
+      summary:
+        derivedResult ??
+        (waitingForMemory === undefined ? null : yield* withLinkedMachineHint(waitingForMemory)),
       resultContextTransferId,
       latestTerminalRunId: terminalRun?.id ?? null,
       latestTerminalStatus:

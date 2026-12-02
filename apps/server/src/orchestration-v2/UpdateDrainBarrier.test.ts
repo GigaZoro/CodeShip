@@ -11,6 +11,7 @@ import {
   orchestrationV2RunAwaitsMemory,
   type OrchestrationV2RestartHold,
 } from "@t3tools/contracts/orchestrationV2";
+import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -30,6 +31,7 @@ import type * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as UpdateDrain from "../cloud/updateDrain.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -52,6 +54,13 @@ const adapter = {
   openSession: () => Effect.die("No provider process needed for update drain barrier tests"),
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 
+const shortMemory: MemoryShortage = {
+  kind: "available",
+  totalBytes: 8 * 1024 ** 3,
+  availableBytes: 1024 ** 3,
+  reserveBytes: 2 * 1024 ** 3,
+};
+
 class OfferQueue extends Context.Service<
   OfferQueue,
   Queue.Queue<ProviderContinuationRequests.ProviderContinuationRequest>
@@ -72,7 +81,10 @@ const acquireDrain = (
 
 const releaseDrain = (scope: Scope.Closeable) => Scope.close(scope, Exit.void);
 
-const makeLayerTest = (customAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = adapter) => {
+const makeLayerTest = (
+  customAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = adapter,
+  memoryAdmissionLayer?: Layer.Layer<MemoryAdmission.MemoryAdmission>,
+) => {
   const layerDrain = UpdateDrain.layer;
   const layerOffers = Layer.effect(
     OfferQueue,
@@ -82,7 +94,11 @@ const makeLayerTest = (customAdapter: ProviderAdapter.ProviderAdapterV2["Service
   const layerReplay = ProviderReplayHarness.layerWithRegistry(
     { name: "update-drain-barrier" },
     ProviderAdapterRegistry.layerFromAdapters([customAdapter]),
-    { databaseLayer: layerDatabase, runEffectWorker: false },
+    {
+      databaseLayer: layerDatabase,
+      runEffectWorker: false,
+      ...(memoryAdmissionLayer === undefined ? {} : { memoryAdmissionLayer }),
+    },
   );
   const layerRecovery = ProviderRuntimeRecoveryService.layer.pipe(
     Layer.provide(
@@ -884,4 +900,70 @@ it.effect(
 
       yield* releaseDrain(lease);
     }).pipe(Effect.provide(makeLayerTest())),
+);
+
+it.effect(
+  "an agent's first run queued during a drain stays held for memory when the drain ends short",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const threadId = ThreadId.make("thread:drain-agent-memory");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "agent",
+        creationSource: "mcp",
+        commandId: CommandId.make("command:create:drain-agent-memory"),
+        threadId,
+        projectId: ProjectId.make("project:drain-agent-memory"),
+        title: "drain agent memory",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const lease = yield* acquireDrain(drain);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:drain-agent-memory"),
+        threadId,
+        messageId: MessageId.make("message:drain-agent-memory"),
+        text: "Work during the drain",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "mcp",
+        modelSelection,
+      });
+      const [queuedRun] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      assert.equal(queuedRun?.status, "queued");
+      assert.equal(queuedRun?.queueHeldByUpdateDrain, true);
+      assert.isDefined(queuedRun?.memoryAdmission?.shortage);
+
+      const promoted = yield* Effect.forkChild(waitForRunStarting(threadId, queuedRun!.id), {
+        startImmediately: true,
+      });
+      yield* releaseDrain(lease);
+      yield* Fiber.join(promoted);
+
+      const startEffects = outbox.listUnsettled({
+        threadIds: [threadId],
+        effectTypes: ["provider-turn.start", "workspace.prepare"],
+      });
+      const [held] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      assert.isTrue(orchestrationV2RunAwaitsMemory(held!));
+      assert.deepEqual(yield* startEffects, []);
+
+      yield* orchestrator.dispatch({
+        type: "run.memory-admit",
+        commandId: CommandId.make("command:memory-admit:drain-agent-memory"),
+        threadId,
+        runId: held!.id,
+      });
+      const [admitted] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      assert.isDefined(admitted?.memoryAdmission?.admittedAt);
+      assert.lengthOf(yield* startEffects, 1);
+    }).pipe(Effect.provide(makeLayerTest(adapter, MemoryAdmission.layerTest(shortMemory)))),
 );

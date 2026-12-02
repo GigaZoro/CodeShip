@@ -44,7 +44,7 @@ export const make = Effect.gen(function* () {
   const permit = yield* Semaphore.make(1);
   // Runs this server already told they wait for memory; a run that stops waiting is told again.
   const told = new Set<RunId>();
-  const currentShortage = MemoryAdmission.holdShortage(memory.shortage);
+  const currentShortage = MemoryAdmission.sharedHeldShortage(memory);
   /** Whether the command committed; a failure is logged and the next sweep tries again. */
   const dispatch = (command: QueueCommand) =>
     orchestrator.dispatch(command).pipe(

@@ -658,7 +658,7 @@ export function mcpRunMemoryWait(
   return {
     waitingForMemory:
       shortage === undefined
-        ? "Queued waiting for memory."
+        ? "Queued behind other starts waiting for memory."
         : `Queued waiting for memory. ${shortage}.`,
   };
 }

@@ -8,7 +8,10 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
-import type { OrchestrationV2StoredEvent } from "@t3tools/contracts/orchestrationV2";
+import {
+  orchestrationV2RunAwaitsMemory,
+  type OrchestrationV2StoredEvent,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -534,4 +537,251 @@ it.effect("an automatic retry of a failed workspace setup waits for memory, set 
     assert.deepEqual(whileShort, []);
     assert.deepEqual(yield* started([{ name: "setup", runId }]), ["setup"]);
   }).pipe(Effect.provide(layerTest)),
+);
+
+// An agent's first run decides on the same memory service the queue reads, so these tests hand
+// both one service whose reading they control, and count how often it is probed.
+const memoryControl = { shortage: null as MemoryShortage | null, reads: 0 };
+const layerSharedMemory = Layer.sync(MemoryAdmission.MemoryAdmission, () =>
+  MemoryAdmission.MemoryAdmission.of({
+    shortage: Effect.sync(() => {
+      memoryControl.reads++;
+      return memoryControl.shortage;
+    }),
+    shortageOn: () => Effect.sync(() => memoryControl.shortage),
+  }),
+);
+const layerSharedMemoryTest = Layer.mergeAll(
+  layerDatabase,
+  ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+  EventStore.layer.pipe(Layer.provide(layerDatabase)),
+  EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+  ProviderReplayHarness.layerWithRegistry(
+    { name: "memory-admission-shared" },
+    ProviderAdapterRegistry.layerFromAdapters([adapter]),
+    {
+      databaseLayer: layerDatabase,
+      runEffectWorker: false,
+      memoryAdmissionLayer: layerSharedMemory,
+    },
+  ),
+).pipe(
+  Layer.provideMerge(ServerSettings.layerTest()),
+  Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+  Layer.provideMerge(TestClock.layer()),
+  Layer.provideMerge(layerSharedMemory),
+);
+
+const createAgentThread = (name: string) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make(`thread:memory:${name}`);
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(`create:${threadId}`),
+      threadId,
+      projectId: ProjectId.make("project:memory"),
+      title: name,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      ...fromAgent,
+    });
+    return threadId;
+  });
+
+/** An agent-started thread whose first run was started by its agent. */
+const startAgentThread = (name: string) =>
+  Effect.gen(function* () {
+    const threadId = yield* createAgentThread(name);
+    return { threadId, runId: yield* send(threadId, "work", fromAgent) };
+  });
+
+const runOf = (threadId: ThreadId, runId: RunId) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    return (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+      (candidate) => candidate.id === runId,
+    )!;
+  });
+
+const resetMemory = (shortage: MemoryShortage | null) => {
+  memoryControl.shortage = shortage;
+  memoryControl.reads = 0;
+};
+
+it.effect(
+  "a new agent start queues behind older held starts once their shortage reading ends",
+  () =>
+    Effect.gen(function* () {
+      resetMemory(short);
+      const queue = yield* MemoryAdmissionQueue.make;
+      const older = yield* startAgentThread("older");
+      assert.include((yield* runOf(older.threadId, older.runId)).memoryAdmission?.shortage, "1.7");
+      // Memory flaps clear before the queue sweeps: the standing reading ends, the older run waits on.
+      resetMemory(null);
+      yield* TestClock.adjust(MemoryAdmission.SHORTAGE_RECHECK_MS);
+      const newer = yield* startAgentThread("newer");
+      const newerRun = yield* runOf(newer.threadId, newer.runId);
+
+      assert.isTrue(orchestrationV2RunAwaitsMemory(newerRun));
+      assert.isUndefined(newerRun.memoryAdmission?.shortage);
+      const runs = [
+        { name: "older", runId: older.runId },
+        { name: "newer", runId: newer.runId },
+      ];
+      assert.deepEqual(yield* started(runs), []);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started(runs), ["older"]);
+      yield* reachProvider(older.threadId, older.runId);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started(runs), ["older", "newer"]);
+    }).pipe(Effect.provide(layerSharedMemoryTest)),
+);
+
+it.effect("an agent's first run starts at once when memory has room and nothing waits", () =>
+  Effect.gen(function* () {
+    resetMemory(null);
+    const first = yield* startAgentThread("first");
+    const second = yield* startAgentThread("second");
+    assert.deepEqual(
+      yield* started([
+        { name: "first", runId: first.runId },
+        { name: "second", runId: second.runId },
+      ]),
+      ["first", "second"],
+    );
+    assert.isFalse(orchestrationV2RunAwaitsMemory(yield* runOf(first.threadId, first.runId)));
+  }).pipe(Effect.provide(layerSharedMemoryTest)),
+);
+
+it.effect("a burst of agent starts probes memory once while a shortage reading stands", () =>
+  Effect.gen(function* () {
+    resetMemory(short);
+    const runs = [];
+    for (const name of ["a", "b", "c"]) runs.push(yield* startAgentThread(name));
+    assert.equal(memoryControl.reads, 1);
+    for (const run of runs) {
+      assert.isTrue(orchestrationV2RunAwaitsMemory(yield* runOf(run.threadId, run.runId)));
+    }
+  }).pipe(Effect.provide(layerSharedMemoryTest)),
+);
+
+it.effect("a person's message starts a held delegated child's run at once", () =>
+  Effect.gen(function* () {
+    resetMemory(short);
+    const queue = yield* MemoryAdmissionQueue.make;
+    const child = yield* startAgentThread("child");
+    yield* queue.queueChanged;
+    const held = [{ name: "child", runId: child.runId }];
+    assert.deepEqual(yield* started(held), []);
+
+    yield* send(child.threadId, "go on");
+
+    assert.deepEqual(yield* started(held), ["child"]);
+    assert.isFalse(orchestrationV2RunAwaitsMemory(yield* runOf(child.threadId, child.runId)));
+  }).pipe(Effect.provide(layerSharedMemoryTest)),
+);
+
+it.effect("archiving a chat cancels its run waiting for memory and frees the queue", () =>
+  Effect.gen(function* () {
+    resetMemory(short);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const shared = yield* startAgentThread("shared");
+    const worktree = yield* createAgentThread("worktree");
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("send:worktree"),
+      threadId: worktree,
+      messageId: MessageId.make("message:worktree"),
+      text: "work",
+      attachments: [],
+      dispatchMode: {
+        type: "defer_start",
+        workspaceStrategy: { type: "worktree", baseRef: "main" },
+      },
+      ...fromAgent,
+    });
+    const worktreeRun = (yield* orchestrator.getThreadProjection(worktree)).runs[0]!;
+    assert.equal(worktreeRun.status, "preparing");
+    assert.equal((yield* runOf(shared.threadId, shared.runId)).status, "starting");
+    assert.lengthOf((yield* projections.getMemoryAdmissionQueue()).waiting, 2);
+
+    for (const threadId of [shared.threadId, worktree]) {
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make(`archive:${threadId}`),
+        threadId,
+      });
+    }
+
+    assert.equal((yield* runOf(shared.threadId, shared.runId)).status, "cancelled");
+    assert.equal((yield* runOf(worktree, worktreeRun.id)).status, "cancelled");
+    assert.deepEqual((yield* projections.getMemoryAdmissionQueue()).waiting, []);
+  }).pipe(Effect.provide(layerSharedMemoryTest)),
+);
+
+it.effect("a run whose chat was archived or deleted leaves the queue instead of starting", () =>
+  Effect.gen(function* () {
+    resetMemory(short);
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const queue = yield* MemoryAdmissionQueue.make;
+    const gone = yield* startAgentThread("gone");
+    const next = yield* startAgentThread("next");
+    const thread = yield* projections.getThread(gone.threadId);
+    const now = yield* DateTime.now;
+    // The archive that raced the queue: it reached the thread without cancelling the run.
+    yield* projections.apply({
+      id: EventId.make("event:memory:gone:archived"),
+      type: "thread.archived",
+      threadId: gone.threadId,
+      occurredAt: now,
+      payload: { ...thread, archivedAt: now, updatedAt: now },
+    });
+    resetMemory(null);
+    yield* TestClock.adjust(MemoryAdmission.SHORTAGE_RECHECK_MS);
+    yield* queue.queueChanged;
+
+    assert.equal((yield* runOf(gone.threadId, gone.runId)).status, "cancelled");
+    assert.deepEqual(
+      yield* started([
+        { name: "gone", runId: gone.runId },
+        { name: "next", runId: next.runId },
+      ]),
+      [],
+    );
+    // The next sweep, not a later message, admits the run behind it.
+    yield* queue.queueChanged;
+    assert.deepEqual(yield* started([{ name: "next", runId: next.runId }]), ["next"]);
+  }).pipe(Effect.provide(layerSharedMemoryTest)),
+);
+
+it.effect("a waiting run's shortage text follows the latest reading, with one notice", () =>
+  Effect.gen(function* () {
+    resetMemory(short);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const held = yield* startAgentThread("text");
+    const wait = (shortage: string) =>
+      orchestrator.dispatch({
+        type: "run.memory-wait",
+        commandId: CommandId.make(`wait:${shortage}`),
+        threadId: held.threadId,
+        runId: held.runId,
+        shortage,
+      });
+    yield* wait("first reading");
+    yield* wait("second reading");
+
+    assert.equal(
+      (yield* runOf(held.threadId, held.runId)).memoryAdmission?.shortage,
+      "second reading",
+    );
+    const notices = (yield* orchestrator.getThreadProjection(held.threadId)).turnItems.filter(
+      (item) => item.type === "system_notice" && item.title === "Waiting for memory",
+    );
+    assert.lengthOf(notices, 1);
+  }).pipe(Effect.provide(layerSharedMemoryTest)),
 );

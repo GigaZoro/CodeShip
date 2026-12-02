@@ -133,11 +133,29 @@ export const holdShortage = (
 ) => {
   let held: HeldShortage | null = null;
   return Effect.fnUntraced(function* (nowMs: number) {
-    if (held !== null && nowMs - held.readAtMs < recheckMs) return held;
+    // A clock that stepped back would otherwise pin the reading until it caught up again.
+    if (held !== null && nowMs >= held.readAtMs && nowMs - held.readAtMs < recheckMs) return held;
     const found = yield* shortage;
     held = found === null ? null : { readAtMs: nowMs, shortage: found };
     return held;
   });
+};
+
+const heldReaders = new WeakMap<object, ReturnType<typeof holdShortage>>();
+
+/**
+ * The one sticky reading of a machine's admission service, so the queue and every dispatch that
+ * decides whether a new start may pass agree on what is standing, and a burst of delegations
+ * probes memory once per recheck window instead of once per start.
+ */
+export const sharedHeldShortage = (memory: {
+  readonly shortage: Effect.Effect<MemoryShortage | null>;
+}) => {
+  const existing = heldReaders.get(memory);
+  if (existing !== undefined) return existing;
+  const reader = holdShortage(memory.shortage);
+  heldReaders.set(memory, reader);
+  return reader;
 };
 
 export class MemoryAdmission extends Context.Service<

@@ -4245,12 +4245,13 @@ describe("OrchestratorMcpService provider resolution", () => {
   );
 
   it.effect.each([
-    { isolation: "shared", mode: "async", cancel: false },
-    { isolation: "worktree", mode: "wait", cancel: false },
-    { isolation: "worktree", mode: "async", cancel: true },
+    { isolation: "shared", mode: "async", cancel: false, linked: false },
+    { isolation: "worktree", mode: "wait", cancel: false, linked: false },
+    { isolation: "worktree", mode: "async", cancel: true, linked: false },
+    { isolation: "shared", mode: "async", cancel: false, linked: true },
   ] as const)(
-    "queues a $isolation $mode delegation while memory is short (cancel: $cancel)",
-    ({ isolation, mode, cancel }) =>
+    "queues a $isolation $mode delegation while memory is short (cancel: $cancel, linked: $linked)",
+    ({ isolation, mode, cancel, linked }) =>
       Effect.gen(function* () {
         const shortage: MemoryShortage = {
           kind: "available",
@@ -4314,7 +4315,26 @@ describe("OrchestratorMcpService provider resolution", () => {
                 prepareRun: () => Effect.die("Workspace preparation must wait for admission."),
               }),
               Layer.mock(GitVcsDriver.GitVcsDriver)({}),
-              Layer.mock(PeerLinks.PeerLinks)({ list: Effect.succeed([]) }),
+              Layer.mock(PeerLinks.PeerLinks)({
+                list: Effect.succeed(
+                  linked
+                    ? ([
+                        {
+                          environmentId: EnvironmentId.make("env-vps"),
+                          label: "Zoro-VPS",
+                          status: "reachable",
+                          access: "full-access",
+                        },
+                        {
+                          environmentId: EnvironmentId.make("env-asleep"),
+                          label: "Sleepy",
+                          status: "unreachable",
+                          access: "full-access",
+                        },
+                      ] as PeerLinkSummary[])
+                    : [],
+                ),
+              }),
               Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
               Layer.mock(SecretRequests.SecretRequests)({}),
               Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -4371,6 +4391,13 @@ describe("OrchestratorMcpService provider resolution", () => {
             "1 GiB of 8 GiB is available, under the 2 GiB reserve",
           );
           assert.equal(accepted.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
+          if (linked) {
+            assert.include(accepted.summary ?? "", "Zoro-VPS (environmentId env-vps)");
+            assert.include(accepted.summary ?? "", "target.environmentId");
+            assert.notInclude(accepted.summary ?? "", "Sleepy");
+          } else {
+            assert.notInclude(accepted.summary ?? "", "environmentId");
+          }
           assert.equal(accepted.waitTimedOut, mode === "wait");
           const parent = yield* orchestrator.getThreadProjection(parentThreadId);
           assert.equal(
@@ -5559,7 +5586,12 @@ describe("OrchestratorMcpService provider resolution", () => {
                   const parent = yield* orchestrator.getThreadProjection(parentThreadId);
                   return { taskId: parent.subagents[0]!.id };
                 }).pipe(Effect.orDie),
-              runStatus: () => Effect.succeed(null),
+              // The linked machine holds the child's run for its own memory.
+              runStatus: () =>
+                Effect.succeed({
+                  status: "starting" as const,
+                  waitingForMemory: "Queued waiting for memory. 1 GiB of 8 GiB is available.",
+                }),
             });
           }),
         ).pipe(Layer.provide(layerWatchedThreads));
@@ -5629,6 +5661,12 @@ describe("OrchestratorMcpService provider resolution", () => {
             "always",
             "a cancelled blocking delegation left the task settled_only, so its result never reaches the still-live parent run",
           );
+          if (placement === "remote") {
+            const status = yield* service.taskStatus(scope, task!.id);
+            assert.equal(status.status, "queued");
+            assert.include(status.summary ?? "", "Queued waiting for memory. 1 GiB of 8 GiB");
+            assert.equal(status.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
+          }
         }).pipe(Effect.provide(layerTest));
       }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );

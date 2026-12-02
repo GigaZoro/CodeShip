@@ -195,6 +195,10 @@ queue state. Worktree setup starts after admission. The same queue survives a
 server restart, and `task_cancel` can cancel a waiting delegation. A blocking
 delegation can time out while queued. The child starts when memory frees up, and
 its completion wakes the parent after an asynchronous call or a timed-out wait.
+New starts queue behind the ones already waiting, so delegations start in the order
+they were made. A queued delegation still counts against the per-repo cap, because it
+runs on this machine once admitted. When a reachable full-access linked machine
+exists, the `summary` names it as a place to delegate instead.
 
 ```text
 capability_denied

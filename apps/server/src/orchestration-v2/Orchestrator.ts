@@ -2284,7 +2284,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
   const updateDrain = yield* UpdateDrain;
-  const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
+  const heldMemoryShortage = MemoryAdmission.sharedHeldShortage(
+    yield* MemoryAdmission.MemoryAdmission,
+  );
   const isUpdateDraining = Effect.gen(function* () {
     const admitted = yield* UpdateDrainAdmission;
     return admitted === undefined ? yield* isDrainingRef(updateDrain) : !admitted;
@@ -5913,7 +5915,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // Archiving a parent stops and archives its side chats alongside it.
       if (options?.cascadeSideChat !== true) {
         const { runs } = yield* loadProjectionForCommand(command, ["runs"], { turnItemTypes: [] });
-        const blocker = runs.some((run) => run.status === "starting" || run.status === "running")
+        // A run still waiting for memory has not started anything, and archiving cancels it.
+        const blocker = runs.some(
+          (run) =>
+            (run.status === "starting" || run.status === "running") &&
+            !orchestrationV2RunAwaitsMemory(run),
+        )
           ? "is still running. Stop it before archiving."
           : command.onlyIfNoQueuedMessage === true &&
               (yield* partitionQueuedRuns(command, runs)).sent.length > 0
@@ -7131,7 +7138,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const emitEvent = emit(events, command);
       const activeRunIds = new Set(
         projection.runs
-          .filter((run) => run.status === "queued" || run.status === "preparing")
+          .filter(
+            (run) =>
+              run.status === "queued" ||
+              run.status === "preparing" ||
+              orchestrationV2RunAwaitsMemory(run),
+          )
           .map((run) => run.id),
       );
       const preparingRuns = projection.runs.filter((run) => run.status === "preparing");
@@ -9947,21 +9959,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       startsOrQueuesRun &&
       pendingMergeBackTransfers.length === 0;
     const shouldQueue = (queueBehindRun !== undefined && startsOrQueuesRun) || queueForUpdateDrain;
-    const shortage =
+    // An agent's first run waits for memory while memory reads short, and also while older starts
+    // are waiting: the queue reads a shortage sticky and macOS pressure flaps, so a fresh reading
+    // alone would let a new delegation pass the ones already held.
+    const memoryHold =
       startsOrQueuesRun &&
       projection.runs.length === 0 &&
       projection.thread.createdBy === "agent" &&
       command.createdBy === "agent" &&
       command.creationSource === "mcp"
-        ? yield* memoryAdmission.shortage
+        ? yield* Effect.gen(function* (): Effect.fn.Return<
+            { readonly shortage?: string } | null,
+            OrchestratorDispatchError
+          > {
+            const held = yield* heldMemoryShortage(DateTime.toEpochMillis(yield* DateTime.now));
+            if (held !== null)
+              return { shortage: MemoryAdmission.describeMemoryShortage(held.shortage) };
+            const { waiting } = yield* projectionStore
+              .getMemoryAdmissionQueue()
+              .pipe(mapDispatchError(command));
+            return waiting.length > 0 ? {} : null;
+          })
         : null;
     const memoryWait = (at: DateTime.Utc) =>
-      shortage === null
+      memoryHold === null
         ? {}
         : {
             memoryAdmission: {
               waitingSince: at,
-              shortage: MemoryAdmission.describeMemoryShortage(shortage),
+              ...(memoryHold.shortage === undefined ? {} : { shortage: memoryHold.shortage }),
             },
           };
     // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
@@ -15741,13 +15767,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
-    const { runs } = yield* loadProjectionForCommand(command, ["runs"], {
+    const projection = yield* loadProjectionForCommand(command, ["runs", "nodes", "attempts"], {
       runIds: [command.runId],
     });
     if (yield* isUpdateDraining) return;
-    const run = runs.find((candidate) => candidate.id === command.runId);
+    const run = projection.runs.find((candidate) => candidate.id === command.runId);
     // A person's message or Stop may have got to it first.
     if (run === undefined || !orchestrationV2RunAwaitsMemory(run)) return;
+    // A start that would never be used must leave the queue, or it holds back every run behind it.
+    const thread = yield* findThread(command.threadId);
+    if (thread === null || thread.archivedAt !== null || thread.deletedAt !== null) {
+      const now = yield* DateTime.now;
+      const emitEvent = emit(events, command);
+      for (const event of cancelledQueuedRunEvents(projection, command.threadId, run, now)) {
+        yield* emitEvent(event);
+      }
+      return;
+    }
     yield* startMemoryHeldRun(command, run, events, effects);
   });
 
@@ -15770,8 +15806,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (latest, item) => (latest === undefined || item.ordinal > latest.ordinal ? item : latest),
         undefined,
       );
-    if (latestNotice !== undefined && isMemoryWaitNoticeId(latestNotice.id)) return;
     const now = yield* DateTime.now;
+    // An agent reads this text through the run's status, so it follows the latest reading.
+    if (run.memoryAdmission?.shortage !== command.shortage) {
+      yield* emit(
+        events,
+        command,
+      )<RunUpdatedEvent>({
+        type: "run.updated",
+        threadId: command.threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...run,
+          memoryAdmission: { ...run.memoryAdmission!, shortage: command.shortage },
+        },
+      });
+    }
+    if (latestNotice !== undefined && isMemoryWaitNoticeId(latestNotice.id)) return;
     yield* emit(
       events,
       command,

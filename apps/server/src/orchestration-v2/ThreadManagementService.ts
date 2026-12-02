@@ -14,6 +14,7 @@ import {
   isListedThreadLineage,
   isOrchestrationV2TerminalRunStatus,
   isOrchestrationV2WorkActive,
+  orchestrationV2RunAwaitsMemory,
   type OrchestrationV2Actor,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
@@ -754,6 +755,8 @@ export const stalledWork = Effect.fnUntraced(function* (
   >,
   now: DateTime.DateTime,
 ) {
+  // A start waiting for memory is quiet for as long as the shortage lasts and has nothing to stop.
+  if (projection.runs.some(orchestrationV2RunAwaitsMemory)) return undefined;
   const run = projection.runs.find((candidate) =>
     ["preparing", "starting", "running", "waiting"].includes(candidate.status),
   );
@@ -784,7 +787,8 @@ export const stalledWork = Effect.fnUntraced(function* (
     }
     open = [];
     for (const childThreadId of children) {
-      const child = yield* threadManagement.getThreadRecords(childThreadId, ["subagents"]);
+      const child = yield* threadManagement.getThreadRecords(childThreadId, ["subagents", "runs"]);
+      if (child.runs.some(orchestrationV2RunAwaitsMemory)) return undefined;
       lastActivity = DateTime.max(lastActivity, child.thread.updatedAt);
       open.push(...openTasks(child));
     }
