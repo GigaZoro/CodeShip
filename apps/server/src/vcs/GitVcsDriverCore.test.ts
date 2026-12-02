@@ -912,8 +912,9 @@ it.effect("runs background Git in its own lane so user commands never queue behi
       concurrency: "unbounded",
     }).pipe(Effect.forkChild);
 
+    const started = yield* Effect.forEach(Array.from({ length: 6 }), () => Queue.take(starts));
     yield* TestClock.adjust("2 seconds");
-    const started = yield* Queue.takeAll(starts);
+    assert.equal(yield* Queue.size(starts), 0);
     assert.deepStrictEqual([...started].toSorted(), [
       "background",
       "background",
@@ -4393,16 +4394,42 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         assert.notEqual(yield* snapshot, fetched);
 
         const head = yield* git(cwd, ["rev-parse", "HEAD"]);
-        yield* driver.execute({
-          operation: "GitVcsDriver.test.git",
-          cwd,
-          args: ["update-ref", "--stdin"],
-          stdin: Array.from(
-            { length: 16_000 },
-            (_, index) => `create refs/heads/snapshot-${String(index).padStart(5, "0")} ${head}\n`,
-          ).join(""),
-        });
         yield* git(cwd, ["pack-refs", "--all"]);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const packedRefsPath = path.join(cwd, ".git", "packed-refs");
+        if (yield* fs.exists(packedRefsPath)) {
+          const existing = (yield* fs.readFileString(packedRefsPath))
+            .split("\n")
+            .filter((line) => line.length > 0 && !line.startsWith("#"));
+          const merged = [
+            ...existing,
+            ...Array.from(
+              { length: 16_000 },
+              (_, index) => `${head} refs/heads/snapshot-${String(index).padStart(5, "0")}`,
+            ),
+          ].toSorted((left, right) => {
+            const leftRef = left.slice(left.indexOf(" ") + 1);
+            const rightRef = right.slice(right.indexOf(" ") + 1);
+            return leftRef < rightRef ? -1 : leftRef > rightRef ? 1 : 0;
+          });
+          yield* fs.writeFileString(
+            packedRefsPath,
+            `# pack-refs with: peeled fully-peeled sorted \n${merged.join("\n")}\n`,
+          );
+        } else {
+          yield* driver.execute({
+            operation: "GitVcsDriver.test.git",
+            cwd,
+            args: ["update-ref", "--stdin"],
+            stdin: Array.from(
+              { length: 16_000 },
+              (_, index) =>
+                `create refs/heads/snapshot-${String(index).padStart(5, "0")} ${head}\n`,
+            ).join(""),
+          });
+          yield* git(cwd, ["pack-refs", "--all"]);
+        }
         const large = yield* snapshot;
         assert.isNotNull(large);
         assert.isAbove(Buffer.byteLength(large ?? "", "utf8"), 1_000_000);
