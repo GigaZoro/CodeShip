@@ -46,6 +46,7 @@ vi.mock("~/state/server", async () => {
   const fallbackConfig = Atom.make(null);
   return {
     serverEnvironment: { configValueAtom: () => diffMockState.config ?? fallbackConfig },
+    environmentServerConfigsAtom: Atom.make(new Map()),
     primaryServerKeybindingsAtom: Atom.make([]),
   };
 });
@@ -67,6 +68,7 @@ vi.mock("~/state/entities", () => ({
   useQuietThreadShell: () => diffMockState.thread,
   useProject: () => ({ workspaceRoot: "/project", repositoryIdentity: null }),
   useProjects: () => [],
+  useServerConfigs: () => new Map(),
   readThreadShell: () => null,
   useThreadCheckpointSummaries: () => [],
   useQuietThreadVisibleTurnItems: () => [],
@@ -120,7 +122,6 @@ function makeTimelineProps(): Omit<TimelineProps, "timelineEntries"> {
     runs: [],
     threadDetailRef: null,
     routeThreadKey: `environment-local:thread-${Math.random().toString(36).slice(2)}`,
-    onOpenTurnDiff: () => {},
     onOpenThread: () => {},
     onForkFromRun: async () => {},
     supportsConversationRollback: false,
@@ -173,7 +174,6 @@ function setupDiffPanel(patch: string) {
     useDiffPanelStore.setState({
       byThreadKey: {},
       branchBaseRefByThreadKey: {},
-      keepSelectionOnOpenThreadKey: null,
     });
     useDiffPanelSessionStore.setState({ collapsedFileKeysByScopeKey: {} });
   };
@@ -463,6 +463,70 @@ describe("CSS scroll-driven edge shadows", () => {
       expect(getComputedStyle(shadow).opacity).toBe("0");
     });
   });
+
+  it("drives the raw-patch diff scroll-edge shadow from the single vertical scroller", async () => {
+    await page.viewport(1280, 800);
+    const rawPatch = Array.from(
+      { length: 90 },
+      (_, index) => `raw patch line ${index + 1}: non-unified output segment ${"x".repeat(120)}`,
+    ).join("\n");
+    using rawContext = setupDiffPanel(rawPatch);
+    // Use a 700px container (> 72vh at 800px viewport) so any inner max-h-[72vh] trap would steal scrolling.
+    await using rawScreen = await render(
+      <RegistryContext.Provider value={rawContext.registry}>
+        <DiffPanel
+          mode="embedded"
+          composerDraftTarget={rawContext.threadRef}
+          workspaceMutationId={null}
+          visible
+        />
+      </RegistryContext.Provider>,
+      { container: sizedContainer(700, 720) },
+    );
+
+    const pre = await vi.waitFor(() => {
+      const node = rawScreen.container.querySelector<HTMLPreElement>("pre");
+      expect(node).not.toBeNull();
+      expect(node!.textContent).toContain("raw patch line 1:");
+      return node!;
+    });
+    // Identify the actual vertical scroller from `<pre>` up to the panel container.
+    const findVerticalScroller = (start: HTMLElement): HTMLElement | null => {
+      let current: HTMLElement | null = start;
+      while (current && current !== rawScreen.container) {
+        const { overflowY } = getComputedStyle(current);
+        if (
+          (overflowY === "auto" || overflowY === "scroll") &&
+          current.scrollHeight > current.clientHeight + 20
+        ) {
+          return current;
+        }
+        current = current.parentElement;
+      }
+      return null;
+    };
+
+    const actualScroller = await vi.waitFor(() => {
+      const node = findVerticalScroller(pre);
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    const shadow = rawScreen.container.querySelector<HTMLElement>(
+      '[data-scroll-edge-shadow="top"]',
+    )!;
+    expect(actualScroller.classList.contains("scroll-edge-shadow-target")).toBe(true);
+    expect(getComputedStyle(shadow).opacity).toBe("0");
+
+    actualScroller.scrollTop = 48;
+    await vi.waitFor(() => {
+      expect(Number(getComputedStyle(shadow).opacity)).toBeGreaterThan(0);
+    });
+
+    actualScroller.scrollTop = 0;
+    await vi.waitFor(() => {
+      expect(getComputedStyle(shadow).opacity).toBe("0");
+    });
+  });
 });
 
 describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
@@ -521,7 +585,30 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     const shadow = screen.container.querySelector<HTMLElement>('[data-scroll-edge-shadow="top"]');
     expect(shadow).not.toBeNull();
 
-    // Scroll to scrollTop 0 so LegendList measures top rows; verify shadow opacity is 0 and sticky prompt is hidden.
+    // Pre-visit 0, 260, and 520 so LegendList mounts and measures row heights across the full 0..520 span before measuring CLS.
+    await act(() => {
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain("Step 1:");
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+    });
+    await act(() => {
+      scroller.scrollTop = 260;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain("Step 4:");
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
+    });
+    await act(() => {
+      scroller.scrollTop = 520;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain("Step 7:");
+    });
     await act(() => {
       scroller.scrollTop = 0;
       scroller.dispatchEvent(new Event("scroll"));
@@ -586,7 +673,7 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     )!;
     await userEvent.click(activeButton);
     await vi.waitFor(() => {
-      expect(scroller.scrollTop).toBeLessThan(120);
+      expect(scroller.scrollTop).toBe(0);
       expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
     });
 
@@ -605,7 +692,7 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     // Cumulative Layout Shift across scroll and sticky header show/hide transitions is strictly 0.
     expect(clsObserver.takeScore()).toBe(0);
 
-    // Forced-colors mode hides the timeline scroll-edge shadow and keeps the sticky prompt bordered and legible.
+    // Forced-colors mode hides the timeline scroll-edge shadow, preserves a visible focus-visible outline, and activates via Enter.
     await screen.rerender(renderWorking(true, "light"));
     const restoredStickyButton = await vi.waitFor(() => {
       const button = screen.container.querySelector<HTMLButtonElement>(
@@ -628,6 +715,22 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
       expect(contrastRatio(getComputedStyle(forcedText).color, forcedBg)).toBeGreaterThanOrEqual(
         4.5,
       );
+
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      await userEvent.tab();
+      expect(document.activeElement).toBe(restoredStickyButton);
+      expect(restoredStickyButton.matches(":focus-visible")).toBe(true);
+      const focusedStyle = getComputedStyle(restoredStickyButton);
+      expect(focusedStyle.outlineStyle).not.toBe("none");
+      expect(Number.parseFloat(focusedStyle.outlineWidth)).toBeGreaterThanOrEqual(2);
+
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() => {
+        expect(scroller.scrollTop).toBeLessThan(120);
+        expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+      });
     }
   });
 });

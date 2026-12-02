@@ -866,6 +866,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const stickyPromptCandidate = deriveStickyCurrentPromptCandidate({
     isWorking,
     promptItems: minimapPrompts,
+    fallbackText: t("Attachment"),
   });
   const [stickyPromptVisibilityStore] = useState(createStickyPromptVisibilityStore);
   const currentStickyPromptKey =

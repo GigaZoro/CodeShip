@@ -21,18 +21,69 @@ function promptItem(
 }
 
 describe("deriveStickyCurrentPromptCandidate", () => {
-  it("returns null when the thread is idle or has no non-empty user prompt", () => {
+  it("returns null when the thread is idle or has no user prompt items", () => {
     const prompts = [promptItem({ id: "prompt-1", rowIndex: 0, userText: "Ship AB#8173" })];
     expect(
       deriveStickyCurrentPromptCandidate({ isWorking: false, promptItems: prompts }),
     ).toBeNull();
     expect(deriveStickyCurrentPromptCandidate({ isWorking: true, promptItems: [] })).toBeNull();
+  });
+
+  it("falls back to the attachment label for attachment-only prompts with empty, whitespace, or null userText", () => {
     expect(
       deriveStickyCurrentPromptCandidate({
         isWorking: true,
-        promptItems: [promptItem({ id: "prompt-empty", rowIndex: 0, userText: "   \n\t  " })],
+        promptItems: [promptItem({ id: "prompt-empty", rowIndex: 3, userText: "" })],
       }),
-    ).toBeNull();
+    ).toEqual({
+      id: "prompt-empty",
+      rowIndex: 3,
+      text: "Attachment",
+    });
+    expect(
+      deriveStickyCurrentPromptCandidate({
+        isWorking: true,
+        promptItems: [promptItem({ id: "prompt-null", rowIndex: 5, userText: null })],
+        fallbackText: "Вкладення",
+      }),
+    ).toEqual({
+      id: "prompt-null",
+      rowIndex: 5,
+      text: "Вкладення",
+    });
+    expect(
+      deriveStickyCurrentPromptCandidate({
+        isWorking: true,
+        promptItems: [promptItem({ id: "prompt-ws", rowIndex: 6, userText: "   \n\t  " })],
+        fallbackText: "Attachment",
+      }),
+    ).toEqual({
+      id: "prompt-ws",
+      rowIndex: 6,
+      text: "Attachment",
+    });
+  });
+
+  it("skips leading whitespace before bounding raw length so heavily indented prompts keep their text", () => {
+    const leadingWhitespace = `${" ".repeat(500)}\n${"\t".repeat(199)}`;
+    expect(leadingWhitespace.length).toBe(700);
+    expect(
+      deriveStickyCurrentPromptCandidate({
+        isWorking: true,
+        promptItems: [
+          promptItem({
+            id: "prompt-indented",
+            rowIndex: 2,
+            userText: `${leadingWhitespace}Inspect raw diff scroll container`,
+          }),
+        ],
+        fallbackText: "Attachment",
+      }),
+    ).toEqual({
+      id: "prompt-indented",
+      rowIndex: 2,
+      text: "Inspect raw diff scroll container",
+    });
   });
 
   it("compacts the latest user prompt into a single line while working", () => {
