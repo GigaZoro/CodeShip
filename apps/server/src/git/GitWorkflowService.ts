@@ -87,7 +87,9 @@ export class GitWorkflowService extends Context.Service<
     ) => Effect.Effect<VcsStatusLocalResult, GitManagerServiceError>;
     readonly currentBranch: (cwd: string) => Effect.Effect<string | null, GitManagerServiceError>;
     readonly unmergedWork: (
-      input: VcsStatusInput,
+      input: VcsStatusInput & {
+        readonly remoteDefault?: { readonly mergedPullRequestRepositoryKey?: string };
+      },
     ) => Effect.Effect<VcsUnmergedWorkResult, GitManagerServiceError>;
     readonly upstreamDivergence: (cwd: string) => Effect.Effect<
       {
@@ -560,23 +562,6 @@ export const make = Effect.gen(function* () {
       if (!(yield* detectGitRepositoryForStatus("GitWorkflowService.unmergedWork", input.cwd))) {
         return yield* notRepository();
       }
-      const read = Effect.fnUntraced(function* () {
-        const details = yield* git.statusDetailsLocal(input.cwd, {
-          includeDivergence: false,
-          listAllChanges: true,
-        });
-        // The registry keeps a repository it detected until its .git entries change on disk.
-        if (!details.isRepo) return yield* notRepository();
-        // Status reads a divergence it cannot count as none; this count fails instead.
-        const unmergedCommitCount = details.isDefaultBranch
-          ? 0
-          : yield* git.countUnmergedCommits({ cwd: input.cwd });
-        return {
-          refName: details.branch,
-          changedFileCount: details.workingTree.files.length,
-          unmergedCommitCount,
-        };
-      });
       const remoteDefaultBranch = Effect.fnUntraced(function* (remoteName: string) {
         const named = yield* git.resolveDefaultBranchName(input.cwd, remoteName);
         if (named !== null) return named;
@@ -596,11 +581,50 @@ export const make = Effect.gen(function* () {
         if (remoteBranch === null) return;
         yield* git.fetchRemoteTrackingBranch({ cwd: input.cwd, remoteName, remoteBranch });
       });
-      yield* fetchDefaultBranch().pipe(Effect.timeout(UNMERGED_WORK_FETCH_TIMEOUT), Effect.ignore);
-      const work = yield* read();
-      if (work.unmergedCommitCount === 0) return work;
-      // The count compares the branch with the base T3 recorded for it, else the default branch.
-      const countBase = Effect.fnUntraced(function* (refName: string) {
+      if (input.remoteDefault === undefined) {
+        yield* fetchDefaultBranch().pipe(
+          Effect.timeout(UNMERGED_WORK_FETCH_TIMEOUT),
+          Effect.ignore,
+        );
+      }
+      const details = yield* git.statusDetailsLocal(input.cwd, {
+        includeDivergence: false,
+        listAllChanges: true,
+      });
+      // The registry keeps a repository it detected until its .git entries change on disk.
+      if (!details.isRepo) return yield* notRepository();
+      const changedFileCount = details.workingTree.files.length;
+      const refName = details.branch;
+      const remoteDefault = input.remoteDefault;
+      if (remoteDefault !== undefined && changedFileCount > 0) {
+        return { refName, changedFileCount, unmergedCommitCount: 0 };
+      }
+      const resolveRemoteBase = Effect.fnUntraced(function* () {
+        const remoteName = yield* git.resolvePrimaryRemoteName(input.cwd);
+        const branch = yield* remoteDefaultBranch(remoteName);
+        if (branch === null) {
+          return yield* new GitManagerError({
+            operation: "GitWorkflowService.unmergedWork",
+            cwd: input.cwd,
+            detail: "No remote default branch to compare this checkout with.",
+          });
+        }
+        return { branch, ref: `refs/remotes/${remoteName}/${branch}` };
+      });
+      const base = remoteDefault === undefined ? undefined : yield* resolveRemoteBase();
+      const unmergedCommitCount =
+        base === undefined && details.isDefaultBranch
+          ? 0
+          : yield* git.countUnmergedCommits({
+              cwd: input.cwd,
+              ...(base === undefined ? {} : { baseRef: base.ref }),
+            });
+      const work = { refName, changedFileCount, unmergedCommitCount };
+      if (unmergedCommitCount === 0 || refName === null) return work;
+      // The workspace status compares against the recorded stack base. Admission needs work
+      // that reached the remote default branch because a stack base can still be waiting to land.
+      const countBase = Effect.fnUntraced(function* () {
+        if (base !== undefined) return base.branch;
         const recorded = yield* git.readBranchBase(input.cwd, refName);
         if (recorded !== null) return recorded;
         return yield* git.resolvePrimaryRemoteName(input.cwd).pipe(
@@ -608,19 +632,20 @@ export const make = Effect.gen(function* () {
           Effect.orElseSucceed(() => null),
         );
       });
-      if (work.refName !== null) {
-        // Squash and rebase merges leave the branch's own commits outside the default branch.
-        // A lookup that fails keeps the commits counted, so the warning errs toward showing.
+      const mergedRepository = remoteDefault?.mergedPullRequestRepositoryKey;
+      if (remoteDefault === undefined || mergedRepository !== undefined) {
         const pullRequest = yield* gitManager
-          .branchPullRequest({ cwd: input.cwd, branch: work.refName }, { freshGitState: true })
+          .branchPullRequest({ cwd: input.cwd, branch: refName }, { freshGitState: true })
           .pipe(Effect.orElseSucceed(() => null));
-        // Commits added after the merge are still unmerged, so only the merged head clears them,
-        // and only when it merged into the branch the count compares with.
-        if (pullRequest?.state === "merged" && pullRequest.headSha) {
+        if (
+          pullRequest?.state === "merged" &&
+          pullRequest.headSha &&
+          (mergedRepository === undefined || pullRequest.repositoryKey === mergedRepository)
+        ) {
           const head = yield* git.resolveCommit({ cwd: input.cwd, revision: "HEAD" });
           if (
             head.commitSha === pullRequest.headSha &&
-            pullRequest.baseRef === (yield* countBase(work.refName))
+            pullRequest.baseRef === (yield* countBase())
           ) {
             return { ...work, unmergedCommitCount: 0 };
           }

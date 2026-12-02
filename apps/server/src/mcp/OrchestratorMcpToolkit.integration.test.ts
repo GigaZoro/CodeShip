@@ -1419,10 +1419,9 @@ describe("orchestrator MCP toolkit", () => {
         );
         expect(capabilities.isError).not.toBe(true);
         expect(messageReads).toHaveLength(messageReadsBeforeCapabilities);
-        // The caller check and capacity probe read only thread rows, live run/command counts and
-        // provider threads with background work awaiting a wake, never history.
+        // Capacity reads lifecycle projections without loading provider rosters or message history.
         expect(new Set(projectionTableReads.slice(tableReadsBeforeCapabilities))).toEqual(
-          new Set(["threads", "runs", "subagents", "provider_threads"]),
+          new Set(["threads", "runs", "subagents"]),
         );
         const runReadsBeforeStatus = runReads.length;
         const transferReadsBeforeStatus = transferReads.length;

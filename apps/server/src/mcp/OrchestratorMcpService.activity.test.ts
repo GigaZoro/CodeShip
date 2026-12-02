@@ -1830,7 +1830,8 @@ it("an agent waking an idle implementation thread takes a repository slot", asyn
 
     const refused = yield* wake().pipe(Effect.flip);
     expect(refused.code).toBe("repo_capacity_full");
-    expect(refused.message).toContain("before waking this idle implementation thread");
+    expect(refused.message).toContain("Free a slot before waking this idle thread.");
+    expect(refused.message).toContain("land idle work, or settle or archive an abandoned thread");
     expect(checks).toEqual([{ projectId, wakeThreadId: idleThreadId }]);
     expect(sends).toEqual([]);
 

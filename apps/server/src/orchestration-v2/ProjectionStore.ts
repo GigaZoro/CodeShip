@@ -285,6 +285,7 @@ export interface ProjectionOpenCommandTask {
   readonly threadClosed: "archived" | "deleted" | null;
   readonly label: string | null;
   readonly command: string;
+  readonly processFinished?: boolean;
 }
 
 /** The latest run of a thread that a lost connection stopped, as network recovery reads it. */
@@ -1006,13 +1007,14 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<ActiveTurnWorkspace>,
     ProjectionStoreV2Error
   >;
-  /**
-   * Unsettled worktree threads between turns that something will start again without a new
-   * message: an open delegated task or command, a queued run, background work on its current
-   * provider thread, or a watched pull request.
-   */
-  readonly getWorktreeThreadsAwaitingWake: () => Effect.Effect<
-    ReadonlyArray<{ readonly threadId: ThreadId; readonly projectId: ProjectId }>,
+  /** Unsettled worktrees and any projected work that can wake their thread. */
+  readonly getRepoCapacityWorktrees: () => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: ThreadId;
+      readonly projectId: ProjectId;
+      readonly revision: string;
+      readonly wakeReason: "queued turn" | "active delegate" | "watched pull request" | null;
+    }>,
     ProjectionStoreV2Error
   >;
   /**
@@ -10961,6 +10963,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       readonly subagent_id: string;
       readonly label: string | null;
       readonly command: string;
+      readonly process_finished: 0 | 1;
       readonly thread_title: string | null;
       readonly archived_at: string | null;
       readonly deleted_at: string | null;
@@ -10968,10 +10971,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       SELECT task.thread_id, task.subagent_id,
         json_extract(task.payload_json, '$.title') AS label,
         json_extract(task.payload_json, '$.command.command') AS command,
-        thread.title AS thread_title, thread.archived_at, thread.deleted_at
+        thread.title AS thread_title, thread.archived_at, thread.deleted_at,
+        (process.status IS NOT NULL AND process.status NOT IN ('queued', 'running'))
+          AS process_finished
       FROM orchestration_v2_projection_subagents AS task
       LEFT JOIN orchestration_v2_projection_threads AS thread
         ON thread.thread_id = task.thread_id
+      LEFT JOIN command_runs AS process ON process.task_id = task.subagent_id
       WHERE task.origin = 'app_owned'
         AND task.child_thread_id IS NULL
         AND json_type(task.payload_json, '$.command') = 'object'
@@ -10992,6 +10998,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 : null,
           label: row.label,
           command: row.command,
+          processFinished: row.process_finished === 1,
         })),
       ),
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
@@ -11104,58 +11111,86 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
-    const getWorktreeThreadsAwaitingWake: ProjectionStoreV2Shape["getWorktreeThreadsAwaitingWake"] =
-      () =>
-        sql<{ readonly thread_id: string; readonly project_id: string }>`
-          SELECT t.thread_id, t.project_id
-          FROM orchestration_v2_projection_threads t
-          WHERE t.deleted_at IS NULL
-            AND json_extract(t.payload_json, '$.archivedAt') IS NULL
-            AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
-            AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
-            AND json_extract(t.payload_json, '$.settledAt') IS NULL
-            AND (
-              EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_subagents task
-                WHERE task.thread_id = t.thread_id
-                  AND task.origin = 'app_owned'
-                  AND task.status IN ('pending', 'running', 'waiting')
-                  AND json_type(task.payload_json, '$.result') = 'null'
-              )
-              OR EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_runs r
-                WHERE r.thread_id = t.thread_id
-                  AND r.status = 'queued'
-                  AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1
-              )
-              OR EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_provider_threads provider_thread
-                WHERE provider_thread.thread_id = t.thread_id
-                  AND (
-                    json_extract(t.payload_json, '$.activeProviderThreadId') IS NULL
-                    OR provider_thread.provider_thread_id =
-                      json_extract(t.payload_json, '$.activeProviderThreadId')
-                  )
-                  AND CASE WHEN json_valid(provider_thread.payload_json)
-                    THEN json_array_length(provider_thread.payload_json, '$.pendingBackgroundTasks') > 0
-                    ELSE 0 END
-              )
-              OR EXISTS (
-                SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') link
-                WHERE json_type(link.value, '$.watch') = 'object'
-                  AND json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
-                  AND json_extract(link.value, '$.snapshot.state') IS NOT 'merged'
-              )
-            )
-        `.pipe(
-          Effect.map((rows) =>
-            rows.map((row) => ({
-              threadId: ThreadId.make(row.thread_id),
-              projectId: ProjectId.make(row.project_id),
-            })),
-          ),
-          Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
-        );
+    const getRepoCapacityWorktrees: ProjectionStoreV2Shape["getRepoCapacityWorktrees"] = () =>
+      sql<{
+        readonly thread_id: string;
+        readonly project_id: string;
+        readonly revision: string;
+        readonly wake_reason: "queued turn" | "active delegate" | "watched pull request" | null;
+      }>`
+        SELECT t.thread_id, t.project_id,
+          COALESCE((
+            SELECT r.run_id || ':' || r.status || ':' || COALESCE(r.completed_at, '')
+            FROM orchestration_v2_projection_runs r
+            WHERE r.thread_id = t.thread_id
+            ORDER BY r.ordinal DESC
+            LIMIT 1
+          ), '') || '/' || COALESCE((
+            SELECT MAX(COALESCE(c.ended_at, c.started_at))
+            FROM command_runs c
+            WHERE c.thread_id = t.thread_id
+          ), '') AS revision,
+          CASE
+            WHEN EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runs r
+              WHERE r.thread_id = t.thread_id
+                AND r.status = 'queued'
+                AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+            ) THEN 'queued turn'
+            WHEN EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_subagents task
+              WHERE task.thread_id = t.thread_id
+                AND task.origin = 'app_owned'
+                AND task.status IN ('pending', 'running', 'waiting')
+                AND json_type(task.payload_json, '$.result') = 'null'
+                AND (task.child_thread_id IS NOT NULL
+                  OR json_type(task.payload_json, '$.remoteChild') = 'object')
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_threads child
+                  WHERE child.thread_id = task.child_thread_id
+                    AND (
+                      child.deleted_at IS NOT NULL OR child.archived_at IS NOT NULL
+                      OR (
+                        EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs r
+                          WHERE r.thread_id = child.thread_id
+                            AND r.status IN ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')
+                        )
+                        AND NOT EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs r
+                          WHERE r.thread_id = child.thread_id
+                            AND (r.status IN ('preparing', 'starting', 'running', 'waiting')
+                              OR (r.status = 'queued' AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1))
+                        )
+                      )
+                    )
+                )
+            ) THEN 'active delegate'
+            WHEN EXISTS (
+              SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') link
+              WHERE json_type(link.value, '$.watch') = 'object'
+                AND json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
+                AND json_extract(link.value, '$.snapshot.state') IS NOT 'merged'
+                AND json_extract(link.value, '$.snapshot.state') IS NOT 'closed'
+            ) THEN 'watched pull request'
+          END AS wake_reason
+        FROM orchestration_v2_projection_threads t
+        WHERE t.deleted_at IS NULL
+          AND t.archived_at IS NULL
+          AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
+          AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
+          AND json_extract(t.payload_json, '$.settledAt') IS NULL
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({
+            threadId: ThreadId.make(row.thread_id),
+            projectId: ProjectId.make(row.project_id),
+            revision: row.revision,
+            wakeReason: row.wake_reason,
+          })),
+        ),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
 
     const shellThreadStateFromRow =
       /* Runs once per shell row; the enclosing snapshot or thread read owns the span. */
@@ -12129,7 +12164,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       hasOtherLiveWorktreeOwner: readOnReader(hasOtherLiveWorktreeOwner),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
       getActiveTurnWorkspaces: readOnReader(getActiveTurnWorkspaces),
-      getWorktreeThreadsAwaitingWake: readOnReader(getWorktreeThreadsAwaitingWake),
+      getRepoCapacityWorktrees: readOnReader(getRepoCapacityWorktrees),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getOpenCommandTasks: getOpenCommandTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),

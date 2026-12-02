@@ -11,6 +11,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import type {
   OrchestratorMcpDelegateTaskInput,
+  OrchestratorMcpImplementationSlotHolder,
   OrchestratorMcpMachineCapacity,
   OrchestratorMcpProviderCapability,
 } from "@t3tools/contracts/orchestratorMcp";
@@ -29,6 +30,7 @@ import {
   landingCheckSlots,
   readMachineCheckPolicy,
 } from "@t3tools/shared/machineCheckPolicy";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -45,6 +47,7 @@ import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type * as PeerForwarding from "./PeerForwarding.ts";
 import type * as PeerLinks from "./PeerLinks.ts";
 import type * as RepoCapTuner from "./RepoCapTuner.ts";
+import type * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import {
   isCheckOrTestCommand,
   isLandingOrCheckCommand,
@@ -74,13 +77,12 @@ export interface ReadLocalCapacityDeps {
   readonly projections: Option.Option<
     Pick<
       ProjectionStore.ProjectionStoreV2["Service"],
-      | "getActiveTurnWorkspaces"
-      | "getOpenCommandTasks"
-      | "getThread"
-      | "getWorktreeThreadsAwaitingWake"
+      "getActiveTurnWorkspaces" | "getOpenCommandTasks" | "getThread" | "getRepoCapacityWorktrees"
     >
   >;
   readonly projects: Pick<ProjectService.ProjectService["Service"], "getWithRepositoryIdentity">;
+  readonly targetRepoKeys?: ReadonlyArray<string>;
+  readonly worktreeCapacity?: RepoWorktreeCapacity.RepoWorktreeCapacity["Service"] | undefined;
   /**
    * A thread about to be woken. It stays out of the per-repository counts, and `wakeSlots` says
    * how many slots waking it adds: none when it shares the slot of a landing unit already counted.
@@ -299,6 +301,10 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       let activeThreads = 0;
       let activeLandingCommands = 0;
       const activeImplementationThreadsByRepo: Record<string, number> = {};
+      const implementationSlotHoldersByRepo: Record<
+        string,
+        OrchestratorMcpImplementationSlotHolder[]
+      > = {};
       const unitChildrenByHead = new Map<ThreadId, number>();
 
       if (Option.isNone(deps.projections)) {
@@ -306,45 +312,42 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           activeThreads,
           activeLandingCommands,
           activeImplementationThreadsByRepo,
+          implementationSlotHoldersByRepo,
           unitChildrenByHead,
           wakeSlots: deps.wakeThreadId === undefined ? 0 : 1,
         };
       }
 
       const store = deps.projections.value;
-      const [activeWorkspaces, openCommands, awaitingWake] = yield* Effect.all(
+      const [activeWorkspaces, openCommands, worktrees] = yield* Effect.all(
         [
           fallbackOnNonInterrupt(store.getActiveTurnWorkspaces(), () => []),
           fallbackOnNonInterrupt(store.getOpenCommandTasks, () => []),
-          fallbackOnNonInterrupt(store.getWorktreeThreadsAwaitingWake(), () => []),
+          fallbackOnNonInterrupt(store.getRepoCapacityWorktrees(), () => []),
         ],
         { concurrency: "unbounded" },
       );
 
-      const landingCommands = openCommands.filter(
-        (task) => task.threadClosed === null && isLandingOrCheckCommand(task.command),
+      const liveCommands = openCommands.filter(
+        (task) => task.threadClosed === null && task.processFinished !== true,
       );
       // A lander waiting for its turn holds no checkout. Its live lock accounts for its check.
-      activeLandingCommands = openCommands.filter(
-        ({ threadClosed, command }) =>
-          threadClosed === null &&
+      activeLandingCommands = liveCommands.filter(
+        ({ command }) =>
           !isLandCommand(command) &&
           (isLandingOrCheckCommand(command) || isCheckOrTestCommand(command)),
       ).length;
+      const landingCommands = liveCommands.filter((task) => isLandingOrCheckCommand(task.command));
 
-      const activeThreadIds = new Set<ThreadId>();
-      for (const workspace of activeWorkspaces) {
-        activeThreadIds.add(workspace.threadId);
-      }
+      const turningThreadIds = new Set(activeWorkspaces.map((workspace) => workspace.threadId));
+      const commandThreadIds = new Set(liveCommands.map((command) => command.parentThreadId));
       const landingThreadIds = new Set(landingCommands.map((command) => command.parentThreadId));
-      for (const threadId of landingThreadIds) {
-        activeThreadIds.add(threadId);
-      }
-      // Idle between turns, these hold their repository slot but add no host load.
-      const countedThreadIds = new Set(activeThreadIds);
-      for (const thread of awaitingWake) {
-        countedThreadIds.add(thread.threadId);
-      }
+      const worktreesByThread = new Map(worktrees.map((entry) => [entry.threadId, entry]));
+      const countedThreadIds = new Set([
+        ...turningThreadIds,
+        ...commandThreadIds,
+        ...worktreesByThread.keys(),
+      ]);
       if (deps.wakeThreadId !== undefined) countedThreadIds.add(deps.wakeThreadId);
       let wakeSlots = 0;
 
@@ -368,21 +371,88 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             entry.thread.deletedAt == null,
         );
         activeThreads = liveThreads.filter(
-          ({ threadId }) => activeThreadIds.has(threadId) && threadId !== deps.wakeThreadId,
+          ({ threadId }) =>
+            (turningThreadIds.has(threadId) || landingThreadIds.has(threadId)) &&
+            threadId !== deps.wakeThreadId,
         ).length;
 
         const getThread = (threadId: ThreadId) =>
           fallbackOnNonInterrupt(store.getThread(threadId), () => null);
-        const implementationThreads = yield* Effect.forEach(
-          // A thread switched to a passive intent mid-landing still lands, so it keeps its slot.
-          liveThreads.filter(
-            ({ threadId, thread }) =>
-              !isNonImplementationThread(thread) || landingThreadIds.has(threadId),
-          ),
+        // A thread switched to a passive intent mid-landing still lands, so it keeps its slot.
+        const implementationCandidates = liveThreads.filter(
           ({ threadId, thread }) =>
-            landingUnitHead(thread, getThread).pipe(
-              Effect.map((head) => ({ threadId, thread, head })),
-            ),
+            !isNonImplementationThread(thread) || landingThreadIds.has(threadId),
+        );
+        const projectIds = [
+          ...new Set(implementationCandidates.map(({ thread }) => thread.projectId)),
+        ];
+        const repositories = new Map(
+          yield* Effect.forEach(
+            projectIds,
+            (projectId) =>
+              fallbackOnNonInterrupt(deps.projects.getWithRepositoryIdentity(projectId), () =>
+                Option.none(),
+              ).pipe(
+                Effect.map(
+                  (project) =>
+                    [projectId, Option.getOrUndefined(project)?.repositoryIdentity] as const,
+                ),
+              ),
+            { concurrency: "unbounded" },
+          ),
+        );
+        const { worktreeCapacity, targetRepoKeys } = deps;
+        const implementationThreads = yield* Effect.forEach(
+          implementationCandidates,
+          Effect.fnUntraced(function* ({ threadId, thread }) {
+            const repository = repositories.get(thread.projectId);
+            if (
+              threadId !== deps.wakeThreadId &&
+              (repository == null ||
+                (targetRepoKeys !== undefined &&
+                  !repositoryKeysOf(repository).some((key) => targetRepoKeys.includes(key))))
+            ) {
+              return null;
+            }
+            const worktree = worktreesByThread.get(threadId);
+            let reason =
+              (turningThreadIds.has(threadId) && "active turn") ||
+              (landingThreadIds.has(threadId) && "landing or check command") ||
+              (commandThreadIds.has(threadId) && "running command") ||
+              worktree?.wakeReason ||
+              null;
+            if (reason === null && threadId !== deps.wakeThreadId) {
+              const cwd = thread.worktreePath;
+              if (
+                worktree === undefined ||
+                cwd == null ||
+                worktreeCapacity === undefined ||
+                repository == null
+              ) {
+                return null;
+              }
+              const watchedMerge = thread.pullRequests?.some(
+                (link) =>
+                  link.source !== "stack-dismissed" &&
+                  link.snapshot?.state === "merged" &&
+                  (link.watch !== undefined || link.endedWatch !== undefined),
+              );
+              reason = yield* worktreeCapacity.read({
+                threadId,
+                cwd,
+                revision: worktree.revision,
+                ...(watchedMerge
+                  ? {
+                      mergedPullRequestRepositoryKey:
+                        repository.origin?.canonicalKey ?? repository.canonicalKey,
+                    }
+                  : {}),
+              });
+              if (reason === null) return null;
+            }
+            const head = yield* landingUnitHead(thread, getThread);
+            return { threadId, thread, head, reason };
+          }),
           { concurrency: "unbounded" },
         );
         const unitsByProject = new Map<ProjectId, Map<ThreadId, number>>();
@@ -394,36 +464,45 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           units.set(unit, children);
           unitChildrenByHead.set(unit, children);
         };
-        const woken = implementationThreads.find(({ threadId }) => threadId === deps.wakeThreadId);
-        for (const { threadId, thread, head } of implementationThreads) {
-          if (threadId !== deps.wakeThreadId) addToUnit(threadId, thread.projectId, head);
+        const woken = implementationThreads.find(
+          (entry) => entry !== null && entry.threadId === deps.wakeThreadId,
+        );
+        const holdersByProject = new Map<ProjectId, OrchestratorMcpImplementationSlotHolder[]>();
+        for (const entry of implementationThreads) {
+          if (entry === null || entry.threadId === deps.wakeThreadId) continue;
+          const { threadId, thread, head, reason } = entry;
+          addToUnit(threadId, thread.projectId, head);
+          const holders = holdersByProject.get(thread.projectId) ?? [];
+          holders.push({
+            threadId,
+            title: thread.title ?? threadId,
+            worktreePath: thread.worktreePath ?? null,
+            createdAt: thread.createdAt == null ? "" : DateTime.formatIso(thread.createdAt),
+            reason: reason ?? "implementation",
+            ...(head === null ? {} : { landingUnitHead: head }),
+          });
+          holdersByProject.set(thread.projectId, holders);
         }
         const implementationCountByProject = new Map<ProjectId, number>(
           [...unitsByProject].map(([projectId, units]) => [projectId, landingUnitSlots(units)]),
         );
         // Counted after the others, so its slot is the difference it makes to its own unit.
-        if (woken !== undefined) {
+        if (woken != null) {
           addToUnit(woken.threadId, woken.thread.projectId, woken.head);
           wakeSlots =
             landingUnitSlots(unitsByProject.get(woken.thread.projectId) ?? new Map()) -
             (implementationCountByProject.get(woken.thread.projectId) ?? 0);
         }
 
-        if (implementationCountByProject.size > 0) {
-          const projectEntries = yield* Effect.forEach(
-            [...implementationCountByProject.entries()],
-            ([projectId, count]) =>
-              fallbackOnNonInterrupt(deps.projects.getWithRepositoryIdentity(projectId), () =>
-                Option.none(),
-              ).pipe(Effect.map((project) => ({ project, count }))),
-            { concurrency: "unbounded" },
-          );
-
-          for (const { project, count } of projectEntries) {
-            if (Option.isNone(project) || project.value.repositoryIdentity == null) continue;
-            for (const key of repositoryKeysOf(project.value.repositoryIdentity)) {
+        for (const [projectId, count] of implementationCountByProject) {
+          const repository = repositories.get(projectId);
+          if (repository != null) {
+            for (const key of repositoryKeysOf(repository)) {
               activeImplementationThreadsByRepo[key] =
                 (activeImplementationThreadsByRepo[key] ?? 0) + count;
+              (implementationSlotHoldersByRepo[key] ??= []).push(
+                ...(holdersByProject.get(projectId) ?? []),
+              );
             }
           }
         }
@@ -433,6 +512,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         activeThreads,
         activeLandingCommands,
         activeImplementationThreadsByRepo,
+        implementationSlotHoldersByRepo,
         unitChildrenByHead,
         wakeSlots,
       };
@@ -468,6 +548,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         totalMemoryBytes: hostMetrics.totalMemoryBytes,
         memoryShort,
         activeImplementationThreadsByRepo: projectionCounts.activeImplementationThreadsByRepo,
+        implementationSlotHoldersByRepo: projectionCounts.implementationSlotHoldersByRepo,
       },
       unitChildrenByHead: projectionCounts.unitChildrenByHead,
       wakeSlots: projectionCounts.wakeSlots,

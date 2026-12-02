@@ -177,6 +177,7 @@ import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as RepoCapTuner from "../peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import * as RepoWorktreeCapacity from "../peer/RepoWorktreeCapacity.ts";
 import { withRepoSlotOrUserRequest } from "../peer/RepoCapUserRequest.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
@@ -2099,6 +2100,9 @@ const make = Effect.gen(function* () {
     RepoConcurrencyAdmission.RepoConcurrencyAdmission,
   );
   const repoCapTuner = yield* Effect.serviceOption(RepoCapTuner.RepoCapTuner);
+  const worktreeCapacity = Option.getOrUndefined(
+    yield* Effect.serviceOption(RepoWorktreeCapacity.RepoWorktreeCapacity),
+  );
 
   const readCapacity = () =>
     MachinePlacement.readLocalCapacity({
@@ -2107,6 +2111,7 @@ const make = Effect.gen(function* () {
       projections,
       projects,
       repoCapTuner,
+      worktreeCapacity,
     });
 
   /** Everything a restricted review needs that the request alone can show, checked before any reuse or forwarding. */
@@ -4577,7 +4582,13 @@ const make = Effect.gen(function* () {
               publishedAtMs,
             };
           }),
-          readCapacity(),
+          readCapacity().pipe(
+            Effect.map((capacity) => {
+              if (scope.thread === undefined) return capacity;
+              const { implementationSlotHoldersByRepo: _holders, ...rest } = capacity;
+              return rest;
+            }),
+          ),
         ],
         { concurrency: "unbounded" },
       );

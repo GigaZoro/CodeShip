@@ -2334,6 +2334,7 @@ const restartCancelledWorkSurvivesStaleRunUpdate = Effect.gen(function* () {
 
 const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   const store = yield* ProjectionStore.ProjectionStoreV2;
+  const sql = yield* SqlClient.SqlClient;
   const now = yield* DateTime.now;
   const create = (
     id: string,
@@ -2510,6 +2511,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     id: string,
     origin: "app_owned" | "provider_native",
     status: "running" | "completed",
+    command?: string,
   ) => {
     const threadId = ThreadId.make(id);
     const nodeId = NodeId.make(`node:${id}:task`);
@@ -2531,7 +2533,12 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
         driver,
         providerInstanceId,
         providerThreadId: null,
-        childThreadId: ThreadId.make(`${id}:child`),
+        childThreadId: command === undefined ? ThreadId.make(`${id}:child`) : null,
+        ...(command === undefined
+          ? {}
+          : {
+              command: { command, cwd: "/worktrees/commands", logPath: "/logs", timeoutMinutes: 1 },
+            }),
         nativeTaskRef: null,
         prompt: "Do the work",
         title: id,
@@ -2552,6 +2559,22 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     yield* create(id, { worktreePath: `/worktrees/${id}` });
     yield* addTask(id, origin, status);
   }
+  yield* create("wake:stale-task", { worktreePath: "/worktrees/stale-task" });
+  yield* create("wake:stale-task:child", { worktreePath: null });
+  yield* addRun("wake:stale-task:child", 1, "completed");
+  yield* addTask("wake:stale-task", "app_owned", "running");
+  yield* create("wake:command", { worktreePath: "/worktrees/commands" });
+  yield* addTask("wake:command", "app_owned", "running", "vp run check:changed");
+  yield* sql`
+    INSERT INTO command_runs (task_id, thread_id, run_id, command, cwd, directory, status, started_at, deadline_at)
+    VALUES ('node:wake:command:task', 'wake:command', 'run:command', 'vp run check:changed',
+      '/worktrees/commands', '/logs', 'exited', ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)})
+  `;
+  assert.equal(
+    (yield* store.getOpenCommandTasks).find((task) => task.taskId === "node:wake:command:task")
+      ?.processFinished,
+    true,
+  );
 
   const addProviderThread = (id: string, providerThreadId: ProviderThreadId, working: boolean) =>
     store.apply({
@@ -2587,7 +2610,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     ProviderThreadId.make("provider-thread:background"),
     true,
   );
-  // Work left on a provider thread the chat moved off does not wake it.
+  // A stale provider roster is not evidence that a repo slot is held.
   yield* create("wake:background-replaced", { worktreePath: "/worktrees/background-replaced" });
   yield* addProviderThread(
     "wake:background-replaced",
@@ -2648,13 +2671,14 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   }
 
   assert.deepEqual(
-    (yield* store.getWorktreeThreadsAwaitingWake())
+    (yield* store.getRepoCapacityWorktrees())
+      .filter((thread) => thread.wakeReason !== null)
       .map((thread) => {
         assert.equal(thread.projectId, projectId);
         return thread.threadId;
       })
       .toSorted(),
-    ["thread:active", "wake:background", "wake:pr-watched", "wake:task-open"],
+    ["thread:active", "wake:pr-watched", "wake:task-open"],
   );
 });
 

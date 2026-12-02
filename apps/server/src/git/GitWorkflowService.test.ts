@@ -390,7 +390,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
   it.effect("clears the commits of a merged pull request only up to its head", () => {
     let pullRequest: GitManager.GitBranchPullRequest | null = null;
     return Effect.gen(function* () {
-      const { cwd, git, change, driver, workflow } = yield* unmergedWorkRepo;
+      const { root, cwd, git, change, driver, workflow } = yield* unmergedWorkRepo;
+      const origin = `${root}/origin.git`;
+      yield* git(cwd, ["init", "--bare", "-b", "main", origin]);
+      yield* git(cwd, ["remote", "add", "origin", origin]);
+      yield* git(cwd, ["push", "origin", "main"]);
       yield* git(cwd, ["switch", "-c", "t3/feature"]);
       // T3 records the branch a worktree's branch was cut from.
       yield* git(cwd, ["config", "branch.t3/feature.t3-merge-base", "main"]);
@@ -403,18 +407,26 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
         baseRef: "main",
         headRef: "t3/feature",
         state: "merged",
-        repositoryKey: null,
+        repositoryKey: "github.com/t3/t3",
         updatedAt: null,
         headSha: head.commitSha,
       };
       pullRequest = merged;
       assert.equal((yield* workflow.unmergedWork({ cwd })).unmergedCommitCount, 0);
+      const admission = {
+        cwd,
+        remoteDefault: { mergedPullRequestRepositoryKey: "github.com/t3/t3" },
+      };
+      assert.equal((yield* workflow.unmergedWork(admission)).unmergedCommitCount, 0);
+      pullRequest = { ...merged, repositoryKey: "github.com/other/t3" };
+      assert.equal((yield* workflow.unmergedWork(admission)).unmergedCommitCount, 1);
       // A merge into another branch leaves the commits outside the branch's base.
       pullRequest = { ...merged, baseRef: "staging" };
       assert.equal((yield* workflow.unmergedWork({ cwd })).unmergedCommitCount, 1);
       pullRequest = merged;
       yield* change("after-merge");
       assert.equal((yield* workflow.unmergedWork({ cwd })).unmergedCommitCount, 2);
+      assert.equal((yield* workflow.unmergedWork(admission)).unmergedCommitCount, 2);
       // Without the merged head, the merge cannot vouch for the commits checked out.
       pullRequest = { ...merged, headSha: null };
       assert.equal((yield* workflow.unmergedWork({ cwd })).unmergedCommitCount, 2);
@@ -437,7 +449,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       yield* git(cwd, ["push", "origin", "HEAD:main"]);
       // The local default ref lags behind the remote until the check fetches it.
       yield* git(cwd, ["update-ref", "refs/remotes/origin/main", "refs/heads/main"]);
+      assert.equal(
+        (yield* workflow.unmergedWork({ cwd, remoteDefault: {} })).unmergedCommitCount,
+        1,
+      );
       assert.equal((yield* workflow.unmergedWork({ cwd })).unmergedCommitCount, 0);
+      assert.equal(
+        (yield* workflow.unmergedWork({ cwd, remoteDefault: {} })).unmergedCommitCount,
+        0,
+      );
     }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
   );
 

@@ -1239,6 +1239,17 @@ export const OrchestratorMcpEnvironmentLinksResult = Schema.Struct({
 export type OrchestratorMcpEnvironmentLinksResult =
   typeof OrchestratorMcpEnvironmentLinksResult.Type;
 
+export const OrchestratorMcpImplementationSlotHolder = Schema.Struct({
+  threadId: ThreadId,
+  title: Schema.String,
+  reason: Schema.String,
+  worktreePath: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  landingUnitHead: Schema.optional(ThreadId),
+});
+export type OrchestratorMcpImplementationSlotHolder =
+  typeof OrchestratorMcpImplementationSlotHolder.Type;
+
 export const OrchestratorMcpMachineCapacity = Schema.Struct({
   loadAverage1m: Schema.Finite,
   cpuCores: NonNegativeInt,
@@ -1251,6 +1262,9 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
   totalMemoryBytes: Schema.NullOr(Schema.Finite),
   memoryShort: Schema.Boolean,
   activeImplementationThreadsByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
+  implementationSlotHoldersByRepo: Schema.optional(
+    Schema.Record(Schema.String, Schema.Array(OrchestratorMcpImplementationSlotHolder)),
+  ),
   /** The implementation cap this machine applies per repository key, alias keys included. */
   repoImplementationCapByRepo: Schema.optional(Schema.Record(Schema.String, PositiveInt)),
   /** This machine's latest tuned-cap decision per repository key, so linked machines catch up to it. */

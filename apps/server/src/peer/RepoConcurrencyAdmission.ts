@@ -2,8 +2,12 @@ import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/base
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import { repositoryKeysOf } from "@t3tools/contracts/environment";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
-import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import {
+  OrchestratorMcpFailure,
+  OrchestratorMcpImplementationSlotHolder,
+} from "@t3tools/contracts/orchestratorMcp";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
@@ -23,6 +27,7 @@ import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
 import * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoCapTuning from "./RepoCapTuning.ts";
+import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import { isNonImplementationThread } from "./ThreadIntent.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -36,10 +41,15 @@ const TRANSIENT_PEER_FAILURE_CODES: ReadonlySet<OrchestratorMcpFailure["code"]> 
   "unreachable",
 ]);
 
+type HoldersByRepo = Readonly<
+  Record<string, ReadonlyArray<OrchestratorMcpImplementationSlotHolder>>
+>;
+
 type PeerProbeOutcome =
   | {
       readonly _tag: "answered";
       readonly countsByRepo: Readonly<Record<string, number>>;
+      readonly holdersByRepo: HoldersByRepo | undefined;
       readonly freeCheckSlots: number;
       readonly landingWaitForTurnByRepo: Readonly<Record<string, RepoCapTuner.LandingDayWait>>;
       readonly repoCapDecisionByRepo: Readonly<Record<string, RepoCapTuning.RepoCapDecision>>;
@@ -62,6 +72,7 @@ const decodePeerCapacity = Schema.decodeUnknownOption(
         activeImplementationThreadsByRepo: Schema.optional(
           Schema.Record(Schema.String, Schema.Number),
         ),
+        implementationSlotHoldersByRepo: Schema.optional(Schema.Unknown),
         freeCheckSlots: Schema.optional(Schema.Number),
         landingWaitForTurnByRepo: Schema.optional(
           Schema.Record(
@@ -83,11 +94,17 @@ const decodePeerCapacity = Schema.decodeUnknownOption(
     ),
   }),
 );
+const decodePeerHolders = Schema.decodeUnknownOption(
+  Schema.Record(Schema.String, Schema.Array(OrchestratorMcpImplementationSlotHolder)),
+);
 
 export interface RepoConcurrencyMachineCount {
   readonly environmentId: EnvironmentId | "local";
   readonly label: string;
   readonly count: number;
+  readonly holders?: ReadonlyArray<OrchestratorMcpImplementationSlotHolder>;
+  readonly holderEnvironmentId?: EnvironmentId;
+  readonly inFlight?: number;
 }
 
 interface PeerCount {
@@ -109,6 +126,7 @@ export interface RepoConcurrencyDecision {
   readonly limit: number;
   readonly repoKey: string | null;
   readonly breakdown: ReadonlyArray<RepoConcurrencyMachineCount>;
+  readonly observedAtMs?: number;
   /** The landing chat whose slot this child shares, so it takes none (`requestedCount` 0). */
   readonly sharesSlotOf?: ThreadId;
 }
@@ -170,6 +188,16 @@ export function maxRepoCountForKeys(
   return max;
 }
 
+function repoHoldersForKeys(
+  counts: Readonly<Record<string, number>> | undefined,
+  holders: HoldersByRepo | undefined,
+  keys: ReadonlyArray<string>,
+  count: number,
+) {
+  const key = keys.find((key) => counts?.[key] === count && holders?.[key] !== undefined);
+  return key === undefined ? [] : (holders?.[key] ?? []);
+}
+
 export function formatRepoConcurrencyFailure(
   decision: RepoConcurrencyDecision,
   request: "launch" | "wake" = "launch",
@@ -182,13 +210,47 @@ export function formatRepoConcurrencyFailure(
   const where = details.length > 0 ? ` (${details})` : "";
   const requesting =
     decision.requestedCount > 1 ? ` while requesting ${decision.requestedCount} more` : "";
+  const holders = decision.breakdown.flatMap((entry) => {
+    if (entry.count === 0) return [];
+    const known = (entry.holders ?? []).map((holder) => {
+      const link = formatThreadLink(
+        {
+          environmentId:
+            entry.environmentId === "local"
+              ? (entry.holderEnvironmentId ?? null)
+              : entry.environmentId,
+          threadId: holder.threadId,
+        },
+        holder.title,
+      );
+      const age = Math.max(
+        0,
+        Math.floor(((decision.observedAtMs ?? Number.NaN) - Date.parse(holder.createdAt)) / 60_000),
+      );
+      const details = [
+        holder.threadId,
+        holder.reason,
+        holder.worktreePath,
+        Number.isFinite(age) ? `opened ${age}m ago` : null,
+        holder.landingUnitHead === undefined ? null : `landing unit ${holder.landingUnitHead}`,
+      ].filter((detail) => detail !== null);
+      return `- ${entry.label}: ${link} (${details.join(", ")})`;
+    });
+    const inFlight = entry.inFlight ?? 0;
+    if (inFlight > 0) known.push(`- ${entry.label}: ${inFlight} admission reservations in flight`);
+    if (known.length === 0) known.push(`- ${entry.label}: slot holder details unavailable`);
+    return known;
+  });
+  const holderDetails = holders.length === 0 ? "" : `\nSlot holders:\n${holders.join("\n")}`;
   const next =
     request === "wake"
-      ? "Wait for an active implementation or landing thread to finish before waking this idle implementation thread."
-      : 'Wait for an active implementation or landing thread to finish before starting another. Work that will not land takes no slot: pass a passive intent (research, review, plan, design or brainstorm). Pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.';
+      ? "Free a slot before waking this idle thread."
+      : 'Free a slot before starting another implementation. Work that will not land takes no slot: pass a passive intent (research, review, plan, design or brainstorm). Pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.';
+  const release =
+    "Wait for running work to finish, land idle work, or settle or archive an abandoned thread. Retry after a pending worktree check has finished.";
   return new OrchestratorMcpFailure({
     code: "repo_capacity_full",
-    message: `Repository concurrency limit reached for ${repoLabel}: ${decision.activeCount}/${decision.limit} active or landing implementation threads${where}${requesting}. ${next}`,
+    message: `Repository concurrency limit reached for ${repoLabel}: ${decision.activeCount}/${decision.limit} active or landing implementation threads${where}${requesting}. ${next} ${release}${holderDetails}`,
   });
 }
 
@@ -293,6 +355,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
   const hostResources = yield* Effect.serviceOption(HostResources.HostResources);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const worktreeCapacity = Option.getOrUndefined(
+    yield* Effect.serviceOption(RepoWorktreeCapacity.RepoWorktreeCapacity),
+  );
   const peerLinks = yield* Effect.serviceOption(PeerLinks.PeerLinks);
   const peerMcpClient = yield* Effect.serviceOption(PeerMcpClient.PeerMcpClient);
   const serverEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
@@ -352,7 +417,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const lastPeerObservations = new Map<
     EnvironmentId,
     {
-      readonly countsByRepo: Readonly<Record<string, number>> | undefined;
+      readonly answer: Extract<PeerProbeOutcome, { readonly _tag: "answered" }> | undefined;
       readonly observedAtNanos: bigint;
     }
   >();
@@ -362,11 +427,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const recordPeerObservation = (
     environmentId: EnvironmentId,
     observedAtNanos: bigint,
-    countsByRepo: Readonly<Record<string, number>> | undefined,
+    answer: Extract<PeerProbeOutcome, { readonly _tag: "answered" }> | undefined,
   ) => {
     const last = lastPeerObservations.get(environmentId);
     if (last === undefined || observedAtNanos >= last.observedAtNanos) {
-      lastPeerObservations.set(environmentId, { countsByRepo, observedAtNanos });
+      lastPeerObservations.set(environmentId, { answer, observedAtNanos });
     }
   };
 
@@ -502,6 +567,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             : {
                 _tag: "answered",
                 countsByRepo,
+                holdersByRepo: Option.getOrUndefined(
+                  decodePeerHolders(capacity?.implementationSlotHoldersByRepo),
+                ),
                 freeCheckSlots: Math.max(0, Math.floor(capacity?.freeCheckSlots ?? 0)),
                 landingWaitForTurnByRepo: capacity?.landingWaitForTurnByRepo ?? {},
                 repoCapDecisionByRepo: capacity?.repoCapDecisionByRepo ?? {},
@@ -525,12 +593,19 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const probeStartedAtNanos = yield* Clock.monotonicTimeNanos;
     const outcome = yield* probePeer(client, link.environmentId);
     if (outcome._tag === "answered") {
-      recordPeerObservation(link.environmentId, probeStartedAtNanos, outcome.countsByRepo);
+      recordPeerObservation(link.environmentId, probeStartedAtNanos, outcome);
+      const count = maxRepoCountForKeys(outcome.countsByRepo, targetKeys);
       return {
         entry: {
           environmentId: link.environmentId,
           label: link.label,
-          count: maxRepoCountForKeys(outcome.countsByRepo, targetKeys),
+          count,
+          holders: repoHoldersForKeys(
+            outcome.countsByRepo,
+            outcome.holdersByRepo,
+            targetKeys,
+            count,
+          ),
         } satisfies RepoConcurrencyMachineCount,
         answered: {
           freeCheckSlots: outcome.freeCheckSlots,
@@ -544,13 +619,16 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const lastCounts = outcome.transient ? lastPeerObservations.get(link.environmentId) : undefined;
     const nowNanos = yield* Clock.monotonicTimeNanos;
     const reusable =
-      lastCounts?.countsByRepo !== undefined &&
+      lastCounts?.answer !== undefined &&
       nowNanos - lastCounts.observedAtNanos <= peerCountReuseWindowNanos;
+    const answer = reusable ? lastCounts.answer : undefined;
+    const count = maxRepoCountForKeys(answer?.countsByRepo, targetKeys);
     return {
       entry: {
         environmentId: link.environmentId,
         label: reusable ? `${link.label} (last answer)` : link.label,
-        count: reusable ? maxRepoCountForKeys(lastCounts.countsByRepo, targetKeys) : 0,
+        count,
+        holders: repoHoldersForKeys(answer?.countsByRepo, answer?.holdersByRepo, targetKeys, count),
       } satisfies RepoConcurrencyMachineCount,
       answered: undefined,
     };
@@ -576,6 +654,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       memoryAdmission,
       projections,
       projects,
+      worktreeCapacity,
+      targetRepoKeys: targetKeys,
       wakeThreadId,
     }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
@@ -598,14 +678,24 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           countedChildren !== undefined &&
           countedChildren + (pendingChildrenByHead.get(unitHead) ?? 0) <
             MachinePlacement.LANDING_UNIT_SHARED_CHILDREN;
+        const projectedCount = maxRepoCountForKeys(
+          capacity.activeImplementationThreadsByRepo,
+          targetKeys,
+        );
+        const holderEnvironmentId = Option.getOrUndefined(hereEnvironmentId);
         return {
           entry: {
             environmentId: "local",
             label: "local",
-            count:
-              maxRepoCountForKeys(capacity.activeImplementationThreadsByRepo, targetKeys) +
-              inFlight +
-              inFlightUnitOverflow,
+            count: projectedCount + inFlight + inFlightUnitOverflow,
+            holders: repoHoldersForKeys(
+              capacity.activeImplementationThreadsByRepo,
+              capacity.implementationSlotHoldersByRepo,
+              targetKeys,
+              projectedCount,
+            ),
+            ...(holderEnvironmentId === undefined ? {} : { holderEnvironmentId }),
+            inFlight: inFlight + inFlightUnitOverflow,
           } satisfies RepoConcurrencyMachineCount,
           unitHasRoom,
           wakeSlots,
@@ -619,6 +709,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             environmentId: "local",
             label: "local",
             count: inFlight,
+            inFlight,
           } satisfies RepoConcurrencyMachineCount,
           unitHasRoom: false,
           wakeSlots: requestedCount,
@@ -690,6 +781,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       limit,
       repoKey: targetKeys[0] ?? null,
       breakdown,
+      observedAtMs: yield* Clock.currentTimeMillis,
     } satisfies RepoConcurrencyDecision;
   });
 

@@ -456,7 +456,7 @@ describe("MachinePlacement.readLocalCapacity", () => {
           projections: Option.some({
             getActiveTurnWorkspaces: () => Effect.succeed(activeWorkspaces),
             getOpenCommandTasks: Effect.succeed(openCommands),
-            getWorktreeThreadsAwaitingWake: () => Effect.succeed([]),
+            getRepoCapacityWorktrees: () => Effect.succeed([]),
             getThread: (threadId) => {
               const found = threads.get(threadId);
               return found === undefined

@@ -40,6 +40,7 @@ import * as RepoCapTuner from "../../../peer/RepoCapTuner.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
+import * as RepoWorktreeCapacity from "../../../peer/RepoWorktreeCapacity.ts";
 import { withRepoSlotOrUserRequest } from "../../../peer/RepoCapUserRequest.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
@@ -368,6 +369,9 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const git = yield* GitVcsDriver.GitVcsDriver;
   const repoCapTuner = yield* Effect.serviceOption(RepoCapTuner.RepoCapTuner);
+  const worktreeCapacity = Option.getOrUndefined(
+    yield* Effect.serviceOption(RepoWorktreeCapacity.RepoWorktreeCapacity),
+  );
   const resolve = MachinePlacement.resolveLaunchPlacement({
     scope: input.scope,
     projectId: input.projectId,
@@ -383,6 +387,7 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
         projections,
         projects,
         repoCapTuner,
+        worktreeCapacity,
       }),
     peerLinks: peerLinks.value,
     peerForwarding: forwarding.value,

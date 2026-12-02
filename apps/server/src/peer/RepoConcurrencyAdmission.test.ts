@@ -28,6 +28,7 @@ import {
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
 import { withIsolatedMachineChecks } from "./MachinePlacement.testkit.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -35,6 +36,7 @@ import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoCapTuning from "./RepoCapTuning.ts";
 import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
+import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 
 const GIB = 1024 ** 3;
 const LOCAL_ENV_ID = EnvironmentId.make("env:local");
@@ -116,10 +118,9 @@ function makeAdmissionDependencies(input: {
   readonly activeWorkspaces?: ReadonlyArray<ActiveTurnWorkspace>;
   readonly afterActiveTurnWorkspaces?: Effect.Effect<void>;
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
-  readonly awaitingWake?: ReadonlyArray<{
-    readonly threadId: ThreadId;
-    readonly projectId: ProjectId;
-  }>;
+  readonly worktrees?: Effect.Success<
+    ReturnType<ProjectionStoreV2["Service"]["getRepoCapacityWorktrees"]>
+  >;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
   readonly onPeerList?: () => Effect.Effect<ReadonlyArray<PeerLinkSummary>>;
@@ -157,7 +158,7 @@ function makeAdmissionDependencies(input: {
           return (input.afterActiveTurnWorkspaces ?? Effect.void).pipe(Effect.as(snapshot));
         }),
       getOpenCommandTasks: Effect.succeed(input.openCommands ?? []),
-      getWorktreeThreadsAwaitingWake: () => Effect.succeed(input.awaitingWake ?? []),
+      getRepoCapacityWorktrees: () => Effect.succeed(input.worktrees ?? []),
       getThread: (threadId) => {
         const found = threads.get(threadId);
         return found === undefined
@@ -185,10 +186,9 @@ function makeAdmissionLayer(input: {
   readonly activeWorkspaces?: ReadonlyArray<ActiveTurnWorkspace>;
   readonly afterActiveTurnWorkspaces?: Effect.Effect<void>;
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
-  readonly awaitingWake?: ReadonlyArray<{
-    readonly threadId: ThreadId;
-    readonly projectId: ProjectId;
-  }>;
+  readonly worktrees?: Effect.Success<
+    ReturnType<ProjectionStoreV2["Service"]["getRepoCapacityWorktrees"]>
+  >;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
   readonly onPeerList?: () => Effect.Effect<ReadonlyArray<PeerLinkSummary>>;
@@ -462,10 +462,17 @@ describe("RepoConcurrencyAdmission.check", () => {
         assert.equal(underDecision.allowed, true);
         assert.equal(underDecision.activeCount, 3);
         assert.equal(underDecision.limit, 4);
-        assert.deepEqual(underDecision.breakdown, [
-          { environmentId: "local", label: "local", count: 2 },
-          { environmentId: PEER_A_ID, label: "Zoro-VPS", count: 1 },
-        ]);
+        assert.deepEqual(
+          underDecision.breakdown.map(({ environmentId, label, count }) => ({
+            environmentId,
+            label,
+            count,
+          })),
+          [
+            { environmentId: "local", label: "local", count: 2 },
+            { environmentId: PEER_A_ID, label: "Zoro-VPS", count: 1 },
+          ],
+        );
 
         // Adding a landing-only command thread locally brings local to 3 + peer 1 = 4 -> blocks 5th.
         const atCapLayer = makeAdmissionLayer({
@@ -729,6 +736,249 @@ describe("RepoConcurrencyAdmission.check", () => {
       }),
   );
 
+  it.effect("releases landed worktrees and names the remaining local and peer slot holders", () =>
+    Effect.gen(function* () {
+      const landed = ThreadId.make("thread:landed");
+      const merged = ThreadId.make("thread:merged-pr");
+      const dirty = ThreadId.make("thread:dirty");
+      const busy = ThreadId.make("thread:busy");
+      const unlanded = ThreadId.make("thread:unlanded");
+      const peerHolder = ThreadId.make("thread:peer-holder");
+      const thread = (id: ThreadId, title: string) =>
+        ({
+          id,
+          title,
+          projectId: TARGET_PROJECT_ID,
+          worktreePath: `/worktrees/${id}`,
+          interactionMode: "default",
+          archivedAt: null,
+          createdAt: DateTime.makeUnsafe("2026-11-28T00:00:00Z"),
+        }) as OrchestrationV2AppThread;
+      const deps = makeAdmissionDependencies({
+        worktrees: [landed, merged, dirty, busy, unlanded].map((threadId) => ({
+          threadId,
+          projectId: TARGET_PROJECT_ID,
+          revision: "initial",
+          wakeReason: null,
+        })),
+        openCommands: [
+          {
+            parentThreadId: landed,
+            taskId: NodeId.make("node:finished-command"),
+            threadTitle: "Already landed",
+            threadClosed: null,
+            label: null,
+            command: "node .github/scripts/landing-turn.cjs land",
+            processFinished: true,
+          },
+          {
+            parentThreadId: busy,
+            taskId: NodeId.make("node:running-command"),
+            threadTitle: "Running tests",
+            threadClosed: null,
+            label: null,
+            command: "node script.cjs",
+          },
+        ],
+        threads: new Map([
+          [landed, thread(landed, "Already landed")],
+          [
+            merged,
+            {
+              ...thread(merged, "Squash merged"),
+              pullRequests: [
+                {
+                  host: "github.com",
+                  repository: "GigaZoro/CodeShip",
+                  number: 1,
+                  url: "https://github.com/GigaZoro/CodeShip/pull/1",
+                  source: "agent",
+                  linkedAt: "2026-11-28T00:00:00Z",
+                  snapshot: {
+                    state: "merged",
+                    title: "Squash merged",
+                    headBranch: "topic",
+                    baseBranch: "main",
+                    isDraft: false,
+                    updatedAt: null,
+                    syncedAt: "2026-11-28T00:00:00Z",
+                  },
+                  stack: null,
+                  endedWatch: {
+                    startedAt: "2026-11-28T00:00:00Z",
+                    headSha: "b".repeat(40),
+                    failedChecks: [],
+                    passedChecks: [],
+                    passed: false,
+                    remarksThrough: "2026-11-28T00:00:00Z",
+                    remarkIds: [],
+                    conflicting: false,
+                    wakes: 0,
+                  },
+                },
+              ],
+            },
+          ],
+          [dirty, thread(dirty, "Local edits")],
+          [busy, thread(busy, "Running tests")],
+          [unlanded, thread(unlanded, "Still shipping")],
+        ]),
+        peerLinks: [makeLink(PEER_A_ID)],
+        onPeerCall: () =>
+          Effect.succeed({
+            capacity: {
+              activeImplementationThreadsByRepo: { [REPO_IDENTITY.canonicalKey]: 1 },
+              implementationSlotHoldersByRepo: {
+                [REPO_IDENTITY.canonicalKey]: [
+                  {
+                    threadId: peerHolder,
+                    title: "Peer implementation",
+                    worktreePath: null,
+                    reason: "active turn",
+                    createdAt: "2026-11-28T00:00:00Z",
+                  },
+                ],
+              },
+            },
+          }),
+      });
+      const worktreeCapacity = RepoWorktreeCapacity.layer.pipe(
+        Layer.provide(
+          Layer.mock(GitWorkflowService.GitWorkflowService)({
+            unmergedWork: ({ cwd, remoteDefault }) =>
+              Effect.succeed({
+                refName: "topic",
+                changedFileCount: cwd === `/worktrees/${dirty}` ? 1 : 0,
+                unmergedCommitCount:
+                  cwd === `/worktrees/${unlanded}` ||
+                  (cwd === `/worktrees/${merged}` &&
+                    remoteDefault?.mergedPullRequestRepositoryKey !==
+                      "github.com/gigazoro/codeship")
+                    ? 1
+                    : 0,
+              }).pipe(Effect.delay("100 millis")),
+          }),
+        ),
+      );
+      const decision = yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const check = yield* admission
+          .check({ projectId: TARGET_PROJECT_ID })
+          .pipe(Effect.forkChild);
+        yield* TestClock.adjust("100 millis");
+        return yield* Fiber.join(check);
+      }).pipe(
+        Effect.provide(
+          RepoConcurrencyAdmission.layerLive({ limit: 4 }).pipe(
+            Layer.provide(Layer.merge(deps, worktreeCapacity)),
+          ),
+        ),
+      );
+      assert.equal(decision.activeCount, 4);
+      assert.isFalse(decision.allowed);
+      const message = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(decision).message;
+      assert.include(message, unlanded);
+      assert.include(message, "Still shipping");
+      assert.include(message, "Local edits");
+      assert.include(message, "uncommitted work");
+      assert.include(message, "Running tests");
+      assert.include(message, "running command");
+      assert.include(message, peerHolder);
+      assert.include(message, "Peer implementation");
+      assert.notInclude(message, landed);
+      assert.notInclude(message, merged);
+    }),
+  );
+
+  it.effect("answers admission while an idle worktree check is still running", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:slow-worktree");
+      const initial = {
+        threadId,
+        projectId: TARGET_PROJECT_ID,
+        revision: "first",
+        wakeReason: null,
+      };
+      const worktrees = [initial];
+      const firstCheck = yield* Deferred.make<void>();
+      const secondCheck = yield* Deferred.make<void>();
+      const deps = makeAdmissionDependencies({
+        worktrees,
+        threads: new Map([
+          [
+            threadId,
+            {
+              id: threadId,
+              title: "Slow worktree",
+              projectId: TARGET_PROJECT_ID,
+              worktreePath: "/worktrees/slow",
+              interactionMode: "default",
+              archivedAt: null,
+            } as OrchestrationV2AppThread,
+          ],
+        ]),
+      });
+      const worktreeCapacity = RepoWorktreeCapacity.layer.pipe(
+        Layer.provide(
+          Layer.mock(GitWorkflowService.GitWorkflowService)({
+            unmergedWork: () => {
+              const clean = { refName: "topic", changedFileCount: 0, unmergedCommitCount: 0 };
+              switch (worktrees[0]?.revision) {
+                case "first":
+                  return Deferred.await(firstCheck).pipe(Effect.as(clean));
+                case "after another turn":
+                  return Deferred.await(secondCheck).pipe(
+                    Effect.as({ ...clean, changedFileCount: 1 }),
+                  );
+                default:
+                  return Effect.succeed(clean).pipe(Effect.delay("100 millis"));
+              }
+            },
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const fiber = yield* admission
+          .check({ projectId: TARGET_PROJECT_ID })
+          .pipe(Effect.timeoutOption("500 millis"), Effect.forkChild);
+        yield* TestClock.adjust("500 millis");
+        const decision = yield* Fiber.join(fiber);
+        assert.isTrue(Option.isSome(decision));
+        if (Option.isSome(decision)) {
+          assert.equal(decision.value.activeCount, 1);
+          assert.equal(decision.value.breakdown[0]?.holders?.[0]?.reason, "worktree check pending");
+        }
+
+        yield* Deferred.succeed(firstCheck, undefined);
+        yield* TestClock.adjust("1 millis");
+        const check = admission.check({ projectId: TARGET_PROJECT_ID });
+        assert.equal((yield* check).activeCount, 0);
+
+        worktrees[0] = { ...initial, revision: "after another turn" };
+        const pending = yield* check.pipe(Effect.forkChild);
+        yield* TestClock.adjust("250 millis");
+        const revised = yield* Fiber.join(pending);
+        assert.equal(revised.activeCount, 1);
+        assert.equal(revised.breakdown[0]?.holders?.[0]?.reason, "worktree check pending");
+        yield* Deferred.succeed(secondCheck, undefined);
+        yield* TestClock.adjust("1 millis");
+        assert.equal((yield* check).breakdown[0]?.holders?.[0]?.reason, "uncommitted work");
+
+        worktrees[0] = { ...initial, revision: "landed in a later turn" };
+        const promptCheck = yield* check.pipe(Effect.forkChild);
+        yield* TestClock.adjust("100 millis");
+        assert.equal((yield* Fiber.join(promptCheck)).activeCount, 0);
+      }).pipe(
+        Effect.provide(
+          RepoConcurrencyAdmission.layerLive({ limit: 1 }).pipe(
+            Layer.provide(Layer.merge(deps, worktreeCapacity)),
+          ),
+        ),
+      );
+    }),
+  );
+
   it.effect(
     "counts an idle implementation thread waiting on its own work, except the one being woken",
     () =>
@@ -745,9 +995,19 @@ describe("RepoConcurrencyAdmission.check", () => {
           activeWorkspaces: [
             { threadId: running, projectId: TARGET_PROJECT_ID, worktreePath: "/worktrees/run" },
           ],
-          awaitingWake: [
-            { threadId: idleAwaiting, projectId: TARGET_PROJECT_ID },
-            { threadId: idleReview, projectId: TARGET_PROJECT_ID },
+          worktrees: [
+            {
+              threadId: idleAwaiting,
+              projectId: TARGET_PROJECT_ID,
+              revision: "initial",
+              wakeReason: "active delegate",
+            },
+            {
+              threadId: idleReview,
+              projectId: TARGET_PROJECT_ID,
+              revision: "initial",
+              wakeReason: "active delegate",
+            },
           ],
           threads: new Map([
             [running, implementation],
@@ -1330,9 +1590,11 @@ describe("RepoConcurrencyAdmission landing units", () => {
             makeAdmissionDependencies({
               ...fixture,
               // `idleOther` waits on nothing, so it holds no slot until it is woken.
-              awaitingWake: [head, idleChild].map((threadId) => ({
+              worktrees: [head, idleChild].map((threadId) => ({
                 threadId,
                 projectId: TARGET_PROJECT_ID,
+                revision: "initial",
+                wakeReason: "active delegate",
               })),
             }),
           ),
