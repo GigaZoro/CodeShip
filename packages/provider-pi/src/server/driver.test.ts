@@ -6,6 +6,7 @@ import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
@@ -49,6 +50,9 @@ const personalSkill = {
 const makePiSpawner = Effect.fnUntraced(function* (
   discovery: { readonly state?: unknown; readonly models?: ReadonlyArray<unknown> } = {},
 ) {
+  const path = yield* Path.Path;
+  const isMachineProbe = (cwd: string | undefined) =>
+    cwd !== undefined && path.basename(cwd) === "pi-status-probe";
   const pendingCommand = yield* Deferred.make<void>();
   const launches: Array<ChildProcess.StandardCommand> = [];
   const spawner = makePiProtocolSpawner((command) =>
@@ -77,7 +81,7 @@ const makePiSpawner = Effect.fnUntraced(function* (
               ? {
                   commands: [
                     personalSkill,
-                    ...(cwd?.endsWith("/pi-status-probe")
+                    ...(isMachineProbe(cwd)
                       ? []
                       : [
                           {
@@ -112,7 +116,7 @@ const makePiSpawner = Effect.fnUntraced(function* (
       });
     }),
   );
-  return { spawner, launches, pendingCommand };
+  return { spawner, launches, pendingCommand, isMachineProbe };
 });
 
 const create = (config: Partial<PiSettings> = {}, enabled = true) =>
@@ -128,7 +132,7 @@ const create = (config: Partial<PiSettings> = {}, enabled = true) =>
 it.layer(layerTest)("PiDriver workspace discovery", (it) => {
   it.effect("keeps each workspace's skills and commands separate from the machine catalog", () =>
     Effect.gen(function* () {
-      const { spawner, launches } = yield* makePiSpawner();
+      const { spawner, launches, isMachineProbe } = yield* makePiSpawner();
       const instance = yield* create({ launchArgs: '--approve --skill "extra skill"' }).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       );
@@ -174,10 +178,7 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
       // Discovery processes are stopped as soon as they answer, so neither may start Pi's
       // network refresh at launch.
       assert.isFalse(launches.some((launch) => launch.options.cwd === "/machine"));
-      for (const isLaunch of [
-        (cwd: string | undefined) => cwd?.endsWith("/pi-status-probe") === true,
-        (cwd: string | undefined) => cwd === "/first",
-      ]) {
+      for (const isLaunch of [isMachineProbe, (cwd: string | undefined) => cwd === "/first"]) {
         const discovery = launches.find(
           (launch) => isLaunch(launch.options.cwd) && launch.args.includes("--mode"),
         );

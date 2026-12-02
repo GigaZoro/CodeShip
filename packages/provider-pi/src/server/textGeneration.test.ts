@@ -85,7 +85,7 @@ it.effect("runs Pi offline, since the process is stopped as soon as it answers",
   Effect.gen(function* () {
     const pi = yield* makeFakePi(JSON.stringify({ subject: "Update README", body: "" }));
     const launches: Array<ReadonlyArray<string>> = [];
-    const spawner = ChildProcessSpawner.make((command) => {
+    const spawner = makePiProtocolSpawner((command) => {
       if (ChildProcess.isStandardCommand(command)) launches.push(command.args.map(String));
       return pi.spawner.spawn(command);
     });
