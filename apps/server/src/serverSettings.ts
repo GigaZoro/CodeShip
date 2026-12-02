@@ -520,6 +520,34 @@ const decodeSettingsFileJsonExit = Schema.decodeUnknownExit(fromLenientJson(Sche
 const decodePersistedServerSettingsExit = Schema.decodeUnknownExit(PersistedServerSettings);
 
 /**
+ * Each settings key this build no longer reads whose stored value moves to the keys that replace it.
+ * The one place to retire or rename a key: each value it returns must decode, or the whole file
+ * falls back to defaults. A key without an entry here is dropped when the file is next written.
+ */
+type RetiredSettingsKeys = Readonly<
+  Record<string, (value: unknown) => Partial<Record<keyof ServerSettings, unknown>>>
+>;
+const RETIRED_SETTINGS_KEYS: RetiredSettingsKeys = {};
+
+/** A parsed settings file in the current shape; a key the file already sets keeps its value. */
+export function migrateRetiredSettingsKeys(
+  stored: unknown,
+  retired: RetiredSettingsKeys = RETIRED_SETTINGS_KEYS,
+): unknown {
+  if (stored === null || typeof stored !== "object" || Array.isArray(stored)) return stored;
+  const migrated: Record<string, unknown> = { ...stored };
+  for (const [key, replacements] of Object.entries(retired)) {
+    if (!Object.hasOwn(migrated, key)) continue;
+    const value = migrated[key];
+    delete migrated[key];
+    for (const [next, nextValue] of Object.entries(replacements(value))) {
+      if (nextValue !== undefined && !Object.hasOwn(stored, next)) migrated[next] = nextValue;
+    }
+  }
+  return migrated;
+}
+
+/**
  * The settings on disk with the managed policy laid over them, read without the service: no
  * database, no write, no legacy migration. A missing or unreadable file reads as the defaults.
  */
@@ -552,7 +580,9 @@ function decodeSettingsFile(
   const parsed = decodeSettingsFileJsonExit(raw);
   const decoded = Exit.isFailure(parsed)
     ? parsed
-    : decodePersistedServerSettingsExit(managed.withDefaults(parsed.value));
+    : decodePersistedServerSettingsExit(
+        managed.withDefaults(migrateRetiredSettingsKeys(parsed.value)),
+      );
   const legacy = decodeLegacyProviderSettingsJsonExit(raw);
   const failure = Exit.isFailure(decoded)
     ? decoded.cause
@@ -899,7 +929,7 @@ const make = Effect.gen(function* () {
   const readStoredSettings = Effect.gen(function* () {
     if (!(yield* readConfigExists)) return undefined;
     const parsed = decodeSettingsFileJsonExit(yield* readRawConfig);
-    return Exit.isSuccess(parsed) ? parsed.value : undefined;
+    return Exit.isSuccess(parsed) ? migrateRetiredSettingsKeys(parsed.value) : undefined;
   });
 
   const writeSettingsAtomically = Effect.fnUntraced(

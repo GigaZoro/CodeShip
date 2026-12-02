@@ -15,6 +15,7 @@ import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
   OrchestrationV2RuntimeRequest,
+  OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { assert, it } from "@effect/vitest";
@@ -624,10 +625,11 @@ it.effect("sql: a subagent thread becomes a candidate once its parent is done", 
 );
 const recordTask = Effect.fn(function* (
   parentId: ThreadId,
-  childThreadId: ThreadId,
+  childThreadId: ThreadId | null,
   name: string,
   task: {
     readonly origin?: "provider_native";
+    readonly completionDelivery?: OrchestrationV2Subagent["completionDelivery"];
     readonly status: "running" | "completed" | "failed";
     readonly result: string | null;
     readonly startedAt: DateTime.Utc;
@@ -906,6 +908,54 @@ it.effect("sql: a provider-native subagent with no run settles once its task end
       if (status === "running") assert.deepEqual(yield* ids(), [parent]);
     }
     assert.deepEqual(new Set(yield* ids()), new Set([parent, child]));
+  }).pipe(Effect.provide(layerSql)),
+);
+
+// A finished task's wake run is requested after its result lands, so the chat looks idle until then.
+it.effect("sql: a finished task whose result has not reached the agent yet holds its chat", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const recent = DateTime.subtract(now, { minutes: 1 });
+    const withTask = Effect.fn(function* (
+      state: NonNullable<OrchestrationV2Subagent["completionDelivery"]>["state"],
+      landedAt: DateTime.Utc,
+      status: "running" | "completed" = "completed",
+    ) {
+      const name = `task-${state}-${status}-${DateTime.toEpochMillis(landedAt)}`;
+      const threadId = yield* createThread(name);
+      yield* createRun(threadId);
+      yield* recordTask(threadId, null, `command-${name}`, {
+        status,
+        result: status === "running" ? null : "Exited with code 0.",
+        completionDelivery: { state, observedByRunId: null },
+        startedAt: landedAt,
+        completedAt: status === "running" ? null : landedAt,
+        updatedAt: landedAt,
+      });
+      return threadId;
+    });
+    const threads = [
+      yield* withTask("claimed", recent),
+      yield* withTask("pending", recent),
+      yield* withTask("delivered", recent),
+      yield* withTask("acknowledged", recent),
+      yield* withTask("disposed", recent),
+      // A delivery that never arrives stops holding its chat once the grace runs out.
+      yield* withTask("claimed", old),
+      // A follow-up to a child is pending before it finishes; it has no result to deliver yet.
+      yield* withTask("pending", recent, "running"),
+    ];
+    const candidates = new Map(
+      (yield* store.getSettlementCandidates()).map((thread) => [thread.id, thread]),
+    );
+    assert.deepEqual(
+      threads.map((id) => {
+        const candidate = candidates.get(id);
+        return candidate && isAutoSettlementCandidate(candidate, DateTime.toEpochMillis(now));
+      }),
+      [false, false, true, true, true, true, true],
+    );
+    assert.deepEqual(candidates.get(threads[0]!)?.pendingTaskResultAt, recent);
   }).pipe(Effect.provide(layerSql)),
 );
 

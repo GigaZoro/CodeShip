@@ -1,5 +1,15 @@
 import {
+  DIFF_EMPHASIS_MIX,
+  DIFF_SURFACE_MIX,
+  HUNK_SURFACE_MIX,
+  type ThemeAppearance,
+  type ThemeDiffToolRole,
+  type ThemeDiffToolRoles,
+} from "@t3tools/shared/themePalettes";
+import {
+  mixThemeColors,
   readableThemeColorOn,
+  resolveDiffToolRoles,
   themeColorContrast,
   type ThemeColorRole,
   type ThemeColors,
@@ -112,4 +122,83 @@ export function fixThemeContrastPair(colors: ThemeColors, pair: ThemeContrastPai
 
 export function fixAllThemeContrast(colors: ThemeColors): ThemeColors {
   return themeContrastFailures(colors).reduce(fixThemeContrastPair, colors);
+}
+
+export type DiffToolContrastFailure = Readonly<{
+  foreground: ThemeDiffToolRole | ThemeColorRole;
+  background: ThemeDiffToolRole | ThemeColorRole | "diffAddedEmphasis" | "diffRemovedEmphasis";
+  /** The surface the row tint is mixed from: the code surface, or the canvas the main diff panel paints on. */
+  base: "codeBackground" | "canvas";
+  ratio: number;
+  minimum: number;
+}>;
+
+/**
+ * Diff and tool roles on the surfaces they are painted on. Row tints mix from the code surface in
+ * the file viewer and from the canvas in the main diff panel, so each is checked on both.
+ */
+export function diffToolContrastFailures(
+  colors: ThemeColors,
+  roles: ThemeDiffToolRoles | undefined,
+  appearance: ThemeAppearance,
+): ReadonlyArray<DiffToolContrastFailure> {
+  const resolved = resolveDiffToolRoles(colors, roles, appearance);
+  const failures: DiffToolContrastFailure[] = [];
+  const check = (
+    foreground: DiffToolContrastFailure["foreground"],
+    foregroundColor: string,
+    background: DiffToolContrastFailure["background"],
+    backgroundColor: string,
+    base: DiffToolContrastFailure["base"],
+    minimum: number,
+  ) => {
+    const ratio = themeColorContrast(foregroundColor, backgroundColor);
+    const seen = failures.some(
+      (failure) =>
+        failure.foreground === foreground &&
+        failure.background === background &&
+        failure.ratio === ratio,
+    );
+    if (ratio < minimum && !seen) failures.push({ foreground, background, base, ratio, minimum });
+  };
+
+  for (const base of ["codeBackground", "canvas"] as const) {
+    const under = colors[base];
+    for (const [role, surface] of [
+      ["diffAdded", "diffAddedSurface"],
+      ["diffRemoved", "diffRemovedSurface"],
+    ] as const) {
+      const roleColor = resolved[role].color;
+      const surfaceColor = resolved[surface].explicit
+        ? resolved[surface].color
+        : mixThemeColors(under, roleColor, DIFF_SURFACE_MIX);
+      const emphasis = mixThemeColors(under, roleColor, DIFF_EMPHASIS_MIX);
+      check("codeForeground", colors.codeForeground, surface, surfaceColor, base, TEXT_CONTRAST);
+      check(role, roleColor, surface, surfaceColor, base, UI_CONTRAST);
+      check(
+        "codeForeground",
+        colors.codeForeground,
+        `${role}Emphasis`,
+        emphasis,
+        base,
+        TEXT_CONTRAST,
+      );
+      check(role, roleColor, base, under, base, TEXT_CONTRAST);
+    }
+    const hunkSurface = resolved.diffHunkSurface.explicit
+      ? resolved.diffHunkSurface.color
+      : mixThemeColors(under, colors.codeForeground, HUNK_SURFACE_MIX);
+    check("diffHunk", resolved.diffHunk.color, "diffHunkSurface", hunkSurface, base, TEXT_CONTRAST);
+  }
+  check(
+    "toolRunning",
+    resolved.toolRunning.color,
+    "canvas",
+    colors.canvas,
+    "canvas",
+    TEXT_CONTRAST,
+  );
+  check("toolError", resolved.toolError.color, "canvas", colors.canvas, "canvas", TEXT_CONTRAST);
+  check("toolSuccess", resolved.toolSuccess.color, "canvas", colors.canvas, "canvas", UI_CONTRAST);
+  return failures;
 }

@@ -1,6 +1,5 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -20,7 +19,7 @@ const {
     resolveRemoteConfig,
   },
 } = require("./landing-turn.cjs");
-const { copyLanderScripts, setup } = require("./landing-turn.testkit.cjs");
+const { copyLanderScripts, runShell, setup } = require("./landing-turn.testkit.cjs");
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- plain CommonJS node:test script
 const POSIX_ONLY = { skip: process.platform === "win32" };
@@ -33,29 +32,6 @@ function recordsOf(lander) {
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line));
-}
-
-function runShell(command, env) {
-  return new Promise((resolve, reject) => {
-    const child = spawn("sh", ["-c", command], {
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const stdout = [];
-    const stderr = [];
-    child.stdout.on("data", (chunk) => stdout.push(chunk));
-    child.stderr.on("data", (chunk) => stderr.push(chunk));
-    child.on("error", reject);
-    child.on("close", (code, signal) =>
-      resolve({
-        code,
-        signal,
-        stopped: false,
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: Buffer.concat(stderr).toString("utf8"),
-      }),
-    );
-  });
 }
 
 test("AB#7790: isSelfRemoteTarget matches local hostname, short name, user@host, IPv6 brackets, and loopback without matching other hosts", () => {

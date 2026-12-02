@@ -1677,6 +1677,7 @@ it.effect.each([
                   },
                   runs: raced ? [...runs, nextRun] : runs,
                   turnItems: [],
+                  subagents: [],
                   messages: [
                     { id: MessageId.make("original"), runId, role: "user" as const },
                     {
@@ -1915,6 +1916,7 @@ it.effect.each([
                     completedAt: DateTime.makeUnsafe("2026-09-13T07:00:00.000Z"),
                   },
                 ],
+                subagents: [],
                 turnItems:
                   steerCompletedAt === null
                     ? []
@@ -1983,6 +1985,7 @@ it.effect.each([
                 },
                 runs: [{ id: runId, ordinal: 1, status, startedAt: null, completedAt }],
                 turnItems: [],
+                subagents: [],
               } as unknown as OrchestrationV2ThreadProjection),
             dispatch: (command) =>
               Effect.sync(() => {
@@ -2012,6 +2015,137 @@ it.effect.each([
             : [expect.objectContaining({ type: "thread.archive", onlyIfNoQueuedMessage: true })],
       );
     }),
+);
+
+it.effect.each([
+  // The result lands a moment before the run that hands it to the agent is requested.
+  {
+    name: "waits for a finished task's result to start its run",
+    resultFirst: 0,
+    outcome: "settles after the wake, without settling first" as const,
+  },
+  // A delivery that never arrives stops holding the settle once its grace runs out.
+  {
+    name: "settles past a result whose delivery never arrived",
+    resultFirst: -11 * 60_000,
+    outcome: "settles now" as const,
+  },
+])("organizeAfterRun $name as the turn ends", ({ outcome, resultFirst }) =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:thread-management:settle-after-task-result");
+    const threadId = ThreadId.make("thread:thread-management:settle-after-task-result");
+    const runId = RunId.make("run:thread-management:settle-after-task-result");
+    const wakeRunId = RunId.make("run:thread-management:settle-after-task-result:next");
+    const wakeMessageId = MessageId.make("message:thread-management:settle-after-task-result");
+    const completedAt = DateTime.makeUnsafe("2026-09-13T07:00:01.000Z");
+    const wakeCompletedAt = DateTime.makeUnsafe("2026-09-13T07:00:05.000Z");
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    let wakeStatus: "running" | "completed" = "running";
+    let wakeRequested = false;
+    const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+    const subscribed = yield* Deferred.make<void>();
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          restartContinuationPending: () => Effect.succeed(false),
+          listThreadsOrganizingAfterRun: () => Effect.succeed([]),
+          streamStoredEventsFrom: () =>
+            Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromQueue(events)),
+            ),
+          getThreadRecords: (_threadId, fields) =>
+            Effect.sync(() => {
+              const undelivered = !wakeRequested;
+              const records = {
+                thread: {
+                  id: threadId,
+                  projectId,
+                  deletedAt: null,
+                  organizeAfterRun: { runId, action: "settle" },
+                },
+                runs: [
+                  { id: runId, ordinal: 1, status: "completed", startedAt: null, completedAt },
+                  ...(wakeRequested
+                    ? [
+                        {
+                          id: wakeRunId,
+                          ordinal: 2,
+                          status: wakeStatus,
+                          userMessageId: wakeMessageId,
+                          startedAt: completedAt,
+                          completedAt: wakeStatus === "completed" ? wakeCompletedAt : null,
+                        },
+                      ]
+                    : []),
+                ],
+                turnItems: [],
+                messages: [{ id: wakeMessageId, role: "user", delegatedCompletion: {} }],
+                subagents: undelivered
+                  ? [
+                      {
+                        status: "completed",
+                        completionDelivery: { state: "claimed", observedByRunId: null },
+                        updatedAt: DateTime.makeUnsafe(resultFirst),
+                      },
+                    ]
+                  : [],
+              } as unknown as OrchestrationV2ThreadProjection;
+              // Its wake run is requested once the settle has seen the result waiting.
+              if (undelivered && (fields as ReadonlyArray<string>).includes("subagents")) {
+                wakeRequested = true;
+              }
+              return records;
+            }),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              dispatched.push(command);
+              return { sequence: 1, storedEvents: [] } as never;
+            }),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(layerTest),
+    );
+
+    const organizing = yield* service
+      .organizeAfterRun({ projectId, threadId, runId, action: "settle" })
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    if (outcome === "settles after the wake, without settling first") {
+      yield* Deferred.await(subscribed);
+      expect(dispatched).toEqual([]);
+      wakeStatus = "completed";
+      yield* Queue.offer(events, {
+        sequence: 1,
+        event: {
+          type: "run.updated",
+          threadId,
+          payload: {
+            id: wakeRunId,
+            ordinal: 2,
+            status: "completed",
+            userMessageId: wakeMessageId,
+            startedAt: completedAt,
+            completedAt: wakeCompletedAt,
+          },
+        },
+      } as unknown as OrchestrationV2StoredEvent);
+    }
+    yield* Fiber.join(organizing);
+
+    const clears = { type: "thread.organize-after-run.set", organizeAfterRun: null };
+    expect(dispatched).toMatchObject(
+      outcome === "settles now"
+        ? [{ type: "thread.settle", settledAt: completedAt }, clears]
+        : [{ type: "thread.settle", settledAt: wakeCompletedAt }, clears],
+    );
+  }),
 );
 
 it.effect.each([

@@ -22,7 +22,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
 /** Bump when the analysis changes, so stored analyses are made again. */
-export const ANALYZER_VERSION = 4;
+export const ANALYZER_VERSION = 5;
 
 export interface AnalysisThread {
   readonly threadId: ThreadId;
@@ -801,6 +801,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
   const files = new Set<string>();
   const filesByRun = new Map<string, Set<string>>();
   let compactions = 0;
+  let compactionMs = 0;
   let handoffs = 0;
   let interrupts = 0;
   const interruptedRuns = new Set<string>();
@@ -840,6 +841,9 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
       }
       case "compaction": {
         compactions += 1;
+        const start = epoch(item.startedAt);
+        const end = epoch(item.completedAt);
+        if (start !== null && end !== null && end > start) compactionMs += end - start;
         const at = itemAt(item);
         if (at !== null) markers.push({ at: iso(at), kind: "compaction", detail: null });
         break;
@@ -1322,7 +1326,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
     findings.push({
       code: "context_compacted",
       severity: compactions >= 2 ? "medium" : "low",
-      wastedMs: 0,
+      wastedMs: compactionMs,
       count: compactions,
       detail: null,
     });

@@ -136,7 +136,7 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
             <span
               className={cn(
                 "block truncate text-3xs text-muted-foreground",
-                summary.active ? "text-info" : summary.failed && "text-destructive-foreground",
+                summary.active ? "text-tool-running" : summary.failed && "text-tool-error-icon",
               )}
             >
               {statusSummary}

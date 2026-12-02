@@ -1,15 +1,49 @@
-import { t } from "~/i18n";
+import { msg, t, type Message } from "~/i18n";
 import { memo, useEffect, useRef, useState } from "react";
+import type { ThemeDiffToolRole } from "@t3tools/shared/themePalettes";
 import { isThemeColor, themeColorToHex, type ThemeColorRole } from "../../themePalette";
 import { cn } from "../../lib/utils";
 import { hexToHsv, hsvToHex, type HsvColor } from "../../lib/color";
 import { ColorHueSlider, ColorSaturationValuePlane } from "../ui/color-picker";
+import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+
+const DIFF_TOOL_ROLE_LABELS: Record<
+  ThemeDiffToolRole | "diffAddedEmphasis" | "diffRemovedEmphasis",
+  Message
+> = {
+  diffAdded: msg("Diff added"),
+  diffRemoved: msg("Diff removed"),
+  diffHunk: msg("Diff hunk header text"),
+  toolRunning: msg("Tool running"),
+  toolSuccess: msg("Tool success"),
+  toolError: msg("Tool error"),
+  diffAddedSurface: msg("Diff added background"),
+  diffRemovedSurface: msg("Diff removed background"),
+  diffHunkSurface: msg("Diff hunk header background"),
+  diffAddedEmphasis: msg("Diff added changed words"),
+  diffRemovedEmphasis: msg("Diff removed changed words"),
+};
+
+export function getThemeDiffToolRoleLabel(role: keyof typeof DIFF_TOOL_ROLE_LABELS): string {
+  return t(DIFF_TOOL_ROLE_LABELS[role]);
+}
+
+export function getThemeContrastRoleLabel(
+  role: keyof typeof DIFF_TOOL_ROLE_LABELS | ThemeColorRole,
+): string {
+  return role in DIFF_TOOL_ROLE_LABELS
+    ? getThemeDiffToolRoleLabel(role as keyof typeof DIFF_TOOL_ROLE_LABELS)
+    : getThemeRoleLabel(role as ThemeColorRole);
+}
+
 export function getThemeRoleLabel(role: ThemeColorRole): string {
   const labels: Partial<Record<ThemeColorRole, string>> = {
     canvas: t("Background"),
+    codeBackground: t("Code background"),
+    codeForeground: t("Code text"),
     toolbar: t("Toolbar background"),
     toolbarForeground: t("Toolbar text"),
     toolbarBorder: t("Toolbar border"),
@@ -420,6 +454,83 @@ export const ThemeColorField = memo(function ThemeColorField({
           value={hexText}
         />
       </div>
+    </div>
+  );
+});
+
+/** A colour a theme may leave unset; unset shows the colour derived from the palette. */
+export const ThemeOptionalColorField = memo(function ThemeOptionalColorField({
+  id,
+  label,
+  value,
+  derivedValue,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: string | undefined;
+  derivedValue: string;
+  onChange: (value: string | undefined) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const shown = value ?? derivedValue;
+  const isColorValue = isThemeColor(shown);
+  const invalid = draft !== null && !isThemeColor(draft);
+  const errorId = `${id}-error`;
+  return (
+    <div
+      className="flex min-h-11 min-w-0 flex-wrap items-center gap-x-2 rounded-lg px-2 py-1.5"
+      data-theme-color-role={id}
+    >
+      <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">{label}</span>
+      <div className="ml-auto flex shrink-0 items-center gap-2">
+        {value === undefined ? (
+          <span className="text-xs text-muted-foreground">{t("Derived")}</span>
+        ) : (
+          <Button
+            onClick={() => {
+              setDraft(null);
+              onChange(undefined);
+            }}
+            size="xs"
+            variant="ghost"
+          >
+            {t("Use derived")}
+          </Button>
+        )}
+        <ThemeColorPicker
+          label={label}
+          onChange={(next) => {
+            setDraft(null);
+            onChange(next);
+          }}
+          value={isColorValue ? shown : "#000000"}
+        />
+        <Input
+          aria-describedby={invalid ? errorId : undefined}
+          aria-invalid={invalid}
+          aria-label={t("{color} hex value", { color: label })}
+          className="w-28 shrink-0"
+          font="mono"
+          id={`${id}-hex`}
+          nativeInput
+          onBlur={() => setDraft(null)}
+          onChange={(event) => {
+            const next = event.currentTarget.value;
+            setDraft(next);
+            if (isThemeColor(next)) onChange(next);
+          }}
+          size="compact"
+          value={
+            draft ?? (value === undefined ? (themeColorToHex(derivedValue) ?? derivedValue) : value)
+          }
+        />
+      </div>
+      {invalid ? (
+        <p className="basis-full text-right text-xs text-destructive-foreground" id={errorId}>
+          {t("Enter a valid colour such as #1a2b3c.")}
+        </p>
+      ) : null}
     </div>
   );
 });

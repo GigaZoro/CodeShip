@@ -287,6 +287,49 @@ export function formatDayAwareTimestamp(
   return `${formatNumericDate(date, messageDay.year === today.year, timeZone)} ${time}`;
 }
 
+const BUILD_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
+const buildDayFormatter = new Intl.DateTimeFormat(timestampLocale, {
+  month: "numeric",
+  day: "numeric",
+  timeZone: "UTC",
+});
+const buildDayWithYearFormatter = new Intl.DateTimeFormat(timestampLocale, {
+  month: "numeric",
+  day: "numeric",
+  year: "numeric",
+  timeZone: "UTC",
+});
+
+/**
+ * When a release was cut, as an absolute label that does not drift while it stays on screen: a day-aware local
+ * time for an instant, or the calendar day for a bare UTC build day (a version names its day, not its time).
+ */
+export function formatReleaseTimestamp(
+  releasedAt: string,
+  timestampFormat: TimestampFormat,
+  nowMs: number = Date.now(),
+): string {
+  const now = new Date(nowMs);
+  const buildDay = BUILD_DAY.exec(releasedAt);
+  if (buildDay) {
+    const day = Date.UTC(Number(buildDay[1]), Number(buildDay[2]) - 1, Number(buildDay[3]));
+    // The viewer's calendar day, as for an exact instant, so neighbouring releases never disagree.
+    const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+    const dayDiff = Math.round((today - day) / 86_400_000);
+    if (dayDiff <= 0) return t("today");
+    if (dayDiff === 1) return t("yesterday");
+    const formatter =
+      Number(buildDay[1]) === now.getFullYear() ? buildDayFormatter : buildDayWithYearFormatter;
+    return formatter.format(day);
+  }
+  const date = parseTimestampDate(releasedAt);
+  if (!date) return "";
+  if (date.toDateString() === now.toDateString()) {
+    return t("today at {time}", { time: formatShortTimestamp(releasedAt, timestampFormat) });
+  }
+  return formatDayAwareTimestamp(releasedAt, timestampFormat, nowMs);
+}
+
 /** `timeZone` overrides the system's current zone. */
 export function formatUpcomingTimestamp(
   isoDate: string,

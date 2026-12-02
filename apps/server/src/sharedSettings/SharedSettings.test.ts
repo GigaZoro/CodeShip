@@ -152,7 +152,7 @@ const run = <A, E>(
     shared: SharedSettings.SharedSettings["Service"],
     settings: Settings.ServerSettingsService["Service"],
     instances: Ref.Ref<ReadonlyArray<string>>,
-  ) => Effect.Effect<A, E, SqlClient.SqlClient>,
+  ) => Effect.Effect<A, E, Layer.Success<ReturnType<typeof machine>>>,
   overrides: Parameters<typeof Settings.layerTest>[0] = {},
   seen?: (real: SettingsService) => SettingsService,
   managedPolicy?: ManagedPolicySummary,
@@ -485,7 +485,9 @@ it.effect("refuses settings this build keeps to one machine, and never passes th
         version("providerInstances", {}, LATER),
         version("defaultProjectScripts", [], LATER),
         version("finalReviewByDefault", true, LATER),
+        version("autoUseResetCredits", ["claudeAgent"], LATER),
       ]);
+      yield* shared.update({}, share({ minHoursBetweenAutomaticUpdates: 12 }, LATER, PEER));
       const current = yield* settings.getSettings;
       expect([
         current.linkedEnvironmentsEnabled,
@@ -493,6 +495,42 @@ it.effect("refuses settings this build keeps to one machine, and never passes th
         current.followSharedSettings,
       ]).toEqual([false, false, true]);
       expect(yield* shared.servedVersions).toEqual([]);
+      const sql = yield* SqlClient.SqlClient;
+      expect(
+        yield* sql`
+          SELECT setting_key FROM shared_setting_versions
+          WHERE setting_key IN ('autoUseResetCredits', 'finalReviewByDefault', 'minHoursBetweenAutomaticUpdates')
+        `,
+      ).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("drops what it holds of a retired setting when it starts", () =>
+  run(() =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        INSERT INTO shared_setting_versions
+          (setting_key, kind, value_json, updated_at, origin, pending)
+        VALUES ('fromANewerBuild', 'shared', 'true', ${LATER}, ${PEER}, 0)
+      `;
+      for (const kind of ["shared", "local", "deferred"]) {
+        yield* sql`
+          INSERT INTO shared_setting_versions
+            (setting_key, kind, value_json, updated_at, origin, pending)
+          VALUES ('autoUseResetCredits', ${kind}, '["claudeAgent"]', ${LATER}, ${PEER}, 0)
+        `;
+      }
+      const restarted = yield* SharedSettings.SharedSettings.pipe(
+        Effect.provide(Layer.fresh(SharedSettings.layer)),
+      );
+      expect((yield* restarted.servedVersions).map((served) => served.key)).toEqual([
+        "fromANewerBuild",
+      ]);
+      expect(
+        yield* sql`SELECT setting_key FROM shared_setting_versions WHERE setting_key = 'autoUseResetCredits'`,
+      ).toEqual([]);
     }),
   ),
 );

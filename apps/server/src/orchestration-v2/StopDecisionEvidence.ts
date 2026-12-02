@@ -144,8 +144,7 @@ const recordCommittedContinuation = Effect.fn("StopDecisionEvidence.commit")(fun
     if (created === undefined) continue;
     // A held run restarts in place; a terminal stop creates a run linked to its source.
     const source =
-      created.event.type === "run-attempt.created" &&
-      created.event.payload.reason === "steering_restart"
+      created.event.type === "run-attempt.created" && created.event.payload.reason !== "initial"
         ? run.id
         : run.automaticContinuationOfRunId;
     if (source === undefined) continue;

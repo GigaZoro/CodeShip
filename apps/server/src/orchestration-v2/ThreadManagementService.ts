@@ -63,6 +63,7 @@ import {
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,
   isRunningChildThread,
+  taskResultUndelivered,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { quietPastLimit } from "@t3tools/shared/orchestrationTiming";
@@ -833,6 +834,7 @@ function latestSteerableRun(
 }
 
 const SETTLE_AFTER_RUN_WAIT_MS = 24 * 60 * 60 * 1_000;
+const TASK_RESULT_DELIVERY_POLL = Duration.seconds(1);
 const FORCE_STOP_REASON = "Force stopped by user";
 const FORCE_STOP_RELEASE_WAIT = "10 seconds";
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
@@ -2117,95 +2119,107 @@ const make = Effect.gen(function* () {
       return;
     const afterSequence = yield* orchestrator.getThreadEventSequence(input.threadId);
     const trySettle = Effect.gen(function* () {
-      const sequence = yield* orchestrator.getThreadEventSequence(input.threadId);
-      const records = yield* getProjectThreadRecords(input, ["runs"]);
-      // A settle, archive, unsettle or newer request since replaces this one.
-      if (
-        records.thread.organizeAfterRun?.runId !== input.runId ||
-        records.thread.organizeAfterRun.action !== input.action
-      )
-        return true;
-      // Settling ends every watch; one the agent started after asking to settle must outlive it.
-      if (
-        threadPullRequestsOf(records.thread).some(
-          (link) =>
-            link.watch !== undefined &&
-            !DateTime.isLessThan(DateTime.makeUnsafe(link.watch.startedAt), requestedAt),
+      for (;;) {
+        const sequence = yield* orchestrator.getThreadEventSequence(input.threadId);
+        const records = yield* getProjectThreadRecords(input, ["runs"]);
+        // A settle, archive, unsettle or newer request since replaces this one.
+        if (
+          records.thread.organizeAfterRun?.runId !== input.runId ||
+          records.thread.organizeAfterRun.action !== input.action
         )
-      )
-        return true;
-      // A run cancelled before it started did nothing: someone withdrew its queued message, or
-      // Send now moved that message into the running turn.
-      const following = records.runs.filter(
-        (candidate) =>
-          candidate.ordinal > run.ordinal &&
-          !(candidate.status === "cancelled" && candidate.startedAt === null),
-      );
-      if (following.length > 0) {
-        const { messages } = yield* getProjectThreadRecords(input, ["messages"], {
-          messageRunIds: following.map((candidate) => candidate.id),
-          messageRoles: ["user"],
-        });
-        const automaticMessageIds = new Set(
-          messages
-            .filter(
-              (message) =>
-                message.role === "user" &&
-                (message.notification !== undefined || message.delegatedCompletion !== undefined),
-            )
-            .map((message) => message.id),
+          return true;
+        // Settling ends every watch; one the agent started after asking to settle must outlive it.
+        if (
+          threadPullRequestsOf(records.thread).some(
+            (link) =>
+              link.watch !== undefined &&
+              !DateTime.isLessThan(DateTime.makeUnsafe(link.watch.startedAt), requestedAt),
+          )
+        )
+          return true;
+        // A run cancelled before it started did nothing: someone withdrew its queued message, or
+        // Send now moved that message into the running turn.
+        const following = records.runs.filter(
+          (candidate) =>
+            candidate.ordinal > run.ordinal &&
+            !(candidate.status === "cancelled" && candidate.startedAt === null),
         );
-        if (
-          messages.some((message) => !automaticMessageIds.has(message.id)) ||
-          following.some((candidate) => !automaticMessageIds.has(candidate.userMessageId))
-        ) {
-          return true;
+        if (following.length > 0) {
+          const { messages } = yield* getProjectThreadRecords(input, ["messages"], {
+            messageRunIds: following.map((candidate) => candidate.id),
+            messageRoles: ["user"],
+          });
+          const automaticMessageIds = new Set(
+            messages
+              .filter(
+                (message) =>
+                  message.role === "user" &&
+                  (message.notification !== undefined || message.delegatedCompletion !== undefined),
+              )
+              .map((message) => message.id),
+          );
+          if (
+            messages.some((message) => !automaticMessageIds.has(message.id)) ||
+            following.some((candidate) => !automaticMessageIds.has(candidate.userMessageId))
+          ) {
+            return true;
+          }
+          if (
+            following.some(
+              (candidate) =>
+                candidate.status !== "queued" &&
+                !isOrchestrationV2TerminalRunStatus(candidate.status),
+            )
+          )
+            return false;
+          // A wake cancelled before it started (its result was already read in-turn) did nothing.
+          if (
+            following.some(
+              (candidate) =>
+                candidate.status !== "queued" &&
+                candidate.status !== "completed" &&
+                !cancelledBeforeStart(candidate),
+            )
+          )
+            return true;
         }
-        if (
-          following.some(
-            (candidate) =>
-              candidate.status !== "queued" &&
-              !isOrchestrationV2TerminalRunStatus(candidate.status),
-          )
-        )
-          return false;
-        // A wake cancelled before it started (its result was already read in-turn) did nothing.
-        if (
-          following.some(
-            (candidate) =>
-              candidate.status !== "queued" &&
-              candidate.status !== "completed" &&
-              !cancelledBeforeStart(candidate),
-          )
-        )
-          return true;
+        // A finished task's result starts a run that continues this work, but only moments after
+        // it lands; settling in between would reopen the thread, so wait for that run instead.
+        const { subagents } = yield* getProjectThreadRecords(input, ["subagents"], {
+          omitSettledSubagents: true,
+        });
+        const nowMs = yield* Clock.currentTimeMillis;
+        if (subagents.some((task) => taskResultUndelivered(task, nowMs))) {
+          yield* Effect.sleep(TASK_RESULT_DELIVERY_POLL);
+          continue;
+        }
+        const latest = latestRun(records);
+        if (latest === undefined) return true;
+        return yield* dispatch(
+          input.action === "archive"
+            ? {
+                type: "thread.archive",
+                commandId: CommandId.make(`server:archive-after-run:${input.runId}:${sequence}`),
+                threadId: input.threadId,
+                onlyIfNoQueuedMessage: true,
+              }
+            : {
+                type: "thread.settle",
+                commandId: CommandId.make(`server:settle-after-run:${input.runId}:${sequence}`),
+                threadId: input.threadId,
+                settledReason: "agent",
+                expectedLatestRunId: latest.id,
+                ...(latest.completedAt === null ? {} : { settledAt: latest.completedAt }),
+              },
+        ).pipe(
+          Effect.as(true),
+          // A notification can start between the projection read and the guarded dispatch.
+          Effect.catchTags({
+            OrchestratorDispatchError: () => Effect.succeed(false),
+            OrchestratorCommandPreviouslyRejectedError: () => Effect.succeed(false),
+          }),
+        );
       }
-      const latest = latestRun(records);
-      if (latest === undefined) return true;
-      return yield* dispatch(
-        input.action === "archive"
-          ? {
-              type: "thread.archive",
-              commandId: CommandId.make(`server:archive-after-run:${input.runId}:${sequence}`),
-              threadId: input.threadId,
-              onlyIfNoQueuedMessage: true,
-            }
-          : {
-              type: "thread.settle",
-              commandId: CommandId.make(`server:settle-after-run:${input.runId}:${sequence}`),
-              threadId: input.threadId,
-              settledReason: "agent",
-              expectedLatestRunId: latest.id,
-              ...(latest.completedAt === null ? {} : { settledAt: latest.completedAt }),
-            },
-      ).pipe(
-        Effect.as(true),
-        // A notification can start between the projection read and the guarded dispatch.
-        Effect.catchTags({
-          OrchestratorDispatchError: () => Effect.succeed(false),
-          OrchestratorCommandPreviouslyRejectedError: () => Effect.succeed(false),
-        }),
-      );
     });
     yield* Stream.fromEffect(trySettle).pipe(
       Stream.concat(

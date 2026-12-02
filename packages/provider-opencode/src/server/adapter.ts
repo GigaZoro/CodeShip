@@ -302,6 +302,7 @@ interface ActiveOpenCodeTurn {
   readonly autoModeInstructions?: string;
   readonly usage: OpenCodeTurnTokenUsageAccumulator;
   readonly isRoot: boolean;
+  readonly isCompaction: boolean;
   readonly threadId: ThreadId;
   readonly runId: ProviderAdapter.ProviderAdapterV2TurnInput["runId"] | null;
   readonly rootNodeId: ProviderAdapter.ProviderAdapterV2TurnInput["rootNodeId"];
@@ -2683,6 +2684,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           };
           const turn: ActiveOpenCodeTurn = {
             isRoot: false,
+            isCompaction: false,
             threadId: state.appThread.id,
             runId: null,
             rootNodeId,
@@ -2837,7 +2839,8 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               driver: OPENCODE_PROVIDER,
               status: "completed",
               title: "Context compacted",
-              startedAt: turn.startedAt,
+              // OpenCode reports only the end of an automatic mid-turn compaction.
+              startedAt: turn.isCompaction ? turn.startedAt : now,
               completedAt: now,
               updatedAt: now,
             },
@@ -4039,6 +4042,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 : yield* makeOpenCodeMessageId(messageIdClock);
               const turn: ActiveOpenCodeTurn = {
                 isRoot: true,
+                isCompaction,
                 threadId: turnInput.threadId,
                 runId: turnInput.runId,
                 rootNodeId: turnInput.rootNodeId,

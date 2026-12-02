@@ -139,6 +139,7 @@ import {
   derivePendingBackgroundWork,
   isPullRequestWatchTask,
   hasPendingBackgroundSubagent,
+  isTerminalDelegatedTaskStatus,
   pendingBackgroundTurnItems,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
@@ -1293,15 +1294,6 @@ const parentTaskSyncRetry = Schedule.exponential("1 second").pipe(
   Schedule.upTo({ duration: Duration.hours(1) }),
 );
 
-function isTerminalDelegatedTaskStatus(status: OrchestrationV2Subagent["status"]): boolean {
-  return (
-    status === "completed" ||
-    status === "failed" ||
-    status === "cancelled" ||
-    status === "interrupted"
-  );
-}
-
 function taskResultReadDuringRun(
   task: OrchestrationV2Subagent,
   run: OrchestrationV2Run,
@@ -1414,6 +1406,8 @@ const usageLimitMoveItemId = (messageId: MessageId) =>
   TurnItemId.make(`usage-limit-move:${messageId}`);
 
 const MEMORY_WAIT_NOTICE_PREFIX = "memory-wait:";
+// Chat Doctor matches this text to stop retrying a recovery the run has moved past.
+const RUN_NOT_RESUMABLE = "This thread can no longer be resumed from that run.";
 const memoryWaitNoticeId = (runId: RunId, at: DateTime.Utc) =>
   TurnItemId.make(`${MEMORY_WAIT_NOTICE_PREFIX}${runId}:${DateTime.toEpochMillis(at)}`);
 const isMemoryWaitNoticeId = (id: TurnItemId) => id.startsWith(MEMORY_WAIT_NOTICE_PREFIX);
@@ -7875,6 +7869,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly notification?: OrchestrationV2ConversationMessage["notification"];
     readonly crossProviderFailoverFrom?: ProviderInstanceId;
     readonly forceRestart: boolean;
+    readonly restartReason: Extract<
+      OrchestrationV2RunAttempt["reason"],
+      "steering_restart" | "provider_recovery"
+    >;
   }) {
     const targetRun = input.projection.runs.find((candidate) => candidate.id === input.targetRunId);
     if (targetRun === undefined) {
@@ -8428,7 +8426,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerInstanceId: input.modelSelection.instanceId,
       providerThreadId: restartProviderThread.id,
       providerTurnId: null,
-      reason: "steering_restart",
+      reason: input.restartReason,
       status: "pending",
       startedAt: null,
       completedAt: null,
@@ -8999,6 +8997,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.automaticContinuationOfRunId ??
       command.usageLimitContinuationOfRunId ??
       command.restartContinuationOfRunId;
+    const continuationSourceRunId = command.manualContinuationOfRunId ?? automaticSourceRunId;
     if (automaticSourceRunId !== undefined) {
       const skipped = yield* skipStaleScheduledRecovery(
         command,
@@ -9018,13 +9017,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // The read-only provider has no slash commands. Skip idle maintenance so the next owner send can proceed.
     if (readOnlyGuestRun.readOnlyGuestShare && idleCompactionOf({ ...command, role: "user" }))
       return;
+    // A restart that names its run recovers that still-running run (a stalled provider turn)
+    // instead of steering it.
+    const recoversRunningRun =
+      command.dispatchMode.type === "restart_active" &&
+      command.dispatchMode.targetRunId === command.manualContinuationOfRunId;
     if (command.manualContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.manualContinuationOfRunId);
       const stopped = latestRootProviderFailure(source ?? null, projection.turnItems);
+      const resumesStoppedRun =
+        command.dispatchMode.type === "start_immediately" &&
+        (source?.status === "interrupted" || isContinuableFailure(stopped));
       if (
-        command.dispatchMode.type !== "start_immediately" ||
         source === undefined ||
-        (source.status !== "interrupted" && !isContinuableFailure(stopped)) ||
+        !(resumesStoppedRun || (recoversRunningRun && source.status === "running")) ||
+        (recoversRunningRun && command.guestMessageId !== undefined) ||
         latestExecutedRun(projection.runs)?.id !== source.id ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
@@ -9033,7 +9040,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: "This thread can no longer be resumed from that run.",
+          cause: RUN_NOT_RESUMABLE,
         });
       }
     }
@@ -9354,8 +9361,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
     }
-    const demandSourceRunId =
-      command.manualContinuationOfRunId ?? automaticSourceRunId ?? command.demandSourceRunId;
+    const demandSourceRunId = continuationSourceRunId ?? command.demandSourceRunId;
     // Undefined lets a person's steering message join the target demand; a new turn starts its own.
     let incomingDemand: string | null | undefined;
     if (command.guestMessageId !== undefined) {
@@ -9400,6 +9406,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const targetDemand = target.demandId ?? null;
         if (readOnlyGuestRun.readOnlyGuestShare && !target.readOnlyGuestShare) {
           dispatchMode = { type: "queue_after_active" };
+        } else if (continuationSourceRunId === targetRunId) {
+          // Recovering this run is the run's own work, whoever owns it, an unowned run included.
+          // Queued behind the stalled run it recovers, it would never start.
+          incomingDemand = targetDemand;
         } else if (incomingDemand === undefined) {
           if (goalCommand === null) incomingDemand = targetDemand;
         } else if (!sameKnownDemand(incomingDemand, targetDemand)) {
@@ -9533,6 +9543,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         dispatchMode = { type: "queue_after_active" };
       }
+    }
+    // A recovery that cannot restart its run (it finished, Stop reached it, a guest share or a goal
+    // command holds it) must not land as a new turn or queue behind the run it was meant to recover.
+    if (recoversRunningRun && dispatchMode.type !== "restart_active") {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: RUN_NOT_RESUMABLE,
+      });
     }
     if (
       command.notification !== undefined &&
@@ -9824,6 +9843,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
         ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
         forceRestart: dispatchMode.type === "restart_active",
+        // A continuation restarts its run to recover it; any other mid-run send steers it.
+        restartReason:
+          continuationSourceRunId === undefined ? "steering_restart" : "provider_recovery",
       });
       return;
     }
@@ -14905,6 +14927,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {}
         : { idleCompaction: queuedMessage.idleCompaction }),
       forceRestart: false,
+      restartReason: "steering_restart",
     });
   });
 

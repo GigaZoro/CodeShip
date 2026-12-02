@@ -17,8 +17,9 @@ function isElectronReleaseNoteInfo(value: unknown): value is ElectronReleaseNote
 }
 
 const MAX_RELEASE_NOTE_GROUPS = 6;
-const MAX_RELEASE_NOTE_ITEMS_PER_GROUP = 8;
-const MAX_RELEASE_NOTE_ITEM_LENGTH = 220;
+const MAX_RELEASE_NOTE_ITEMS_PER_GROUP = 40;
+// A safety bound on the update state, not a display limit: real entries are far shorter and wrap in the popup.
+const MAX_RELEASE_NOTE_ITEM_LENGTH = 1200;
 
 const HTML_ENTITY_REPLACEMENTS: ReadonlyMap<string, string> = new Map([
   ["amp", "&"],
@@ -57,10 +58,12 @@ function decodeHtmlEntities(input: string): string {
 function stripMarkup(input: string, keepBold = false): string {
   const markdown = decodeHtmlEntities(
     input
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<li\b[^>]*>/gi, "\n- ")
+      .replace(/<br\s*\/?>/gi, "\n\n")
+      // GitHub wraps the text of a loose list item in <p>; the bullet must stay on the text's line.
+      .replace(/<li\b[^>]*>\s*(?:<(?:p|div)\b[^>]*>\s*)?/gi, "\n- ")
       .replace(/<h([1-6])\b[^>]*>/gi, (_, level: string) => `\n${"#".repeat(Number(level))} `)
-      .replace(/<\/(?:p|div|li|h[1-6]|ul|ol|blockquote)>/gi, "\n")
+      // A blank line ends a block, so the line-wrap joining in extractReleaseNoteItems stops at it.
+      .replace(/<\/?(?:p|div|li|h[1-6]|ul|ol|blockquote|details|summary)\b[^>]*>/gi, "\n\n")
       .replace(/<\/?(?:strong|b)\b[^>]*>/gi, "**")
       .replace(/<[^>]*>/g, "")
       .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1"),
@@ -70,10 +73,9 @@ function stripMarkup(input: string, keepBold = false): string {
 
 function truncateReleaseNoteItem(item: string): string {
   if (item.length <= MAX_RELEASE_NOTE_ITEM_LENGTH) return item;
-  return `${item
-    .slice(0, MAX_RELEASE_NOTE_ITEM_LENGTH - 3)
-    .replace(/\p{Surrogate}$/u, "")
-    .trimEnd()}...`;
+  const cut = item.slice(0, MAX_RELEASE_NOTE_ITEM_LENGTH - 1).replace(/\p{Surrogate}$/u, "");
+  const lastSpace = cut.lastIndexOf(" ");
+  return `${(lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`;
 }
 
 function normalizeReleaseNoteLine(line: string): string {
@@ -128,7 +130,7 @@ function extractReleaseNoteSummary(summary: string): ExtractedReleaseNoteItems {
   }
   return {
     items,
-    totalItems: items.length + intro.length,
+    totalItems: items.length + (intro.length > 0 ? 1 : 0),
     ...(intro.length > 0 ? { intro: intro.join(" ") } : {}),
     ...(stats ? { stats } : {}),
     ...(footer ? { footer } : {}),
@@ -141,32 +143,55 @@ function extractReleaseNoteItems(note: string | null | undefined): ExtractedRele
   // Generated summaries fold GitHub's full list under this exact <details> block.
   const summaryEnd = note.search(/<details>\s*<summary>\s*Full changelog\s*<\/summary>/i);
   if (summaryEnd >= 0) return extractReleaseNoteSummary(note.slice(0, summaryEnd));
-  const items: string[] = [];
-  let totalItems = 0;
+  // One change per bullet (or paragraph). A line that follows one with no blank line between is its wrapped
+  // continuation, as in Markdown: bodies hard-wrap long bullets and the feed's HTML keeps those line breaks.
+  const changes: string[] = [];
+  let continuing = false;
   for (const rawLine of stripMarkup(note).split("\n")) {
-    const item = rawLine
-      .trim()
-      .replace(/^[-*]\s+/, "")
-      .replace(/^\d+[.)]\s+/, "")
-      .replace(/\s+/g, " ");
-    const normalized = normalizeReleaseNoteLine(item);
+    const line = rawLine.trim().replace(/\s+/g, " ");
+    const bullet = /^(?:[-*]|\d+[.)])\s+/.exec(line);
+    const text = bullet ? line.slice(bullet[0].length) : line;
+    const normalized = normalizeReleaseNoteLine(text);
     if (normalized === "new contributors" || normalized === "full changelog") break;
-    if (/^#{1,6}\s+/.test(item)) continue;
-    if (isIgnoredReleaseNoteLine(item)) continue;
-    totalItems += 1;
-    items.push(truncateReleaseNoteItem(item));
-    if (items.length > MAX_RELEASE_NOTE_ITEMS_PER_GROUP) items.shift();
+    if (/^#{1,6}\s+/.test(line) || isIgnoredReleaseNoteLine(text)) {
+      continuing = false;
+      continue;
+    }
+    if (!bullet && continuing) {
+      changes[changes.length - 1] += ` ${text}`;
+      continue;
+    }
+    changes.push(text);
+    continuing = true;
   }
-  return { items: items.toReversed(), totalItems };
+  return {
+    items: changes
+      .slice(0, MAX_RELEASE_NOTE_ITEMS_PER_GROUP)
+      .map((change) => truncateReleaseNoteItem(change.replace(/`([^`]+)`/g, "$1"))),
+    totalItems: changes.length,
+  };
 }
 
-// The update feed dates only the offered version; prerelease versions carry their UTC build day.
-const PRERELEASE_BUILD_DAY = /-(?:nightly|preview)\.(\d{4})(\d{2})(\d{2})\.\d+$/;
+// The update feed dates only the offered version; other versions carry their UTC build day:
+// `YEAR.MDD.N` or `YEAR.MMDD.N` releases (the workflow drops the month's leading zero) and
+// `-nightly|preview.YYYYMMDD.N` prereleases.
+const VERSION_BUILD_DAY =
+  /^(\d{4})\.(\d{1,2})(\d{2})\.\d+$|-(?:nightly|preview)\.(\d{4})(\d{2})(\d{2})\.\d+$/;
 
 function resolveReleasedAt(version: string, offeredVersion: string, releaseDate?: string) {
   if (version === offeredVersion && releaseDate) return releaseDate;
-  const day = PRERELEASE_BUILD_DAY.exec(version);
-  return day ? `${day[1]}-${day[2]}-${day[3]}` : undefined;
+  const match = VERSION_BUILD_DAY.exec(version);
+  if (!match) return undefined;
+  const [year, month, date] = (match[1] ? match.slice(1, 4) : match.slice(4, 7)).map(Number) as [
+    number,
+    number,
+    number,
+  ];
+  // A version that only looks like a date (2026.9999.1) has no build day.
+  const leapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  if (daysInMonth === undefined || date < 1 || date > daysInMonth) return undefined;
+  return `${match[1] ?? match[4]}-${String(month).padStart(2, "0")}-${String(date).padStart(2, "0")}`;
 }
 
 interface NormalizedDesktopUpdateReleaseNotes {

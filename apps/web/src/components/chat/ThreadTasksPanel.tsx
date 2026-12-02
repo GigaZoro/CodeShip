@@ -10,8 +10,8 @@ import { resolveThreadTaskList } from "./threadTaskList";
 import { msg, t } from "~/i18n";
 
 const STEP_ICON = {
-  completed: { Icon: CircleCheckIcon, className: "text-success-foreground", label: msg("Done") },
-  running: { Icon: CircleDotIcon, className: "text-info-foreground", label: msg("In progress") },
+  completed: { Icon: CircleCheckIcon, className: "text-tool-success", label: msg("Done") },
+  running: { Icon: CircleDotIcon, className: "text-tool-running", label: msg("In progress") },
   pending: { Icon: CircleIcon, className: "text-muted-foreground/70", label: msg("To do") },
 } as const;
 

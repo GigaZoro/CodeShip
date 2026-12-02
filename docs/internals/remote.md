@@ -381,7 +381,9 @@ other converge by passing versions on. This is not the list in `client-runtime`'
   same stamp. A version this build cannot read at all (a key it does not know, or a value such as a
   newer enum member) is kept pending and served, so a chain of mixed versions still carries the
   change, and it applies once an update here can read it; at most 64 unknown keys are kept. A key
-  this build knows to belong to one machine is never taken or passed on.
+  this build knows to belong to one machine is never taken or passed on, and neither is a key in
+  `RETIRED_SHARED_SETTING_KEYS`, whose stored versions the server drops when it starts; without
+  that list, a key removed from sharing would be passed between machines forever.
 - **Ordering is per key, checked under the settings write lock** (`SettingsWriteHooks.prepare`).
   Each key records its last shared version and, for writes made on this machine alone, a local
   watermark (time and this machine). A version newer than both applies. One newer than the shared

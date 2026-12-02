@@ -339,6 +339,8 @@ export type ProjectionSettlementCandidate = Pick<
     readonly hasPersonWrittenMessage: boolean;
     readonly startedByScheduledTask: boolean;
     readonly hasPendingScheduledWork: boolean;
+    /** When the newest finished task result still on its way to the agent landed. */
+    readonly pendingTaskResultAt?: DateTime.Utc | null;
     /** The parent's worktree, which a subagent or side chat working in it leaves to the parent. */
     readonly parentWorktreePath: string | null;
     /** When the parent's latest task on this child completed with a result. */
@@ -1767,6 +1769,7 @@ type SettlementThreadRow = Pick<
   readonly started_by_scheduled_task: number | null;
   readonly has_person_written_message: number;
   readonly has_pending_scheduled_work: number;
+  readonly pending_task_result_at: string | null;
   readonly parent_worktree_path: string | null;
   readonly parent_result_at: string | null;
   readonly parent_done: number;
@@ -10716,6 +10719,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     AND plan.kind = 'proposed_plan' AND plan.status = 'active'
                 )
               ) AS has_pending_scheduled_work,
+              (
+                SELECT MAX(wake.updated_at)
+                FROM orchestration_v2_projection_subagents wake
+                WHERE wake.thread_id = t.thread_id
+                  AND wake.status IN ('completed', 'failed', 'cancelled', 'interrupted')
+                  AND wake.completion_delivery_state IN ('pending', 'claimed')
+              ) AS pending_task_result_at,
               json_extract(parent.payload_json, '$.worktreePath') AS parent_worktree_path,
               CASE WHEN ${parentHoldsResult} THEN task.completed_at END AS parent_result_at,
               ${parentDone} AS parent_done,
@@ -10855,6 +10865,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   hasPersonWrittenMessage: row.has_person_written_message === 1,
                   startedByScheduledTask: row.started_by_scheduled_task === 1,
                   hasPendingScheduledWork: row.has_pending_scheduled_work === 1,
+                  pendingTaskResultAt:
+                    row.pending_task_result_at === null
+                      ? null
+                      : DateTime.makeUnsafe(row.pending_task_result_at),
                   parentWorktreePath: row.parent_worktree_path,
                   parentDone: row.parent_done === 1,
                   parentResultAt:

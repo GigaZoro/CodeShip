@@ -8,6 +8,7 @@ import { CONTEXT_CHIP_ACCENTS, contextChipColorVariable } from "./lib/contextChi
 import { appAtomRegistry } from "./rpc/atomRegistry";
 
 import {
+  applyThemeColorPreview,
   applyThemePalette,
   CALM_STATUS_VARIABLES,
   CALM_DONE_UNREAD_VARIABLE,
@@ -19,6 +20,7 @@ import {
   getThemeModes,
   getCustomThemes,
   getStandardPaintedThemeColors,
+  diffToolVariables,
   getStandardThemeColors,
   getStoredCustomThemeCollection,
   invalidateCustomThemes,
@@ -163,6 +165,71 @@ describe("theme files", () => {
     expect(parseThemeFile(JSON.parse(serializeThemeFile(theme))).statusRoles).toEqual(
       theme.statusRoles,
     );
+  });
+
+  it("round-trips diff and tool roles through a theme file and drops invalid entries", () => {
+    const theme = parseThemeFile({
+      version: THEME_FILE_VERSION,
+      name: "Signals",
+      appearance: "dark",
+      colors: { canvas: "#101010" },
+      diffToolRoles: {
+        dark: {
+          diffAdded: "#33cc66",
+          diffHunkSurface: "not a color",
+          toolErrorSurface: "#ff0000",
+          bogus: "#ffffff",
+        },
+        sepia: { diffAdded: "#ffffff" },
+      },
+    });
+    expect(Object.keys(theme.diffToolRoles ?? {})).toEqual(["dark"]);
+    expect(Object.keys(theme.diffToolRoles?.dark ?? {})).toEqual(["diffAdded"]);
+    expect(parseThemeFile(JSON.parse(serializeThemeFile(theme))).diffToolRoles).toEqual(
+      theme.diffToolRoles,
+    );
+    expect(
+      "diffToolRoles" in
+        parseThemeFile({
+          version: THEME_FILE_VERSION,
+          name: "Plain",
+          appearance: "dark",
+          colors: { canvas: "#101010" },
+        }),
+    ).toBe(false);
+  });
+
+  it("emits no row surface variables for a theme that leaves them derived", () => {
+    const colors = getStandardThemeColors("light");
+    const derived = diffToolVariables(colors, undefined, "light");
+    const explicit = diffToolVariables(
+      colors,
+      {
+        diffAdded: "#116611",
+        diffRemoved: "#991111",
+        diffHunk: "#555555",
+        toolRunning: "#1a3f99",
+        toolSuccess: "#116611",
+        toolError: "#991111",
+        diffAddedSurface: "#e6ffe6",
+        diffRemovedSurface: "#ffe6e6",
+        diffHunkSurface: "#f0f0f0",
+      },
+      "light",
+    );
+    expect(explicit["--diff-role-added"]).toBe("#116611");
+    expect(explicit["--diff-role-added-surface"]).toBe("#e6ffe6");
+    expect(Object.keys(derived).filter((name) => name.endsWith("-surface"))).toEqual([]);
+    expect(derived).toMatchInlineSnapshot(`
+      {
+        "--diff-role-added": "#047857",
+        "--diff-role-hunk": "#68686a",
+        "--diff-role-removed": "#b91c1c",
+        "--tool-role-error": "oklch(0.509494 0.208583 28.513)",
+        "--tool-role-running": "#1d4ed8",
+        "--tool-role-success": "#047857",
+      }
+    `);
   });
 
   it("keeps a theme without status roles free of the field", () => {
@@ -1090,6 +1157,29 @@ describe("Paper & Graphite", () => {
     } finally {
       vi.unstubAllGlobals();
       invalidateCustomThemes();
+    }
+  });
+
+  it("clears a stale diff row surface when the next palette leaves it derived", () => {
+    const values = new Map<string, string>();
+    vi.stubGlobal("document", {
+      documentElement: {
+        dataset: {},
+        classList: { toggle: () => {} },
+        style: {
+          setProperty: (name: string, value: string) => values.set(name, value),
+          removeProperty: (name: string) => values.delete(name),
+        },
+      },
+    });
+    try {
+      const colors = getStandardThemeColors("light");
+      applyThemeColorPreview(colors, "light", { diffAddedSurface: "#e6ffe6" });
+      expect(values.get("--diff-role-added-surface")).toBe("#e6ffe6");
+      applyThemeColorPreview(colors, "light", undefined);
+      expect(values.has("--diff-role-added-surface")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

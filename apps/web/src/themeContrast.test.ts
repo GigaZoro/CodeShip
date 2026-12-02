@@ -10,6 +10,7 @@ import {
   fixAllThemeContrast,
   fixThemeContrastPair,
   terminalPaletteContrastFailures,
+  diffToolContrastFailures,
   THEME_CONTRAST_PAIRS,
   themeContrastFailures,
 } from "./themeContrast";
@@ -59,6 +60,85 @@ describe("theme contrast", () => {
       ),
     );
     expect([...failures, ...standard]).toEqual([]);
+  });
+
+  it("keeps derived and explicit diff and tool roles readable in every built-in theme", () => {
+    const explicit = {
+      light: {
+        diffAdded: "#116611",
+        diffRemoved: "#991111",
+        toolRunning: "#1a3f99",
+        toolSuccess: "#116611",
+        toolError: "#991111",
+        diffAddedSurface: "#e6ffe6",
+        diffRemovedSurface: "#ffe6e6",
+      },
+      dark: {
+        diffAdded: "#66dd66",
+        diffRemoved: "#ff8888",
+        toolRunning: "#88aaff",
+        toolSuccess: "#66dd66",
+        toolError: "#ff8888",
+        diffAddedSurface: "#14301a",
+        diffRemovedSurface: "#3a1818",
+      },
+    } as const;
+    const failures = [
+      ...BUILT_IN_THEMES.flatMap((theme) =>
+        getThemeModes(theme).map((appearance) => ({
+          theme: theme.id,
+          appearance,
+          colors: getThemeColorsForMode(theme, appearance)!,
+        })),
+      ),
+      ...(["light", "dark"] as const).map((appearance) => ({
+        theme: "standard",
+        appearance,
+        colors: getStandardThemeColors(appearance),
+      })),
+    ].flatMap(({ theme, appearance, colors }) =>
+      [undefined, explicit[appearance]].flatMap((roles) =>
+        diffToolContrastFailures(colors, roles, appearance).map(
+          ({ foreground, background, base, ratio, minimum }) =>
+            `${theme} ${appearance} ${roles ? "explicit" : "derived"}: ${foreground} on ${background} (${base}) ${ratio.toFixed(2)} < ${minimum}`,
+        ),
+      ),
+    );
+    expect(failures).toEqual([]);
+  });
+
+  it.each([
+    {
+      name: "an explicit diff colour that is unreadable on the code surface",
+      colors: {},
+      roles: { diffAdded: getStandardThemeColors("light").codeBackground },
+      expected: "diffAdded on codeBackground",
+    },
+    {
+      name: "code text that fails on a tint mixed from the canvas the main diff panel paints on",
+      colors: { canvas: "#101010", codeBackground: "#ffffff", codeForeground: "#303030" },
+      roles: { diffAdded: "#00cc44" },
+      expected: "codeForeground on diffAddedSurface",
+    },
+    {
+      name: "code text that fails on the changed-word emphasis",
+      colors: { canvas: "#ffffff", codeBackground: "#ffffff", codeForeground: "#707070" },
+      roles: { diffAdded: "#00ff00" },
+      expected: "codeForeground on diffAddedEmphasis",
+    },
+    {
+      name: "tool text that reads below 4.5:1 on the canvas",
+      colors: { canvas: "#ffffff" },
+      roles: { toolRunning: "#7a8fcc" },
+      expected: "toolRunning on canvas",
+    },
+  ])("flags $name", ({ colors, roles, expected }) => {
+    const failures = diffToolContrastFailures(
+      { ...getStandardThemeColors("light"), ...colors },
+      roles,
+      "light",
+    ).map(({ foreground, background }) => `${foreground} on ${background}`);
+    expect(failures).toContain(expected);
   });
 
   it("keeps every identity rail tone at 3:1 on the sidebar, header and rows in every theme", () => {

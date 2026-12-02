@@ -2,7 +2,12 @@ import { t, msg } from "~/i18n";
 import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
 import { parseDiffFromFile } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
-
+import {
+  DIFF_EMPHASIS_MIX,
+  DIFF_SURFACE_MIX,
+  HUNK_SURFACE_MIX,
+  HUNK_TEXT_MIX,
+} from "@t3tools/shared/themePalettes";
 import { READABLE_LIGHT_THEME_NAME } from "./readableSyntaxTheme";
 
 // Light mode uses a darker pierre-light so syntax stays readable on every code surface.
@@ -329,6 +334,27 @@ export function buildFileDiffEntries(files: ReadonlyArray<FileDiffMetadata>) {
   });
 }
 
+const percent = (share: number) => Math.round(share * 100);
+const mixedFrom = (base: string, overlay: string, share: number) =>
+  `color-mix(in srgb, var(${base}) ${percent(1 - share)}%, var(${overlay}))`;
+
+/** A row tint from the code background in force where it paints; a theme's explicit surface wins over it. */
+const diffSurfaceFallback = (variable: "--diff-addition" | "--diff-deletion") =>
+  mixedFrom("--code-background", variable, DIFF_SURFACE_MIX);
+const diffEmphasis = (variable: "--diff-addition" | "--diff-deletion") =>
+  mixedFrom("--code-background", variable, DIFF_EMPHASIS_MIX);
+
+export const HUNK_SURFACE_FALLBACK = mixedFrom(
+  "--code-background",
+  "--code-foreground",
+  HUNK_SURFACE_MIX,
+);
+export const HUNK_TEXT_FALLBACK = mixedFrom(
+  "--code-background",
+  "--code-foreground",
+  HUNK_TEXT_MIX,
+);
+
 export const DIFF_SURFACE_THEME_UNSAFE_CSS = `
 [data-diffs-header],
 [data-diff],
@@ -355,42 +381,29 @@ export const DIFF_SURFACE_THEME_UNSAFE_CSS = `
   );
   --diffs-bg-buffer-override: color-mix(in srgb, var(--code-background) 90%, var(--code-foreground));
 
-  --diffs-bg-addition-override: light-dark(
-    color-mix(in srgb, var(--code-background) calc(50% - var(--appearance-contrast-boost, 0%) / 4), var(--diff-addition)),
-    color-mix(in srgb, var(--code-background) calc(70% - var(--appearance-contrast-boost, 0%) / 4), var(--diff-addition))
-  );
-  --diffs-bg-addition-number-override: light-dark(
-    color-mix(in srgb, var(--code-background) calc(35% - var(--appearance-contrast-boost, 0%) / 4), var(--diff-addition)),
-    color-mix(in srgb, var(--code-background) calc(60% - var(--appearance-contrast-boost, 0%) / 4), var(--diff-addition))
-  );
-  --diffs-bg-addition-hover-override: color-mix(in srgb, var(--code-background) 85%, var(--diff-addition));
-  /* Pierre resolves emphasis on the host, before the diff's overrides can inherit. */
-  /* Light emphasis stays above t3-light's readable syntax luminance floor. */
-  --diffs-bg-addition-emphasis: light-dark(
-    rgb(from var(--diffs-addition-base) r g b / 15%),
-    rgb(from var(--diffs-addition-base) r g b / calc(20% + var(--appearance-contrast-boost, 0%) / 4))
-  );
+  --diffs-bg-addition-override: var(--diff-role-added-surface, ${diffSurfaceFallback("--diff-addition")});
+  --diffs-bg-addition-number-override: var(--diffs-bg-addition-override);
+  --diffs-bg-addition-emphasis-override: ${diffEmphasis("--diff-addition")};
 
-  --diffs-bg-deletion-override: light-dark(
-    color-mix(in srgb, var(--code-background) calc(50% - var(--appearance-contrast-boost, 0%) / 4), var(--diff-deletion)),
-    color-mix(in srgb, var(--code-background) calc(70% - var(--appearance-contrast-boost, 0%) / 4), var(--diff-deletion))
-  );
-  --diffs-bg-deletion-number-override: light-dark(
-    color-mix(in srgb, var(--code-background) calc(35% - var(--appearance-contrast-boost, 0%) / 4), var(--diff-deletion)),
-    color-mix(in srgb, var(--code-background) calc(60% - var(--appearance-contrast-boost, 0%) / 4), var(--diff-deletion))
-  );
-  --diffs-bg-deletion-hover-override: color-mix(
-    in srgb,
-    var(--code-background) 85%,
-    var(--diff-deletion)
-  );
-  --diffs-bg-deletion-emphasis: light-dark(
-    rgb(from var(--diffs-deletion-base) r g b / 15%),
-    rgb(from var(--diffs-deletion-base) r g b / calc(20% + var(--appearance-contrast-boost, 0%) / 4))
-  );
+  --diffs-bg-deletion-override: var(--diff-role-removed-surface, ${diffSurfaceFallback("--diff-deletion")});
+  --diffs-bg-deletion-number-override: var(--diffs-bg-deletion-override);
+  --diffs-bg-deletion-emphasis-override: ${diffEmphasis("--diff-deletion")};
 
   background-color: var(--diffs-bg) !important;
   color: var(--code-foreground) !important;
+}
+
+/* The library mixes a row's and a gutter cell's background override into the code background
+   again (88%/80%, 91%/85%). Changed rows and their gutter paint the override as is, so the
+   theme's colour is what shows and the number column matches its row. */
+:is([data-line-type="change-addition"], [data-line-type="change-deletion"]):is(
+    [data-line],
+    [data-no-newline],
+    [data-column-number],
+    [data-gutter-buffer]
+  ) {
+  --mix-light: 0%;
+  --mix-dark: 0%;
 }
 
 /* The library's change-icon colors are tuned for dark canvases; light mode takes the app's darker tokens. */

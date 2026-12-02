@@ -4324,7 +4324,8 @@ const REMOTE_PROBE_SCRIPT = [
   '    reason = "origin remote mismatch";',
   "    continue;",
   "  }",
-  "  found = dir;",
+  // A case-insensitive volume finds ~/Projects as ~/projects; report the folder as it is on disk.
+  "  try { found = fs.realpathSync.native(dir); } catch { found = dir; }",
   "  break;",
   "}",
   "if (!found) {",
@@ -4362,26 +4363,48 @@ function validateStagingRef(stagingRef) {
   return stagingRef;
 }
 
-const REMOTE_LAND_SHELL = [
+// A remote landing outlives its SSH session (AB#8993). The launcher starts it under nohup with its output in a run
+// folder on the host, and the lander follows that output over as many sessions as the connection needs: a dropped
+// connection used to kill the landing, hours into its checks or its wait for the turn.
+const REMOTE_RUN_PREFIX = "t3-remote-land-";
+const REMOTE_RUN_NAME_RE = new RegExp(`^${REMOTE_RUN_PREFIX}[A-Za-z0-9-]+$`);
+// Run folders a lander never came back for (its machine died) are swept by later launches on the host.
+const REMOTE_RUN_KEEP_DAYS = 2;
+const REMOTE_CONTROL_TIMEOUT_MS = 60 * 1000;
+// Sessions in a row that end without new output before the lander gives the run up: about a quarter of an hour.
+const REMOTE_ATTACH_MAX_FAILURES = 20;
+const REMOTE_ATTACH_BACKOFF_MS = [1000, 2000, 5000, 10_000, 30_000, 60_000];
+const REMOTE_ATTACH_POLL_MS = 500;
+
+const REMOTE_ENV_SETUP = [
   'if [ -f "$HOME/.config/vite-plus/env" ]; then . "$HOME/.config/vite-plus/env"; fi',
   'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"',
   "export PATH",
-  "REMOTE_DIR=$1",
-  "STAGING_REF=$2",
-  "TIP=$3",
-  "TMP_BRANCH=$4",
-  "TMP_REF=$5",
-  "FINALIZE_CMD=${6-}",
   'TMP_BASE="${TMPDIR:-/tmp}"',
-  'TMP_PARENT=$(mktemp -d "${TMP_BASE%/}/t3-remote-land-XXXXXX") || exit 1',
-  'TMP_WT="$TMP_PARENT/worktree"',
+  'TMP_BASE="${TMP_BASE%/}"',
+];
+
+// Runs detached in the run folder: `exit` is written last, after the temporary worktree is gone.
+const REMOTE_RUN_SHELL = [
+  "RUN_DIR=$1",
+  "REMOTE_DIR=$2",
+  "STAGING_REF=$3",
+  "TIP=$4",
+  "TMP_BRANCH=$5",
+  "TMP_REF=$6",
+  "FINALIZE_CMD=${7-}",
+  'TMP_WT="$RUN_DIR/worktree"',
   'CHILD_PID=""',
+  "RC=1",
   "CLEANED=0",
-  'cleanup() { [ "$CLEANED" -eq 1 ] && return; CLEANED=1; if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" >/dev/null 2>&1 || true; wait "$CHILD_PID" >/dev/null 2>&1 || true; fi; cd / >/dev/null 2>&1 || true; if [ -n "$TMP_WT" ]; then git -C "$REMOTE_DIR" worktree remove --force "$TMP_WT" >/dev/null 2>&1 || true; fi; if [ -n "$TMP_PARENT" ]; then rm -rf "$TMP_PARENT" >/dev/null 2>&1 || true; fi; git -C "$REMOTE_DIR" worktree prune >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" branch -D "$TMP_BRANCH" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" update-ref -d "$TMP_REF" >/dev/null 2>&1 || true; }',
-  "trap cleanup EXIT",
-  'trap "cleanup; exit 130" INT',
-  'trap "cleanup; exit 143" TERM',
-  'trap "cleanup; exit 129" HUP',
+  'cleanup() { [ "$CLEANED" -eq 1 ] && return; CLEANED=1; if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" >/dev/null 2>&1 || true; wait "$CHILD_PID" >/dev/null 2>&1 || true; fi; cd / >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" worktree remove --force "$TMP_WT" >/dev/null 2>&1 || true; rm -rf "$TMP_WT" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" worktree prune >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" branch -D "$TMP_BRANCH" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" update-ref -d "$TMP_REF" >/dev/null 2>&1 || true; }',
+  // A second stop signal during cleanup must not skip writing `exit`.
+  'finish() { trap "" INT TERM; cleanup; printf "%s\\n" "$RC" > "$RUN_DIR/exit.tmp" && mv -f "$RUN_DIR/exit.tmp" "$RUN_DIR/exit"; }',
+  "trap finish EXIT",
+  'trap "RC=130; exit 130" INT',
+  'trap "RC=143; exit 143" TERM',
+  // The launcher writes this too, but its session can drop before it does.
+  '{ printf "%s\\n" "$$" > "$RUN_DIR/pid.run.tmp" && mv -f "$RUN_DIR/pid.run.tmp" "$RUN_DIR/pid"; } 2>/dev/null || true',
   'git -C "$REMOTE_DIR" fetch --quiet --no-tags --no-write-fetch-head origin "+$STAGING_REF:$TMP_REF" || exit 1',
   'FETCHED=$(git -C "$REMOTE_DIR" rev-parse --verify "${TMP_REF}^{commit}") || exit 1',
   'if [ "$FETCHED" != "$TIP" ]; then printf "%s\\n" "landing turn: remote fetched commit $FETCHED does not match expected $TIP" >&2; exit 1; fi',
@@ -4394,6 +4417,113 @@ const REMOTE_LAND_SHELL = [
   'exit "$RC"',
 ].join("; ");
 
+// Starting a run twice is harmless, so a launch whose session dropped is simply sent again.
+const REMOTE_LAUNCH_SHELL = [
+  ...REMOTE_ENV_SETUP,
+  "RUNNER=$1",
+  'RUN_DIR="$TMP_BASE/$2"',
+  "shift 2",
+  // -H: macOS's /tmp is a symlink, and find does not otherwise descend into a symlinked start folder.
+  `find -H "$TMP_BASE" -maxdepth 1 -type d -name "${REMOTE_RUN_PREFIX}*" -mtime +${REMOTE_RUN_KEEP_DAYS} -exec rm -rf {} + >/dev/null 2>&1 || true`,
+  // Once the run is started the launch succeeds: the run writes its own pid if this one does not get written.
+  'if mkdir -m 700 "$RUN_DIR" 2>/dev/null; then nohup sh -c "$RUNNER" t3-remote-land-run "$RUN_DIR" "$@" </dev/null >"$RUN_DIR/out.log" 2>"$RUN_DIR/err.log" & { printf "%s\\n" "$!" > "$RUN_DIR/pid.launch.tmp" && mv -f "$RUN_DIR/pid.launch.tmp" "$RUN_DIR/pid"; } 2>/dev/null || true; elif [ ! -d "$RUN_DIR" ]; then printf "%s\\n" "landing turn: could not create $RUN_DIR" >&2; exit 1; fi',
+].join("; ");
+
+// Streams the run's output from the given byte offsets as frames on stdout: `o <n>` or `e <n>` and n bytes of its
+// stdout or stderr, then `x <code>` once it ended, or `x lost` when it died without writing its code. A session that
+// drops mid-frame loses nothing: the lander counts only whole frames and asks again from there.
+const REMOTE_ATTACH_SCRIPT = [
+  'const fs = require("node:fs");',
+  'const path = require("node:path");',
+  "const [dir, outFrom, errFrom] = process.argv.slice(1);",
+  "const file = (name) => path.join(dir, name);",
+  'const readText = (name) => { try { return fs.readFileSync(file(name), "utf8").trim(); } catch { return null; } };',
+  "const alive = () => {",
+  '  const pid = Number(readText("pid"));',
+  "  if (!Number.isInteger(pid) || pid <= 0) {",
+  "    try { return Date.now() - fs.statSync(dir).mtimeMs < 60000; } catch { return false; }",
+  "  }",
+  '  try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; }',
+  "};",
+  'const send = (data) => process.stdout.write(data) ? null : new Promise((resolve) => process.stdout.once("drain", resolve));',
+  "const pump = async (name, kind, from) => {",
+  "  let fd;",
+  '  try { fd = fs.openSync(file(name), "r"); } catch { return from; }',
+  "  try {",
+  "    const buffer = Buffer.alloc(65536);",
+  "    for (;;) {",
+  "      const read = fs.readSync(fd, buffer, 0, buffer.length, from);",
+  "      if (read <= 0) return from;",
+  "      from += read;",
+  '      await send(Buffer.concat([Buffer.from(kind + " " + read + "\\n"), buffer.subarray(0, read)]));',
+  "    }",
+  "  } finally { fs.closeSync(fd); }",
+  "};",
+  "const main = async () => {",
+  "  if (!fs.existsSync(dir)) {",
+  '    process.stderr.write("landing turn: remote landing run folder " + dir + " is gone\\n");',
+  "    process.exitCode = 254;",
+  "    return;",
+  "  }",
+  // Ends a login banner the host's shell printed without a newline, so the first frame header starts its own line.
+  '  await send("\\n");',
+  "  let out = Number(outFrom) || 0;",
+  "  let err = Number(errFrom) || 0;",
+  "  for (;;) {",
+  '    const exit = readText("exit");',
+  "    const running = exit === null && alive();",
+  '    out = await pump("out.log", "o", out);',
+  '    err = await pump("err.log", "e", err);',
+  "    if (exit !== null) {",
+  '      await send("x " + (/^\\d+$/.test(exit) ? exit : "lost") + "\\n");',
+  "      return;",
+  "    }",
+  "    if (!running) {",
+  '      if (readText("exit") !== null) continue;',
+  '      await send("x lost\\n");',
+  "      return;",
+  "    }",
+  `    await new Promise((resolve) => setTimeout(resolve, ${REMOTE_ATTACH_POLL_MS}));`,
+  "  }",
+  "};",
+  "main();",
+].join(" ");
+
+const REMOTE_ATTACH_SHELL = [
+  ...REMOTE_ENV_SETUP,
+  'RUN_DIR="$TMP_BASE/$1"',
+  'exec node -e "$2" -- "$RUN_DIR" "$3" "$4"',
+].join("; ");
+
+// Stops a run whose lander was stopped, waits for it to clean up, and prints its exit code. When the run folder does
+// not exist yet, it creates one that says the run ended, so a launch still on its way starts nothing.
+const REMOTE_STOP_SHELL = [
+  ...REMOTE_ENV_SETUP,
+  'RUN_DIR="$TMP_BASE/$1"',
+  'if mkdir -m 700 "$RUN_DIR" 2>/dev/null; then printf "%s\\n" 143 > "$RUN_DIR/exit"; exit 0; fi',
+  "SENT=0",
+  "N=0",
+  'PID=""',
+  'while [ ! -f "$RUN_DIR/exit" ] && [ "$N" -lt 30 ]; do PID=$(cat "$RUN_DIR/pid" 2>/dev/null); if [ -n "$PID" ]; then if [ "$SENT" -eq 0 ]; then kill -TERM "$PID" >/dev/null 2>&1 || true; SENT=1; elif ! kill -0 "$PID" >/dev/null 2>&1; then break; fi; fi; sleep 1; N=$((N + 1)); done',
+  'if [ -f "$RUN_DIR/exit" ]; then cat "$RUN_DIR/exit"; rm -rf "$RUN_DIR"; elif [ -z "$PID" ] || ! kill -0 "$PID" >/dev/null 2>&1; then rm -rf "$RUN_DIR"; fi',
+].join("; ");
+
+const REMOTE_CLEANUP_SHELL = [...REMOTE_ENV_SETUP, 'rm -rf "$TMP_BASE/$1"'].join("; ");
+
+function remoteRunName(runId) {
+  const safeId = String(runId).replace(/[^A-Za-z0-9-]/g, "");
+  if (!safeId) throw new Error("landing turn: invalid remote landing run id");
+  return `${REMOTE_RUN_PREFIX}${safeId}`;
+}
+
+function validateRemoteRunName(runName) {
+  if (typeof runName !== "string" || !REMOTE_RUN_NAME_RE.test(runName)) {
+    throw new Error(`landing turn: invalid remote landing run ${JSON.stringify(runName)}`);
+  }
+  return runName;
+}
+
+/** The command that starts the remote landing detached on the host; it returns once the run is started. */
 function buildRemoteLandCommand({ remoteDir, stagingRef, tip, runId, finalizeCommand }) {
   validateRemoteDir(remoteDir);
   if (!remoteDir) {
@@ -4401,11 +4531,12 @@ function buildRemoteLandCommand({ remoteDir, stagingRef, tip, runId, finalizeCom
   }
   validateStagingRef(stagingRef);
   if (!OBJECT_ID.test(tip)) throw new Error(`landing turn: invalid commit "${tip}"`);
-  const safeId = String(runId).replace(/[^A-Za-z0-9-]/g, "");
-  if (!safeId) throw new Error("landing turn: invalid remote landing run id");
-  const tmpBranch = `remote-land-${safeId}`;
-  const tmpRef = `refs/tmp/remote-land-${safeId}`;
+  const runName = remoteRunName(runId);
+  const tmpBranch = runName.replace(/^t3-/, "");
+  const tmpRef = `refs/tmp/${tmpBranch}`;
   const args = [
+    REMOTE_RUN_SHELL,
+    runName,
     remoteDir,
     stagingRef,
     tip,
@@ -4413,7 +4544,25 @@ function buildRemoteLandCommand({ remoteDir, stagingRef, tip, runId, finalizeCom
     tmpRef,
     ...(finalizeCommand ? [finalizeCommand] : []),
   ];
-  return `exec sh -c ${shellQuote(REMOTE_LAND_SHELL)} sh ${args.map(shellQuote).join(" ")}`;
+  return `exec sh -c ${shellQuote(REMOTE_LAUNCH_SHELL)} t3-remote-land-launch ${args.map(shellQuote).join(" ")}`;
+}
+
+function buildRemoteAttachCommand(runName, { out, err }) {
+  validateRemoteRunName(runName);
+  if (!Number.isSafeInteger(out) || out < 0 || !Number.isSafeInteger(err) || err < 0) {
+    throw new Error("landing turn: invalid remote landing output offsets");
+  }
+  return `exec sh -c ${shellQuote(REMOTE_ATTACH_SHELL)} t3-remote-land-attach ${[runName, REMOTE_ATTACH_SCRIPT, String(out), String(err)].map(shellQuote).join(" ")}`;
+}
+
+function buildRemoteStopCommand(runName) {
+  validateRemoteRunName(runName);
+  return `exec sh -c ${shellQuote(REMOTE_STOP_SHELL)} t3-remote-land-stop ${shellQuote(runName)}`;
+}
+
+function buildRemoteCleanupCommand(runName) {
+  validateRemoteRunName(runName);
+  return `exec sh -c ${shellQuote(REMOTE_CLEANUP_SHELL)} t3-remote-land-cleanup ${shellQuote(runName)}`;
 }
 
 const REMOTE_TERMINAL_STATUSES = new Set([
@@ -4490,57 +4639,31 @@ function parseProbeOutput(stdout) {
   return null;
 }
 
+/**
+ * Runs one SSH command. With `onStdout`, stdout chunks go to it as they arrive and SSH's own stderr reaches ours;
+ * otherwise both are collected, up to PROBE_OUTPUT_MAX_BYTES.
+ */
 async function runSshCommand({
   host,
   remoteCommand,
   timeoutMs,
   connectTimeoutSec = PROBE_CONNECT_TIMEOUT_SEC,
   after = runAfter,
-  streamStdout = false,
+  onStdout,
   trackChild,
 }) {
   const sshArgs = buildSshArgs(host, remoteCommand, { connectTimeoutSec });
   const { child, stop, done, group } = spawnTree("ssh", sshArgs, {
-    stdio: ["ignore", "pipe", streamStdout ? "inherit" : "pipe"],
+    stdio: ["ignore", "pipe", onStdout ? "inherit" : "pipe"],
     windowsHide: true,
   });
   const untrack = trackChild ? trackChild({ stop, done, group }) : () => {};
   const cancel = timeoutMs === undefined ? () => {} : after(timeoutMs, stop);
   const stdoutChunks = [];
   const stderrChunks = [];
-  const decoder = streamStdout ? new StringDecoder("utf8") : null;
   let capturedBytes = 0;
-  let remainder = "";
-  let pendingResultLine = null;
-  let lastResult = null;
-
-  const pushStdoutLine = (line) => {
-    const parsed = parseLandingResultLine(line);
-    if (parsed) {
-      if (pendingResultLine !== null) process.stderr.write(`${pendingResultLine}\n`);
-      pendingResultLine = line;
-      lastResult = parsed;
-      return;
-    }
-    if (line.trim().length > 0 && pendingResultLine !== null) {
-      process.stderr.write(`${pendingResultLine}\n`);
-      pendingResultLine = null;
-      lastResult = null;
-    }
-    process.stderr.write(`${line}\n`);
-  };
-
-  if (streamStdout) {
-    child.stdout.on("data", (chunk) => {
-      remainder += decoder.write(chunk);
-      let newlineIndex = remainder.indexOf("\n");
-      while (newlineIndex >= 0) {
-        const line = remainder.slice(0, newlineIndex).replace(/\r$/, "");
-        remainder = remainder.slice(newlineIndex + 1);
-        pushStdoutLine(line);
-        newlineIndex = remainder.indexOf("\n");
-      }
-    });
+  if (onStdout) {
+    child.stdout.on("data", onStdout);
   } else {
     const collect = (chunks) => (chunk) => {
       if (capturedBytes >= PROBE_OUTPUT_MAX_BYTES) return;
@@ -4552,46 +4675,221 @@ async function runSshCommand({
     child.stdout.on("data", collect(stdoutChunks));
     child.stderr.on("data", collect(stderrChunks));
   }
-
   try {
     const { code, signal, stopped } = await done;
-    if (streamStdout) {
-      remainder += decoder.end();
-      let newlineIndex = remainder.indexOf("\n");
-      while (newlineIndex >= 0) {
-        const line = remainder.slice(0, newlineIndex).replace(/\r$/, "");
-        remainder = remainder.slice(newlineIndex + 1);
-        pushStdoutLine(line);
-        newlineIndex = remainder.indexOf("\n");
-      }
-      if (remainder.length > 0) {
-        const line = remainder.replace(/\r$/, "");
-        const parsed = parseLandingResultLine(line);
-        if (parsed) {
-          if (pendingResultLine !== null) process.stderr.write(`${pendingResultLine}\n`);
-          pendingResultLine = line;
-          lastResult = parsed;
-        } else {
-          if (line.trim().length > 0 && pendingResultLine !== null) {
-            process.stderr.write(`${pendingResultLine}\n`);
-            pendingResultLine = null;
-            lastResult = null;
-          }
-          process.stderr.write(line);
-        }
-      }
-    }
     return {
       code,
       signal,
       stopped,
-      stdout: streamStdout ? "" : Buffer.concat(stdoutChunks).toString("utf8"),
-      stderr: streamStdout ? "" : Buffer.concat(stderrChunks).toString("utf8"),
-      lastResult,
+      stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+      stderr: Buffer.concat(stderrChunks).toString("utf8"),
     };
   } finally {
     cancel();
     untrack();
+  }
+}
+
+/**
+ * Reads the frames attach sessions send (REMOTE_ATTACH_SCRIPT) across every session of one run. The run's stderr
+ * reaches ours as it arrives; its stdout does too, except for the last line when that is the landing's JSON result.
+ */
+function createRemoteRunReader(write = (text) => process.stderr.write(text)) {
+  let pending = Buffer.alloc(0);
+  const offsets = { out: 0, err: 0 };
+  const outDecoder = new StringDecoder("utf8");
+  const errDecoder = new StringDecoder("utf8");
+  let outRest = "";
+  let pendingResultLine = null;
+  let lastResult = null;
+  // Undefined until the run ended: its exit code, or null when it died without one.
+  let exitCode;
+
+  const outLine = (line) => {
+    const parsed = parseLandingResultLine(line);
+    if (parsed) {
+      if (pendingResultLine !== null) write(`${pendingResultLine}\n`);
+      pendingResultLine = line;
+      lastResult = parsed;
+      return;
+    }
+    if (line.trim().length > 0 && pendingResultLine !== null) {
+      write(`${pendingResultLine}\n`);
+      pendingResultLine = null;
+      lastResult = null;
+    }
+    write(`${line}\n`);
+  };
+  const outText = (text) => {
+    outRest += text;
+    let newlineIndex = outRest.indexOf("\n");
+    while (newlineIndex >= 0) {
+      outLine(outRest.slice(0, newlineIndex).replace(/\r$/, ""));
+      outRest = outRest.slice(newlineIndex + 1);
+      newlineIndex = outRest.indexOf("\n");
+    }
+  };
+
+  return {
+    take(chunk) {
+      const bytes = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      if (bytes.length === 0) return;
+      pending = pending.length === 0 ? bytes : Buffer.concat([pending, bytes]);
+      for (;;) {
+        const newlineIndex = pending.indexOf(10);
+        if (newlineIndex < 0) return;
+        const header = pending.subarray(0, newlineIndex).toString("utf8").replace(/\r$/, "");
+        const data = /^([oe]) (\d+)$/.exec(header);
+        if (data) {
+          const end = newlineIndex + 1 + Number(data[2]);
+          if (pending.length < end) return;
+          const payload = pending.subarray(newlineIndex + 1, end);
+          pending = pending.subarray(end);
+          if (data[1] === "o") {
+            offsets.out += payload.length;
+            outText(outDecoder.write(payload));
+          } else {
+            offsets.err += payload.length;
+            write(errDecoder.write(payload));
+          }
+          continue;
+        }
+        pending = pending.subarray(newlineIndex + 1);
+        const ended = /^x (\d+|lost)$/.exec(header);
+        if (ended) {
+          exitCode = ended[1] === "lost" ? null : Number(ended[1]);
+        } else if (header.trim().length > 0) {
+          // A login banner the host's shell printed before the attach script started.
+          write(`${header}\n`);
+        }
+      }
+    },
+    // A frame cut off by a dropped session is asked for again from the offsets of the whole ones.
+    endSession() {
+      pending = Buffer.alloc(0);
+    },
+    offsets: () => ({ ...offsets }),
+    ended: () => exitCode !== undefined,
+    exitCode: () => exitCode,
+    finish() {
+      outText(outDecoder.end());
+      if (outRest.length > 0) {
+        outLine(outRest.replace(/\r$/, ""));
+        outRest = "";
+      }
+      const errTail = errDecoder.end();
+      if (errTail.length > 0) write(errTail);
+      return lastResult;
+    },
+  };
+}
+
+function pauseTracked(ms, { after, trackChild }) {
+  let resume;
+  const done = new Promise((resolve) => {
+    resume = resolve;
+  });
+  const cancel = after(ms, () => resume({}));
+  const untrack = trackChild({
+    stop: () => {
+      cancel();
+      resume({});
+    },
+    done,
+  });
+  return done.finally(untrack);
+}
+
+/**
+ * Starts the remote landing detached on `host` and follows its output until it ends, reattaching after each dropped
+ * session. Returns its exit code and JSON result, or `lost: true` when the lander could not reach the run again or
+ * the run died without an exit code: its outcome is then unknown.
+ */
+async function followRemoteLanding({
+  host,
+  runName,
+  launchCommand,
+  execSsh,
+  after,
+  trackChild,
+  waitIfStopping,
+  reader = createRemoteRunReader(),
+}) {
+  let failures = 0;
+  const retry = async (reason) => {
+    failures += 1;
+    if (failures >= REMOTE_ATTACH_MAX_FAILURES) return false;
+    process.stderr.write(
+      `landing turn: SSH session to ${host} ended (${reason}); the remote landing keeps running there, reconnecting.\n`,
+    );
+    const backoff =
+      REMOTE_ATTACH_BACKOFF_MS[Math.min(failures, REMOTE_ATTACH_BACKOFF_MS.length) - 1];
+    await pauseTracked(backoff, { after, trackChild });
+    await waitIfStopping();
+    return true;
+  };
+
+  for (;;) {
+    const launched = await execSsh({
+      host,
+      remoteCommand: launchCommand,
+      timeoutMs: REMOTE_CONTROL_TIMEOUT_MS,
+      after,
+      trackChild,
+    });
+    await waitIfStopping();
+    if (launched.code === 0) break;
+    if (launched.code !== 255 && launched.code !== null) {
+      if (launched.stderr) process.stderr.write(launched.stderr);
+      return { code: launched.code, result: null, lost: false };
+    }
+    if (!(await retry(`exit ${launched.code ?? launched.signal ?? "unknown"}`))) {
+      return { code: launched.code, result: null, lost: true };
+    }
+  }
+
+  failures = 0;
+  for (;;) {
+    const before = reader.offsets();
+    const session = await execSsh({
+      host,
+      remoteCommand: buildRemoteAttachCommand(runName, before),
+      after,
+      onStdout: (chunk) => reader.take(chunk),
+      trackChild,
+    });
+    await waitIfStopping();
+    reader.take(session.stdout ?? "");
+    reader.endSession();
+    if (reader.ended()) {
+      const result = reader.finish();
+      const code = reader.exitCode();
+      if (code === null) return { code, result: null, lost: true };
+      const cleaned = await execSsh({
+        host,
+        remoteCommand: buildRemoteCleanupCommand(runName),
+        timeoutMs: REMOTE_CONTROL_TIMEOUT_MS,
+        after,
+        trackChild,
+      }).catch((error) => ({ code: null, error }));
+      if (cleaned.code !== 0) {
+        warnLanding(
+          `remove remote landing run ${runName} on ${host} (later launches sweep it)`,
+          cleaned.error ?? `exit ${cleaned.code}`,
+        );
+      }
+      return { code, result, lost: false };
+    }
+    if (session.code === 254) {
+      reader.finish();
+      return { code: session.code, result: null, lost: true };
+    }
+    const now = reader.offsets();
+    if (now.out !== before.out || now.err !== before.err) failures = 0;
+    if (!(await retry(`exit ${session.code ?? session.signal ?? "unknown"}`))) {
+      reader.finish();
+      return { code: session.code, result: null, lost: true };
+    }
   }
 }
 
@@ -4611,7 +4909,6 @@ async function probeRemoteHost({
       remoteCommand,
       timeoutMs: probeTimeoutMs,
       after,
-      streamStdout: false,
     });
   } catch (error) {
     return { host, ok: false, reason: error?.message || "ssh failed" };
@@ -4888,6 +5185,9 @@ async function landRemote({
       record.note({ remote: true, stage: "remote" });
       const runId = randomUUID();
       const stagingRef = `${STAGING_REF_PREFIX}${runId}`;
+      const runName = remoteRunName(runId);
+      // Set once the launch was sent: from then on a stopped lander stops the run on the host too.
+      let remoteRunStarted = false;
 
       const activeChildren = new Set();
       let stopping = false;
@@ -4947,6 +5247,7 @@ async function landRemote({
         void (async () => {
           try {
             await stopActiveChildren();
+            if (remoteRunStarted) await stopRemoteRun();
             await cleanupOnce();
           } finally {
             worktreeLock.release();
@@ -4958,6 +5259,20 @@ async function landRemote({
           }
         })();
       }
+
+      const stopRemoteRun = async () => {
+        try {
+          const stopped = await execSsh({
+            host: selected.host,
+            remoteCommand: buildRemoteStopCommand(runName),
+            timeoutMs: REMOTE_CONTROL_TIMEOUT_MS,
+            after,
+          });
+          if (stopped.code !== 0) throw new Error(`ssh exit ${stopped.code ?? stopped.signal}`);
+        } catch (error) {
+          warnLanding(`stop the remote landing on ${selected.host}`, error);
+        }
+      };
 
       const waitIfStopping = () => (stopping ? new Promise(() => {}) : Promise.resolve());
       for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, onStop);
@@ -4979,35 +5294,39 @@ async function landRemote({
           runId,
           finalizeCommand,
         });
-        const remoteExec = await record.time("remoteLand", () =>
-          runRemote
-            ? runRemote({
-                host: selected.host,
-                dir: selected.dir,
-                stagingRef,
-                tip,
-                runId,
-                finalizeCommand,
-                remoteCommand,
-                trackChild,
-              })
-            : execSsh({
-                host: selected.host,
-                remoteCommand,
-                streamStdout: true,
-                trackChild,
-              }),
-        );
+        const remoteExec = await record.time("remoteLand", () => {
+          if (runRemote) {
+            return runRemote({
+              host: selected.host,
+              dir: selected.dir,
+              stagingRef,
+              tip,
+              runId,
+              finalizeCommand,
+              trackChild,
+            });
+          }
+          remoteRunStarted = true;
+          return followRemoteLanding({
+            host: selected.host,
+            runName,
+            launchCommand: remoteCommand,
+            execSsh,
+            after,
+            trackChild,
+            waitIfStopping,
+          });
+        });
         await waitIfStopping();
         const exitCode = remoteExec?.code ?? null;
+        const lost = remoteExec?.lost ?? (exitCode === 255 || exitCode === null);
         const rawParsed =
           remoteExec?.result ??
-          remoteExec?.lastResult ??
           (typeof remoteExec?.stdout === "string"
             ? parseLastLandingResult(remoteExec.stdout)
             : null);
         let parsed = isValidRemoteLandingResult(rawParsed) ? rawParsed : null;
-        if (exitCode === 255 || exitCode === null) {
+        if (lost) {
           parsed = null;
         }
         if (
@@ -5041,9 +5360,9 @@ async function landRemote({
           }
           return finalResult;
         }
-        if (exitCode === 255 || exitCode === null) {
+        if (lost) {
           process.stderr.write(
-            `landing turn: SSH session to ${selected.host} disconnected after remote landing started; not falling back to local landing. Inspect ${remote}/${branch} before retrying.\n`,
+            `landing turn: SSH session to ${selected.host} disconnected after remote landing started and the lander could not follow it again, so its outcome is unknown; not falling back to local landing. Inspect ${remote}/${branch} before retrying.\n`,
           );
           const disconnected = {
             status: "remote-disconnected",
@@ -5440,6 +5759,10 @@ module.exports = {
     normalizeOriginUrl,
     buildRemoteProbeCommand,
     buildRemoteLandCommand,
+    buildRemoteAttachCommand,
+    buildRemoteStopCommand,
+    buildRemoteCleanupCommand,
+    createRemoteRunReader,
     parseLandingResultLine,
     probeRemoteHost,
     normalizedLoad,

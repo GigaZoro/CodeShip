@@ -2245,7 +2245,6 @@ const catalog: MessageCatalog = {
   "{value}s": "{value} с",
   "{variable} is set on the server, so it overrides the account chosen here until it is unset.":
     "{variable} задано на сервері, тому вона перевизначає вибраний тут обліковий запис, доки її не скасовано.",
-  "{version} · {age}": "{version} · {age}",
   "{version} predates database checks; wait for a newer {to} release":
     "{version} старіша за перевірки бази даних; дочекайтеся новішого випуску {to}",
   "{via} could not get a pairing code from {target}":
@@ -3987,7 +3986,6 @@ const catalog: MessageCatalog = {
   Changes: "Зміни",
   "Changes apply to {destination}": "Зміни застосовуються до: {destination}",
   "Changes can be cleanly merged.": "Зміни можна злити без конфліктів.",
-  "Changes in {version}": "Зміни у {version}",
   "Changes included in this version of T3.CodeShip.": "Зміни в цій версії T3.CodeShip.",
   "Changes requested": "Запитано зміни",
   "Changes requested earlier changes": "Запитано правки до попередніх змін",
@@ -9997,10 +9995,10 @@ const catalog: MessageCatalog = {
   "Low prompt-cache reuse": "Низьке повторне використання кешу запитів",
   "Mac mini": "Mac mini",
   Machine: "Комп’ютер",
-  "Machine folders still list a project under each machine it is on. This decides how it shows in filters and the project picker.":
-    "Папки комп’ютерів, як і раніше, показують проєкт під кожним комп’ютером, де він є. Це визначає, як він відображається у фільтрах і виборі проєкту.",
   "machine colors": "кольори комп’ютерів",
   "Machine colors": "Кольори комп’ютерів",
+  "Machine folders still list a project under each machine it is on. This decides how it shows in filters and the project picker.":
+    "Папки комп’ютерів, як і раніше, показують проєкт під кожним комп’ютером, де він є. Це визначає, як він відображається у фільтрах і виборі проєкту.",
   "Machine load": "Навантаження машини",
   "Machine not in this app": "Комп’ютера немає в цьому застосунку",
   "Machine offline": "Машина офлайн",
@@ -18248,6 +18246,7 @@ const catalog: MessageCatalog = {
   Toasts: "Сповіщення",
   today: "сьогодні",
   Today: "Сьогодні",
+  "today at {time}": "сьогодні о {time}",
   Toggle: "Перемкнути",
   "Toggle {host} details": "Перемкнути докладні відомості про {host}",
   "Toggle {tracker} details": "Перемкнути докладні відомості про {tracker}",
@@ -19741,6 +19740,24 @@ const catalog: MessageCatalog = {
   "Use a sign-in code instead": "Використати натомість код входу",
   "Use a specific checkout": "Використовувати конкретну робочу копію",
   "Use active login": "Використовувати активний вхід",
+  Derived: "Похідний",
+  "Use derived": "Використати похідний",
+  "Diffs and tool calls": "Різниці та виклики інструментів",
+  "Diff added": "Різниця: додано",
+  "Diff removed": "Різниця: видалено",
+  "Diff hunk header text": "Текст заголовка фрагмента різниці",
+  "Tool running": "Інструмент працює",
+  "Tool success": "Інструмент виконано",
+  "Tool error": "Помилка інструмента",
+  "Diff added background": "Тло доданого в різниці",
+  "Diff removed background": "Тло видаленого в різниці",
+  "Diff hunk header background": "Тло заголовка фрагмента різниці",
+  "Code background": "Тло коду",
+  "Code text": "Текст коду",
+  "Diff added changed words": "Різниця: змінені слова в доданому",
+  "Diff removed changed words": "Різниця: змінені слова у видаленому",
+  "Enter a valid colour such as #1a2b3c.": "Введіть дійсний колір, наприклад #1a2b3c.",
+  "{foreground} on {background} ({base})": "{foreground} на {background} ({base})",
   "Use advanced theme colors": "Використовувати розширені кольори теми",
   "Use another account": "Використати інший обліковий запис",
   "Use arrow keys to adjust the focused value. Hold Shift for larger steps. Use Home and End for the minimum and maximum. Press Tab to move between saturation and brightness.":
@@ -20290,7 +20307,6 @@ const catalog: MessageCatalog = {
   "What the run touched": "На що вплинув запуск",
   "What to try": "Що спробувати",
   "What went wrong?": "Що пішло не так?",
-  "What's changed": "Що змінилося",
   When: "Коли",
   "When {app} opens the sign-in page, choose what it may do and approve with your T3 Connect account.":
     "Коли {app} відкриє сторінку входу, виберіть, що йому дозволено, і схваліть через свій обліковий запис T3 Connect.",
@@ -20500,6 +20516,7 @@ const catalog: MessageCatalog = {
   "Xcode is installed, but no iOS Simulator is available. Install a runtime in Xcode Settings → Components.":
     "Xcode встановлено, але симулятор iOS недоступний. Установіть середовище виконання в Xcode Settings → Components.",
   Yellow: "Жовтий",
+  yesterday: "учора",
   "yesterday at {time}": "учора о {time}",
   You: "Ви",
   "You answered {choice}": "Ваша відповідь: {choice}",

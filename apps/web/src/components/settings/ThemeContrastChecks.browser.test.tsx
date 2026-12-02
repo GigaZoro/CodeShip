@@ -12,6 +12,7 @@ function Harness({ initial }: { initial: ThemeColors }) {
   return (
     <ThemeContrastChecks
       colors={colors}
+      diffToolFailures={[]}
       greyscale={false}
       onFix={(fixed) => {
         setUndo(colors);
