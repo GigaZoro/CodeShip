@@ -4203,6 +4203,7 @@ describe("ClaudeAdapterV2 native fork", () => {
       const providerSessionId = ProviderSessionId.make("provider-session-claude-fork");
       const sourceThreadId = ThreadId.make("thread-claude-fork-source");
       const targetThreadId = ThreadId.make("thread-claude-fork-target");
+      const workspaceCwd = NodePath.resolve("/workspace");
       const runtime = yield* adapter.openSession({
         threadId: sourceThreadId,
         providerSessionId,
@@ -4213,7 +4214,7 @@ describe("ClaudeAdapterV2 native fork", () => {
         runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
-          cwd: "/workspace",
+          cwd: workspaceCwd,
         }),
       });
       const sourceProviderThread = yield* runtime.ensureThread({
@@ -4225,7 +4226,7 @@ describe("ClaudeAdapterV2 native fork", () => {
         runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
-          cwd: "/workspace",
+          cwd: workspaceCwd,
         }),
       });
       const now = yield* DateTime.now;
@@ -4326,13 +4327,13 @@ describe("ClaudeAdapterV2 native fork", () => {
         runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
-          cwd: "/workspace",
+          cwd: workspaceCwd,
         }),
       });
 
       assert.equal(openedQueries[0]?.options.resume, forkedSessionId);
       assert.equal(openedQueries[0]?.options.sessionId, undefined);
-      assert.equal(openedQueries[0]?.options.cwd, NodePath.resolve("/workspace"));
+      assert.equal(openedQueries[0]?.options.cwd, workspaceCwd);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -12551,12 +12552,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     const makeInstall = Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "claude-program-" });
-      const link = NodePath.join(root, "claude");
+      const ext = (yield* HostProcess.Platform) === "win32" ? ".exe" : "";
+      const link = NodePath.join(root, `claude${ext}`);
       const install = (version: string) => {
-        const file = NodePath.join(root, version);
+        const file = NodePath.join(root, `${version}${ext}`);
         NodeFS.writeFileSync(file, "#!/bin/sh\n", { mode: 0o755 });
         NodeFS.rmSync(link, { force: true });
-        NodeFS.symlinkSync(file, link);
+        NodeFS.symlinkSync(file, link, "file");
       };
       install("1.0.0");
       return {

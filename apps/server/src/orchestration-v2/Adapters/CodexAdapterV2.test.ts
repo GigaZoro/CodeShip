@@ -1133,6 +1133,8 @@ describe("CodexAdapterV2 process exit", () => {
   it.effect("counts the app-server as a running agent until its session closes", () => {
     let runningAgents = 0;
     const factoryLayer = CodexAdapterV2.layerAppServerClientFactory.pipe(
+      // The stub spawner never exits and does not speak the Windows job-ownership host protocol.
+      Layer.provide(Layer.succeed(HostProcess.Platform, "linux")),
       Layer.provide(
         Layer.mock(PortScanner.PortDiscovery)({
           trackAgent: () => {
