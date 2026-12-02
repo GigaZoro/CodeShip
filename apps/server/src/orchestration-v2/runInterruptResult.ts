@@ -7,6 +7,15 @@ import type {
 import type * as DateTime from "effect/DateTime";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
+/**
+ * The reasons a `run_interrupt_request` or `run_interrupt_result` records when a person stopped
+ * the run, the only stops monitoring counts as stopped by hand. The server stamps
+ * `USER_STOP_REASON` on a Stop a client sends; a stop from anywhere else names its own reason or
+ * is recorded as unattributed.
+ */
+export const USER_STOP_REASON = "Stopped by user";
+export const FORCE_STOP_REASON = "Force stopped by user";
+
 export function makeInterruptResultTurnItem(input: {
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
   readonly run: OrchestrationV2Run;

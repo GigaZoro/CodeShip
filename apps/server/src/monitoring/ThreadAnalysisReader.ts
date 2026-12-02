@@ -31,6 +31,7 @@ const TURN_ITEM_TYPES = [
   "web_search",
   "error",
   "run_interrupt_request",
+  "run_interrupt_result",
   "compaction",
   "handoff",
   "file_change",
@@ -270,6 +271,7 @@ export const readThreadAnalysis = Effect.fn("ThreadAnalysisReader.readThreadAnal
     readonly failure_class: string | null;
     readonly file_name: string | null;
     readonly to_model: string | null;
+    readonly stop_reason: string | null;
   }>`
     SELECT run_id, type, status, updated_at,
       json_extract(payload_json, '$.startedAt') AS started_at,
@@ -281,7 +283,9 @@ export const readThreadAnalysis = Effect.fn("ThreadAnalysisReader.readThreadAnal
       json_extract(payload_json, '$.monitor') AS monitor,
       json_extract(payload_json, '$.failure.class') AS failure_class,
       json_extract(payload_json, '$.fileName') AS file_name,
-      json_extract(payload_json, '$.toModel') AS to_model
+      json_extract(payload_json, '$.toModel') AS to_model,
+      CASE WHEN type IN ('run_interrupt_request', 'run_interrupt_result')
+        THEN json_extract(payload_json, '$.message') END AS stop_reason
     FROM orchestration_v2_projection_turn_items
     WHERE thread_id = ${threadId} AND type IN ${sql.in(TURN_ITEM_TYPES)}
     ORDER BY ordinal, turn_item_id
@@ -300,6 +304,7 @@ export const readThreadAnalysis = Effect.fn("ThreadAnalysisReader.readThreadAnal
     failureClass: item.failure_class,
     fileName: item.file_name,
     toModel: item.to_model,
+    stopReason: item.stop_reason,
   }));
 
   const requestRows = yield* sql<{

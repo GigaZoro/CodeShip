@@ -38,6 +38,7 @@ import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
+import { USER_STOP_REASON } from "./runInterruptResult.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   expandAssistantCitationsForProvider,
@@ -4291,6 +4292,7 @@ it.effect(
           commandId: CommandId.make("stop"),
           threadId,
           runId: first.runId,
+          reason: USER_STOP_REASON,
         });
         const draining = yield* worker.drain().pipe(Effect.forkScoped);
         yield* Deferred.await(interruptReached);

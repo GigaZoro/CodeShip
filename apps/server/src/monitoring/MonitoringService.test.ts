@@ -12,6 +12,7 @@ import type {
   OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
 } from "@t3tools/contracts/orchestrationV2";
+import { FORCE_STOP_REASON, USER_STOP_REASON } from "../orchestration-v2/runInterruptResult.ts";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { UsageReadError } from "@t3tools/contracts/usage";
 import * as Arr from "effect/Array";
@@ -515,6 +516,81 @@ it.effect("counts the reopens after the chat first settled, however it settled",
     const detail = yield* monitoring.thread({ threadId: ThreadId.make("reopened-chat") });
 
     expect(detail.detail?.summary.reopens).toBe(4);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("reads stop request and force-stop result reasons so each person stop counts once", () =>
+  Effect.gen(function* () {
+    const { monitoring, seedThread, sql } = yield* makeHarness();
+    const cases = [
+      {
+        threadId: "agent-force-stopped",
+        items: [
+          ["req", "run_interrupt_request", "Stopped by an agent: the child went quiet"],
+          ["res", "run_interrupt_result", FORCE_STOP_REASON],
+        ],
+        expectedCount: 1,
+      },
+      {
+        threadId: "user-stopped-only",
+        items: [
+          ["req", "run_interrupt_request", USER_STOP_REASON],
+          ["res", "run_interrupt_result", USER_STOP_REASON],
+        ],
+        expectedCount: 1,
+      },
+      {
+        threadId: "user-force-stopped",
+        items: [
+          ["req", "run_interrupt_request", USER_STOP_REASON],
+          ["res", "run_interrupt_result", FORCE_STOP_REASON],
+        ],
+        expectedCount: 1,
+      },
+      {
+        threadId: "agent-stopped-only",
+        items: [
+          ["req", "run_interrupt_request", "Stopped by an agent: the child went quiet"],
+          ["res", "run_interrupt_result", "Stopped by an agent: the child went quiet"],
+        ],
+        expectedCount: 0,
+      },
+    ] as const;
+
+    for (const testCase of cases) {
+      yield* seedThread(testCase.threadId);
+      for (const [index, [suffix, type, message]] of testCase.items.entries()) {
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items
+            (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+          VALUES (${`${testCase.threadId}-${suffix}`}, ${testCase.threadId}, ${`${testCase.threadId}-run`},
+            ${index + 1}, ${type}, 'completed', '2026-01-10T00:50:00.000Z', ${JSON.stringify({
+              title: type === "run_interrupt_request" ? "Interrupt requested" : "Interrupted",
+              startedAt: "2026-01-10T00:50:00.000Z",
+              completedAt: "2026-01-10T00:50:00.000Z",
+              message,
+            })})
+        `;
+      }
+    }
+
+    yield* monitoring.start();
+    yield* nextChange(monitoring, 0);
+
+    for (const testCase of cases) {
+      const detail = yield* monitoring.thread({ threadId: ThreadId.make(testCase.threadId) });
+      expect(detail.detail).not.toBeNull();
+      const userInterrupts = detail.detail!.summary.findings.filter(
+        (finding) => finding.code === "user_interrupts",
+      );
+      if (testCase.expectedCount === 0) {
+        expect(userInterrupts).toEqual([]);
+      } else {
+        expect(userInterrupts).toMatchObject([
+          { count: testCase.expectedCount, wastedMs: 2_970_000 },
+        ]);
+      }
+    }
   }).pipe(Effect.scoped),
 );
 

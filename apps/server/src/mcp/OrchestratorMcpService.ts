@@ -456,7 +456,7 @@ export function threadManagementFailure(error: unknown): OrchestratorMcpFailure 
   }
 }
 
-// Without a reason, a Stop reads as the user's (see RunExecutionService.USER_STOP_REASON).
+// An agent's stop says so, with or without its own reason.
 function agentStopReason(reason: string | undefined): string {
   return reason === undefined ? "Stopped by an agent" : `Stopped by an agent: ${reason}`;
 }

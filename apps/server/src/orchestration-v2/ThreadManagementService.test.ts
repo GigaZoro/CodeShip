@@ -19,6 +19,7 @@ import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
+import { USER_STOP_REASON } from "./runInterruptResult.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -120,6 +121,27 @@ it("stamps authoritative provenance on commands that create threads or messages"
     { createdBy: "user", creationSource: "mobile" },
   );
   expect(edit).toMatchObject({ editedBy: { createdBy: "user", creationSource: "mobile" } });
+
+  // A client's Stop is a person's; a server caller that names no reason is not counted as one.
+  const stop = ThreadManagementService.withCreationProvenance(
+    {
+      type: "thread.stop",
+      commandId: CommandId.make("command:thread-management:stop"),
+      threadId: ThreadId.make("thread:thread-management:create"),
+    },
+    { createdBy: "user", creationSource: "web" },
+  );
+  expect(stop).toMatchObject({ reason: USER_STOP_REASON });
+  const interrupt = ThreadManagementService.withCreationProvenance(
+    {
+      type: "run.interrupt",
+      commandId: CommandId.make("command:thread-management:interrupt"),
+      threadId: ThreadId.make("thread:thread-management:create"),
+      runId: RunId.make("run:thread-management:edit"),
+    },
+    { createdBy: "user", creationSource: "mobile" },
+  );
+  expect(interrupt).toMatchObject({ reason: USER_STOP_REASON });
 });
 
 const layerReceiptsTest = CommandReceiptStore.layer.pipe(

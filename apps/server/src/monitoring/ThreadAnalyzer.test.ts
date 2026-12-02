@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { FORCE_STOP_REASON, USER_STOP_REASON } from "../orchestration-v2/runInterruptResult.ts";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 
@@ -79,6 +80,7 @@ const item = (overrides: Partial<AnalysisItem> & Pick<AnalysisItem, "type">): An
   failureClass: null,
   fileName: null,
   toModel: null,
+  stopReason: null,
   ...overrides,
 });
 
@@ -281,6 +283,70 @@ describe("analyzeThread", () => {
       count: 3,
       detail: "transport_error",
     });
+  });
+
+  it("counts only a person's stops as stopped by hand, not scheduler or agent stops", () => {
+    const stop = (
+      type: "run_interrupt_request" | "run_interrupt_result",
+      runId: string,
+      minute: number,
+      stopReason: string,
+    ) =>
+      item({
+        type,
+        runId,
+        startedAt: at(minute),
+        completedAt: at(minute),
+        stopReason,
+      });
+    const detail = analyzeThread(
+      input({
+        runs: [
+          run(1, 0, 0, 10, { status: "failed" }),
+          run(2, 12, 12, 20, { status: "interrupted" }),
+          run(3, 22, 22, 27, { status: "interrupted" }),
+          run(4, 30, 30, 33, { status: "interrupted" }),
+          run(5, 35, 35, 39, { status: "interrupted" }),
+        ],
+        messages: [message(1, { scheduled: true }), message(2), message(3), message(4), message(5)],
+        items: [
+          // A scheduled run that had already failed, skipped once a newer run replaced it.
+          stop(
+            "run_interrupt_request",
+            "run-1",
+            40,
+            "Skipped: a newer run of Machine inbox replaced this one.",
+          ),
+          stop(
+            "run_interrupt_request",
+            "run-2",
+            20,
+            "Stopped by an agent: the run never reached the provider",
+          ),
+          stop(
+            "run_interrupt_result",
+            "run-2",
+            20,
+            "Stopped by an agent: the run never reached the provider",
+          ),
+          // Person Stop followed by Force stop still counts once for run-3.
+          stop("run_interrupt_request", "run-3", 27, USER_STOP_REASON),
+          stop("run_interrupt_result", "run-3", 27, FORCE_STOP_REASON),
+          // Force stop without a provider turn (written directly on the request).
+          stop("run_interrupt_request", "run-4", 33, FORCE_STOP_REASON),
+          // Non-user Stop escalated to Force stop on a running turn (written on the result).
+          stop("run_interrupt_request", "run-5", 38, "Stopped to send a new message"),
+          stop("run_interrupt_result", "run-5", 39, FORCE_STOP_REASON),
+        ],
+      }),
+    );
+
+    const stoppedByHand = detail.summary.findings.filter(
+      (finding) => finding.code === "user_interrupts",
+    );
+    expect(stoppedByHand).toMatchObject([{ count: 3, wastedMs: ms(12) }]);
+    // The timeline still shows every stop request once.
+    expect(detail.markers.filter((marker) => marker.kind === "interrupt")).toHaveLength(5);
   });
 
   it("groups commands, excludes monitors and flags repeats, failures and slow commands", () => {

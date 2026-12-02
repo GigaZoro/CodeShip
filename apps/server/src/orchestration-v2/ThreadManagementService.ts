@@ -37,6 +37,7 @@ import {
   type OrchestrationV2ThreadTranscript,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
+import { FORCE_STOP_REASON, USER_STOP_REASON } from "./runInterruptResult.ts";
 import type {
   ActiveThreadListEntry,
   ProjectionRecordField,
@@ -156,6 +157,10 @@ export function withCreationProvenance(
     // A person's rewrite makes the words theirs again, after an agent's edit too.
     case "queued-run.edit":
       return { ...command, editedBy: provenance };
+    // Only a client's Stop is a person's; monitoring counts this reason as stopped by hand.
+    case "thread.stop":
+    case "run.interrupt":
+      return { ...command, reason: command.reason ?? USER_STOP_REASON };
     default:
       return command;
   }
@@ -851,7 +856,10 @@ function latestSteerableRun(
 
 const SETTLE_AFTER_RUN_WAIT_MS = 24 * 60 * 60 * 1_000;
 const TASK_RESULT_DELIVERY_POLL = Duration.seconds(1);
-const FORCE_STOP_REASON = "Force stopped by user";
+
+function stoppedWithParent(reason: string | undefined): string {
+  return reason === undefined ? "Stopped with its parent." : `Stopped with its parent: ${reason}`;
+}
 const FORCE_STOP_RELEASE_WAIT = "10 seconds";
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
 
@@ -2828,10 +2836,7 @@ const make = Effect.gen(function* () {
           parentThreadId: input.threadId,
           taskId: task.id,
           status: "interrupted",
-          result:
-            input.reason === undefined
-              ? "Stopped with its parent."
-              : `Stopped with its parent: ${input.reason}`,
+          result: stoppedWithParent(input.reason),
         }).pipe(
           Effect.catch((error) =>
             Effect.logWarning("Unable to stop a command task", {
@@ -2856,10 +2861,7 @@ const make = Effect.gen(function* () {
                 parentThreadId: input.threadId,
                 taskId: task.id,
                 status: "interrupted",
-                result:
-                  input.reason === undefined
-                    ? "Stopped with its parent."
-                    : `Stopped with its parent: ${input.reason}`,
+                result: stoppedWithParent(input.reason),
               }
             : {
                 type: "delegated_task.remote.stop",
@@ -2905,7 +2907,8 @@ const make = Effect.gen(function* () {
             commandId: CommandId.make(`${input.commandId}:stop:${threadId}`),
             threadId,
             stopDelegatedTasks: false,
-            ...(input.reason === undefined ? {} : { reason: input.reason }),
+            // Not the parent's own reason: a person's Stop on the parent is not one on each child.
+            reason: stoppedWithParent(input.reason),
           });
         }
         if (hasAppOwnedChildren) {

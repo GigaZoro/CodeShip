@@ -18,15 +18,17 @@ import type {
   MonitoringTimeBuckets,
 } from "@t3tools/contracts/monitoring";
 import type { OrchestrationV2ProviderFailureClass } from "@t3tools/contracts/orchestrationV2";
+import { FORCE_STOP_REASON, USER_STOP_REASON } from "../orchestration-v2/runInterruptResult.ts";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { redactSensitiveText } from "@t3tools/shared/redaction";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
 /** Bump when the analysis changes, so stored analyses are made again. */
-export const ANALYZER_VERSION = 7;
+export const ANALYZER_VERSION = 8;
 
 const USAGE_LIMIT: OrchestrationV2ProviderFailureClass = "usage_limit";
+const PERSON_STOP_REASONS: ReadonlySet<string> = new Set([USER_STOP_REASON, FORCE_STOP_REASON]);
 
 export interface AnalysisThread {
   readonly threadId: ThreadId;
@@ -107,6 +109,8 @@ export interface AnalysisItem {
   readonly failureClass: string | null;
   readonly fileName: string | null;
   readonly toModel: string | null;
+  /** A stop request's reason; only `PERSON_STOP_REASONS` mean a person stopped the run. */
+  readonly stopReason: string | null;
 }
 
 export interface AnalysisRequest {
@@ -821,8 +825,8 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
   let compactions = 0;
   let compactionMs = 0;
   let handoffs = 0;
-  let interrupts = 0;
-  const interruptedRuns = new Set<string>();
+  let unlinkedUserStops = 0;
+  const userStoppedRuns = new Set<string>();
   for (const item of input.items) {
     switch (item.type) {
       case "command_execution": {
@@ -851,10 +855,22 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
         break;
       }
       case "run_interrupt_request": {
-        interrupts += 1;
-        if (item.runId !== null) interruptedRuns.add(item.runId);
         const at = itemAt(item);
         if (at !== null) markers.push({ at: iso(at), kind: "interrupt", detail: null });
+        // Scheduled-task skips, run-window ends and agents' stops are not a person steering the
+        // chat; the failure that led to them already counts under its own finding.
+        if (item.stopReason === null || !PERSON_STOP_REASONS.has(item.stopReason)) break;
+        if (item.runId !== null) userStoppedRuns.add(item.runId);
+        else unlinkedUserStops += 1;
+        break;
+      }
+      case "run_interrupt_result": {
+        // Force stop on a running turn records FORCE_STOP_REASON on the result while the initial
+        // request keeps whoever asked first (an agent, a restart, or the user). Counting by run
+        // ensures a person's Stop followed by Force stop still counts once.
+        if (item.stopReason !== FORCE_STOP_REASON) break;
+        if (item.runId !== null) userStoppedRuns.add(item.runId);
+        else unlinkedUserStops += 1;
         break;
       }
       case "compaction": {
@@ -1062,7 +1078,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
   let firstSource: MonitoringPromptSource | undefined;
   let failedRuns = 0;
   let failedRunMs = 0;
-  let interruptedRunMs = 0;
+  let userStoppedRunMs = 0;
   for (const run of runs) {
     if (run.status === "completed") runCounts.completed += 1;
     else if (run.status === "failed") runCounts.failed += 1;
@@ -1085,7 +1101,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
       failedRuns += 1;
       failedRunMs += durationMs;
     }
-    if (interruptedRuns.has(run.runId)) interruptedRunMs += durationMs;
+    if (userStoppedRuns.has(run.runId)) userStoppedRunMs += durationMs;
     markers.push({
       at: iso(clamp(requested)),
       kind: source === "user" ? "user_prompt" : "automatic_prompt",
@@ -1248,12 +1264,13 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
       detail: null,
     });
   }
-  if (interrupts > 0) {
+  const userStops = userStoppedRuns.size + unlinkedUserStops;
+  if (userStops > 0) {
     findings.push({
       code: "user_interrupts",
-      severity: severityByCount(interrupts, 3, 6),
-      wastedMs: interruptedRunMs,
-      count: interrupts,
+      severity: severityByCount(userStops, 3, 6),
+      wastedMs: userStoppedRunMs,
+      count: userStops,
       detail: null,
     });
   }

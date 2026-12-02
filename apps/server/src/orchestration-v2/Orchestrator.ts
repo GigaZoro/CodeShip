@@ -1099,6 +1099,10 @@ function delegatedTasksStopEffect(command: {
   };
 }
 
+// A stop that names no reason. A person's Stop gets USER_STOP_REASON where it enters the server,
+// so a server caller that forgets its reason is never counted as a person stopping the run.
+const UNATTRIBUTED_STOP_REASON = "Stopped";
+
 const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 /** How long automatic settlement waits for a queued turn to start. */
 export const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
@@ -17279,7 +17283,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         completedAt: now,
         updatedAt: now,
         type: "run_interrupt_request",
-        message: command.reason ?? RunExecutionService.USER_STOP_REASON,
+        message: command.reason ?? UNATTRIBUTED_STOP_REASON,
       },
     });
   });
@@ -17871,7 +17875,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       completedAt: now,
       updatedAt: now,
       type: "run_interrupt_request",
-      message: command.reason ?? RunExecutionService.USER_STOP_REASON,
+      message: command.reason ?? UNATTRIBUTED_STOP_REASON,
     };
 
     const otherProviderInterrupts: Array<PendingOrchestrationEffectV2> = [];

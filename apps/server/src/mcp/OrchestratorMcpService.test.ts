@@ -11942,7 +11942,9 @@ describe("OrchestratorMcpService thread stop", () => {
               ),
             );
         assert.deepEqual(yield* interruptMessages(threadId), [stop.message]);
-        assert.deepEqual(yield* interruptMessages(childThreadId), [stop.message]);
+        assert.deepEqual(yield* interruptMessages(childThreadId), [
+          `Stopped with its parent: ${stop.message}`,
+        ]);
       }).pipe(Effect.provide(layerTest));
     }),
   );
