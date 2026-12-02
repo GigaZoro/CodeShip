@@ -2451,8 +2451,21 @@ code {
     color: var(--color-foreground);
   }
 }
+@keyframes branded-empty-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
 @media (prefers-reduced-motion: no-preference) {
   :root:is([data-motion="calm"], [data-motion="expressive"]) {
+    [data-branded-empty-entrance] {
+      animation: branded-empty-enter 240ms ease-out both;
+    }
     [data-sidebar-row]:has([data-status-moment="done"])::after {
       content: "";
       position: absolute;

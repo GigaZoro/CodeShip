@@ -5,6 +5,7 @@ import { threadErrorText } from "@t3tools/client-runtime/state/threads";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
+import { BrandedEmptyIllustration, BrandedEmptyScreen } from "../BrandedEmptyIllustration";
 import { AudioPreviewUnmountContext } from "../files/AudioPreview";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext } from "./markdownFindContext";
@@ -1735,9 +1736,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
           className="flex h-full items-center justify-center ps-(--chat-lane-inset-start) pe-(--chat-lane-inset-end)"
           style={{ paddingBottom: emptyPlaceholderInset }}
         >
-          <p className="text-sm text-muted-foreground">
-            {t("Send a message to start the conversation.")}
-          </p>
+          <BrandedEmptyScreen className="gap-3">
+            <BrandedEmptyIllustration kind="new-chat" />
+            <p className="text-sm text-muted-foreground">
+              {t("Send a message to start the conversation.")}
+            </p>
+          </BrandedEmptyScreen>
         </div>
       </>
     );

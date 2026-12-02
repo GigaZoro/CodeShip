@@ -2883,6 +2883,7 @@ const catalog: MessageCatalog = {
   "All checks": "Усі перевірки",
   "All checks have passed": "Усі перевірки пройдено",
   "All checks passed": "Усі перевірки пройдено",
+  "All clear": "Усе завершено",
   "All commits": "Усі коміти",
   "All connected": "Усі підключені",
   "All connected environments": "Усі підключені середовища",
@@ -7522,6 +7523,7 @@ const catalog: MessageCatalog = {
     "Усі облікові записи досягли ліміту, тому чати на ліміті чекають на скидання.",
   "Every account this task can use was out of usage.":
     "В усіх облікових записах, які може використати це завдання, було вичерпано ліміт використання.",
+  "Every agent has finished.": "Усі агенти завершили роботу.",
   "Every chat's lifetime, from creation to settling, split by what it waited on.":
     "Тривалість життя кожного чату від створення до завершення, розбита за тим, чого він чекав.",
   "Every connected machine is already on {channel}.":

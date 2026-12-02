@@ -10,6 +10,7 @@ import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { isElectron } from "../env";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { useRelayEnvironmentDiscovery } from "../state/environments";
+import { BrandedEmptyIllustration, BrandedEmptyScreen } from "./BrandedEmptyIllustration";
 import { CodeShipMark } from "./CodeShipMark";
 import { InstallT3Commands } from "./InstallT3Commands";
 import { retryClerkLoad, useClerkLoadFailed } from "./clerk/clerkLoadFailure";
@@ -38,29 +39,32 @@ export function HostedEmptyState() {
         </WorkspacePageHeader>
 
         <Empty className="flex-1">
-          <EmptyHeader>
-            <EmptyTitle>
-              {localEnvironmentOff ? t("This computer is off") : t("No computer connected")}
-            </EmptyTitle>
-            <EmptyDescription>
-              {localEnvironmentOff
-                ? t("Turn it back on, or connect a different computer.")
-                : cloudEnabled
-                  ? t("Your agents run on your computer.")
-                  : t("Your agents run on your computer. Start T3.CodeShip there first.")}
-            </EmptyDescription>
-          </EmptyHeader>
-          <EmptyContent>
-            {localEnvironmentOff ? (
-              <Button render={<Link to="/settings/connections" />} size="sm">
-                {t("Open Environments")}
-              </Button>
-            ) : (
-              <ol className="w-full space-y-4 text-left">
-                {cloudEnabled ? <T3ConnectSteps /> : <PairingSteps />}
-              </ol>
-            )}
-          </EmptyContent>
+          <BrandedEmptyScreen className="gap-6">
+            <EmptyHeader>
+              <BrandedEmptyIllustration kind="launch" className="mb-4" />
+              <EmptyTitle>
+                {localEnvironmentOff ? t("This computer is off") : t("No computer connected")}
+              </EmptyTitle>
+              <EmptyDescription>
+                {localEnvironmentOff
+                  ? t("Turn it back on, or connect a different computer.")
+                  : cloudEnabled
+                    ? t("Your agents run on your computer.")
+                    : t("Your agents run on your computer. Start T3.CodeShip there first.")}
+              </EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent>
+              {localEnvironmentOff ? (
+                <Button render={<Link to="/settings/connections" />} size="sm">
+                  {t("Open Environments")}
+                </Button>
+              ) : (
+                <ol className="w-full space-y-4 text-left">
+                  {cloudEnabled ? <T3ConnectSteps /> : <PairingSteps />}
+                </ol>
+              )}
+            </EmptyContent>
+          </BrandedEmptyScreen>
         </Empty>
       </div>
     </SidebarInset>

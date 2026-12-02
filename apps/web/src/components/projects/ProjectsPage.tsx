@@ -35,6 +35,7 @@ import {
 import { useId, useState } from "react";
 import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
 
+import { BrandedEmptyIllustration, BrandedEmptyScreen } from "../BrandedEmptyIllustration";
 import { ProjectSettingsSheet } from "./ProjectSettingsSheet";
 import { openCommandPalette } from "../../commandPaletteBus";
 import { isElectron } from "../../env";
@@ -524,18 +525,21 @@ export function ProjectsPage() {
             {groups.length === 0 ? (
               projectsReady ? (
                 <Empty>
-                  <EmptyHeader>
-                    <EmptyTitle>{t("No projects yet")}</EmptyTitle>
-                    <EmptyDescription>
-                      {t("Add a folder to start threads in it and follow them here.")}
-                    </EmptyDescription>
-                  </EmptyHeader>
-                  <EmptyContent>
-                    <Button onClick={() => openCommandPalette({ open: "add-project" })}>
-                      <FolderPlusIcon aria-hidden />
-                      {t("Add project")}
-                    </Button>
-                  </EmptyContent>
+                  <BrandedEmptyScreen className="gap-6">
+                    <EmptyHeader>
+                      <BrandedEmptyIllustration kind="no-project" className="mb-4" />
+                      <EmptyTitle>{t("No projects yet")}</EmptyTitle>
+                      <EmptyDescription>
+                        {t("Add a folder to start threads in it and follow them here.")}
+                      </EmptyDescription>
+                    </EmptyHeader>
+                    <EmptyContent>
+                      <Button onClick={() => openCommandPalette({ open: "add-project" })}>
+                        <FolderPlusIcon aria-hidden />
+                        {t("Add project")}
+                      </Button>
+                    </EmptyContent>
+                  </BrandedEmptyScreen>
                 </Empty>
               ) : (
                 <div className="grid grid-cols-[repeat(auto-fill,minmax(min(20rem,100%),1fr))] gap-4">

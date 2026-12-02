@@ -483,6 +483,7 @@
       }
 
       #boot-shell {
+        --boot-mark-accent: #4f46e5;
         position: relative;
         overflow: hidden;
         display: flex;
@@ -493,7 +494,12 @@
         color: inherit;
       }
 
+      html.dark #boot-shell {
+        --boot-mark-accent: #818cf8;
+      }
+
       html[data-theme-selected="true"] #boot-shell {
+        --boot-mark-accent: var(--boot-accent);
         background: var(--boot-background);
         color: var(--boot-foreground);
       }
@@ -502,16 +508,43 @@
         position: relative;
         z-index: 1;
         display: flex;
+        flex-direction: column;
         align-items: center;
         justify-content: center;
-        width: 96px;
-        height: 96px;
+        gap: 12px;
+        padding: 24px;
+        text-align: center;
       }
 
       #boot-shell-logo {
-        width: 64px;
+        width: 80px;
         height: 64px;
-        object-fit: contain;
+        flex: none;
+      }
+
+      #boot-shell-ring {
+        color: color-mix(in srgb, currentColor 22%, transparent);
+      }
+
+      #boot-shell-mark {
+        color: var(--boot-mark-accent, currentColor);
+      }
+
+      #boot-shell-copy {
+        margin: 0;
+        font-size: 13px;
+        line-height: 20px;
+        color: color-mix(in srgb, currentColor 85%, transparent);
+      }
+
+      @media (forced-colors: active) {
+        #boot-shell-logo {
+          display: none;
+        }
+
+        #boot-shell-copy {
+          color: CanvasText;
+        }
       }
 
       #boot-shell-progress {
@@ -767,7 +800,26 @@
     <div id="root">
       <div id="boot-shell">
         <div id="boot-shell-card" aria-label="T3.CodeShip splash screen">
-          <img id="boot-shell-logo" src="/apple-touch-icon.png" alt="T3.CodeShip" />
+          <svg
+            id="boot-shell-logo"
+            viewBox="0 0 80 64"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <g id="boot-shell-ring" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <circle cx="40" cy="30" r="22" />
+              <path d="M8 30h8M64 30h8" />
+            </g>
+            <g id="boot-shell-mark" transform="translate(27.2 17.2) scale(0.8)">
+              <path
+                d="M14 3v6l-6 6l6 3v4l-12 -6zM18 3l12 13l-12 6v-4l6 -3l-6 -6zM3 25h26l-4 4h-18z"
+                fill="currentColor"
+              />
+            </g>
+          </svg>
+          <p id="boot-shell-copy">Starting T3.CodeShip</p>
           <p id="boot-shell-progress" role="status" aria-live="polite"></p>
         </div>
       </div>
