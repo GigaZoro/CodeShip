@@ -724,6 +724,12 @@ const catalog: MessageCatalog = {
     other: "{count} монітора",
   },
   "{count} more": "ще {count}",
+  "{count} more active chats": {
+    one: "Ще {count} активний чат",
+    few: "Ще {count} активні чати",
+    many: "Ще {count} активних чатів",
+    other: "Ще {count} активного чату",
+  },
   "{count} more changes on GitHub": {
     one: "Ще {count} зміна на GitHub",
     few: "Ще {count} зміни на GitHub",
@@ -2233,6 +2239,8 @@ const catalog: MessageCatalog = {
   "{title} phase, {tone}, {count} completed": "Фаза {title}, {tone}, завершено: {count}",
   "{title}, {kind}, {position} of {count}": "{title}, {kind}, {position} з {count}",
   "{title}, {state}": "{title}, {state}",
+  "{title}, {status}": "{title}, {status}",
+  "{title}, {status}, on {machine}": "{title}, {status}, на {machine}",
   "{title}: {state}": "{title}: {state}",
   "{title}: {value}": "{title}: {value}",
   "{title}. View machines": "{title}. Переглянути комп’ютери",
@@ -2586,6 +2594,7 @@ const catalog: MessageCatalog = {
   "Activating installation": "Активація встановлення",
   Active: "Активні",
   "Active {cli} account": "Активний обліковий запис {cli}",
+  "Active chats": "Активні чати",
   "active host power interval": "інтервал живлення активного хоста",
   "Active time": "Активний час",
   "Active window": "Активне вікно",
@@ -8326,6 +8335,8 @@ const catalog: MessageCatalog = {
   "Flat view": "Плоский вигляд",
   Fleet: "Парк машин",
   "Fleet ({shortcut})": "Парк машин ({shortcut})",
+  "fleet status strip": "смужку стану чатів",
+  "Fleet status strip": "Смужка стану чатів",
   "Float device over chat": "Показати пристрій поверх чату",
   "Float preview over chat": "Показати перегляд поверх чату",
   "Floating browser preview": "Плаваючий перегляд у браузері",
@@ -10801,6 +10812,7 @@ const catalog: MessageCatalog = {
   "No accessibility data": "Немає даних доступності",
   "No actions configured.": "Дії не налаштовано.",
   "No active agents": "Немає активних агентів",
+  "No active chats": "Немає активних чатів",
   "No active project is available for this pull request.":
     "Для цього пул-реквесту немає активного проєкту.",
   "No active thread": "Немає активного чату",
@@ -15155,6 +15167,8 @@ const catalog: MessageCatalog = {
   "Show oldest comments first": "Спочатку найстаріші коментарі",
   "Show on all machines in": "Показувати на всіх комп’ютерах у",
   "Show on map": "Показати на мапі",
+  "Show one status icon per active chat across all machines at the bottom of the sidebar.":
+    "Показувати по одному значку стану для кожного активного чату на всіх комп’ютерах унизу бічної панелі.",
   "Show only {COMMENT_PAGE} recent conversations":
     "Показати лише останні обговорення: {COMMENT_PAGE}",
   "Show only error lines": "Показати лише рядки з помилками",

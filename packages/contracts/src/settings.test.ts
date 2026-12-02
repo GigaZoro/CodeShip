@@ -425,6 +425,16 @@ describe("ClientSettings density and accent", () => {
   });
 });
 
+describe("ClientSettings fleet strip", () => {
+  it("defaults sidebarFleetStripEnabled to false and accepts patches", () => {
+    expect(decodeClientSettings({}).sidebarFleetStripEnabled).toBe(false);
+    expect(decodeClientSettingsPatch({})).not.toHaveProperty("sidebarFleetStripEnabled");
+    expect(decodeClientSettingsPatch({ sidebarFleetStripEnabled: true })).toEqual({
+      sidebarFleetStripEnabled: true,
+    });
+  });
+});
+
 describe("ClientSettings removed keys", () => {
   it("decodes stored settings that still carry removed keys and drops them", () => {
     const settings = decodeStoredClientSettings({

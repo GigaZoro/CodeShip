@@ -1,3 +1,4 @@
+import { SidebarFleetStrip } from "./SidebarFleetStrip";
 import { SidebarIncidents } from "./SidebarIncidents";
 import { SidebarMachineStrip } from "./SidebarMachineStrip";
 import { ArrowLeftIcon, ArrowRightIcon } from "lucide-react";
@@ -194,6 +195,7 @@ export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
     // Takes no space while it has nothing to show, so the thread list runs to the bottom.
     <SidebarFooter className="not-has-[>:not(:empty)]:hidden">
       <SidebarIncidents />
+      <SidebarFleetStrip />
       <SidebarMachineStrip />
       <SidebarProviderUpdatePill />
       <SidebarUpdateArchitectureWarning />

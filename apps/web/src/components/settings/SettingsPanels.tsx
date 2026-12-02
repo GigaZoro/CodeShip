@@ -917,6 +917,34 @@ export function GeneralSettingsPanel() {
           }
         />
         <SettingsRow
+          {...searchableSetting("fleet-strip")}
+          description={t(
+            "Show one status icon per active chat across all machines at the bottom of the sidebar.",
+          )}
+          resetAction={
+            settings.sidebarFleetStripEnabled !==
+            DEFAULT_UNIFIED_SETTINGS.sidebarFleetStripEnabled ? (
+              <SettingResetButton
+                label={t("fleet status strip")}
+                onClick={() =>
+                  updateSettings({
+                    sidebarFleetStripEnabled: DEFAULT_UNIFIED_SETTINGS.sidebarFleetStripEnabled,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.sidebarFleetStripEnabled}
+              onCheckedChange={(checked) =>
+                updateSettings({ sidebarFleetStripEnabled: Boolean(checked) })
+              }
+              aria-label={t("Fleet status strip")}
+            />
+          }
+        />
+        <SettingsRow
           {...searchableSetting("nest-child-chats")}
           description={t(
             "List forks and launched chats under the chat they came from. Children start folded.",
