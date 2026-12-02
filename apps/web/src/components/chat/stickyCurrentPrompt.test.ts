@@ -64,6 +64,31 @@ describe("deriveStickyCurrentPromptCandidate", () => {
     });
   });
 
+  it("falls back to normalized bounded source text when markdown preview produces empty text", () => {
+    expect(
+      deriveStickyCurrentPromptCandidate({
+        isWorking: true,
+        promptItems: [promptItem({ id: "prompt-hr", rowIndex: 7, userText: "---" })],
+        fallbackText: "Attachment",
+      }),
+    ).toEqual({
+      id: "prompt-hr",
+      rowIndex: 7,
+      text: "---",
+    });
+    expect(
+      deriveStickyCurrentPromptCandidate({
+        isWorking: true,
+        promptItems: [promptItem({ id: "prompt-rules", rowIndex: 8, userText: "  ---\n***  " })],
+        fallbackText: "Attachment",
+      }),
+    ).toEqual({
+      id: "prompt-rules",
+      rowIndex: 8,
+      text: "--- ***",
+    });
+  });
+
   it("skips leading whitespace before bounding raw length so heavily indented prompts keep their text", () => {
     const leadingWhitespace = `${" ".repeat(500)}\n${"\t".repeat(199)}`;
     expect(leadingWhitespace.length).toBe(700);

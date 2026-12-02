@@ -41,7 +41,10 @@ export function deriveStickyCurrentPromptCandidate(input: {
           assistantText: null,
         })
       : null;
-  const text = preview?.userText || (input.fallbackText ?? "Attachment").trim();
+  const text =
+    boundedUserText === null
+      ? (input.fallbackText ?? "Attachment").trim()
+      : preview?.userText || boundedUserText.replace(/\s+/g, " ").trim();
   if (!text) {
     return null;
   }
