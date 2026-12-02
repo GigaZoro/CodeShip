@@ -21,6 +21,8 @@ import {
 export interface ProcessRunInput {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
+  /** Run this text through the shell named by command. */
+  readonly shellCommand?: string | undefined;
   readonly cwd?: string | undefined;
   readonly spawnCwd?: string | undefined;
   readonly timeout?: Duration.Input | undefined;
@@ -268,10 +270,13 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   const extendEnv = input.env !== undefined;
   const spawnProcess = Effect.fnUntraced(function* () {
     const cwd = input.spawnCwd ?? input.cwd;
-    const spawnCommand = yield* resolveSpawnCommand(input.command, input.args, {
-      cwd,
-      ...(input.env === undefined ? {} : { env: input.env, extendEnv }),
-    });
+    const spawnCommand =
+      input.shellCommand === undefined
+        ? yield* resolveSpawnCommand(input.command, input.args, {
+            cwd,
+            ...(input.env === undefined ? {} : { env: input.env, extendEnv }),
+          })
+        : { command: input.shellCommand, args: [], shell: input.command };
 
     const toSpawnError = (cause: unknown) =>
       new ProcessSpawnError({
@@ -279,9 +284,9 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
         argumentCount: input.args.length,
         cwd: input.cwd,
         spawnCwd: input.spawnCwd,
-        resolvedCommand: spawnCommand.command,
+        resolvedCommand: input.shellCommand === undefined ? spawnCommand.command : input.command,
         resolvedArgumentCount: spawnCommand.args.length,
-        shell: spawnCommand.shell,
+        shell: spawnCommand.shell !== false,
         cause,
       });
 

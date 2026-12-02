@@ -68,7 +68,12 @@ import { familyCheckoutHook } from "./familyWorktreeCheckout.ts";
 import { countGitSpawn } from "./GitSpawnBudget.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
-import { gitConfigEnv, serverGitConfigEnv, unsetInheritedRepositoryEnv } from "./VcsProcess.ts";
+import {
+  DEFAULT_MAX_OUTPUT_BYTES,
+  gitConfigEnv,
+  serverGitConfigEnv,
+  unsetInheritedRepositoryEnv,
+} from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 import { listWindowsRemovalStages, prepareLinkedWorktreeRemoval } from "./worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
@@ -104,7 +109,6 @@ const WORKTREE_INDEX_REFRESH_WAIT = Duration.millis(WORKTREE_INDEX_REFRESH_TIMEO
 // A Git dir on a stalled network share must not hold up creating, inspecting or removing a checkout.
 const WORKTREE_GIT_DIR_RESOLVE_TIMEOUT = Duration.seconds(5);
 const WORKTREE_REMOVE_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
-const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 const REF_SNAPSHOT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
 const PREPARED_COMMIT_PATCH_MAX_OUTPUT_BYTES = 49_000;

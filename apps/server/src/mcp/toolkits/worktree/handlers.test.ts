@@ -29,6 +29,7 @@ import {
   approveLayoutCommands,
   layerTaskFoldersWithGit,
   taskFoldersTestProjectId as projectId,
+  writeMarkedWorktreeLayout,
   type TaskFoldersTestState,
 } from "../../../workspace/TaskFolders.testkit.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -187,6 +188,7 @@ const handoffFrom = <A, E>(
     yield* run(project, "commit", "-m", "initial");
     state.workspaceRoot = project;
     const marker = path.join(tmp, "ran");
+    const create = yield* writeMarkedWorktreeLayout(tmp, marker);
 
     const toolkit = yield* WorktreeToolkit.pipe(
       Effect.provide(McpToolAccess.HandlersLayer.layer(WorktreeHandlers.layer)),
@@ -208,7 +210,7 @@ const handoffFrom = <A, E>(
           path.join(project, "t3.json"),
           JSON.stringify({
             worktreeLayout: {
-              create: `touch "${marker}" && git worktree add -q -b "$T3_WORKTREE_BRANCH" "$T3_WORKTREE_PROJECT_PATH"`,
+              create,
             },
           }),
         )

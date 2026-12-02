@@ -68,6 +68,7 @@ import {
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
+import { DEFAULT_MAX_OUTPUT_BYTES } from "./vcs/VcsProcess.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import { layerTaskFoldersWithGit } from "./workspace/TaskFolders.testkit.ts";
 import {
@@ -1047,6 +1048,9 @@ describe("checkpoint ref cleanup", () => {
     ),
   );
 
+  // 12,283 checkpoint ref names overflow Git's default output; the test seeds 32.
+  const CHECKPOINT_REFS_OVER_DEFAULT_OUTPUT = 12_283;
+  const SCALED_CHECKPOINT_REFS = 32;
   it.live("cleans more checkpoint refs than default git output holds", () =>
     runCleanupTest(
       Effect.gen(function* () {
@@ -1058,13 +1062,35 @@ describe("checkpoint ref cleanup", () => {
           cwd: repo,
           args: ["update-ref", "--stdin"],
           stdin: Array.from(
-            { length: 12_283 },
+            { length: SCALED_CHECKPOINT_REFS },
             (_, ordinal) => `update ${prefix}${ordinal} HEAD\n`,
           ).join(""),
         });
         yield* service.runNow;
         expect(yield* listRefs()).toEqual([]);
-      }).pipe(Effect.provide(Sqlite.layerMemory)),
+      }).pipe(
+        Effect.provideServiceEffect(
+          GitVcsDriver.GitVcsDriver,
+          Effect.map(GitVcsDriver.GitVcsDriver, (git) => ({
+            ...git,
+            execute: (input) =>
+              git.execute(
+                input.operation === "StorageCleanup.listCheckpointRefs"
+                  ? // Scaled down with the ref count, so an omitted or undersized cap still truncates.
+                    {
+                      ...input,
+                      maxOutputBytes: Math.floor(
+                        ((input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES) *
+                          SCALED_CHECKPOINT_REFS) /
+                          CHECKPOINT_REFS_OVER_DEFAULT_OUTPUT,
+                      ),
+                    }
+                  : input,
+              ),
+          })),
+        ),
+        Effect.provide(Sqlite.layerMemory),
+      ),
     ),
   );
 });

@@ -5,8 +5,10 @@ import type { ProjectTrackedFolder } from "@t3tools/contracts/project";
 import type { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -22,6 +24,29 @@ import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 
 export const taskFoldersTestProjectId = ProjectId.make("project:task-folders");
+
+export const writeLayoutScript = Effect.fnUntraced(function* (
+  directory: string,
+  name: string,
+  source: string,
+) {
+  const path = yield* Path.Path;
+  const fs = yield* FileSystem.FileSystem;
+  const script = path.join(directory, `layout ${name}.cjs`);
+  yield* fs.writeFileString(script, source);
+  return `node "${script}"`;
+});
+
+export const writeMarkedWorktreeLayout = (directory: string, marker: string) =>
+  writeLayoutScript(
+    directory,
+    "create",
+    `const { appendFileSync } = require("node:fs");
+const { execFileSync } = require("node:child_process");
+appendFileSync(${JSON.stringify(marker)}, "create\\n");
+execFileSync("git", ["worktree", "add", "-q", "-b", process.env.T3_WORKTREE_BRANCH,
+  process.env.T3_WORKTREE_PROJECT_PATH], { stdio: "inherit" });`,
+  );
 
 /** What the mocked stores answer with; a test fills it in once its folders exist. */
 export interface TaskFoldersTestState {

@@ -81,6 +81,7 @@ import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
   approveLayoutCommands,
   layerTaskFoldersWithGit,
+  writeMarkedWorktreeLayout,
   type TaskFoldersTestState,
 } from "../workspace/TaskFolders.testkit.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
@@ -2324,7 +2325,7 @@ it.effect.each(["stable", "upstream/release"])(
       const directory = yield* fs.makeTempDirectoryScoped({ prefix: "launch-remote-base-" });
       const cwd = `${directory}/repo`;
       const remote = `${directory}/remote.git`;
-      const worktreePath = `${directory}/worktree`;
+      const worktreePath = (yield* Path.Path).join(directory, "worktree");
       yield* fs.makeDirectory(cwd);
       const command = (at: string, args: string[]) =>
         git.execute({ operation: "launch-test", cwd: at, args });
@@ -4188,6 +4189,7 @@ const withLayoutProject = <A, E>(
     );
     const shop = path.join(tmp, "shop");
     const ran = path.join(tmp, "ran");
+    const create = yield* writeMarkedWorktreeLayout(tmp, ran);
     yield* fileSystem.makeDirectory(shop);
     for (const args of [
       ["init", "-b", "main"],
@@ -4201,7 +4203,7 @@ const withLayoutProject = <A, E>(
       path.join(shop, "t3.json"),
       JSON.stringify({
         worktreeLayout: {
-          create: `echo create >> "${ran}" && git worktree add -q -b "$T3_WORKTREE_BRANCH" "$T3_WORKTREE_PROJECT_PATH"`,
+          create,
         },
       }),
     );

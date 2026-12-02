@@ -10,7 +10,7 @@ import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import { scratchWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import { AcpRegistryOrchestratorReplayHarness } from "../Adapters/AcpRegistryAdapterV2.testkit.ts";
 import * as EffectWorker from "../EffectWorker.ts";
 import * as Orchestrator from "../Orchestrator.ts";
@@ -125,12 +125,11 @@ describe("ACP registry replay fixtures", () => {
             model: "replay-model-a",
           }),
         ),
-        runtimePolicyOverride: { cwd: yield* checkpointWorkspace(name) },
+        runtimePolicyOverride: { cwd: yield* scratchWorkspace(name) },
       };
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        if (testCase.firstTurn) yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
         for (const [index, command] of materialized.commands.entries()) {
           const isFirstTurn =
             testCase.firstTurn && command.type === "message.dispatch" && index === 1;
@@ -141,11 +140,18 @@ describe("ACP registry replay fixtures", () => {
           );
           if (isFirstTurn) {
             // Wait for the committed terminal event before switching models.
-            yield* orchestrator.streamStoredEvents.pipe(
+            const finished = yield* orchestrator.streamStoredEvents.pipe(
               Stream.filter(
-                ({ event }) => event.type === "run.updated" && event.payload.status === "completed",
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  (event.payload.status === "completed" || event.payload.status === "failed"),
               ),
               Stream.runHead,
+            );
+            assert.isTrue(
+              Option.isSome(finished) &&
+                finished.value.event.type === "run.updated" &&
+                finished.value.event.payload.status === "completed",
             );
           }
         }
@@ -188,7 +194,9 @@ describe("ACP registry replay fixtures", () => {
       }).pipe(
         Effect.provide(
           layerProviderReplay(scenario, AcpRegistryOrchestratorReplayHarness, {
-            runEffectWorker: false,
+            runEffectWorker: testCase.firstTurn,
+            // This replay checks ACP model writes; it does not need real Git checkpoints.
+            inMemoryCheckpoints: true,
           }),
         ),
       );
