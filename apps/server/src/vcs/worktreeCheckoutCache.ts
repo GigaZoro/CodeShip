@@ -103,7 +103,8 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
   readonly execute: GitVcsDriver.GitVcsDriver["Service"]["execute"];
 }) {
   const clone = yield* CheckoutCloner.CheckoutCloner;
-  if (clone === undefined) return undefined;
+  // The stat rewriter assumes POSIX file modes and Git's POSIX stat layout.
+  if (clone === undefined || (yield* HostProcess.Platform) === "win32") return undefined;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const scope = yield* Effect.scope;

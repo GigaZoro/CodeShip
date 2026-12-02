@@ -5,7 +5,7 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { vi } from "vite-plus/test";
 import * as Result from "effect/Result";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -18,7 +18,7 @@ const normalizePathSeparators = (value: string) => value.replaceAll("\\", "/");
 const normalizeResolvedPath = (value: string) => normalizePathSeparators(value);
 
 // Windows forbids CR and LF in file names.
-const lineBreakSuffixes = HostProcess.Platform.defaultValue() === "win32" ? [] : ["\r", "\n"];
+const lineBreakSuffixes = isWindowsHost ? [] : ["\r", "\n"];
 const bareLayouts = [
   "bare clone",
   "dot-bare",
@@ -264,35 +264,38 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
     }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
   );
 
-  it.effect.each(["repo", "repo ", ...lineBreakSuffixes.map((suffix) => `repo${suffix}`)])(
-    "returns the git top-level root path when resolving from a nested workspace in %j",
-    (rootName) =>
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const tempDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-repository-identity-nested-root-test-",
-        });
-        const repoRoot = path.join(tempDir, rootName);
-        const nestedWorkspace = path.join(repoRoot, "packages", "web");
+  for (const rootName of ["repo", "repo ", ...lineBreakSuffixes.map((suffix) => `repo${suffix}`)]) {
+    // Win32 strips a trailing space from a directory name.
+    it.effect.skipIf(isWindowsHost && rootName.endsWith(" "))(
+      `returns the git top-level root path when resolving from a nested workspace in ${JSON.stringify(rootName)}`,
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-repository-identity-nested-root-test-",
+          });
+          const repoRoot = path.join(tempDir, rootName);
+          const nestedWorkspace = path.join(repoRoot, "packages", "web");
 
-        yield* fileSystem.makeDirectory(nestedWorkspace, { recursive: true });
-        yield* git(repoRoot, ["init"]);
-        yield* git(repoRoot, ["remote", "add", "origin", "git@github.com:T3Tools/t3code.git"]);
+          yield* fileSystem.makeDirectory(nestedWorkspace, { recursive: true });
+          yield* git(repoRoot, ["init"]);
+          yield* git(repoRoot, ["remote", "add", "origin", "git@github.com:T3Tools/t3code.git"]);
 
-        const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
-        const identity = yield* resolver.resolve(nestedWorkspace);
-        const resolvedIdentityRoot =
-          identity?.rootPath === undefined ? "" : NodeFS.realpathSync.native(identity.rootPath);
-        const resolvedRepoRoot = NodeFS.realpathSync.native(repoRoot);
+          const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
+          const identity = yield* resolver.resolve(nestedWorkspace);
+          const resolvedIdentityRoot =
+            identity?.rootPath === undefined ? "" : NodeFS.realpathSync.native(identity.rootPath);
+          const resolvedRepoRoot = NodeFS.realpathSync.native(repoRoot);
 
-        expect(identity).not.toBeNull();
-        expect(identity?.canonicalKey).toBe("github.com/t3tools/t3code");
-        expect(normalizeResolvedPath(resolvedIdentityRoot)).toBe(
-          normalizeResolvedPath(resolvedRepoRoot),
-        );
-      }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
-  );
+          expect(identity).not.toBeNull();
+          expect(identity?.canonicalKey).toBe("github.com/t3tools/t3code");
+          expect(normalizeResolvedPath(resolvedIdentityRoot)).toBe(
+            normalizeResolvedPath(resolvedRepoRoot),
+          );
+        }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
+    );
+  }
 
   it.effect.each(bareLayouts)(
     "resolves a %j to its Git directory and the same identity as a checkout",

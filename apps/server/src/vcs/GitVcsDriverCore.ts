@@ -5534,13 +5534,30 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   });
 
   const readEmptyTreeHash = Effect.fn("readEmptyTreeHash")(function* (cwd: string) {
-    const stdout = yield* runGitStdout("GitVcsDriver.review.emptyTree", cwd, [
-      "hash-object",
-      "-t",
-      "tree",
-      (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null",
-    ]);
-    return stdout.trim();
+    const operation = "GitVcsDriver.review.emptyTree";
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        // Git prefixes relative filenames with the nested cwd, including Windows' NUL device.
+        const empty = yield* fileSystem.makeTempFileScoped({ prefix: "t3code-empty-tree-" });
+        const stdout = yield* runGitStdout(operation, cwd, [
+          "hash-object",
+          "-t",
+          "tree",
+          "--",
+          empty,
+        ]);
+        return stdout.trim();
+      }).pipe(
+        Effect.catchTags({
+          PlatformError: (cause) =>
+            new GitCommandError({
+              ...gitCommandContext({ operation, cwd, args: ["hash-object", "-t", "tree"] }),
+              detail: "Could not create a temporary file for the empty Git tree.",
+              cause,
+            }),
+        }),
+      ),
+    );
   });
 
   const prepareUntrackedReviewIndexOrReason = Effect.fn("prepareUntrackedReviewIndex")(function* (

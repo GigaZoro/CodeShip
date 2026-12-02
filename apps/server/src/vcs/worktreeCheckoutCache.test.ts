@@ -177,7 +177,10 @@ it.effect.runIf(isWindowsHost)("uses Git checkout on Windows even with fast chec
     );
     assert.deepStrictEqual(snapshot(worktreePath), snapshot(cwd));
     assert.equal(sh(worktreePath, ["status", "--porcelain"]), "");
-  }).pipe(Effect.provide(Layer.mergeAll(layerTest, CheckoutCloner.layer))),
+  }).pipe(
+    Effect.provideService(CheckoutCloner.CheckoutCloner, () => Effect.die("Unexpected clone")),
+    Effect.provide(layerTest),
+  ),
 );
 
 const skipCacheTests = isWindowsHost || !symlinksSupported || !gitSupportsCache;

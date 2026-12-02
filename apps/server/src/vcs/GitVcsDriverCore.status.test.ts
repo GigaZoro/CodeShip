@@ -857,7 +857,11 @@ it.layer(layerTest)("Git upstream status", (it) => {
           spans.length = 0;
           const exit = yield* effect.pipe(Effect.withTracer(tracer), Effect.exit);
           const failedSpans = spans.flatMap((span) =>
-            span.status._tag === "Ended" && Exit.isFailure(span.status.exit) ? [span.name] : [],
+            span.status._tag === "Ended" &&
+            Exit.isFailure(span.status.exit) &&
+            !Cause.hasInterruptsOnly(span.status.exit.cause)
+              ? [span.name]
+              : [],
           );
           return { exit, failedSpans };
         });

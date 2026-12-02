@@ -3487,20 +3487,21 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           yield* fileSystem.makeDirectory(cwd);
           yield* initRepoWithCommit(cwd);
           yield* git(cwd, ["remote", "add", "origin", "git@example.invalid:owner/repo.git"]);
-          const fakeSsh = pathService.join(parent, "fake-ssh");
           yield* writeTextFile(
             parent,
             "fake-ssh",
             `#!/bin/sh\necho "${sshMessage}" >&2\nexit 255\n`,
           );
-          yield* fileSystem.chmod(fakeSsh, 0o755);
-
           const error = yield* driver
             .execute({
               operation: "GitVcsDriver.test.sshRefusal",
               cwd,
               args: ["fetch", "origin"],
-              env: { LC_ALL: "C", GIT_SSH_COMMAND: fakeSsh },
+              env: {
+                LC_ALL: "C",
+                GIT_SSH_COMMAND: "sh ../fake-ssh",
+                GIT_SSH_VARIANT: "simple",
+              },
             })
             .pipe(Effect.flip);
 
@@ -3519,24 +3520,31 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* fileSystem.makeDirectory(cwd);
         yield* initRepoWithCommit(cwd);
         yield* git(cwd, ["remote", "add", "origin", "git@example.invalid:owner/repo.git"]);
-        const fakeSsh = pathService.join(parent, "fake-ssh");
+        const stderrLines: string[] = [];
         yield* writeTextFile(
           parent,
           "fake-ssh",
           '#!/bin/sh\necho "fatal: cannot open backup file: Permission denied (os error 13)" >&2\nexit 255\n',
         );
-        yield* fileSystem.chmod(fakeSsh, 0o755);
-
         const error = yield* driver
           .execute({
             operation: "GitVcsDriver.test.osPermission",
             cwd,
             args: ["fetch", "origin"],
-            env: { LC_ALL: "C", GIT_SSH_COMMAND: fakeSsh },
+            env: {
+              LC_ALL: "C",
+              GIT_SSH_COMMAND: "sh ../fake-ssh",
+              GIT_SSH_VARIANT: "simple",
+            },
+            progress: { onStderrLine: (line) => Effect.sync(() => void stderrLines.push(line)) },
           })
           .pipe(Effect.flip);
 
-        assert.notInclude(error.message, "(authentication_failed)");
+        assert.equal(error.reason, "remote_unreachable");
+        assert.include(
+          stderrLines,
+          "fatal: cannot open backup file: Permission denied (os error 13)",
+        );
       }),
     );
   });
@@ -4393,16 +4401,17 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         assert.notEqual(yield* snapshot, fetched);
 
         const head = yield* git(cwd, ["rev-parse", "HEAD"]);
-        yield* driver.execute({
-          operation: "GitVcsDriver.test.git",
-          cwd,
-          args: ["update-ref", "--stdin"],
-          stdin: Array.from(
-            { length: 16_000 },
-            (_, index) => `create refs/heads/snapshot-${String(index).padStart(5, "0")} ${head}\n`,
-          ).join(""),
-        });
         yield* git(cwd, ["pack-refs", "--all"]);
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const packedRefs = path.join(cwd, ".git", "packed-refs");
+        // Windows can spend the entire test budget creating thousands of loose ref lock files.
+        const existing = (yield* fileSystem.readFileString(packedRefs)).replace(/^#.*\n/, "");
+        const generated = Array.from(
+          { length: 16_000 },
+          (_, index) => `${head} refs/heads/snapshot-${String(index).padStart(5, "0")}\n`,
+        ).join("");
+        yield* fileSystem.writeFileString(packedRefs, existing + generated);
         const large = yield* snapshot;
         assert.isNotNull(large);
         assert.isAbove(Buffer.byteLength(large ?? "", "utf8"), 1_000_000);

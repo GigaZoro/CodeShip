@@ -99,9 +99,8 @@ describe("pullCurrentBranch", () => {
         let waiterSucceeded = false;
         const spawner = ChildProcessSpawner.make((command) =>
           Effect.gen(function* () {
-            const handle = yield* delegate.spawn(command);
             if (!ChildProcess.isStandardCommand(command) || !command.args.includes("fetch"))
-              return handle;
+              return yield* delegate.spawn(command);
             const commandCwd = String(command.options.cwd);
             if (commandCwd === targetPath) targetFetches++;
             if (blockers.includes(commandCwd)) {
@@ -109,7 +108,7 @@ describe("pullCurrentBranch", () => {
               if (running === 4) yield* Deferred.succeed(blockersStarted, undefined);
               yield* Deferred.await(release);
             }
-            return handle;
+            return yield* delegate.spawn(command);
           }),
         );
         const driver = yield* makeGitVcsDriverCore().pipe(
@@ -133,10 +132,10 @@ describe("pullCurrentBranch", () => {
             return span;
           },
         });
+        const blockerStatuses = yield* Effect.forEach(blockers, (blocker) =>
+          driver.statusDetailsRemote(blocker).pipe(Effect.forkChild),
+        );
         yield* Effect.gen(function* () {
-          for (const blocker of blockers) {
-            yield* driver.statusDetailsRemote(blocker).pipe(Effect.forkChild);
-          }
           yield* Deferred.await(blockersStarted);
           const status = yield* driver
             .statusDetailsRemote(cwd)
@@ -149,7 +148,13 @@ describe("pullCurrentBranch", () => {
           assert.isTrue(waiterSucceeded);
           assert.equal(refreshed.behindCount, 0);
           assert.equal(targetFetches, 0);
-        }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+        }).pipe(
+          Effect.ensuring(
+            Deferred.succeed(release, undefined).pipe(
+              Effect.andThen(Fiber.awaitAll(blockerStatuses)),
+            ),
+          ),
+        );
       }),
     ).pipe(Effect.provide(layerTest)),
   );
