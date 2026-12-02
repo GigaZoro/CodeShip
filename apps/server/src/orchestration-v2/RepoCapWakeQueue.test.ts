@@ -1,7 +1,17 @@
 import { assert, it } from "@effect/vitest";
-import { CommandId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EventId,
+  MessageId,
+  ProjectId,
+  ProviderThreadId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -11,6 +21,7 @@ import * as UpdateDrain from "../cloud/updateDrain.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -1102,5 +1113,285 @@ it.effect(
       assert.equal(openAfter?.queueHeldByRepoCap, undefined);
       assert.deepEqual(attempts, [fullProject, openProject]);
     }).pipe(Effect.provide(Layer.merge(layerTest, perRepoAdmission)));
+  },
+);
+
+const writeCompletedRun = (input: {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly ordinal: number;
+  readonly text: string;
+}) =>
+  Effect.gen(function* () {
+    const eventSink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const messageId = MessageId.make(`${input.runId}:message`);
+    const providerThreadId = ProviderThreadId.make(`${input.runId}:provider-thread`);
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make(`${input.runId}:provider-thread`),
+          type: "provider-thread.updated",
+          threadId: input.threadId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: providerThreadId,
+            driver,
+            providerInstanceId: instanceId,
+            providerSessionId: null,
+            appThreadId: input.threadId,
+            ownerNodeId: null,
+            nativeThreadRef: {
+              driver,
+              nativeId: `${input.runId}:native`,
+              strength: "strong" as const,
+            },
+            nativeConversationHeadRef: null,
+            status: "idle" as const,
+            firstRunOrdinal: input.ordinal,
+            lastRunOrdinal: input.ordinal,
+            handoffIds: [],
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+        {
+          id: EventId.make(`${input.runId}:created`),
+          type: "run.created",
+          threadId: input.threadId,
+          runId: input.runId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: input.runId,
+            threadId: input.threadId,
+            ordinal: input.ordinal,
+            providerInstanceId: instanceId,
+            modelSelection,
+            providerThreadId,
+            userMessageId: messageId,
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed" as const,
+            queuePosition: null,
+            requestedAt: now,
+            startedAt: now,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        },
+        {
+          id: EventId.make(`${input.runId}:turn-item`),
+          type: "turn-item.updated",
+          threadId: input.threadId,
+          runId: input.runId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`${input.runId}:user-item`),
+            threadId: input.threadId,
+            runId: input.runId,
+            nodeId: null,
+            providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: input.ordinal * 100,
+            status: "completed" as const,
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message" as const,
+            messageId,
+            inputIntent: "turn_start" as const,
+            text: input.text,
+            attachments: [],
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+          },
+        },
+      ],
+    });
+  });
+
+it.effect(
+  "an idle thread with a pending merge-back waits held at a full cap and consumes the transfer once on admission",
+  () => {
+    const slots = { free: 1 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parentId = yield* createIdleThread("merge-back-cap-parent");
+      const parentRunId = RunId.make("run:merge-back-cap-parent-1");
+      yield* writeCompletedRun({
+        threadId: parentId,
+        runId: parentRunId,
+        ordinal: 1,
+        text: "Parent turn",
+      });
+      const forkId = ThreadId.make("thread:merge-back-cap-fork");
+      yield* orchestrator.dispatch({
+        type: "thread.fork",
+        commandId: CommandId.make("command:fork:merge-back-cap"),
+        sourceThreadId: parentId,
+        targetThreadId: forkId,
+        sourcePoint: { type: "run", runId: parentRunId },
+        sideChat: true,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const forkRunId = RunId.make("run:merge-back-cap-fork-1");
+      yield* writeCompletedRun({
+        threadId: forkId,
+        runId: forkRunId,
+        ordinal: 1,
+        text: "Fork work to merge back",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.merge_back",
+        commandId: CommandId.make("command:merge-back:merge-back-cap"),
+        sourceThreadId: forkId,
+        targetThreadId: parentId,
+        sourcePoint: { type: "run", runId: forkRunId },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      // While the repository is full, the send must wait held and preserve the pending transfer.
+      const [first] = yield* agentSend(parentId, "merge-back-held-1", true);
+      assert.equal(first?.status, "queued");
+      assert.equal(first?.queueHeld, true);
+      assert.equal(first?.queueHeldByRepoCap, true);
+      const beforeProjection = yield* orchestrator.getThreadProjection(parentId);
+      const pendingBefore = beforeProjection.contextTransfers.filter(
+        (t) => t.type === "merge_back",
+      );
+      assert.equal(pendingBefore.length, 1);
+      assert.equal(pendingBefore[0]?.status, "pending");
+
+      // A second send joins behind the first while still preserving the pending transfer.
+      yield* TestClock.adjust("1 millis");
+      const [second] = yield* agentSend(parentId, "merge-back-held-2", false);
+      assert.equal(second?.status, "queued");
+      assert.equal(second?.queueHeldByRepoCap, true);
+
+      // Once a slot opens, the first run starts and consumes the merge-back transfer exactly once.
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      const afterProjection = yield* orchestrator.getThreadProjection(parentId);
+      const started = afterProjection.runs.find((run) => run.id === first?.id);
+      assert.notEqual(started?.status, "queued");
+      assert.equal(started?.queueHeldByRepoCap, undefined);
+      assert.isNotNull(started?.contextHandoffId);
+      const afterTransfers = afterProjection.contextTransfers.filter(
+        (t) => t.type === "merge_back",
+      );
+      assert.equal(afterTransfers.length, 1);
+      assert.equal(afterTransfers[0]?.status, "consumed");
+      assert.equal(afterTransfers[0]?.targetRunId, first?.id);
+      assert.equal(afterTransfers[0]?.resolution?.strategy, "fork_delta_context");
+      const handoffItems = afterProjection.turnItems.filter((item) => item.type === "handoff");
+      assert.equal(handoffItems.length, 1);
+      assert.equal(handoffItems[0]?.runId, first?.id);
+      // The second run remains queued until the first finishes.
+      const secondAfter = afterProjection.runs.find((run) => run.id === second?.id);
+      assert.equal(secondAfter?.status, "queued");
+      assert.equal(secondAfter?.queueHeldByRepoCap, true);
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
+
+it.effect(
+  "an UpdateDrain that ends between tryAdmitStartRef refusal and admit re-read does not trigger backoff",
+  () => {
+    let armed = false;
+    let drainTriggered = false;
+    let drainReleased = false;
+    let targetThreadId: ThreadId | null = null;
+    let fullReads = 0;
+    let startDrain: (() => Effect.Effect<void>) | null = null;
+    let endDrain: (() => Effect.Effect<void>) | null = null;
+    const dbLayer = SqlitePersistence.layerMemory;
+    const wrappedReplay = ProviderReplayHarness.layerWithRegistry(
+      { name: "repo-cap-drain-release-race" },
+      ProviderAdapterRegistry.layerFromAdapters([adapter]),
+      {
+        databaseLayer: dbLayer,
+        runEffectWorker: false,
+        wrapProjectionStore: (store) => ({
+          ...store,
+          getThreadRecords: (threadId, tables, filter) =>
+            store.getThreadRecords(threadId, tables, filter).pipe(
+              Effect.tap(() => {
+                if (!armed || threadId !== targetThreadId) return Effect.void;
+                if ((tables as ReadonlyArray<string>).includes("messages")) {
+                  fullReads += 1;
+                  // Read #2 is startNextQueuedRunOnce right before tryAdmitStartRef.
+                  if (fullReads === 2 && startDrain !== null) {
+                    drainTriggered = true;
+                    return startDrain();
+                  }
+                } else if (
+                  drainTriggered &&
+                  !drainReleased &&
+                  tables.length === 1 &&
+                  tables[0] === "runs" &&
+                  endDrain !== null
+                ) {
+                  // Fires on RepoCapWakeQueue.admit's post-dispatch threadRuns read, before isDraining().
+                  drainReleased = true;
+                  return endDrain();
+                }
+                return Effect.void;
+              }),
+            ),
+        }),
+      },
+    );
+    const raceLayer = Layer.mergeAll(dbLayer, wrappedReplay).pipe(
+      Layer.provideMerge(UpdateDrain.layer),
+    );
+    const slots = { free: 1 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const threadId = yield* createIdleThread("drain-release-race");
+      const [held] = yield* agentSend(threadId, "drain-release-race", true);
+      assert.equal(held?.queueHeldByRepoCap, true);
+
+      targetThreadId = threadId;
+      startDrain = () =>
+        SubscriptionRef.update(drain, (state) => ({ ...state, holders: state.holders + 1 }));
+      endDrain = () =>
+        SubscriptionRef.update(drain, (state) => ({
+          ...state,
+          holders: Math.max(0, state.holders - 1),
+        }));
+      armed = true;
+
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      armed = false;
+      assert.equal(drainTriggered, true);
+      assert.equal(drainReleased, true);
+
+      assert.equal(attempts.length, 1);
+      const afterFirstSweep = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
+      assert.equal(afterFirstSweep?.status, "queued");
+      assert.equal(afterFirstSweep?.queueHeldByRepoCap, true);
+
+      // Restore the mock reservation slot and sweep immediately without advancing the clock:
+      // no 5-minute backoff was recorded, so the drain-end sweep must start the run immediately.
+      slots.free = 1;
+      yield* queue.queueChanged;
+      assert.equal(attempts.length, 2);
+      const afterSecondSweep = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
+      assert.notEqual(afterSecondSweep?.status, "queued");
+      assert.equal(afterSecondSweep?.queueHeldByRepoCap, undefined);
+    }).pipe(Effect.provide(Layer.merge(raceLayer, layerAdmission(slots, attempts))));
   },
 );

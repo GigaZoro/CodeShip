@@ -100,7 +100,7 @@ export const make = Effect.gen(function* () {
     nowMs: number,
   ) {
     return yield* Effect.gen(function* () {
-      yield* orchestrator.dispatch({
+      const dispatched = yield* orchestrator.dispatch({
         type: "run.repo-cap-admit",
         commandId: CommandId.make(`command:repo-cap-admit:${run.id}:${nowMs}:${++attempts}`),
         threadId: run.threadId,
@@ -110,7 +110,7 @@ export const make = Effect.gen(function* () {
         (candidate) => candidate.id === run.id && candidate.queueHeldByRepoCap === true,
       );
       if (lifted) blockedUntilMs.delete(run.id);
-      else if (!(yield* UpdateDrain.isDraining())) {
+      else if (dispatched.deferredByUpdateDrain !== true && !(yield* UpdateDrain.isDraining())) {
         blockedUntilMs.set(run.id, nowMs + REPO_CAP_BLOCKED_RETRY_MS);
       }
       return lifted;
