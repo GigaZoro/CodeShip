@@ -15,6 +15,7 @@ import {
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderModel } from "@t3tools/contracts/provider";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -39,6 +40,10 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import { verifyClaudeModelSelection } from "../../claudeModelOptions.ts";
 import * as AccountRouting from "../AccountRouting.ts";
+import {
+  CODEX_KNOWN_REASONING_EFFORTS,
+  mapCodexModelCapabilities,
+} from "../../provider/CodexProvider.ts";
 import { buildCodexTurnStartParams, verifyCodexModelSelection } from "./CodexAdapterV2.ts";
 
 const NEON_DRIVER = ProviderDriverKind.make("antigravity");
@@ -596,25 +601,31 @@ describe("AB#7416 pre-send model and effort verification", () => {
     () =>
       Effect.gen(function* () {
         const codexId = ProviderInstanceId.make("codex_1");
-        const selection = {
-          instanceId: codexId,
-          model: "gpt-6.2-astra",
-          options: [{ id: "reasoningEffort", value: "xhigh" }],
-        } as const;
-        assert.equal(yield* verifyCodexModelSelection(selection), "xhigh");
+        for (const [model, effort] of [
+          ["gpt-6.2-astra", "xhigh"],
+          ["gpt-6.2-sol", "max"],
+          ["gpt-6.2-sol", "ultra"],
+        ] as const) {
+          const selection = {
+            instanceId: codexId,
+            model,
+            options: [{ id: "reasoningEffort", value: effort }],
+          } as const;
+          assert.equal(yield* verifyCodexModelSelection(selection), effort);
 
-        const turnParams = yield* buildCodexTurnStartParams({
-          nativeThreadId: "codex-thread-1",
-          codexInput: [{ type: "text", text: "Verify xhigh." }],
-          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            cwd: process.cwd(),
-          }),
-          modelSelection: selection,
-        });
-        assert.equal(turnParams.model, "gpt-6.2-astra");
-        assert.equal(turnParams.effort, "xhigh");
+          const turnParams = yield* buildCodexTurnStartParams({
+            nativeThreadId: "codex-thread-1",
+            codexInput: [{ type: "text", text: `Verify ${effort}.` }],
+            runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: process.cwd(),
+            }),
+            modelSelection: selection,
+          });
+          assert.equal(turnParams.model, model);
+          assert.equal(turnParams.effort, effort);
+        }
 
         // Unsupported explicit effort fails pre-send with ProviderOptionSelectionError
         const badExit = yield* Effect.exit(
@@ -635,6 +646,111 @@ describe("AB#7416 pre-send model and effort verification", () => {
             instanceId: codexId,
             model: "gpt-6.2-astra",
           }),
+        );
+
+        // Every known fallback effort in CodexProvider is accepted without a live catalog
+        for (const knownEffort of CODEX_KNOWN_REASONING_EFFORTS) {
+          assert.equal(
+            yield* verifyCodexModelSelection({
+              instanceId: codexId,
+              model: "gpt-6.2-sol",
+              options: [{ id: "reasoningEffort", value: knownEffort }],
+            }),
+            knownEffort,
+          );
+        }
+
+        // Live discovered catalog drives verification: future advertised efforts pass,
+        // while efforts omitted by a model fail pre-send instead of drifting against a static set.
+        const makeDiscoveredCodexModel = (
+          slug: string,
+          efforts: ReadonlyArray<string>,
+        ): ServerProviderModel => ({
+          slug,
+          name: slug,
+          isCustom: false,
+          capabilities: mapCodexModelCapabilities({
+            additionalSpeedTiers: [],
+            defaultReasoningEffort: efforts[0] ?? "low",
+            description: slug,
+            displayName: slug,
+            hidden: false,
+            id: slug,
+            isDefault: false,
+            model: slug,
+            supportedReasoningEfforts: efforts.map((reasoningEffort) => ({
+              description: reasoningEffort,
+              reasoningEffort,
+            })),
+          }),
+        });
+        const discoveredModels: ReadonlyArray<ServerProviderModel> = [
+          makeDiscoveredCodexModel("gpt-6.2-sol", [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "super-high",
+          ]),
+          makeDiscoveredCodexModel("gpt-6-luna", ["low", "medium", "high", "xhigh", "max"]),
+          makeDiscoveredCodexModel("gpt-no-reasoning", []),
+        ];
+
+        assert.equal(
+          yield* verifyCodexModelSelection(
+            {
+              instanceId: codexId,
+              model: "gpt-6.2-sol",
+              options: [{ id: "reasoningEffort", value: "super-high" }],
+            },
+            discoveredModels,
+          ),
+          "super-high",
+        );
+
+        const lunaUltraExit = yield* Effect.exit(
+          verifyCodexModelSelection(
+            {
+              instanceId: codexId,
+              model: "gpt-6-luna",
+              options: [{ id: "reasoningEffort", value: "ultra" }],
+            },
+            discoveredModels,
+          ),
+        );
+        if (!Exit.isFailure(lunaUltraExit)) {
+          throw new Error("expected unadvertised ultra effort on gpt-6-luna to fail");
+        }
+        assert.equal(
+          makeProviderFailure({ cause: lunaUltraExit.cause }).code,
+          OPTION_NOT_SUPPORTED_FAILURE_CODE,
+        );
+        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(lunaUltraExit.cause));
+
+        const nonReasoningExit = yield* Effect.exit(
+          verifyCodexModelSelection(
+            {
+              instanceId: codexId,
+              model: "gpt-no-reasoning",
+              options: [{ id: "reasoningEffort", value: "high" }],
+            },
+            discoveredModels,
+          ),
+        );
+        if (!Exit.isFailure(nonReasoningExit)) {
+          throw new Error("expected explicit effort on model without reasoningEffort to fail");
+        }
+        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(nonReasoningExit.cause));
+        assert.isUndefined(
+          yield* verifyCodexModelSelection(
+            {
+              instanceId: codexId,
+              model: "gpt-no-reasoning",
+            },
+            discoveredModels,
+          ),
         );
       }),
   );
