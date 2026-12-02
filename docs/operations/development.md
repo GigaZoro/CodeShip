@@ -126,11 +126,14 @@ hooks itself because `core.hooksPath` is `.vite-hooks`: `machine-config.json` de
 install still runs the push gate. Nothing runs `vp config`: it would point `core.hooksPath` at its
 generated `.vite-hooks/_` shims, which exist only after an install.
 
-In `apps/web`, a test that renders React or touches the DOM is named `*.browser.test.{ts,tsx}`
-and runs in headless Chromium with the React Compiler on, like the app. There is no jsdom; other
-`*.test.ts` files run in Node. No package install fetches that Chromium: `vp run check:changed`
-installs it, and before running browser tests yourself on a new machine or Playwright version, run
-`node apps/web/node_modules/playwright/cli.js install --only-shell chromium`.
+Use `*.browser.test.{ts,tsx}` for tests in `apps/web` and `apps/server` that need bundled Chromium.
+Web tests run inside Chromium with the React Compiler on. Server browser tests run in Node and
+launch Chromium through Playwright Core. `vp run check:changed` installs the Chromium build for
+each selected app. Before running these tests directly on a new machine or after a Playwright
+upgrade, install the build from the repository root:
+
+- Web: `node apps/web/node_modules/playwright/cli.js install --only-shell chromium`
+- Server: `node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium`
 
 Use `vp run lint:mobile` for native mobile changes. CI owns the full suite; see
 [ci.yml](../../.github/workflows/ci.yml) for its current jobs.

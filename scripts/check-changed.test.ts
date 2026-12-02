@@ -5430,26 +5430,42 @@ it("stops before any check when the lockfile does not install", () => {
   expect(project.calls().map(({ args }) => args[0])).toEqual(["install"]);
 });
 
+const webPlaywright = "apps/web/node_modules/playwright/cli.js";
+const serverPlaywright = "apps/server/node_modules/playwright-core/cli.js";
+
 it.each([
-  ["web browser tests", "apps/web/src/view.browser.test.tsx"],
-  ["the render budget", "apps/web/src/view.tsx"],
-])("installs Chromium before %s and runs none without it", (_, changed) => {
+  ["web browser tests", ["apps/web/src/view.browser.test.tsx"], [webPlaywright]],
+  ["the render budget", ["apps/web/src/view.tsx"], [webPlaywright]],
+  ["server browser tests", ["apps/server/src/preview.browser.test.ts"], [serverPlaywright]],
+  [
+    "web and server browser tests",
+    [
+      "apps/web/src/view.browser.test.tsx",
+      "apps/server/src/page.browser.test.ts",
+      "apps/server/src/preview.browser.test.ts",
+    ],
+    [webPlaywright, serverPlaywright],
+  ],
+] as const)("installs Chromium before %s and runs none without it", (_, changed, installers) => {
   using project = launcherFixture();
-  project.write(changed, "export {};\n");
-  const result = project.run("exec node apps/web/node_modules/playwright/cli.js install");
+  for (const file of changed) project.write(file, "export {};\n");
+  const failingInstaller = installers.at(-1);
+  const result = project.run(`exec node ${failingInstaller} install`);
   expect(result.status, result.stdout + result.stderr).toBe(1);
   expect(result.stdout + result.stderr).toContain(
-    "check:changed could not install Chromium for the browser tests and render budget",
+    `check:changed could not install Chromium with ${failingInstaller}`,
   );
   expect(
     project
       .calls()
-      .map(({ args }) => args.slice(0, 3).join(" "))
+      .map(({ args }) => args.join(" "))
       .toSorted(),
-  ).toEqual([
-    "exec node apps/web/node_modules/playwright/cli.js",
-    "install --frozen-lockfile --prefer-offline",
-  ]);
+  ).toEqual(
+    [
+      ...installers.map((cli) => `exec node ${cli} install --only-shell chromium`),
+      "install --frozen-lockfile --prefer-offline",
+    ].toSorted(),
+  );
 });
 
 it.each([

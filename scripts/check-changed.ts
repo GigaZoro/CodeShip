@@ -1173,7 +1173,11 @@ export const adjacentTests = (files: Iterable<string>, code: ReadonlyArray<strin
 
 // CI runs the .github/scripts tests with `node --test`; vitest passes a failing node:test file.
 const NODE_TEST = /^\.github[/\\]scripts[/\\]/;
-const WEB_BROWSER_TEST = /^apps[/\\]web[/\\].*\.browser\.test\.tsx?$/;
+const BROWSER_TEST = /^apps[/\\]([^/\\]+)[/\\].*\.browser\.test\.tsx?$/;
+const CHROMIUM_INSTALLERS = [
+  ["web", "apps/web/node_modules/playwright/cli.js"],
+  ["server", "apps/server/node_modules/playwright-core/cli.js"],
+] as const;
 export const splitTests = (tests: Iterable<string>) => {
   const all = [...tests];
   return {
@@ -2574,20 +2578,15 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
   }
 
-  // Web browser tests and the render budget run in the Chromium build CI installs for this
-  // Playwright, which no package install fetches. Already installed, this takes about two seconds.
-  if (vitestTests.some((file) => WEB_BROWSER_TEST.test(file)) || files.some(movesRenderBudget)) {
-    const chromium = yield* vp([
-      "exec",
-      "node",
-      "apps/web/node_modules/playwright/cli.js",
-      "install",
-      "--only-shell",
-      "chromium",
-    ]);
+  // Web and server can pin different Chromium builds. Use each selected app's Playwright CLI.
+  const browserApps = new Set(vitestTests.map((file) => BROWSER_TEST.exec(file)?.[1]));
+  if (files.some(movesRenderBudget)) browserApps.add("web");
+  for (const [app, cli] of CHROMIUM_INSTALLERS) {
+    if (!browserApps.has(app)) continue;
+    const chromium = yield* vp(["exec", "node", cli, "install", "--only-shell", "chromium"]);
     if (!chromium.ok) {
       return yield* Effect.fail(
-        `check:changed could not install Chromium for the browser tests and render budget:\n${chromium.output}`,
+        `check:changed could not install Chromium with ${cli}:\n${chromium.output}`,
       );
     }
   }
