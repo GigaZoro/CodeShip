@@ -24,6 +24,9 @@ const FULL_SHA = /^[0-9a-f]{40}$/;
 const MACOS_IMMEDIATE_ATTEMPTS = 3;
 const MACOS_MAX_ATTEMPTS = 24;
 const MACOS_WORKFLOW = "release-fork-macos.yml";
+const MACOS_ALERT_THRESHOLD = 3;
+const RELEASE_TAG = /^v[0-9]+\.[0-9]+\.[0-9]+$/;
+const macosTitle = (tag) => `Release (fork) macOS ${tag}`;
 
 /**
  * The public T3 Connect identifiers that development builds read, as
@@ -260,6 +263,41 @@ function gotNoRunner(jobs) {
   );
 }
 
+function alternateMacosRunner(jobs) {
+  if (!gotNoRunner(jobs)) return undefined;
+  const cancelled = jobs.find((job) => job.conclusion === "cancelled");
+  if (cancelled?.labels?.includes("macos-26")) return "macos-15";
+  if (cancelled?.labels?.includes("macos-15")) return "macos-26";
+  return undefined;
+}
+
+function macosFailureStreak({ repository, api = githubApi }) {
+  const { workflow_runs: runs } = api(
+    `repos/${repository}/actions/workflows/${MACOS_WORKFLOW}/runs?event=workflow_dispatch&per_page=100`,
+  );
+  const versions = new Map();
+  for (const run of runs) {
+    const tag = run.head_branch;
+    if (
+      run.status !== "completed" ||
+      run.repository?.full_name !== repository ||
+      run.head_repository?.full_name !== repository ||
+      !RELEASE_TAG.test(tag) ||
+      run.display_title !== macosTitle(tag) ||
+      !["success", "failure", "timed_out"].includes(run.conclusion)
+    )
+      continue;
+    if (!versions.has(tag) || run.conclusion === "success") versions.set(tag, run);
+  }
+  const streak = [];
+  for (const run of versions.values()) {
+    if (run.conclusion === "success") break;
+    streak.push(run);
+    if (streak.length === MACOS_ALERT_THRESHOLD) return streak;
+  }
+  return [];
+}
+
 /**
  * How to get the macOS app of `tag` built: wait, rerun a failed run, or dispatch a new one.
  * `currentRunId` and `currentAttempt` name the failing run that asks, still in progress:
@@ -277,7 +315,7 @@ function recoverMacosRun(tag, sha, options) {
     publishedAt,
   } = options;
   const repo = `repos/${repository}`;
-  const title = `Release (fork) macOS ${tag}`;
+  const title = macosTitle(tag);
   const runs = listPages(
     api,
     `${repo}/actions/workflows/${MACOS_WORKFLOW}/runs?event=workflow_dispatch&head_sha=${sha}`,
@@ -312,6 +350,7 @@ function recoverMacosRun(tag, sha, options) {
   }, 0);
   if (attempts >= MACOS_MAX_ATTEMPTS)
     throw new Error(`${tag} reached its ${MACOS_MAX_ATTEMPTS}-attempt limit across macOS runs.`);
+  let alternateRunner;
   if (current) {
     const currentJobs = api(
       `${repo}/actions/runs/${current.id}/attempts/${current.run_attempt}/jobs?per_page=100`,
@@ -325,6 +364,7 @@ function recoverMacosRun(tag, sha, options) {
     if (attempts >= MACOS_IMMEDIATE_ATTEMPTS && !gotNoRunner(currentJobs)) {
       return { action: "wait" };
     }
+    alternateRunner = alternateMacosRunner(currentJobs);
   }
   const publisher = macosPublisherRun(tag, sha, { repository, defaultBranch, api });
   // Legacy preflight logs can take 30 seconds each. Read one only for an available
@@ -348,6 +388,16 @@ function recoverMacosRun(tag, sha, options) {
         !["success", "skipped", "neutral"].includes(j.conclusion),
     );
     if (!failed.length) continue;
+    // Older tags cannot accept the runner input. This step identifies the preflight that supports it.
+    if (
+      !current &&
+      run === others[0] &&
+      preflight.steps.some(
+        (step) =>
+          step.name === "Identify the published tag and runner" && step.conclusion === "success",
+      )
+    )
+      alternateRunner = alternateMacosRunner(failed);
     if (failed.length === 1 && failed[0].name === "Attach to the release") {
       const signedBuild = [...latest.values()].some(
         (job) =>
@@ -361,6 +411,9 @@ function recoverMacosRun(tag, sha, options) {
     } else {
       packagingRuns.push({ id: run.id, preflight });
     }
+  }
+  if (alternateRunner && availableArtifact(repo, publisher, "js-bundle", api, now)) {
+    return { action: "dispatch", id: publisher, runner: alternateRunner };
   }
   // Rerun packaging only after every candidate for attaching an existing signed build has been checked.
   for (const { id, preflight } of packagingRuns) {
@@ -396,7 +449,7 @@ function recoverLatestMacos(options) {
   const release = api(`repos/${repository}/releases/latest`);
   const tag = release.tag_name;
   const sha = release.target_commitish;
-  if (typeof tag !== "string" || !/^v[0-9]+\.[0-9]+\.[0-9]+$/.test(tag) || !FULL_SHA.test(sha)) {
+  if (typeof tag !== "string" || !RELEASE_TAG.test(tag) || !FULL_SHA.test(sha)) {
     throw new Error(`The latest release ${tag} at ${sha} is not a fork release.`);
   }
   const feed = (release.assets ?? []).find((asset) => asset.name === "latest-mac.yml");
@@ -434,6 +487,7 @@ function macosRecoveryCommand(plan, repository) {
       `version=${plan.tag.slice(1)}`,
       "-f",
       `bundle_run=${plan.id}`,
+      ...(plan.runner ? ["-f", `runner=${plan.runner}`] : []),
     ];
   }
   if (plan.action === "done" || plan.action === "wait") return null;
@@ -476,8 +530,21 @@ function main(argv) {
     if (ghArgs) execFileSync("gh", ghArgs, { stdio: "inherit", timeout: 60_000 });
     return;
   }
+  if (command === "alert-macos-failures" && args.length === 0) {
+    const repository = process.env.GITHUB_REPOSITORY;
+    if (!repository) throw new Error("GITHUB_REPOSITORY is required.");
+    const streak = macosFailureStreak({ repository });
+    if (streak.length > 0) {
+      const failures = streak.map(
+        ({ head_branch, id }) =>
+          `${head_branch} (https://github.com/${repository}/actions/runs/${id})`,
+      );
+      throw new Error(`${streak.length} consecutive macOS releases failed: ${failures.join(", ")}`);
+    }
+    return;
+  }
   throw new Error(
-    "Usage: fork-release.cjs public-config [.env.example] | carry-macos-feed <tag> <latest-mac.yml> | macos-bundle <tag> <sha> | recover-macos",
+    "Usage: fork-release.cjs public-config [.env.example] | carry-macos-feed <tag> <latest-mac.yml> | macos-bundle <tag> <sha> | recover-macos | alert-macos-failures",
   );
 }
 
@@ -493,6 +560,7 @@ if (require.main === module) {
 module.exports = {
   carryMacosFeed,
   macosBundleRun,
+  macosFailureStreak,
   macosRecoveryCommand,
   publicConfig,
   recoverLatestMacos,

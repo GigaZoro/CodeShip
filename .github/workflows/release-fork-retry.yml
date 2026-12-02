@@ -157,3 +157,9 @@ jobs:
           # Scheduled runs check out the default branch.
           DEFAULT_BRANCH: ${{ github.ref_name }}
         run: node .github/scripts/fork-release.cjs recover-macos
+
+      - name: Alert on consecutive macOS release failures
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/fork-release.cjs alert-macos-failures

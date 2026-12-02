@@ -21,6 +21,11 @@ on:
         description: "Accepted for compatibility with older dispatchers. The release identifies its publishing run."
         required: false
         type: string
+      runner:
+        description: "Hosted ARM64 image. Recovery can try the other image when GitHub cannot assign a runner."
+        type: choice
+        default: macos-26
+        options: [macos-26, macos-15]
 
 # A newer pending run replaces an older pending one: Macs only need the newest
 # release. Recovery (fork-release.cjs recover-macos) matches runs to releases by
@@ -41,6 +46,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       sha: ${{ steps.release.outputs.sha }}
+      runner: ${{ steps.release.outputs.runner }}
       clerk_publishable_key: ${{ steps.public_config.outputs.clerk_publishable_key }}
       clerk_jwt_template: ${{ steps.public_config.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ steps.public_config.outputs.clerk_cli_oauth_client_id }}
@@ -61,10 +67,11 @@ jobs:
           fi
 
       - id: release
-        name: Identify the published tag
+        name: Identify the published tag and runner
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
+          MACOS_RUNNER: ${{ inputs.runner }}
         run: |
           set -euo pipefail
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -77,6 +84,10 @@ jobs:
             exit 1
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          case "$MACOS_RUNNER" in
+            macos-26|macos-15) echo "runner=$MACOS_RUNNER" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Choose a supported hosted ARM64 runner."; exit 1 ;;
+          esac
 
       - name: Checkout
         uses: actions/checkout@v6
@@ -129,7 +140,7 @@ jobs:
     with:
       ref: ${{ needs.preflight.outputs.sha }}
       target: aarch64-apple-darwin
-      runner: macos-26
+      runner: ${{ needs.preflight.outputs.runner }}
 
   desktop_mac_arm64:
     name: Desktop macOS arm64
@@ -147,8 +158,7 @@ jobs:
       relay_url: ${{ needs.preflight.outputs.relay_url }}
       codex_metadata_key: ${{ needs.metadata_mac.outputs.cache_key }}
       label: macOS arm64
-      # The macOS version upstream's release.yml builds on.
-      runner: macos-26
+      runner: ${{ needs.preflight.outputs.runner }}
       platform: mac
       target: dmg
       arch: arm64
@@ -189,11 +199,9 @@ jobs:
   # run is still active, recovery can rerun another build or dispatch a replacement.
   recover:
     name: Recover the macOS build
-    needs: [preflight, metadata_mac, desktop_mac_arm64, attach]
-    # Runner-acquisition timeouts cancel the needed job, which makes !cancelled() false.
-    if: >-
-      ${{ always() && github.ref_type == 'tag' &&
-      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    needs: attach
+    # Attach is skipped when GitHub cancels a job inside a reusable build.
+    if: always() && github.ref_type == 'tag' && needs.attach.result != 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

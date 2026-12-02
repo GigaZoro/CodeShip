@@ -16,6 +16,7 @@ const WorkflowJob = Schema.Struct({
   steps: Schema.optional(
     Schema.Array(
       Schema.Struct({
+        if: Schema.optional(Schema.String),
         uses: Schema.optional(Schema.String),
         run: Schema.optional(Schema.String),
         with: Schema.optional(
@@ -42,6 +43,23 @@ const WorkflowJob = Schema.Struct({
 });
 type WorkflowJob = typeof WorkflowJob.Type;
 const Workflow = Schema.Struct({
+  on: Schema.optional(
+    Schema.Struct({
+      workflow_dispatch: Schema.optional(
+        Schema.NullOr(
+          Schema.Struct({
+            inputs: Schema.optional(
+              Schema.Struct({
+                runner: Schema.optional(
+                  Schema.Struct({ default: Schema.String, options: Schema.Array(Schema.String) }),
+                ),
+              }),
+            ),
+          }),
+        ),
+      ),
+    }),
+  ),
   concurrency: Schema.optional(Schema.Struct({ group: Schema.String })),
   jobs: Schema.Record(Schema.String, WorkflowJob),
 });
@@ -142,7 +160,6 @@ describe("fork release", () => {
     }
 
     const macos = readWorkflow("release-fork-macos.yml");
-    expect(Object.values(macos.jobs).flatMap(runnersOf).some(isMacosRunner)).toBe(true);
     // A shared group would hold the next release behind a macOS run waiting for a runner.
     expect(macos.concurrency?.group).not.toBe(release.concurrency?.group);
   });
@@ -207,14 +224,12 @@ describe("fork release", () => {
   it("recovers a failed macOS build from the build itself", () => {
     const { jobs } = readWorkflow("release-fork-macos.yml");
     const recover = jobs.recover!;
-    expect(new Set([recover.needs].flat())).toEqual(
-      new Set(Object.keys(jobs).filter((name) => name !== "recover")),
-    );
-    // Runner-acquisition timeouts mark a needed job cancelled, which makes !cancelled() false.
+    expect(recover.needs).toBe("attach");
+    expect(new Set(jobsNeededBy(jobs, "recover"))).toEqual(new Set(Object.keys(jobs)));
     expect(recover.if).toContain("always()");
-    expect(recover.if).not.toContain("!cancelled()");
-    expect(recover.if).toContain("contains(needs.*.result, 'failure')");
-    expect(recover.if).toContain("contains(needs.*.result, 'cancelled')");
+    // In run 46987408853 the called build was cancelled and the direct attach job was skipped.
+    expect(recover.if).toContain("needs.attach.result != 'success'");
+    expect(recover.if).not.toContain("needs.*.result");
     expect(recover["runs-on"]).toBe("ubuntu-24.04");
     expect(recover.permissions?.actions).toBe("write");
     const step = recover.steps!.find((candidate) => candidate.run?.includes("recover-macos"))!;
@@ -235,6 +250,12 @@ describe("fork release", () => {
     }
   });
 
+  it("reports consecutive Mac release failures even when scheduled recovery fails", () => {
+    const job = readWorkflow("release-fork-retry.yml").jobs["catch-up-macos"]!;
+    const alert = job.steps!.find((step) => step.run?.includes("alert-macos-failures"));
+    expect(alert?.if).toBe("always()");
+  });
+
   it("recovers a Mac build only from a dispatch on its published tag", () => {
     const retry = workflowSource("release-fork-retry.yml");
     const preflight = workflowSource("release-fork-macos.yml");
@@ -248,6 +269,19 @@ describe("fork release", () => {
     expect(workflowSource("release-fork-macos.yml")).toMatch(/^run-name:.*github\.ref_type/m);
   });
 
+  it("uses the preflight's allow-listed ARM64 image across the macOS release", () => {
+    const file = "release-fork-macos.yml";
+    const { jobs, on } = readWorkflow(file);
+    expect(on?.workflow_dispatch?.inputs?.runner).toEqual({
+      default: "macos-26",
+      options: ["macos-26", "macos-15"],
+    });
+    expect(workflowSource(file)).toContain("macos-26|macos-15)");
+    for (const job of [jobs.metadata_mac, jobs.desktop_mac_arm64]) {
+      expect(job?.with?.runner).toBe("${{ needs.preflight.outputs.runner }}");
+    }
+  });
+
   it("populates the Mac package cache on main using the release tag's native recipe", () => {
     const producerFile = "cache-fork-codex-macos.yml";
     const producer = readWorkflow(producerFile);
@@ -256,7 +290,7 @@ describe("fork release", () => {
     const tagged = tag.jobs.metadata_mac!;
     expect(workflowSource(producerFile)).toContain("push:\n    branches: [main]");
     expect(warm.uses).toBe(tagged.uses);
-    expect(warm.with).toEqual({ ...tagged.with, ref: "${{ github.sha }}" });
+    expect(warm.with).toEqual({ ...tagged.with, ref: "${{ github.sha }}", runner: "macos-26" });
     expect(producer.concurrency?.group).not.toBe(
       readWorkflow("release-fork.yml").concurrency?.group,
     );

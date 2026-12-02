@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const {
   macosBundleRun,
+  macosFailureStreak,
   macosRecoveryCommand,
   recoverLatestMacos,
   recoverMacosRun,
@@ -496,6 +497,100 @@ test("a run GitHub gave no runner replaces itself at once, up to the attempt lim
     }),
     { action: "wait" },
   );
+});
+
+test("runner-acquisition recovery tries the other ARM64 image instead of rerunning the same one", () => {
+  for (const [runner, alternate] of [
+    ["macos-26", "macos-15"],
+    ["macos-15", "macos-26"],
+  ]) {
+    const cancelled = {
+      ...noRunner,
+      name: "Desktop macOS arm64 / Build macOS arm64",
+      labels: [runner],
+    };
+    const plan = recovery({
+      fromRun: true,
+      runs: [asking, { ...firstMac, id: 501 }],
+      currentJobs: [preflight(publisherDownload), cancelled],
+      responses: {
+        [jobsPath(501) + "1"]: page("jobs", [preflight(publisherDownload), cancelled]),
+        ...ready(501, "js-bundle"),
+        ...ready(42, "js-bundle"),
+      },
+    });
+    assert.deepEqual(plan, { action: "dispatch", id: 42, runner: alternate });
+    assert.deepEqual(macosRecoveryCommand({ ...plan, tag }, repository).slice(-2), [
+      "-f",
+      `runner=${alternate}`,
+    ]);
+  }
+});
+
+test("scheduled recovery tries the other ARM64 image only on tags that accept the input", () => {
+  const cancelled = { ...noRunner, labels: ["macos-26"] };
+  const legacy = preflight(publisherDownload);
+  const failover = {
+    ...legacy,
+    steps: [...legacy.steps, ok("Identify the published tag and runner")],
+  };
+  const responses = { ...ready(502, "js-bundle"), ...ready(42, "js-bundle") };
+  assert.deepEqual(recovery({ jobs: [failover, cancelled], responses }), {
+    action: "dispatch",
+    id: 42,
+    runner: "macos-15",
+  });
+  assert.deepEqual(recovery({ jobs: [legacy, cancelled], responses }), {
+    action: "rerun",
+    id: 502,
+  });
+  assert.deepEqual(
+    recovery({
+      jobs: [failover, cancelled],
+      responses: { ...responses, ...missing(42, "js-bundle") },
+    }),
+    { action: "rerun", id: 502 },
+  );
+});
+
+test("the macOS alert counts failed versions once and stops at a version that succeeded", () => {
+  const build = (patch, id, fields) => {
+    const version = `v2026.1124.${patch}`;
+    return {
+      ...firstMac,
+      id,
+      head_branch: version,
+      display_title: `Release (fork) macOS ${version}`,
+      ...fields,
+    };
+  };
+  const runs = [
+    build(9, 509, { status: "queued", conclusion: null }),
+    build(8, 508, { conclusion: "cancelled" }),
+    build(7, 507, {}),
+    build(7, 506, { run_attempt: 3 }),
+    build(6, 505, {}),
+    build(5, 504, {}),
+    build(4, 503, { conclusion: "success" }),
+    build(3, 502, {}),
+  ];
+  const streak = (items) =>
+    macosFailureStreak({
+      repository,
+      api: (url) => {
+        assert.equal(
+          url,
+          `repos/${repository}/actions/workflows/release-fork-macos.yml/runs?event=workflow_dispatch&per_page=100`,
+        );
+        return page("workflow_runs", items);
+      },
+    });
+  assert.deepEqual(
+    streak(runs).map(({ id }) => id),
+    [507, 505, 504],
+  );
+  assert.deepEqual(streak([...runs, build(7, 501, { conclusion: "success" })]), []);
+  assert.deepEqual(streak(runs.filter(({ id }) => id !== 504)), []);
 });
 
 test("recovery of the latest release ends once it serves its own macOS feed", () => {
