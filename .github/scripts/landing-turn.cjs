@@ -3370,6 +3370,7 @@ async function runLanding(
         if (preWinController) preWinController.abort();
         if (preWinPromise) await preWinPromise.catch(() => {});
       }
+      if (preWinResult?.observations) record.note({ windowsResults: preWinResult.observations });
       if (!windowsCheckPassed(preWinResult)) {
         reportWindowsCheckFailure(report, preWinResult);
         return {
@@ -3787,6 +3788,8 @@ async function runLanding(
                 turnWinPromise = null;
                 if (signal.aborted) return lostTurn();
               }
+              const observations = (turnWinResult ?? speculativeWindows)?.observations;
+              if (observations) record.note({ windowsResults: observations });
               if (turnWinResult && !windowsCheckPassed(turnWinResult)) {
                 reportWindowsCheckFailure(report, turnWinResult);
                 return {

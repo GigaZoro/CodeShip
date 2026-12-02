@@ -473,6 +473,7 @@ describe("cachedTestTasks", () => {
         expect(task.command).toContain(" --passWithNoTests");
         expect(task.cache && task.cache.untrackedEnv).toEqual([
           "T3CODE_TEST_MAX_WORKERS",
+          "T3_TEST_WINDOWS_RECEIPT",
           "TMP",
           "TEMP",
           "TMPDIR",

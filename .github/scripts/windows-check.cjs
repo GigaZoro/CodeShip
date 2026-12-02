@@ -131,7 +131,7 @@ function githubApi({ fetch, sleep, clock, now, deadline, token, signal }) {
 
 const OUT_OF_REQUESTS = "GitHub allows this address no more requests before the time limit.";
 
-async function failuresOf(get, repository, run) {
+async function failuresOf(get, repository, run, observations) {
   const failures = [];
   const read = async (path, what) => {
     try {
@@ -149,8 +149,14 @@ async function failuresOf(get, repository, run) {
     `/repos/${repository}/actions/runs/${run.id}/jobs?per_page=30`,
     "the run's jobs",
   );
-  for (const job of jobs?.jobs ?? []) {
-    if (job.conclusion === "success" || job.conclusion === "skipped") continue;
+  const allJobs = jobs?.jobs ?? [];
+  const failed = allJobs.some((job) => job.conclusion === "failure");
+  for (const job of allJobs) {
+    if (failed && job.conclusion === "cancelled") continue;
+    const published = job.steps?.some(
+      (step) => step.name === "Publish Windows observations" && step.conclusion === "success",
+    );
+    if (!published && (job.conclusion === "success" || job.conclusion === "skipped")) continue;
     for (const step of job.steps ?? []) {
       if (step.conclusion === "failure") failures.push(`${job.name}: step "${step.name}" failed`);
     }
@@ -158,13 +164,43 @@ async function failuresOf(get, repository, run) {
       `/repos/${repository}/check-runs/${job.id}/annotations?per_page=50`,
       `the annotations of ${job.name}`,
     );
+    const before = observations.length;
     for (const annotation of annotations ?? []) {
+      if (
+        annotation.title === "Windows landing observations" &&
+        annotation.annotation_level === "notice"
+      ) {
+        try {
+          const entries = JSON.parse(annotation.message);
+          if (Array.isArray(entries))
+            observations.push(
+              ...entries.filter(
+                (entry) =>
+                  typeof entry?.name === "string" &&
+                  ["unquarantined", "quarantined", "passed-on-retry"].includes(
+                    entry.classification,
+                  ),
+              ),
+            );
+        } catch {
+          failures.push("Could not read the Windows landing observations.");
+        }
+      }
       if (annotation.annotation_level !== "failure") continue;
       // GitHub files a job-level message, such as an exceeded time limit, under the path ".github".
       const where =
         annotation.path === ".github" ? "" : `${annotation.path}:${annotation.start_line} `;
       const text = (annotation.message ?? annotation.title ?? "").split("\n")[0] || "(no message)";
       failures.push(`${where}${text}`);
+    }
+    if (
+      before === observations.length &&
+      run.display_title?.startsWith("Windows landing shards ")
+    ) {
+      for (const step of job.steps ?? []) {
+        if (step.conclusion === "failure")
+          observations.push({ name: step.name, classification: "unknown" });
+      }
     }
   }
   return failures.slice(0, MAX_FAILURES);
@@ -270,7 +306,12 @@ async function waitForWindowsCheck({
     }
     if (run?.status === "completed") {
       const url = run.html_url;
-      if (run.conclusion === "success") return { status: "passed", url };
+      const observations = [];
+      if (run.conclusion === "success") {
+        if (run.display_title?.startsWith("Windows landing shards "))
+          await failuresOf(get, repository, run, observations);
+        return { status: "passed", url, ...(observations.length ? { observations } : {}) };
+      }
       if (run.conclusion === "skipped") {
         return {
           status: "none",
@@ -278,8 +319,14 @@ async function waitForWindowsCheck({
           reason: "GitHub skips the Windows check in this repository.",
         };
       }
-      const failures = await failuresOf(get, repository, run);
-      return { status: "failed", url, conclusion: run.conclusion, failures };
+      const failures = await failuresOf(get, repository, run, observations);
+      return {
+        status: "failed",
+        url,
+        conclusion: run.conclusion,
+        failures,
+        ...(observations.length ? { observations } : {}),
+      };
     }
     const elapsed = clock() - started;
     if (!run && !problem && elapsed >= START_LIMIT_MS) {

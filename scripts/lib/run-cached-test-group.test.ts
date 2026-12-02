@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 
 import {
   classifySlowPassingTest,
+  unstartedWindowsFile,
   effectiveTestTimeoutMs,
   formatSlowTestMarker,
   SLOW_TEST_MARKER,
@@ -121,4 +122,17 @@ describe("run-cached-test-group slow passing test reporting", () => {
     const markerLine = formatSlowTestMarker(entry);
     assert.strictEqual(markerLine, `__T3_SLOW_TEST__=${JSON.stringify(entry)}`);
   });
+});
+
+it("retries only the single uncollected spec whose Windows pool timed out starting", () => {
+  const file = String.raw`C:\work\src\one.test.ts`;
+  const spec = { taskId: "one", moduleId: "C:/work/src/one.test.ts" };
+  const error = { message: "[vitest-pool]: Timeout starting forks runner." };
+  assert.equal(unstartedWindowsFile([file], [spec], new Set(), [error]), file);
+  assert.isUndefined(unstartedWindowsFile([file], [spec], new Set(["one"]), [error]));
+  assert.isUndefined(unstartedWindowsFile([file], [spec, spec], new Set(), [error]));
+  assert.isUndefined(unstartedWindowsFile([file], [spec], new Set(), [error, error]));
+  assert.isUndefined(
+    unstartedWindowsFile([file], [spec], new Set(), [{ message: "failed assertion" }]),
+  );
 });

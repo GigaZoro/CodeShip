@@ -12,12 +12,16 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ProviderTurn } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import { cursorCleanupOwner } from "./windowsCleanupQuarantine.test-support.ts";
 import * as NodeHttp from "node:http";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import type { InteractionUpdate } from "@cursor/sdk";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
+import * as Config from "effect/Config";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -65,6 +69,35 @@ const cursorBackendUrl = await vi.hoisted(async () => {
 });
 
 const { Agent, ConfigurationError } = loadCursorSdk();
+
+const cursorTestHome = (prefix: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const receipt = Option.getOrUndefined(
+      yield* Config.option(Config.String("T3_TEST_WINDOWS_RECEIPT")),
+    );
+    if ((yield* HostProcess.Platform) !== "win32" || !receipt)
+      return yield* fs.makeTempDirectoryScoped({ prefix });
+    return yield* Effect.acquireRelease(fs.makeTempDirectory({ prefix }), (home) =>
+      Effect.promise(async () => {
+        try {
+          await NodeFSP.rm(home, { recursive: true, force: true });
+        } catch (error) {
+          const owner = cursorCleanupOwner(prefix, home, error);
+          if (!owner) throw error;
+          NodeFS.appendFileSync(
+            receipt,
+            JSON.stringify({
+              name: `CursorAdapterV2 ${prefix.slice(0, -1)} cleanup`,
+              owner: `AB#${owner}`,
+              classification: "quarantined",
+            }) + "\n",
+          );
+          return `Windows quarantine AB#${owner}: ${error}`;
+        }
+      }).pipe(Effect.flatMap((message) => (message ? Effect.logWarning(message) : Effect.void))),
+    );
+  });
 
 describe("CursorAdapterV2", () => {
   it.effect.each([
@@ -2962,7 +2995,7 @@ describe("CursorAdapterV2", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-attribution-" });
+      const home = yield* cursorTestHome("cursor-attribution-");
       yield* fileSystem.makeDirectory(path.join(home, ".cursor"));
       yield* fileSystem.writeFileString(
         path.join(home, ".cursor", "cli-config.json"),
@@ -3013,9 +3046,8 @@ describe("CursorAdapterV2", () => {
 
   it.live("opens a model added to the account after its workspace already ran an agent", () =>
     Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-new-model-" });
+      const home = yield* cursorTestHome("cursor-new-model-");
       const backend = yield* fakeCursorBackend;
       yield* scopedProcessEnv({
         HOME: home,

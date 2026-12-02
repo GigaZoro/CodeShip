@@ -3647,6 +3647,7 @@ function cachedGroupFixture() {
   const write = (file: string, content: string) => writeUnder(root, file, content);
   for (const file of [
     "scripts/lib/cached-tests.ts",
+    "scripts/lib/windows-landing.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
     ".github/scripts/git-history.cjs",
@@ -3755,6 +3756,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/check-changed-command.ts",
     "scripts/lib/repository-command-source.ts",
     "scripts/lib/cached-tests.ts",
+    "scripts/lib/windows-landing.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
     "scripts/lib/staged-test-cache.ts",

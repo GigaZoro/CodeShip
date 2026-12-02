@@ -30,6 +30,7 @@
 // Each pass records the tree it checked, and the pre-push hook refuses a push
 // to main without one.
 import * as NodeCrypto from "node:crypto";
+import { shardFiles } from "./lib/windows-landing.ts";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -166,7 +167,8 @@ const clearMetricsEnv = (
 ): Record<string, string | undefined> => {
   const env: Record<string, string | undefined> = { [CHECK_METRICS_FILE_ENV]: undefined };
   for (const key of Object.keys(source)) {
-    if (key.toUpperCase() === CHECK_METRICS_FILE_ENV) env[key] = undefined;
+    if ([CHECK_METRICS_FILE_ENV, "T3_WINDOWS_CHECK_PART"].includes(key.toUpperCase()))
+      env[key] = undefined;
   }
   return env;
 };
@@ -2164,7 +2166,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     }
   });
   // The landing command (.github/scripts/landing-turn.cjs) gives its checks the turn it holds.
-  const landing = Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
+  const shard = Option.getOrUndefined(yield* Config.option(Config.String("T3_WINDOWS_CHECK_PART")));
+  const landing =
+    shard !== undefined || Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
   const concurrency = Option.getOrElse(
     yield* override("concurrency", input.concurrency, "CHECK_CHANGED_CONCURRENCY"),
     () =>
@@ -2284,7 +2288,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
 
   if (files.length === 0) {
     yield* Console.log(`check:changed: no changes since ${base.slice(0, 12)} (${ref}).`);
-    return yield* recordPassForPush;
+    return shard === undefined ? yield* recordPassForPush : true;
   }
   yield* Console.log(`check:changed: ${files.length} files since ${base.slice(0, 12)} (${ref})`);
   const { files: workspaceFiles, regularFiles: regularWorkspaceFiles } = parseTreeEntries(
@@ -2564,7 +2568,19 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   if (affected.includes("t3")) tests.add("apps/server/src/provider/AgentContextBudget.test.ts");
   yield* requireOnDisk(tests);
   // A test the change deletes has nothing to run.
-  const { vitestTests, nodeTests } = splitTests(yield* Effect.filter([...tests], isFile));
+  const { vitestTests: selectedTests, nodeTests } = splitTests(
+    yield* Effect.filter([...tests], isFile),
+  );
+  const vitestTests =
+    shard === undefined
+      ? selectedTests
+      : shard === "checks"
+        ? []
+        : shardFiles(selectedTests, Number(shard.split("/")[0]), Number(shard.split("/")[1]));
+  if (shard !== undefined)
+    yield* Console.log(
+      `Windows ${shard}: ${vitestTests.length} of ${selectedTests.length} selected Vitest files`,
+    );
   const allVitestTests = splitTests(
     [...workspaceFiles].filter(
       (file) => CODE.test(file) && TEST.test(file) && !isReferenceRepoPath(file),
@@ -2722,7 +2738,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
   };
 
-  const requestUncached = keepProviderEnv ? vitestTests : uncachedTests;
+  const requestUncached = keepProviderEnv
+    ? vitestTests
+    : shard === undefined
+      ? uncachedTests
+      : [...uncachedTests, "packages/provider-cursor/src/server/adapter.test.ts"];
   // Each apps/server Vitest runs one file at a time (fileParallelism in apps/server/vite.config.ts),
   // so check:changed runs up to MAX_SERVER_CHAINS independent chains concurrently when slots allow.
   const serverGroups = countServerTestGroups(
@@ -2918,9 +2938,12 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ),
   ];
 
-  const stepsToRun = Option.isSome(previousPass)
-    ? steps.filter((step) => step === testStep)
-    : steps;
+  const stepsToRun =
+    shard !== undefined
+      ? steps.filter((step) => (shard === "checks" ? step !== testStep : step === testStep))
+      : Option.isSome(previousPass)
+        ? steps.filter((step) => step === testStep)
+        : steps;
   const results = yield* runSteps(stepsToRun, {
     concurrency,
     timeoutSeconds,
@@ -2969,6 +2992,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   // can mix two versions of the code, and a pass would not describe these files.
   const after = yield* fingerprints(base);
   if (
+    shard === undefined &&
     Option.isSome(previousPass) &&
     after.inputs === key &&
     results.every(({ outcome }) => outcome === "pass")
@@ -2990,6 +3014,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   if (results.some((result) => result.outcome !== "pass")) return false;
   // The cache key was read after the install, so it can hold a file the checks never selected.
   if (!(yield* treeUnchanged)) return false;
+  if (shard !== undefined) return true;
   if (after.inputs !== key) {
     // A reused pass ran only the test step, so no other check saw the new files.
     if (Option.isSome(previousPass)) {

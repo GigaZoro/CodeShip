@@ -1,4 +1,5 @@
 name: Windows check (fork)
+run-name: Windows landing shards ${{ github.sha }}
 
 # The pre-push gate runs check:changed only on the machine that pushes, so a
 # change landed from macOS or Linux would otherwise never run its tests on
@@ -28,7 +29,11 @@ permissions:
 
 jobs:
   check:
-    name: check:changed on Windows
+    name: Windows ${{ matrix.part }}
+    strategy:
+      fail-fast: true
+      matrix:
+        part: [checks, 1/8, 2/8, 3/8, 4/8, 5/8, 6/8, 7/8, 8/8]
     if: github.repository != 'pingdotgg/t3code'
     runs-on: windows-2025
     # An upstream sync selects every test file, and server tests run one at a
@@ -69,7 +74,11 @@ jobs:
 
       # check:changed installs each Chromium build needed by the selected tests and render budget.
       - name: Check the pushed commits
+        id: check
         env:
+          T3_WINDOWS_CHECK_PART: ${{ matrix.part }}
+          CHECK_CHANGED_METRICS_FILE: ${{ runner.temp }}/check-metrics.json
+          T3_TEST_WINDOWS_RECEIPT: ${{ runner.temp }}/windows-receipt.txt
           BEFORE: ${{ github.event_name == 'workflow_dispatch' && inputs.base || github.event.before }}
           # Each step may use the job's time; a lower limit fails a large push
           # that has no failing test.
@@ -79,3 +88,24 @@ jobs:
             throw "Invalid base commit SHA: $env:BEFORE"
           }
           vp run check:changed $env:BEFORE
+          $status = $LASTEXITCODE
+          if ($status -ne 0 -or (Test-Path $env:T3_TEST_WINDOWS_RECEIPT)) {
+            "observations=true" >> $env:GITHUB_OUTPUT
+          }
+          exit $status
+
+      - name: Publish Windows observations
+        if: always() && steps.check.outputs.observations == 'true'
+        shell: pwsh
+        run: |
+          $observations = @()
+          if (Test-Path "$env:RUNNER_TEMP/check-metrics.json") {
+            foreach ($step in (Get-Content -Raw "$env:RUNNER_TEMP/check-metrics.json" | ConvertFrom-Json).failedSteps) {
+              $observations += @{name=$step.name; outcome=$step.outcome; classification='unquarantined'}
+            }
+          }
+          if (Test-Path "$env:RUNNER_TEMP/windows-receipt.txt") {
+            $observations += Get-Content "$env:RUNNER_TEMP/windows-receipt.txt" | Sort-Object -Unique | ForEach-Object { ConvertFrom-Json $_ }
+          }
+          $json = ConvertTo-Json -Compress -InputObject $observations
+          Write-Output "::notice title=Windows landing observations::$($json.Replace('%', '%25'))"

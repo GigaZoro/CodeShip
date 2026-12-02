@@ -160,6 +160,7 @@ function startLandingRecord({ now, clock, carried }) {
           ...(typeof speculativeReused === "boolean" ? { speculativeReused } : {}),
           ...(typeof remote === "boolean" ? { remote } : {}),
           ...(typeof tree === "string" ? { tree } : {}),
+          ...(fields.windowsResults?.length ? { windowsResults: fields.windowsResults } : {}),
           ...(Array.isArray(failedSteps) ? { failedSteps } : {}),
           durationMs: Math.round(elapsed()),
           phases: Object.fromEntries(

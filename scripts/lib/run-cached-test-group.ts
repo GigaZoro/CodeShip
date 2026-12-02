@@ -451,6 +451,26 @@ function traceCheckoutGit(baseTmp: string) {
   return check;
 }
 
+export function unstartedWindowsFile(
+  files: readonly string[],
+  missing: readonly Pick<TestSpecification, "taskId" | "moduleId">[],
+  collected: ReadonlySet<string>,
+  errors: readonly { message?: string }[],
+) {
+  const spec = missing[0];
+  if (
+    !spec ||
+    missing.length !== 1 ||
+    collected.has(spec.taskId) ||
+    errors.length !== 1 ||
+    !/^\[vitest-pool\]: Timeout starting (?:forks|threads) runner\.$/.test(errors[0]?.message ?? "")
+  )
+    return;
+  return files.find(
+    (file) => NodePath.win32.resolve(file) === NodePath.win32.resolve(spec.moduleId),
+  );
+}
+
 async function runCachedTestGroup(args: string[]) {
   // check:changed passes the files its package config leaves out, as `vp test run` would.
   const allowExcluded = args[0] === "--allow-excluded";
@@ -512,7 +532,9 @@ async function runCachedTestGroup(args: string[]) {
 
   const identity = (spec: TestSpecification) =>
     JSON.stringify([spec.project.name, spec.moduleId, spec.pool]);
-  let scheduled: string[] = [];
+  let scheduled: readonly TestSpecification[] = [];
+  let retryFile: string | undefined;
+  const collected = new Set<string>();
   const active = new Map<string, string>();
   const finished = new Set<string>();
   const slowTests = new Map<string, SlowPassingTest>();
@@ -557,17 +579,20 @@ async function runCachedTestGroup(args: string[]) {
         (await discover(filters)).filter((spec) => member(spec.moduleId));
     },
     onTestRunStart(specs) {
-      scheduled = specs.map(identity);
+      scheduled = specs;
       const found = new Set(specs.map((spec) => NodePath.resolve(spec.moduleId)));
       const missing = [...requested].filter((file) => !found.has(file));
-      if (missing.length && !allowExcluded)
+      if (missing.length && (!allowExcluded || process.env.T3_TEST_WORKER_RETRY))
         throw new Error("Vitest did not discover: " + missing.join(", "));
       const extra = [...found].filter((file) => !requested.has(file));
       if (extra.length)
         throw new Error("Unexpected test files in cache group: " + extra.join(", "));
     },
     onTestModuleQueued: observeModule,
-    onTestModuleCollected: observeModule,
+    onTestModuleCollected(module) {
+      observeModule(module);
+      collected.add(module.toTestSpecification().taskId);
+    },
     onTestCaseResult: observeTestCase,
     onTestModuleEnd(module) {
       const spec = module.toTestSpecification();
@@ -584,7 +609,26 @@ async function runCachedTestGroup(args: string[]) {
         active.size === 0 &&
         ambiguousModule === undefined &&
         (scheduled.length > 0 || allowExcluded) &&
-        scheduled.every((key) => finished.has(key));
+        scheduled.every((spec) => finished.has(identity(spec)));
+      if (
+        // oxlint-disable-next-line t3code/no-global-process-runtime -- The standalone Vitest reporter runs outside the Effect runtime.
+        NodeOS.platform() === "win32" &&
+        process.env.T3_TEST_WINDOWS_RECEIPT &&
+        !process.env.T3_TEST_WORKER_RETRY &&
+        reason === "failed" &&
+        ambiguousModule === undefined &&
+        !_modules.some(
+          (module) =>
+            module.errors().length > 0 || [...module.children.allTests("failed")].length > 0,
+        )
+      ) {
+        retryFile = unstartedWindowsFile(
+          files,
+          scheduled.filter((spec) => !finished.has(identity(spec))),
+          collected,
+          errors,
+        );
+      }
       if (allowExcluded && slowTests.size > 0) {
         process.stdout.write("\n");
         for (const slow of slowTests.values()) {
@@ -613,6 +657,33 @@ async function runCachedTestGroup(args: string[]) {
         ],
       },
     );
+    if (retryFile && process.exitCode === 1 && allowExcluded) {
+      await context.close();
+      process.stderr.write(
+        `Windows worker startup timeout: retrying ${retryFile} once (AB#9533)\n`,
+      );
+      const retry = NodeChildProcess.spawnSync(
+        process.execPath,
+        [import.meta.filename, "--allow-excluded", retryFile, "--", ...packageArgs],
+        {
+          stdio: "inherit",
+          timeout: 15 * 60_000,
+          env: { ...process.env, T3_TEST_WORKER_RETRY: "1" },
+        },
+      );
+      if (retry.status === 0) {
+        NodeFS.appendFileSync(
+          process.env.T3_TEST_WINDOWS_RECEIPT!,
+          JSON.stringify({
+            name: relativeTestPath(checkout, NodePath.resolve(retryFile)),
+            owner: "AB#9533",
+            classification: "passed-on-retry",
+          }) + "\n",
+        );
+        completed = true;
+        process.exitCode = 0;
+      }
+    }
     if (!process.exitCode && !completed) {
       if (ambiguousModule !== undefined) {
         throw new Error(

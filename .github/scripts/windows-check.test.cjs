@@ -149,6 +149,21 @@ test("a lander waits through a queued and running check and gets a failed run's 
   });
 });
 
+test("matrix fail-fast preserves the failing shard and structured check observations", async () => {
+  const fixture = structuredClone(failedRun);
+  fixture.jobs.unshift({ id: 12, conclusion: "cancelled" });
+  fixture.annotations[12] = [{ annotation_level: "failure", message: "cancelled" }];
+  const observation = { name: "test (4 files)", outcome: "FAIL", classification: "unquarantined" };
+  fixture.annotations[11].push({
+    annotation_level: "notice",
+    title: "Windows landing observations",
+    message: JSON.stringify([observation]),
+  });
+  const result = await waitForWindowsCheck(github(fixture));
+  assert.deepEqual(result.observations, [observation]);
+  assert.ok(result.failures.every((failure) => !failure.includes("cancelled")));
+});
+
 test("a failed run whose jobs or annotations GitHub does not answer reports what it could read", async () => {
   const failing = { status: "completed", conclusion: "failure" };
   const step = { name: "Check the pushed commits", conclusion: "failure" };
