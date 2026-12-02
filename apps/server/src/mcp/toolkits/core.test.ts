@@ -54,7 +54,13 @@ import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapter
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
-import type * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as UpdateDrain from "../../cloud/updateDrain.ts";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import { CodexProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
+import * as ProviderReplayHarness from "../../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { originalDemandId } from "../../orchestration-v2/demandId.ts";
 import * as ThreadSearch from "../../orchestration-v2/ThreadSearch.ts";
 import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
@@ -379,12 +385,18 @@ it.effect("t3_queue shows a held queue and sends every queue command the compose
       expect((yield* queue(args)).isError).toBe(false);
     }
     expect(dispatched.slice(0, 2)).toEqual([
-      { type: "queue.resume", threadId: heldThreadId, commandId: expect.any(String) },
+      {
+        type: "queue.resume",
+        threadId: heldThreadId,
+        commandId: expect.any(String),
+        respectRepoCapHold: true,
+      },
       {
         type: "queued-run.start",
         threadId: heldThreadId,
         runId: heldRunId,
         commandId: expect.any(String),
+        respectRepoCapHold: true,
       },
     ]);
     // A queue command added to the contract fails here until agents can send it too.
@@ -435,6 +447,158 @@ it.effect("t3_queue shows a held queue and sends every queue command the compose
     ),
   );
 });
+
+it.effect(
+  "t3_queue refuses resume under the orchestrator lock when a repo-cap-held send commits between the MCP read and dispatch",
+  () => {
+    const raceThreadId = ThreadId.make("repo-cap-resume-race-thread");
+    const raceProjectId = ProjectId.make("project:repo-cap-resume-race");
+    const codexInstanceId = ProviderInstanceId.make("codex");
+    const raceAdapter = {
+      instanceId: codexInstanceId,
+      driver: ProviderDriverKind.make("codex"),
+      getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+      openSession: () => Effect.die("No provider process needed for repo-cap resume race test"),
+    } as ProviderAdapter.ProviderAdapterV2["Service"];
+    const layerDb = SqlitePersistence.layerMemory;
+    const layerProj = ProjectionStore.layer.pipe(Layer.provide(layerDb));
+    const layerReplay = ProviderReplayHarness.layerWithRegistry(
+      { name: "mcp-queue-resume-race" },
+      ProviderAdapterRegistry.layerFromAdapters([raceAdapter]),
+      { databaseLayer: layerDb, runEffectWorker: false },
+    );
+    const layerCore = Layer.mergeAll(layerDb, layerProj, layerReplay).pipe(
+      Layer.provideMerge(UpdateDrain.layer),
+    );
+    let injectHeldSend = false;
+    let injectedCount = 0;
+
+    const liveRaceShell = (id: ThreadId): OrchestrationV2ThreadShell => ({
+      ...McpToolAccessTestkit.liveThreadShell(id),
+      projectId: raceProjectId,
+    });
+    const layerThreads = Layer.unwrap(
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        return Layer.mock(ThreadManagement.ThreadManagementService)({
+          ...McpToolAccessTestkit.threadRecordsFromShell((id) => Effect.succeed(liveRaceShell(id))),
+          getThreadShell: (id) =>
+            id === raceThreadId
+              ? projections.getThreadShell(id).pipe(Effect.orDie)
+              : Effect.succeed(liveRaceShell(id)),
+          getProjectThreadRecords: (locator, fields, filter) =>
+            Effect.gen(function* () {
+              const snapshot = yield* projections.getThreadRecords(
+                locator.threadId,
+                fields,
+                filter,
+              );
+              // Simulate a concurrent held send committing after the MCP pre-dispatch read and before dispatch.
+              if (injectHeldSend && locator.threadId === raceThreadId) {
+                injectHeldSend = false;
+                injectedCount += 1;
+                yield* orchestrator.dispatch({
+                  type: "message.dispatch",
+                  commandId: CommandId.make(`command:race-held-send:${injectedCount}`),
+                  threadId: raceThreadId,
+                  messageId: MessageId.make(`message:race-held-send:${injectedCount}`),
+                  text: `Concurrent held handoff ${injectedCount}`,
+                  attachments: [],
+                  dispatchMode: { type: "start_immediately" },
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  holdForRepoCap: true,
+                  modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                });
+              }
+              return snapshot;
+            }).pipe(Effect.orDie),
+          dispatch: (command) => orchestrator.dispatch(command),
+        });
+      }),
+    );
+
+    const layerRace = layerThreadToolkit.pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provide(NodeCrypto.layer),
+      Layer.provide(layerThreads),
+      Layer.provideMerge(layerCore),
+    );
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("command:race:create-thread"),
+        threadId: raceThreadId,
+        projectId: raceProjectId,
+        title: "Repo cap resume race",
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+
+      const queue = (args: Record<string, unknown>) =>
+        server
+          .callTool({ name: "t3_queue", arguments: { threadId: raceThreadId, ...args } })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      // 1. Race during queue.resume: held send arrives after MCP readThread and before dispatch.
+      injectHeldSend = true;
+      const resumeResult = yield* queue({ action: "resume" });
+      expect(injectedCount).toBe(1);
+      expect(declaredFailure(resumeResult)).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("starts by itself"),
+      });
+      const runsAfterResume = (yield* projections.getThreadRecords(raceThreadId, ["runs"])).runs;
+      expect(runsAfterResume).toHaveLength(1);
+      expect(runsAfterResume[0]).toMatchObject({
+        status: "queued",
+        queueHeld: true,
+        queueHeldByRepoCap: true,
+      });
+
+      // 2. Race during queued-run.start (resume with queuedRunId): also refused under the thread lock.
+      const heldRunId = runsAfterResume[0]!.id;
+      const startRaceResult = yield* queue({ action: "resume", queuedRunId: heldRunId });
+      expect(declaredFailure(startRaceResult)).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("starts by itself"),
+      });
+      // Also test direct Orchestrator locked refusal for queued-run.start with respectRepoCapHold.
+      const directStartFailure = yield* Effect.flip(
+        orchestrator.dispatch({
+          type: "queued-run.start",
+          commandId: CommandId.make("command:race:direct-queued-run-start"),
+          threadId: raceThreadId,
+          runId: heldRunId,
+          respectRepoCapHold: true,
+        }),
+      );
+      expect(directStartFailure._tag).toBe("OrchestratorRepoCapQueueHeldError");
+      const runsAfterStart = (yield* projections.getThreadRecords(raceThreadId, ["runs"])).runs;
+      expect(runsAfterStart).toHaveLength(1);
+      expect(runsAfterStart[0]).toMatchObject({
+        id: heldRunId,
+        status: "queued",
+        queueHeld: true,
+        queueHeldByRepoCap: true,
+      });
+    }).pipe(Effect.provide(layerRace));
+  },
+);
 
 it.effect("a pending question read keeps option previews", () => {
   const shell = McpToolAccessTestkit.liveThreadShell(threadId);

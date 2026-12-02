@@ -487,6 +487,21 @@ export class OrchestratorRepoCapAdmissionRequiredError extends Schema.TaggedErro
   }
 }
 
+export function repoCapQueueHeldMessage(waitingCount: number): string {
+  return waitingCount === 1
+    ? "A queued message waits for a repository slot and starts by itself when one frees. Resuming starts every queued message of the thread, so resume after it has started."
+    : `${waitingCount} queued messages wait for a repository slot and start by themselves when one frees. Resuming starts every queued message of the thread, so resume after they have started.`;
+}
+
+export class OrchestratorRepoCapQueueHeldError extends Schema.TaggedError<OrchestratorRepoCapQueueHeldError>()(
+  "OrchestratorRepoCapQueueHeldError",
+  { commandId: CommandId, threadId: ThreadId, waitingCount: Schema.Number },
+) {
+  override get message(): string {
+    return repoCapQueueHeldMessage(this.waitingCount);
+  }
+}
+
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 
 export function isStaleDispatchError(error: unknown): boolean {
@@ -597,6 +612,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorContinuationSnoozedError,
   OrchestratorReviewRoundLimitError,
   OrchestratorRepoCapAdmissionRequiredError,
+  OrchestratorRepoCapQueueHeldError,
 ]);
 export type OrchestratorV2Error = typeof OrchestratorV2Error.Type;
 
@@ -20086,6 +20102,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: `Thread ${command.threadId} is not active.`,
           });
         }
+        if (command.respectRepoCapHold === true) {
+          const waitingCount = projection.runs.filter(
+            (run) => run.status === "queued" && run.queueHeldByRepoCap === true,
+          ).length;
+          if (waitingCount > 0) {
+            return yield* new OrchestratorRepoCapQueueHeldError({
+              commandId: command.commandId,
+              threadId: command.threadId,
+              waitingCount,
+            });
+          }
+        }
         const selectedRunId = command.type === "queued-run.start" ? command.runId : undefined;
         const selectedRun =
           selectedRunId === undefined
@@ -20450,6 +20478,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause._tag === "OrchestratorContinuationSnoozedError" ||
             cause._tag === "OrchestratorReviewRoundLimitError" ||
             cause._tag === "OrchestratorRepoCapAdmissionRequiredError" ||
+            cause._tag === "OrchestratorRepoCapQueueHeldError" ||
             (command.type === "message.dispatch" &&
               (command.usageLimitMove !== undefined ||
                 command.expectedHeldAttemptId !== undefined) &&

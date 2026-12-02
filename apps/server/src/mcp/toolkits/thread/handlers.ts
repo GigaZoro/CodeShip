@@ -37,6 +37,7 @@ import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
 import { isNonImplementationThread } from "../../../peer/ThreadIntent.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
+import { repoCapQueueHeldMessage } from "../../../orchestration-v2/Orchestrator.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
 import { ThreadToolkit } from "./tools.ts";
@@ -491,16 +492,18 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           if (waitingForSlot.length > 0) {
             return yield* new OrchestratorMcpFailure({
               code: "invalid_request",
-              message:
-                waitingForSlot.length === 1
-                  ? "A queued message waits for a repository slot and starts by itself when one frees. Resuming starts every queued message of the thread, so resume after it has started."
-                  : `${waitingForSlot.length} queued messages wait for a repository slot and start by themselves when one frees. Resuming starts every queued message of the thread, so resume after they have started.`,
+              message: repoCapQueueHeldMessage(waitingForSlot.length),
             });
           }
           return yield* dispatch(input.threadId, (common) =>
             input.queuedRunId === undefined
-              ? { ...common, type: "queue.resume" }
-              : { ...common, type: "queued-run.start", runId: input.queuedRunId },
+              ? { ...common, type: "queue.resume", respectRepoCapHold: true }
+              : {
+                  ...common,
+                  type: "queued-run.start",
+                  runId: input.queuedRunId,
+                  respectRepoCapHold: true,
+                },
           );
         }
         const runId = yield* required(input.queuedRunId, "queuedRunId");

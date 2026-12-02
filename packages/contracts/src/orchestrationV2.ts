@@ -4938,6 +4938,10 @@ type LaunchCommand =
   | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;
 type QueuedRunEditCommand = Extract<OrchestrationV2Command, { readonly type: "queued-run.edit" }>;
+type QueueResumeCommand = Extract<
+  OrchestrationV2Command,
+  { readonly type: "queue.resume" | "queued-run.start" }
+>;
 type RuntimeRequestRespondCommand = Extract<
   OrchestrationV2Command,
   { readonly type: "runtime-request.respond" }
@@ -4945,7 +4949,11 @@ type RuntimeRequestRespondCommand = Extract<
 export type OrchestrationV2ServerCommand =
   | Exclude<
       OrchestrationV2Command,
-      LaunchCommand | ThreadCreateCommand | QueuedRunEditCommand | RuntimeRequestRespondCommand
+      | LaunchCommand
+      | ThreadCreateCommand
+      | QueuedRunEditCommand
+      | QueueResumeCommand
+      | RuntimeRequestRespondCommand
     >
   | (QueuedRunEditCommand & {
       /** Server-only: who wrote the new words, which the message then records as its own. */
@@ -4953,6 +4961,10 @@ export type OrchestrationV2ServerCommand =
         readonly createdBy: OrchestrationV2Actor;
         readonly creationSource: OrchestrationV2CreationSource;
       };
+    })
+  | (QueueResumeCommand & {
+      /** Server-only: an agent must not clear a repository-cap hold by resuming the queue. */
+      readonly respectRepoCapHold?: true;
     })
   | (RuntimeRequestRespondCommand & {
       /** Server-only: an agent, not the person, answered. */
