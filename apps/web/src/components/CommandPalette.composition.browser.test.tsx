@@ -102,8 +102,16 @@ vi.mock("@effect/atom-react", async (original) => ({
             : [],
 }));
 vi.mock("../hooks/useTheme", () => ({
+  previewThemePalette: () => {},
+  resolveCandidateThemePreviewAppearance: () => "light",
   useRenderedAppearance: () => "light",
-  useTheme: () => ({ theme: "t3-chat", resolvedTheme: "light", appearanceMode: "light" }),
+  useTheme: () => ({
+    theme: "t3-chat",
+    resolvedTheme: "light",
+    systemDark: false,
+    appearanceMode: "light",
+    refreshTheme: () => {},
+  }),
 }));
 vi.mock("../hooks/useCustomThemes", () => ({ useCustomThemes: () => [] }));
 vi.mock("../hooks/useEnvironmentTheme", () => ({ useEnvironmentThemeDefinitions: () => [] }));

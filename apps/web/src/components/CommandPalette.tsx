@@ -121,6 +121,7 @@ import {
   useDeferredValue,
   useEffect,
   useId,
+  useLayoutEffect,
   useReducer,
   useRef,
   useState,
@@ -435,6 +436,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
           {children}
         </div>
         <CommandPaletteDialog
+          open={state.open}
           mode={state.mode}
           session={state.session}
           openIntent={state.openIntent}
@@ -449,6 +451,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
 }
 
 function CommandPaletteDialog(props: {
+  readonly open: boolean;
   readonly mode: SearchOverlayMode;
   readonly session: number;
   readonly openIntent: CommandPaletteOpenIntent | null;
@@ -494,6 +497,7 @@ function CommandPaletteDialog(props: {
       ) : (
         <OpenCommandPaletteDialog
           key={props.session}
+          open={props.open}
           openIntent={props.openIntent}
           setOpen={props.setOpen}
           openChildSearch={props.openChildSearch}
@@ -505,6 +509,7 @@ function CommandPaletteDialog(props: {
 }
 
 function OpenCommandPaletteDialog(props: {
+  readonly open: boolean;
   readonly openIntent: CommandPaletteOpenIntent | null;
   readonly setOpen: (open: boolean) => void;
   readonly openChildSearch: (
@@ -686,6 +691,7 @@ function OpenCommandPaletteDialog(props: {
     calmPresetItem,
     continuousIndicatorsItem,
     themeEditorItem,
+    refreshTheme: restoreTheme,
   } = useCommandPaletteThemeItems();
   const portForwardItem = useCommandPalettePortForwardItem({
     activeThread: activeThread ?? null,
@@ -3108,6 +3114,47 @@ function OpenCommandPaletteDialog(props: {
     displayedGroups = relativePathNeedsActiveProject ? [] : browseGroups;
   }
   const resultRows = buildCommandPaletteRows(displayedGroups);
+  const ownsThemePreviewRef = useRef(false);
+  const committedThemePreviewRef = useRef(false);
+  const highlightedItem = findHighlightedCommandPaletteItem(displayedGroups, highlightedItemValue);
+  const highlightedPreview =
+    highlightedItem?.kind === "action" ? (highlightedItem.preview ?? null) : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- drives live DOM theme preview while a theme item is highlighted and restores it immediately on close or blur
+  useLayoutEffect(() => {
+    if (!props.open) {
+      committedThemePreviewRef.current = false;
+      if (ownsThemePreviewRef.current) {
+        ownsThemePreviewRef.current = false;
+        restoreTheme({ preservePreview: "editor" });
+      }
+      return;
+    }
+    if (committedThemePreviewRef.current) {
+      return;
+    }
+    if (highlightedPreview) {
+      if (highlightedPreview()) {
+        ownsThemePreviewRef.current = true;
+      }
+      return;
+    }
+    if (ownsThemePreviewRef.current) {
+      ownsThemePreviewRef.current = false;
+      restoreTheme({ preservePreview: "editor" });
+    }
+  }, [highlightedPreview, props.open, restoreTheme]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores the stored theme if the palette unmounts while a theme preview is active
+  useLayoutEffect(() => {
+    return () => {
+      if (ownsThemePreviewRef.current) {
+        ownsThemePreviewRef.current = false;
+        restoreTheme({ preservePreview: "editor" });
+      }
+    };
+  }, [restoreTheme]);
+
   const autoHighlightsFirstRow =
     !isBrowsing && !isRemoteProjectCloneFlow && newProjectFlow === null;
 
@@ -3448,6 +3495,11 @@ function OpenCommandPaletteDialog(props: {
     if (item.kind === "submenu") {
       pushPaletteView(item);
       return;
+    }
+
+    if (item.preview) {
+      committedThemePreviewRef.current = true;
+      ownsThemePreviewRef.current = false;
     }
 
     if (!item.keepOpen) {

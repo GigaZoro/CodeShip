@@ -108,16 +108,55 @@ type CustomThemeLibrarySnapshot =
   | Readonly<{ status: "unavailable"; reason: "malformed" }>
   | Readonly<{ status: "unavailable"; reason: "storage-unavailable"; cause: unknown }>;
 
+type ThemePreviewState =
+  | Readonly<{
+      kind: "editor";
+      appearance: ThemeAppearance;
+    }>
+  | Readonly<{
+      kind: "palette";
+      theme: ThemePreference;
+      appearance: ThemeAppearance;
+      sidebarArtwork: boolean;
+      signature: string;
+    }>;
+
 let customThemeLibrarySnapshot: CustomThemeLibrarySnapshot | null = null;
 const themePreviewListeners = new Set<() => void>();
-let themePreviewAppearance: ThemeAppearance | null = null;
+let themePreviewState: ThemePreviewState | null = null;
 
 export function getThemePreviewAppearance(): ThemeAppearance | null {
-  return themePreviewAppearance;
+  return themePreviewState?.appearance ?? null;
+}
+
+export function getThemePreviewKind(): "editor" | "palette" | null {
+  return themePreviewState?.kind ?? null;
+}
+
+export function getThemePalettePreview(): Readonly<{
+  theme: ThemePreference;
+  appearance: ThemeAppearance;
+}> | null {
+  return themePreviewState?.kind === "palette"
+    ? { theme: themePreviewState.theme, appearance: themePreviewState.appearance }
+    : null;
 }
 
 export function getThemePreviewSidebarArtwork(): boolean | null {
-  return themePreviewAppearance === null ? null : false;
+  if (themePreviewState === null) return null;
+  return themePreviewState.kind === "editor" ? false : themePreviewState.sidebarArtwork;
+}
+
+export function isThemePalettePreviewing(
+  theme: ThemePreference,
+  appearance: ThemeAppearance,
+): boolean {
+  return (
+    themePreviewState?.kind === "palette" &&
+    themePreviewState.theme === theme &&
+    themePreviewState.appearance === appearance &&
+    themePreviewState.signature === getThemePalettePreviewSignature(theme, appearance)
+  );
 }
 
 export function subscribeToThemePreview(listener: () => void): () => void {
@@ -125,9 +164,28 @@ export function subscribeToThemePreview(listener: () => void): () => void {
   return () => themePreviewListeners.delete(listener);
 }
 
-function setThemePreviewAppearance(appearance: ThemeAppearance | null): void {
-  if (themePreviewAppearance === appearance) return;
-  themePreviewAppearance = appearance;
+function themePreviewStatesEqual(
+  left: ThemePreviewState | null,
+  right: ThemePreviewState | null,
+): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || left.kind !== right.kind) return false;
+  if (left.kind === "editor" && right.kind === "editor") {
+    return left.appearance === right.appearance;
+  }
+  return (
+    left.kind === "palette" &&
+    right.kind === "palette" &&
+    left.theme === right.theme &&
+    left.appearance === right.appearance &&
+    left.sidebarArtwork === right.sidebarArtwork &&
+    left.signature === right.signature
+  );
+}
+
+function setThemePreviewState(next: ThemePreviewState | null): void {
+  if (themePreviewStatesEqual(themePreviewState, next)) return;
+  themePreviewState = next;
   for (const listener of themePreviewListeners) listener();
 }
 
@@ -1581,6 +1639,7 @@ export function getThemeDefinition(theme: ThemePreference): ThemeDefinition | nu
 }
 
 export function themeAllowsSidebarArtwork(theme: ThemePreference): boolean {
+  if (getThemeDefinition(theme) === null) return true;
   const themeId = themeIdFromPreference(theme);
   return (
     BUILT_IN_THEME_DEFINITIONS.find((definition) => definition.id === themeId)?.sidebarArtwork ===
@@ -2070,7 +2129,7 @@ export function applyThemeColorPreview(
   applyDiffToolVariables(root, colors, diffToolRoles, appearance);
   applyThemeCss(css);
   applyTerminalPalette(root, undefined);
-  setThemePreviewAppearance(appearance);
+  setThemePreviewState({ kind: "editor", appearance });
 }
 
 function applyTerminalPalette(root: HTMLElement, palette: ReadonlyArray<string> | undefined): void {
@@ -2084,13 +2143,11 @@ function applyTerminalPalette(root: HTMLElement, palette: ReadonlyArray<string> 
   }
 }
 
-export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppearance): void {
-  if (typeof document === "undefined") return;
-
-  const root = document.documentElement;
-  if (!root?.style) return;
-
-  setThemePreviewAppearance(null);
+function applyThemePaletteToRoot(
+  root: HTMLElement,
+  theme: ThemePreference,
+  appearance?: ThemeAppearance,
+): void {
   const palette = getThemeDefinition(theme);
   applyThemeCss(palette?.css);
   applyThemeBackground(palette?.id);
@@ -2117,6 +2174,76 @@ export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppe
   const standardColors = getStandardPaintedThemeColors(standardAppearance);
   applyStatusVariables(root, standardColors, undefined);
   applyDiffToolVariables(root, standardColors, undefined, standardAppearance);
+}
+
+export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppearance): void {
+  if (typeof document === "undefined") return;
+
+  const root = document.documentElement;
+  if (!root?.style) return;
+
+  setThemePreviewState(null);
+  applyThemePaletteToRoot(root, theme, appearance);
+}
+
+function getThemePalettePreviewSignature(
+  theme: ThemePreference,
+  appearance: ThemeAppearance,
+): string {
+  const palette = getThemeDefinition(theme);
+  const sidebarArtwork = themeAllowsSidebarArtwork(theme) ? "1" : "0";
+  if (!palette) {
+    return `standard:${appearance}:${sidebarArtwork}`;
+  }
+  const mode = appearance ?? legacyThemeMode(theme) ?? palette.appearance;
+  const colors = getThemeColorsForMode(palette, mode) ?? palette.colors;
+  const statusRoles = palette.statusRoles?.[mode];
+  const diffToolRoles = palette.diffToolRoles?.[mode];
+  const terminalPalette = palette.terminalPalette?.[mode];
+  return [
+    "palette",
+    palette.id,
+    mode,
+    sidebarArtwork,
+    ...THEME_COLOR_ROLES.map((role) => colors[role]),
+    ...THEME_STATUS_ROLE_NAMES.map((role) => statusRoles?.[role] ?? ""),
+    ...THEME_DIFF_TOOL_ROLES.map((role) => diffToolRoles?.[role] ?? ""),
+    ...Array.from(
+      { length: TERMINAL_ANSI_COLOR_COUNT },
+      (_, index) => terminalPalette?.[index] ?? "",
+    ),
+  ].join("\0");
+}
+
+/** Callers must restore the stored theme with refreshTheme when closing without committing. */
+export function applyThemePalettePreview(
+  theme: ThemePreference,
+  appearance: ThemeAppearance,
+): boolean {
+  if (typeof document === "undefined") return false;
+
+  const root = document.documentElement;
+  if (!root?.style) return false;
+  const signature = getThemePalettePreviewSignature(theme, appearance);
+  if (
+    themePreviewState?.kind === "palette" &&
+    themePreviewState.theme === theme &&
+    themePreviewState.appearance === appearance &&
+    themePreviewState.signature === signature
+  ) {
+    return false;
+  }
+
+  applyThemePaletteToRoot(root, theme, appearance);
+  root.classList.toggle("dark", appearance === "dark");
+  setThemePreviewState({
+    kind: "palette",
+    theme,
+    appearance,
+    sidebarArtwork: themeAllowsSidebarArtwork(theme),
+    signature,
+  });
+  return true;
 }
 
 export function resolveThemeAppearance(

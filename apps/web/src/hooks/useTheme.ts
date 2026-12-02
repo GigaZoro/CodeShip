@@ -5,12 +5,18 @@ import * as Schema from "effect/Schema";
 import { useSyncExternalStore } from "react";
 import {
   applyThemePalette,
+  applyThemePalettePreview,
   CUSTOM_THEMES_STORAGE_KEY,
   invalidateCustomThemes,
   canonicalThemePreference,
   isKnownThemePreference,
+  getThemeColorsForMode,
+  getThemeDefinition,
+  getThemePalettePreview,
   getThemePreferenceMode,
   getThemePreviewAppearance,
+  getThemePreviewKind,
+  isThemePalettePreviewing,
   parseThemeHalves,
   resolveDesktopTheme,
   resolveThemeAppearance,
@@ -323,9 +329,14 @@ function resolveBrowserChromeSurface(): HTMLElement {
 export function syncBrowserChromeTheme() {
   if (typeof document === "undefined" || typeof getComputedStyle === "undefined") return;
   const rootStyles = getComputedStyle(document.documentElement);
-  const themeChromeColor = document.documentElement.dataset.themeId
+  const hasPaletteChrome = Boolean(document.documentElement.dataset.themeId);
+  const themeChromeColor = hasPaletteChrome
     ? normalizeThemeColor(rootStyles.getPropertyValue("--app-chrome-background"))
     : null;
+  if (!hasPaletteChrome) {
+    document.documentElement.style.removeProperty("background-color");
+    document.body.style.removeProperty("background-color");
+  }
   const surfaceColor = normalizeThemeColor(
     getComputedStyle(resolveBrowserChromeSurface()).backgroundColor,
   );
@@ -347,20 +358,114 @@ export function syncBrowserChromeTheme() {
   }
 }
 
-function applyTheme(theme: Theme, { suppressTransitions = false, preservePreview = true } = {}) {
+type PreservePreviewOption = boolean | "editor";
+let noTransitionsFrame: number | null = null;
+
+function withSuppressedTransitions(fn: () => void): void {
+  if (noTransitionsFrame !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(noTransitionsFrame);
+  }
+  noTransitionsFrame = null;
+  document.documentElement.classList.add("no-transitions");
+  fn();
+  // Force a reflow so the no-transitions class takes effect before removal
+  void document.documentElement.offsetHeight;
+  if (typeof requestAnimationFrame === "function") {
+    let settled = false;
+    const frame = requestAnimationFrame(() => {
+      settled = true;
+      noTransitionsFrame = null;
+      document.documentElement.classList.remove("no-transitions");
+    });
+    if (!settled) {
+      noTransitionsFrame = frame;
+    }
+  } else {
+    document.documentElement.classList.remove("no-transitions");
+  }
+}
+
+function resolveEffectiveThemeAppearance(
+  theme: Theme,
+  appearanceMode: ThemePreferenceMode,
+  themeHalves: ThemeHalves | null,
+  systemDark = wantsDark(appearanceMode),
+): {
+  followSystem: boolean;
+  systemDark: boolean;
+  resolvedAppearance: ThemeAppearance;
+} {
+  const followSystem = appearanceMode === "system";
+  const resolvedAppearance = resolveThemeAppearance(
+    theme,
+    systemDark,
+    followSystem,
+    appearanceMode,
+    themeHalves,
+  );
+  return { followSystem, systemDark, resolvedAppearance };
+}
+
+/**
+ * Resolves the appearance `setTheme(candidate)` commits: uses the active
+ * appearance mode (including system or schedule) with cleared theme halves.
+ */
+export function resolveCandidateThemePreviewAppearance(
+  candidate: Theme,
+  options?: {
+    readonly appearanceMode?: ThemePreferenceMode;
+    readonly systemDark?: boolean;
+  },
+): ThemeAppearance {
+  const appearanceMode = options?.appearanceMode ?? readAppearanceModePreference(getStored());
+  return resolveEffectiveThemeAppearance(candidate, appearanceMode, null, options?.systemDark)
+    .resolvedAppearance;
+}
+
+function applyTheme(
+  theme: Theme,
+  {
+    suppressTransitions = false,
+    preservePreview = true,
+  }: { suppressTransitions?: boolean; preservePreview?: PreservePreviewOption } = {},
+) {
   if (typeof document === "undefined" || typeof window === "undefined") return;
   const appearanceMode = readAppearanceModePreference(theme);
   syncScheduleTimer(appearanceMode);
-  if (preservePreview && document.documentElement.dataset?.themeId === THEME_PREVIEW_ID) {
+  const previewKind = getThemePreviewKind();
+  const isEditorPreview =
+    previewKind === "editor" || document.documentElement.dataset?.themeId === THEME_PREVIEW_ID;
+  const isPalettePreview = previewKind === "palette";
+  if (preservePreview === true && isEditorPreview) {
     return;
   }
-  const followSystem = appearanceMode === "system";
-  const systemDark = wantsDark(appearanceMode);
+  if (preservePreview === true && isPalettePreview) {
+    const activePalettePreview = getThemePalettePreview();
+    if (activePalettePreview !== null) {
+      const definition = getThemeDefinition(activePalettePreview.theme);
+      const nextAppearance =
+        definition && getThemeColorsForMode(definition, activePalettePreview.appearance) === null
+          ? definition.appearance
+          : activePalettePreview.appearance;
+      previewThemePalette(activePalettePreview.theme, nextAppearance);
+    }
+    return;
+  }
+  if (preservePreview === "editor" && isEditorPreview) {
+    return;
+  }
   const appearanceSchedule = readAppearanceSchedule();
   const themeHalves = readStoredThemeHalves();
+  const { followSystem, systemDark, resolvedAppearance } = resolveEffectiveThemeAppearance(
+    theme,
+    appearanceMode,
+    themeHalves,
+  );
   const desktopMode: ThemeAppearance | "system" =
     appearanceMode === "scheduled" ? (systemDark ? "dark" : "light") : appearanceMode;
   if (
+    !isEditorPreview &&
+    !isPalettePreview &&
     lastAppliedTheme?.theme === theme &&
     lastAppliedTheme.systemDark === systemDark &&
     lastAppliedTheme.followSystem === followSystem &&
@@ -371,34 +476,25 @@ function applyTheme(theme: Theme, { suppressTransitions = false, preservePreview
     return;
   }
 
-  if (suppressTransitions) {
-    document.documentElement.classList.add("no-transitions");
-  }
-  const resolvedAppearance = resolveThemeAppearance(
-    theme,
-    systemDark,
-    followSystem,
-    appearanceMode,
-    themeHalves,
-  );
-  applyThemePalette(resolveThemeHalf(theme, themeHalves, resolvedAppearance), resolvedAppearance);
-  document.documentElement.classList.toggle("dark", resolvedAppearance === "dark");
-  lastAppliedTheme = {
-    theme,
-    systemDark,
-    followSystem,
-    appearanceMode,
-    appearanceSchedule,
-    themeHalves,
+  const commitToDom = () => {
+    applyThemePalette(resolveThemeHalf(theme, themeHalves, resolvedAppearance), resolvedAppearance);
+    document.documentElement.classList.toggle("dark", resolvedAppearance === "dark");
+    lastAppliedTheme = {
+      theme,
+      systemDark,
+      followSystem,
+      appearanceMode,
+      appearanceSchedule,
+      themeHalves,
+    };
+    syncBrowserChromeTheme();
+    syncDesktopTheme(theme, followSystem, desktopMode);
   };
-  syncBrowserChromeTheme();
-  syncDesktopTheme(theme, followSystem, desktopMode);
+
   if (suppressTransitions) {
-    // Force a reflow so the no-transitions class takes effect before removal
-    void document.documentElement.offsetHeight;
-    requestAnimationFrame(() => {
-      document.documentElement.classList.remove("no-transitions");
-    });
+    withSuppressedTransitions(commitToDom);
+  } else {
+    commitToDom();
   }
 }
 
@@ -457,18 +553,13 @@ function getSnapshot(): ThemeSnapshot {
   snapshotStale = false;
   const theme = getStored();
   const appearanceMode = readAppearanceModePreference(theme);
-  const followSystem = appearanceMode === "system";
-  const systemDark = wantsDark(appearanceMode);
   const appearanceSchedule = readAppearanceSchedule();
   const themeHalves = readStoredThemeHalves();
-
-  const resolvedTheme = resolveThemeAppearance(
-    theme,
-    systemDark,
+  const {
     followSystem,
-    appearanceMode,
-    themeHalves,
-  );
+    systemDark,
+    resolvedAppearance: resolvedTheme,
+  } = resolveEffectiveThemeAppearance(theme, appearanceMode, themeHalves);
   if (
     lastSnapshot &&
     lastSnapshot.theme === theme &&
@@ -630,7 +721,7 @@ export function setTheme(next: Theme): boolean {
     });
     return false;
   }
-  applyTheme(next, { suppressTransitions: true });
+  applyTheme(next, { suppressTransitions: true, preservePreview: "editor" });
   emitChange();
   return true;
 }
@@ -655,7 +746,7 @@ export function setAppearanceMode(nextAppearanceMode: ThemePreferenceMode): bool
     return false;
   }
   themeStorageReadFailure = null;
-  applyTheme(getStored(), { suppressTransitions: true });
+  applyTheme(getStored(), { suppressTransitions: true, preservePreview: "editor" });
   emitChange();
   return true;
 }
@@ -707,7 +798,7 @@ function setThemeHalf(appearance: ThemeAppearance, themeId: string | null): bool
     });
     return false;
   }
-  applyTheme(getStored(), { suppressTransitions: true });
+  applyTheme(getStored(), { suppressTransitions: true, preservePreview: "editor" });
   emitChange();
   return true;
 }
@@ -729,12 +820,32 @@ function clearThemeHalves(): boolean {
     });
     return false;
   }
-  applyTheme(getStored(), { suppressTransitions: true });
+  applyTheme(getStored(), { suppressTransitions: true, preservePreview: "editor" });
   emitChange();
   return true;
 }
 
-export function refreshTheme({ preservePreview = false } = {}): void {
+/** Preview a palette without writing to storage or syncing desktop preferences. */
+export function previewThemePalette(
+  theme: Theme,
+  appearance: ThemeAppearance = resolveCandidateThemePreviewAppearance(theme),
+): void {
+  if (
+    typeof document === "undefined" ||
+    !document.documentElement?.style ||
+    isThemePalettePreviewing(theme, appearance)
+  ) {
+    return;
+  }
+  withSuppressedTransitions(() => {
+    applyThemePalettePreview(theme, appearance);
+    syncBrowserChromeTheme();
+  });
+}
+
+export function refreshTheme({
+  preservePreview = false,
+}: { preservePreview?: PreservePreviewOption } = {}): void {
   if (typeof window === "undefined") return;
   lastAppliedTheme = null;
   applyTheme(getStored(), { suppressTransitions: true, preservePreview });
@@ -765,6 +876,7 @@ export function useTheme() {
     clearThemeHalves,
     refreshTheme,
     followSystem: snapshot.followSystem,
+    systemDark: snapshot.systemDark,
     appearanceMode: snapshot.appearanceMode,
     appearanceSchedule: snapshot.appearanceSchedule,
     resolvedTheme,

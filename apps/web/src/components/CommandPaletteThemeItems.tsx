@@ -15,7 +15,11 @@ import { useCustomThemes } from "../hooks/useCustomThemes";
 import { useEnvironmentThemeDefinitions } from "../hooks/useEnvironmentTheme";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { updateClientSettings, useClientSettings } from "../hooks/useSettings";
-import { useTheme } from "../hooks/useTheme";
+import {
+  previewThemePalette,
+  resolveCandidateThemePreviewAppearance,
+  useTheme,
+} from "../hooks/useTheme";
 import { getThemeDefinition, standardThemeForMode } from "../themePalette";
 import {
   ADDON_ICON_CLASS,
@@ -28,7 +32,7 @@ import {
   planCalmPreset,
   selectCalmPresetSettings,
 } from "./settings/calmPreset";
-import { toggleThemeEditorForTheme } from "./settings/themeEditorStore";
+import { toggleThemeEditorForTheme, useThemeEditorStore } from "./settings/themeEditorStore";
 import {
   STANDARD_THEME_CARDS,
   getThemeCardDefinition,
@@ -76,7 +80,9 @@ export function useCommandPaletteThemeItems() {
     theme,
     themeHalves,
     resolvedTheme,
+    systemDark,
     appearanceMode,
+    refreshTheme,
     setAppearanceMode,
     setTheme,
     setThemeHalf,
@@ -124,12 +130,30 @@ export function useCommandPaletteThemeItems() {
               </span>
             </span>
           ),
+          preview: () => {
+            if (useThemeEditorStore.getState().session !== null) return false;
+            const candidate = id ?? standardThemeForMode(appearanceMode);
+            const previewAppearance =
+              previews.length === 1
+                ? previews[0]!.mode
+                : resolveCandidateThemePreviewAppearance(candidate, {
+                    appearanceMode,
+                    systemDark,
+                  });
+            previewThemePalette(candidate, previewAppearance);
+            return true;
+          },
           run: async () => {
             const saved =
               previews.length === 1 && id !== null
                 ? setThemeHalf(previews[0]!.mode, id)
                 : setTheme(id ?? standardThemeForMode(appearanceMode));
-            if (!saved) notifyThemeSaveFailure();
+            if (!saved) {
+              if (useThemeEditorStore.getState().session === null) {
+                refreshTheme({ preservePreview: "editor" });
+              }
+              notifyThemeSaveFailure();
+            }
           },
         })),
       },
@@ -261,5 +285,6 @@ export function useCommandPaletteThemeItems() {
     calmPresetItem,
     continuousIndicatorsItem,
     themeEditorItem,
+    refreshTheme,
   };
 }

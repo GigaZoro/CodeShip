@@ -10,6 +10,7 @@ import { appAtomRegistry } from "./rpc/atomRegistry";
 import {
   applyThemeColorPreview,
   applyThemePalette,
+  applyThemePalettePreview,
   CALM_STATUS_VARIABLES,
   CALM_DONE_UNREAD_VARIABLE,
   calmStatusVariables,
@@ -18,6 +19,9 @@ import {
   getThemeDefinition,
   getThemeColorsForMode,
   getThemeModes,
+  getThemePreviewAppearance,
+  getThemePreviewKind,
+  getThemePreviewSidebarArtwork,
   getCustomThemes,
   getStandardPaintedThemeColors,
   diffToolVariables,
@@ -48,6 +52,7 @@ import {
   parseAppearanceSchedule,
   scheduledAppearanceAt,
   standardThemeForMode,
+  THEME_PREVIEW_ID,
   themeColorContrast,
 } from "./themePalette";
 
@@ -1180,6 +1185,121 @@ describe("Paper & Graphite", () => {
       expect(values.has("--diff-role-added-surface")).toBe(false);
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("applyThemePalettePreview", () => {
+  it("previews built-in, custom, and standard palettes with real themeIds while separating editor preview", () => {
+    const values = new Map<string, string>();
+    const classes = new Set<string>();
+    const dataset: Record<string, string | undefined> = {};
+    const setProperty = vi.fn((name: string, value: string) => values.set(name, value));
+    const customTheme = parseThemeFile({
+      version: THEME_FILE_VERSION,
+      id: "midnight-cobalt",
+      name: "Midnight Cobalt",
+      appearance: "dark",
+      colors: { canvas: "#09111f", accent: "#38bdf8" },
+    });
+    const paperGraphite = BUILT_IN_THEMES.find((candidate) => candidate.id === "paper-graphite")!;
+
+    let storedCustomThemes = JSON.stringify([customTheme]);
+
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => (key === CUSTOM_THEMES_STORAGE_KEY ? storedCustomThemes : null),
+      },
+    });
+    vi.stubGlobal("document", {
+      documentElement: {
+        dataset,
+        classList: {
+          toggle: (name: string, force?: boolean) => {
+            if (force === true) classes.add(name);
+            else if (force === false) classes.delete(name);
+          },
+          contains: (name: string) => classes.has(name),
+        },
+        style: {
+          setProperty,
+          removeProperty: (name: string) => values.delete(name),
+        },
+      },
+    });
+    invalidateCustomThemes();
+    try {
+      expect(applyThemePalettePreview(T3_CHAT_THEME.id, "dark")).toBe(true);
+      expect(dataset.themeId).toBe(T3_CHAT_THEME.id);
+      expect(classes.has("dark")).toBe(true);
+      expect(getThemePreviewKind()).toBe("palette");
+      expect(getThemePreviewAppearance()).toBe("dark");
+      expect(getThemePreviewSidebarArtwork()).toBe(true);
+
+      setProperty.mockClear();
+      expect(applyThemePalettePreview(T3_CHAT_THEME.id, "dark")).toBe(false);
+      expect(setProperty).not.toHaveBeenCalled();
+
+      expect(applyThemePalettePreview(paperGraphite.id, "dark")).toBe(true);
+      expect(dataset.themeId).toBe(paperGraphite.id);
+      expect(classes.has("dark")).toBe(true);
+      expect(getThemePreviewKind()).toBe("palette");
+      expect(getThemePreviewAppearance()).toBe("dark");
+      expect(getThemePreviewSidebarArtwork()).toBe(true);
+      expect(values.get("--app-theme-canvas")).toBe(paperGraphite.variants!.dark!.canvas);
+      expect(values.get("--terminal-ansi-1")).toBe(paperGraphite.terminalPalette!.dark![1]);
+
+      expect(applyThemePalettePreview("midnight-cobalt", "dark")).toBe(true);
+      expect(dataset.themeId).toBe("midnight-cobalt");
+      expect(getThemePreviewKind()).toBe("palette");
+      expect(getThemePreviewSidebarArtwork()).toBe(false);
+      expect(values.get("--app-theme-canvas")).toBe(customTheme.colors.canvas);
+      expect(values.has("--terminal-ansi-1")).toBe(false);
+
+      // Re-parsing identical theme JSON yields a fresh object but must not trigger a repaint.
+      invalidateCustomThemes();
+      setProperty.mockClear();
+      expect(applyThemePalettePreview("midnight-cobalt", "dark")).toBe(false);
+      expect(setProperty).not.toHaveBeenCalled();
+
+      // Updating colors under the same theme id must invalidate deduplication and repaint.
+      const updatedCustomTheme = parseThemeFile({
+        version: THEME_FILE_VERSION,
+        id: "midnight-cobalt",
+        name: "Midnight Cobalt",
+        appearance: "dark",
+        colors: { canvas: "#1b2a4a", accent: "#f472b6" },
+      });
+      storedCustomThemes = JSON.stringify([updatedCustomTheme]);
+      invalidateCustomThemes();
+      expect(applyThemePalettePreview("midnight-cobalt", "dark")).toBe(true);
+      expect(values.get("--app-theme-canvas")).toBe(updatedCustomTheme.colors.canvas);
+      expect(values.get("--app-theme-accent")).toBe(updatedCustomTheme.colors.accent);
+
+      expect(applyThemePalettePreview("system", "light")).toBe(true);
+      expect(dataset.themeId).toBeUndefined();
+      expect(classes.has("dark")).toBe(false);
+      expect(getThemePreviewKind()).toBe("palette");
+      expect(getThemePreviewAppearance()).toBe("light");
+      expect(getThemePreviewSidebarArtwork()).toBe(true);
+      expect(values.has("--app-theme-canvas")).toBe(false);
+      expect(values.has("--terminal-ansi-1")).toBe(false);
+      expect(values.get("--diff-role-added")).toBeDefined();
+
+      applyThemeColorPreview(getStandardThemeColors("dark"), "dark");
+      expect(dataset.themeId).toBe(THEME_PREVIEW_ID);
+      expect(getThemePreviewKind()).toBe("editor");
+      expect(getThemePreviewAppearance()).toBe("dark");
+      expect(getThemePreviewSidebarArtwork()).toBe(false);
+
+      applyThemePalette(T3_CHAT_THEME.id, "dark");
+      expect(dataset.themeId).toBe(T3_CHAT_THEME.id);
+      expect(getThemePreviewKind()).toBeNull();
+      expect(getThemePreviewAppearance()).toBeNull();
+      expect(getThemePreviewSidebarArtwork()).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateCustomThemes();
     }
   });
 });
