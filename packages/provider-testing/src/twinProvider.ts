@@ -13,10 +13,7 @@ export interface ProviderTwinIdentity {
 }
 
 /** A real snapshot filed under another driver kind and instance id; everything else is the original's. */
-export function twinServerProvider(
-  provider: ServerProvider,
-  twin: ProviderTwinIdentity,
-): ServerProvider {
+function twinServerProvider(provider: ServerProvider, twin: ProviderTwinIdentity): ServerProvider {
   return {
     ...provider,
     instanceId: twin.instanceId,
