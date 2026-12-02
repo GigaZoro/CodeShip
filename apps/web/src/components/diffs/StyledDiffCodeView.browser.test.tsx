@@ -204,7 +204,7 @@ it("tells a screen reader which lines were removed and which were added", async 
 });
 
 const fileDiff = parsePatchFiles(
-  "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+  "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-const value = old;\n+const value = new;\n",
 )[0]!.files[0]!;
 const tintItems: CodeViewDiffItem<undefined>[] = [
   { id: "a.ts", type: "diff", fileDiff, version: 1, collapsed: false },
@@ -286,6 +286,7 @@ describe("StyledDiffCodeView row tints", () => {
       "color-mix(in srgb, var(--code-background) 94%, var(--diff-addition))",
     );
     expect(expected[3]).toBe(255);
+    // This viewer fixture does not navigate or read router state.
     await using _screen = await render(tintViewer(), { router: false });
     await expectAddedRowAndGutterPaint(expected);
   });
@@ -295,7 +296,39 @@ describe("StyledDiffCodeView row tints", () => {
       ...THEME_VARIABLES,
       "--diff-role-added-surface": "rgb(10, 200, 30)",
     });
+    // This viewer fixture does not navigate or read router state.
     await using _screen = await render(tintViewer(), { router: false });
     await expectAddedRowAndGutterPaint([10, 200, 30, 255]);
+  });
+
+  it("paints changed words on added and removed lines as the derived 20% emphasis tints", async () => {
+    using _variables = setRootVariables(THEME_VARIABLES);
+    const expectedAddition = resolved(
+      "color-mix(in srgb, var(--code-background) 80%, var(--diff-addition))",
+    );
+    const expectedDeletion = resolved(
+      "color-mix(in srgb, var(--code-background) 80%, var(--diff-deletion))",
+    );
+    expect(expectedAddition[3]).toBe(255);
+    expect(expectedDeletion[3]).toBe(255);
+    // This viewer fixture does not navigate or read router state.
+    await using _screen = await render(tintViewer(), { router: false });
+    await vi.waitFor(
+      () => {
+        for (const [selector, expected] of [
+          ['[data-line-type="change-addition"] [data-diff-span]', expectedAddition],
+          ['[data-line-type="change-deletion"] [data-diff-span]', expectedDeletion],
+        ] as const) {
+          const span = findInShadow(selector);
+          expect(span).not.toBeNull();
+          const actual = pixel(getComputedStyle(span!).backgroundColor);
+          const off = Math.max(
+            ...actual.map((channel, index) => Math.abs(channel - expected[index]!)),
+          );
+          expect(off).toBeLessThanOrEqual(1);
+        }
+      },
+      { timeout: 10_000 },
+    );
   });
 });

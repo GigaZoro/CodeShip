@@ -383,11 +383,12 @@ export const DIFF_SURFACE_THEME_UNSAFE_CSS = `
 
   --diffs-bg-addition-override: var(--diff-role-added-surface, ${diffSurfaceFallback("--diff-addition")});
   --diffs-bg-addition-number-override: var(--diffs-bg-addition-override);
-  --diffs-bg-addition-emphasis-override: ${diffEmphasis("--diff-addition")};
+  /* Pierre resolves emphasis on the host, before the diff's overrides can inherit. */
+  --diffs-bg-addition-emphasis: ${diffEmphasis("--diff-addition")};
 
   --diffs-bg-deletion-override: var(--diff-role-removed-surface, ${diffSurfaceFallback("--diff-deletion")});
   --diffs-bg-deletion-number-override: var(--diffs-bg-deletion-override);
-  --diffs-bg-deletion-emphasis-override: ${diffEmphasis("--diff-deletion")};
+  --diffs-bg-deletion-emphasis: ${diffEmphasis("--diff-deletion")};
 
   background-color: var(--diffs-bg) !important;
   color: var(--code-foreground) !important;

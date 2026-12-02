@@ -69,7 +69,7 @@ function RailLine(props: { rail: IdentityRailColors; placement: Placement }) {
         data-identity-rail-tag
         className={cn(
           "hidden font-mono text-4xs leading-none text-foreground forced-colors:block",
-          placement === "row" ? "absolute top-0 start-0.5" : "absolute bottom-px left-1",
+          placement === "row" ? "absolute top-0 start-0.5" : "absolute bottom-px start-1",
         )}
       >
         {rail.tag}

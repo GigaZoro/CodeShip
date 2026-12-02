@@ -1,3 +1,4 @@
+import { getFormattingLocale } from "@t3tools/shared/i18n";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -198,5 +199,31 @@ describe("formatReleaseTimestamp", () => {
 
   it("returns nothing for a value that is not a date", () => {
     expect(formatReleaseTimestamp("not a date", "locale", NOW)).toBe("");
+  });
+
+  it("honors an explicit timeZone override for both instants and bare build days", () => {
+    const instant = "2026-12-01T02:30:00.000Z";
+    const nowUtcDec1 = Date.parse("2026-12-01T12:00:00.000Z");
+    const nowUtcDec1Early = Date.parse("2026-12-01T03:00:00.000Z");
+    const format24In = (timeZone: string) =>
+      new Intl.DateTimeFormat(getFormattingLocale(), {
+        hour: "numeric",
+        minute: "2-digit",
+        hour12: false,
+        timeZone,
+      }).format(new Date(instant));
+
+    expect(formatReleaseTimestamp(instant, "24-hour", nowUtcDec1, "UTC")).toBe(
+      `today at ${format24In("UTC")}`,
+    );
+    expect(formatReleaseTimestamp(instant, "24-hour", nowUtcDec1, "America/New_York")).toBe(
+      `yesterday at ${format24In("America/New_York")}`,
+    );
+    expect(
+      formatReleaseTimestamp("2026-11-30", "24-hour", nowUtcDec1Early, "America/New_York"),
+    ).toBe("today");
+    expect(formatReleaseTimestamp("2026-11-30", "24-hour", nowUtcDec1Early, "UTC")).toBe(
+      "yesterday",
+    );
   });
 });
