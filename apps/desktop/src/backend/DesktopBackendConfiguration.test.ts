@@ -1130,7 +1130,19 @@ describe("DesktopBackendConfiguration", () => {
         Layer.provideMerge(layerServerExposure),
         Layer.provideMerge(DesktopAppSettings.layerTest()),
         Layer.provideMerge(DesktopWslServerTree.layerTest()),
-        Layer.provideMerge(DesktopWslEnvironment.layer),
+        Layer.provideMerge(
+          DesktopWslEnvironment.layer.pipe(
+            Layer.provide(
+              Layer.effect(
+                HostProcess.Environment,
+                Effect.map(
+                  Effect.flatMap(FileSystem.FileSystem, (fs) => fs.makeTempDirectoryScoped()),
+                  (WINDIR) => ({ WINDIR }),
+                ),
+              ),
+            ),
+          ),
+        ),
         Layer.provideMerge(DesktopManagedPolicy.layerTest()),
         Layer.provideMerge(
           Layer.succeed(

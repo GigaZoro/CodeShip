@@ -1351,33 +1351,35 @@ it.layer(
           JSON.stringify({ shimMode }),
         );
       }
-      const shim = NodePath.join(vpHome, "bin", "package-tool");
+      const platform = HostProcess.Platform.defaultValue();
+      const commandName = windowsHost ? "package-tool.cmd" : "package-tool";
+      const shim = NodePath.join(vpHome, "bin", commandName);
       writeExecutable(shim);
-      const otherInstall = linkIntoPackage(NodePath.join(tempDir, "npm"), "package-tool", [
-        "lib",
-        "node_modules",
-        "@example",
-        "package-tool",
-      ]);
+      const otherInstall = NodePath.join(tempDir, "system", "bin", commandName);
+      writeExecutable(otherInstall);
+      const vitePlusInstall = NodePath.join(vpHome, "current", "bin", "vp");
 
       const capabilities = yield* packageToolUpdate
         .resolve({
           binaryPath: "package-tool",
           resolvedCommandPath: shim,
-          realCommandPath: NodePath.join(vpHome, "current", "bin", "vp"),
+          realCommandPath: vitePlusInstall,
           env: {
             ...(fixture.setVpHome ? { VP_HOME: vpHome } : {}),
-            PATH: [NodePath.dirname(shim), NodePath.dirname(otherInstall)].join(":"),
+            PATH: [NodePath.dirname(shim), NodePath.dirname(otherInstall)].join(NodePath.delimiter),
           },
-          platform: "linux",
+          platform,
         })
         .pipe(
-          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Platform, platform),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
           Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         );
 
       expect(capabilities.update?.lockKey === "vite-plus-global").toBe(fixture.vitePlus);
+      if (!fixture.vitePlus) {
+        expect(capabilities.installPath).toBe(NodeFS.realpathSync(otherInstall));
+      }
     }),
   );
 

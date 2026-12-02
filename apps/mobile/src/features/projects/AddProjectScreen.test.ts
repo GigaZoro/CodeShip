@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeModule from "node:module";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { workspaceDetailRouter } from "../layout/workspace/workspace-detail-selection";
 import type { NavigationState } from "@react-navigation/native";
 import {
@@ -28,6 +29,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 const state = vi.hoisted(() => ({
   scopes: new Set<string>(),
   baseDirectory: "",
+  environmentOs: "linux",
   projects: [] as string[],
   existingProjects: [] as {
     environmentId: string;
@@ -134,7 +136,7 @@ vi.mock("../../state/entities", () => ({
       [
         "environment",
         {
-          environment: { platform: { os: "linux" }, capabilities: {} },
+          environment: { platform: { os: state.environmentOs }, capabilities: {} },
           newProjectsRoot: state.newProjectsRoot,
           settings: { addProjectBaseDirectory: state.baseDirectory },
         },
@@ -403,6 +405,7 @@ describe("clone project screen", () => {
 
 describe("clone project permissions", () => {
   beforeEach(async () => {
+    state.environmentOs = isWindowsHost ? "windows" : "linux";
     state.baseDirectory = await NodeFSP.mkdtemp(
       NodePath.join(NodeOS.tmpdir(), "t3-clone-permissions-"),
     );
@@ -412,6 +415,7 @@ describe("clone project permissions", () => {
   });
 
   afterEach(async () => {
+    state.environmentOs = "linux";
     await NodeFSP.rm(state.baseDirectory, { recursive: true, force: true });
   });
 
