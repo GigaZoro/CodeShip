@@ -9,7 +9,10 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import { orchestrationV2RunAwaitsMemory } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -29,6 +32,7 @@ import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as RepoCapWakeQueue from "./RepoCapWakeQueue.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -1635,5 +1639,165 @@ it.effect(
         ),
       ),
     );
+  },
+);
+
+it.effect(
+  "a restart-cut run is not revived at a full cap and revives ahead of held sends once a slot opens",
+  () => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    const layerDrain = UpdateDrain.layer;
+    const layerDb = SqlitePersistence.layerMemory;
+    const layerRep = ProviderReplayHarness.layerWithRegistry(
+      { name: "repo-cap-restart-cut" },
+      ProviderAdapterRegistry.layerFromAdapters([adapter]),
+      { databaseLayer: layerDb, runEffectWorker: false },
+    );
+    const layerRecovery = ProviderRuntimeRecoveryService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(layerRep, IdAllocator.layer, ServerSettings.layerTest(), layerDrain),
+      ),
+      Layer.provide(
+        Layer.succeed(ProviderContinuationRequests.ProviderContinuationRequests, {
+          offer: () => Effect.void,
+          take: Effect.never,
+        }),
+      ),
+    );
+    const layerRestartTest = Layer.mergeAll(
+      layerDb,
+      ProjectionStore.layer.pipe(Layer.provide(layerDb)),
+      layerRep,
+      layerRecovery,
+      layerAdmission(slots, attempts),
+    ).pipe(Layer.provideMerge(layerDrain));
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const admission = yield* Effect.serviceOption(
+        RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+      );
+      const queue = yield* RepoCapWakeQueue.make;
+
+      // Case 1: Thread already has a restart-cut cancelled run eligible for revival.
+      const threadId = yield* createIdleThread("restart-cut-held");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:restart-cut-initial"),
+        threadId,
+        messageId: MessageId.make("message:restart-cut-initial"),
+        text: "Original task cut by restart",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection,
+      });
+      yield* recovery.reconcile("startup");
+      const [cutRun] = yield* runsOf(threadId);
+      assert.isDefined(cutRun);
+      assert.equal(cutRun.status, "cancelled");
+
+      // An MCP handoff held for repo cap must NOT revive the cut run while capacity is full.
+      const [held1] = yield* agentSend(threadId, "restart-cut-handoff-1", true);
+      const afterHeld1 = yield* runsOf(threadId);
+      assert.equal(
+        afterHeld1.find((run) => run.id === cutRun.id)?.status,
+        "cancelled",
+        "restart-cut run must remain cancelled while held for repo cap",
+      );
+      assert.equal(held1?.status, "queued");
+      assert.equal(held1?.queueHeld, true);
+      assert.equal(held1?.queueHeldByRepoCap, true);
+
+      // A second MCP handoff arriving while the first is already repo-cap-held must also not revive it.
+      const [held2] = yield* agentSend(threadId, "restart-cut-handoff-2", false);
+      const afterHeld2 = yield* runsOf(threadId);
+      assert.equal(afterHeld2.find((run) => run.id === cutRun.id)?.status, "cancelled");
+      assert.equal(held2?.status, "queued");
+      assert.equal(held2?.queueHeld, true);
+      assert.equal(held2?.queueHeldByRepoCap, true);
+
+      // Once a repository slot opens, admitting the held send revives the cut run ahead of both
+      // held sends and lifts their repo-cap hold so they run in order once the revived run finishes.
+      slots.free = 1;
+      yield* queue.queueChanged;
+
+      const afterAdmit = yield* orchestrator.getThreadProjection(threadId);
+      const revived = afterAdmit.runs.find((run) => run.id === cutRun.id);
+      assert.equal(revived?.status, "starting");
+      assert.isTrue(orchestrationV2RunAwaitsMemory(revived!));
+      assert.isTrue(
+        afterAdmit.turnItems.some(
+          (item) =>
+            item.runId === cutRun.id &&
+            item.type === "system_notice" &&
+            item.title === "Message sent again",
+        ),
+      );
+      const queued1 = afterAdmit.runs.find((run) => run.id === held1!.id);
+      const queued2 = afterAdmit.runs.find((run) => run.id === held2!.id);
+      assert.equal(queued1?.status, "queued");
+      assert.equal(queued1?.queueHeld, false);
+      assert.equal(queued1?.queueHeldByRepoCap, undefined);
+      assert.equal(queued2?.status, "queued");
+      assert.equal(queued2?.queueHeld, false);
+      assert.equal(queued2?.queueHeldByRepoCap, undefined);
+      assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
+
+      // Case 2: Active-to-idle TOCTOU where a restart cuts the active run before dispatch;
+      // retrying through admission at a full cap must still keep the cut run cancelled.
+      slots.free = 0;
+      const thread2Id = yield* createIdleThread("restart-cut-toctou");
+      const [activeBeforeRestart] = yield* agentSend(thread2Id, "restart-cut-active", false);
+      assert.isDefined(activeBeforeRestart);
+      yield* recovery.reconcile("startup");
+      const afterRestart2 = yield* runsOf(thread2Id);
+      assert.equal(
+        afterRestart2.find((run) => run.id === activeBeforeRestart.id)?.status,
+        "cancelled",
+      );
+
+      const attemptsBefore = attempts.length;
+      const toctouMessageId = MessageId.make("message:restart-cut-toctou-send");
+      const toctouSent = yield* RepoConcurrencyAdmission.withRepoSlotOrHold({
+        admission,
+        wakesIdleThread: false,
+        retryAdmissionIfBecameIdle: true,
+        projectId,
+        wakeThreadId: thread2Id,
+        use: (holdForRepoCap, options) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("command:restart-cut-toctou-send"),
+            threadId: thread2Id,
+            messageId: toctouMessageId,
+            text: "handoff raced with restart",
+            attachments: [],
+            dispatchMode: { type: "steer_active", targetRunId: activeBeforeRestart.id },
+            deliveryIntent: "auto",
+            ...(holdForRepoCap ? { holdForRepoCap: true } : {}),
+            ...(options?.requireActive === true ? { requireActiveRunForRepoCap: true } : {}),
+            createdBy: "agent",
+            creationSource: "mcp",
+            modelSelection,
+          }),
+        isAdmissionRequiredError: (error) =>
+          error._tag === "OrchestratorRepoCapAdmissionRequiredError",
+      });
+      assert.equal(attempts.length, attemptsBefore + 1);
+      assert.equal(toctouSent.queued, true);
+      const afterToctou = yield* runsOf(thread2Id);
+      assert.equal(
+        afterToctou.find((run) => run.id === activeBeforeRestart.id)?.status,
+        "cancelled",
+      );
+      const toctouRun = afterToctou.find((run) => run.userMessageId === toctouMessageId);
+      assert.equal(toctouRun?.status, "queued");
+      assert.equal(toctouRun?.queueHeldByRepoCap, true);
+    }).pipe(Effect.provide(layerRestartTest));
   },
 );
