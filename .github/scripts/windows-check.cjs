@@ -206,7 +206,8 @@ async function waitForWindowsCheck({
   });
   const workflowUrl = `https://github.com/${repository}/actions/workflows/${WORKFLOW}`;
   const perPage = branch ? 10 : 1;
-  const listing = `/repos/${repository}/actions/workflows/${WORKFLOW}/runs?head_sha=${commit}&event=${event}&per_page=${perPage}`;
+  const runsPath = `/repos/${repository}/actions/workflows/${WORKFLOW}/runs`;
+  const listing = `${runsPath}?head_sha=${commit}&event=${event}&per_page=${perPage}`;
   let run = null;
   let problem = null;
   for (;;) {
@@ -218,7 +219,22 @@ async function waitForWindowsCheck({
       };
     }
     try {
-      const answer = await get(run ? `/repos/${repository}/actions/runs/${run.id}` : listing);
+      let answer = await get(run ? `/repos/${repository}/actions/runs/${run.id}` : listing);
+      let candidate = run ? answer?.body : selectWorkflowRun(answer?.body?.workflow_runs, branch);
+      const useRecentRuns = !run && answer?.body && !candidate && !signal?.aborted;
+      if (useRecentRuns) {
+        // GitHub's filtered index can omit a new dispatch even when the recent runs list contains it.
+        answer = await get(`${runsPath}?per_page=30`);
+        const recent = answer?.body?.workflow_runs;
+        if (Array.isArray(recent)) {
+          candidate = recent.find(
+            (entry) =>
+              entry?.head_sha === commit &&
+              entry.event === event &&
+              (!branch || entry.head_branch === branch),
+          );
+        }
+      }
       if (answer?.aborted || signal?.aborted) {
         return {
           status: "aborted",
@@ -230,9 +246,9 @@ async function waitForWindowsCheck({
         return { status: "unfinished", url: run?.html_url ?? workflowUrl, reason: OUT_OF_REQUESTS };
       }
       if (answer.body) {
-        run = run ? answer.body : selectWorkflowRun(answer.body.workflow_runs, branch);
+        run = candidate ?? null;
         problem = null;
-      } else if (answer.status === 404 && !run) {
+      } else if (answer.status === 404 && !run && !useRecentRuns) {
         // GitHub answers 404 for a private repository to a request without a token.
         return {
           status: "unreadable",

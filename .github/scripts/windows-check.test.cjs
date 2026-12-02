@@ -64,8 +64,9 @@ function github({ runs = [], run = [], jobs = [], annotations = {}, commit = COM
     if (pathname === "/repos/example/app/actions/workflows/windows-check-fork.yml/runs") {
       const ofCommit =
         searchParams.get("head_sha") === commit && searchParams.get("event") === "push";
+      if (!ofCommit) return Response.json({ workflow_runs: [] });
       return answer(next(runs), (found) => ({
-        workflow_runs: found && ofCommit ? [{ id: 7, html_url: RUN_URL, ...found }] : [],
+        workflow_runs: found ? [{ id: 7, html_url: RUN_URL, ...found }] : [],
       }));
     }
     if (pathname === "/repos/example/app/actions/runs/7") {
@@ -232,6 +233,119 @@ test("an address out of requests asks again only after GitHub's reset, and not o
   });
   assert.deepEqual(slept.requests, [0]);
   assert.deepEqual(late, { status: "unfinished", url: WORKFLOW_URL, reason: OUT_OF_REQUESTS });
+});
+
+const DISPATCH_BRANCH = "landing-win-check/current";
+const DISPATCH_RUN = {
+  id: 7,
+  head_sha: COMMIT,
+  event: "workflow_dispatch",
+  head_branch: DISPATCH_BRANCH,
+  html_url: RUN_URL,
+  status: "completed",
+  conclusion: "success",
+};
+const FILTERED_DISPATCH = `?head_sha=${COMMIT}&event=workflow_dispatch&per_page=10`;
+const RECENT_RUNS = "?per_page=30";
+
+test("the recent workflow runs recover a dispatch missing from the filtered list", async () => {
+  for (const filtered of [[], [{ ...DISPATCH_RUN, head_branch: "landing-win-check/older" }]]) {
+    const fake = github({});
+    const queries = [];
+    const result = await waitForWindowsCheck({
+      ...fake,
+      event: DISPATCH_RUN.event,
+      branch: DISPATCH_BRANCH,
+      fetch: async (url) => {
+        const { search } = new URL(url);
+        queries.push(search);
+        return Response.json({ workflow_runs: search === RECENT_RUNS ? [DISPATCH_RUN] : filtered });
+      },
+    });
+    assert.deepEqual(result, { status: "passed", url: RUN_URL });
+    assert.deepEqual(queries, [FILTERED_DISPATCH, RECENT_RUNS]);
+  }
+});
+
+test("the recent workflow runs require the requested SHA, event and branch", async () => {
+  const fake = github({});
+  const queries = [];
+  const result = await waitForWindowsCheck({
+    ...fake,
+    event: DISPATCH_RUN.event,
+    branch: DISPATCH_BRANCH,
+    pollMs: 15 * MINUTE,
+    fetch: async (url) => {
+      const { search } = new URL(url);
+      queries.push(search);
+      return Response.json({
+        workflow_runs:
+          search === RECENT_RUNS
+            ? [
+                { ...DISPATCH_RUN, head_sha: "b".repeat(40) },
+                { ...DISPATCH_RUN, event: "push" },
+                { ...DISPATCH_RUN, head_branch: "landing-win-check/older" },
+              ]
+            : [],
+      });
+    },
+  });
+  assert.equal(result.status, "not-started");
+  assert.deepEqual(queries, [FILTERED_DISPATCH, RECENT_RUNS, FILTERED_DISPATCH, RECENT_RUNS]);
+});
+
+test("the recent workflow runs share the filtered request's backoff and deadline", async () => {
+  for (const [resetIn, status, expected] of [
+    [
+      2,
+      "passed",
+      [
+        [FILTERED_DISPATCH, 0],
+        [RECENT_RUNS, 2],
+      ],
+    ],
+    [500, "unfinished", [[FILTERED_DISPATCH, 0]]],
+  ]) {
+    const fake = github({});
+    const requests = [];
+    const result = await waitForWindowsCheck({
+      ...fake,
+      event: DISPATCH_RUN.event,
+      branch: DISPATCH_BRANCH,
+      fetch: async (url) => {
+        const { search } = new URL(url);
+        requests.push([search, fake.elapsed() / MINUTE]);
+        return search === RECENT_RUNS
+          ? Response.json({ workflow_runs: [DISPATCH_RUN] })
+          : rateLimited(resetIn * MINUTE, { workflow_runs: [] })(fake.now());
+      },
+    });
+    assert.equal(result.status, status);
+    assert.deepEqual(requests, expected);
+  }
+});
+
+test("an unsuccessful or aborted filtered request does not query recent workflow runs", async () => {
+  for (const [httpStatus, status] of [
+    [404, "unreadable"],
+    [200, "aborted"],
+  ]) {
+    const controller = new AbortController();
+    const queries = [];
+    const result = await waitForWindowsCheck({
+      ...github({}),
+      event: DISPATCH_RUN.event,
+      branch: DISPATCH_BRANCH,
+      signal: controller.signal,
+      fetch: async (url) => {
+        queries.push(new URL(url).search);
+        if (httpStatus === 200) controller.abort();
+        return Response.json({ workflow_runs: [] }, { status: httpStatus });
+      },
+    });
+    assert.equal(result.status, status);
+    assert.deepEqual(queries, [FILTERED_DISPATCH]);
+  }
 });
 
 test("a failed run's failures are read only after GitHub's reset, and again when GitHub refuses that request", async () => {
@@ -454,6 +568,7 @@ test("dispatchWindowsCheck posts workflow_dispatch inputs, waits for the matchin
       return new Response(null, { status: 204 });
     }
     if (pathname === "/repos/example/app/actions/workflows/windows-check-fork.yml/runs") {
+      if (searchParams.get("per_page") === "30") return Response.json({ workflow_runs: [] });
       assert.equal(searchParams.get("event"), "workflow_dispatch");
       assert.equal(searchParams.get("head_sha"), COMMIT);
       runPolls += 1;
