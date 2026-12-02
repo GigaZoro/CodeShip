@@ -15,6 +15,7 @@ import { leaderLeavingChild, processPipe } from "@t3tools/shared/testing/leftove
 import { windowsFrameworkCompiler, WindowsJobHost } from "@t3tools/shared/windowsJob";
 import { WINDOWS_JOB_START_TIMEOUT_SECONDS } from "@t3tools/shared/windowsJobSpawner";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -627,6 +628,80 @@ describe("WorkerProcessSpawner", () => {
 
           yield* leftover.ended;
         }).pipe(Effect.scoped, Effect.provide(layer)),
+    );
+  });
+
+  describe("layerCommands", () => {
+    class FirstConsumer extends Context.Service<
+      FirstConsumer,
+      { readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"] }
+    >()("t3/process/WorkerProcessSpawner.test/FirstConsumer") {}
+
+    class SecondConsumer extends Context.Service<
+      SecondConsumer,
+      { readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"] }
+    >()("t3/process/WorkerProcessSpawner.test/SecondConsumer") {}
+
+    const makeConsumerLayers = (
+      firstSpawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+      secondSpawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+    ) => {
+      const firstLayer = Layer.effect(
+        FirstConsumer,
+        Effect.map(ChildProcessSpawner.ChildProcessSpawner, (spawner) => ({ spawner })),
+      ).pipe(
+        Layer.provide(WorkerProcessSpawner.layerCommands),
+        Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, firstSpawner)),
+      );
+      const secondLayer = Layer.effect(
+        SecondConsumer,
+        Effect.map(ChildProcessSpawner.ChildProcessSpawner, (spawner) => ({ spawner })),
+      ).pipe(
+        Layer.provide(WorkerProcessSpawner.layerCommands),
+        Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, secondSpawner)),
+      );
+      return Layer.mergeAll(firstLayer, secondLayer).pipe(Layer.provide(FileSystem.layerNoop({})));
+    };
+
+    it.effect(
+      "reads each consumer's context spawner on non-Windows without memoizing the first",
+      () =>
+        Effect.gen(function* () {
+          const firstSpawner = ChildProcessSpawner.make(() => Effect.die("unused first"));
+          const secondSpawner = ChildProcessSpawner.make(() => Effect.die("unused second"));
+
+          const result = yield* Effect.gen(function* () {
+            const first = yield* FirstConsumer;
+            const second = yield* SecondConsumer;
+            return { first: first.spawner, second: second.spawner };
+          }).pipe(
+            Effect.provide(makeConsumerLayers(firstSpawner, secondSpawner)),
+            Effect.provideService(HostProcess.Platform, "darwin"),
+          );
+
+          assert.strictEqual(result.first, firstSpawner);
+          assert.strictEqual(result.second, secondSpawner);
+        }),
+    );
+
+    it.effect("shares the memoized worker spawner across consumers on Windows", () =>
+      Effect.gen(function* () {
+        const firstSpawner = ChildProcessSpawner.make(() => Effect.die("unused first"));
+        const secondSpawner = ChildProcessSpawner.make(() => Effect.die("unused second"));
+
+        const result = yield* Effect.gen(function* () {
+          const first = yield* FirstConsumer;
+          const second = yield* SecondConsumer;
+          return { first: first.spawner, second: second.spawner };
+        }).pipe(
+          Effect.provide(makeConsumerLayers(firstSpawner, secondSpawner)),
+          Effect.provideService(HostProcess.Platform, "win32"),
+        );
+
+        assert.notStrictEqual(result.first, firstSpawner);
+        assert.notStrictEqual(result.second, secondSpawner);
+        assert.strictEqual(result.first, result.second);
+      }),
     );
   });
 });

@@ -16,6 +16,7 @@ import type { MigrationError } from "effect/sql/Migrator";
 import type { SqlError } from "effect/sql/SqlError";
 
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import { layerHeldProcessGroups } from "@t3tools/shared/processGroup";
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
@@ -263,6 +264,12 @@ export function layerProviderReplay<Transcript extends ProviderReplayTranscript,
   return layerWithRegistry(scenario, layerRegistry, options);
 }
 
+// Hold detached process groups on POSIX so shared layers like ProcessRunner.layer are never memoized unheld.
+const layerReplayNodeServices = Layer.mergeAll(
+  layerHeldProcessGroups.pipe(Layer.provideMerge(NodeServices.layer)),
+  NodeCrypto.layer,
+);
+
 export function layerWithRegistry<Error>(
   scenario: Pick<OrchestratorV2ProviderReplayScenario, "name" | "runtimePolicyOverride">,
   registryLayer: Layer.Layer<
@@ -406,7 +413,7 @@ export function layerWithRegistry<Error>(
         ThreadCommandExecutor.layer,
         GitVcsDriver.layer.pipe(
           Layer.provide(layerServerConfig),
-          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          Layer.provide(layerReplayNodeServices),
         ),
       ),
     ),
@@ -414,14 +421,14 @@ export function layerWithRegistry<Error>(
   const layerVcsDriverRegistry = VcsDriverRegistry.layer.pipe(
     Layer.provide(VcsProcess.layer),
     Layer.provide(layerServerConfig),
-    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provide(layerReplayNodeServices),
   );
   const layerCheckpointStore =
     options.inMemoryCheckpoints === true
       ? makeMemoryCheckpointStoreLayer()
       : CheckpointStore.layer.pipe(
           Layer.provide(layerVcsDriverRegistry),
-          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          Layer.provide(layerReplayNodeServices),
         );
   const layerCheckpointServiceProvided = CheckpointService.layer.pipe(
     Layer.provide(
@@ -657,7 +664,7 @@ export function layerWithRegistry<Error>(
     ThreadCommandExecutor.layer,
   ).pipe(
     Layer.provide(ProviderTurnStartServiceTestkit.layer),
-    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provide(layerReplayNodeServices),
   );
 
   const layerRuntimeWithWorker =
@@ -677,7 +684,7 @@ export function layerWithRegistry<Error>(
                 ).pipe(
                   Layer.provide(layerRecoveryProvided),
                   Layer.provide(ProviderTurnStartServiceTestkit.layer),
-                  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+                  Layer.provide(layerReplayNodeServices),
                 )
               : Layer.empty;
           return Layer.effect(
