@@ -572,6 +572,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["hide fold running monitoring threads inbox sidebar shelf"],
   },
   {
+    id: "fleet-strip",
+    title: msg("Fleet status strip"),
+    to: "/settings/general",
+    searchTerms: ["fleet status strip active chats machines icons footer sidebar"],
+  },
+  {
     id: "nest-child-chats",
     title: msg("Nest child chats"),
     to: "/settings/general",

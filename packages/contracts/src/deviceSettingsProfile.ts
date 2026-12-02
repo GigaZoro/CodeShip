@@ -30,6 +30,7 @@ export const DEVICE_SETTINGS_PROFILE_KEYS = [
   "sidebarProjectGroupingMode",
   "sidebarThreadSortOrder",
   "sidebarWorkingShelfEnabled",
+  "sidebarFleetStripEnabled",
   "sidebarNestChildChats",
   "confirmQuit",
   "confirmThreadArchive",
