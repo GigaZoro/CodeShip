@@ -26,6 +26,7 @@ import * as IdleCompactionService from "./IdleCompactionService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
+import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import { idleCompactionWindow, type IdleCompactionRecords } from "./IdleCompaction.ts";
 
 const NOW_MS = Date.parse("2026-10-19T12:00:00.000Z");
@@ -148,15 +149,10 @@ function records(
 }
 
 describe("idleCompactionWindow", () => {
-  it("skips small contexts, unknown expiry, other providers, switched threads, compactions, and side chats", () => {
+  it("skips small contexts, unknown expiry, switched threads, compactions, and side chats", () => {
     const cache = { cacheExpiresInMs: 60 * MINUTE_MS };
     expect(idleCompactionWindow(records({ ...cache, usedTokens: 199_999 }), NOW_MS)).toBeNull();
     expect(idleCompactionWindow(records(), NOW_MS)).toBeNull();
-    const codex = records(cache);
-    codex.providerThreads = [
-      { ...codex.providerThreads[0]!, driver: ProviderDriverKind.make("codex") },
-    ];
-    expect(idleCompactionWindow(codex, NOW_MS)).toBeNull();
     const switched = records(cache);
     switched.thread = { ...switched.thread, providerInstanceId: ProviderInstanceId.make("codex") };
     expect(idleCompactionWindow(switched, NOW_MS)).toBeNull();
@@ -223,6 +219,14 @@ describe("idleCompactionWindow", () => {
   });
 });
 
+const idleCompactionRegistry = (idleCompactionBeforeCacheExpiry: boolean) =>
+  Layer.mock(ProviderAdapterRegistryV2)({
+    get: () =>
+      Effect.succeed({
+        getCapabilities: () => Effect.succeed({ context: { idleCompactionBeforeCacheExpiry } }),
+      } as never),
+  });
+
 describe("IdleCompactionService", () => {
   it.effect.each([
     { mode: "onReturn", reads: 0 },
@@ -235,6 +239,8 @@ describe("IdleCompactionService", () => {
     { mode: "beforeCacheExpires", driver: "codex", instance: "codex", reads: 0 },
     { mode: "beforeCacheExpires", driver: "codex", instance: "custom-codex", reads: 0 },
     { mode: "beforeCacheExpires", driver: "claudeAgent", instance: "custom-claude", reads: 1 },
+    // A provider of another driver kind that reports the capability behaves like Claude.
+    { mode: "beforeCacheExpires", driver: "twin", instance: "twin", twin: true, reads: 1 },
     { mode: "beforeCacheExpires", unconfigured: true, reads: 1 },
   ] as const)(
     "loads history only for eligible idle compaction: $mode/$override/$enabled/$projectDisabled/$instance/$unconfigured",
@@ -297,6 +303,7 @@ describe("IdleCompactionService", () => {
           },
         });
         const dependencies = Layer.mergeAll(
+          idleCompactionRegistry(!("driver" in test && test.driver === "codex")),
           Layer.mock(Orchestrator.OrchestratorV2)({
             streamDomainEvents: Stream.make({
               id: EventId.make("idle-completed"),
@@ -410,6 +417,7 @@ describe("IdleCompactionService", () => {
       const dispatched: Array<string> = [];
       const streamDone = yield* Deferred.make<void>();
       const dependencies = Layer.mergeAll(
+        idleCompactionRegistry(true),
         Layer.mock(Orchestrator.OrchestratorV2)({
           // A delegated completion on the earlier run lands after the later run completed.
           streamDomainEvents: Stream.make(completed(laterRun), completed(earlierRun)).pipe(

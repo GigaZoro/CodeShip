@@ -72,6 +72,7 @@ import {
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2TurnItem,
   parseGoalCommand,
+  supportsNativeGoals,
   repositoryRewindCheckpoint,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -2297,18 +2298,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           maxRuntimeMode: managedPolicy.limits.maxRuntimeMode,
         };
 
-  /** The driver when this provider runs `/goal` natively, else undefined. */
-  const goalDriverFor = Effect.fn("Orchestrator.goalDriverFor")(function* (
+  /** The provider's capabilities when it runs `/goal` natively, else undefined. */
+  const goalCapabilitiesFor = Effect.fn("Orchestrator.goalCapabilitiesFor")(function* (
     command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
     providerInstanceId: ProviderInstanceId,
   ) {
     const adapter = yield* providerAdapters.get(providerInstanceId).pipe(mapDispatchError(command));
-    const { driver } = adapter;
-    if (driver === "opencode" || driver === "antigravity") {
-      const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
-      return capabilities.turns.supportsNativeGoals === true ? driver : undefined;
-    }
-    return driver === "codex" || driver === "claudeAgent" ? driver : undefined;
+    const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
+    return supportsNativeGoals(capabilities.turns) ? capabilities : undefined;
   });
 
   /** Unsupported goal controls can become new objectives in native providers. */
@@ -2320,24 +2317,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       const goalCommand = parseGoalCommand(message);
       if (goalCommand === null || goalCommand.type === "set") return;
-      const driver = yield* goalDriverFor(command, providerInstanceId);
-      if (driver === "antigravity") {
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause:
-            "Antigravity accepts /goal followed by an objective. Interrupt the running turn, then ask Antigravity to stop the current goal.",
-        });
-      }
-      if (goalCommand.type !== "pause" && goalCommand.type !== "resume") return;
-      if (driver !== "claudeAgent") return;
+      const capabilities = yield* goalCapabilitiesFor(command, providerInstanceId);
+      const rejection = capabilities?.turns.goalControlErrors?.[goalCommand.type];
+      if (rejection === undefined) return;
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
-        cause: "Claude goals cannot be paused or resumed. Send /goal clear to remove the goal.",
+        cause: rejection,
       });
     },
   );
+
+  const canStopNativeTasks = (providerInstanceId: ProviderInstanceId) =>
+    providerAdapters.get(providerInstanceId).pipe(
+      Effect.flatMap((adapter) => adapter.getCapabilities()),
+      Effect.map((capabilities) => capabilities.subagents.canStopNativeTasks === true),
+      Effect.orElseSucceed(() => false),
+    );
 
   const mapDispatchError =
     (command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">) =>
@@ -9391,7 +9387,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const parsedGoalCommand = parseGoalCommand(command);
     const goalCommand =
       parsedGoalCommand === null ||
-      (yield* goalDriverFor(command, modelSelection.instanceId)) === undefined
+      (yield* goalCapabilitiesFor(command, modelSelection.instanceId)) === undefined
         ? null
         : parsedGoalCommand;
     // A goal command keeps the run it was sent at; the goal handling below queues it.
@@ -14707,7 +14703,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const parsedGoalCommand = parseGoalCommand(queuedMessage);
     const goalCommand =
       parsedGoalCommand === null ||
-      (yield* goalDriverFor(command, modelSelection.instanceId)) === undefined
+      (yield* goalCapabilitiesFor(command, modelSelection.instanceId)) === undefined
         ? null
         : parsedGoalCommand;
     const target = projection.runs.find((run) => run.id === command.targetRunId);
@@ -17081,7 +17077,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       subagent === undefined ||
       subagent.runId !== command.runId ||
       subagent.origin !== "provider_native" ||
-      subagent.driver !== "claudeAgent" ||
+      !(yield* canStopNativeTasks(subagent.providerInstanceId)) ||
       subagent.nativeTaskRef?.strength !== "strong" ||
       subagent.nativeTaskRef.nativeId === null
     ) {

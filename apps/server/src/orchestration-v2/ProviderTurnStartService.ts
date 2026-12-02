@@ -23,6 +23,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   parseGoalCommand,
+  supportsNativeGoals,
   withMessageSenderNote,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -3240,10 +3241,7 @@ export const layer: Layer.Layer<
           }),
         );
         const slashCommand = isSlashCommandMessage(providerMessage);
-        const goalDriver =
-          session.driver === "codex" ||
-          session.driver === "claudeAgent" ||
-          session.providerSession.capabilities.turns.supportsNativeGoals === true;
+        const goalDriver = supportsNativeGoals(session.providerSession.capabilities.turns);
         const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
         // Part of the user text, so every way a turn starts carries it, after the user's own words.
         const userText =
@@ -3896,7 +3894,8 @@ export const layer: Layer.Layer<
               handoff.delivery?.status === "pending",
           );
           const rejectedHistory = yield* Effect.gen(function* () {
-            if (session.driver !== "codex") return false;
+            if (session.providerSession.capabilities.context.recoversRejectedHistory !== true)
+              return false;
             const acceptedAttemptIds = new Set(
               projection.providerTurns
                 .filter(isDeliveredProviderTurn)

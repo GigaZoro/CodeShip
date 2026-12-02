@@ -837,6 +837,11 @@ export const ClaudeProviderCapabilitiesV2 = {
     emitsTurnCompleted: true,
     supportsInterrupt: true,
     supportsNativeResume: true,
+    nativeGoals: "noPauseResume",
+    goalControlErrors: {
+      pause: "Claude goals cannot be paused or resumed. Send /goal clear to remove the goal.",
+      resume: "Claude goals cannot be paused or resumed. Send /goal clear to remove the goal.",
+    },
     supportsActiveSteering: true,
     activeSteeringInterruptsTools: false,
     supportsSteeringByInterruptRestart: false,
@@ -882,6 +887,7 @@ export const ClaudeProviderCapabilitiesV2 = {
     canWaitForSubagents: false,
     canCloseSubagents: false,
     canForkSubagentThread: false,
+    canStopNativeTasks: true,
   },
   context: {
     acceptsSystemContext: true,
@@ -892,6 +898,7 @@ export const ClaudeProviderCapabilitiesV2 = {
     supportsDeltaHandoff: true,
     supportsFullThreadHandoff: true,
     maxRecommendedHandoffChars: null,
+    idleCompactionBeforeCacheExpiry: true,
   },
   checkpointing: {
     appCanCheckpointFilesystem: true,

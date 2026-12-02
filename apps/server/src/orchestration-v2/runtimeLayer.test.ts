@@ -140,6 +140,8 @@ import {
 } from "./RestartBackgroundNote.ts";
 import { CONTINUE_PROMPT, continueRestartedRun } from "./RestartContinuation.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
+import { AntigravityProviderCapabilitiesV2 } from "./Adapters/AntigravityAdapterV2.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ScratchThreadPromotion from "../project/ScratchThreadPromotion.ts";
@@ -259,6 +261,15 @@ const claudeProviderInstance = {
     ...orchestrationAdapter,
     instanceId: claudeInstanceId,
     driver: claudeDriver,
+    getCapabilities: () =>
+      Effect.succeed({
+        ...CodexProviderCapabilitiesV2,
+        turns: {
+          ...CodexProviderCapabilitiesV2.turns,
+          nativeGoals: ClaudeProviderCapabilitiesV2.turns.nativeGoals,
+          goalControlErrors: ClaudeProviderCapabilitiesV2.turns.goalControlErrors,
+        },
+      }),
   },
 } satisfies ProviderInstance;
 
@@ -277,7 +288,12 @@ const antigravityProviderInstance = {
     getCapabilities: () =>
       Effect.succeed({
         ...CodexProviderCapabilitiesV2,
-        turns: { ...CodexProviderCapabilitiesV2.turns, supportsNativeGoals: true },
+        turns: {
+          ...CodexProviderCapabilitiesV2.turns,
+          nativeGoals: "none",
+          supportsNativeGoals: true,
+          goalControlErrors: AntigravityProviderCapabilitiesV2.turns.goalControlErrors,
+        },
       }),
   },
 } satisfies ProviderInstance;

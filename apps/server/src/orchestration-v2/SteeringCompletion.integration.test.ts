@@ -614,7 +614,9 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
       supportsActiveSteering: canSteer,
       supportsSteeringByInterruptRestart: canRestart,
       activeSteeringAcceptsAttachments: steeringAcceptsAttachments,
-      ...(nativeGoals === undefined ? {} : { supportsNativeGoals: nativeGoals }),
+      ...(nativeGoals === undefined
+        ? {}
+        : { supportsNativeGoals: nativeGoals, nativeGoals: "none" as const }),
     },
   };
   const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {

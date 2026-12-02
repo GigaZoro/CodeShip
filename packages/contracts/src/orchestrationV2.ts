@@ -368,6 +368,17 @@ export type OrchestrationV2ThreadCapabilities = typeof OrchestrationV2ThreadCapa
 
 export const OrchestrationV2TurnCapabilities = Schema.Struct({
   supportsNativeGoals: Schema.optional(Schema.Boolean),
+  /** Native `/goal` support that does not depend on a probe; absent means none. */
+  nativeGoals: Schema.optional(Schema.Literals(["none", "full", "noPauseResume"])),
+  /** Copy for a `/goal` control the provider cannot run, keyed by the control; the adapter owns the wording. */
+  goalControlErrors: Schema.optional(
+    Schema.Struct({
+      show: Schema.optional(Schema.String),
+      clear: Schema.optional(Schema.String),
+      pause: Schema.optional(Schema.String),
+      resume: Schema.optional(Schema.String),
+    }),
+  ),
   exposesNativeTurnId: Schema.Boolean,
   emitsTurnStarted: Schema.Boolean,
   emitsTurnCompleted: Schema.Boolean,
@@ -435,6 +446,8 @@ export const OrchestrationV2SubagentCapabilities = Schema.Struct({
   canWaitForSubagents: Schema.Boolean,
   canCloseSubagents: Schema.Boolean,
   canForkSubagentThread: Schema.Boolean,
+  /** The app can stop a native task by its native id. Not `canCloseSubagents`, which Claude leaves false. */
+  canStopNativeTasks: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2SubagentCapabilities = typeof OrchestrationV2SubagentCapabilities.Type;
 
@@ -447,6 +460,10 @@ export const OrchestrationV2ContextCapabilities = Schema.Struct({
   supportsDeltaHandoff: Schema.Boolean,
   supportsFullThreadHandoff: Schema.Boolean,
   maxRecommendedHandoffChars: Schema.NullOr(PositiveInt),
+  /** The session can compact on its own before its prompt cache expires. */
+  idleCompactionBeforeCacheExpiry: Schema.optional(Schema.Boolean),
+  /** A turn rejected for its persisted history is retried on a fresh native session. */
+  recoversRejectedHistory: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2ContextCapabilities = typeof OrchestrationV2ContextCapabilities.Type;
 
@@ -780,6 +797,14 @@ export type OrchestrationV2GoalCommand =
   | { readonly type: "pause" }
   | { readonly type: "resume" }
   | { readonly type: "set"; readonly objective: string };
+
+/** Whether the provider runs `/goal` itself, by a fixed capability or a per-session probe. */
+export function supportsNativeGoals(turns: OrchestrationV2TurnCapabilities): boolean {
+  return (
+    turns.supportsNativeGoals === true ||
+    (turns.nativeGoals !== undefined && turns.nativeGoals !== "none")
+  );
+}
 
 /** Reads a `/goal` control message. Messages with attachments are ordinary prompts. */
 export function parseGoalCommand(message: {

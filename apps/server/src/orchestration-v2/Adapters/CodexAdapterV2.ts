@@ -406,6 +406,7 @@ export const CodexProviderCapabilitiesV2 = {
     emitsTurnCompleted: true,
     supportsInterrupt: true,
     supportsNativeResume: true,
+    nativeGoals: "full",
     supportsActiveSteering: true,
     activeSteeringDuringCompaction: true,
     supportsSteeringByInterruptRestart: true,
@@ -460,6 +461,7 @@ export const CodexProviderCapabilitiesV2 = {
     supportsDeltaHandoff: true,
     supportsFullThreadHandoff: true,
     maxRecommendedHandoffChars: null,
+    recoversRejectedHistory: true,
   },
   checkpointing: {
     appCanCheckpointFilesystem: true,

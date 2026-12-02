@@ -2618,7 +2618,7 @@ const make = Effect.gen(function* () {
       ) {
         return yield* new OrchestrationV2StopWorkflowError({ ...input, reason: "not-running" });
       }
-      if (task.origin !== "provider_native" || task.driver !== "claudeAgent") {
+      if (task.origin !== "provider_native") {
         return yield* new OrchestrationV2StopWorkflowError({ ...input, reason: "unsupported" });
       }
       const providerThreadId =
@@ -2646,7 +2646,10 @@ const make = Effect.gen(function* () {
       if (Option.isNone(runtime)) {
         return yield* new OrchestrationV2StopWorkflowError({ ...input, reason: "unavailable" });
       }
-      if (runtime.value.stopTask === undefined) {
+      if (
+        runtime.value.stopTask === undefined ||
+        runtime.value.providerSession.capabilities.subagents.canStopNativeTasks !== true
+      ) {
         return yield* new OrchestrationV2StopWorkflowError({ ...input, reason: "unsupported" });
       }
       // Bounded so a provider that never answers cannot hold the thread lock.

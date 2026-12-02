@@ -186,7 +186,10 @@ function mergeAcpUsage(
   };
 }
 
-const AntigravityProviderCapabilitiesV2 = {
+const ANTIGRAVITY_GOAL_CONTROL_ERROR =
+  "Antigravity accepts /goal followed by an objective. Interrupt the running turn, then ask Antigravity to stop the current goal.";
+
+export const AntigravityProviderCapabilitiesV2 = {
   ...AcpProviderCapabilitiesV2,
   sessions: {
     ...AcpProviderCapabilitiesV2.sessions,
@@ -196,6 +199,16 @@ const AntigravityProviderCapabilitiesV2 = {
   tools: {
     ...AcpProviderCapabilitiesV2.tools,
     supportsMcpTools: true,
+  },
+  turns: {
+    ...AcpProviderCapabilitiesV2.turns,
+    // Goals are probed per session (`supportsNativeGoals`); once on, only setting one is native.
+    goalControlErrors: {
+      show: ANTIGRAVITY_GOAL_CONTROL_ERROR,
+      clear: ANTIGRAVITY_GOAL_CONTROL_ERROR,
+      pause: ANTIGRAVITY_GOAL_CONTROL_ERROR,
+      resume: ANTIGRAVITY_GOAL_CONTROL_ERROR,
+    },
   },
   subagents: {
     ...AcpProviderCapabilitiesV2.subagents,

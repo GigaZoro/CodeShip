@@ -1382,7 +1382,9 @@ function makeLocalCommandHarness(input: {
         ...CodexProviderCapabilitiesV2.turns,
         exposesNativeTurnId:
           input.exposesNativeTurnId ?? CodexProviderCapabilitiesV2.turns.exposesNativeTurnId,
-        ...(input.nativeGoals === undefined ? {} : { supportsNativeGoals: input.nativeGoals }),
+        ...(input.nativeGoals === undefined
+          ? {}
+          : { supportsNativeGoals: input.nativeGoals, nativeGoals: "none" as const }),
       },
     },
     createdAt: now,
@@ -1458,7 +1460,11 @@ function makeLocalCommandHarness(input: {
           : resumesNativeThread
             ? Effect.succeed(resumeFallbackSession as never)
             : "ensureThreadFailure" in input
-              ? Effect.succeed({ driver: providerThread.driver, ensureThread } as never)
+              ? Effect.succeed({
+                  driver: providerThread.driver,
+                  providerSession,
+                  ensureThread,
+                } as never)
               : "openFailure" in input
                 ? Effect.sync(() => {
                     if (input.interruptRunBeforeOpenFailure === true) interruptRun();
