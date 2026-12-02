@@ -584,6 +584,59 @@ describe("bundled default font pairing", () => {
     assertFallsBackToSystemFont();
   });
 
+  it("falls through to system fonts when only a bold-weight webfont face is registered", async () => {
+    using stack = new DisposableStack();
+    const boldOnlyInter = registerTemporaryFontFace(
+      stack,
+      new FontFace("Inter Variable", `url("${interLatinWoff2Url}") format("woff2-variations")`, {
+        style: "normal",
+        weight: "bold",
+        unicodeRange: LATIN_SUBSET_UNICODE_RANGE,
+      }),
+    );
+
+    await boldOnlyInter.load();
+    await document.fonts.ready;
+    expect(boldOnlyInter.status).toBe("loaded");
+    expect(boldOnlyInter.weight).toBe("bold");
+
+    const sansLabel = resolveDefaultFamilyLabel(DEFAULT_SANS_FONT_STACK);
+    expect(sansLabel).not.toBeNull();
+    expect(sansLabel).not.toBe("Inter Variable");
+    expect(sansLabel).not.toBe("Inter Variable Fallback");
+  });
+
+  it("resolves the webfont family when an errored Latin face is accompanied by an unloaded normal-weight Latin face", async () => {
+    using stack = new DisposableStack();
+    const brokenInterLatin = registerTemporaryFontFace(
+      stack,
+      new FontFace("Inter Variable", "url(data:font/woff2;base64,AA==)", {
+        style: "normal",
+        weight: "100 900",
+        unicodeRange: LATIN_SUBSET_UNICODE_RANGE,
+      }),
+    );
+    const unloadedInterLatin = registerTemporaryFontFace(
+      stack,
+      new FontFace("Inter Variable", `url("${interLatinWoff2Url}") format("woff2-variations")`, {
+        style: "normal",
+        weight: "100 900",
+        unicodeRange: LATIN_SUBSET_UNICODE_RANGE,
+      }),
+    );
+
+    await Promise.allSettled([brokenInterLatin.load()]);
+    expect(brokenInterLatin.status).toBe("error");
+    expect(unloadedInterLatin.status).toBe("unloaded");
+
+    expect(resolveDefaultFamilyLabel(DEFAULT_SANS_FONT_STACK)).toBe("Inter Variable");
+
+    await unloadedInterLatin.load();
+    await document.fonts.ready;
+    expect(unloadedInterLatin.status).toBe("loaded");
+    expect(resolveDefaultFamilyLabel(DEFAULT_SANS_FONT_STACK)).toBe("Inter Variable");
+  });
+
   it("widens the numbered-list gutter only when the interface font's marker would clip", () => {
     const root = document.documentElement;
     const style = root.getAttribute("style");

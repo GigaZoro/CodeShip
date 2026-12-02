@@ -74,7 +74,7 @@ function isDefaultStyleAndWeightFace(face: Pick<FontFace, "style" | "weight">): 
   ) {
     return bounds[0] <= 400 && 400 <= bounds[1];
   }
-  return true;
+  return false;
 }
 
 /**
@@ -98,23 +98,28 @@ function checkWebfontFamilyUsable(
   const candidateFaces = matchingFaces.filter(isDefaultStyleAndWeightFace);
   if (candidateFaces.length === 0) return false;
 
-  let allCodePointsLoaded = true;
+  let allCoveringFacesLoaded = true;
   for (const char of sampleText) {
     const codePoint = char.codePointAt(0);
     if (codePoint === undefined) continue;
     const coveringFaces = candidateFaces.filter((face) =>
       unicodeRangeCoversCodePoint(face.unicodeRange ?? "", codePoint),
     );
-    if (coveringFaces.length === 0) return false;
-    if (coveringFaces.some((face) => face.status === "loaded")) continue;
-    allCodePointsLoaded = false;
-    if (coveringFaces.some((face) => face.status === "error")) return false;
-    if (!coveringFaces.some((face) => face.status === "unloaded" || face.status === "loading")) {
-      return false;
+    if (coveringFaces.some((face) => face.status !== "loaded")) {
+      allCoveringFacesLoaded = false;
     }
+    const usableCoveringFaces = coveringFaces.filter((face) => face.status !== "error");
+    if (usableCoveringFaces.some((face) => face.status === "loaded")) continue;
+    if (
+      usableCoveringFaces.some((face) => face.status === "unloaded" || face.status === "loading")
+    ) {
+      continue;
+    }
+    return false;
   }
 
-  if (allCodePointsLoaded && typeof document.fonts.check === "function") {
+  // FontFaceSet.check() returns false when any matching face is non-loaded, including errored peers.
+  if (allCoveringFacesLoaded && typeof document.fonts.check === "function") {
     const quoted = `"${family.replaceAll('"', "")}"`;
     if (!document.fonts.check(`16px ${quoted}`, sampleText)) {
       return false;
