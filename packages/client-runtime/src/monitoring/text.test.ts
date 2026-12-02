@@ -6,7 +6,7 @@ import {
 import * as Cause from "effect/Cause";
 import { describe, expect, it } from "@effect/vitest";
 
-import { monitoringFixChatFailureMessage } from "./text.ts";
+import { FINDING_DETAIL_LABELED, monitoringFixChatFailureMessage } from "./text.ts";
 
 describe("monitoringFixChatFailureMessage", () => {
   it.each([
@@ -39,5 +39,11 @@ describe("monitoringFixChatFailureMessage", () => {
     ],
   ])("words %s", (_, error, message) => {
     expect(monitoringFixChatFailureMessage(Cause.fail(error))).toBe(message);
+  });
+});
+
+describe("FINDING_DETAIL_LABELED", () => {
+  it("shows the longest helper detail on delegate_wait findings", () => {
+    expect(FINDING_DETAIL_LABELED.has("delegate_wait")).toBe(true);
   });
 });

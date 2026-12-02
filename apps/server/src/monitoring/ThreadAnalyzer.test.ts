@@ -345,6 +345,13 @@ describe("analyzeThread", () => {
           commandAgent("c2", 20, 2, "failed"),
           commandAgent("c3", 25, 2, "failed"),
           commandAgent("c4", 30, 2),
+          subagent({
+            id: "d1",
+            title: "Review the diff",
+            startedAt: at(40),
+            completedAt: at(41),
+            updatedAt: at(41),
+          }),
         ],
       }),
     );
@@ -376,10 +383,34 @@ describe("analyzeThread", () => {
         { code: "failing_commands", count: 3, wastedMs: ms(16) },
       ]),
     );
+    // The finding names the longest-running helper, not the latest one.
+    expect(summary.findings.find((finding) => finding.code === "delegate_wait")?.detail).toBe(
+      "vp test run a.test.ts",
+    );
     expect(summary.time.commandMs).toBe(0);
     expect(Object.values(summary.time).reduce((sum, value) => sum + value, 0)).toBe(
       summary.lifetimeMs,
     );
+
+    const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    const redactedDetail = analyzeThread(
+      input({
+        runs: [run(1, 0, 0, 1), run(2, 15, 15, 16)],
+        messages: [message(1)],
+        subagents: [
+          subagent({
+            id: "secret-helper",
+            title: null,
+            prompt: `${"a".repeat(181)} ${secret} tail`,
+            startedAt: at(1),
+            completedAt: at(14),
+            updatedAt: at(14),
+          }),
+        ],
+      }),
+    ).summary.findings.find((finding) => finding.code === "delegate_wait")?.detail;
+    expect(redactedDetail).toContain("[redacted] tail");
+    expect(redactedDetail).not.toContain("ghp_");
   });
 
   it("wastes the time of every execution after the first and groups by the full command", () => {

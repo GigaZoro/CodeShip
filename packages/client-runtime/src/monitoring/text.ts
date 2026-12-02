@@ -115,6 +115,7 @@ export const FINDING_DETAIL_LABELED: ReadonlySet<MonitoringFindingCode> = new Se
   "run_failures",
   "slow_command",
   "repeated_command",
+  "delegate_wait",
 ]);
 
 const FINDING_DETAIL_INLINE: ReadonlySet<MonitoringFindingCode> = new Set([
