@@ -490,12 +490,14 @@
         min-height: 100%;
         align-items: center;
         justify-content: center;
-        background: inherit;
-        color: inherit;
+        background: #ffffff;
+        color: #262626;
       }
 
       html.dark #boot-shell {
         --boot-mark-accent: #818cf8;
+        background: #000000;
+        color: #f5f5f5;
       }
 
       html[data-theme-selected="true"] #boot-shell {
@@ -538,6 +540,11 @@
       }
 
       @media (forced-colors: active) {
+        #boot-shell {
+          background: Canvas;
+          color: CanvasText;
+        }
+
         #boot-shell-logo {
           display: none;
         }
@@ -799,7 +806,7 @@
   <body>
     <div id="root">
       <div id="boot-shell">
-        <div id="boot-shell-card" aria-label="T3.CodeShip splash screen">
+        <div id="boot-shell-card">
           <svg
             id="boot-shell-logo"
             viewBox="0 0 80 64"
@@ -819,7 +826,7 @@
               />
             </g>
           </svg>
-          <p id="boot-shell-copy">Starting T3.CodeShip</p>
+          <p id="boot-shell-copy">T3.CodeShip</p>
           <p id="boot-shell-progress" role="status" aria-live="polite"></p>
         </div>
       </div>

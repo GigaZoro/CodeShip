@@ -2,16 +2,14 @@ import { useAtomValue } from "@effect/atom-react";
 
 import { t } from "~/i18n";
 import { isElectron } from "../env";
-import { environmentThreadShells } from "../state/threads";
-import { isAllAgentsClear } from "./allClear";
+import { allAgentsClearAtom } from "./allClear";
 import { BrandedEmptyIllustration, BrandedEmptyScreen } from "./BrandedEmptyIllustration";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
 
 export function NoActiveThreadState() {
-  const threads = useAtomValue(environmentThreadShells.quietThreadShellsAtom);
-  const allClear = isAllAgentsClear(threads);
+  const allClear = useAtomValue(allAgentsClearAtom);
 
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
