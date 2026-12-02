@@ -146,7 +146,7 @@ entry.
 
 The server tunes the per-repository implementation cap from yesterday's `waitForTurn` p50 of each repository's clone and of its linked machines, which publish theirs in `orchestrator_capabilities`, together with the day's fewest free check slots; it keeps the result in `repo-cap-tuning.json` in its state directory. Each machine first adopts the newest decision a linked machine published (the lower cap for the same day), so machines that skipped days do not drift apart.
 
-The tuner makes one decision per completed UTC day and keeps the automatic cap between 3 and 8. A fleet median wait under 2 minutes and at least 4 free check slots all day raises the cap by two. With a wait under 10 minutes and at least 2 slots free all day, it raises the cap by one when the two-slot criteria are unmet. A median wait over 60 minutes lowers the cap by two, and a wait over 30 minutes through 60 minutes lowers it by one.
+The tuner makes one decision per completed UTC day and keeps the automatic cap between 3 and 8. An estimated fleet median wait (the landing-count-weighted median of each machine's p50) under 2 minutes, with at least 4 free check slots at every sample that day, raises the cap by two. A wait under 10 minutes with at least 2 free slots at every sample raises it by one when the two-slot criteria are unmet. An estimated median wait over 60 minutes lowers the cap by two, and a wait over 30 minutes through 60 minutes lowers it by one.
 
 ## Every push to `main` releases
 
