@@ -151,7 +151,11 @@ it("serializes competing maintenance processes after reclaiming a stale lock", a
     maintenanceFs.unlinkSync(marker);
   });
 })().catch(error => { console.error(error); process.exitCode = 1; });`;
-    await Promise.all(Array.from({ length: 6 }, () => exec(process.execPath, ["-e", script])));
+    // Every child must end before cleanup removes the folder they lock, or cleanup's error hides theirs.
+    const results = await Promise.allSettled(
+      Array.from({ length: 6 }, () => exec(process.execPath, ["-e", script])),
+    );
+    expect(results.filter((result) => result.status === "rejected")).toEqual([]);
     await expect(NodeFSP.stat(lock)).rejects.toThrow();
     expect(await NodeFSP.readdir(root)).toEqual([]);
   } finally {

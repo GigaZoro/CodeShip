@@ -36,7 +36,8 @@ async function withToolMaintenance(root, operation) {
       catch (error) {
         if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
         let files = [];
-        try { files = maintenanceFs.readdirSync(lock); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+        // Windows refuses to list a lock another process is removing or renaming; this loop retries.
+        try { files = maintenanceFs.readdirSync(lock); } catch (error) { if (!['ENOENT', 'EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error; }
         if (files.length === 1) {
           const previousFile = maintenancePath.join(lock, files[0]);
           let previous;
