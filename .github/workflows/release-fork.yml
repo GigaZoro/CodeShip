@@ -163,6 +163,15 @@ jobs:
       - name: Build JS bundle
         run: vp run build:desktop
 
+      # Upload only the expected hidden file, without opting all build outputs into hidden uploads.
+      - name: Stage web asset manifest
+        shell: bash
+        run: |
+          manifest=apps/server/dist/client/.vite/manifest.json
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+          fi
+
       # release-fork-macos.yml packages this bundle too, once GitHub has a macOS
       # runner for it, which can take hours.
       - name: Upload JS bundle

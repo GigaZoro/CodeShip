@@ -297,6 +297,21 @@ describe("fork release", () => {
     }
   });
 
+  it("stages the hidden web asset manifest before uploading the JS bundle", () => {
+    const bundleSteps = readWorkflow("release-fork.yml").jobs.bundle?.steps ?? [];
+    const buildIndex = bundleSteps.findIndex((step) => step.run?.includes("vp run build:desktop"));
+    const stageIndex = bundleSteps.findIndex(
+      (step) =>
+        step.run?.includes("apps/server/dist/client/.vite/manifest.json") &&
+        step.run?.includes("apps/server/dist/client/vite-manifest.release.json"),
+    );
+    const uploadIndex = bundleSteps.findIndex((step) => step.with?.name === "js-bundle");
+
+    expect(buildIndex).toBeGreaterThanOrEqual(0);
+    expect(stageIndex).toBeGreaterThan(buildIndex);
+    expect(uploadIndex).toBeGreaterThan(stageIndex);
+  });
+
   it("reads only plain public T3 Connect values", () => {
     expect(publicConfig("T3CODE_RELAY_URL=wss://relay.example.com/ws\n")).toContain(
       "relay_url=wss://relay.example.com/ws",
