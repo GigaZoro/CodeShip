@@ -4,6 +4,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
   invalidateLatestProviderVersion,
@@ -42,14 +43,18 @@ const snapshot: ServerProvider = {
 
 const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
   install: "native" | "xdgNative" | "npm" | "wrapper" = "native",
-  platform: NodeJS.Platform = "linux",
+  // A POSIX platform cannot find a Windows path: `C:\\...` splits on `:` and has no `/`.
+  platform: NodeJS.Platform = isWindowsHost ? "win32" : "linux",
   programFiles?: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const directory = yield* fs.makeTempDirectoryScoped();
-  const binaryPath =
-    install === "npm"
+  // Windows npm globals are a claude.cmd shim beside node_modules, with no lib/ level.
+  const windowsNpm = install === "npm" && isWindowsHost;
+  const binaryPath = windowsNpm
+    ? path.join(directory, "bin/claude.cmd")
+    : install === "npm"
       ? path.join(directory, "lib/node_modules/@anthropic-ai/claude-code/cli.js")
       : path.join(directory, ".local/bin", platform === "win32" ? "claude.exe" : "claude");
   // Unix native installs link the launcher to a versioned binary; Windows places a real .exe.
@@ -62,6 +67,11 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
   yield* fs.makeDirectory(path.dirname(realBinaryPath), { recursive: true });
   yield* fs.writeFileString(realBinaryPath, "#!/bin/sh\n");
   yield* fs.chmod(realBinaryPath, 0o755);
+  if (windowsNpm) {
+    const manifestDirectory = path.join(directory, "bin/node_modules/@anthropic-ai/claude-code");
+    yield* fs.makeDirectory(manifestDirectory, { recursive: true });
+    yield* fs.writeFileString(path.join(manifestDirectory, "package.json"), "{}\n");
+  }
   if (realBinaryPath !== binaryPath) {
     yield* fs.makeDirectory(path.dirname(binaryPath), { recursive: true });
     yield* fs.symlink(realBinaryPath, binaryPath);
@@ -76,7 +86,7 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
       : platform === "darwin"
         ? "/Library/Application Support/ClaudeCode"
         : "/etc/claude-code";
-  const npmPath = path.join(directory, "bin/npm");
+  const npmPath = path.join(directory, isWindowsHost ? "bin/npm.cmd" : "bin/npm");
   if (install === "npm") {
     yield* fs.makeDirectory(path.dirname(npmPath), { recursive: true });
     yield* fs.writeFileString(npmPath, "#!/bin/sh\n");
@@ -120,10 +130,29 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
       Effect.provideService(
         ChildProcessSpawner.ChildProcessSpawner,
         ChildProcessSpawner.make((command) => {
-          if (!ChildProcess.isStandardCommand(command) || command.command !== npmPath) {
+          if (!ChildProcess.isStandardCommand(command)) {
             return Effect.die("version checks may only ask npm");
           }
-          npmProbes.push(command.args.map(String));
+          // Windows runs npm.cmd through a shell: one line of quoted words whose cmd.exe
+          // metacharacters carry a `^`. The resolver may spell the shim's extension in another case.
+          const shellWords = Array.from(
+            command.command.replaceAll(/\^(.)/g, "$1").matchAll(/"((?:\\.|[^"\\])*)"/g),
+            (match) =>
+              match[1]!
+                // Inverse of escapeWindowsShellArg: it doubles backslashes before the closing quote
+                // and before each literal quote.
+                .replace(/(\\+)$/, (run) => run.slice(run.length / 2))
+                .replaceAll(/(\\+)"/g, (_, run: string) => `${run.slice((run.length + 1) / 2)}"`),
+          );
+          const shellNpm =
+            isWindowsHost &&
+            Boolean(command.options.shell) &&
+            command.args.length === 0 &&
+            shellWords[0]?.toLowerCase() === npmPath.toLowerCase();
+          if (isWindowsHost ? !shellNpm : command.command !== npmPath) {
+            return Effect.die("version checks may only ask npm");
+          }
+          npmProbes.push(shellNpm ? shellWords.slice(1) : command.args.map(String));
           return Effect.succeed(
             ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(1),
@@ -155,7 +184,10 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
 });
 
 it.layer(NodeServices.layer)("ClaudeMaintenance", (it) => {
-  it.effect.each([
+  // Reports as skipped, not passed, on a Windows host.
+  const posixOnly = it.effect.skipIf(isWindowsHost);
+
+  const advertisedVersionRows = [
     {
       name: "default native channel",
       settings: undefined,
@@ -236,7 +268,9 @@ it.layer(NodeServices.layer)("ClaudeMaintenance", (it) => {
       advisory: "behind_latest",
       npm: true,
     },
-  ])("advertises the installable version for $name", (row) =>
+  ] as const;
+
+  const advertisesVersion = (row: (typeof advertisedVersionRows)[number]) =>
     Effect.gen(function* () {
       const f = yield* fixture(row.npm ? "npm" : "native");
       if (row.settings) yield* f.fs.writeFileString(f.settingsPath, row.settings);
@@ -276,86 +310,110 @@ it.layer(NodeServices.layer)("ClaudeMaintenance", (it) => {
       }
       yield* enrich;
       expect(lookups).toHaveLength(1);
-    }),
+    });
+
+  it.effect.each(advertisedVersionRows.filter((row) => !row.npm))(
+    "advertises the installable version for $name",
+    advertisesVersion,
   );
 
-  it.effect.each([
+  it.effect.each(advertisedVersionRows.filter((row) => row.npm))(
+    "advertises the installable version for $name",
+    advertisesVersion,
+  );
+
+  const managedOverrideRows = [
     { name: "Linux", platform: "linux", programFiles: undefined },
     { name: "macOS", platform: "darwin", programFiles: undefined },
     { name: "Windows default path", platform: "win32", programFiles: undefined },
     { name: "Windows custom path", platform: "win32", programFiles: "D:/Programs" },
-  ] as const)(
-    "separates channel caches and honors $name managed overrides and feed invalidation",
-    (row) =>
-      Effect.gen(function* () {
-        const f = yield* fixture("native", row.platform, row.programFiles);
-        const requests: string[] = [];
-        const client = HttpClient.make((request) => {
-          requests.push(request.url);
-          return Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              new Response(request.url.endsWith("/stable") ? "2.1.308" : "2.1.314"),
-            ),
-          );
-        });
-        const versions = yield* ProviderLatestVersions.make();
-        const resolve = yield* f.makeResolution.pipe(
-          Effect.provideService(HttpClient.HttpClient, client),
+  ] as const;
+
+  const managedOverrides = (row: (typeof managedOverrideRows)[number]) =>
+    Effect.gen(function* () {
+      const f = yield* fixture("native", row.platform, row.programFiles);
+      const requests: string[] = [];
+      const client = HttpClient.make((request) => {
+        requests.push(request.url);
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(request.url.endsWith("/stable") ? "2.1.308" : "2.1.314"),
+          ),
         );
-        const check = Effect.gen(function* () {
-          const capabilities = yield* resolve();
-          return yield* enrichProviderSnapshotWithVersionAdvisory(snapshot, capabilities);
-        }).pipe(
-          Effect.provideService(HttpClient.HttpClient, client),
-          Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, versions),
-        );
-        expect((yield* check).versionAdvisory?.latestVersion).toBe("2.1.314");
-        yield* f.fs.writeFileString(f.settingsPath, '{"autoUpdatesChannel":"stable"}');
-        expect((yield* check).versionAdvisory?.latestVersion).toBe("2.1.308");
-        f.managed.set(
-          `${f.managedDirectory}/managed-settings.json`,
-          '{"autoUpdatesChannel":"latest"}',
-        );
-        expect((yield* check).versionAdvisory?.latestVersion).toBe("2.1.314");
-        f.managed.set(
-          `${f.managedDirectory}/managed-settings.d/20-channel.json`,
-          '{"autoUpdatesChannel":"stable"}',
-        );
-        f.managed.set(
-          `${f.managedDirectory}/managed-settings.d/10-channel.json`,
-          '{"autoUpdatesChannel":"latest"}',
-        );
-        expect((yield* check).versionAdvisory?.latestVersion).toBe("2.1.308");
-        expect(requests).toHaveLength(2);
+      });
+      const versions = yield* ProviderLatestVersions.make();
+      const resolve = yield* f.makeResolution.pipe(
+        Effect.provideService(HttpClient.HttpClient, client),
+      );
+      const check = Effect.gen(function* () {
         const capabilities = yield* resolve();
-        yield* invalidateLatestProviderVersion(capabilities).pipe(
-          Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, versions),
-        );
-        yield* check;
-        expect(requests).toHaveLength(3);
-      }),
+        return yield* enrichProviderSnapshotWithVersionAdvisory(snapshot, capabilities);
+      }).pipe(
+        Effect.provideService(HttpClient.HttpClient, client),
+        Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, versions),
+      );
+      expect((yield* check).versionAdvisory?.latestVersion).toBe("2.1.314");
+      yield* f.fs.writeFileString(f.settingsPath, '{"autoUpdatesChannel":"stable"}');
+      expect((yield* check).versionAdvisory?.latestVersion).toBe("2.1.308");
+      f.managed.set(
+        `${f.managedDirectory}/managed-settings.json`,
+        '{"autoUpdatesChannel":"latest"}',
+      );
+      expect((yield* check).versionAdvisory?.latestVersion).toBe("2.1.314");
+      f.managed.set(
+        `${f.managedDirectory}/managed-settings.d/20-channel.json`,
+        '{"autoUpdatesChannel":"stable"}',
+      );
+      f.managed.set(
+        `${f.managedDirectory}/managed-settings.d/10-channel.json`,
+        '{"autoUpdatesChannel":"latest"}',
+      );
+      expect((yield* check).versionAdvisory?.latestVersion).toBe("2.1.308");
+      expect(requests).toHaveLength(2);
+      const capabilities = yield* resolve();
+      yield* invalidateLatestProviderVersion(capabilities).pipe(
+        Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, versions),
+      );
+      yield* check;
+      expect(requests).toHaveLength(3);
+    });
+
+  it.effect.each(managedOverrideRows.filter((row) => row.platform === "win32"))(
+    "separates channel caches and honors $name managed overrides and feed invalidation",
+    managedOverrides,
   );
 
-  it.effect.each([
+  // A POSIX platform cannot read a Windows host's paths: they hold `:` and no `/`.
+  for (const row of managedOverrideRows.filter((candidate) => candidate.platform !== "win32")) {
+    posixOnly(
+      `separates channel caches and honors ${row.name} managed overrides and feed invalidation`,
+      () => managedOverrides(row),
+    );
+  }
+
+  const launcherRows = [
     { name: "a wrapper script", install: "wrapper", lockKey: undefined },
     {
       name: "a native install under XDG_DATA_HOME",
       install: "xdgNative",
       lockKey: "claudeAgent-native",
     },
-  ] as const)("resolves the native launcher path for $name", (row) =>
-    Effect.gen(function* () {
-      const f = yield* fixture(row.install);
-      const resolve = yield* f.makeResolution.pipe(
-        Effect.provideService(
-          HttpClient.HttpClient,
-          HttpClient.make(() => Effect.die("resolution must not look up a version")),
-        ),
-      );
-      expect((yield* resolve()).update?.lockKey).toBe(row.lockKey);
-    }),
-  );
+  ] as const;
+  for (const row of launcherRows) {
+    posixOnly(`resolves the native launcher path for ${row.name}`, () =>
+      Effect.gen(function* () {
+        const f = yield* fixture(row.install);
+        const resolve = yield* f.makeResolution.pipe(
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die("resolution must not look up a version")),
+          ),
+        );
+        expect((yield* resolve()).update?.lockKey).toBe(row.lockKey);
+      }),
+    );
+  }
 
   it.effect("automatic refresh rereads the native channel while preserving both caches", () =>
     Effect.gen(function* () {

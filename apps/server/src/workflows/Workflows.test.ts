@@ -4012,14 +4012,16 @@ it.effect("one run moving sends a watcher an update about that run, not the whol
           yield* updateWhen("north-1", "signal"),
           yield* updateWhen("asked-1", "answer"),
         ];
-        yield* park(10, 300);
+        // Sixty runs are six times the list a whole-list update would resend, well past the bound
+        // below, and few enough for a Windows disk to start them inside the test timeout.
+        yield* park(10, 60);
         const manyOthers = [
           yield* updateWhen("north-2", "signal"),
           yield* updateWhen("asked-2", "answer"),
         ];
         for (const [index, few] of fewOthers.entries()) {
           const many = manyOthers[index] ?? 0;
-          assert.isBelow(many, few * 2, `${few} bytes beside 10 runs, ${many} beside 300`);
+          assert.isBelow(many, few * 2, `${few} bytes beside 10 runs, ${many} beside 60`);
         }
       }).pipe(Effect.scoped),
     );

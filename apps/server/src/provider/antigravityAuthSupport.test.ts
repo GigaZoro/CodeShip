@@ -18,6 +18,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Ndjson from "effect/encoding/Ndjson";
 import * as AcpErrors from "effect-acp/errors";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 import {
@@ -771,7 +772,8 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       }),
   );
 
-  it.effect.skipIf(!symlinksSupported)(
+  // Windows copies these files instead (the next test), so a link exists only on other hosts.
+  it.effect.skipIf(!symlinksSupported || isWindowsHost)(
     "links the user's global rule files and never replaces the profile's own",
     () =>
       Effect.gen(function* () {

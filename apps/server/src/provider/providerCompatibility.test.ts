@@ -19,6 +19,8 @@ import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { WindowsShellEnvironment } from "@t3tools/shared/shell";
 import * as Schema from "effect/Schema";
 import {
   applyProviderCompatibility,
@@ -367,7 +369,13 @@ it.effect("a remote policy refresh preserves a newer health result on the regist
         ),
       ),
       // A login shell that prints nothing, so the refresh never takes PATH from the developer's profile.
-      Effect.provideService(HostProcess.Environment, { ...process.env, SHELL: "/usr/bin/true" }),
+      Effect.provideService(HostProcess.Environment, {
+        ...process.env,
+        SHELL: "/usr/bin/true",
+        PATH: isWindowsHost ? String.raw`C:\Windows;C:\Windows\System32` : "/usr/bin",
+      }),
+      // Likewise on Windows, where a refresh would merge the registry PATH and rebuild instances.
+      Effect.provideService(WindowsShellEnvironment, () => Effect.succeed({})),
     );
   }),
 );

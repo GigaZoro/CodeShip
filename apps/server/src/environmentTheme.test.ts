@@ -16,7 +16,12 @@ import * as Stream from "effect/Stream";
 import * as ServerConfig from "./config.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import { ServerSettingsService } from "./serverSettings.ts";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+
+// Windows refuses to rename a directory the theme watcher holds open, so a linked tree never
+// moves away there and back.
+const linkedTreeMovesSupported = symlinksSupported && !isWindowsHost;
 
 const encodeThemeFile = Schema.encodeSync(Schema.fromJsonString(EnvironmentThemeFile));
 /** Writes non-ASCII characters as `\uXXXX` escapes, as encoders such as Python's json.dumps do. */
@@ -200,7 +205,7 @@ describe("environment theme", () => {
     ),
   );
 
-  it.live.skipIf(!symlinksSupported)(
+  it.live.skipIf(!linkedTreeMovesSupported)(
     "publishes edits after the target of a symlinked themes directory is restored",
     () =>
       withEnvironmentThemes(
@@ -291,7 +296,7 @@ describe("environment theme", () => {
       ),
   );
 
-  it.live.skipIf(!symlinksSupported)(
+  it.live.skipIf(!linkedTreeMovesSupported)(
     "publishes later edits after a linked theme directory's grandparent is restored",
     () =>
       withEnvironmentThemes(
@@ -348,7 +353,7 @@ describe("environment theme", () => {
       ),
   );
 
-  it.live.skipIf(!symlinksSupported)(
+  it.live.skipIf(!linkedTreeMovesSupported)(
     "publishes themes when a linked theme tree vanishes after listing and returns between probes",
     () =>
       Effect.gen(function* () {
@@ -426,7 +431,7 @@ describe("environment theme", () => {
       }),
   );
 
-  it.live.skipIf(!symlinksSupported)(
+  it.live.skipIf(!linkedTreeMovesSupported)(
     "publishes themes when a linked theme directory's original grandparent is restored between probes",
     () =>
       Effect.gen(function* () {
