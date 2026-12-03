@@ -50,8 +50,9 @@ const make = Effect.gen(function* () {
   // One counter for all documents, so a document tracked again never repeats a revision.
   let versions = 0;
 
+  // Minting and serving spell the same file with different separators on Windows.
   const documentKey = (document: PreviewDocument) =>
-    JSON.stringify([document.workspaceRoot, document.entryRelativePath]);
+    JSON.stringify([document.workspaceRoot, path.normalize(document.entryRelativePath)]);
 
   const record = (state: DocumentState, relativePath: string, revision: string | null) => {
     if (!state.files.has(relativePath)) {
@@ -84,7 +85,9 @@ const make = Effect.gen(function* () {
     }
     return yield* state.comparing.withPermits(1)(
       Effect.gen(function* () {
-        const relativePaths = [...new Set([document.entryRelativePath, ...state.files.keys()])];
+        const relativePaths = [
+          ...new Set([path.normalize(document.entryRelativePath), ...state.files.keys()]),
+        ];
         const revisions = yield* Effect.forEach(
           relativePaths,
           (relativePath) => readFileRevision(path.join(document.workspaceRoot, relativePath)),
@@ -100,8 +103,9 @@ const make = Effect.gen(function* () {
 
   const observe = Effect.fn("WorkspacePreviewRevisions.observe")(function* (
     document: PreviewDocument,
-    relativePath: string,
+    observedPath: string,
   ) {
+    const relativePath = path.normalize(observedPath);
     // A document nobody minted here gets a new revision on its next mint, which reloads it.
     const state = documents.get(documentKey(document));
     if (state === undefined) return;
