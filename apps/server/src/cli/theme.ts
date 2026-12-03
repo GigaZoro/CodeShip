@@ -363,22 +363,54 @@ const publishThemeFile = Effect.fn(function* (input: {
     try: () => {
       // A fresh path leaves any backup from a crashed publish intact.
       const rollbackPath = `${destinationPath}.rollback-${NodeCrypto.randomUUID()}`;
-      // A rename onto a regular file rejects a directory even if it appeared after lstat.
+      // POSIX rejects renaming a directory onto this regular file even if the directory appeared
+      // after lstat. Windows replaces the file instead, so verify what was moved and put it back.
       const fd = NodeFS.openSync(rollbackPath, "wx", 0o600);
-      let saved = false;
+      let moved = false;
       try {
         NodeFS.closeSync(fd);
-        NodeFS.renameSync(destinationPath, rollbackPath);
-        saved = true;
-        return rollbackPath;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-        if (NodeFS.lstatSync(destinationPath, { throwIfNoEntry: false })?.isDirectory()) {
+        try {
+          NodeFS.renameSync(destinationPath, rollbackPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+          if (NodeFS.lstatSync(destinationPath, { throwIfNoEntry: false })?.isDirectory()) {
+            throw new ThemeDestinationDirectoryError({ themeId, destinationPath });
+          }
+          throw error;
+        }
+        // From here rollbackPath holds the user's entry: never unlink it on failure.
+        moved = true;
+        // Windows renames over an existing file, so a concurrent publisher's file must not be
+        // clobbered: when the destination is taken again, keep both entries.
+        const restoreMoved = () => {
+          if (NodeFS.lstatSync(destinationPath, { throwIfNoEntry: false }) !== undefined) {
+            throw new Error(`${destinationPath} was recreated while its original was set aside.`);
+          }
+          NodeFS.renameSync(rollbackPath, destinationPath);
+        };
+        let movedIsDirectory: boolean;
+        try {
+          movedIsDirectory = NodeFS.lstatSync(rollbackPath).isDirectory();
+        } catch (cause) {
+          try {
+            restoreMoved();
+          } catch {}
+          throw cause;
+        }
+        if (movedIsDirectory) {
+          try {
+            restoreMoved();
+          } catch (cause) {
+            throw new Error(
+              `Could not restore the directory moved to ${rollbackPath}; it still holds its contents.`,
+              { cause },
+            );
+          }
           throw new ThemeDestinationDirectoryError({ themeId, destinationPath });
         }
-        throw error;
+        return rollbackPath;
       } finally {
-        if (!saved) {
+        if (!moved) {
           try {
             NodeFS.unlinkSync(rollbackPath);
           } catch {}

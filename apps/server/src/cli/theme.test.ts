@@ -275,6 +275,43 @@ describe("t3 theme", () => {
     }),
   );
 
+  it.effect("keeps a directory in its rollback path when restoring it fails", () =>
+    Effect.gen(function* () {
+      const baseDir = makeBaseDir();
+      const themeFile = NodePath.join(baseDir, "nightfall.json");
+      NodeFS.writeFileSync(themeFile, NIGHTFALL_THEME_JSON);
+      const themesDir = NodePath.join(baseDir, "userdata", "themes");
+      const destination = NodePath.join(themesDir, "nightfall.json");
+      const { renameSync } = yield* Effect.promise(() => vi.importActual<typeof NodeFS>("node:fs"));
+      using _insertDirectory = vi
+        .spyOn(NodeFS, "renameSync")
+        .mockImplementationOnce((from, to) => {
+          NodeFS.mkdirSync(destination);
+          NodeFS.writeFileSync(NodePath.join(destination, "notes.txt"), "notes");
+          // POSIX refuses a directory over a file; drop the placeholder to behave like Windows.
+          NodeFS.unlinkSync(to as string);
+          renameSync(from, to);
+        })
+        .mockImplementationOnce(() => {
+          throw new Error("restore blocked");
+        });
+
+      const failure = yield* runCli(["theme", "set", themeFile, "--base-dir", baseDir]).pipe(
+        Effect.flip,
+      );
+
+      const kept = NodeFS.readdirSync(themesDir).filter((name) => name.includes(".rollback-"));
+      assert.equal(kept.length, 1);
+      assert.include(String(failure), "Could not publish the theme");
+      assert.equal(
+        NodeFS.readFileSync(NodePath.join(themesDir, kept[0]!, "notes.txt"), "utf8"),
+        "notes",
+      );
+      assert.equal(NodeFS.existsSync(destination), false);
+      assert.equal(NodeFS.existsSync(settingsPathFor(baseDir)), false);
+    }),
+  );
+
   it.effect("publishes a theme despite a rollback file left by an earlier process", () =>
     Effect.gen(function* () {
       const baseDir = makeBaseDir();
